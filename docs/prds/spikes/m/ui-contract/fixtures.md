@@ -141,16 +141,16 @@ repeat across them by design:
 | `main` | none | `run-pl-01` first lease 1 (15:33:10) | `pl-idle`, `pl-lease-pending`, `pl-ship-running`, `pl-verify-running`, `pl-verify-failed`, the `pl-gate-*` scenarios except `pl-gate-run-paused`, `pl-completed` |
 | `gate-run-paused` | `main`, 15:53:12 | `apr-pl-06` entry 2 for `run-pl-01` (15:57:10, pending) | `pl-gate-run-paused` |
 | `decision-side` | none (its own world, `run-pl-06` only) | `run-pl-06` first lease 1 (15:34:00) | `pl-decision-open` (and its `pl-decision-open-reject` variant) |
-| `restart` | none (its own world from 15:30 with `run-pl-01`..`05`) | first leases `run-pl-01` 1 (15:33:10), `run-pl-05` 2 (15:34:10), `run-pl-02` 3 (15:34:40), `run-pl-04` 4 (15:35:00), `run-pl-03` 5 (15:35:20); auto-resume `run-pl-03` 6 (15:41:06); `apr-pl-02` entries 7 `run-pl-01` and 8 `run-pl-05` (15:41:30, approved 15:43:10) | `pl-restart-paused`, `pl-restart-degraded`, `pl-restart-recovered`, `pl-resumed` |
+| `restart` | none (its own world from 15:30 with `run-pl-01`..`05`) | first leases `run-pl-01` 1 (15:33:10), `run-pl-05` 2 (15:34:10), `run-pl-02` 3 (15:34:40), `run-pl-04` 4 (15:35:00), `run-pl-03` 5 (15:35:20); auto-resume `run-pl-03` 6 (15:41:06); `apr-pl-02` entries 7 `run-pl-01` and 8 `run-pl-05` (15:41:30, approved 15:43:10) | `pl-restart-paused`, `pl-restart-degraded`, `pl-restart-recovered`, `pl-resumed`, `pl-restart-observe-only` (W2) |
 | `restart-changed` | `restart`, 15:42:30 | `apr-pl-05` entry 9 `run-pl-01` (15:43:30, pending) | `pl-restart-changed`, `pl-restart-reissued` |
-| `restart-twice` | `restart`, 15:42:30 | auto-resume `run-pl-03` 9 (15:48:06); `apr-pl-03` entries 10 `run-pl-01` and 11 `run-pl-05` (15:48:30, pending); 7 and 8 stay unused | `pl-restart-twice` |
+| `restart-twice` | `restart`, 15:42:30 | auto-resume `run-pl-03` 9 (15:48:06); `apr-pl-03` entries 10 `run-pl-01` and 11 `run-pl-05` (15:48:30, pending); 7 and 8 stay unused | `pl-restart-twice`, `pl-restart-twice-observe-only` (W2) |
 
 The fixture spec checks every root-to-leaf path (a branch's records plus its ancestors' records with
 `at` up to the fork time): every generation is allocated once; generations increase strictly by
 `(at, n)`; each `card_entry` generation is above the run's current generation when minted (the
 latest allocation of that run with `approved_at` up to that time); and in every scenario of the path
 a run's `grant_generation` equals its current generation at the scenario's `now`. A Wave 1 build
-without `run-pl-03` keeps the numbers (gaps are normal).
+without `run-pl-03` keeps the numbers (gaps are normal): its frames are only in the two Wave 2 scenarios below.
 
 
 | Run | At restart | After |
@@ -170,6 +170,8 @@ without `run-pl-03` keeps the numbers (gaps are normal).
 | `pl-restart-reissued` | 15:43:30 | fresh `apr-pl-05`, N = 1, `run-pl-05` held apart, reason `operator_paused`; reserves 9 for `run-pl-01` |
 | `pl-resumed` | 15:44:00 | approved at 15:43:10: `run-pl-01` (generation 7) and `run-pl-05` (generation 8) `running`, card consumed |
 | `pl-restart-twice` | 15:50:00 | second restart 15:48:00 (`E3`), nothing approved in between; the boot auto-resume of `run-pl-03` takes 9. `apr-pl-03` carries the **same runs and limits** as `apr-pl-02` with fresh generations (`run-pl-01` 10, `run-pl-05` 11); only `request_id`, `daemon_incarnation`, the generations and `digest` differ |
+| `pl-restart-observe-only` (W2) | 15:42:30 | `pl-restart-paused` plus `run-pl-03` (`user/docs-lint` revision 3, `observe_only`): `running`, lease `active`, generation 6, `run_started` 15:35:20 and `run_resumed` 15:41:06, no `run_paused`; not in the `apr-pl-02` batch or its held-apart list; the workflow list adds `user/docs-lint`. The other runs and the card are the parent's |
+| `pl-restart-twice-observe-only` (W2) | 15:50:00 | `pl-restart-twice` plus `run-pl-03`: generation 9, resumed again at 15:48:06 (`run_resumed` 15:41:06 and 15:48:06); not in the `apr-pl-03` batch |
 
 | Pair | Result |
 |---|---|

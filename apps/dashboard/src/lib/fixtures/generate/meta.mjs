@@ -1,4 +1,5 @@
 // manifest.json, clock.json, schemas, placeholders.
+import { GAP_INFO } from './gaps.mjs';
 import { files, MARKER, CONTRACT, placeholders, canaryFor, T0_MS, iso } from './lib.mjs';
 
 /** The order Array#sort uses without a comparator (UTF-16 code units), written out so the order is explicit. */
@@ -84,20 +85,11 @@ export function buildManifest(scenarios, { designSha, wsSha, designPath, wsPath 
 }
 
 // ---- schema gaps (frames that follow the design where the schema cannot hold it) ----------------------
-const GAP_INFO = {
-  'code-review-snooze': ['Design hi-1 (a code_review gate) offers Snooze beside Mark reviewed and Request changes (merge-map hi-1 row; 1.3 L663 lists snooze as a kind). Open question for the design owner: may a Wave 1 code_review gate carry Snooze?', 'queries.schema.json $defs/code_review_action allows exactly approve/mark_reviewed, request_changes and reject, each with label null.'],
-  'workflow-origin-fixture': ['The decision gate runs in the fixture-server-only workflow fixture/choose-review-order (3.4 (a) L2038-2042; fixtures.md L19). Whether 3.3 L1995 ((builtin|user)/<slug>) applies to it, and which origin it carries, is an open question: the fixtures keep the design name and origin fixture.', 'queries.schema.json $defs/workflow_origin holds builtin, operator and orchestrator. A fixture value must never enter the release schema, so the patch (fixture to builtin) exists only to prove the rest of the frame valid.'],
-  'stage-kind-terminal': ['The pipeline has terminal stages completed, rejected and failed (3.4 (a) L2031-2033).', 'queries.schema.json $defs/stage_kind has no terminal kind (deterministic, ship_lane, scout_lane, parallel_lanes, wait_signal, human_gate_async, human_gate_blocking).'],
-  'workflow-entry-body-source': ['The crew thread carries the [Workflow: id] badge, a host-voice builtin line (3.4 L2182).', 'queries.schema.json $defs/thread_entry (workflow leaf): body sources are operator, orchestrator and sandbox, never builtin.'],
-  'surface-title-required': ['Design surfaces kv_table, lane_health_matrix, timeline_log, sparkline_series, action_chips and metric_kpi have no title (merge-map workflow_surfaces row).', 'surface.schema.json: every surface requires title.'],
-  'text-template': ['Design hi-1 and hi-3 are filled templates: a code with typed parameters, never one builtin string (4.1 L2428-2433, merge-map hi-1 and hi-3 rows).', 'queries.schema.json inbox leaves carry title and summary_md as Authored only; there is no code-plus-parameters member.'],
-  'supervision-escalation-leaf': ['Design hi-3 is a host supervision escalation (source_kind supervision_escalation) that does not pause a lane (merge-map hi-3 row).', 'queries.schema.json $defs/inbox_get_decision requires source_kind host_workflow_engine, lane_paused true and the run fields; no leaf carries a host escalation. The patch relabels source_kind and lane_paused (the gap subject) and adds fabricated run fields only to prove the rest valid.'],
-};
 export function buildGaps(gapUses) {
   const ids = [...new Set(gapUses.map((u) => u.gap))].sort(codeUnitOrder);
   for (const id of ids) if (!GAP_INFO[id]) throw new Error(`gap ${id} has no description`);
   files.set('schema-gaps.json', { _fixture_marker: MARKER, contract: CONTRACT, scenario: 'schema-gaps', _origin: 'neutral',
     note: 'Each use is a frame that follows the design where the schema cannot hold it. The patch is the smallest change that makes the frame valid; contract-conformance.spec.ts proves the frame is invalid without it and valid with it, and that every gap is still needed. Delete a use when the schema or the design changes.',
-    gaps: ids.map((id) => ({ id, design: GAP_INFO[id][0], schema: GAP_INFO[id][1] })),
+    gaps: ids.map((id) => ({ id, design: GAP_INFO[id].design, schema: GAP_INFO[id].schema, touches: GAP_INFO[id].touches })),
     uses: gapUses.map((u) => ({ gap: u.gap, file: u.file, frame: u.frame, patch: u.patch })).sort((a, b) => (a.file + a.frame + a.gap).localeCompare(b.file + b.frame + b.gap)) });
 }

@@ -4,7 +4,7 @@
   "scenario": "generation-log",
   "_origin": "m3.6-new",
   "now": "2026-11-25T15:30:00-06:00",
-  "note": "One monotonic sequence per world; branches are alternative timelines (numbers repeat across them). An ancestor record counts in a branch as of the fork time: its approved_at is effective only when it is at or before the fork. run-pl-03 is a Wave 2 shape and has allocations only (its frames are not in the Wave 1 restart scenarios).",
+  "note": "One monotonic sequence per world; branches are alternative timelines (numbers repeat across them). An ancestor record counts in a branch as of the fork time: its approved_at is effective only when it is at or before the fork. run-pl-03 is a Wave 2 shape: its frames are in pl-restart-observe-only (generation 6) and pl-restart-twice-observe-only (generation 9), not in the Wave 1 restart scenarios.",
   "branches": [
     {
       "id": "main",
@@ -58,7 +58,8 @@
         "pl-restart-paused",
         "pl-restart-degraded",
         "pl-restart-recovered",
-        "pl-resumed"
+        "pl-resumed",
+        "pl-restart-observe-only"
       ]
     },
     {
@@ -75,7 +76,8 @@
       "parent": "restart",
       "fork_at": 1795642950000,
       "scenarios": [
-        "pl-restart-twice"
+        "pl-restart-twice",
+        "pl-restart-twice-observe-only"
       ]
     }
   ],

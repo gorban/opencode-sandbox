@@ -20,7 +20,7 @@ lane's modules are at 100% line, branch, function and statement coverage.
 | Schema core | `contract/schema/common.schema.json`, `envelope.schema.json`, `queries.schema.json`, `events.schema.json`, `surface.schema.json`, `index.json`, `DIGEST`; `contract/schema-index.ts` and its CLI | 1.1, 1.2, 1.4 to 1.6, 2.1, 2.2, 4.1 |
 | Commands | `contract/schema/commands.schema.json` | 1.3, 4.3 |
 | Parsing and text | `contract/parse.ts`, `contract/unicode.ts`, `contract/schema/unicode-policy.json` | 2.2, 2.5, 4.1 |
-| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema | 3, DP-35 to DP-40 |
+| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema (the Wave 1 snapshot; wave 2 brings it to 157 files from `write-fixtures` and 45 scenarios) | 3, DP-35 to DP-40 |
 
 Not in wave 1: the lint (`contract/lint.ts`, L1 to L12), the generated TypeScript validators and
 types (`contract/generated/`), the conformance corpus (`fixtures/conformance/`), `contract/arming.ts`,
@@ -250,18 +250,40 @@ complete until the semantic layer enforces the rules listed under host question 
   `--check` modes.
 - The conformance corpus (`fixtures/conformance/`), including a depth-17 parse case.
 - The semantic-rule layer. Nine semantic-stage negatives wait on it and are reported as pending.
-- `contract/arming.ts` (DP-45).
+- done: `contract/arming.ts` (DP-45), with its spec: `ARMING_DWELL_MS`, the trusted-activation rule, and the
+  restore-without-new-activation rule. The foundation lane wires the DOM events (`keydown`, `keyup`, `pointerdown`,
+  `blur`, `click`) and the read cycle to it. It must also listen for `keyup` on `window`, so that a release after
+  a blur is seen. **Deviation for the DP-45 owners to confirm (S-P3-1):** DP-45 asks only that the initiating
+  `keydown` or `pointerdown` came after the change. The module also requires that the press's own `timeStamp` is at
+  or after the moment the view became armed (fresh, visible, the 750 ms dwell met) and that the view was armed when
+  it was noted, so a press stamped during the dwell does not fire when the dwell ends, even if it was handled late,
+  and the operator starts a new press; an assistive-technology click needs its own timestamp at or after arming. A
+  press that began while armed survives a disarm and a fresh read of the same value. Known residual of
+  the assistive-technology path, by the spec: repeating `detail 0` clicks with no key event at all are allowed
+  from arming. Keys are tracked by `code`, or by `key` where `code` is empty or `Unidentified`. A trusted keydown that names nothing (no `code`, and a `key` that is empty or `Unidentified`) is tracked as one nameless press, judged like an Enter: while it is held an AT click is judged against it, and a repeat of it is refused. A `keyup` with no `code`, and blur, end it; a device that pairs nameless keydowns with named keyups strands it until a blur or a nameless `keyup`, and clicks meanwhile are refused (fail closed). Second accepted
+  residual: a `keyup` with an empty or `Unidentified` `code` and `key: 'Enter'` (or `' '`) ends a physical Enter (or
+  Space) press, because such a keyup can only be matched by its `key`. It matters only when all three hold: a second
+  device sends the code-less keyup, Enter is held across a change, and the platform sets no `repeat` on
+  auto-repeat, so the next auto-repeat then counts as a fresh press. It is accepted because closing it would strand
+  devices that send named keydowns with code-less keyups (the press would never end). A named `keyup` never ends a
+  different named key, and a change or arming moment left undated by a bad clock reading is dated by the next good
+  reading.
 - Fixture follow-ups:
-  - each gap declares the paths and operations it may touch (until then a `relabel`, `delete`
-    or `map` patch could hide a second defect);
+  - done: each gap declares the operations and paths it may touch (`touches` in `schema-gaps.json`,
+    written in `generate/gaps.mjs`). `patch.ts` refuses a step outside them, and also pins values: a
+    `map`'s rewrites, a `relabel`'s old and new value (checked as a pair), a `delete`'s dropped value, a
+    `truncate`'s length and dropped elements, and the values a `set` or `default` may write;
   - done: `clean.ts` refuses any path under `conformance/`, which is written by hand,
     including through symlinks; its regression tests stay;
-  - `copy_back.py` proves that some live `run.sh` holds the stage, not that the caller is that
-    run; checking that inherited fd 9 is the stage's `.lock` would bind it to its own run;
-  - `patch.ts` should refuse a `set` at an array index past the end (today it leaves `null` holes,
-    which fail validation, so nothing is hidden);
+  - done: `copy_back.py` requires that its inherited fd 9 is the stage's `.lock` and is the descriptor
+    that holds the lock (same device and inode, and a `LOCK_EX|LOCK_NB` that only that descriptor
+    passes), so it runs only for the `run.sh` that holds the stage. `run.sh` checks only that fd 9 is the
+    same file (`-ef`) before it calls it; that it holds the lock is `copy_back.py`'s check;
+  - done: `patch.ts` refuses a `set` or `default` at an array index past the end, and a `delete` of
+    an array element, which would leave `null` holes;
   - a separate PENDING pair for `resolve.shape.decision-frame`;
-  - the `run-pl-03` restart scenario;
+  - done: the `run-pl-03` restart scenario, as the Wave 2 variants `pl-restart-observe-only` (generation
+    6) and `pl-restart-twice-observe-only` (generation 9);
   - the approval-twin anchors, once the oracle PR lands.
 
 ## Owner decisions pending (semantic-rule stream)
