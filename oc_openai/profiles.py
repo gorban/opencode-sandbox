@@ -317,6 +317,7 @@ class Profiles:
         *,
         directory: Path | None = None,
         client_id: str | None = None,
+        require_settled: bool = False,
     ):
         """Hold the registry mutex while (label, epoch, directory, client_id) remains published and non-retiring."""
         with self._state() as (_directory, state):
@@ -325,6 +326,8 @@ class Profiles:
             entry = state["registrations"].get(label)
             if entry is None or entry["client_id"] is None or entry["retiring"]:
                 raise ProfileError("profile_retiring")
+            if require_settled and entry["pending"] is not None:
+                raise ProfileError("profile_stale")
             profile = self._profile(state, label)
             if directory is not None and profile.directory != Path(directory):
                 raise ProfileError("profile_stale")
@@ -351,7 +354,7 @@ class Profiles:
             return callback(profile)
 
     @contextmanager
-    def selected_fence(self, label: str, epoch: str):
+    def selected_fence(self, label: str, epoch: str, *, require_settled: bool = False):
         """Hold the registry mutex while (label, epoch) remains active and non-retiring."""
         with self._state() as (_directory, state):
             if not state or state.get("active") != label or state.get("epoch") != epoch:
@@ -359,6 +362,8 @@ class Profiles:
             entry = state["registrations"].get(label)
             if entry is None or entry["client_id"] is None or entry["retiring"]:
                 raise ProfileError("profile_retiring")
+            if require_settled and entry["pending"] is not None:
+                raise ProfileError("profile_stale")
             yield self._profile(state, label)
 
     def _begin_targeted_disconnect(self, directory, state, label: str, before_retirement) -> Profile:

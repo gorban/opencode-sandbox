@@ -330,6 +330,7 @@ PYTHON_FILES = (
     'oc_openai/managed/relay.py',
     'oc_openai/managed/relay_receipt.py',
     'oc_openai/managed/runtime.py',
+    'oc_openai/historical_catalog.py',
     'oc_openai/profile_backend.py',
     'oc_openai/profiles.py',
     'oc_openai/proof_gate.py',

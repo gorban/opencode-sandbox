@@ -28,6 +28,7 @@ from .connection_state import (
     _STATE_VERSION,
     _STATE_VERSION_OWNED,
 )
+from .historical_catalog import _UNAVAILABLE, _identity, _lineage, read_receipt
 from .profiles import ProfileError
 from .responses import AUTH_HOST, API_HOST, DISCOVERY, INTERACTIVE_STREAM_LIMITS, JWKS, MODELS, TOKEN
 from .responses import Cancellation, OpenAITransport, StreamLimits, response_error
@@ -707,11 +708,12 @@ class Connection:
 
     def _dispatch(self, check, cancellation, before_send=None, *, journal=None,
                   authorization=contextlib.nullcontext, before_write=None,
-                  write_fence=contextlib.nullcontext):
+                  write_fence=contextlib.nullcontext, catalog_capture=None):
         used = False
 
         def dispatch(write):
             nonlocal used
+            on_read = catalog_capture.begin_dispatch() if catalog_capture is not None else None
             cancellation.check()
             if before_send is not None:
                 with self._store.locked() as directory:
@@ -721,7 +723,7 @@ class Connection:
                 used = True
                 before_send()
             with authorization(), self._store.locked() as directory:
-                record = self._store.read(directory)
+                record = self._store.read(directory, on_read=on_read)
                 check(record)
                 cancellation.check()
                 if journal is not None:
@@ -734,8 +736,15 @@ class Connection:
                 with write_fence():
                     if before_write is not None:
                         before_write()
-                    return write()
+                    return self._write_with_catalog_capture(write, catalog_capture)
         return dispatch
+
+    @staticmethod
+    def _write_with_catalog_capture(write, catalog_capture):
+        result = write()
+        if catalog_capture is not None:
+            catalog_capture.wrote(result)
+        return result
 
     def _try_browser(self, target, cancellation):
         cancellation.check()
@@ -1066,11 +1075,12 @@ class Connection:
         finally:
             self._finalize_refresh_slot(binding, ticket, outcome, scope_missing)
 
-    def _models(self, binding, access, cancellation):
+    def _models(self, binding, access, cancellation, *, catalog_capture=None):
         status, value = self._transport.json(
             API_HOST, MODELS, bearer=access, cancellation=cancellation,
             dispatch=self._dispatch(
-                lambda record: self._require_dispatchable(record, binding, access), cancellation))
+                lambda record: self._require_dispatchable(record, binding, access), cancellation,
+                catalog_capture=catalog_capture))
         self.require_active(binding)
         if status != 200:
             raise ConnectionError(response_error(status, value))
@@ -1094,12 +1104,46 @@ class Connection:
             self._current(binding)(self._store.read(directory))
             yield
 
-    def models(self, binding, *, deadline=None, cancelled=None):
+    def models(self, binding, *, deadline=None, cancelled=None, catalog_capture=None):
         access = self._refresh(binding, deadline=deadline, cancelled=cancelled)
         with self._operation(
             binding.generation, self._current(binding), deadline=deadline, cancelled=cancelled
         ) as cancellation:
-            return self._models(binding, access, cancellation)
+            models = self._models(binding, access, cancellation, catalog_capture=catalog_capture)
+            if catalog_capture is not None:
+                catalog_capture.complete(models, self._clock, cancellation)
+            return models
+
+    def _historical_lineage(self, directory, record, profile):
+        if (
+            not record.get("tokens")
+            or profile.client_id is None or record.get("client") != profile.client_id
+            or record.get("host_id") != profile.host_id
+            or any(name in record for name in ("retiring", "worker_retiring", "pending", "refresh_pending"))
+            or record.get("scope_missing") or record.get("revocation_unconfirmed")
+            or self._store.lease_hold_names(directory) != frozenset()
+        ):
+            raise ConnectionError(_UNAVAILABLE)
+        return _lineage(record)
+
+    def publish_historical_catalog(self, profile, capture):
+        """Use only the exact still-current state accessed at model dispatch."""
+        current_identity = None
+
+        def sample(fd, _record):
+            nonlocal current_identity
+            current_identity = _identity(fd)
+
+        with self._store.locked(require_existing=True) as directory:
+            record = self._store.read(directory, require_existing=True, on_read=sample)
+            lineage = self._historical_lineage(directory, record, profile)
+            capture.publish_observation(directory, current_identity, lineage)
+
+    def read_historical_catalog(self, profile):
+        with self._store.locked(require_existing=True) as directory:
+            record = self._store.read(directory, require_existing=True)
+            lineage = self._historical_lineage(directory, record, profile)
+            return read_receipt(directory, lineage)
 
     @contextlib.contextmanager
     def responses(self, binding, body, before_send, *, deadline=None, cancelled=None, inspect_media=False,

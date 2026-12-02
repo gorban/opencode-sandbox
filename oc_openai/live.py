@@ -284,13 +284,14 @@ class WorkstationBackend:
             raise _mapped_connection_error(error) from None
         return ConnectionBinding(selected.profile, selected.generation, MODEL, self._label, self._selection_epoch)
 
-    def verify(self):
+    def verify(self, *, catalog_capture=None):
         """Explicit, inference-free workstation probe checking active registration and model catalog."""
         from oc_providers.contracts import ReadinessState, VerifyResult
 
         try:
             binding = self.connection_state.binding()
-            models = self.connection_state.models(binding)
+            options = {} if catalog_capture is None else {"catalog_capture": catalog_capture}
+            models = self.connection_state.models(binding, **options)
         except ConnectionError as error:
             raise _mapped_connection_error(error) from None
         if not models:
