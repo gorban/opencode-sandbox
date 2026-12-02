@@ -111,7 +111,8 @@ class CopyBackTest(unittest.TestCase):
     def run_cli(script, cwd, *args, inherit=None):
         """Run the script. INHERIT is a descriptor handed down as fd 9, as run.sh does with the lock it holds; none otherwise."""
         def hand_down():
-            os.dup2(inherit, 9)  # inheritable, and kept because close_fds is off below
+            os.dup2(inherit, 9)  # a no-op when INHERIT is already 9, and then the descriptor is still close-on-exec:
+            os.set_inheritable(9, True)  # so make it inheritable in every case (and kept: close_fds is off below)
 
         return subprocess.run(
             [sys.executable, "-I", "-B", str(script), *args], cwd=cwd,
@@ -155,6 +156,25 @@ class CopyBackTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((fixtures / "crew" / "a.json").read_text(), '{"ok": 1}\n')
         self.assertFalse((fixtures / "crew" / "old.json").exists())
+
+    def test_the_command_line_works_when_the_lock_is_already_fd_9(self):
+        """open() returns 9 when fds 3 to 8 are taken (a busy test runner): dup2(9, 9) must still hand the lock down."""
+        script, fixtures = self.scratch_checkout()
+        stage = self.make_stage()
+        filler = []
+        try:
+            while (fd := os.open(os.devnull, os.O_RDONLY)) < 9:
+                filler.append(fd)
+            os.close(fd)  # the lowest free descriptor is now 9
+            with open(stage / ".lock", "rb") as lock:
+                self.assertEqual(lock.fileno(), 9)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = self.run_cli(script, stage / "out", "fixtures", inherit=lock.fileno())
+        finally:
+            for fd in filler:
+                os.close(fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((fixtures / "crew" / "a.json").read_text(), '{"ok": 1}\n')
 
     def test_the_command_line_refuses_a_stage_that_a_different_live_run_holds(self):
         """A live holder of the lock is not enough: the caller's fd 9 must be this stage's own lock (same device and inode)."""

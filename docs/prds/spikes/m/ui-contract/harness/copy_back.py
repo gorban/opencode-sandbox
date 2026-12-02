@@ -20,6 +20,15 @@ then are the expected outputs read, each opened with O_NOFOLLOW:
 Sizes and entry counts are capped, every target is checked before the first
 write, and files are written through random temporary names. File and
 directory modes follow the caller's umask; run.sh sets 022.
+
+Accepted residuals, all of the same kind (something running as the same user
+that can already write the checkout and the stage): a directory above the
+target swapped for a link after the chain check, and a window between the
+`flock` on the stage's `.lock` opened here and the `flock` on the inherited
+fd 9. In that window a same-user process that holds the stage lock through
+another description could release it, or take it, so the two checks agree
+at different moments; nothing it could do there is more than it can already
+do to the checkout directly, and the bytes it brings in still face every spec.
 """
 
 import fcntl

@@ -57,11 +57,17 @@
         },
         {
           "op": "set",
-          "path": "/data/workflow_run_id"
+          "path": "/data/workflow_run_id",
+          "values": [
+            "wf-0192"
+          ]
         },
         {
           "op": "set",
-          "path": "/data/expected_lane_seq"
+          "path": "/data/expected_lane_seq",
+          "values": [
+            1
+          ]
         },
         {
           "op": "relabel",
@@ -77,7 +83,10 @@
         },
         {
           "op": "set",
-          "path": "/data/items/*/workflow_run_id"
+          "path": "/data/items/*/workflow_run_id",
+          "values": [
+            "wf-0192"
+          ]
         }
       ]
     },
@@ -88,7 +97,19 @@
       "touches": [
         {
           "op": "set",
-          "path": "/data/surface/title"
+          "path": "/data/surface/title",
+          "values": [
+            {
+              "source": "builtin",
+              "text": "title",
+              "truncated": false
+            },
+            {
+              "source": "orchestrator",
+              "text": "title",
+              "truncated": false
+            }
+          ]
         }
       ]
     },
@@ -117,15 +138,51 @@
         },
         {
           "op": "set",
-          "path": "/data/title"
+          "path": "/data/title",
+          "values": [
+            {
+              "source": "builtin",
+              "text": "prd_m3a1 ready for human review",
+              "truncated": false
+            },
+            {
+              "source": "builtin",
+              "text": "review-auth: no progress after 2 nudges",
+              "truncated": false
+            }
+          ]
         },
         {
           "op": "set",
-          "path": "/data/summary_md"
+          "path": "/data/summary_md",
+          "values": [
+            {
+              "source": "builtin",
+              "text": "All checkboxes complete except Human review. Commit 4be19c2.",
+              "truncated": false
+            },
+            {
+              "source": "builtin",
+              "text": "Last meaningful change 38 min ago. Suggested check: inspect test runner output.",
+              "truncated": false
+            }
+          ]
         },
         {
           "op": "set",
-          "path": "/data/items/*/title"
+          "path": "/data/items/*/title",
+          "values": [
+            {
+              "source": "builtin",
+              "text": "prd_m3a1 ready for human review",
+              "truncated": false
+            },
+            {
+              "source": "builtin",
+              "text": "review-auth: no progress after 2 nudges",
+              "truncated": false
+            }
+          ]
         }
       ]
     },

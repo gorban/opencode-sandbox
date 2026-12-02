@@ -173,6 +173,11 @@ describe('every frame validates against the schema its op dispatches to', () => 
       for (const touch of g['touches'] as Touch[]) {
         const covering = steps.filter((step) => declares(touch, step));
         expect(covering.length, `${g['id']} declares ${touch.op} ${touch.path} and no use needs it`).toBeGreaterThan(0);
+        if (touch.op === 'set' || touch.op === 'default') {
+          for (const value of touch.values) {
+            expect(covering.some((step) => declares({ ...touch, values: [value] }, step)), `${g['id']} declares ${touch.op} ${touch.path} = ${JSON.stringify(value)} and no use needs it`).toBe(true);
+          }
+        }
         if (touch.op === 'map') {
           for (const [from, to] of Object.entries(touch.table)) {
             expect(covering.some((step) => step.op === 'map' && step.table[from] === to), `${g['id']} declares map ${from} -> ${to} at ${touch.path} and no use needs it`).toBe(true);
@@ -214,6 +219,19 @@ describe('every frame validates against the schema its op dispatches to', () => 
     expect(hit['relabel']).toBeGreaterThanOrEqual(4);
     expect(hit['delete']).toBeGreaterThanOrEqual(2);
     expect(hit['truncate']).toBeGreaterThanOrEqual(1);
+  });
+
+  it('refuses a use whose set writes a value its gap does not declare (Note 2)', () => {
+    let n = 0;
+    for (const u of uses) {
+      for (const [i, step] of (u['patch'] as PatchOp[]).entries()) {
+        if (step.op !== 'set') continue;
+        const patch = (u['patch'] as PatchOp[]).map((s, j) => (j === i ? { ...step, value: 'a second defect' } : s));
+        expect(() => applyPatch({}, patch, touchesOf(u['gap'])), `${u['gap']} on ${u['file']} ${u['frame']}: set ${step.path}`).toThrow('writes "a second defect", which its gap does not declare');
+        n += 1;
+      }
+    }
+    expect(n).toBeGreaterThan(10);
   });
 
   it('describes every gap that is used, and uses every gap that is described', () => {

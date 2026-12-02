@@ -15,12 +15,14 @@ type Node = { [key: string]: Json } | Json[];
 /**
  * What a gap declares it may touch: one entry per operation and path (`*` stands for any index, as in a patch). A patch that
  * `applyPatch` is given a declaration for may do nothing else, so a `relabel`, `delete` or `map` cannot hide a second defect.
- * The declaration also pins values: a `map` the rewrites it may make, a `relabel` the value it replaces (`from`) and writes
- * (`to`), a `delete` the values it may drop (`from`, any one of them) and a `truncate` its length and the elements it drops.
- * The pins on `from` and `dropped` are checked against the frame at apply time; the rest before anything is applied.
+ * The declaration also pins values: a `map` the rewrites it may make, a `set` or `default` the values it may write
+ * (`values`, any one of them), a `relabel` the value it replaces (`from`) and the value it writes (`to`) as a pair, a
+ * `delete` the values it may drop (`from`, any one of them) and a `truncate` its length and the elements it drops. The
+ * pins on `from`, the `from`/`to` pair and `dropped` are checked against the frame at apply time; the rest before
+ * anything is applied.
  */
 export type Touch =
-  | { op: 'set' | 'default'; path: string }
+  | { op: 'set' | 'default'; path: string; values: Json[] }
   | { op: 'relabel'; path: string; from: Json; to: Json }
   | { op: 'delete'; path: string; from: Json[] }
   | { op: 'map'; path: string; table: { [from: string]: string } }
@@ -159,6 +161,9 @@ function undeclared(step: PatchOp, declared: readonly Touch[]): string | undefin
     const bad = Object.entries(step.table).find(([from, to]) => !tables.some((t) => Object.hasOwn(t, from) && t[from] === to));
     if (bad) return `map at ${step.path} rewrites ${JSON.stringify(bad[0])} to ${JSON.stringify(bad[1])}, which its gap does not declare`;
   }
+  if ((step.op === 'set' || step.op === 'default') && !same.some((d) => (d as Declared<'set'>).values.some((value) => sameJson(value, step.value)))) {
+    return `${step.op} at ${step.path} writes ${JSON.stringify(step.value)}, which its gap does not declare`;
+  }
   if (step.op === 'relabel' && !same.some((d) => sameJson((d as Declared<'relabel'>).to, step.value))) {
     return `relabel at ${step.path} writes ${JSON.stringify(step.value)}, which its gap does not declare`;
   }
@@ -169,21 +174,27 @@ function undeclared(step: PatchOp, declared: readonly Touch[]): string | undefin
 }
 
 /**
- * Throw unless the value a `relabel` overwrites, a `delete` drops or a `truncate` cuts off is one its gap declares, so that
+ * Throw unless the value a `relabel` overwrites (paired with the one it writes), a `delete` drops or a `truncate` cuts off is one its gap declares, so that
  * the operation cannot hide a defect in what it removes. Called on each located member, before the step is applied to it.
  */
 function checkRemoved(step: PatchOp, slot: Slot, key: string, touches: readonly Touch[]): void {
   if (!Object.hasOwn(slot, key)) return;
   const current = slot[key]!;
-  if (step.op === 'relabel' && !touches.some((d) => sameJson((d as Declared<'relabel'>).from, current))) {
-    throw new Error(`relabel at ${step.path} overwrites ${JSON.stringify(current)}, which its gap does not declare`);
+  if (step.op === 'relabel') {
+    const fromHere = touches.filter((d) => sameJson((d as Declared<'relabel'>).from, current));
+    if (fromHere.length === 0) throw new Error(`relabel at ${step.path} overwrites ${JSON.stringify(current)}, which its gap does not declare`);
+    if (!fromHere.some((d) => sameJson((d as Declared<'relabel'>).to, step.value))) {
+      throw new Error(`relabel at ${step.path} turns ${JSON.stringify(current)} into ${JSON.stringify(step.value)}, which its gap does not declare as a pair`);
+    }
   }
   if (step.op === 'delete' && !touches.some((d) => (d as Declared<'delete'>).from.some((from) => sameJson(from, current)))) {
     throw new Error(`delete at ${step.path} drops ${JSON.stringify(current)}, which its gap does not declare`);
   }
   if (step.op === 'truncate' && Array.isArray(current) && current.length > step.max) {
     const dropped = current.slice(step.max);
-    if (!touches.some((d) => sameJson((d as Declared<'truncate'>).dropped, dropped))) {
+    // the length and the dropped elements are one declaration: a touch for another length does not vouch for these elements
+    const atLength = touches.filter((d) => (d as Declared<'truncate'>).max === step.max);
+    if (!atLength.some((d) => sameJson((d as Declared<'truncate'>).dropped, dropped))) {
       throw new Error(`truncate at ${step.path} drops ${JSON.stringify(dropped)}, which its gap does not declare`);
     }
   }

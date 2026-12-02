@@ -26,16 +26,16 @@ export const GAP_INFO = {
   'surface-title-required': {
     design: 'Design surfaces kv_table, lane_health_matrix, timeline_log, sparkline_series, action_chips and metric_kpi have no title (merge-map workflow_surfaces row).',
     schema: 'surface.schema.json: every surface requires title.',
-    touches: [{ op: 'set', path: '/data/surface/title' }]
+    touches: [{ op: 'set', path: '/data/surface/title', values: [{ source: 'builtin', text: 'title', truncated: false }, { source: 'orchestrator', text: 'title', truncated: false }] }]
   },
   'text-template': {
     design: 'Design hi-1 and hi-3 are filled templates: a code with typed parameters, never one builtin string (4.1 L2428-2433, merge-map hi-1 and hi-3 rows).',
     schema: 'queries.schema.json inbox leaves carry title and summary_md as Authored only; there is no code-plus-parameters member.',
-    touches: [{ op: 'delete', path: '/data/text_template', from: [{ code: 'prd_ready_for_review', prd_id: 'prd_m3a1', commit: '4be19c22917564a22776b28c278bc3989c3ac8e4' }, { code: 'stuck_lane', subject: 'review-auth', nudges: 2, minutes: 38, suggested_check: 'inspect_test_runner_output' }] }, { op: 'set', path: '/data/title' }, { op: 'set', path: '/data/summary_md' }, { op: 'set', path: '/data/items/*/title' }]
+    touches: [{ op: 'delete', path: '/data/text_template', from: [{ code: 'prd_ready_for_review', prd_id: 'prd_m3a1', commit: '4be19c22917564a22776b28c278bc3989c3ac8e4' }, { code: 'stuck_lane', subject: 'review-auth', nudges: 2, minutes: 38, suggested_check: 'inspect_test_runner_output' }] }, { op: 'set', path: '/data/title', values: [{ source: 'builtin', text: 'prd_m3a1 ready for human review', truncated: false }, { source: 'builtin', text: 'review-auth: no progress after 2 nudges', truncated: false }] }, { op: 'set', path: '/data/summary_md', values: [{ source: 'builtin', text: 'All checkboxes complete except Human review. Commit 4be19c2.', truncated: false }, { source: 'builtin', text: 'Last meaningful change 38 min ago. Suggested check: inspect test runner output.', truncated: false }] }, { op: 'set', path: '/data/items/*/title', values: [{ source: 'builtin', text: 'prd_m3a1 ready for human review', truncated: false }, { source: 'builtin', text: 'review-auth: no progress after 2 nudges', truncated: false }] }]
   },
   'supervision-escalation-leaf': {
     design: 'Design hi-3 is a host supervision escalation (source_kind supervision_escalation) that does not pause a lane (merge-map hi-3 row).',
     schema: 'queries.schema.json $defs/inbox_get_decision requires source_kind host_workflow_engine, lane_paused true and the run fields; no leaf carries a host escalation. The patch relabels source_kind and lane_paused (the gap subject) and adds fabricated run fields only to prove the rest valid.',
-    touches: [{ op: 'relabel', path: '/data/source_kind', from: 'supervision_escalation', to: 'host_workflow_engine' }, { op: 'relabel', path: '/data/lane_paused', from: false, to: true }, { op: 'set', path: '/data/workflow_run_id' }, { op: 'set', path: '/data/expected_lane_seq' }, { op: 'relabel', path: '/data/items/*/source_kind', from: 'supervision_escalation', to: 'host_workflow_engine' }, { op: 'relabel', path: '/data/items/*/lane_paused', from: false, to: true }, { op: 'set', path: '/data/items/*/workflow_run_id' }]
+    touches: [{ op: 'relabel', path: '/data/source_kind', from: 'supervision_escalation', to: 'host_workflow_engine' }, { op: 'relabel', path: '/data/lane_paused', from: false, to: true }, { op: 'set', path: '/data/workflow_run_id', values: ['wf-0192'] }, { op: 'set', path: '/data/expected_lane_seq', values: [1] }, { op: 'relabel', path: '/data/items/*/source_kind', from: 'supervision_escalation', to: 'host_workflow_engine' }, { op: 'relabel', path: '/data/items/*/lane_paused', from: false, to: true }, { op: 'set', path: '/data/items/*/workflow_run_id', values: ['wf-0192'] }]
   },
 };

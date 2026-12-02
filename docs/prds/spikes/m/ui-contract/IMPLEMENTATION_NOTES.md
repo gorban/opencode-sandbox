@@ -252,12 +252,27 @@ complete until the semantic layer enforces the rules listed under host question 
 - The semantic-rule layer. Nine semantic-stage negatives wait on it and are reported as pending.
 - done: `contract/arming.ts` (DP-45), with its spec: `ARMING_DWELL_MS`, the trusted-activation rule, and the
   restore-without-new-activation rule. The foundation lane wires the DOM events (`keydown`, `keyup`, `pointerdown`,
-  `blur`, `click`) and the read cycle to it.
+  `blur`, `click`) and the read cycle to it. It must also listen for `keyup` on `window`, so that a release after
+  a blur is seen. **Deviation for the DP-45 owners to confirm (S-P3-1):** DP-45 asks only that the initiating
+  `keydown` or `pointerdown` came after the change. The module also requires that the press's own `timeStamp` is at
+  or after the moment the view became armed (fresh, visible, the 750 ms dwell met) and that the view was armed when
+  it was noted, so a press stamped during the dwell does not fire when the dwell ends, even if it was handled late,
+  and the operator starts a new press; an assistive-technology click needs its own timestamp at or after arming. A
+  press that began while armed survives a disarm and a fresh read of the same value. Known residual of
+  the assistive-technology path, by the spec: repeating `detail 0` clicks with no key event at all are allowed
+  from arming. Keys are tracked by `code`, or by `key` where `code` is empty or `Unidentified`. Second accepted
+  residual: a `keyup` with an empty or `Unidentified` `code` and `key: 'Enter'` (or `' '`) ends a physical Enter (or
+  Space) press, because such a keyup can only be matched by its `key`. It matters only when all three hold: a second
+  device sends the code-less keyup, Enter is held across a change, and the platform sets no `repeat` on
+  auto-repeat, so the next auto-repeat then counts as a fresh press. It is accepted because closing it would strand
+  devices that send named keydowns with code-less keyups (the press would never end). A named `keyup` never ends a
+  different named key, and a change or arming moment left undated by a bad clock reading is dated by the next good
+  reading.
 - Fixture follow-ups:
   - done: each gap declares the operations and paths it may touch (`touches` in `schema-gaps.json`,
     written in `generate/gaps.mjs`). `patch.ts` refuses a step outside them, and also pins values: a
-    `map`'s rewrites, a `relabel`'s old and new value, a `delete`'s dropped value and a `truncate`'s
-    length and dropped elements. A `set` or `default` pins its path only;
+    `map`'s rewrites, a `relabel`'s old and new value (checked as a pair), a `delete`'s dropped value, a
+    `truncate`'s length and dropped elements, and the values a `set` or `default` may write;
   - done: `clean.ts` refuses any path under `conformance/`, which is written by hand,
     including through symlinks; its regression tests stay;
   - done: `copy_back.py` requires that its inherited fd 9 is the stage's `.lock` and is the descriptor

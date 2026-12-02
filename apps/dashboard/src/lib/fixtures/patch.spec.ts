@@ -118,9 +118,9 @@ describe('a gap declaration (the paths and operations a patch may touch)', () =>
   const touches: Touch[] = [
     { op: 'map', path: '/a/*/kind', table: { terminal: 'plain', other: 'x' } },
     { op: 'relabel', path: '/a/0/label', from: 'l', to: 'L' },
-    { op: 'set', path: '/b/title' },
+    { op: 'set', path: '/b/title', values: ['t', { x: 1, y: 2 }] },
     { op: 'delete', path: '/b/old', from: [1, { n: 2, m: 3 }] },
-    { op: 'default', path: '/b/dflt' },
+    { op: 'default', path: '/b/dflt', values: [1] },
     { op: 'truncate', path: '/a', max: 2, dropped: [{ kind: 'plain' }] }
   ];
   const frame = { a: [{ kind: 'terminal', label: 'l' }, { kind: 'other' }, { kind: 'plain' }], b: { old: 1 } };
@@ -204,6 +204,32 @@ describe('a gap declaration (the paths and operations a patch may touch)', () =>
     expect(applyPatch(frame, [{ op: 'truncate', path: '/a', max: 2 }], touches).value).toMatchObject({ a: [{ kind: 'terminal' }, { kind: 'other' }] });
     expect(applyPatch({ a: [1] }, [{ op: 'truncate', path: '/a', max: 2 }], touches).changed).toBe(false);
     expect(applyPatch({ a: 'text' }, [{ op: 'truncate', path: '/a', max: 2 }], touches).changed).toBe(false);
+  });
+
+  it('pins the value a set or default writes, whatever the order of the keys of an object (Note 2)', () => {
+    expect(() => applyPatch(frame, [{ op: 'set', path: '/b/title', value: 'other' }], touches)).toThrow('set at /b/title writes "other", which its gap does not declare');
+    expect(() => applyPatch(frame, [{ op: 'set', path: '/b/title', value: { x: 1 } }], touches)).toThrow('writes {"x":1}');
+    expect(() => applyPatch(frame, [{ op: 'default', path: '/b/dflt', value: 2 }], touches)).toThrow('default at /b/dflt writes 2, which its gap does not declare');
+    expect(applyPatch(frame, [{ op: 'set', path: '/b/title', value: { y: 2, x: 1 } }], touches).value).toMatchObject({ b: { title: { x: 1, y: 2 } } });
+    expect(applyPatch(frame, [{ op: 'default', path: '/b/dflt', value: 1 }], touches).value).toMatchObject({ b: { dflt: 1 } });
+  });
+
+  it('checks a relabel as a pair: from matching one touch and to matching another is refused (Note 1)', () => {
+    const two: Touch[] = [{ op: 'relabel', path: '/r', from: 'A', to: 'B' }, { op: 'relabel', path: '/r', from: 'C', to: 'D' }];
+    expect(applyPatch({ r: 'A' }, [{ op: 'relabel', path: '/r', value: 'B' }], two).value).toEqual({ r: 'B' });
+    expect(applyPatch({ r: 'C' }, [{ op: 'relabel', path: '/r', value: 'D' }], two).value).toEqual({ r: 'D' });
+    expect(() => applyPatch({ r: 'A' }, [{ op: 'relabel', path: '/r', value: 'D' }], two)).toThrow('relabel at /r turns "A" into "D", which its gap does not declare as a pair');
+    expect(() => applyPatch({ r: 'C' }, [{ op: 'relabel', path: '/r', value: 'B' }], two)).toThrow('as a pair');
+    expect(() => applyPatch({ r: 'E' }, [{ op: 'relabel', path: '/r', value: 'B' }], two)).toThrow('overwrites "E"');
+    expect(() => applyPatch({ r: 'A' }, [{ op: 'relabel', path: '/r', value: 'E' }], two)).toThrow('writes "E"');
+  });
+
+  it('checks a truncate as a pair: the length of one touch with the dropped elements of another is refused (S-P3-2)', () => {
+    const two: Touch[] = [{ op: 'truncate', path: '/a', max: 1, dropped: [{ n: 2 }, { n: 3 }] }, { op: 'truncate', path: '/a', max: 2, dropped: [{ n: 3 }] }];
+    expect(applyPatch({ a: [{ n: 1 }, { n: 2 }, { n: 3 }] }, [{ op: 'truncate', path: '/a', max: 1 }], two).value).toEqual({ a: [{ n: 1 }] });
+    expect(applyPatch({ a: [{ n: 1 }, { n: 2 }, { n: 3 }] }, [{ op: 'truncate', path: '/a', max: 2 }], two).value).toEqual({ a: [{ n: 1 }, { n: 2 }] });
+    expect(() => applyPatch({ a: [{ n: 1 }, { n: 3 }] }, [{ op: 'truncate', path: '/a', max: 1 }], two)).toThrow('truncate at /a drops [{"n":3}], which its gap does not declare'); // the elements of the max-2 touch
+    expect(() => applyPatch({ a: [{ n: 1 }, { n: 1 }, { n: 2 }, { n: 3 }] }, [{ op: 'truncate', path: '/a', max: 2 }], two)).toThrow('drops [{"n":2},{"n":3}]'); // the elements of the max-1 touch
   });
 
   it('merges declarations of the same op and path: a step is allowed when any one of them covers it', () => {

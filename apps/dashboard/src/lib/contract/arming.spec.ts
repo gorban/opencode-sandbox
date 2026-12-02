@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ARMING_DWELL_MS, Arming, type BoundView, type ClickEvent, type Decision, type InitiatingEvent, type KeyDownEvent } from './arming';
+import { ARMING_DWELL_MS, Arming, type BoundView, type ClickEvent, type Decision, type InitiatingEvent, type KeyDownEvent, type KeyUpEvent } from './arming';
 
 /** A controlled clock and one card. Every time here is in milliseconds of the same time base as `event.timeStamp`. */
 function card(visible = true) {
@@ -14,24 +14,28 @@ function card(visible = true) {
 
 const tierA = (revision = 1, digest = 'd1'): BoundView => ({ revision, digests: { digest } });
 const tierB = (revision = 1, content = 'c1', pin = 'p1', pin_state = 'normal'): BoundView => ({ revision, pin_state, digests: { content_digest: content, review_pin_v2_sha256: pin } });
-const key = (timeStamp: number, o: Partial<KeyDownEvent> = {}): KeyDownEvent => ({ isTrusted: true, timeStamp, code: 'Space', repeat: false, ...o });
+/** `KeyboardEvent.key` of a key by `code`, as a browser reports it. */
+const keyOf = (code: string): string => (code === 'Space' ? ' ' : code === 'NumpadEnter' ? 'Enter' : code);
+const key = (timeStamp: number, o: Partial<KeyDownEvent> = {}): KeyDownEvent => ({ isTrusted: true, timeStamp, code: 'Space', key: keyOf(o.code ?? 'Space'), repeat: false, ...o });
+const up = (code: string, isTrusted = true, o: Partial<KeyUpEvent> = {}): KeyUpEvent => ({ code, key: keyOf(code), isTrusted, ...o });
 const pointer = (timeStamp: number, o: Partial<InitiatingEvent> = {}): InitiatingEvent => ({ isTrusted: true, timeStamp, ...o });
 const click = (timeStamp: number, detail: number, o: Partial<ClickEvent> = {}): ClickEvent => ({ isTrusted: true, timeStamp, detail, ...o });
 /** A whole press of a key: `keydown`, then `keyup` (a Space click follows the `keyup`). */
 const tap = (arming: Arming, down: number, o: Partial<KeyDownEvent> = {}): void => {
   arming.keydown(key(down, o));
-  arming.keyup({ code: o.code ?? 'Space', isTrusted: true });
+  arming.keyup(up(o.code ?? 'Space', true));
 };
 const refused = (d: Decision): string => (d.allow ? 'allowed' : d.reason);
 
-/** An armed Tier A card: published and fresh, the dwell met, a pointer press after the change. */
+/** An armed Tier A card: published and fresh, the dwell met (armed from 1750), `down` a stamp just after arming, now 1770. */
 function armed(view: BoundView = tierA()) {
   const c = card();
   c.arming.publish(view, true);
-  c.advance(10);
+  const before = c.at() - 90; // before the change
+  c.advance(ARMING_DWELL_MS + 10);
   const down = c.at();
-  c.advance(ARMING_DWELL_MS);
-  return { ...c, down, view };
+  c.advance(10);
+  return { ...c, down, before, view };
 }
 /** One pointer press and release at the current time, after `pointerdown` at `down`. */
 const press = (a: ReturnType<typeof armed>, down = a.down) => {
@@ -57,7 +61,9 @@ describe('the dwell', () => {
     c.arming.pointerdown(pointer(c.at()));
     c.advance(1);
     expect(c.arming.state()).toMatchObject({ armed: true, dwell_ms: 750, remaining_ms: 0 });
-    c.arming.pointerdown(pointer(c.at() - 1));
+    c.arming.pointerdown(pointer(c.at() - 1)); // stamped just before arming: begun during the dwell
+    expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_arming');
+    c.arming.pointerdown(pointer(c.at()));
     expect(c.arming.activate(click(c.at(), 1))).toEqual({ allow: true });
   });
 
@@ -108,6 +114,228 @@ describe('the dwell', () => {
     expect(back.arming.state().dwell_ms).toBe(100);
     back.advance(-50);
     expect(back.arming.state().dwell_ms).toBe(100);
+    back.advance(50); // back at the reading it had: the 50 ms between were already counted
+    expect(back.arming.state().dwell_ms).toBe(100); // not 150
+    back.advance(10);
+    expect(back.arming.state().dwell_ms).toBe(110);
+  });
+
+  describe('a bad clock reading counts for nothing and never arms (S-P3-1)', () => {
+    /** A clock that reads `t`, except that the call numbered `bad` (counted from `from()`) reads `value`. */
+    function glitchy(value: number) {
+      let t = 1000;
+      let calls = 0;
+      let bad = -1;
+      const arming = new Arming(() => (calls++ === bad ? value : t), true);
+      return { arming, advance: (ms: number) => { t += ms; }, at: () => t, glitchOnCall: (n: number) => { calls = 0; bad = n; } };
+    }
+
+    for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      it(`one reading of ${value} during a click does not fabricate dwell or let it through`, () => {
+        const g = glitchy(value);
+        g.arming.publish(tierA(), true);
+        g.advance(100);
+        g.arming.pointerdown(pointer(g.at()));
+        g.glitchOnCall(1); // activate: the timestamp check reads the clock (call 0), then judge folds it (call 1)
+        expect(refused(g.arming.activate(click(g.at(), 1)))).toBe('dwell');
+        expect(g.arming.state().dwell_ms).toBe(100);
+        g.advance(ARMING_DWELL_MS - 100);
+        expect(g.arming.state().armed).toBe(true); // the real clock still gets there
+      });
+
+      it(`one reading of ${value} in a fold counts nothing and moves nothing`, () => {
+        const g = glitchy(value);
+        g.arming.publish(tierA(), true);
+        g.advance(300);
+        g.glitchOnCall(0);
+        expect(g.arming.state().dwell_ms).toBe(0); // the bad reading: nothing counted
+        expect(g.arming.state().dwell_ms).toBe(300); // the next good one counts all of it
+        g.glitchOnCall(0);
+        g.arming.setVisible(false);
+        g.advance(50);
+        g.arming.setVisible(true);
+        expect(g.arming.state().dwell_ms).toBe(300);
+      });
+    }
+
+    describe('a hidden or disarmed period read on bad readings at both ends is not counted as dwell', () => {
+      /** A published card with 10 ms of dwell counted, and a clock that can be made to read NaN. */
+      function tenMs() {
+        let t = 1000;
+        let bad = false;
+        const arming = new Arming(() => (bad ? Number.NaN : t), true);
+        arming.publish(tierA(), true);
+        t += 10;
+        expect(arming.state().dwell_ms).toBe(10);
+        return { arming, at: () => t, advance: (ms: number) => { t += ms; }, setBad: (b: boolean) => { bad = b; } };
+      }
+
+      it('hidden and shown again on bad readings, 10 s apart, then a good reading 1 ms later', () => {
+        const c = tenMs();
+        c.setBad(true);
+        c.arming.setVisible(false);
+        c.advance(10_000);
+        c.arming.setVisible(true);
+        c.setBad(false);
+        c.advance(1);
+        c.arming.pointerdown(pointer(c.at()));
+        expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('dwell');
+        expect(c.arming.state()).toMatchObject({ armed: false, dwell_ms: 10 }); // the gap counted nothing
+        c.advance(100);
+        expect(c.arming.state().dwell_ms).toBe(110); // and the dwell restarts from the good reading
+        c.advance(ARMING_DWELL_MS);
+        expect(c.arming.state().armed).toBe(true);
+      });
+
+      it('disarmed and restored by a publish of the same value on bad readings, then a good reading 1 ms later', () => {
+        const c = tenMs();
+        c.setBad(true);
+        c.arming.disarm();
+        c.advance(10_000);
+        c.arming.publish(tierA(), true);
+        c.setBad(false);
+        c.advance(1);
+        c.arming.pointerdown(pointer(c.at()));
+        expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('dwell');
+        expect(c.arming.state()).toMatchObject({ armed: false, dwell_ms: 10 });
+        c.advance(100);
+        expect(c.arming.state().dwell_ms).toBe(110);
+      });
+
+      it('a disarm read on a good reading, restored by a publish on a bad one 10 s later, does not count the disarmed gap', () => {
+        const c = tenMs();
+        c.arming.disarm(); // good reading: the 10 ms are counted, and nothing counts while disarmed
+        c.advance(10_000);
+        c.setBad(true);
+        c.arming.publish(tierA(), true); // restored on a bad reading
+        c.setBad(false);
+        c.advance(1);
+        c.arming.pointerdown(pointer(c.at()));
+        expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('dwell');
+        expect(c.arming.state().dwell_ms).toBe(10);
+      });
+
+      it('a single bad reading elsewhere still moves nothing: only a transition on a bad reading forgets the gap', () => {
+        const c = tenMs();
+        c.setBad(true);
+        expect(c.arming.state().dwell_ms).toBe(10); // a bad reading in a plain fold
+        c.setBad(false);
+        c.advance(5);
+        expect(c.arming.state().dwell_ms).toBe(15); // the time since the last good reading counts
+      });
+    });
+
+    it('a bad reading when the card is created does not stop the clock from counting later', () => {
+      let t = 1000;
+      let first = true;
+      const arming = new Arming(() => (first ? ((first = false), Number.NaN) : t), true);
+      arming.publish(tierA(), true);
+      t += ARMING_DWELL_MS;
+      expect(arming.state()).toMatchObject({ armed: true, dwell_ms: ARMING_DWELL_MS });
+    });
+
+    it('a clock that only ever reads NaN, or Infinity, never arms and refuses every click', () => {
+      for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const arming = new Arming(() => value, true);
+        arming.publish(tierA(), true);
+        arming.pointerdown(pointer(0));
+        expect(arming.state().armed, String(value)).toBe(false);
+        expect(arming.state().dwell_ms).toBe(0);
+        expect(refused(arming.activate(click(0, 1))), String(value)).not.toBe('allowed');
+        expect(refused(arming.activate(click(0, 0))), String(value)).not.toBe('allowed');
+      }
+    });
+
+    it('a change published on a bad reading is dated by the first good reading after it, and the card recovers with no new change', () => {
+      let t = 1000;
+      let bad = false;
+      const arming = new Arming(() => (bad ? Number.NaN : t), true);
+      arming.publish(tierA(1), true);
+      t += ARMING_DWELL_MS + 10;
+      expect(arming.state().armed).toBe(true);
+      bad = true;
+      arming.publish(tierA(2), true); // the change, on a bad reading
+      expect(arming.state()).toMatchObject({ armed: false, changed_at: null, dwell_ms: 0 });
+      t += 20;
+      expect(arming.state()).toMatchObject({ armed: false, changed_at: null }); // still bad: nothing is dated yet
+      bad = false;
+      expect(arming.state()).toMatchObject({ armed: false, changed_at: t, dwell_ms: 0 }); // dated by the first good reading
+      arming.pointerdown(pointer(t - 5)); // stamped before it
+      t += ARMING_DWELL_MS;
+      expect(refused(arming.activate(click(t, 1)))).toBe('initiator_before_change');
+      expect(arming.state().armed).toBe(true);
+      arming.pointerdown(pointer(t));
+      expect(arming.activate(click(t, 1))).toEqual({ allow: true });
+    });
+
+    it('a later change replaces a pending one, and the pending date is never taken twice', () => {
+      let t = 1000;
+      let bad = false;
+      const arming = new Arming(() => (bad ? Number.NaN : t), true);
+      arming.publish(tierA(1), true);
+      bad = true;
+      arming.publish(tierA(2), true);
+      bad = false;
+      t += 5;
+      arming.publish(tierA(3), true); // a good reading dates the pending change, then this change is dated by the same reading
+      expect(arming.state().changed_at).toBe(t);
+      t += 100;
+      expect(arming.state().changed_at).toBe(1005); // not moved by the later readings
+    });
+
+    it('a bad reading when the card is shown again leaves it not armed, and the next good reading dates it', () => {
+      const g = glitchy(Number.NaN);
+      g.arming.publish(tierA(), true);
+      g.advance(ARMING_DWELL_MS + 10);
+      g.arming.setVisible(false);
+      g.glitchOnCall(1); // setVisible(true): fold (call 0), mark reads the clock (call 1)
+      g.arming.setVisible(true);
+      g.glitchOnCall(0);
+      expect(g.arming.state().armed).toBe(false); // the dwell is met, but nothing dates the arming: it does not look enabled
+      g.advance(10);
+      const stamped = g.at() - 5; // before the first good reading, handled after it
+      g.arming.pointerdown(pointer(stamped));
+      expect(refused(g.arming.activate(click(g.at(), 1)))).toBe('initiator_before_arming');
+      expect(g.arming.state().armed).toBe(true); // that good reading dated the arming: no visibility change was needed
+      g.advance(10);
+      g.arming.pointerdown(pointer(g.at()));
+      expect(g.arming.activate(click(g.at(), 1))).toEqual({ allow: true });
+      g.arming.setVisible(false);
+      g.advance(10);
+      g.arming.setVisible(true);
+      g.arming.pointerdown(pointer(g.at()));
+      expect(g.arming.activate(click(g.at(), 1))).toEqual({ allow: true });
+    });
+
+    it('a card left undated by a bad reading is dated by the next good one, whichever call reads it', () => {
+      const g = glitchy(Number.NaN);
+      g.arming.publish(tierA(), true);
+      g.advance(ARMING_DWELL_MS);
+      g.arming.setVisible(false);
+      g.glitchOnCall(1);
+      g.arming.setVisible(true); // mark reads a bad clock
+      g.advance(30);
+      g.arming.pointerdown(pointer(g.at())); // the first good reading is this press's fold: armed from here
+      expect(g.arming.activate(click(g.at(), 1))).toEqual({ allow: true });
+    });
+
+    it('a change published on a bad reading, with the first good reading 5 s later, counts none of the gap as dwell', () => {
+      let t = 1000;
+      let bad = false;
+      const arming = new Arming(() => (bad ? Number.NaN : t), true);
+      arming.publish(tierA(1), true);
+      t += ARMING_DWELL_MS + 10;
+      expect(arming.state().armed).toBe(true);
+      bad = true;
+      arming.publish(tierA(2), true);
+      t += 5000;
+      bad = false;
+      expect(arming.state()).toMatchObject({ armed: false, dwell_ms: 0, changed_at: t }); // dated by the first good reading
+      t += 1;
+      arming.pointerdown(pointer(t)); // 1 ms after the dated change
+      expect(refused(arming.activate(click(t, 1)))).toBe('dwell');
+      expect(arming.state().dwell_ms).toBe(1);
+    });
   });
 
   it('needs the caller to say whether the card is visible: left out, it is hidden and counts nothing', () => {
@@ -164,7 +392,7 @@ describe('a trusted activation whose initiating event came after the change', ()
     expect(a.arming.activate(click(a.at(), 1))).toEqual({ allow: true }); // the pointerdown is still there for the real click
     a.arming.keydown(key(a.down));
     expect(refused(a.arming.activate(click(a.at(), 0, { isTrusted: false })))).toBe('untrusted');
-    a.arming.keyup({ code: 'Space', isTrusted: true });
+    a.arming.keyup(up('Space', true));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // and so is the keydown
   });
 
@@ -195,9 +423,9 @@ describe('a trusted activation whose initiating event came after the change', ()
     const a = armed();
     tap(a.arming, a.down);
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
-    a.arming.keydown({ isTrusted: true, timeStamp: a.down, code: 'Enter' }); // no `repeat` member at all
+    a.arming.keydown({ isTrusted: true, timeStamp: a.down, code: 'Enter', key: 'Enter' }); // no `repeat` member at all
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // Enter clicks on keydown, before the keyup
-    a.arming.keyup({ code: 'Enter', isTrusted: true });
+    a.arming.keyup(up('Enter', true));
     tap(a.arming, a.down, { code: 'NumpadEnter' });
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
   });
@@ -212,7 +440,7 @@ describe('a trusted activation whose initiating event came after the change', ()
     const a = armed();
     a.arming.pointerdown(pointer(a.down));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
-    a.arming.pointerdown(pointer(a.down - 500));
+    a.arming.pointerdown(pointer(a.before));
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_before_change');
     expect(refused(a.arming.activate(click(a.at(), 1)))).toBe('no_initiator'); // spent by the refused click, allowed or not
   });
@@ -224,7 +452,9 @@ describe('a trusted activation whose initiating event came after the change', ()
     c.advance(ARMING_DWELL_MS);
     c.arming.pointerdown(pointer(changed));
     expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_change');
-    c.arming.pointerdown(pointer(changed + 1));
+    c.arming.pointerdown(pointer(changed + 1)); // after the change, but during the dwell
+    expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_arming');
+    c.arming.pointerdown(pointer(c.at()));
     expect(c.arming.activate(click(c.at(), 1))).toEqual({ allow: true });
   });
 
@@ -245,7 +475,7 @@ describe('a trusted activation whose initiating event came after the change', ()
     a.arming.pointerdown(pointer(a.down));
     expect(a.arming.activate(click(a.at(), 1))).toEqual({ allow: true });
     expect(refused(a.arming.activate(click(a.at(), 1)))).toBe('no_initiator');
-    tap(a.arming, a.down - 100); // before the change
+    tap(a.arming, a.before); // before the change
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_before_change');
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // spent: nothing held, an assistive-technology click
   });
@@ -281,7 +511,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
   /** Release the Space and click, 750 ms later, trusted, as the browser does after the dwell. */
   const release = (c: ReturnType<typeof staleSpace>): Decision => {
     c.advance(ARMING_DWELL_MS);
-    c.arming.keyup({ code: 'Space', isTrusted: true });
+    c.arming.keyup(up('Space', true));
     return c.arming.activate(click(c.at(), 0));
   };
 
@@ -294,7 +524,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     expect(refused(c.arming.activate(click(c.at(), 0, { isTrusted: false })))).toBe('untrusted');
     c.advance(ARMING_DWELL_MS);
     expect(refused(c.arming.activate(click(c.at(), 0, { isTrusted: false })))).toBe('untrusted');
-    c.arming.keyup({ code: 'Space', isTrusted: true });
+    c.arming.keyup(up('Space', true));
     expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change');
   });
 
@@ -312,7 +542,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     c.advance(ARMING_DWELL_MS);
     c.arming.pointerdown(pointer(c.at()));
     expect(c.arming.activate(click(c.at(), 1))).toEqual({ allow: true }); // the pointer press is its own initiator
-    c.arming.keyup({ code: 'Space', isTrusted: true });
+    c.arming.keyup(up('Space', true));
     expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change');
   });
 
@@ -326,7 +556,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     const c = staleSpace();
     c.advance(10);
     c.arming.keydown(key(c.at(), { code: 'ShiftLeft' }));
-    c.arming.keyup({ code: 'ShiftLeft', isTrusted: true });
+    c.arming.keyup(up('ShiftLeft', true));
     c.arming.keydown(key(c.at(), { code: 'Tab' }));
     expect(refused(release(c))).toBe('initiator_before_change');
   });
@@ -342,10 +572,10 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     const a = armed();
     a.arming.keydown(key(a.down));
     a.arming.keydown(key(a.down + 1, { repeat: false }));
-    a.arming.keyup({ code: 'Space', isTrusted: true });
+    a.arming.keyup(up('Space', true));
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
     a.arming.keydown(key(a.down + 2, { repeat: true })); // a keydown that is a repeat from the start, with the first one unseen
-    a.arming.keyup({ code: 'Space', isTrusted: true });
+    a.arming.keyup(up('Space', true));
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
     tap(a.arming, a.down + 3);
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // a fresh press is fine again
@@ -361,12 +591,12 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
         if (enter) c.arming.keydown(key(c.at(), { code: 'Enter' }));
         expect(refused(c.arming.activate(click(c.at(), 0)))).toBe(stale); // the held Space is judged as well, and refuses
         if (enter) {
-          c.arming.keyup({ code: 'Enter', isTrusted: true });
+          c.arming.keyup(up('Enter', true));
           c.arming.keydown(key(c.at(), { code: 'Enter' }));
           expect(refused(c.arming.activate(click(c.at(), 0)))).toBe(stale); // and again for a second Enter
-          c.arming.keyup({ code: 'Enter', isTrusted: true });
+          c.arming.keyup(up('Enter', true));
         }
-        c.arming.keyup({ code: 'Space', isTrusted: true });
+        c.arming.keyup(up('Space', true));
         expect(refused(c.arming.activate(click(c.at(), 0)))).toBe(stale); // Space's own click: still the press from before the change
         expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true }); // spent: a later click is an assistive-technology click
       });
@@ -379,7 +609,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     expect(refused(c.arming.activate(click(c.at(), 0, { isTrusted: false })))).toBe('untrusted');
     c.arming.pointerdown(pointer(c.at()));
     expect(c.arming.activate(click(c.at(), 1))).toEqual({ allow: true });
-    c.arming.keyup({ code: 'Space', isTrusted: true });
+    c.arming.keyup(up('Space', true));
     expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change');
   });
 
@@ -396,8 +626,8 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     c.advance(ARMING_DWELL_MS);
     c.arming.keydown(key(c.at(), { code: 'Enter' })); // another key interleaved: the browser cancels Space's click
     expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change');
-    c.arming.keyup({ code: 'Enter', isTrusted: true });
-    c.arming.keyup({ code: 'Space', isTrusted: true }); // no click follows
+    c.arming.keyup(up('Enter', true));
+    c.arming.keyup(up('Space', true)); // no click follows
     expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change'); // the stale press is refused, not an assistive-technology click
     expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true });
   });
@@ -406,10 +636,10 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     const a = armed();
     a.arming.keydown(key(a.down, { code: 'Enter' }));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
-    a.arming.keyup({ code: 'Enter', isTrusted: false });
+    a.arming.keyup(up('Enter', false));
     a.arming.keydown(key(a.down + 1, { code: 'Enter', repeat: false })); // a platform that does not report repeat
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
-    a.arming.keyup({ code: 'Enter', isTrusted: true });
+    a.arming.keyup(up('Enter', true));
     a.arming.keydown(key(a.down + 2, { code: 'Enter' }));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
   });
@@ -418,7 +648,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     const a = armed();
     a.arming.keydown(key(a.down));
     a.arming.keydown(key(a.down + 1, { isTrusted: false }));
-    a.arming.keyup({ code: 'Space', isTrusted: true });
+    a.arming.keyup(up('Space', true));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
   });
 
@@ -449,7 +679,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
       it(`${code}: an auto-repeat keydown after the refocus is a repeat even when the browser reports repeat=false`, () => {
         const c = heldAcrossBlur();
         c.arming.keydown(key(c.at(), { code, repeat: false }));
-        if (code === 'Space') c.arming.keyup({ code, isTrusted: true });
+        if (code === 'Space') c.arming.keyup(up(code, true));
         expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_repeat');
       });
 
@@ -464,7 +694,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
 
       it(`${code}: a genuine re-press after the keyup (seen on window) is allowed`, () => {
         const c = heldAcrossBlur();
-        c.arming.keyup({ code, isTrusted: true });
+        c.arming.keyup(up(code, true));
         c.advance(1);
         tap(c.arming, c.at(), { code });
         expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true });
@@ -472,8 +702,8 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
 
       it(`${code}: an untrusted keyup does not end the key's hold, and a keyup for another key does not either`, () => {
         const c = heldAcrossBlur();
-        c.arming.keyup({ code, isTrusted: false });
-        c.arming.keyup({ code: code === 'Space' ? 'Enter' : 'Space', isTrusted: true });
+        c.arming.keyup(up(code, false));
+        c.arming.keyup(up(code === 'Space' ? 'Enter' : 'Space', true));
         c.advance(1);
         c.arming.keydown(key(c.at(), { code, repeat: false }));
         expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_repeat');
@@ -485,7 +715,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
       tap(a.arming, a.down, { code: 'Space' }); // down and up before the blur
       a.arming.keydown(key(a.down, { code: 'Enter' }));
       a.arming.blur(); // only Enter was down
-      a.arming.keyup({ code: 'Enter', isTrusted: true });
+      a.arming.keyup(up('Enter', true));
       a.advance(1);
       tap(a.arming, a.at(), { code: 'Space' });
       expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
@@ -514,14 +744,14 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
     a.arming.keydown(key(a.down + 1, { code: 'Enter', repeat: true }));
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
-    a.arming.keyup({ code: 'Enter', isTrusted: true });
+    a.arming.keyup(up('Enter', true));
     a.arming.keydown(key(a.down + 2, { code: 'Enter' }));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
     a.arming.publish(tierA(2), true); // changes while Enter is held
     a.advance(ARMING_DWELL_MS);
     a.arming.keydown(key(a.at(), { code: 'Enter', repeat: true }));
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
-    a.arming.keyup({ code: 'Enter', isTrusted: true });
+    a.arming.keyup(up('Enter', true));
     a.arming.keydown(key(a.at(), { code: 'Enter' }));
     a.advance(1);
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
@@ -543,7 +773,7 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     a.arming.keydown(key(a.down, { code: 'Enter' }));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
     expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
-    a.arming.keyup({ code: 'Enter', isTrusted: true });
+    a.arming.keyup(up('Enter', true));
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // released and spent: nothing held
   });
 
@@ -563,13 +793,13 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
 
   it('drops a released press that never clicked when the same key is pressed again, and a blur drops the pointer press', () => {
     const a = armed();
-    tap(a.arming, a.down - 100); // pressed and released before the change; no click
+    tap(a.arming, a.before); // pressed and released before the change; no click
     tap(a.arming, a.down);
     expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
     a.arming.pointerdown(pointer(a.down));
     a.arming.blur();
     expect(refused(a.arming.activate(click(a.at(), 1)))).toBe('no_initiator');
-    a.arming.keyup({ code: 'Space', isTrusted: true }); // a keyup for nothing held is ignored
+    a.arming.keyup(up('Space', true)); // a keyup for nothing held is ignored
   });
 
   it('settles the keys on a refused trusted detail 0 click too, so a released press is not judged twice', () => {
@@ -580,6 +810,374 @@ describe('a key held across a change (the walkthrough V1 case: Space pressed bef
     expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('dwell');
     c.advance(ARMING_DWELL_MS);
     expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true }); // spent: an assistive-technology click
+  });
+});
+
+describe('a press must begin while the view is armed (S-P3-1, a deviation from the DP-45 wording)', () => {
+  /** Revision 1 armed, then a change to revision 2; `at()` is the change time and the dwell ends 750 ms later. */
+  function justChanged() {
+    const c = card();
+    c.arming.publish(tierA(1), true);
+    c.advance(ARMING_DWELL_MS + 10);
+    c.arming.publish(tierA(2), true);
+    return { ...c, changed: c.at() };
+  }
+
+  it('refuses a pointer press that began 10 ms after the change when its click comes after the dwell', () => {
+    const c = justChanged();
+    c.advance(10);
+    c.arming.pointerdown(pointer(c.at()));
+    c.advance(ARMING_DWELL_MS - 10);
+    expect(c.arming.state().armed).toBe(true);
+    expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_arming');
+  });
+
+  it('refuses a Space press that began 10 ms after the change, released and clicked after the dwell', () => {
+    const c = justChanged();
+    c.advance(10);
+    c.arming.keydown(key(c.at()));
+    c.advance(ARMING_DWELL_MS);
+    c.arming.keyup(up('Space'));
+    expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_arming');
+  });
+
+  it('refuses a press that began at +100 ms the same way, and a click whose own timestamp is before arming', () => {
+    const c = justChanged();
+    c.advance(100);
+    c.arming.pointerdown(pointer(c.at()));
+    c.advance(ARMING_DWELL_MS);
+    expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_arming');
+    expect(refused(c.arming.activate(click(c.changed + ARMING_DWELL_MS - 1, 0)))).toBe('initiator_before_arming'); // handled late
+  });
+
+  it('judges a press by its own timeStamp, not by when it was handled: stamped in the dwell, handled after it (P3-1)', () => {
+    const c = justChanged();
+    c.advance(10);
+    const stamped = c.at();
+    c.advance(ARMING_DWELL_MS + 40); // the main thread was blocked: handled at +800
+    c.arming.pointerdown(pointer(stamped));
+    expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_arming');
+    c.arming.keydown(key(stamped));
+    c.arming.keyup(up('Space'));
+    expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_arming');
+  });
+
+  it('allows a press stamped exactly at the arming moment, handled later, but not one stamped a millisecond before', () => {
+    const c = justChanged();
+    c.advance(ARMING_DWELL_MS + 40);
+    const armedAt = c.changed + ARMING_DWELL_MS;
+    c.arming.pointerdown(pointer(armedAt - 1));
+    expect(refused(c.arming.activate(click(c.at(), 1)))).toBe('initiator_before_arming');
+    c.arming.pointerdown(pointer(armedAt));
+    expect(c.arming.activate(click(c.at(), 1))).toEqual({ allow: true });
+    tap(c.arming, armedAt);
+    expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true });
+  });
+
+  it('keeps the moment of arming through a redundant setVisible(true) and a publish of the same value', () => {
+    const c = justChanged();
+    c.advance(ARMING_DWELL_MS + 100);
+    const armedAt = c.changed + ARMING_DWELL_MS;
+    c.arming.setVisible(true);
+    c.advance(50);
+    expect(c.arming.publish(tierA(2), true)).toBe('same');
+    c.advance(50);
+    expect(refused(c.arming.activate(click(armedAt - 1, 0)))).toBe('initiator_before_arming');
+    expect(c.arming.activate(click(armedAt, 0))).toEqual({ allow: true });
+  });
+
+  it('allows a press that begins after the dwell, from the first millisecond of arming', () => {
+    const c = justChanged();
+    c.advance(ARMING_DWELL_MS);
+    c.arming.pointerdown(pointer(c.at()));
+    expect(c.arming.activate(click(c.at() + 0, 1))).toEqual({ allow: true });
+    tap(c.arming, c.at() + 0);
+    expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true });
+    expect(c.arming.activate(click(c.changed + ARMING_DWELL_MS, 0))).toEqual({ allow: true }); // its own timestamp at arming
+  });
+
+  it('dates the arming from the moment the dwell ran out, not from when anyone looked', () => {
+    const c = justChanged();
+    c.advance(5 * ARMING_DWELL_MS); // nobody asked in between
+    expect(refused(c.arming.activate(click(c.changed + ARMING_DWELL_MS - 1, 0)))).toBe('initiator_before_arming');
+    expect(c.arming.activate(click(c.changed + ARMING_DWELL_MS, 0))).toEqual({ allow: true });
+    expect(c.arming.activate(click(c.changed + 3 * ARMING_DWELL_MS, 0))).toEqual({ allow: true });
+  });
+
+  it('dates the arming after a hidden period by the visible time only', () => {
+    const c = justChanged();
+    c.advance(300);
+    c.arming.setVisible(false);
+    c.advance(700);
+    c.arming.setVisible(true); // 450 ms of dwell are left
+    c.advance(1000);
+    const armedAt = c.changed + 300 + 700 + 450;
+    expect(refused(c.arming.activate(click(armedAt - 1, 0)))).toBe('initiator_before_arming');
+    expect(c.arming.activate(click(armedAt, 0))).toEqual({ allow: true });
+  });
+
+  it('dates a restored arming from the fresh read, and a hidden or disarmed press is refused after it', () => {
+    const a = armed();
+    a.arming.disarm();
+    a.advance(50);
+    a.arming.pointerdown(pointer(a.at())); // noted while disarmed
+    a.arming.publish(a.view, true);
+    expect(refused(a.arming.activate(click(a.at(), 1)))).toBe('initiator_before_arming');
+    a.advance(10);
+    expect(refused(a.arming.activate(click(a.at() - 11, 0)))).toBe('initiator_before_arming'); // just before the fresh read
+    expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+  });
+
+  it('stops being armed while hidden and dates the re-arming from the moment the card shows again', () => {
+    const a = armed();
+    a.arming.setVisible(false);
+    a.advance(100);
+    const hiddenAt = a.at();
+    a.arming.setVisible(true);
+    expect(refused(a.arming.activate(click(hiddenAt - 50, 0)))).toBe('initiator_before_arming');
+    expect(a.arming.activate(click(hiddenAt, 0))).toEqual({ allow: true });
+  });
+
+  it('keeps a press that began while armed valid across a disarm and a fresh read of the same value', () => {
+    const a = armed();
+    a.arming.pointerdown(pointer(a.at())); // armed now
+    a.arming.disarm();
+    a.advance(100);
+    a.arming.publish(a.view, true);
+    expect(a.arming.activate(click(a.at(), 1))).toEqual({ allow: true });
+    tap(a.arming, a.at());
+    a.arming.disarm();
+    a.arming.publish(a.view, true);
+    expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+  });
+});
+
+describe('keys named by key when code names nothing (S-P3-2)', () => {
+  for (const code of ['', 'Unidentified']) {
+    for (const repeat of [true, false]) {
+      it(`an Enter with code ${JSON.stringify(code)} held across a change and auto-repeating (repeat=${repeat}) produces no allowed click`, () => {
+        const c = card();
+        c.arming.publish(tierA(1), true);
+        c.advance(ARMING_DWELL_MS + 10);
+        c.arming.keydown(key(c.at(), { code, key: 'Enter' }));
+        expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true }); // Enter clicks on keydown, at revision 1
+        c.advance(5);
+        c.arming.publish(tierA(2), true);
+        for (let i = 0; i < 3; i += 1) {
+          c.advance(ARMING_DWELL_MS);
+          c.arming.keydown(key(c.at(), { code, key: 'Enter', repeat }));
+          expect(refused(c.arming.activate(click(c.at(), 0))), `repeat ${i}`).toBe('initiator_repeat');
+        }
+        c.arming.keyup(up(code, true, { key: 'Enter' }));
+        c.advance(ARMING_DWELL_MS);
+        c.arming.keydown(key(c.at(), { code, key: 'Enter' })); // a fresh press, after the dwell
+        expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true });
+      });
+    }
+
+    it(`a Space with code ${JSON.stringify(code)} pressed before a change and released after it produces no command`, () => {
+      const c = card();
+      c.arming.publish(tierA(1), true);
+      c.advance(ARMING_DWELL_MS + 10);
+      c.arming.keydown(key(c.at(), { code, key: ' ' }));
+      c.advance(5);
+      c.arming.publish(tierA(2), true);
+      c.advance(ARMING_DWELL_MS);
+      c.arming.keyup(up(code, true, { key: ' ' }));
+      expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change');
+    });
+
+    it(`a key with code ${JSON.stringify(code)} that is not an activation key is ignored`, () => {
+      const c = card();
+      c.arming.publish(tierA(1), true);
+      c.advance(ARMING_DWELL_MS + 10);
+      c.arming.keydown(key(c.at(), { code, key: 'Shift' }));
+      c.advance(5);
+      c.arming.publish(tierA(2), true);
+      c.advance(ARMING_DWELL_MS);
+      expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true });
+    });
+  }
+
+  for (const code of ['', 'Unidentified']) {
+    it(`keeps two different keys apart when both have code ${JSON.stringify(code)}: a stale Space is not renamed by a fresh Enter`, () => {
+      const c = card();
+      c.arming.publish(tierA(1), true);
+      c.advance(ARMING_DWELL_MS + 10);
+      c.arming.keydown(key(c.at(), { code, key: ' ' }));
+      c.advance(5);
+      c.arming.publish(tierA(2), true);
+      c.advance(ARMING_DWELL_MS);
+      c.arming.keydown(key(c.at(), { code, key: 'Enter' }));
+      expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change'); // the Space, judged on its own first keydown
+    });
+  }
+
+  describe('a keyup whose code differs from its keydown ends the same press (P3-2)', () => {
+    type Id = { code: string; key: string };
+    const pairs: [string, Id, Id][] = [
+      ['Space, then no code', { code: 'Space', key: ' ' }, { code: '', key: ' ' }],
+      ['Space, then Unidentified', { code: 'Space', key: ' ' }, { code: 'Unidentified', key: ' ' }],
+      ['no code, then Space', { code: '', key: ' ' }, { code: 'Space', key: ' ' }],
+      ['Enter, then no code', { code: 'Enter', key: 'Enter' }, { code: '', key: 'Enter' }],
+      ['no code, then Enter', { code: '', key: 'Enter' }, { code: 'Enter', key: 'Enter' }],
+      ['NumpadEnter, then no code', { code: 'NumpadEnter', key: 'Enter' }, { code: '', key: 'Enter' }],
+      ['no code, then NumpadEnter', { code: '', key: 'Enter' }, { code: 'NumpadEnter', key: 'Enter' }]
+    ];
+    const onKeydown = (id: Id): boolean => id.key === 'Enter';
+
+    for (const [label, down, release] of pairs) {
+      it(`${label}: the press ends, and a fresh press after it is allowed`, () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, down));
+        if (onKeydown(down)) expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.arming.keyup(up(release.code, true, { key: release.key }));
+        if (!onKeydown(down)) expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.advance(1);
+        a.arming.keydown(key(a.at(), down)); // not a repeat of a press that never ended
+        if (!onKeydown(down)) a.arming.keyup(up(down.code, true, { key: down.key }));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      });
+
+      it(`${label}: a blur does not make the hold permanent`, () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, down));
+        a.arming.blur();
+        a.arming.keyup(up(release.code, true, { key: release.key })); // seen on window after the blur
+        a.advance(1);
+        a.arming.keydown(key(a.at(), down));
+        if (!onKeydown(down)) a.arming.keyup(up(down.code, true, { key: down.key }));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      });
+    }
+
+    describe('a keyup never ends a different named key (P3-1)', () => {
+      /** A held press (Enter clicks at once) of the given key, then `release` comes up, then the browser auto-repeats it with repeat=false. */
+      const heldThenKeyup = (down: Id, release: Id): Decision => {
+        const a = armed();
+        a.arming.keydown(key(a.down, down));
+        if (onKeydown(down)) expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.arming.keyup(up(release.code, true, { key: release.key }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), { ...down, repeat: false }));
+        return a.arming.activate(click(a.at(), 0));
+      };
+      const ENTER: Id = { code: 'Enter', key: 'Enter' };
+      const NUMPAD: Id = { code: 'NumpadEnter', key: 'Enter' };
+      const REMAPPED: Id = { code: 'KeyA', key: 'Enter' };
+
+      it('a NumpadEnter tap does not release a held Enter, and an Enter tap does not release a held NumpadEnter', () => {
+        expect(refused(heldThenKeyup(ENTER, NUMPAD))).toBe('initiator_repeat');
+        expect(refused(heldThenKeyup(NUMPAD, ENTER))).toBe('initiator_repeat');
+      });
+
+      it('a remapped key neither releases a held Enter or NumpadEnter, nor is released by them', () => {
+        expect(refused(heldThenKeyup(ENTER, REMAPPED))).toBe('initiator_repeat');
+        expect(refused(heldThenKeyup(NUMPAD, REMAPPED))).toBe('initiator_repeat');
+        expect(refused(heldThenKeyup(REMAPPED, ENTER))).toBe('initiator_repeat');
+        expect(refused(heldThenKeyup(REMAPPED, NUMPAD))).toBe('initiator_repeat');
+      });
+
+      it('a second device sending a code-less Enter keyup cannot release a press tracked by its own code, only a press tracked by key', () => {
+        expect(refused(heldThenKeyup(REMAPPED, { code: '', key: 'Enter' }))).toBe('initiator_repeat');
+        expect(heldThenKeyup({ code: '', key: 'Enter' }, { code: '', key: 'Enter' })).toEqual({ allow: true }); // the mismatch-free case: the same press ends
+      });
+
+      it('a Space keyup that names another key does not release a held Space', () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, { code: 'Space', key: ' ' }));
+        a.arming.keyup(up('KeyB', true, { key: ' ' }));
+        a.arming.keydown(key(a.at(), { code: 'Space', key: ' ', repeat: false }));
+        a.arming.keyup(up('Space', true, { key: ' ' }));
+        expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
+      });
+
+      it('after a blur, a named keyup for another key leaves a physical key remembered as down, and ends one tracked by key', () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, ENTER));
+        a.arming.keydown(key(a.down, { code: '', key: ' ' }));
+        a.arming.blur();
+        a.arming.keyup(up('NumpadEnter', true, { key: 'Enter' }));
+        a.arming.keyup(up('KeyB', true, { key: ' ' }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), { ...ENTER, repeat: false }));
+        expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat'); // the physical Enter is still down
+        a.arming.keyup(up('Enter', true, { key: 'Enter' }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), { code: '', key: ' ' })); // the code-less Space press ended with the keyup that named its key
+        a.arming.keyup(up('', true, { key: ' ' }));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      });
+
+      it('after a blur that dropped a clicked press tracked by key, a keyup that names another key still clears the memory of it', () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, { code: '', key: 'Enter' }));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // clicked: blur drops the press and remembers the key as down
+        a.arming.blur();
+        a.arming.keyup(up('NumpadEnter', true, { key: 'Enter' })); // seen on window: it ends the code-less press
+        a.advance(1);
+        a.arming.keydown(key(a.at(), { code: '', key: 'Enter' }));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.arming.keyup(up('', true, { key: 'Enter' }));
+        a.arming.blur(); // a physical Enter that clicked, dropped by blur, is not cleared by another named key
+        a.arming.keydown(key(a.at(), ENTER));
+        a.arming.keyup(up('Enter', true, { key: 'Enter' }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), ENTER));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.arming.blur();
+        a.arming.keyup(up('NumpadEnter', true, { key: 'Enter' }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), { ...ENTER, repeat: false }));
+        expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
+      });
+
+      it('a keyup that names a key ends the press tracked by key, so a mismatch still recovers', () => {
+        for (const release of [NUMPAD, ENTER, REMAPPED]) {
+          expect(heldThenKeyup({ code: '', key: 'Enter' }, release), JSON.stringify(release)).toEqual({ allow: true });
+        }
+      });
+    });
+
+    it('still refuses a stale press whose keyup names it differently', () => {
+      const c = card();
+      c.arming.publish(tierA(1), true);
+      c.advance(ARMING_DWELL_MS + 10);
+      c.arming.keydown(key(c.at(), { code: 'Space', key: ' ' }));
+      c.advance(5);
+      c.arming.publish(tierA(2), true);
+      c.advance(ARMING_DWELL_MS + 1);
+      c.arming.keyup(up('', true, { key: ' ' }));
+      expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change');
+    });
+
+    it('ends only the press that the keyup names: a Space keyup leaves a held Enter, and a key that is neither is ignored', () => {
+      const a = armed();
+      a.arming.keydown(key(a.down, { code: 'Enter', key: 'Enter' }));
+      expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      a.arming.keyup(up('', true, { key: ' ' }));
+      a.arming.keyup(up('KeyQ', true, { key: 'q' }));
+      a.arming.keyup(up('', true, { key: 'constructor' }));
+      a.arming.keydown(key(a.at(), { code: 'Enter', key: 'Enter', repeat: false }));
+      expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat'); // Enter is still held
+    });
+  });
+
+  it('recognises Enter by key whatever the code says, and a click on its keydown clicks once', () => {
+    const a = armed();
+    a.arming.keydown(key(a.at(), { code: 'KeyA', key: 'Enter' })); // a remapped key
+    expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+    expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
+    a.arming.keyup(up('KeyA', true, { key: 'Enter' }));
+  });
+
+  it('tracks a press under its code when there is one: the key of a keyup does not rename it', () => {
+    const a = armed();
+    a.arming.keydown(key(a.at(), { code: 'Enter', key: 'Enter' }));
+    expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+    a.arming.keyup(up('Enter', true, { key: 'Other' })); // same code: the press ends
+    a.arming.keydown(key(a.at(), { code: 'Enter', key: 'Enter' }));
+    expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
   });
 });
 
@@ -632,7 +1230,7 @@ describe('a change needs the re-arm', () => {
       expect(a.arming.state()).toMatchObject({ armed: false, fresh: true, dwell_ms: 0, remaining_ms: ARMING_DWELL_MS });
       a.advance(ARMING_DWELL_MS);
       expect(refused(a.arming.activate(click(a.at(), 1)))).toBe('initiator_before_change');
-      expect(press(a, a.at() - 1)).toEqual({ allow: true });
+      expect(press(a, a.at())).toEqual({ allow: true });
     });
 
     it(`keeps a disarmed view disarmed after a fresh read, until the re-arm: ${name}`, () => {
@@ -643,7 +1241,7 @@ describe('a change needs the re-arm', () => {
       a.advance(ARMING_DWELL_MS - 1);
       expect(refused(press(a, a.at()))).toBe('dwell');
       a.advance(1);
-      expect(press(a, a.at() - 1)).toEqual({ allow: true });
+      expect(press(a, a.at())).toEqual({ allow: true });
     });
   }
 
@@ -669,10 +1267,10 @@ describe('disarm and the restore without a new activation', () => {
   for (const cause of ['a stream.reset', 'a link bump', 'an invalidate that concerns the view']) {
     it(`disarms on ${cause}, and a fresh read with the same revision and digests restores arming with the dwell kept`, () => {
       const a = armed();
-      const down = a.down;
+      a.arming.keydown(key(a.down)); // a Space press that began while armed
       a.arming.disarm();
       expect(a.arming.state()).toMatchObject({ armed: false, fresh: false });
-      a.arming.pointerdown(pointer(down));
+      a.arming.pointerdown(pointer(a.at()));
       expect(refused(a.arming.activate(click(a.at(), 1)))).toBe('disarmed');
       a.advance(60_000);
       expect(a.arming.state().armed).toBe(false);
@@ -680,8 +1278,9 @@ describe('disarm and the restore without a new activation', () => {
       expect(a.arming.state().armed).toBe(false);
       expect(a.arming.publish({ ...a.view, digests: { ...a.view.digests } }, true)).toBe('same');
       expect(a.arming.state()).toMatchObject({ armed: true, fresh: true, dwell_ms: ARMING_DWELL_MS });
-      // no new activation: a pointerdown from before the disarm still serves, and the dwell is not asked for again
-      expect(press(a, down)).toEqual({ allow: true });
+      // no new activation: the press from before the disarm still serves, and the dwell is not asked for again
+      a.arming.keyup(up('Space'));
+      expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
     });
   }
 

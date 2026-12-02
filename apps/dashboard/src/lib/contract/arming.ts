@@ -35,6 +35,24 @@
 // `pointerdown` is an assistive-technology click whose own `timeStamp` is the initiating event. A `pointerdown`
 // serves the next click that uses it, allowed or refused, so a stale one cannot refuse assistive-technology
 // clicks for good.
+// Armed before it begins (a DEVIATION from the DP-45 wording, for the DP-45 owners to confirm). DP-45 asks only
+// that the initiating event came after the change. Here the press must also have begun while the view was armed
+// (fresh, visible, the dwell met), judged on the event's own `timeStamp` at or after the moment of arming, not
+// on when it was handled: a `keydown` or `pointerdown` stamped during the dwell is refused when its click arrives
+// after it, even if a blocked main thread handled it after the dwell, so a press started 10 ms after a change, aimed at the old content, cannot fire when the dwell
+// ends; the operator starts a new press. An assistive-technology click is judged on its own `timeStamp`, which
+// must be at or after the moment the view became armed. A press that began while armed stays valid across a
+// disarm and a fresh read of the same value (restore without a new activation).
+// Keys are known by `code`, and by `key` where `code` is empty or `Unidentified`; `key` `Enter` or ` ` marks an
+// activation key whatever its `code`. A `keyup` ends its own `code`, and the presses tracked by `key` (their
+// `keydown` had no `code`) that its `key` stands for; it never ends a different named key, so a NumpadEnter tap or a
+// remapped key does not release a held Enter. A `keyup` with no `code` can only be matched by its `key` and ends
+// every press that `key` stands for; that is how a mismatch recovers, and the accepted residual is a second device
+// sending code-less Enter keyups while a physical Enter is held on a platform that sets no `repeat`. A change
+// published on a bad clock reading is dated by the first good reading after it, and until then, or while the
+// arming moment is undated, `state().armed` is false. A known residual of the assistive-technology path, by the spec: repeating
+// `detail === 0` clicks with no key event at all (a script-free assistive technology that clicks in a loop) are
+// allowed from the moment the view is armed, each on its own `timeStamp` at or after arming.
 // Time base. Every `timeStamp` is in the clock's base, and one that is ahead of `now()` (or not a number) is
 // refused, so a caller on the wrong base (epoch milliseconds against `performance.now()`) cannot be early.
 // A change is a different revision, `pin_state` or covering digest (for Tier B, any one of `content_digest`
@@ -65,10 +83,17 @@ export interface InitiatingEvent {
   readonly timeStamp: number;
 }
 
-/** The part of a `keydown` that the rule reads. */
-export interface KeyDownEvent extends InitiatingEvent {
-  /** `KeyboardEvent.code`: the physical key, which identifies one press from `keydown` to `keyup`. */
+/** The part of a `keyup` that the rule reads. */
+export interface KeyUpEvent {
+  readonly isTrusted: boolean;
+  /** `KeyboardEvent.code`: the physical key, which identifies one press from `keydown` to `keyup`. It can be empty or `Unidentified`. */
   readonly code: string;
+  /** `KeyboardEvent.key`: names the press when `code` does not (`Enter`, ` `). */
+  readonly key: string;
+}
+
+/** The part of a `keydown` that the rule reads. */
+export interface KeyDownEvent extends InitiatingEvent, Omit<KeyUpEvent, 'isTrusted'> {
   readonly repeat?: boolean | undefined;
 }
 
@@ -90,6 +115,7 @@ export type RefusalReason =
   | 'no_initiator' // a pointer click with no `pointerdown`
   | 'initiator_untrusted'
   | 'initiator_hidden' // the initiating event came while the card was hidden
+  | 'initiator_before_arming' // began while the view was not armed (the dwell was still running, or it was hidden or disarmed)
   | 'initiator_before_change' // not strictly after the change
   | 'initiator_repeat'; // a held key
 
@@ -107,7 +133,7 @@ export interface ArmingState {
   readonly dwell_ms: number;
   /** Milliseconds of visible, fresh time still needed; 0 when the dwell is met. */
   readonly remaining_ms: number;
-  /** The clock time of the last change, or null before the first publish. */
+  /** The clock time of the last change, or null before the first publish or while a bad clock reading leaves it undated. */
   readonly changed_at: number | null;
 }
 
@@ -118,11 +144,17 @@ interface Initiator {
   readonly visible: boolean;
   /** The `timeStamp` was ahead of the clock (or not a number) when noted. */
   readonly ahead: boolean;
+  /** The event's own `timeStamp` is at or after the moment the view became armed, and the view was still armed when it was noted. */
+  readonly armed: boolean;
 }
 
 /** One press of an activation key, from its first `keydown`. */
 interface KeyPress {
   readonly first: Initiator;
+  /** Enter clicks on `keydown`; Space clicks after its `keyup`. */
+  readonly clicksOnKeydown: boolean;
+  /** Tracked under the press its `key` names, because its `keydown` `code` was empty or `Unidentified`. */
+  readonly byKey: boolean;
   /** A second `keydown` came before the `keyup` (auto-repeat, whatever `repeat` said), or the first one said `repeat`. */
   repeated: boolean;
   /** A trusted `detail === 0` click was already judged for this press (Enter clicks on `keydown`). */
@@ -131,10 +163,20 @@ interface KeyPress {
   released: boolean;
 }
 
-/** The keys whose press clicks a button. Any other key (Shift, Tab, an arrow) is not an activation and is ignored. */
-const ACTIVATION_KEYS: ReadonlySet<string> = new Set(['Enter', 'NumpadEnter', 'Space']);
+/** The keys (by `code`) whose press clicks a button. Any other key (Shift, Tab, an arrow) is not an activation and is ignored. */
+const ACTIVATION_CODES: ReadonlySet<string> = new Set(['Enter', 'NumpadEnter', 'Space']);
 /** The activation keys that click on `keydown`; `Space` clicks on `keyup`. */
 const CLICKS_ON_KEYDOWN: ReadonlySet<string> = new Set(['Enter', 'NumpadEnter']);
+
+/** A `code` that names no key, as some keyboards, remote desktops and input methods send it. */
+const unnamed = (code: string): boolean => code === '' || code === 'Unidentified';
+/** The press ids that an activation `key` can stand for: ` ` is the `Space` press, `Enter` is `Enter` or `NumpadEnter`. */
+const KEY_IDS: ReadonlyMap<string, readonly string[]> = new Map([[' ', ['Space']], ['Enter', ['Enter', 'NumpadEnter']]]);
+/** What a press is tracked under: its `code`, or the press its `key` names (`Space`, `Enter`) when `code` names nothing. */
+const pressId = (event: { readonly code: string; readonly key: string }): string => (unnamed(event.code) ? KEY_IDS.get(event.key)![0]! : event.code);
+/** An activation key by `code`, or by `key` whatever its `code` says. */
+const isActivation = (event: { readonly code: string; readonly key: string }): boolean => ACTIVATION_CODES.has(event.code) || event.key === 'Enter' || event.key === ' ';
+const clicksOnKeydown = (event: { readonly code: string; readonly key: string }): boolean => CLICKS_ON_KEYDOWN.has(event.code) || event.key === 'Enter';
 
 const sameDigests = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>): boolean => {
   const keys = Object.keys(a);
@@ -152,9 +194,13 @@ export class Arming {
   private changedAt = Number.NEGATIVE_INFINITY;
   private dwell = 0;
   private since: number;
+  /** The clock time at which the view last became armed, or Infinity while it is not armed. */
+  private armedSince = Number.POSITIVE_INFINITY;
   private readonly keys = new Map<string, KeyPress>();
   /** Keys that were down when the control lost focus and whose trusted `keyup` has not been seen since. */
-  private readonly blurred = new Set<string>();
+  private readonly blurred = new Map<string, boolean>(); // press id -> tracked by `key`
+  /** A change was published on a bad clock reading: its time is the first good reading after it. */
+  private changePending = false;
   private pointer: Initiator | undefined;
 
   /** `visible` is required: a card is hidden until the caller says it is visible. Anything but `true` is hidden. */
@@ -164,11 +210,53 @@ export class Arming {
     this.since = now();
   }
 
-  /** Fold the time since the last transition into the dwell, if the view was counting. */
-  private fold(): void {
+  /**
+   * Fold the time since the last transition into the dwell, if the view was counting. A clock reading that is not a
+   * finite number counts for nothing and moves nothing, and a reading behind the last one adds nothing and leaves
+   * `since` where it was, so a clock that steps back and forward again cannot count the same time twice. Returns false
+   * when the reading was bad.
+   */
+  private fold(): boolean {
     const at = this.now();
-    if (this.counting()) this.dwell = Math.min(ARMING_DWELL_MS, this.dwell + Math.max(0, at - this.since));
-    this.since = at;
+    if (!Number.isFinite(at)) return false;
+    if (this.changePending) {
+      // the first good reading after a change that was published on a bad one dates it, and nothing before it is counted:
+      // the change happened somewhere in the gap, and the dwell is time seen after it
+      this.changedAt = at;
+      this.changePending = false;
+      this.since = at;
+      return true;
+    }
+    const elapsed = at - this.since; // NaN when `since` was a bad reading: nothing is counted until a good one
+    if (this.counting() && elapsed > 0) {
+      const before = this.dwell;
+      this.dwell = Math.min(ARMING_DWELL_MS, before + elapsed);
+      if (before < ARMING_DWELL_MS && this.dwell >= ARMING_DWELL_MS) this.armedSince = this.since + (ARMING_DWELL_MS - before);
+    }
+    if (!(at <= this.since)) this.since = at;
+    this.mark(at); // a card left undated by a bad reading is dated by the next good one
+    return true;
+  }
+
+  /**
+   * `fold` at a transition (visibility, disarm, publish). A bad reading here leaves the moment of the transition
+   * unknown, so `since` becomes unknown too and the next good reading counts nothing for the gap: a hidden or
+   * disarmed period whose start and end were both read on bad readings is not counted as dwell.
+   */
+  private transition(): void {
+    if (!this.fold()) this.since = Number.NaN;
+  }
+
+  /**
+   * After a change of freshness, visibility or the dwell, and after every good reading: the view is armed from now,
+   * or from the moment the dwell ran out, or not at all.
+   */
+  private mark(at: number = this.now()): void {
+    if (!(this.counting() && this.dwell >= ARMING_DWELL_MS)) {
+      this.armedSince = Number.POSITIVE_INFINITY;
+    } else if (this.armedSince === Number.POSITIVE_INFINITY && Number.isFinite(at)) {
+      this.armedSince = at; // a bad reading leaves it not armed, and the next good reading dates it
+    }
   }
 
   private counting(): boolean {
@@ -177,14 +265,16 @@ export class Arming {
 
   /** Page Visibility or the card's IntersectionObserver: whether the open card is visible now. */
   setVisible(visible: boolean): void {
-    this.fold();
+    this.transition();
     this.visible = visible;
+    this.mark();
   }
 
   /** A reset, link bump or an invalidate that concerns the view: disarmed until a fresh read is published. */
   disarm(): void {
-    this.fold();
+    this.transition();
     this.fresh = false;
+    this.mark();
   }
 
   /**
@@ -195,41 +285,60 @@ export class Arming {
    * before a change and released after it produces no command.
    */
   publish(view: BoundView, fresh: boolean): Publication {
-    this.fold();
+    this.transition();
     const kind: Publication = this.shown === undefined ? 'first' : sameView(this.shown, view) ? 'same' : 'changed';
     if (kind === 'same') {
       this.fresh ||= fresh;
     } else {
       this.shown = { revision: view.revision, pin_state: view.pin_state, digests: { ...view.digests } };
       this.fresh = fresh;
-      this.changedAt = this.now();
+      const at = this.now();
+      this.changedAt = Number.isFinite(at) ? at : Number.POSITIVE_INFINITY; // a bad reading refuses every press until a good one
+      this.changePending = !Number.isFinite(at); // and then the change is dated by that first good reading
       this.dwell = 0;
     }
+    this.mark();
     return kind;
   }
 
   private initiatorOf(event: InitiatingEvent): Initiator {
-    return { isTrusted: event.isTrusted, timeStamp: event.timeStamp, visible: this.visible, ahead: !(event.timeStamp <= this.now()) };
+    this.fold();
+    return { isTrusted: event.isTrusted, timeStamp: event.timeStamp, visible: this.visible, ahead: !(event.timeStamp <= this.now()), armed: this.armedSince !== Number.POSITIVE_INFINITY && event.timeStamp >= this.armedSince };
   }
 
   /** A `keydown` on the control. Only a trusted activation key counts; a second `keydown` before its `keyup` is a repeat. */
   keydown(event: KeyDownEvent): void {
-    if (!event.isTrusted || !ACTIVATION_KEYS.has(event.code)) return;
-    const held = this.keys.get(event.code);
+    if (!event.isTrusted || !isActivation(event)) return;
+    const id = pressId(event);
+    const held = this.keys.get(id);
     // a key that was down at a blur and has not been seen to come up is still down: this keydown is an auto-repeat
-    const stillDown = this.blurred.has(event.code);
+    const stillDown = this.blurred.has(id);
     if (held !== undefined && !held.released) {
       held.repeated = true;
       return;
     }
-    this.keys.set(event.code, { first: this.initiatorOf(event), repeated: event.repeat === true || stillDown, clicked: false, released: false });
+    this.keys.set(id, { first: this.initiatorOf(event), clicksOnKeydown: clicksOnKeydown(event), byKey: unnamed(event.code), repeated: event.repeat === true || stillDown, clicked: false, released: false });
   }
 
   /** A trusted `keyup` on the control. A press that already clicked ends here; any other waits for the click that follows it. */
-  keyup(event: { readonly code: string; readonly isTrusted: boolean }): void {
+  keyup(event: KeyUpEvent): void {
     if (!event.isTrusted) return;
-    this.blurred.delete(event.code);
-    this.release(event.code);
+    for (const id of this.releasedBy(event)) {
+      this.blurred.delete(id);
+      this.release(id);
+    }
+  }
+
+  /**
+   * The press ids that a `keyup` ends. A keyup that names a key ends that key, and the presses tracked by `key`
+   * (their `keydown` had no `code`) that its `key` stands for, so a mismatch recovers; it never ends a different
+   * named key, so a NumpadEnter tap or a remapped key does not release a held Enter. A keyup that names no key can
+   * only be matched by its `key`, and ends every press that `key` stands for.
+   */
+  private releasedBy(event: { readonly code: string; readonly key: string }): string[] {
+    const stands = KEY_IDS.get(event.key) ?? [];
+    if (unnamed(event.code)) return [...stands];
+    return [event.code, ...stands.filter((id) => this.keys.get(id)?.byKey === true || this.blurred.get(id) === true)];
   }
 
   private release(code: string): void {
@@ -252,7 +361,7 @@ export class Arming {
    * press; a genuine re-press costs one refusal if no `keyup` was seen in between. A pointer press is dropped.
    */
   blur(): void {
-    for (const [code, press] of this.keys) if (!press.released) this.blurred.add(code);
+    for (const [code, press] of this.keys) if (!press.released) this.blurred.set(code, press.byKey);
     for (const code of [...this.keys.keys()]) this.release(code);
     this.pointer = undefined;
   }
@@ -260,7 +369,9 @@ export class Arming {
   state(): ArmingState {
     this.fold();
     const remaining = ARMING_DWELL_MS - this.dwell;
-    return { armed: this.fresh && this.visible && remaining <= 0, fresh: this.fresh, dwell_ms: this.dwell, remaining_ms: Math.max(0, remaining), changed_at: this.shown === undefined ? null : this.changedAt };
+    // a card stranded by a bad clock reading (no change time, no arming moment) never looks enabled
+    const dated = Number.isFinite(this.changedAt) && Number.isFinite(this.armedSince);
+    return { armed: this.fresh && this.visible && remaining <= 0 && dated, fresh: this.fresh, dwell_ms: this.dwell, remaining_ms: Math.max(0, remaining), changed_at: Number.isFinite(this.changedAt) ? this.changedAt : null };
   }
 
   /**
@@ -284,7 +395,7 @@ export class Arming {
     const state = this.state();
     if (!state.fresh) return { allow: false, reason: 'disarmed' };
     if (!this.visible) return { allow: false, reason: 'hidden' };
-    if (state.remaining_ms > 0) return { allow: false, reason: 'dwell' };
+    if (!(state.remaining_ms <= 0)) return { allow: false, reason: 'dwell' };
     const presses = this.pressesOf(click);
     if (presses.length === 0) return { allow: false, reason: 'no_initiator' };
     for (const press of presses) {
@@ -302,7 +413,7 @@ export class Arming {
   private pressesOf(click: ClickEvent): { initiator: Initiator; key: KeyPress | undefined }[] {
     if (click.detail !== 0) return this.pointer === undefined ? [] : [{ initiator: this.pointer, key: undefined }];
     if (this.keys.size > 0) return [...this.keys.values()].map((key) => ({ initiator: key.first, key }));
-    const own: Initiator = { isTrusted: true, timeStamp: click.timeStamp, visible: this.visible, ahead: false };
+    const own: Initiator = { isTrusted: true, timeStamp: click.timeStamp, visible: this.visible, ahead: false, armed: click.timeStamp >= this.armedSince };
     return [{ initiator: this.pointer ?? own, key: undefined }];
   }
 
@@ -311,7 +422,8 @@ export class Arming {
     if (initiator.ahead) return 'bad_timestamp';
     if (!initiator.visible) return 'initiator_hidden';
     if (key !== undefined && (key.repeated || key.clicked)) return 'initiator_repeat';
-    if (initiator.timeStamp <= this.changedAt) return 'initiator_before_change';
+    if (!(initiator.timeStamp > this.changedAt)) return 'initiator_before_change';
+    if (!initiator.armed) return 'initiator_before_arming';
     return undefined;
   }
 
@@ -323,7 +435,7 @@ export class Arming {
   private settleKeys(): void {
     for (const [code, key] of [...this.keys]) {
       if (key.released) this.keys.delete(code);
-      else if (CLICKS_ON_KEYDOWN.has(code)) key.clicked = true;
+      else if (key.clicksOnKeydown) key.clicked = true;
     }
   }
 }
