@@ -512,6 +512,8 @@ are implemented, with their tests, on `sonar-ci-coverage`.
       `.git`, and the probe tests build their own repositories.
       - Most of the change is new tests: `tests/test_oc_workflow_module_edges.py` for the
         smaller modules, and new classes in the existing suites, which reuse their fixtures.
+      - The six Wave 2A supervision modules that PRD N brought in are included. Their four
+        suites joined the package's measured suites.
       - One real fix: a kernel boot id that is not ASCII now maps to `BOOT_ID_UNAVAILABLE`
         instead of escaping as `UnicodeDecodeError`.
       - Checks that an earlier step already guarantees were removed, or became asserts that keep
