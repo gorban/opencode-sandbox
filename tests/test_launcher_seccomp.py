@@ -279,11 +279,11 @@ class RunningAgentReuseTests(unittest.TestCase):
 
     CURRENT = "seccomp-0123456789abcdef0123456789abcdef-core0"
 
-    def run_check(self, label):
+    def run_check(self, label, provider=""):
         source = LAUNCHER.read_text()
         match = re.search(r"^running_agent_current\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
         script = f"""set -euo pipefail
-pm() {{ printf '%s\\n' "$FAKE_LABEL"; }}
+pm() {{ printf '%s|%s\\n' "$FAKE_LABEL" "$FAKE_PROVIDER"; }}
 ensure_seccomp() {{ SECCOMP=/stub.json HARDENING={self.CURRENT}; }}
 die() {{ echo "$*" >&2; exit 2; }}
 ILABEL=default AGENT=oc-agent INST=
@@ -292,12 +292,21 @@ running_agent_current
 echo reused
 """
         return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
-                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label})
+                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label, "FAKE_PROVIDER": provider})
+
+    def test_a_managed_provider_agent_is_reused_as_before(self):
+        # The provider broker starts these without a hardening label; -x and relaunch still reach them.
+        for label in ("", "<no value>"):
+            with self.subTest(label=label):
+                result = self.run_check(label, provider="openai")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "reused")
 
     def test_an_agent_from_another_profile_or_before_the_label_is_refused(self):
-        for label in ("", "<no value>", "seccomp-ffffffffffffffffffffffffffffffff-core0"):
-            with self.subTest(label=label):
-                result = self.run_check(label)
+        for label, provider in (("", ""), ("<no value>", "<no value>"),
+                                ("seccomp-ffffffffffffffffffffffffffffffff-core0", "")):
+            with self.subTest(label=label, provider=provider):
+                result = self.run_check(label, provider)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("another seccomp profile or core limit; exit it", result.stderr)
                 self.assertNotIn("reused", result.stdout)

@@ -590,10 +590,15 @@ ensure_seccomp() {
 }
 
 running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
-  local label
+  local labels label provider
   ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
-  label=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}' "$AGENT" 2>/dev/null) \
-    || die "could not inspect the running agent in instance '$ILABEL'"
+  labels=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}|{{index .Config.Labels "oc.provider"}}' \
+    "$AGENT" 2>/dev/null) || die "could not inspect the running agent in instance '$ILABEL'"
+  [[ $labels == *'|'* && $labels != *$'\n'* ]] || die "could not inspect the running agent in instance '$ILABEL'"
+  label=${labels%%|*} provider=${labels#*|}
+  # A managed provider session's agent is started by the provider broker and carries no hardening
+  # label; it is reused as before.
+  [[ -n $provider && $provider != '<no value>' ]] && return 0
   [[ $label == "$HARDENING" ]] \
     || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
 }
