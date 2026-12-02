@@ -7,6 +7,7 @@ driven over loopback and scratch Unix sockets.
 
 from array import array
 from contextlib import contextmanager, suppress
+import fcntl
 import hashlib
 import json
 import os
@@ -60,13 +61,25 @@ def _lifeline(test):
     read_fd, write_fd = os.pipe()
     test.addCleanup(os.close, read_fd)
     lifeline = canary_runtime.PipeLifeline(read_fd)
+    open_ends = [write_fd]
 
     def cut():
-        with suppress(OSError):
-            os.close(write_fd)
+        # Close the write end once. A second close could hit an unrelated descriptor that reused the number.
+        while open_ends:
+            os.close(open_ends.pop())
 
     test.addCleanup(cut)
     return lifeline, cut
+
+
+CREATE_FLAGS = frozenset({
+    '--rm', '--pull=never', '--http-proxy=false', '--user=0:0', '--cap-drop=all',
+    '--security-opt=no-new-privileges', '--read-only', '--read-only-tmpfs=false', '--image-volume=ignore',
+    '--log-driver=none', '--restart=no', '--pids-limit=192', '--ipc=private', '--pid=private', '--cgroupns=private',
+})
+WORKER_PROBE = ('test ! -e /fixture && test ! -e /sandbox && test ! -e /run/host && test ! -e /run/user'
+                ' && test ! -e /var/run/docker.sock && test ! -e "$1"')
+RELAY_PROBE = 'test -S /fixture/provider.sock && test -r /fixture/proof'
 
 
 class _CanaryHost:
@@ -157,6 +170,8 @@ class _CanaryHost:
             else:
                 index += 1
         image = args[index]
+        self.test.assertLessEqual(CREATE_FLAGS, set(args[:index]))
+        self.test.assertTrue(options['--volume'].endswith(':ro,Z,nosuid,nodev,noexec'), options['--volume'])
         source, target, _ = options['--volume'].split(':', 2)
         self.created += 1
         identifier = f'{self.created:064x}'
@@ -192,6 +207,9 @@ class _CanaryHost:
         if command[0] == '/usr/local/bin/opencode':
             return canary_runtime.EXPECTED_OPENCODE_VERSION + b'\n'
         if command[0] == canary_runtime.CONTAINER_SHELL:
+            # Pin each probe exactly: a shortened chain would stop checking what the worker can see.
+            self.test.assertIn(command[1:], (('-ec', WORKER_PROBE, 'canary', str(Path(pwd.getpwuid(os.getuid()).pw_dir))),
+                                             ('-ec', RELAY_PROBE)))
             return b''
         raise AssertionError(command)
 
@@ -206,6 +224,14 @@ class _CanaryHost:
     def podman_rm(self, *args):
         self.containers.pop(args[-1], None)
         return b''
+
+
+def _field(section, **values):
+    """A tamper that changes one field of the inspect record, or of its single mount."""
+    def tamper(details):
+        target = details['Mounts'][0] if section == 'mount' else details[section]
+        target.update(values)
+    return tamper
 
 
 def _placement(test):
@@ -241,7 +267,11 @@ class BoundedCaptureTests(unittest.TestCase):
 
     def test_a_lifeline_closing_mid_capture_ends_it(self):
         lifeline, cut = _lifeline(self)
-        threading.Timer(0.2, cut).start()
+        timer = threading.Timer(0.2, cut)
+        # Cleanups run last in, first out: the timer stops before the lifeline's own cleanup.
+        self.addCleanup(timer.join, 5)
+        self.addCleanup(timer.cancel)
+        timer.start()
         with self.assertRaisesRegex(OwnerLost, 'lifeline closed'):
             self.capture('import time; time.sleep(30)', timeout=10, lifeline=lifeline)
 
@@ -466,9 +496,21 @@ class PlacementTests(unittest.TestCase):
             ({'tamper': lambda details: details['Mounts'].append({})}, 'mount count'),
             ({'tamper': lambda details: details['Mounts'][0].update(RW=True)}, 'mount options'),
             ({'tamper': lambda details: details['Mounts'][0].update(Options=['nosuid'])}, 'mount options'),
+            ({'tamper': lambda details: details.update(Id='f' * 64)}, 'identity mismatch'),
+            *((({'tamper': _field(section, **row), 'row': row}, message)) for section, rows, message in (
+                ('HostConfig', ({'ReadonlyRootfs': False}, {'AutoRemove': False}, {'IpcMode': 'host'},
+                                {'PidMode': 'host'}, {'CgroupMode': 'host'}, {'NetworkMode': 'host'}, {'Memory': 0},
+                                {'MemorySwap': 0}, {'PortBindings': {'1/tcp': []}}, {'PublishAllPorts': True},
+                                {'CapAdd': ['NET_ADMIN']}, {'Devices': [{'PathOnHost': '/dev/kmsg'}]}),
+                 'restricted placement'),
+                ('NetworkSettings', ({'Ports': {'1/tcp': []}},), 'restricted placement'),
+                ('Config', ({'ExposedPorts': {'1/tcp': {}}},), 'restricted placement'),
+                ('mount', ({'Type': 'volume'}, {'Source': '/elsewhere'}, {'Destination': '/other'}, {'Mode': 'z'},
+                           {'Propagation': 'shared'}), 'mount options'),
+            ) for row in rows),
         )
         for case, message in cases:
-            with self.subTest(message=message, case=sorted(case)):
+            with self.subTest(message=message, row=case.get('row')):
                 self.host.faults = [(case['pattern'], case['stdout'], 0, None)] if 'pattern' in case else []
                 self.host.tamper = case.get('tamper', lambda details: None)
                 placement, _ = _placement(self)
@@ -558,24 +600,42 @@ class PlacementTests(unittest.TestCase):
 
 @contextmanager
 def _owner_pipes(test):
-    """Point fds 0 and 1 at fresh pipes for _owner_main, and hand the test the other ends."""
-    to_owner_read, to_owner_write = os.pipe()
-    from_owner_read, from_owner_write = os.pipe()
-    saved = os.dup(0), os.dup(1)
-    sys.stdout.flush()
-    os.dup2(to_owner_read, 0)
-    os.dup2(from_owner_write, 1)
-    os.close(to_owner_read)
-    os.close(from_owner_write)
-    launcher = types.SimpleNamespace(write=to_owner_write, read=from_owner_read)
+    """Point fds 0 and 1 at fresh pipes for _owner_main, and hand the test the other ends.
+
+    Every descriptor is recorded as soon as it exists and closed exactly once, so a failure part way
+    through setup leaks nothing and a reused descriptor number is never closed by mistake. Fds 0 and 1
+    are only ever replaced with dup2, never closed, so no other thread can be handed them meanwhile.
+    """
+    opened = {}
+
+    def close(name):
+        fd = opened.pop(name, None)
+        if fd is not None:
+            os.close(fd)
+
+    def restore(target):
+        saved = opened.get(f'saved{target}')
+        if saved is not None:
+            os.dup2(saved, target)
+
     try:
-        yield launcher
+        opened['to_read'], opened['to_write'] = os.pipe()
+        opened['from_read'], opened['from_write'] = os.pipe()
+        opened['saved0'] = os.dup(0)
+        opened['saved1'] = os.dup(1)
+        sys.stdout.flush()
+        os.dup2(opened['to_read'], 0)
+        os.dup2(opened['from_write'], 1)
+        close('to_read')
+        close('from_write')
+        # Restoring fd 1 drops the owner's only write end, so the reader sees end of file.
+        yield types.SimpleNamespace(write=opened['to_write'], read=opened['from_read'],
+                                    close_write=lambda: close('to_write'), restore_stdout=lambda: restore(1))
     finally:
-        os.dup2(saved[0], 0)
-        os.dup2(saved[1], 1)
-        for fd in (*saved, to_owner_write, from_owner_read):
-            with suppress(OSError):
-                os.close(fd)
+        restore(0)
+        restore(1)
+        for name in list(opened):
+            close(name)
 
 
 def _lines(fd):
@@ -598,9 +658,9 @@ class OwnerMainTests(unittest.TestCase):
         with _owner_pipes(self) as launcher:
             os.write(launcher.write, b''.join(json.dumps(message).encode() + b'\n' for message in messages))
             if close_after:
-                os.close(launcher.write)
+                launcher.close_write()
             status = canary_runtime._owner_main()
-            os.close(1)
+            launcher.restore_stdout()
             replies = _lines(launcher.read)
         return status, replies
 
@@ -706,6 +766,9 @@ class _FakeOwner:
             self.exited.set()
 
         self.thread = _thread(test, run)
+        # Registered after the join, so they run before it: closing stdin releases a held owner thread.
+        test.addCleanup(self.stdout.close)
+        test.addCleanup(self.stdin.close)
 
     def poll(self):
         return 0 if self.exited.is_set() else None
@@ -915,25 +978,34 @@ class CanaryRelayTests(unittest.TestCase):
         module = types.SimpleNamespace(**{name: getattr(socket, name) for name in dir(socket)
                                           if not name.startswith('__')})
         module.socket = recording
+        # The relay's clock runs ahead by self.skew, so a test can end its lifetime without waiting for it.
+        self.skew = 0
+        clock = types.SimpleNamespace(monotonic=lambda: time.monotonic() + self.skew)
         patches = (patch.object(canary_relay, 'Path', lambda value: scratch if value == '/fixture' else Path(value)),
                    patch.object(canary_relay, 'socket', module), patch.object(canary_relay, 'PORT', 0),
-                   patch.object(canary_relay, 'LIFETIME', lifetime))
+                   patch.object(canary_relay, 'LIFETIME', lifetime), patch.object(canary_relay, 'time', clock))
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
         return listener, bound
 
     def test_the_relay_forwards_clients_until_its_lifetime_ends(self):
-        listener, bound = self.serve(lifetime=1.5)
+        listener, bound = self.serve(lifetime=60)
         relay = _thread(self, canary_relay.main)
         port = bound.get(timeout=5)
-        with socket.create_connection(port) as client:
+        with socket.create_connection(port):
             proof, _, fds = self.receive(listener)
+            for fd in fds:
+                self.addCleanup(os.close, fd)
             self.assertEqual(proof, b'p' * 32)
-            os.close(fds[0])
         listener.close()
+        # With the broker gone the handoff fails, and the relay just closes the client.
         with socket.create_connection(port) as refused:
             self.assertEqual(refused.recv(1), b'')
+        # Past its lifetime, the relay returns after the next accept instead of waiting the minute out.
+        self.skew = 120
+        with socket.create_connection(port) as last:
+            self.assertEqual(last.recv(1), b'')
         relay.join(5)
         self.assertFalse(relay.is_alive())
 
@@ -1146,6 +1218,8 @@ class ClientHandoffTests(unittest.TestCase):
         self.send(self.tcp_pair())
         with canary_protocol.receive_client(self.control, self.port) as client:
             self.assertEqual(client.getsockname(), ('127.0.0.1', self.port))
+            # Received without close-on-exec, the client would leak into any child the broker starts.
+            self.assertTrue(fcntl.fcntl(client.fileno(), fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
 
     def test_markers_descriptor_counts_and_extra_messages_are_refused(self):
         for sockets, marker in (((), b'F'), ((self.tcp_pair(),), b'X'), ((self.tcp_pair(), self.tcp_pair()), b'F')):
@@ -1352,7 +1426,8 @@ class _LedgerRoot:
     """
 
     def __init__(self, test):
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        # The ledger walks each ancestor without following links, so resolve a symlinked /home first.
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         scratch = TemporaryDirectory(prefix='oc-canary-edges-', dir=home)
         test.addCleanup(scratch.cleanup)
         self.path = Path(scratch.name) / 'state'
@@ -1409,6 +1484,13 @@ class LedgerStorageTests(unittest.TestCase):
         self.assertEqual(self.root.read('out.json'), {'a': 1})
         with patch.object(canary_ledger.os, 'open', side_effect=OSError('open')):
             self.refused('canary_storage_unavailable', canary_ledger._atomic_write_json, fd, 'out.json', {})
+        # A temporary name that already exists is never reused, so a planted file cannot become the record.
+        planted = self.root.path / f'.out.json.{"e" * 16}.tmp'
+        planted.write_bytes(b'planted')
+        with patch.object(canary_ledger.secrets, 'token_hex', return_value='e' * 16):
+            self.refused('canary_storage_unavailable', canary_ledger._atomic_write_json, fd, 'out.json', {'b': 2})
+        self.assertEqual(planted.read_bytes(), b'planted')
+        planted.unlink()
         for target, unlink in (('write', None), ('write', OSError('gone')), ('replace', None),
                                ('replace', OSError('gone'))):
             with self.subTest(target=target, unlink=unlink):
@@ -1423,7 +1505,7 @@ class LedgerStorageTests(unittest.TestCase):
                     for patcher in patches:
                         patcher.stop()
                 leftovers = [name for name in os.listdir(self.root.path) if name.endswith('.tmp')]
-                self.assertEqual(leftovers, [] if unlink is None else leftovers)
+                self.assertEqual(len(leftovers), 0 if unlink is None else 1)
                 for name in leftovers:
                     os.unlink(self.root.path / name)
         self.assertEqual(self.root.read('out.json'), {'a': 1})
@@ -1917,6 +1999,9 @@ class CanarySourceTests(unittest.TestCase):
         (self.tree / 'oc_openai' / 'link.py').symlink_to(self.tree / 'oc_openai' / 'a.py')
         self.refused('untrusted canary source file')
         (self.tree / 'oc_openai' / 'link.py').unlink()
+        os.link(self.tree / 'oc_openai' / 'a.py', self.tree / 'oc_openai' / 'twin.py')
+        self.refused('untrusted canary source file')
+        (self.tree / 'oc_openai' / 'twin.py').unlink()
         (self.tree / 'oc_openai' / 'big.py').write_bytes(b'x' * (1_048_576 + 1))
         (self.tree / 'oc_openai' / 'big.py').chmod(0o644)
         self.refused('exceeds size cap')
@@ -1978,13 +2063,15 @@ class CanaryBrokerTests(unittest.TestCase):
 
     def test_a_control_peer_without_a_valid_proof_or_descriptor_is_dropped(self):
         broker = self.broker()
-        for payload in (b'short', b'p' * 32):
-            with self.subTest(payload=payload):
+        for payload, handed in ((b'short', False), (b'q' * 32, False), (b'p' * 32, True)):
+            with self.subTest(payload=payload), \
+                    patch.object(canary, 'receive_client', wraps=canary.receive_client) as receive:
                 left, right = socket.socketpair()
                 with left, right:
                     right.sendall(payload + b'F')
                     right.shutdown(socket.SHUT_WR)
                     broker._handle_control(left)
+                self.assertEqual(receive.called, handed)
 
     def test_replies_are_skipped_once_stopped_or_unattended(self):
         lost = self.broker(check_alive=unittest.mock.Mock(side_effect=OwnerLost('gone')))
