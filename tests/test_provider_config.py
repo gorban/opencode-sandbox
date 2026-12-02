@@ -182,21 +182,26 @@ class ProviderConfigTests(unittest.TestCase):
     def test_schema_rejects_every_other_malformed_table_and_value(self):
         instance = '[providers.claude.personal]\nenabled = true\nauth_mode = "subscription"\n'
         cases = (
-            ("providers not a table", "providers = 1\n"),
-            ("unknown provider kind", '[providers.mistral.personal]\nenabled = true\nauth_mode = "subscription"\n'),
-            ("kind not a table", "[providers]\nopenai = 1\n"),
-            ("unsupported auth_mode", '[providers.openai.personal]\nenabled = true\nauth_mode = "oauth"\n'),
-            ("cli_path not a string", instance + "cli_path = 5\n"),
-            ("invalid instance default_model", instance + 'default_model = "Bad Model"\n'),
-            ("provider_defaults not a table", "provider_defaults = 1\n" + instance),
-            ("provider_defaults unknown kind", instance + '[provider_defaults]\nmistral = "personal"\n'),
+            ("providers not a table", "providers = 1\n", r"\[providers\] must be a table"),
+            ("unknown provider kind", '[providers.mistral.personal]\nenabled = true\nauth_mode = "subscription"\n',
+             "unsupported provider table 'mistral'"),
+            ("kind not a table", "[providers]\nopenai = 1\n", "unsupported provider table 'openai'"),
+            ("unsupported auth_mode", '[providers.openai.personal]\nenabled = true\nauth_mode = "oauth"\n',
+             "unsupported auth_mode"),
+            ("cli_path not a string", instance + "cli_path = 5\n", "cli_path must be a clean absolute path"),
+            ("invalid instance default_model", instance + 'default_model = "Bad Model"\n',
+             r"invalid default_model in \[providers.claude.personal\]"),
+            ("provider_defaults not a table", "provider_defaults = 1\n" + instance,
+             r"\[provider_defaults\] must be a table"),
+            ("provider_defaults unknown kind", instance + '[provider_defaults]\nmistral = "personal"\n',
+             r"invalid \[provider_defaults\] entry"),
             ("invalid launch default_model", instance + '[launch]\ndefault_provider = "claude/personal"\n'
-                                              'default_model = "Bad Model"\n'),
+                                              'default_model = "Bad Model"\n', r"invalid \[launch\].default_model"),
         )
-        for name, body in cases:
+        for name, body, message in cases:
             with self.subTest(case=name):
                 _write_toml(self.cfg_dir, body)
-                with self.assertRaises(ProviderConfigError):
+                with self.assertRaisesRegex(ProviderConfigError, message):
                     self._load()
 
     def test_a_clean_cli_path_and_instance_default_model_are_kept(self):
@@ -230,7 +235,19 @@ class ProviderConfigTests(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(ProviderConfigError, message):
                 check(status, current=here, is_target=is_target, uid=1000)
         check(info(directory, 0), current=here, is_target=False, uid=1000)
-        check(info(stat.S_IFDIR | stat.S_ISVTX | 0o777, 65534), current=Path("/tmp"), is_target=False, uid=1000)
+        shared = stat.S_IFDIR | stat.S_ISVTX | 0o777
+        check(info(shared, 65534), current=Path("/tmp"), is_target=False, uid=1000)
+        check(info(shared, 0), current=Path("/tmp"), is_target=False, uid=1000)
+        # The world-writable exception needs every condition: exactly /tmp, as an ancestor, owned by
+        # root or nobody, with the sticky bit (PR #248 review, P3-1).
+        for name, status, current, is_target in (
+            ("another owner", info(shared, 1001), Path("/tmp"), False),
+            ("no sticky bit", info(stat.S_IFDIR | 0o777, 0), Path("/tmp"), False),
+            ("another path", info(shared, 0), Path("/var/tmp"), False),
+            ("the target itself", info(shared, 0), Path("/tmp"), True),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ProviderConfigError, "not protected"):
+                check(status, current=current, is_target=is_target, uid=1000)
 
     def test_default_config_dir_requires_home_to_be_the_account_home(self):
         home = self.tmp / "home"
