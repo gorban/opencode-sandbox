@@ -651,6 +651,13 @@ class _BrokerCase(unittest.TestCase):
         self.addCleanup(broker.close)
         return broker
 
+    @staticmethod
+    def listen(broker):
+        # Bind the listener and wake pipe the way start() does, but run no accept or watch thread,
+        # so the test alone decides which code accepts each queued client. close() releases both.
+        broker._listener, broker._socket_id = broker._bind_nonblocking_listener(broker.socket_path)
+        broker._wake_r, broker._wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+
 
 class UsageLogTests(unittest.TestCase):
     def setUp(self):
@@ -761,7 +768,7 @@ class BrokerListenerTests(_BrokerCase):
 
     def test_rotation_is_skipped_when_stopped_and_rolled_back_when_the_rename_fails(self):
         broker = self.broker()
-        broker.start()
+        self.listen(broker)
         listener = broker._listener
         broker._stopped.set()
         broker._rotate_listener_locked()
@@ -785,7 +792,7 @@ class BrokerListenerTests(_BrokerCase):
         arrivals = []
         broker = self.broker(policy=sb.SessionPolicy(proof_gate=types.SimpleNamespace(
             snapshot_arrival=lambda: 'snapshot')))
-        broker.start()
+        self.listen(broker)
         with patch.object(broker, '_dispatch_accepted_peer', lambda peer, arrival: (arrivals.append(arrival),
                                                                                     peer.close())):
             with socket.socket(socket.AF_UNIX) as waiting:
@@ -796,14 +803,14 @@ class BrokerListenerTests(_BrokerCase):
     def test_rotation_stops_draining_once_stopped(self):
         broker = self.broker(policy=sb.SessionPolicy(proof_gate=types.SimpleNamespace(
             snapshot_arrival=lambda: broker._stopped.set())))
-        broker.start()
+        self.listen(broker)
         old = broker._listener
         broker._rotate_listener_locked()
         self.assertEqual(old.fileno(), -1)
 
     def test_poll_errors_revoke_unless_stopped_or_rotated(self):
         broker = self.broker()
-        broker.start()
+        self.listen(broker)
         listener = broker._listener
         self.assertTrue(broker._handle_poll_events([(listener.fileno(), select.POLLIN)], listener, None))
         self.assertFalse(broker._handle_poll_events([(listener.fileno(), select.POLLERR)], listener, None))
@@ -829,9 +836,9 @@ class BrokerListenerTests(_BrokerCase):
 
     def test_polling_a_closed_or_wakeless_listener(self):
         broker = self.broker()
-        broker.start()
-        broker._wake_r = None
-        self.assertTrue(broker._poll_listener_once())
+        self.listen(broker)
+        with patch.object(broker, '_wake_r', None):
+            self.assertTrue(broker._poll_listener_once())
         broker._listener.close()
         self.assertFalse(broker._poll_listener_once())
 
