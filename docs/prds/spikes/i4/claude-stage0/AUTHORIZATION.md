@@ -187,8 +187,9 @@ violation retires the conversation (see "Refusal action").
 
 - **I1. Fixed launch.** The holder builds argv, settings and environment from its own constants. It
   treats every SDK-supplied spawn argument, option and environment variable as one of three kinds, named
-  in "Launch inputs the holder honours": honoured and validated, fixed by the holder and ignored, or
-  refused. Anything not named in the first two kinds is refused. It clears the redirecting and
+  in "Launch inputs the holder honours": honoured and validated; expected with the value the replay
+  recorded, then replaced by the holder's own constant (any other value is tampering, refused and
+  counted); or refused. Anything not named in the first two kinds is refused. It clears the redirecting and
   re-keying variables above and any others that reconfigure requests. It uses a private host config
   directory, an empty working directory (see I10), the environment constants below and nothing else. It
   forces built-in tools off, `settingSources: []`, strict MCP configuration, no skills,
@@ -204,8 +205,8 @@ violation retires the conversation (see "Refusal action").
   peer-messaging inbox (path 11 below). It
   loads no settings, hooks, plugins, skills, memory or MCP configuration from disk, and the holder's
   settings files are read-only to the `claude` process. Test: a sandbox-supplied `ANTHROPIC_BASE_URL`,
-  `ANTHROPIC_API_KEY`, `--settings` and `--mcp-config` change nothing in the spawned child's argv or
-  environment.
+  `ANTHROPIC_API_KEY`, a tampered `settings` value and an added `mcpServers` entry are each refused and
+  counted, and none reaches the spawned child's argv or environment.
 - **I1a. Environment constants.** The holder's environment is a closed list. The first group is the
   provider's own isolation set (`ISOLATION_ENV` in `claude/query-options.ts`, P16), which the holder must
   reproduce because it builds its environment from scratch. The second group keeps the binary from
@@ -340,8 +341,9 @@ violation retires the conversation (see "Refusal action").
   cannot address another job's holder or conversation. The holder runs `claude` in its own mount
   namespace with an empty, read-only directory mounted at the job's workspace path, so Claude Code's
   environment section shows the path the tools actually use. **The path is derived on the host** from where
-  the launcher mounted the workspace in the container. It is never taken from the sandbox, and a
-  `cwd` the SDK reports is compared with it and ignored. The derived path is validated: absolute,
+  the launcher mounted the workspace in the container. It is never taken from the sandbox. A `cwd` in
+  the spawn request must equal it; any other value is tampering, refused and counted (launch-inputs
+  table), and the child always gets the derived path. The derived path is validated: absolute,
   normalised, at most 256 bytes, no `..` component, not `/`, and not equal to, an ancestor of, or inside
   **any** holder mount (the binary tree, the configuration directory, the private temporary and runtime
   directories, the managed-settings file). The check runs in both directions, because an empty read-only
@@ -355,8 +357,8 @@ violation retires the conversation (see "Refusal action").
   looks harmless.
   A path that fails validation refuses the spawn. The path string is added to the post-run sentinels,
   because `claude` keys per-project state by path in the shared configuration directory. Tests: the child's
-  working directory is empty and equals the derived path; a sandbox-reported `cwd` that differs changes
-  nothing; paths equal to, above and inside each holder mount are refused; paths under each refused prefix
+  working directory is empty and equals the derived path; a sandbox-reported `cwd` other than the derived
+  path is refused, counted and never reaches the child; paths equal to, above and inside each holder mount are refused; paths under each refused prefix
   are refused; and after the run the configuration directory's per-project records are exactly the
   expected ones: the only path-keyed entry is the derived path, its values are the expected defaults, and
   no sandbox-authored text appears in any key or value.
@@ -576,8 +578,9 @@ checked before any relay or holder starts, with a test. They follow
   implementation Gate 1 (the Claude Code configuration directories `.claude` and any directory named by a
   `CLAUDE_CONFIG_DIR` the launcher knows, `~/.claude/settings.json`, `~/.claude.json`, and the OpenCode
   configuration and data locations), and never walks the home without bound. It opens every intermediate
-  directory with `O_DIRECTORY | O_NOFOLLOW` and then each file beneath that handle, with no symlink
-  following. It accepts regular files only (a FIFO, device or symlink is refused), applies a size cap (1
+  directory with `O_DIRECTORY | O_NOFOLLOW` and then each file beneath that handle with
+  `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, before `fstat`, so a FIFO swapped in cannot block admission. No
+  symlink is followed. It accepts regular files only (a FIFO, device or symlink is refused), applies a size cap (1
   MiB) and a parse depth limit, and **refuses admission on any error, unreadable path or parse failure**. An
   absent candidate is the only case that does not refuse. Damage to a shared home (an unreadable,
   oversized, unparseable or non-regular candidate) blocks Claude admission until the operator repairs it,
@@ -586,8 +589,11 @@ checked before any relay or holder starts, with a test. They follow
   `anthropic` entry, a `claude-agent` entry, a scoped `claude/<label>` entry, a Claude Code login store, an
   inline key in Claude Code settings and an inline key in OpenCode configuration each refuse admission; an
   entry for another provider does not; an absent candidate does not; a symlinked intermediate directory, a
-  symlinked file, a FIFO, an oversized file, a deeply nested file and malformed JSON each refuse; and no
-  value appears in the refusal, logs or receipts.
+  symlinked file, a FIFO (refused at once, without waiting for a writer), an oversized file, a deeply
+  nested file and malformed JSON each refuse; and no value appears in the refusal, logs or receipts. L3 is
+  hygiene. The boundary is that the pod has no direct network path to the provider (I8): a credential L3
+  misses still cannot reach Anthropic from the sandbox. L3 keeps a second route out of the sandbox's view
+  and its failures readable.
 
 L1 and L2 are I3a items, already outside the estimates here. L3 is a new admission check, about one day
 for each route.
@@ -666,7 +672,7 @@ counts toward retirement, because the shim is untrusted. Each row has one test.
 | System prompt, side call | A plain string (P16 `utility`), used for titles, summaries and compaction | A string up to 64 KiB | Oversize string and an object that is not the primary shape refused |
 | Session alias | `sessionId` option (UUID) | UUID-validated, kept as an alias, never passed to `claude` (I3) | Non-UUID refused; alias absent from the child's argv |
 | Expected, then replaced by the holder | The options the pinned provider sends besides the honoured ones: `pathToClaudeCodeExecutable`, `spawnClaudeCodeProcess`, `env`, `settingSources`, `settings`, `thinking` (adaptive, summarized), `strictMcpConfig`, `skills`, `tools`, `permissionMode`, `allowedTools`, `verbatimPrompts`, `includePartialMessages`, `persistSession`, `cwd`, `hooks` and `mcpServers` (the last two per the table) | The spawn request must carry the value the replay recorded for the stock provider. The holder then uses its own constant (for `cwd`, the host-derived path of I10) and never passes the sandbox's value on. A different value is tampering, for example `tools` naming `Bash`, `permissionMode` set to `bypassPermissions`, `verbatimPrompts` false, `persistSession` true, or an added `mcpServers` entry: refuse and count. A field the provider omits is accepted. The list is recorded from the replay. | A tampered value of each option is refused and counted, and the child's argv and environment never carry it |
-| Refused | `resume`, `continue`, fork, a non-UUID `sessionId`, any option not named in the groups above, and these environment variables whenever present, other than `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and the provider's isolation variables with the provider's values: any `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `CLAUDE_CODE_EXTRA_BODY`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_EFFORT_LEVEL`, `MCP_TOOL_TIMEOUT`, `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, and any other `DISABLE_*` or `ENABLE_*` variable. All other environment variables (`HOME`, `PATH`, `LANG`, `TERM` and the like) are ignored, because the holder builds its environment from scratch (I1a) | Refuse the spawn | One test per refused option and per refused variable name, and one for an option the replay has never seen |
+| Refused | `resume`, `continue`, fork, a non-UUID `sessionId`, any option not named in the groups above, and these environment variables whenever present, other than `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and the provider's isolation variables with the provider's values: any `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `CLAUDE_CODE_OAUTH_*`, `CLAUDE_CODE_EXTRA_BODY`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_EFFORT_LEVEL`, `MCP_TOOL_TIMEOUT`, `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `LD_PRELOAD`, and any other `DISABLE_*` or `ENABLE_*` variable. Proxy, CA and loader variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS`, `LD_LIBRARY_PATH`) are ignored and logged by name, not refused: an ordinary sandbox environment may carry them, and none reaches the child. The replay records which of them the stock provider sends. All other environment variables (`HOME`, `PATH`, `LANG`, `TERM` and the like) are ignored, because the holder builds its environment from scratch (I1a) | Refuse the spawn | One test per refused option and per refused variable name, one for an option the replay has never seen, and one showing that each ignored proxy, CA and loader variable is logged by name and absent from the child's environment |
 
 ### Closed protocol table
 
@@ -685,10 +691,10 @@ this table with the differences listed under "Text-only profile and the tools sw
 | sandbox to holder | `control_request` / any other subtype, including `set_permission_mode`, `mcp_set_servers`, `mcp_reconnect`, `mcp_toggle`, `rewind_files`, `set_max_thinking_tokens` | None. | Always refuse. `mcp_set_servers` could spawn a stdio server on the host. |
 | sandbox to holder | `user` | `uuid` (a UUID), `priority` absent or `next`, `parent_tool_use_id` null, `message.role` `user`, `message.content` an array of blocks (a bare string is refused). Block rules and caps below. | Refuse extra top-level or message fields, `tool_result` blocks, bare-string content. |
 | sandbox to holder | `control_response` answering `mcp_message` / `initialize` | `protocolVersion` a short string; `capabilities` exactly `{tools: {}}`, with `listChanged` absent or `false` (the provider restarts the process when the tool list changes, so the list is fixed after the init predicate); `serverInfo` with `name` equal to `opencode` and `version` up to 64 characters; `instructions` absent or a string up to 16 KiB. | Refuse any other capability (resources, prompts, sampling, elicitation, logging), `listChanged: true`, an extra field, or an oversize string. After `system/init` has passed, refuse any `tools/list` refresh and any `notifications/tools/list_changed`. |
-| sandbox to holder | `control_response` answering `mcp_message` | JSON-RPC response for server `opencode` only, to the methods listed in the next row. `tools/list` result: up to 128 tools, each `name` matching `^[A-Za-z0-9_-]{1,64}$`, `description` up to 16 KiB, `inputSchema` an object up to 64 KiB, nesting depth at most 16, with only local `$ref` values (`#/...`) and no external reference or schema-identity keyword (`$id`, `$dynamicRef`, `$recursiveRef`, `$vocabulary`), unique tool names, `annotations.readOnlyHint` boolean, `_meta` only `anthropic/alwaysLoad` (boolean) and `anthropic/maxResultSizeChars` (integer, up to 500,000). `tools/call` result: exactly `content` and `isError`; `content` blocks per the content rules (text and base64 image only). | Refuse any other server, extra fields, `resource`, `resource_link`, audio, `structuredContent`, a duplicate tool name, or a schema keyword listed above. (A `tools/call` request that names a tool outside the last `tools/list` is refused in the holder-to-sandbox row below.) |
+| sandbox to holder | `control_response` answering `mcp_message` | JSON-RPC response for server `opencode` only, to the methods listed in the next row. `tools/list` result: up to 128 tools, each `name` matching `^[A-Za-z0-9_-]{1,64}$`, `description` up to 16 KiB, `inputSchema` an object up to 64 KiB, nesting depth at most 16, with only local `$ref` values (`#/...`) and no external reference or schema-identity keyword (`$id`, `$dynamicRef`, `$recursiveRef`, `$vocabulary`), unique tool names, `annotations.readOnlyHint` boolean, `_meta` only `anthropic/alwaysLoad` (boolean) and `anthropic/maxResultSizeChars` (integer, up to 500,000). `tools/call` result: exactly `content` and `isError`; `content` blocks per the content rules (text and base64 image only). **Wire shape:** `{type: "control_response", response: {subtype: "success", request_id, response: {mcp_response: M}}}` with `M` exactly `{jsonrpc: "2.0", id, result}` or `{jsonrpc: "2.0", id, error: {code, message}}`, never both: `code` an integer, `message` a string up to 4 KiB, `data` absent. A JSON-RPC error answers any of the four request methods. | Refuse any other server, extra fields, `resource`, `resource_link`, audio, `structuredContent`, a duplicate tool name, or a schema keyword listed above. (A `tools/call` request that names a tool outside the last `tools/list` is refused in the holder-to-sandbox row below.) |
 | sandbox to holder | `control_response` answering `hook_callback` | PreToolUse: exactly `{}`. PostToolUse: `{}` or `{hookSpecificOutput: {hookEventName: "PostToolUse", updatedMCPToolOutput: [blocks]}}` with blocks per the content rules. | Refuse `permissionDecision`, `updatedInput`, `additionalContext`, `continue`, `systemMessage`, `decision`, `reason`, `stopReason`, `suppressOutput`, `updatedPermissions` and any other key. |
 | sandbox to holder | `control_response` answering `can_use_tool` | None. The holder never forwards `can_use_tool`; it answers deny itself, and permission mode `dontAsk` makes it rare. | Refuse any such response from the sandbox. This closes `updatedPermissions` (`setMode`, `addRules`, `addDirectories`, user and local settings destinations). |
-| sandbox to holder | `control_response` error variant | `subtype: "error"`, `error` text up to 4 KiB, only for a pending `mcp_message` or `hook_callback`. | Refuse otherwise. |
+| sandbox to holder | `control_response` error variant | Exactly `{type: "control_response", response: {subtype: "error", request_id, error}}`: `request_id` a string naming one outstanding `mcp_message` request (not a notification) or `hook_callback` entry, `error` a string up to 4 KiB, and no other key at either level. It matches and consumes that entry as in "Reply correlation". | Refuse any other key, a `request_id` with no outstanding entry, an entry for a notification, a holder-forwarded request of any other subtype, and a second reply to a consumed entry. |
 | sandbox to holder | `control_cancel_request`, `keep_alive` | `request_id` of an outstanding request; `keep_alive` with no payload, up to 1 per second. | Refuse otherwise. |
 | sandbox to holder | any other type, including `update_environment_variables` | None. | Always refuse. |
 | holder to sandbox | `control_response` to `initialize` | `models` entries with only the fields the stock provider reads; `claude_code_version` (holder-verified); `account` reduced per I6; commands, agents and output-style lists empty. Up to 256 KiB. | Refuse a response that does not reduce cleanly. |
@@ -696,7 +702,7 @@ this table with the differences listed under "Text-only profile and the tools sw
 | holder to sandbox | `system` / other subtypes the pinned binary emits and the provider ignores | Drop-listed by name from the replay (for example status and retry notices). | Drop. A subtype not on the replay list: refuse. |
 | holder to sandbox | `stream_event`, `assistant`, `user` (tool-error echoes), `result` | The fields the provider consumes: `message_start`, `content_block_start`, `content_block_delta` (text, thinking, input JSON and the thinking **signature** delta, each delta up to 64 KiB), `content_block_stop`, `message_delta`, `message_stop`, and the API `error` event (type mapped as in I11, text dropped), and `ping`; `result` with `subtype`, `is_error`, `result` text, `stop_reason`, `usage`, `num_turns`, `modelUsage`, `permission_denials`, `errors`. Path-scrubbed per I6; upstream error text typed per I11. Caps below. | Refuse an unlisted event type or an oversize frame. |
 | holder to sandbox | `control_request` / `hook_callback` | Callback ID the holder registered; `hook_event_name` `PreToolUse` or `PostToolUse`; `tool_name` matching `mcp__opencode__*`; `tool_use_id`; `tool_input` up to 1 MiB. | Refuse any other callback, event or tool name. |
-| holder to sandbox | `control_request` / `mcp_message` | `server_name` equal to `opencode`; JSON-RPC methods `initialize`, `tools/list`, `tools/call`, `ping`, and notifications `notifications/initialized` and `notifications/cancelled`. `tools/call` names must be in the last `tools/list`. Each request is recorded as outstanding (see "Reply correlation"). | Refuse any other server or method, and any `tools/call` that names a tool outside the last `tools/list`. |
+| holder to sandbox | `control_request` / `mcp_message` | `server_name` equal to `opencode`; JSON-RPC methods `initialize`, `tools/list`, `tools/call`, `ping`, and notifications `notifications/initialized` and `notifications/cancelled`. `tools/call` names must be in the last `tools/list`. Each request is recorded as outstanding (see "Reply correlation"). A notification records no entry and expects no reply. `notifications/initialized` is sent once, after the `initialize` reply is consumed. `notifications/cancelled` is forwarded only when its `requestId` names an outstanding `tools/call` entry of the same conversation, and it marks that entry cancelled. | Refuse any other server or method, and any `tools/call` that names a tool outside the last `tools/list`. |
 | holder to sandbox | `control_request` / any other subtype, including `can_use_tool` and elicitation | Not forwarded. The holder answers `can_use_tool` with deny. | Answer with an error, then refuse. |
 | holder to sandbox | `control_response` to the sandbox's requests | `set_model`, `interrupt`, `apply_flag_settings`: empty success or a short error. `get_context_usage`: integer fields only. | Refuse unlisted fields. |
 | holder to sandbox | `control_cancel_request`, `keep_alive` | As in the other direction. | Refuse otherwise. |
@@ -708,8 +714,9 @@ consumes it. The holder keeps an outstanding-request table per conversation. The
 
 | Request the holder issued | Entry recorded | A reply is accepted only if |
 |---|---|---|
-| `control_request` / `mcp_message` | conversation, outer control `request_id`, `server_name` (`opencode`), JSON-RPC `id`, JSON-RPC method | the outer `request_id` equals the entry's, the conversation equals the entry's, the server is `opencode`, the inner JSON-RPC `id` equals the entry's, and the result shape is the one the entry's method allows |
-| `control_request` / `hook_callback` | conversation, outer `request_id`, callback ID, hook event, `tool_use_id` | the outer `request_id`, conversation and callback ID equal the entry's, and the response matches the entry's hook event (a `PreToolUse` callback accepts only `{}`; only a `PostToolUse` callback accepts `updatedMCPToolOutput`) |
+| `control_request` / `mcp_message` with a JSON-RPC `id` | conversation, outer control `request_id`, `server_name` (`opencode`), JSON-RPC `id`, JSON-RPC method | the outer `request_id` equals the entry's, the conversation equals the entry's, the server is `opencode`, and either the inner JSON-RPC `id` equals the entry's and the body is the result shape the entry's method allows or a JSON-RPC error object, or the reply is the control error variant naming the entry's outer `request_id` |
+| `control_request` / `mcp_message` notification (no JSON-RPC `id`) | nothing | never: any reply that names it is unsolicited |
+| `control_request` / `hook_callback` | conversation, outer `request_id`, callback ID, hook event, `tool_use_id` | the outer `request_id`, conversation and callback ID equal the entry's, and the response matches the entry's hook event (a `PreToolUse` callback accepts only `{}`; only a `PostToolUse` callback accepts `updatedMCPToolOutput`), or it is the control error variant naming the entry's outer `request_id` |
 | any other request the holder forwards (`set_model`, `interrupt`, `apply_flag_settings`, `get_context_usage`) | conversation, outer `request_id`, subtype | the outer `request_id`, conversation and subtype equal the entry's |
 
 Refusals. A reply is refused, and the refusal is a sandbox-originated violation, when it is: **unsolicited**
@@ -720,16 +727,27 @@ server, method, callback or hook event, an outer ID that matches an entry whose 
 `PostToolUse` output sent for a `PreToolUse` callback); or **late** (the entry was cancelled by a
 `control_cancel_request`, expired, or belongs to a conversation or process that has ended). An entry has a
 deadline equal to the tool-call timeout the holder sets, and an expired entry is removed. Consuming an
-entry and forwarding the reply to `claude` happen in one step, so no reply is forwarded twice. A reply to a
-`tools/call` or a `PostToolUse` is also an upstream-triggering frame, so it passes the recheck in "Usage
-bounds" before it is forwarded.
+entry and forwarding the reply to `claude` happen in one step, so no reply is forwarded twice. An error
+reply consumes its entry exactly as a result does: a JSON-RPC error and a control error variant for the
+same entry cannot both pass, and an error naming a cancelled, expired or consumed entry is late or
+duplicate. A cancelled entry stays in the table, marked cancelled, until its deadline, so a reply that
+arrives after the cancellation is refused as late, not as unsolicited. Every reply to a `tools/call` (a
+result, a JSON-RPC error or the control error variant) and every reply to a `PostToolUse` callback (`{}`,
+`updatedMCPToolOutput` or the error variant) is also an upstream-triggering frame, so it passes the
+recheck in "Usage bounds" before it is forwarded.
 
 Tests (fake-`claude` replay, one each): an unsolicited response and an unsolicited JSON-RPC notification;
 a duplicate reply to a consumed `tools/call`; a reply with a correct inner ID and a wrong outer ID, and the
 reverse; a reply naming another conversation; a reply for the wrong server and for the wrong method; a
 `PostToolUse` output returned for a `PreToolUse` callback; a reply after `control_cancel_request`; a reply
-after the entry's deadline; and a replay of a stale `request_id` after the process has restarted. Each is
-refused, nothing reaches `claude`, and the refusal counts.
+after the entry's deadline; and a replay of a stale `request_id` after the process has restarted. For
+error replies, one each: a control error variant and a JSON-RPC error with no outstanding entry; an error
+with an extra key, a non-string `error`, an oversize message, or a JSON-RPC error carrying `data` or both
+`result` and `error`; a second error, and an error after a result, for one entry; an error after
+`notifications/cancelled` and after `control_cancel_request`; an error after the deadline; and any reply
+naming a holder-issued notification. Each is refused, nothing reaches `claude`, and the refusal counts. A
+valid JSON-RPC error and a valid control error variant to an outstanding `tools/call` each pass the usage
+recheck and are forwarded once.
 
 ### Content blocks and numeric caps
 
@@ -850,12 +868,18 @@ on the user's account.
   first write of the `user` frame to `claude`. After a crash, an abrupt kill, a disconnect or a missing
   result, the full reservation stays and an exposure hold applies. Policy edits, restart, route change and
   window rollover cannot clear it. Only independent, verified evidence of no submission, or of actual
-  usage, settles it, and the worker cannot recover or acknowledge it. No new dispatch starts while a hold
+  usage, settles it, and the worker cannot recover or acknowledge it. On the subscription route that
+  evidence is the operator's attended reconcile against the plan's own usage view, recorded by the
+  holder's supervisor; nothing automatic settles a hold. Test: a hold survives restart and window
+  rollover, and only an attended reconcile record clears it. No new dispatch starts while a hold
   applies. This follows [I4fa](../../../prd_i4fa.md#subscription-request-and-usage-bounds)'s first-write rules.
 - **Recheck before every upstream-triggering frame.** One dispatch can drive many model calls: each
-  sandbox-returned `tools/call` result and each `updatedMCPToolOutput` makes `claude` call the upstream
-  again. Before forwarding any of them, the supervisor rechecks lease, approval, billing attestation and
-  the remaining caps, and consumes one model-call reservation. If a recheck fails (revocation, attestation
+  sandbox reply to a `tools/call` (a result, a JSON-RPC error or the control error variant) and each reply
+  to a `PostToolUse` callback (`{}`, `updatedMCPToolOutput` or the error variant) can make `claude` call
+  the upstream again. Before forwarding any of them, the supervisor rechecks lease, approval, billing attestation and
+  the remaining caps, and consumes one model-call reservation. When `claude` issues several tool calls in
+  one turn it may send all their results in one upstream call, so reservations can run ahead of real
+  model calls; that errs toward refusing early and is accepted. If a recheck fails (revocation, attestation
   expiry, cap exhaustion or a hold), the holder forwards nothing, interrupts the dispatch and retires the
   process, so at most the call already in flight can still bill. Tests: revoke the lease, expire the
   attestation and exhaust a window in the middle of a dispatch, and observe zero further forwarded frames;
