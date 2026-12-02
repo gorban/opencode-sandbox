@@ -20,6 +20,15 @@ then are the expected outputs read, each opened with O_NOFOLLOW:
 Sizes and entry counts are capped, every target is checked before the first
 write, and files are written through random temporary names. File and
 directory modes follow the caller's umask; run.sh sets 022.
+
+Accepted residuals, all of the same kind (something running as the same user
+that can already write the checkout and the stage): a directory above the
+target swapped for a link after the chain check, and a window between the
+`flock` on the stage's `.lock` opened here and the `flock` on the inherited
+fd 9. In that window a same-user process that holds the stage lock through
+another description could release it, or take it, so the two checks agree
+at different moments; nothing it could do there is more than it can already
+do to the checkout directly, and the bytes it brings in still face every spec.
 """
 
 import fcntl
@@ -39,6 +48,9 @@ FIXTURE_ROOT_FILES = {"auth-file.schema.json", "clock.json", "fixture-file.schem
 TOOL_CONFIG = re.compile(r"(package|package-lock|tsconfig|jsconfig|biome|deno|vite|vitest|eslint|prettier|babel|turbo|lerna|nx|renovate)([._-].*)?\.json\Z")
 MANIFEST_FILE = "manifest.json"
 NOT_A_STAGE = "run from a run.sh stage's out/ directory"
+# run.sh holds the stage lock on this inherited descriptor from the stage's creation to its exit.
+STAGE_LOCK_FD = 9
+NOT_THIS_RUN = f"inherited fd {STAGE_LOCK_FD} is not this stage's lock: run from the run.sh that holds it"
 MAX_FILE_BYTES = 4 << 20
 MAX_TOTAL_BYTES = 64 << 20
 MAX_ENTRIES = 4096
@@ -248,11 +260,32 @@ def copy_back(fixtures, out_dir, repo_dir, root=None):
         copy_schema(out_dir, repo_dir)
 
 
+def inherited_lock_is_stage_lock(lock_info):
+    """True when the inherited STAGE_LOCK_FD is the stage's .lock and is the descriptor that holds the lock.
+
+    LOCK_INFO is the fstat of the stage's .lock. A held flock only shows that some run.sh is alive, and the
+    same file opened by anyone else shows nothing, so the caller must hand down the descriptor that holds the
+    lock: the same file (device and inode), and a LOCK_EX that succeeds only through the open file description
+    that already holds it, because any other description of the file is refused while the run holds it. The
+    lock is never released here (no LOCK_UN), and a descriptor that merely opened the file is refused.
+    """
+    try:
+        held = os.fstat(STAGE_LOCK_FD)
+        if (held.st_dev, held.st_ino) != (lock_info.st_dev, lock_info.st_ino):
+            return False
+        fcntl.flock(STAGE_LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:  # no fd 9, or another open file description holds the lock (BlockingIOError)
+        return False
+    return True
+
+
 def require_stage_output():
-    """Refuse to start unless the working directory is the out/ directory of a live run.sh stage.
+    """Refuse to start unless the working directory is the out/ directory of the stage that the calling run.sh holds.
 
     normalise() rewrites modes, so it must never run anywhere else. A live stage holds an
-    exclusive flock on its .lock for the whole run, so a hand-made or dead stage is refused.
+    exclusive flock on its .lock for the whole run, so a hand-made or dead stage is refused, and the
+    caller's inherited fd 9 must be the descriptor that holds that .lock, so a different live run's stage, and a
+    process that only opened the file, are refused too.
     """
     here = os.getcwd()
     stage = os.path.dirname(here)
@@ -270,7 +303,9 @@ def require_stage_output():
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
+            if inherited_lock_is_stage_lock(info):
+                return
+            fail(NOT_THIS_RUN)
         fail("the stage is not held by a running run.sh")
     finally:
         os.close(fd)

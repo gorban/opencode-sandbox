@@ -67,9 +67,9 @@ export const GEN_LOG = {
     { id: 'main', parent: null, fork_at: null, scenarios: ['pl-idle', 'pl-lease-pending', 'pl-lease-withheld', 'pl-ship-running', 'pl-verify-running', 'pl-verify-failed', 'pl-gate-open', 'pl-gate-evidence-spooled', 'pl-gate-too-large', 'pl-gate-too-large-17', 'pl-gate-pin-anomaly', 'pl-gate-pin-anomaly-badid', 'pl-gate-pin-anomaly-norun', 'pl-gate-pin-anomaly-noplan', 'pl-gate-revised', 'pl-gate-target-changed', 'pl-gate-superseded', 'pl-gate-expired', 'pl-completed'] },
     { id: 'gate-run-paused', parent: 'main', fork_at: t('15:53:12'), scenarios: ['pl-gate-run-paused'] },
     { id: 'decision-side', parent: null, fork_at: null, scenarios: ['pl-decision-open', 'pl-decision-open-reject', 'pl-decision-revised'] },
-    { id: 'restart', parent: null, fork_at: null, scenarios: ['pl-restart-paused', 'pl-restart-degraded', 'pl-restart-recovered', 'pl-resumed'] },
+    { id: 'restart', parent: null, fork_at: null, scenarios: ['pl-restart-paused', 'pl-restart-degraded', 'pl-restart-recovered', 'pl-resumed', 'pl-restart-observe-only'] },
     { id: 'restart-changed', parent: 'restart', fork_at: t('15:42:30'), scenarios: ['pl-restart-changed', 'pl-restart-reissued'] },
-    { id: 'restart-twice', parent: 'restart', fork_at: t('15:42:30'), scenarios: ['pl-restart-twice'] }
+    { id: 'restart-twice', parent: 'restart', fork_at: t('15:42:30'), scenarios: ['pl-restart-twice', 'pl-restart-twice-observe-only'] }
   ],
   allocations: [
     G(1, 'main', 'first_lease', 'run-pl-01', 1, '15:33:10', '15:33:10'),
@@ -90,7 +90,7 @@ export const GEN_LOG = {
   ]
 };
 export function buildGenLog() {
-  putFile('crew/generation-log.json', { scenario: 'generation-log', origin: 'm3.6-new', now: t('15:30'), extra: { note: 'One monotonic sequence per world; branches are alternative timelines (numbers repeat across them). An ancestor record counts in a branch as of the fork time: its approved_at is effective only when it is at or before the fork. run-pl-03 is a Wave 2 shape and has allocations only (its frames are not in the Wave 1 restart scenarios).', ...GEN_LOG } });
+  putFile('crew/generation-log.json', { scenario: 'generation-log', origin: 'm3.6-new', now: t('15:30'), extra: { note: 'One monotonic sequence per world; branches are alternative timelines (numbers repeat across them). An ancestor record counts in a branch as of the fork time: its approved_at is effective only when it is at or before the fork. run-pl-03 is a Wave 2 shape: its frames are in pl-restart-observe-only (generation 6) and pl-restart-twice-observe-only (generation 9), not in the Wave 1 restart scenarios.', ...GEN_LOG } });
 }
 
 // ---- session/ -----------------------------------------------------------------------------------
