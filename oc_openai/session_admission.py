@@ -447,8 +447,9 @@ def run_admission_session(
     except Exception as error:
         return broker._report_session_error(terminal, error)
     finally:
-        # A failed cleanup still ends the call with its own error, but must not leave the process
-        # with handlers that only set an event nobody reads any more.
+        # A failed cleanup still ends the call with an error and never with a normal return, and
+        # must not leave the process with handlers that only set an event nobody reads any more.
+        # If a restore also fails, its error ends the call, with the cleanup error as its context.
         try:
             channel.finish()
         finally:
@@ -456,7 +457,11 @@ def run_admission_session(
 
 
 def _install_signal_handlers(signals, handler):
-    """Install one handler for each signal and return what to restore, or install none."""
+    """Install one handler for each signal and return what to restore, or install none.
+
+    A failure here is raised to the caller before admission starts or the channel is used, as
+    signal installation failures were before: it is not a placement or owner failure.
+    """
     replaced = []
     try:
         for signum in signals:
@@ -471,13 +476,21 @@ def _install_signal_handlers(signals, handler):
 
 
 def _restore_signal_handlers(replaced):
-    """Restore every replaced handler in order, then report the first restore that failed."""
+    """Restore every replaced handler in order, then report the first restore that failed.
+
+    The signals stay blocked until every handler is back, so a signal that arrives meanwhile is
+    delivered afterwards to the restored handler and cannot interrupt the loop part way.
+    """
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [signum for signum, _handler in replaced])
     failure = None
-    for signum, handler in replaced:
-        try:
-            signal.signal(signum, handler)
-        except (OSError, TypeError, ValueError) as error:
-            failure = failure or error
+    try:
+        for signum, handler in replaced:
+            try:
+                signal.signal(signum, handler)
+            except (OSError, TypeError, ValueError) as error:
+                failure = failure or error
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
     if failure is not None:
         raise failure
 

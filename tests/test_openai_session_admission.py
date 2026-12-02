@@ -1737,3 +1737,48 @@ class AdmissionSignalRestorationTests(unittest.TestCase):
         self.assertEqual(restoring, list(ADMISSION_SIGNALS))
         for signum in ADMISSION_SIGNALS[1:]:
             self.assertIs(signal.getsignal(signum), DISTINCT_HANDLERS[signum])
+
+    def test_signal_during_restore_waits_until_every_handler_is_back(self):
+        def raising_interrupt(_signum, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGINT, raising_interrupt)
+        expected = {**DISTINCT_HANDLERS, signal.SIGINT: raising_interrupt}
+        real_signal = signal.signal
+
+        def restore_then_interrupt(signum, handler):
+            previous = real_signal(signum, handler)
+            if signum == signal.SIGINT and handler is raising_interrupt:
+                # Ctrl-C right after SIGINT is back and before the other two are.
+                signal.raise_signal(signal.SIGINT)
+            return previous
+
+        channel = self._channel()
+        with (
+            patch.object(admission.signal, "signal", side_effect=restore_then_interrupt),
+            patch.object(admission, "_run_admission_session", return_value=0),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        for signum, handler in expected.items():
+            self.assertIs(signal.getsignal(signum), handler, signal.Signals(signum).name)
+
+    def test_failed_restore_after_failed_cleanup_keeps_the_cleanup_error(self):
+        cleanup = RuntimeError("cleanup failed")
+        real_signal = signal.signal
+
+        def refuse_interrupt_restore(signum, handler):
+            if signum == signal.SIGINT and handler is DISTINCT_HANDLERS[signum]:
+                raise TypeError("restore refused")
+            return real_signal(signum, handler)
+
+        channel = self._channel(cleanup)
+        with (
+            patch.object(admission.signal, "signal", side_effect=refuse_interrupt_restore),
+            patch.object(admission, "_run_admission_session", return_value=0),
+            self.assertRaisesRegex(TypeError, "restore refused") as raised,
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        self.assertIs(raised.exception.__context__, cleanup)
+        for signum in ADMISSION_SIGNALS[1:]:
+            self.assertIs(signal.getsignal(signum), DISTINCT_HANDLERS[signum])
