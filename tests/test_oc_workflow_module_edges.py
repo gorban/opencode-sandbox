@@ -15,7 +15,7 @@ import unittest
 import unittest.mock
 from unittest.mock import Mock
 
-from oc_workflow import canonical, dashboard_adapter as dashboard, engine, ports, restart, schema, spool, staging, store
+from oc_workflow import builtin_pipeline as pipeline, canonical, dashboard_adapter as dashboard, engine, ports, restart, schema, spool, staging, store
 from oc_workflow.builtin_pipeline import BUILTIN_PRD_DELIVERY_PIPELINE_TOML
 from oc_workflow.errors import (
     LeaseCheckUnavailableError,
@@ -1105,6 +1105,269 @@ class RestartHelperTests(unittest.TestCase):
                 (_Conn(), _observe_only(limits=[]), run)):
             with self.subTest(lock=lock, run=changed_run):
                 self.assertFalse(check(conn, changed_run, lock))
+
+
+def _endpoint(**changes):
+    values = {"endpoint_id": "ep-1", "socket_path": Path("/run/oc-broker.sock"), "allowed_uid": 1000,
+              "auth_token_sha256": "a" * 64, "daemon_incarnation": "b" * 64, "job_incarnation": "c" * 64}
+    values.update(changes)
+    return pipeline.SyntheticBrokerEndpoint(**values)
+
+
+class PipelineHelperTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.builtin = Path(scratch.name) / "builtin"
+        self.builtin.mkdir(mode=0o700)
+        self.asset = self.builtin / "asset.md"
+        self.asset.write_bytes(b"guide")
+        self.asset.chmod(0o400)
+        self.sha = hashlib.sha256(b"guide").hexdigest()
+
+    def failed(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def load(self, **kwargs):
+        values = {"expected_sha256": self.sha}
+        values.update(kwargs)
+        return pipeline.load_builtin_workflow_asset_nofollow(self.builtin, "asset.md", **values)
+
+    def test_tokens_names_and_owners(self):
+        self.assertFalse(pipeline._safe_str_equal(1, "1"))
+        self.assertEqual(pipeline.hash_broker_auth_token(b"t"), hashlib.sha256(b"t").hexdigest())
+        for token in (7, b""):
+            with self.subTest(token=token):
+                self.failed("INVALID_AUTH_TOKEN", pipeline.hash_broker_auth_token, token)
+        self.failed("INVALID_BUILTIN_FILENAME", pipeline._validate_builtin_asset_filename, "n" * 256)
+        self.failed("BUILTIN_ASSET_OWNER_MISMATCH", pipeline._validate_builtin_asset_stat, _stat(0o100400),
+                    filename="f", expected_uid=os.geteuid() + 1, max_bytes=10)
+
+    def test_assets_fail_closed_on_bad_reads(self):
+        self.assertEqual(self.load(), "guide")
+        self.failed("INT_OUT_OF_RANGE", self.load, expected_uid=-1)
+        with unittest.mock.patch.object(pipeline, "read_exact_bounded", side_effect=OSError("io")):
+            self.failed("BUILTIN_ASSET_READ_FAILED", self.load)
+        with unittest.mock.patch.object(pipeline, "read_exact_bounded", return_value=b"gu"):
+            self.failed("BUILTIN_ASSET_SIZE_CHANGED", self.load)
+        self.asset.chmod(0o600)
+        self.asset.write_bytes(b"\xff\xfe")
+        self.asset.chmod(0o400)
+        self.failed("BUILTIN_ASSET_INVALID_UTF8", self.load, expected_sha256=hashlib.sha256(b"\xff\xfe").hexdigest())
+
+    def test_asset_layouts(self):
+        (self.builtin / "workflows").write_text("not a directory")
+        self.assertEqual(pipeline._resolve_builtin_asset_dirs(self.builtin), (self.builtin, self.builtin))
+        with unittest.mock.patch.object(pipeline.os, "lstat", side_effect=PermissionError("denied")):
+            self.failed("UNTRUSTED_BUILTIN_DIR", pipeline._resolve_builtin_asset_dirs, self.builtin)
+
+    def test_endpoints_are_synthetic_and_local(self):
+        for changes, code in (({"socket_path": "/run/x"}, "INVALID_SOCKET_PATH"),
+                              ({"socket_path": Path("relative.sock")}, "INVALID_SOCKET_PATH"),
+                              ({"model_id": "Bad Model"}, "INVALID_SYNTHETIC_MODEL_ID"),
+                              ({"route": "synthetic:other"}, pipeline.ERR_SYNTHETIC_TO_LIVE_SUBSTITUTION_DENIED)):
+            with self.subTest(code=code, changes=sorted(changes)):
+                self.failed(code, _endpoint, **changes)
+
+    def test_dispatcher_refuses_live_routes_and_mixed_snapshots(self):
+        dispatcher = pipeline.Wave1SyntheticRouteDispatcher(daemon_incarnation="b" * 64)
+        self.assertEqual(dispatcher.daemon_incarnation, "b" * 64)
+        reject = dispatcher.reject_live_route_attachment
+        self.failed("INVALID_SNAPSHOT", reject, [], requested_route_kind="live")
+        self.failed(pipeline.ERR_SYNTHETIC_TO_LIVE_SUBSTITUTION_DENIED, pipeline._extract_snapshot_route_pins,
+                    {"semantics_version": "a", "plan_body": {"semantics_version": "b"}})
+        self.failed(pipeline.ERR_WAVE1_LIVE_ROUTE_FORBIDDEN, reject, {"route_kind": "live"},
+                    requested_route_kind="live")
+        live_plan = SimpleNamespace(route_kind="live", semantics_version="x")
+        self.failed(pipeline.ERR_WAVE1_LIVE_ROUTE_FORBIDDEN, dispatcher.verify_dispatch, plan=live_plan, lease=None,
+                    binding=SimpleNamespace(route_kind="synthetic"), endpoint=_endpoint(), live_job_incarnation="c" * 64,
+                    peer_uid=1000, presented_auth_token_sha256="a" * 64, now_us=1)
+        self.failed("INVALID_LEASE", dispatcher._verify_lease_and_incarnations, plan=live_plan,
+                    lease=SimpleNamespace(revoked=1), endpoint=_endpoint(), live_job_incarnation="c" * 64,
+                    selection_epoch=1, now_us=1)
+
+    def test_nonces_avoid_text_they_wrap(self):
+        with unittest.mock.patch.object(pipeline.secrets, "token_hex", side_effect=["ab" * 16, "cd" * 16]):
+            _, nonce = pipeline.wrap_untrusted_data("x" + "ab" * 16)
+        self.assertEqual(nonce, "cd" * 16)
+        with unittest.mock.patch.object(pipeline.secrets, "token_hex", return_value="ab" * 16):
+            self.failed("NONCE_GENERATION_FAILED", pipeline.wrap_untrusted_data, "ab" * 16)
+
+
+PIPE_GATE = "gate_" + "c" * 24
+
+
+def _gate_row(**changes):
+    row = {"item_id": PIPE_GATE, "awakeable_ref": "a" * 64, "resolution_note": None,
+           "expected_artifact_digest": "d" * 64, "expected_commit_sha": "b" * 40, "expected_tree_oid": "c" * 40,
+           "expected_base_commit_sha": "a" * 40, "expected_repo_id": "repo", "workflow_run_id": "r",
+           "lane_key": "main", "step_id": "s", "source_kind": "host_workflow_engine", "kind": "human_gate_async",
+           "lane_paused": 1, "status": "resolved", "item_revision": 2, "resolution_decision": "request_changes"}
+    row.update(changes)
+    return row
+
+
+def _normal_receipt(**changes):
+    detail = {"item_id": PIPE_GATE, "verified_review_pin_v2_sha256": "e" * 64, "verified_artifact_digest": "d" * 64,
+              "verified_commit_sha": "b" * 40, "verified_tree_oid": "c" * 40, "verified_base_commit_sha": "a" * 40,
+              "verified_repo_id": "repo"}
+    detail.update(changes)
+    return detail
+
+
+class PipelineReceiptTests(unittest.TestCase):
+    def failed(self, code, call, *args, **kwargs):
+        with self.assertRaises(WorkflowError) as raised:
+            call(*args, **kwargs)
+        self.assertEqual(raised.exception.code, code)
+
+    def test_small_parsers(self):
+        self.assertIs(pipeline._parse_store_started_by_role("orchestrator"), Role.ORCHESTRATOR)
+        self.failed(pipeline.ERR_UNSUPPORTED_ROLE, pipeline._parse_store_started_by_role, "job")
+        self.failed("GATE_HANDOFF_NOTE_INVALID", pipeline._extract_gate_note, {"resolution_note": 1})
+        self.assertIsNone(pipeline._parse_audit_detail_dict("{bad"))
+        reuse = pipeline._ERR_STEP_INPUT_REUSE_MISMATCH
+        nonce = "0" * 32
+        prefix = f'<oc-untrusted-data nonce="{nonce}">'
+        normalize = pipeline._normalize_nonce_fields
+        for wrapped in (prefix + "text", prefix + nonce + "</oc-untrusted-data>"):
+            with self.subTest(wrapped=wrapped[-20:]):
+                self.failed(reuse, normalize, {"brief": wrapped, "nonce": nonce}, (("brief", "nonce"),), label="x")
+        self.failed(reuse, pipeline._parse_json_object_bytes, b"[]", label="x")
+        self.failed(reuse, pipeline._assert_logical_payload_match, b'{"a": 1}', b'{"a":1}', nonce_pairs=(), label="x")
+
+    def test_fresh_listing_refuses_a_swapped_directory(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                real = os.fstat(fd)
+                moved = os.stat_result((real.st_mode, real.st_ino + 1, real.st_dev, 1, 0, 0, 0, 0, 0, 0))
+                with unittest.mock.patch.object(pipeline.os, "fstat", side_effect=[real, moved]):
+                    self.failed(pipeline._ERR_STEP_INPUT_REUSE_MISMATCH, pipeline._list_dir_entries_fresh, fd)
+            finally:
+                os.close(fd)
+
+    def test_receipt_details_must_match_their_digest_and_linkage(self):
+        verify = pipeline._verify_gate_receipt_detail
+        invalid = pipeline._ERR_GATE_RECEIPT_INVALID
+        args = {"run_id": "r", "lane_key": "main", "prev_step_id": "s", "run_spec_digest": "p" * 64,
+                "item_id": PIPE_GATE, "awakeable_ref": "a" * 64, "expected_note_digest": None}
+        self.failed(invalid, verify, {"ts_us": 1, "decided_at_us": 2}, expected_receipt_digest="x", **args)
+        detail = {"ts_us": 1, "decided_at_us": 1, "workflow_run_id": "other"}
+        self.failed(invalid, verify, detail, expected_receipt_digest="0" * 64, **args)
+        digest = canonical.domain_sha256(pipeline.RECEIPT_DIGEST_DOMAIN, {"decided_at_us": 1, "workflow_run_id": "other"})
+        self.failed(invalid, verify, detail, expected_receipt_digest=digest, **args)
+
+    def test_a_receipt_must_be_found_in_the_audit_log(self):
+        rows = [{"id": 1, "entry_hash": "h", "detail_json": "{bad"},
+                {"id": 2, "entry_hash": "h", "detail_json": json.dumps({"receipt_digest": "other"})}]
+        self.failed(pipeline._ERR_GATE_RECEIPT_INVALID, pipeline._load_verified_gate_receipt_in_conn,
+                    _Conn((("audit_log", rows),)), run_id="r", lane_key="main", prev_step_id="s",
+                    run_spec_digest="p" * 64, expected_receipt_digest="d" * 64, gate_row=_gate_row(),
+                    feedback_note="note")
+
+    def test_normal_receipts_carry_exactly_the_verified_pins(self):
+        extract = pipeline._extract_normal_gate_pins_from_receipt
+        invalid = pipeline._ERR_GATE_RECEIPT_INVALID
+        params = {"repo_id": "repo", "base_commit_sha": "a" * 40}
+        for detail, code in ((_normal_receipt(observed_commit_sha="b" * 40), invalid),
+                             (_normal_receipt(verified_review_pin_v2_sha256=None), invalid),
+                             (_normal_receipt(verified_commit_sha=""), "GATE_HANDOFF_PINS_INCOMPLETE"),
+                             (_normal_receipt(verified_tree_oid="f" * 40), invalid)):
+            with self.subTest(code=code):
+                self.failed(code, extract, detail=detail, gate_row=_gate_row(), params=params, receipt_digest="d" * 64)
+        self.failed("GATE_HANDOFF_RUN_PIN_MISMATCH", extract, detail=_normal_receipt(), gate_row=_gate_row(),
+                    params={**params, "repo_id": "other"}, receipt_digest="d" * 64)
+
+    def test_anomaly_receipts_carry_only_observed_pins(self):
+        extract = pipeline._extract_anomaly_handoff_from_receipt
+        self.failed(pipeline._ERR_GATE_RECEIPT_INVALID, extract, detail={"verified_commit_sha": "b" * 40},
+                    receipt_digest="d" * 64)
+        handoff = extract(detail={"item_id": PIPE_GATE, "observed_commit_sha": "b" * 40}, receipt_digest="d" * 64)
+        self.assertEqual(handoff.observed_pins, {"observed_commit_sha": "b" * 40})
+
+    def test_prior_verify_failures_must_match_their_journal_entry(self):
+        load = pipeline._load_prior_verify_failure_in_conn
+        missing = pipeline._ERR_MISSING_PRIOR_VERIFY
+        failing = _evidence(exit_code=1, passed=False)
+        doc, _, digest = spool.canonicalize_verify_evidence(failing)
+
+        def event(**payload):
+            body = {"outcome_code": "verify_failed", "output_digest": digest, "verify_evidence": doc}
+            body.update(payload)
+            return _Conn((("workflow_event_log", [{"seq": 3, "entry_hash": "h", "payload_json": json.dumps(body)}]),))
+
+        def call(conn, output_digest=digest):
+            return load(conn, run_id="r", lane_key="main", prev_step={"step_id": "s", "output_digest": output_digest},
+                        expected_base_commit_sha=SHA_A)
+
+        self.assertEqual(call(event()).handoff.source_verify_exit_code, 1)
+        broken = _Conn((("workflow_event_log", [{"seq": 3, "entry_hash": "h", "payload_json": "{bad"}]),))
+        for conn, output_digest in ((event(), None), (event(), "x"), (_Conn(), digest), (broken, digest),
+                                    (event(outcome_code="verify_passed"), digest), (event(verify_evidence=[]), digest),
+                                    (event(verify_evidence={"exit_code": 1}), digest),
+                                    (event(output_digest="0" * 64), "0" * 64)):
+            with self.subTest(output_digest=output_digest):
+                self.failed(missing, call, conn, output_digest)
+
+    def test_predecessors_are_required_and_only_some_hand_off(self):
+        load = pipeline._load_predecessor_handoff_in_conn
+        args = {"run_id": "r", "lane_key": "main", "successor_step_id": "s2", "step_order": 2,
+                "run_spec_digest": "p" * 64, "params": {}}
+        self.failed("MISSING_PREDECESSOR_STEP", load, _Conn(), **args)
+        plain = {"step_id": "s1", "step_kind": "execute", "status": "completed", "outcome_code": "lane_completed",
+                 "output_digest": None}
+        self.assertEqual(load(_Conn((("workflow_steps", [plain]),)), **args), (plain, None, None))
+
+    def test_successor_loading_needs_its_run_step_and_parameters(self):
+        load = pipeline._load_successor_handoff_in_conn
+        args = {"run_id": "r", "lane_key": "main", "successor_step_id": "s2"}
+        self.failed("RUN_NOT_FOUND", load, _Conn(), **args)
+        run = {"run_parameters_json": "{bad", "started_by_role": "operator", "status": "running", "spec_digest": "p"}
+        step = {"step_order": 2, "step_kind": "execute", "status": "pending"}
+        self.failed("STEP_NOT_FOUND", load, _Conn((("workflow_runs", [run]),)), **args)
+        for params_json in ("{bad", "[]"):
+            with self.subTest(params_json=params_json):
+                conn = _Conn((("workflow_runs", [{**run, "run_parameters_json": params_json}]),
+                              ("workflow_steps", [step])))
+                self.failed("RUN_PARAMETERS_JSON_INVALID", load, conn, **args)
+        self.failed("INVALID_STORE", pipeline.stage_successor_step_inputs_from_store, store=object(),
+                    state_root=Path("/"), run_id="r", lane_key="main", successor_step_id="s2")
+
+    def test_caller_verify_evidence_must_match_the_committed_failure(self):
+        check = pipeline._validate_optional_caller_verify_evidence
+        failing = _evidence(exit_code=1, passed=False, output_excerpt="failed")
+        _, _, digest = spool.canonicalize_verify_evidence(failing)
+        committed = pipeline.VerifyFailureHandoff(
+            source_verify_step_id="s", source_verify_output_digest=digest, source_verify_exit_code=1,
+            source_verify_passed=False, source_base_commit_sha=SHA_A, source_candidate_commit_sha=SHA_B,
+            source_candidate_tree_oid=SHA_C, output_excerpt="failed")
+        self.assertIsNone(check(failing, committed_handoff=committed, expected_base_commit_sha=SHA_A))
+        self.failed("INVALID_VERIFY_PROVENANCE", check, _evidence(provenance="operator"), committed_handoff=committed,
+                    expected_base_commit_sha=SHA_A)
+        self.failed("INVALID_VERIFY_EVIDENCE", check, _evidence(exit_code=True), committed_handoff=committed,
+                    expected_base_commit_sha=SHA_A)
+
+    def test_prior_gate_loading_checks_the_receipt_digest_and_kind(self):
+        load = pipeline._load_prior_gate_handoff_in_conn
+        conn = _Conn((("human_inbox_items", [_gate_row()]),))
+        args = {"run_id": "r", "lane_key": "main", "run_spec_digest": "p" * 64,
+                "params": {"repo_id": "repo", "base_commit_sha": "a" * 40}}
+        self.failed(pipeline._ERR_MISSING_PRIOR_GATE, load, conn, prev_step={"step_id": "s", "output_digest": None}, **args)
+        self.failed(pipeline._ERR_GATE_RECEIPT_INVALID, load, conn, prev_step={"step_id": "s", "output_digest": "x"},
+                    **args)
+        step = {"step_id": "s", "output_digest": "d" * 64}
+        with unittest.mock.patch.object(pipeline, "_load_verified_gate_receipt_in_conn",
+                                        return_value=({"pin_anomaly_recovery": "yes"}, 1, "h", "s")):
+            self.failed(pipeline._ERR_GATE_RECEIPT_INVALID, load, conn, prev_step=step, **args)
+        anomaly = {"pin_anomaly_recovery": True, "item_id": PIPE_GATE, "observed_lane_seq": 4}
+        with unittest.mock.patch.object(pipeline, "_load_verified_gate_receipt_in_conn",
+                                        return_value=(anomaly, 1, "h", "s")):
+            loaded = load(conn, prev_step=step, **args)
+        self.assertIsNone(loaded.gate_pins)
+        self.assertEqual(loaded.gate_anomaly.observed_pins, {"observed_lane_seq": 4})
 
 
 if __name__ == "__main__":
