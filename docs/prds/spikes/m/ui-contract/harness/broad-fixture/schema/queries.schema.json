@@ -1,0 +1,757 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/queries.schema.json",
+  "$defs": {
+    "req_one": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "request"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "res_one": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "inline_strings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 5
+          },
+          "maxItems": 4
+        },
+        "inline_ints": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9
+          },
+          "maxItems": 4
+        },
+        "inline_bools": {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          },
+          "maxItems": 4
+        },
+        "inline_nulls": {
+          "type": "array",
+          "items": {
+            "type": "null"
+          },
+          "maxItems": 4
+        },
+        "inline_objects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "a": {
+                "type": "string",
+                "maxLength": 3
+              },
+              "b": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9
+              }
+            },
+            "required": [
+              "a"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 3,
+          "minItems": 0
+        },
+        "nested_arrays": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 3
+            },
+            "maxItems": 3
+          },
+          "maxItems": 3
+        },
+        "nested_three": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9
+              },
+              "maxItems": 2
+            },
+            "maxItems": 2
+          },
+          "maxItems": 2
+        },
+        "nested_one_of": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/Leaf1"
+                },
+                {
+                  "$ref": "common.schema.json#/$defs/Leaf2"
+                }
+              ]
+            },
+            "maxItems": 3
+          },
+          "maxItems": 3
+        },
+        "inline_one_of": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "x"
+                  },
+                  "n": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9
+                  }
+                },
+                "required": [
+                  "kind",
+                  "n"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "y"
+                  },
+                  "s": {
+                    "type": "string",
+                    "maxLength": 4
+                  }
+                },
+                "required": [
+                  "kind",
+                  "s"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "maxItems": 3
+        },
+        "long_enum_items": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "member_00",
+              "member_01",
+              "member_02",
+              "member_03",
+              "member_04",
+              "member_05",
+              "member_06",
+              "member_07",
+              "member_08",
+              "member_09",
+              "member_10",
+              "member_11",
+              "member_12",
+              "member_13",
+              "member_14",
+              "member_15",
+              "member_16",
+              "member_17",
+              "member_18",
+              "member_19",
+              "member_20",
+              "member_21",
+              "member_22",
+              "member_23",
+              "member_24",
+              "member_25",
+              "member_26",
+              "member_27",
+              "member_28",
+              "member_29"
+            ]
+          },
+          "maxItems": 3
+        },
+        "long_union_items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber1"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber2"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber3"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber4"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber5"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber6"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber7"
+              },
+              {
+                "$ref": "common.schema.json#/$defs/LeafKindNumber8"
+              }
+            ]
+          },
+          "maxItems": 3
+        },
+        "long_inline_union": {
+          "oneOf": [
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber1"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber2"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber3"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber4"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber5"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber6"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber7"
+            },
+            {
+              "$ref": "common.schema.json#/$defs/LeafKindNumber8"
+            }
+          ]
+        },
+        "refs": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/$defs/Leaves"
+          },
+          "maxItems": 3
+        },
+        "long_union": {
+          "$ref": "common.schema.json#/$defs/ManyLeaves"
+        },
+        "wrapped": {
+          "$ref": "common.schema.json#/$defs/Wrapped"
+        },
+        "mixed": {
+          "$ref": "common.schema.json#/$defs/Mixed"
+        },
+        "long_enum": {
+          "type": "string",
+          "enum": [
+            "member_00",
+            "member_01",
+            "member_02",
+            "member_03",
+            "member_04",
+            "member_05",
+            "member_06",
+            "member_07",
+            "member_08",
+            "member_09",
+            "member_10",
+            "member_11",
+            "member_12",
+            "member_13",
+            "member_14",
+            "member_15",
+            "member_16",
+            "member_17",
+            "member_18",
+            "member_19",
+            "member_20",
+            "member_21",
+            "member_22",
+            "member_23",
+            "member_24",
+            "member_25",
+            "member_26",
+            "member_27",
+            "member_28",
+            "member_29"
+          ]
+        },
+        "deep": {
+          "type": "object",
+          "properties": {
+            "a": {
+              "type": "object",
+              "properties": {
+                "b": {
+                  "type": "object",
+                  "properties": {
+                    "c": {
+                      "type": "object",
+                      "properties": {
+                        "d": {
+                          "type": "object",
+                          "properties": {
+                            "leaf": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9
+                            },
+                            "opt": {
+                              "type": "string",
+                              "maxLength": 3
+                            }
+                          },
+                          "required": [
+                            "leaf"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "d"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "c"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "b"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "a"
+          ],
+          "additionalProperties": false
+        },
+        "nullable_inline": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "x": {
+              "type": "string",
+              "maxLength": 3
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "nested_pattern_one_of": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-z]{1,5}$",
+                  "maxLength": 5
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{1,5}$",
+                  "maxLength": 5
+                }
+              ]
+            },
+            "maxItems": 3
+          },
+          "maxItems": 3
+        },
+        "nested_wide_one_of": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "w1"
+                    },
+                    "p1": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p2": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p3": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p4": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p5": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p6": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p7": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p8": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p9": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "w2"
+                    },
+                    "p1": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p2": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p3": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p4": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p5": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p6": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p7": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p8": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p9": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "maxItems": 3
+          },
+          "maxItems": 3
+        },
+        "nested_obj": {
+          "type": "object",
+          "properties": {
+            "pick": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "a1"
+                    },
+                    "p1": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p2": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p3": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p4": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p5": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p6": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p7": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p8": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p9": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "b"
+                    },
+                    "sub": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "const": "c1"
+                            },
+                            "p1": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p2": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p3": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p4": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p5": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p6": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p7": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p8": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p9": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "const": "c2"
+                            },
+                            "p1": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p2": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p3": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p4": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p5": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p6": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p7": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p8": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p9": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "sub"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": [
+            "pick"
+          ],
+          "additionalProperties": false
+        },
+        "deep_three": {
+          "$ref": "common.schema.json#/$defs/DeepThree"
+        },
+        "optional_array": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": false
+          },
+          "maxItems": 2
+        }
+      },
+      "required": [
+        "ok",
+        "inline_strings",
+        "nested_one_of",
+        "deep"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

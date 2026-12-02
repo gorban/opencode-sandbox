@@ -89,6 +89,13 @@ SUITES = (
          '-s', 'docs/prds/spikes/i4c/native-holder', '-p', 'test_owner.py'),
         unittest=True,
     ),
+    Suite(
+        'UI contract generated code',
+        'docs/prds/spikes/m/ui-contract/harness/test_generated.py',
+        ('python3', '-B', '-m', 'unittest', 'discover',
+         '-s', 'docs/prds/spikes/m/ui-contract/harness', '-p', 'test_generated.py'),
+        unittest=True,
+    ),
     discover('Bridge merge core', 'bridge_merge_core.py'),
     script('Launcher and setup lifecycle', 'tests/setup-lifecycle.py', 'python3', '-B', unittest=True),
     script('Host state leaves', 'tests/host_state_leaves.py', 'python3', '-B'),

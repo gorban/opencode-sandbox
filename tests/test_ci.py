@@ -760,6 +760,8 @@ class PortableTests(unittest.TestCase):
              '-p', 'test_evidence.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/i4c/native-holder',
              '-p', 'test_owner.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/m/ui-contract/harness',
+             '-p', 'test_generated.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'bridge_merge_core.py'),
             ('python3', '-B', 'tests/setup-lifecycle.py'),
             ('python3', '-B', 'tests/host_state_leaves.py'),
