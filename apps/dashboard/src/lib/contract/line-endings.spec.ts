@@ -1,7 +1,10 @@
-// No committed file under contract/ or fixtures/ holds a CR byte (0x0d). There is no .gitattributes: the contract and fixture digests
-// hash raw bytes, and a checkout that converts LF to CRLF (core.autocrlf=true) must fail here, loudly, instead of passing silently.
+// No committed file under contract/ or fixtures/ holds a CR byte (0x0d), and neither does any spike source the generator reads.
+// There is no .gitattributes: the contract and fixture digests hash raw bytes, and a checkout that converts LF to CRLF
+// (core.autocrlf=true) must fail here, loudly, instead of passing silently.
 // This is a raw-byte check on purpose. JSON.parse treats CR as whitespace, so a digest over parsed data would not see it, and the
 // .ts and .mjs sources have no digest at all. The schema/ files and DIGEST are also refused by validateFiles (schema-index.ts).
+// The two spike source directories are what fixtures/generate/ reads as bytes (DESIGN_SRC and WEBUI_SRC, and the files the merge
+// map names beside them); CRLF there changes manifest.json and merge-map.json, and only some of those files are hashed.
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -9,7 +12,13 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const LIB = fileURLToPath(new URL('..', import.meta.url));
-const TREES = ['contract', 'fixtures'];
+const REPO = join(LIB, '..', '..', '..', '..');
+const TREES = [
+  join(LIB, 'contract'),
+  join(LIB, 'fixtures'),
+  join(REPO, 'docs/prds/spikes/m/dashboard-design/brief/fixtures'),
+  join(REPO, 'docs/prds/spikes/m/web-ui/fixtures')
+];
 const CR = 0x0d;
 
 /** Every file under `dir` (relative to `base`, sorted); anything that is not a plain file or directory is an error. */
@@ -48,9 +57,14 @@ describe('line endings of the committed files', () => {
     expect(fixtures.filter((rel) => rel.endsWith('.json')).length).toBeGreaterThan(100);
   });
 
+  it('finds the four spike source files the generator reads', () => {
+    expect(filesUnder(TREES[2]!)).toContain('workspace.json');
+    for (const name of ['bootstrap.html', 'csp-manifest.json', 'workspace.mjs']) expect(filesUnder(TREES[3]!)).toContain(name);
+  });
+
   for (const tree of TREES) {
-    it(`holds no CR byte anywhere under ${tree}/`, () => {
-      expect(withCr(join(LIB, tree))).toEqual([]);
+    it(`holds no CR byte anywhere under ${relative(REPO, tree)}/`, () => {
+      expect(withCr(tree)).toEqual([]);
     });
   }
 

@@ -16,15 +16,20 @@ third-party code, so the container gets as little as possible and SELinux confin
   - The paths are `apps/dashboard`, this directory, and the two spike fixture sources under
     `docs/prds/spikes/m/`.
   - The copy holds tracked files and untracked files that are not ignored, and never `.git`.
-  - A symlink among them (committed, untracked, or a tracked file turned into one), a symlink as any
-    parent directory of a staged file or as a staged root (even one whose own name is ignored), a
-    mode-120000 index entry or any other non-regular entry makes the run exit non-zero before
-    Podman starts. It is never skipped or followed, because a spec that walks the staged tree would
-    never see it.
+  - The run exits non-zero before Podman starts, and never skips or follows, for each of these among
+    the staged files: a symlink (committed, untracked, or a tracked file turned into one), a symlink
+    as any parent directory or as a staged root (even one whose own name is ignored), a mode-120000
+    index entry, and an existing entry that is not a regular file (for example a directory where a
+    file is listed).
+  - Three cases pass without a report, and none can carry bytes in: an untracked FIFO or other special
+    file (git does not list it, so it is never staged), a gitlink with no directory, and a tracked
+    file that has been deleted (rsync ignores a missing source).
   - The check runs again after the copy, so a link still present after the copy is refused. A parent
     directory swapped to a link and back during the copy is not detected. That is an accepted
     residual: anything able to do it can already write the checkout, and the bytes it brings in
-    still face every spec, including the CR guard.
+    still face every spec. `contract/line-endings.spec.ts` refuses a CR byte in `contract/`,
+    `fixtures/` and both spike source directories, and `schema-index.spec.ts` checks the committed
+    `index.json` and `DIGEST`.
   - Untracked files elsewhere in the checkout are not visible.
 - **Dependency cache:** mounted as an overlay, so anything written there is discarded.
 - **Container:** `HOME` and `/tmp` are `nosuid,nodev,noexec` tmpfs, and the root filesystem is
@@ -42,6 +47,11 @@ read-write in its place, so the container cannot replace any ancestor. After the
 
 - It walks the output without following links and makes every entry owner-readable, so nothing
   can hide below an unreadable directory.
+- Before anything else it refuses a target directory, or any directory from the repository root down
+  to it, that is a symlink or not a directory. Only then are targets checked below it.
+  That chain is checked once, before writing. A directory above the target swapped for a link between
+  that check and the writes is not re-checked: an accepted residual, since anything able to do that can
+  already write the checkout.
 - It refuses any entry that is not a regular file or a directory, any file with more than one
   link, and output beyond 4,096 entries, 4 MiB per file or 64 MiB in total.
 - It reads only the expected files, each opened with `O_NOFOLLOW`:
@@ -60,8 +70,9 @@ removed at start.
 python3 -I -B -m unittest discover -s docs/prds/spikes/m/ui-contract/harness -p test_copy_back.py
 ```
 
-`test_run_stage.sh` checks that refusal in a scratch repository under `~/.cache`, with a stub in place of
-Podman and a scratch dependency cache, so no container starts and nothing is installed. To run it
+`test_run_stage.sh` checks that refusal, and the refusal of a symlinked `package.json` or
+`package-lock.json` by `install`, in a scratch repository under `$TMPDIR` (else `~/.cache`), with a
+stub in place of Podman and a scratch dependency cache, so no container starts and nothing is installed. To run it
 against another copy of `run.sh`, pass its path:
 
 ```bash

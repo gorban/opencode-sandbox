@@ -135,6 +135,27 @@ def listed(manifest_bytes):
     return {check_name(rel) for rel in files}
 
 
+def check_target_chain(root, target_dir):
+    """Refuse unless ROOT and every directory from ROOT down to TARGET_DIR is a real directory, not a link.
+
+    safe_target() only looks below the target directory, so a link at the target itself, or at any
+    ancestor between the repository root and it, would send every write somewhere else.
+    """
+    root, target_dir = str(root), str(target_dir)
+    below = os.path.relpath(target_dir, root)
+    if below == os.pardir or below.startswith(os.pardir + os.sep):
+        fail(f"target is not below the repository root: {target_dir!r}")
+    path = root
+    for part in [None] + ([] if below == os.curdir else below.split(os.sep)):
+        path = path if part is None else os.path.join(path, part)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            fail(f"repository path is missing: {path!r}")
+        if not stat.S_ISDIR(info.st_mode):
+            fail(f"repository path is a link or not a directory: {path!r}")
+
+
 def safe_target(repo_dir, rel, create=False):
     """Return REPO_DIR/rel after checking that no existing component is a symlink."""
     path = repo_dir
@@ -213,8 +234,13 @@ def copy_schema(out_dir, repo_dir):
         write_if_changed(safe_target(repo_dir, name), data)
 
 
-def copy_back(fixtures, out_dir, repo_dir):
-    """Check OUT_DIR, then copy its expected outputs into REPO_DIR (fixtures, or schema if not FIXTURES)."""
+def copy_back(fixtures, out_dir, repo_dir, root=None):
+    """Check OUT_DIR, then copy its expected outputs into REPO_DIR (fixtures, or schema if not FIXTURES).
+
+    With ROOT, REPO_DIR and every directory above it down to ROOT must be real directories first.
+    """
+    if root is not None:
+        check_target_chain(root, repo_dir)
     normalise(out_dir)
     if fixtures:
         copy_fixtures(out_dir, repo_dir)
@@ -255,9 +281,9 @@ def main(argv):
         fail("usage: copy_back.py fixtures|schema, run from the writer's output directory")
     require_stage_output()
     if argv[1] == "fixtures":
-        copy_back(True, os.curdir, FIXTURES_DIR)
+        copy_back(True, os.curdir, FIXTURES_DIR, REPO_ROOT)
     else:
-        copy_back(False, os.curdir, SCHEMA_DIR)
+        copy_back(False, os.curdir, SCHEMA_DIR, REPO_ROOT)
 
 
 if __name__ == "__main__":

@@ -9,20 +9,26 @@
 # repository, so a regression run against an older run.sh (for example `git show HEAD:...run.sh >
 # /some/file`) never sees the real checkout. Podman is a stub that records a call and exits 97, so no
 # container ever starts; the cache is scratch, so nothing is installed. The scratch directory is under
-# ~/.cache (not /tmp) and is removed on exit.
+# $TMPDIR, else ~/.cache (this devbox's /tmp is owned by nobody), and is removed on exit.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 under_test=$(readlink -f -- "${1:-$here/run.sh}")
 [[ -f $under_test ]] || { echo "test_run_stage.sh: no such script: $under_test" >&2; exit 2; }
-install -d -m 0700 "$HOME/.cache"
-scratch=$(mktemp -d "$HOME/.cache/oc-uic-stage-test.XXXXXX")
+# The parent is $TMPDIR when set, else ~/.cache (this devbox's /tmp is owned by nobody). An existing parent keeps
+# its mode; mktemp -d makes the scratch directory itself 0700.
+parent=${TMPDIR:-$HOME/.cache}
+mkdir -p -- "$parent"
+scratch=$(mktemp -d "$parent/oc-uic-stage-test.XXXXXX")
 trap 'chmod -R u+rwX -- "$scratch" 2>/dev/null || true; rm -rf -- "$scratch"' EXIT
 
 rel=docs/prds/spikes/m/ui-contract/harness
 repo=$scratch/repo
 fx=apps/dashboard/src/lib/fixtures
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
-g() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+g() {
+  local -a git_args=("$@")
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "${git_args[@]}"
+}
 
 mkdir -p "$repo/$rel" "$repo/$fx" "$scratch/bin" "$scratch/cache/node_modules"
 cp "$under_test" "$repo/$rel/run.sh"
@@ -37,19 +43,27 @@ g add -A
 g commit -q -m base
 
 pass=0 fail=0
-# attempt NAME: run `run.sh test`; leaves its status in $status, stderr in $scratch/err, podman calls in $scratch/podman.calls.
+# attempt [COMMAND]: run `run.sh COMMAND` (default test); leaves its status in $status, stderr in $scratch/err, podman calls in $scratch/podman.calls.
 attempt() {
+  local command=${1:-test}
   rm -f "$scratch/podman.calls"
   status=0
-  PATH="$scratch/bin:$PATH" OC_UIC_CACHE="$scratch/cache" timeout 120 bash "$repo/$rel/run.sh" test \
+  PATH="$scratch/bin:$PATH" OC_UIC_CACHE="$scratch/cache" timeout 120 bash "$repo/$rel/run.sh" "$command" \
     >"$scratch/out" 2>"$scratch/err" </dev/null || status=$?
 }
-ok() { pass=$((pass + 1)); echo "ok   $1"; }
-bad() { fail=$((fail + 1)); echo "FAIL $1"; sed 's/^/     | /' "$scratch/err"; }
-expect_refused() {
-  attempt
-  if ((status != 0)) && [[ ! -e $scratch/podman.calls ]] && grep -q "run.sh: refusing to stage" "$scratch/err"; then ok "$1"; else
-    bad "$1 (status $status, podman called: $([[ -e $scratch/podman.calls ]] && echo yes || echo no))"; fi
+ok() {
+  local name=$1
+  pass=$((pass + 1)); echo "ok   $name"
+}
+bad() {
+  local name=$1
+  fail=$((fail + 1)); echo "FAIL $name"; sed 's/^/     | /' "$scratch/err"
+}
+expect_refused() { # expect_refused NAME [COMMAND]
+  local name=$1 command=${2:-test}
+  attempt "$command"
+  if ((status != 0)) && [[ ! -e $scratch/podman.calls ]] && grep -q "run.sh: refusing" "$scratch/err"; then ok "$name"; else
+    bad "$name (status $status, podman called: $([[ -e $scratch/podman.calls ]] && echo yes || echo no))"; fi
 }
 
 # Control: a clean tree reaches Podman, so the refusals below are the staging check and not a setup error.
@@ -109,6 +123,18 @@ chmod +x "$scratch/bin/rsync"
 printf 'sub\n' > "$repo/.git/info/exclude"
 expect_refused "a parent swapped for a link during the copy is refused before podman"
 rm -f "$scratch/bin/rsync"; restore_sub
+
+# 8. The install inputs. `install` is the only networked command, and its stubbed Podman must never be reached with a
+# linked package.json or package-lock.json. Control first: clean inputs do reach it.
+attempt install
+if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok "install with plain inputs reaches podman"; else bad "install with plain inputs reaches podman (status $status)"; fi
+for input in package.json package-lock.json; do
+  cp "$repo/$rel/$input" "$scratch/linked-$input"
+  rm -f "$repo/$rel/$input" && ln -s "$scratch/linked-$input" "$repo/$rel/$input"
+  expect_refused "install refuses a symlinked $input before podman" install
+  expect_refused "test refuses a symlinked $input before podman" test
+  rm -f "$repo/$rel/$input" && g checkout -q -- "$rel/$input"
+done
 
 # Control again: after removing everything, the tree is accepted.
 attempt

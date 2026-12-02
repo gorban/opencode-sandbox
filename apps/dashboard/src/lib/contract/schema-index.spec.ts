@@ -1,9 +1,11 @@
-// schema-index.ts: index.json `files` and DIGEST (WALKTHROUGH 2.1). Hermetic: every case works on
-// byte arrays or a scratch directory, never on the real schema/ directory.
+// schema-index.ts: index.json `files` and DIGEST (WALKTHROUGH 2.1). Every case works on byte arrays or a scratch directory, and
+// only the last block reads the real schema/ directory, read-only: it must be canonical (what `run.sh write-schema-index --check`
+// reports), so drift of any kind fails the normal test run and not only that command.
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ALLOWED_FILES, SCHEMA_BASE, checkIndex, comparePathBytes, computeDigest, computeEntries, drift, idOf, readSchemaDir, rebuild, renderDigest,
@@ -337,5 +339,35 @@ describe('cli entry', () => {
       process.argv = argv;
       process.exitCode = 0;
     }
+  });
+});
+
+describe('the committed schema directory', () => {
+  const REAL_SCHEMA_DIR = fileURLToPath(new URL('./schema/', import.meta.url));
+  /** A scratch copy of the real schema/ directory. */
+  const copyOfReal = (): string => {
+    const d = scratch();
+    for (const name of readdirSync(REAL_SCHEMA_DIR)) copyFileSync(join(REAL_SCHEMA_DIR, name), join(d, name));
+    return d;
+  };
+
+  it('is canonical: index.json and DIGEST match the files, with no BOM, CR or missing final newline', () => {
+    expect(checkIndex(REAL_SCHEMA_DIR)).toEqual([]);
+  });
+
+  it('is found drifting by the same check when a copy has a stale DIGEST, a BOM, a lost final newline or a stale index', () => {
+    expect(checkIndex(copyOfReal())).toEqual([]);
+    const digest = copyOfReal();
+    writeFileSync(join(digest, 'DIGEST'), `${'0'.repeat(64)}\n`);
+    expect(checkIndex(digest)).toEqual([expect.stringContaining('DIGEST: recorded value differs')]);
+    const bom = copyOfReal();
+    writeFileSync(join(bom, 'common.schema.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), readFileSync(join(bom, 'common.schema.json'))]));
+    expect(checkIndex(bom)).toContain('common.schema.json: starts with a byte order mark');
+    const newline = copyOfReal();
+    writeFileSync(join(newline, 'common.schema.json'), readFileSync(join(newline, 'common.schema.json'), 'utf8').replace(/\n$/, ''));
+    expect(checkIndex(newline).length).toBeGreaterThan(0);
+    const stale = copyOfReal();
+    writeFileSync(join(stale, 'index.json'), readFileSync(join(stale, 'index.json'), 'utf8').replace(/"sha256": "[0-9a-f]{64}"/, `"sha256": "${'1'.repeat(64)}"`));
+    expect(checkIndex(stale).length).toBeGreaterThan(0);
   });
 });

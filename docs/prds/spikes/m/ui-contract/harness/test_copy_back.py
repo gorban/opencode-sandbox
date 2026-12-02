@@ -177,6 +177,53 @@ class CopyBackTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(tool.stat().st_mode), 0o755)
         self.assertEqual(snapshot(fixtures), before)
 
+    def test_refuses_a_linked_target_directory_or_ancestor(self):
+        """The target directory and every directory above it up to the root must be real directories."""
+        root = Path(self.scratch.name) / "root"
+        target = root / "apps" / "lib" / "fixtures"
+        shutil.copytree(self.repo, target)
+        self.copy_with_root(root, target)  # a real chain is accepted
+        (self.out / "crew" / "a.json").write_text('{"ok": 2}\n')
+        for label, link in (("target", target), ("parent", target.parent), ("grandparent", target.parent.parent)):
+            with self.subTest(link=label):
+                real = link.with_name(link.name + ".real")
+                link.rename(real)
+                link.symlink_to(real.name)
+                try:
+                    before = snapshot(real)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        self.copy_with_root(root, target)
+                    self.assertIn("link or not a directory", stderr.getvalue())
+                    self.assertEqual(snapshot(real), before)
+                finally:
+                    link.unlink()
+                    real.rename(link)
+        linked_root = Path(self.scratch.name) / "root-link"
+        linked_root.symlink_to(root)
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.copy_with_root(linked_root, linked_root / "apps" / "lib" / "fixtures")
+        self.assertIn(str(linked_root), stderr.getvalue())
+        self.assertEqual((target / "crew" / "a.json").read_text(), '{"ok": 1}\n')
+
+    def copy_with_root(self, root, target):
+        copy_back.copy_back(True, str(self.out), str(target), str(root))
+
+    def test_the_command_line_refuses_a_linked_ancestor_of_the_fixtures(self):
+        script, fixtures = self.scratch_checkout()
+        dashboard = fixtures.parents[3]
+        real = dashboard.with_name("dashboard.real")
+        dashboard.rename(real)
+        dashboard.symlink_to(real.name)
+        before = snapshot(real)
+        stage = self.make_stage()
+        with open(stage / ".lock", "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_cli(script, stage / "out", "fixtures")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("link or not a directory", result.stderr)
+        self.assertEqual(snapshot(real), before)
+
     def test_copies_listed_files_and_deletes_unlisted_ones(self):
         self.copy()
         self.assertEqual((self.repo / "crew" / "a.json").read_text(), '{"ok": 1}\n')

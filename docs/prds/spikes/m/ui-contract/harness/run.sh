@@ -34,7 +34,18 @@ rel_harness=docs/prds/spikes/m/ui-contract/harness
 rel_lib=apps/dashboard/src/lib
 image='docker.io/library/node:24-alpine@sha256:61cf3202592df80f42ff3a595636e97039b351d1bd2a1c475f897f328e4870ed'
 cache=${OC_UIC_CACHE:-$HOME/.cache/oc-ui-contract-harness}
-[[ -f "$here/package-lock.json" ]] || { echo "run.sh: package-lock.json is required" >&2; exit 2; }
+# The install inputs must be plain files of this directory: the lockfile is hashed, and both are copied into
+# the container that has network access. Checked before the cache is touched and again right before the copy.
+refuse_linked_inputs() {
+  local f
+  for f in package.json package-lock.json; do
+    [[ -e "$here/$f" || -L "$here/$f" ]] || { echo "run.sh: $f is required" >&2; exit 2; }
+    if [[ -L "$here/$f" || ! -f "$here/$f" ]]; then
+      echo "run.sh: refusing to use $f: it is a symlink or not a regular file; nothing was run" >&2; exit 2
+    fi
+  done
+}
+refuse_linked_inputs
 install -d -m 0700 "$cache" "$cache/node_modules"
 lockhash=$(sha256sum "$here/package-lock.json" | cut -c1-64)
 name="oc-uic-harness-$$-$RANDOM"
@@ -77,7 +88,8 @@ refuse_nonregular() {
   local rec path dir rest part prefix bad=0
   local -A seen=()
   check_chain() { # check_chain DIR: refuse a symlink at DIR or at any ancestor below the repository root
-    rest=$1 prefix=''
+    local chain=$1
+    rest=$chain prefix=''
     while [[ -n $rest ]]; do
       part=${rest%%/*}
       if [[ $rest == */* ]]; then rest=${rest#*/}; else rest=''; fi
@@ -137,11 +149,10 @@ copy_back() {
 # run NETWORK TREE_MODE NODE_MODULES_MODE [extra podman args...] -- command...
 run() {
   local net=$1 tree=$2 nm=$3; shift 3
-  local extra=() arg found=0
-  while (($#)); do
-    arg=$1; shift
-    if [[ $arg == -- ]]; then found=1; break; fi
-    extra+=("$arg")
+  local -a args=("$@") extra=() container_cmd=()
+  local arg found=0
+  for arg in "${args[@]}"; do
+    if ((found)); then container_cmd+=("$arg"); elif [[ $arg == -- ]]; then found=1; else extra+=("$arg"); fi
   done
   ((found)) || { echo "run.sh: internal error: run() needs -- before the command" >&2; exit 2; }
   podman run --rm --name "$name" --network="$net" --http-proxy=false --userns=keep-id \
@@ -149,11 +160,12 @@ run() {
     --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1g --tmpfs /h:rw,nosuid,nodev,noexec,size=256m \
     -e HOME=/h -e npm_config_update_notifier=false -e npm_config_fund=false -e npm_config_audit=false \
     -v "$stage/tree:/work/repo:$tree" -v "$cache/node_modules:/work/node_modules:$nm" "${extra[@]}" \
-    -w "/work/repo/$rel_harness" "$image" "$@"
+    -w "/work/repo/$rel_harness" "$image" "${container_cmd[@]}"
 }
 
 install_deps() {
   # Install exactly the committed lockfile into the cache, never running package scripts.
+  refuse_linked_inputs
   install -d -m 0700 "$stage/tree/$rel_harness"
   cp "$here/package.json" "$here/package-lock.json" "$stage/tree/$rel_harness/"
   run bridge ro,Z rw,Z -- sh -c 'mkdir -p /tmp/i && cp package.json package-lock.json /tmp/i/ &&
