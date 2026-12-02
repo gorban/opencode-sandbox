@@ -197,6 +197,9 @@ qualifies.
     other admitted instances remain isolated; `select` is refused while any instance lease is active.
 - **Placement qualification gate:** A live combined OpenAI + Claude launch remains gated until the
   exact Claude host-isolated launch topology clears qualification and review.
+  The [Stage 0 analysis](spikes/i4/claude-stage0/AUTHORIZATION.md) changes that topology: the
+  recommended primary route is a sandbox shim bridged to a hardened host holder, and the API-key
+  fallback is a broker route with no holder. Update this gate once the route is chosen.
 - **Optional narrowing (`--provider KIND[/INSTANCE]`):** Passing `--provider KIND[/INSTANCE]`
   restricts one launch to a single already enabled instance, takes precedence over the default
   multi-provider catalog for that launch, and leaves persisted configuration and selections
