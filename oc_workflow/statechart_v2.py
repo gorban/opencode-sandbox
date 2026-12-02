@@ -2607,7 +2607,7 @@ def main():
         fail("Failed to init scratch repo")
     base_sha = manifest["base_sha"]
     fetch_verified(scratch, manifest["base_dir"], base_sha, "base", timeout_s)
-    rc, _, _ = run_git(scratch, ["checkout", "-q", "--detach", "--end-of-options", base_sha], timeout_s)
+    rc, _, _ = run_git(scratch, ["checkout", "-q", "--detach", base_sha], timeout_s)
     if rc != 0:
         fail("Failed to checkout base commit")
     merged_ids = []

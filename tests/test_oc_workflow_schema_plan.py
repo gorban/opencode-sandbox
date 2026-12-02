@@ -2431,23 +2431,23 @@ class TestWave2CStatechart(unittest.TestCase):
             self.assertFalse(canary_ssh.exists())
 
             # S-P2-1(b): host-only repo exfiltration via objects/info/alternates or .git gitfile refused!
-            secret_repo = root / "host_only_secret"
-            _v2_git(root, "clone", "-q", str(base_repo), str(secret_repo))
-            (secret_repo / "secret.txt").write_text("TOP_SECRET\n", encoding="utf-8")
-            _v2_git(secret_repo, "add", "secret.txt")
-            _v2_git(secret_repo, "commit", "-q", "-m", "secret")
-            secret_sha = _v2_git(secret_repo, "rev-parse", "HEAD")
+            host_only_repo = root / "host_only_repo"
+            _v2_git(root, "clone", "-q", str(base_repo), str(host_only_repo))
+            (host_only_repo / "host_only_marker.txt").write_text("HOST_ONLY_DATA\n", encoding="utf-8")
+            _v2_git(host_only_repo, "add", "host_only_marker.txt")
+            _v2_git(host_only_repo, "commit", "-q", "-m", "host-only")
+            host_only_sha = _v2_git(host_only_repo, "rev-parse", "HEAD")
 
             alt_branch = root / "alt_branch"
             _v2_git(root, "clone", "-q", str(base_repo), str(alt_branch))
             (alt_branch / ".git" / "objects" / "info" / "alternates").write_text(
-                f"{secret_repo / '.git' / 'objects'}\n", encoding="utf-8"
+                f"{host_only_repo / '.git' / 'objects'}\n", encoding="utf-8"
             )
             with self.assertRaises(WorkflowPolicyError):
                 merge_parallel_branches_deterministic(
                     base_repo_dir=base_repo,
                     base_commit_sha=base_sha,
-                    outcomes=[ParallelBranchOutcome("alt", "ship_lane", "succeeded", secret_sha, alt_branch)],
+                    outcomes=[ParallelBranchOutcome("alt", "ship_lane", "succeeded", host_only_sha, alt_branch)],
                     join_policy="all_succeeded",
                     delivery_repo_dir=delivery_repo,
                     container_runner=runner,
@@ -2455,12 +2455,12 @@ class TestWave2CStatechart(unittest.TestCase):
 
             gitfile_branch = root / "gitfile_branch"
             gitfile_branch.mkdir()
-            (gitfile_branch / ".git").write_text(f"gitdir: {secret_repo / '.git'}\n", encoding="utf-8")
+            (gitfile_branch / ".git").write_text(f"gitdir: {host_only_repo / '.git'}\n", encoding="utf-8")
             with self.assertRaises(WorkflowPolicyError):
                 merge_parallel_branches_deterministic(
                     base_repo_dir=base_repo,
                     base_commit_sha=base_sha,
-                    outcomes=[ParallelBranchOutcome("gf", "ship_lane", "succeeded", secret_sha, gitfile_branch)],
+                    outcomes=[ParallelBranchOutcome("gf", "ship_lane", "succeeded", host_only_sha, gitfile_branch)],
                     join_policy="all_succeeded",
                     delivery_repo_dir=delivery_repo,
                     container_runner=runner,
