@@ -833,7 +833,7 @@ const SET: SchemaSet = { files, index };
 describe('census of the schema as the lint reads it', () => {
   it('counts what each rule saw', () => {
     expect(lintSet(SET).stats).toEqual({
-      defs: 372, boundViews: 13, unions: 58, authoredDefs: 32, hostCodes: 101, actionLists: 5, commandProperties: 104, pricedFrames: 60, exceptionsUsed: 14
+      defs: 372, boundViews: 13, unions: 58, authoredDefs: 32, hostCodes: 101, actionLists: 5, commandProperties: 104, pricedFrames: 60, exceptionsUsed: 17
     });
     expect(lintSet(SET, { exceptions: [] }).findings.filter((f) => f.rule === 'L12' && f.check === 'authored-withheld')).toHaveLength(28);
   });

@@ -12,18 +12,23 @@
 // `EXCEPTIONS` (rule, check and exact location, with a reason); an entry that silences nothing is itself a finding
 // (`exception`), so a fixed violation cannot leave a stale exception behind.
 //
-//   L1  a bare `type: "string"` outside `common.schema.json` `$defs` (inside it only a named class, or Authored text)
+//   L1  a bare `type: "string"` outside `common.schema.json` `$defs` (inside it only a named class, or Authored text); the class
+//       of every `$ref` position frozen (POSITION_CLASSES); the bare classes of a command held by a command alone; a def of
+//       common that nothing reaches
 //   L2  an `Authored` (a def of common that passes L2, and nothing else) without a source subset, a `maxLength` plus byte
 //       cap, or (for `_md` positions, and only for them) `md_inert`; an `Authored | Withheld` wrapper that is not exactly that
 //   L3  a `HostCode` (a string `enum`) that lacks `x-oc-authority` or holds a value that is not a token
 //   L4  a property named label, title, name, description, text, summary, detail, note, reason, message or body that is
 //       not `Authored`, `Withheld`, a typed list of them, or a closed code
-//   L5  a non-closed object, or a property name that is not wholly `^[a-z][a-z0-9_]{0,47}$`
+//   L5  a non-closed object, or a property name that is not wholly `^[a-z][a-z0-9_]{0,47}$`; a member that is optional or nullable
+//       and is not frozen as such (OPTIONAL_MEMBERS); a required member that is gone, or that was never frozen (REQUIRED_MEMBERS)
 //   L6  a command property named actor, role, principal, owner, channel or source, or `secret` or `value` (banned on every command)
 //   L7  the fixture marker anywhere under `contract/`
 //   L8  a float type or value, a remote `$ref`, a `$ref` with no `$defs` fragment, or one that does not resolve
-//   L9  size budget: worst-case wire size of every request, response, event and bound view under its cap
-//   L10 every projected field of a bound view is displayed or omitted with a closed reason (shape, not truth)
+//   L9  size budget: worst-case wire size of every request, response, event and bound view under its cap; the limits of index.json
+//       (each at least 1, at most its pin), and the cursor class held to `limits.cursor_bytes`
+//   L10 every projected field of a bound view is displayed or omitted with a closed reason (shape, not truth); the digest keys of
+//       every view frozen (DIGEST_COVERS)
 //   L11 `actions[]` has `maxItems` at most 8 and a closed `kind`
 //   L12 a `oneOf` is a tagged union: a `required` `const` discriminator, nested unions carrying every ancestor tag
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
@@ -62,6 +67,11 @@ export interface LintException {
   readonly grammar?: RegExp;
   /** The def the silenced position must resolve to: a retyped position is a new finding, not this exception. */
   readonly expects?: string;
+  /**
+   * The entry is being retired (DP-48, in three changes: this guard change marks it, a schema change removes or fixes what it covers, a
+   * guard change deletes it). It then does not report itself stale when it matches nothing. It still silences exactly what it silenced.
+   */
+  readonly retiring?: true;
 }
 
 export interface LintStats {
@@ -81,10 +91,18 @@ export interface LintReport {
   readonly stats: LintStats;
 }
 
+/** The digest keys of each bound view, by view position: each key with the paths it covers. */
+export type DigestTable = ReadonlyMap<string, Readonly<Record<string, readonly string[]>>>;
+
 export interface LintOptions {
   readonly exceptions?: readonly LintException[];
   /** The semantic classes of the three ASCII identifier defs of L9 (tests pass a hostile one). */
   readonly identClasses?: Readonly<Record<string, readonly CodePointRange[]>>;
+  /** The frozen tables of required members and digest keys (tests replace them to stand where a guard change has deleted a row). */
+  readonly requiredMembers?: ReadonlyMap<string, string>;
+  readonly digestCovers?: DigestTable;
+  /** The rows being retired (tests pass their own); by default RETIRING_ROWS. */
+  readonly retiring?: ReadonlySet<string>;
 }
 
 export type CodePointRange = readonly [number, number];
@@ -142,6 +160,12 @@ export const EXCEPTIONS: readonly LintException[] = [
     ([where, cls]): LintException => ({
       rule: 'L2', check: 'position-kind', where, expects: `${COMMON}#/$defs/${cls}`,
       reason: 'A timeline entry text is a step description, sized as a detail (300 / 1.2 KiB, 1.1 step-log); the other text positions (check items) are names.'
+    })
+  ),
+  ...(['Authored', 'OperatorIdent', 'source'] as const).map(
+    (name): LintException => ({
+      rule: 'L1', check: 'unreferenced', where: `${COMMON}#/$defs/${name}`,
+      reason: `common.schema.json#/$defs/${name} is reached by no def of another schema file today. Remove the def from the schema in its own change: this exception then matches nothing, and is removed with it.`
     })
   ),
   {
@@ -202,7 +226,7 @@ export const LIMIT_PINS: ReadonlyMap<string, number> = new Map([
   ['request_bytes', 20480], ['response_bytes', 262144], ['event_bytes', 65536], ['cursor_bytes', 512], ['bound_view_bytes', 131072], ['max_depth', 16], ['safe_integer_max', 9007199254740991]
 ]);
 /** The four limits that cap a frame: the budget reads these, and the rest of LIMIT_PINS are pinned and read by nothing else. */
-const FRAME_CAPS: readonly string[] = ['request_bytes', 'response_bytes', 'event_bytes', 'bound_view_bytes'];
+const FRAME_CAPS: ReadonlySet<string> = new Set(['request_bytes', 'response_bytes', 'event_bytes', 'bound_view_bytes']);
 /** The one error frame every error answer is (1.6). */
 const ERROR_FRAME = 'envelope.schema.json#/$defs/error_response';
 /** The values `x-oc-format` may take (2.2: the registered annotation is the const md_inert), and only on the text of an `_md` Authored. */
@@ -686,6 +710,66 @@ function ruleL1(ctx: Ctx): void {
   }
 }
 
+/** A def of common that is an Authored class (by name, so that a broken one is still refused) or the Withheld. */
+const isAuthoredOrWithheld = (id: string): boolean => id.startsWith(`${COMMON}#/$defs/`) && (isAuthoredName(id.split('/').pop()!) || id === WITHHELD_ID);
+
+/** The def of common a position names, by name: the end of its `$ref` chain, unless that is an Authored class, a wrapper or the Withheld (L2 holds those). */
+function commonClassOf(set: SchemaSet, v: Visit): string | null {
+  const last = deref(set, v.file, v.node)?.ids.at(-1);
+  if (last?.startsWith(`${COMMON}#/$defs/`) !== true || isAuthoredOrWithheld(last)) return null;
+  return last.split('/').pop()!;
+}
+
+/** The common class of every `$ref` position that is not Authored, as the table freezes it: `file#/$defs/def` plus the path below it, by position. */
+export function positionClasses(set: SchemaSet): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const v of collect(set, new Set(NODE_KEYWORDS), new Set(ROOT_KEYWORDS), () => undefined)) {
+    const held = commonClassOf(set, v);
+    if (held !== null) out.set(v.path, held);
+  }
+  return out;
+}
+
+/**
+ * Every position that names a def of common by `$ref` (a host id, a number, a digest, an address, a URL, an operator text) names, in
+ * POSITION_CLASSES, the class it held when the table was frozen. A position that names another class is a retargeted position (an `intent`
+ * moved to an operator text would carry free text that no Authored cap or source holds), a position that is not in the table is a new one, and
+ * a frozen position that now names no class of common was retyped. All three are a decision for this guard file first (DP-48): the table says
+ * what each position is, and the schema may not move one. A position that is gone from the schema leaves its row behind, which says nothing.
+ */
+function rulePositionClasses(ctx: Ctx): void {
+  for (const v of ctx.visits) {
+    const held = commonClassOf(ctx.set, v);
+    const frozen = POSITION_CLASSES.get(v.path) ?? null;
+    if (held === frozen) continue;
+    if (held === null) ctx.add('L1', 'class-lost', v.path, `this position was frozen as a ${frozen} and names no class of common now: a retyped position is a decision for this guard file first`, { cls: frozen! });
+    else if (frozen === null) ctx.add('L1', 'class-unlisted', v.path, `this position names ${held} and is not in POSITION_CLASSES: a new position is a decision for this guard file first`, { cls: held });
+    else ctx.add('L1', 'class-retarget', v.path, `this position was frozen as a ${frozen} and names ${held} now: a retargeted position is a decision for this guard file first`, { cls: held });
+  }
+}
+
+/** The positions a command-only class may be held at, by the id of the def; undefined for any other def. */
+const commandOnlyWhere = (id: string): readonly string[] | undefined => (id.startsWith(`${COMMON}#/$defs/`) ? COMMAND_ONLY_CLASSES.get(id.split('/').pop()!) : undefined);
+
+/** A command-only class, named by a `$ref` chain, is held outside commands.schema.json never, and inside it only at its own positions. */
+function ruleCommandOnly(ctx: Ctx): void {
+  for (const v of ctx.visits) {
+    // a class is a string def with no ref of its own, so it is the end of any chain that names it
+    const id = deref(ctx.set, v.file, v.node)?.ids.at(-1);
+    const where = id === undefined ? undefined : commandOnlyWhere(id);
+    if (id === undefined || where === undefined) continue;
+    if (v.file !== COMMANDS) ctx.add('L1', 'command-only', v.path, `${id} is OperatorInput of a command: a frame outside commands.schema.json may not name it`, { cls: id });
+    else if (!where.includes(v.path)) ctx.add('L1', 'command-only-position', v.path, `${id} may be held only at ${where.join(', ')}`, { cls: id });
+  }
+}
+
+/** A def of common that nothing in the other schema files reaches, through refs, is a class no frame uses and no review has read: it is refused. */
+function ruleUnreferenced(ctx: Ctx): void {
+  const seeds = Object.entries(ctx.set.files).filter(([file]) => file !== COMMON).flatMap(([file, doc]) => Object.keys(isObject(doc['$defs']) ? doc['$defs'] : {}).map((n) => `${file}#/$defs/${n}`));
+  const used = reachable(ctx.set, seeds);
+  for (const [name] of commonDefs(ctx.set)) if (!used.has(idOf(name))) ctx.add('L1', 'unreferenced', idOf(name), 'a def of common.schema.json that no def of another schema file reaches: a class nothing uses is not a class to keep');
+}
+
 // ---- L2: what an Authored is --------------------------------------------------------------------------------------
 
 /** The Authored classes of this schema: defs of `common.schema.json` that pass L2, and the one Withheld, by `file#/$defs/name`. */
@@ -703,6 +787,7 @@ const commonDefs = (set: SchemaSet): [string, JsonValue][] => {
   return isObject(defs) ? Object.entries(defs) : [];
 };
 const idOf = (name: string): string => `${COMMON}#/$defs/${name}`;
+const commonDef = (set: SchemaSet, name: string): JsonValue | undefined => commonDefs(set).find(([n]) => n === name)?.[1];
 
 interface AuthoredName {
   readonly kind: string;
@@ -779,7 +864,7 @@ function isWithheld(set: SchemaSet, def: JsonValue | undefined): boolean {
   const typed = def['type'] === 'object' && def['additionalProperties'] === false;
   const placeholder = isObject(tag) && tag['type'] === 'string' && tag['const'] === 'WITHHELD' && Object.keys(tag).length === 2;
   const exact = Object.keys(props).sort(byCodeUnit).join(',') === 'placeholder,reason_code' && Array.isArray(required) && required.includes('placeholder') && required.includes('reason_code');
-  return typed && placeholder && exact && code !== undefined && code['type'] === 'string' && Array.isArray(code['enum']) && code['enum'].length > 0;
+  return typed && placeholder && exact && code?.['type'] === 'string' && Array.isArray(code['enum']) && code['enum'].length > 0;
 }
 
 /** The def ids a wrapper branch names: a branch that is exactly one `$ref`, resolved from common, else nothing. */
@@ -850,14 +935,16 @@ function ruleL2Nullable(ctx: Ctx): void {
   }
 }
 
-/** An _md position names an _md class, and only an _md position does (an OperatorInput request field is not Authored: L1 holds it). */
+/**
+ * An _md position names only _md classes, and only an _md position does (an OperatorInput request field is not Authored: L1 holds it). Every
+ * Authored class the position holds counts, through `$ref`, each `oneOf` branch and an array's items: one class of the other kind in a union is
+ * a finding, and so is a list of titles under an `_md` name.
+ */
 function ruleL2MdPositions(ctx: Ctx): void {
   for (const v of ctx.visits) {
-    const r = v.prop === null ? null : deref(ctx.set, v.file, v.node);
-    const ids = r === null ? [] : r.ids.filter((id) => ctx.classes.authored.has(id) || ctx.classes.wrappers.has(id));
-    if (ids.length === 0) continue;
-    const md = ids.some((id) => isMdName(id.split('/').pop()!));
-    if (md !== v.prop!.endsWith('_md')) ctx.add('L2', 'md-position', v.path, `the position ${v.prop} is ${md ? 'an _md class but is not named _md' : 'named _md but is not an _md class'}`);
+    const md = v.prop !== null && v.prop.endsWith('_md');
+    const wrong = v.prop === null ? [] : authoredIdsAt(ctx, v).filter((id) => isMdName(id.split('/').pop()!) !== md);
+    if (wrong.length > 0) ctx.add('L2', 'md-position', v.path, `the position ${v.prop} is ${md ? '' : 'not '}named _md but holds ${wrong.join(', ')}`);
   }
 }
 
@@ -872,7 +959,7 @@ function ruleL2Formats(ctx: Ctx): void {
   }
 }
 
-/** Not a def id: what a position's collection holds where it stopped at the depth limit, so that the stop is seen and never silent. */
+/** Not a def id: what a walk holds where it stopped at the depth limit (a position's defs, a bound view's paths), so that the stop is seen and never silent. */
 const DEPTH_STOP = '#depth-limit';
 
 /**
@@ -925,12 +1012,18 @@ function sourceLettersOf(set: SchemaSet, id: string): string {
 /**
  * Each Authored position allows the sources frozen for it in POSITION_SOURCES, and a subset of them: a schema may narrow a position and may
  * not widen it, by moving it to another class, by renaming a class, or by widening the class's own sources. A position that is not in the
- * table is a new Authored position, and is a decision for this guard file first (DP-48).
+ * table is a new Authored position, and is a decision for this guard file first (DP-48). A frozen position that holds no Authored
+ * class now was retyped (to a bare string, a pattern string, an address, a URL, an operator text): that is a finding too, so that every
+ * row here still holds what it froze, and POSITION_CLASSES holds the rest of the positions.
  */
 function ruleL2PositionSources(ctx: Ctx): void {
   for (const v of ctx.visits) {
     const ids = v.prop === null ? [] : authoredIdsAt(ctx, v);
-    if (ids.length === 0) continue;
+    if (ids.length === 0) {
+      // a frozen Authored position that holds something else now (a bare string, a pattern string, an Addr, a HostUrl) is a retyped position
+      if (POSITION_SOURCES.has(v.path)) ctx.add('L2', 'position-lost', v.path, 'this position was frozen as an Authored position and holds no Authored class now: a retyped position is a decision for this guard file first');
+      continue;
+    }
     const held = [...'bors'].filter((l) => ids.some((id) => sourceLettersOf(ctx.set, id).includes(l))).join('');
     const allowed = POSITION_SOURCES.get(v.path);
     if (allowed === undefined) ctx.add('L2', 'position-source-unlisted', v.path, `this Authored position (sources ${held}) is not in POSITION_SOURCES: a new position is a decision for this guard file first`, { values: [held] });
@@ -1033,6 +1126,127 @@ function ruleL5(ctx: Ctx): void {
   }
 }
 
+/** True when a schema accepts null: a null type, const or enum member, here or through its refs and `oneOf` branches (past the depth limit it is taken to). */
+function allowsNull(set: SchemaSet, file: string, node: JsonObject, depth: number): boolean {
+  const r = deref(set, file, node);
+  if (r === null) return false;
+  const n = r.node;
+  if (depth > MAX_DEPTH || hasType(n, 'null') || n['const'] === null || (Array.isArray(n['enum']) && n['enum'].includes(null))) return true;
+  const one = n['oneOf'];
+  return Array.isArray(one) && one.some((b) => isObject(b) && allowsNull(set, r.file, b, depth + 1));
+}
+
+/** What a position leaves open: `o` when it is a property that is not required, `n` when it accepts null. */
+function looseness(set: SchemaSet, v: Visit): string {
+  const optional = v.prop !== null && !(Array.isArray(v.parent!['required']) && v.parent!['required'].includes(v.prop));
+  return (optional ? 'o' : '') + (allowsNull(set, v.file, v.node, 0) ? 'n' : '');
+}
+
+/** The optional and the nullable positions of the schema, as the table freezes them: position to the letters it holds. */
+export function openPositions(set: SchemaSet): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const v of collect(set, new Set(NODE_KEYWORDS), new Set(ROOT_KEYWORDS), () => undefined)) {
+    const held = looseness(set, v);
+    if (held !== '') out.set(v.path, held);
+  }
+  return out;
+}
+
+/**
+ * A member that may be left out (`o`) or may be null (`n`) is an absent field a consumer has to handle, and a field that quietly leaves
+ * `required` drops a guarantee the rest of the contract leans on (a bound view that omits what it must show, a command that omits what it
+ * must name). OPTIONAL_MEMBERS freezes every one of them as the schema stands: a position that is open and not listed with that letter is a
+ * finding, and so is a new one. Making a member required, or non-null, only tightens, and leaves its row behind, which says nothing.
+ */
+function ruleOptionalMembers(ctx: Ctx): void {
+  for (const v of ctx.visits) {
+    const held = looseness(ctx.set, v);
+    const allowed = OPTIONAL_MEMBERS.get(v.path) ?? '';
+    for (const letter of held) {
+      if (allowed.includes(letter)) continue;
+      const optional = letter === 'o';
+      ctx.add('L5', optional ? 'optional-member' : 'nullable-member', v.path, `this position ${optional ? 'may be left out (it is not in required)' : 'accepts null'} and OPTIONAL_MEMBERS does not list it so: a member that leaves required, or takes null, is a decision for this guard file first`);
+    }
+  }
+}
+
+const retiringOf = (ctx: Ctx): ReadonlySet<string> => ctx.options.retiring ?? RETIRING_ROWS;
+
+/** The required members of every object schema, by position, as `a,b,c` in the order of its `required` list: an object with none has no row. */
+export function requiredMembers(set: SchemaSet): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const v of collect(set, new Set(NODE_KEYWORDS), new Set(ROOT_KEYWORDS), () => undefined)) {
+    const required = v.node['required'];
+    if (isObject(v.node['properties']) && Array.isArray(required) && required.length > 0) out.set(v.path, required.join(','));
+  }
+  return out;
+}
+
+/**
+ * A required member that has gone from its object is a finding. REQUIRED_MEMBERS freezes the required members of every object schema of
+ * every file (the commands, the bound views, every other frame, common): a member deleted outright leaves `required` and `properties`
+ * together, and nothing else would notice it was ever there. Removing one is a decision for this guard file, and goes in three changes
+ * (RETIRING_ROWS): the guard marks the row retiring, the schema removes the member, the guard deletes the row. A mark on a member
+ * excuses that member being gone and nothing else; a mark on an object excuses its members only when the whole object is gone (while
+ * the object exists, each member that is missing is a finding). A member that stays and stops being required is no business of this
+ * check: it is an optional member (L5 optional-member), which retiring never silences.
+ */
+function ruleRequiredMembers(ctx: Ctx): void {
+  const retiring = retiringOf(ctx);
+  const here = new Map(ctx.visits.map((v) => [v.path, v.node]));
+  for (const [path, list] of ctx.options.requiredMembers ?? REQUIRED_MEMBERS) {
+    const object = here.get(path);
+    const props = object?.['properties'];
+    const objectRetired = object === undefined && retiring.has(path);
+    for (const member of list.split(',')) {
+      const where = `${path}/properties/${member}`;
+      if (!(isObject(props) && Object.hasOwn(props, member)) && !retiring.has(where) && !objectRetired)
+        ctx.add('L5', 'member-lost', where, `the required member ${member} is gone from the object that REQUIRED_MEMBERS froze with it: removing a member is a decision for this guard file first`);
+    }
+  }
+}
+
+/**
+ * A required member that the guard has never frozen is a finding: it is in neither the row of its object in REQUIRED_MEMBERS nor
+ * OPTIONAL_MEMBERS as an optional member (a member made required from optional is a tightening, and is accepted while its row still lists
+ * it so). So a required enum, const or class added to an object cannot be deleted later without the guard noticing, and a new object with
+ * required members needs its row first, as a new Authored position needs its row in POSITION_SOURCES. A row that is added before the
+ * schema holds the member is marked in RETIRING_ROWS until it does, and unmarked in the change after.
+ */
+function ruleUnlistedMembers(ctx: Ctx): void {
+  const frozen = ctx.options.requiredMembers ?? REQUIRED_MEMBERS;
+  for (const v of ctx.visits) {
+    const required = v.node['required'];
+    if (!isObject(v.node['properties']) || !Array.isArray(required)) continue;
+    const listed = new Set((frozen.get(v.path) ?? '').split(','));
+    for (const member of required) {
+      const where = `${v.path}/properties/${member}`;
+      if (typeof member === 'string' && !listed.has(member) && !(OPTIONAL_MEMBERS.get(where) ?? '').includes('o'))
+        ctx.add('L5', 'member-unlisted', where, `the required member ${member} is not in REQUIRED_MEMBERS: a new required member, or an object with required members, is a decision for this guard file first`);
+    }
+  }
+}
+
+/** Every row the guard has frozen as a two-way row, by the name a retiring entry gives it: a member, an object, a digest key, a view. */
+function frozenRows(required: ReadonlyMap<string, string>, digests: DigestTable): Set<string> {
+  const rows = new Set<string>();
+  for (const [path, list] of required) {
+    rows.add(path);
+    for (const member of list.split(',')) rows.add(`${path}/properties/${member}`);
+  }
+  for (const [path, keys] of digests) {
+    rows.add(path);
+    for (const key of Object.keys(keys)) rows.add(`${path}${key}`);
+  }
+  return rows;
+}
+
+/** A retiring entry names a row of the two tables, so that it cannot be a free pass for something that was never frozen. */
+function ruleRetiring(ctx: Ctx): void {
+  const rows = frozenRows(ctx.options.requiredMembers ?? REQUIRED_MEMBERS, ctx.options.digestCovers ?? DIGEST_COVERS);
+  for (const row of retiringOf(ctx)) if (!rows.has(row)) ctx.add('exception', 'retiring-unknown', row, 'a retiring entry names no frozen row: it silences nothing and is removed');
+}
+
 // ---- L6 -----------------------------------------------------------------------------------------------------------
 
 /** The roots (`file#/$defs/name`) reachable from a start ref through `$ref`, across files. */
@@ -1098,9 +1312,6 @@ function dispatchProblems(set: SchemaSet, add: Add): void {
   const events = dispatch['events'];
   for (const [key, ref] of isObject(events) ? Object.entries(events) : []) check('events', key, ref, 'events.schema.json');
 }
-
-/** A def of common that is an Authored class (by name, so that a broken one is still refused) or the Withheld. */
-const isAuthoredOrWithheld = (id: string): boolean => id.startsWith(`${COMMON}#/$defs/`) && (isAuthoredName(id.split('/').pop()!) || id === WITHHELD_ID);
 
 function ruleL6(ctx: Ctx): number {
   const roots = commandRoots(ctx.set);
@@ -1184,21 +1395,34 @@ export function readTree(dir: string, base: string = dir): TreeFile[] {
 
 // ---- L12 and the union walk ---------------------------------------------------------------------------------------
 
+/** Reports each place a walk stopped at the depth limit, so that what lies below it is a finding and never silently unread. */
+function depthFindings(add: Add, rule: RuleId, stops: readonly string[], message: string): void {
+  for (const where of stops) add(rule, 'depth', where, message);
+}
+
 interface Leaf {
   readonly file: string;
   readonly where: string;
   readonly node: JsonObject;
 }
 
-/** The leaf schemas under a node: refs followed, nested unions flattened. */
-function leavesOf(set: SchemaSet, file: string, node: JsonObject, where: string, depth = 0): Leaf[] {
+/**
+ * The leaf schemas under a node: refs followed, nested unions flattened, down to MAX_DEPTH levels of union. Where it stops at the limit it
+ * says so in `stops` (a location each), so that a union nested deeper than the limit is a finding for the caller and never a union that
+ * silently has fewer leaves.
+ */
+function leavesOf(set: SchemaSet, file: string, node: JsonObject, where: string, stops: string[], depth = 0): Leaf[] {
+  if (depth > MAX_DEPTH) {
+    stops.push(where);
+    return [];
+  }
   const r = deref(set, file, node);
-  if (r === null || depth > 16) return [];
+  if (r === null) return [];
   const last = r.chain.at(-1);
   const here = last === undefined ? where : `${r.file}#/$defs/${last}`;
   const one = r.node['oneOf'];
   if (!Array.isArray(one)) return [{ file: r.file, where: here, node: r.node }];
-  return one.flatMap((b, i) => (isObject(b) ? leavesOf(set, r.file, b, `${here}/oneOf/${i}`, depth + 1) : []));
+  return one.flatMap((b, i) => (isObject(b) ? leavesOf(set, r.file, b, `${here}/oneOf/${i}`, stops, depth + 1) : []));
 }
 
 /** A required property whose schema is a const: its value, else undefined. */
@@ -1228,7 +1452,9 @@ function ruleL12(ctx: Ctx): number {
       ctx.add('L12', 'authored-withheld', v.path, 'Authored | Withheld has no const discriminator');
       continue;
     }
-    const branches = one.map((b, i) => (isObject(b) ? leavesOf(ctx.set, v.file, b, `${v.path}/oneOf/${i}`) : []));
+    const stops: string[] = [];
+    const branches = one.map((b, i) => (isObject(b) ? leavesOf(ctx.set, v.file, b, `${v.path}/oneOf/${i}`, stops) : []));
+    depthFindings(ctx.add, 'L12', stops, `this union nests unions deeper than ${MAX_DEPTH} levels: what is below is not read, so it may not be a tagged union`);
     // a leaf is an object and nothing else: `["object","null"]` would let an instance that is null match it
     if (!branches.flat().every((l) => l.node['type'] === 'object'))
       ctx.add('L12', 'leaf-type', v.path, 'every leaf of a tagged union must have type "object" exactly');
@@ -1258,6 +1484,8 @@ interface ActionList {
   readonly v: Visit;
   readonly target: { readonly node: JsonObject; readonly file: string };
   readonly leaves: Leaf[];
+  /** Where the union under the items nests deeper than MAX_DEPTH. */
+  readonly stops: string[];
 }
 
 /**
@@ -1271,16 +1499,18 @@ function actionLists(ctx: Ctx): ActionList[] {
     if (v.prop === null) continue;
     const target = deref(ctx.set, v.file, v.node) ?? { node: v.node, file: v.file };
     const items = target.node['items'];
-    const leaves = hasType(target.node, 'array') && isObject(items) ? leavesOf(ctx.set, target.file, items, `${v.path}/items`) : [];
+    const stops: string[] = [];
+    const leaves = hasType(target.node, 'array') && isObject(items) ? leavesOf(ctx.set, target.file, items, `${v.path}/items`, stops) : [];
     const withId = leaves.some((l) => isObject(l.node['properties']) && Object.hasOwn(l.node['properties'], 'action_id'));
-    if (v.prop === 'actions' || withId) out.push({ v, target, leaves });
+    if (v.prop === 'actions' || withId) out.push({ v, target, leaves, stops });
   }
   return out;
 }
 
 function ruleL11(ctx: Ctx): number {
   const lists = actionLists(ctx);
-  for (const { v, target, leaves } of lists) {
+  for (const { v, target, leaves, stops } of lists) {
+    depthFindings(ctx.add, 'L11', stops, `the items of this action list nest unions deeper than ${MAX_DEPTH} levels: what is below is not read`);
     if (target.node['type'] !== 'array' || bound(target.node, 'maxItems') > MAX_ACTIONS)
       ctx.add('L11', 'max-items', v.path, `an action list must be an array with maxItems at most ${MAX_ACTIONS}`);
     const closed = (l: Leaf): boolean => {
@@ -1304,23 +1534,31 @@ interface BoundView {
   readonly node: JsonObject;
 }
 
-/** The bound views are the leaves of the data of the two `.get` responses that carry a binding (Tier A and Tier B), whatever annotations they hold. */
-export function boundViews(set: SchemaSet, add: Add = () => undefined): BoundView[] {
+/** The `data` schema of the response a bound-view op dispatches, with the response it belongs to; null when the op names no such response. */
+function responseData(set: SchemaSet, op: string): { response: NonNullable<ReturnType<typeof lookup>>; data: JsonObject } | null {
   const dispatch = set.index['dispatch'];
   const responses = isObject(dispatch) && isObject(dispatch['responses']) ? dispatch['responses'] : {};
+  const ref = responses[op];
+  const response = typeof ref === 'string' ? lookup(set, '', ref) : null;
+  const props = response?.node['properties'];
+  const data = isObject(props) ? props['data'] : undefined;
+  return response !== null && isObject(data) ? { response, data } : null;
+}
+
+/** The bound views are the leaves of the data of the two `.get` responses that carry a binding (Tier A and Tier B), whatever annotations they hold. */
+export function boundViews(set: SchemaSet, add: Add = () => undefined): BoundView[] {
   const out: BoundView[] = [];
   for (const op of BOUND_VIEW_OPS) {
-    const ref = responses[op];
-    const response = typeof ref === 'string' ? lookup(set, '', ref) : null;
-    const data = response === null || !isObject(response.node['properties']) ? undefined : response.node['properties']['data'];
-    if (response === null || !isObject(data)) {
+    const found = responseData(set, op);
+    if (found === null) {
       add('L10', 'bound-view-op', op, `the ${op} response has no data schema to find its bound views in`);
       continue;
     }
-    for (const leaf of leavesOf(set, response.file, data, `${response.file}#/$defs/${response.name}/properties/data`)) {
-      const name = leaf.where.split('/').pop()!;
-      if (!out.some((o) => o.path === leaf.where)) out.push({ file: leaf.file, name, path: leaf.where, node: leaf.node });
-    }
+    const { response, data } = found;
+    const stops: string[] = [];
+    const leaves = leavesOf(set, response.file, data, `${response.file}#/$defs/${response.name}/properties/data`, stops);
+    depthFindings(add, 'L10', stops, `the data of ${op} nests unions deeper than ${MAX_DEPTH} levels: the bound views below are not read`);
+    for (const leaf of leaves) if (!out.some((o) => o.path === leaf.where)) out.push({ file: leaf.file, name: leaf.where.split('/').pop()!, path: leaf.where, node: leaf.node });
   }
   return out;
 }
@@ -1345,7 +1583,8 @@ function isWholeClass(file: string, name: string, node: JsonObject): boolean {
 
 function expandRef(x: Expansion, ref: string, f: string, prefix: string, depth: number): void {
   const t = lookup(x.set, f, ref);
-  if (t === null || isWholeClass(t.file, t.name, t.node) || depth > 24) x.out.set(prefix, t?.name ?? 'unresolved');
+  if (depth > MAX_DEPTH) x.out.set(prefix, DEPTH_STOP);
+  else if (t === null || isWholeClass(t.file, t.name, t.node)) x.out.set(prefix, t?.name ?? 'unresolved');
   else expand(x, t.node, t.file, prefix, depth + 1);
 }
 
@@ -1484,6 +1723,12 @@ function readAnnotations(ctx: Ctx, view: BoundView): { must: string[]; covered: 
   return { must: must ?? [], covered: covered ?? [], digest };
 }
 
+/** A path that stopped at the depth limit: what is below it was never projected, so it cannot be shown to be displayed or omitted. */
+function depthProblems(c: ViewCheck): void {
+  for (const [path, cls] of c.projected)
+    if (cls === DEPTH_STOP) c.ctx.add('L10', 'depth', c.view.path, `${path} nests deeper than ${MAX_DEPTH} levels: the fields below it are not read, so the view cannot be held to display them`);
+}
+
 function checkView(ctx: Ctx, view: BoundView): void {
   const { must, covered, digest } = readAnnotations(ctx, view);
   const c: ViewCheck = { ctx, view, projected: projectedPaths(ctx.set, view.file, view.node), shown: new Set(must), omitted: new Map<string, string>() };
@@ -1491,14 +1736,59 @@ function checkView(ctx: Ctx, view: BoundView): void {
   for (const e of covered) checkEntry(c, e);
   if (c.shown.size !== must.length) ctx.add('L10', 'duplicate', view.path, 'x-oc-must-display lists a path twice');
   const covers = checkDigests(c, digest);
+  depthProblems(c);
   for (const [path, cls] of c.projected)
     if (!covers.has(path) && !c.shown.has(path) && !c.omitted.has(path))
       ctx.add('L10', 'not-displayed', view.path, `${path} (${cls}) is projected but neither displayed nor omitted with a closed reason`);
 }
 
+/** The digest keys of every bound view, with what each covers, as the table freezes them: view position to key to paths. */
+export function digestCovers(set: SchemaSet): Map<string, Record<string, string[]>> {
+  const out = new Map<string, Record<string, string[]>>();
+  for (const view of boundViews(set)) {
+    const covers = view.node['x-oc-digest-covers'];
+    out.set(view.path, Object.fromEntries(Object.entries(isObject(covers) ? covers : {}).map(([key, list]) => [key, pathList(list) ?? []])));
+  }
+  return out;
+}
+
+/** The frozen paths of one digest key that the view no longer lists under it (all of them when the key is gone). */
+function digestShortfall(covers: JsonObject | null, key: string, frozen: readonly string[]): string[] {
+  const list = covers === null ? null : pathList(covers[key]);
+  return frozen.filter((p) => list === null || !list.includes(p));
+}
+
+/**
+ * Every bound view freezes its digest keys and what each covers (DIGEST_COVERS). A view that is not in the table is a new one, a key that
+ * is gone, emptied or shrunk is a digest that covers less, and a view that is gone leaves its row without a view: each is a finding, and
+ * a covering digest may only grow. The table is two-way and is retired in three changes like REQUIRED_MEMBERS: a mark on a view excuses
+ * the view being gone and nothing else, and a mark on a key excuses the key being gone from a view that stays (a key that is kept
+ * and shrunk is a finding whatever is marked).
+ */
+function ruleDigestCovers(ctx: Ctx, views: readonly BoundView[]): void {
+  const retiring = retiringOf(ctx);
+  const frozen = ctx.options.digestCovers ?? DIGEST_COVERS;
+  for (const view of views) if (!frozen.has(view.path)) ctx.add('L10', 'digest-unlisted', view.path, 'this bound view is not in DIGEST_COVERS: a new view is a decision for this guard file first');
+  for (const [path, keys] of frozen) {
+    const view = views.find((v) => v.path === path);
+    if (view === undefined) {
+      if (!retiring.has(path)) ctx.add('L10', 'digest-lost', path, 'this bound view is gone and DIGEST_COVERS still freezes it: removing a view is a decision for this guard file first');
+      continue;
+    }
+    const covers = isObject(view.node['x-oc-digest-covers']) ? view.node['x-oc-digest-covers'] : null;
+    for (const [key, frozenPaths] of Object.entries(keys)) {
+      const short = digestShortfall(covers, key, frozenPaths);
+      const keyGone = covers === null || !Object.hasOwn(covers, key);
+      if (short.length > 0 && !(keyGone && retiring.has(`${path}${key}`)))
+        ctx.add('L10', 'digest-lost', path, `the digest ${key} no longer covers ${short.join(', ')}: a covering digest may grow and never shrink`);
+    }
+  }
+}
+
 function ruleL10(ctx: Ctx): number {
   const views = boundViews(ctx.set, ctx.add);
   for (const view of views) checkView(ctx, view);
+  ruleDigestCovers(ctx, views);
   const viewPaths = new Set(views.map((v) => v.path));
   for (const v of ctx.visits)
     for (const k of ['x-oc-must-display', 'x-oc-covered-not-shown', 'x-oc-digest-covers'])
@@ -1630,12 +1920,14 @@ interface Budget {
   priced: number;
 }
 
-/** A cap of index.json: an integer, and no higher than the design's (a lower one is a tightening). */
+const isLimit = (v: JsonValue | undefined): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+
+/** A cap of index.json: an integer of at least 1, and no higher than the design's (a lower one is a tightening). */
 function readCap(ctx: Ctx, key: string): number {
   const limits = isObject(ctx.set.index['limits']) ? ctx.set.index['limits'] : {};
   const v = limits[key];
-  if (typeof v !== 'number' || !Number.isSafeInteger(v)) {
-    ctx.add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing or not an integer`);
+  if (!isLimit(v)) {
+    ctx.add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing, not an integer or below 1`);
     return Infinity;
   }
   const pin = LIMIT_PINS.get(key)!;
@@ -1643,13 +1935,13 @@ function readCap(ctx: Ctx, key: string): number {
   return v;
 }
 
-/** The limits the budget does not read (cursor, depth, safe integer): each present, an integer and no higher than its pin; and no key besides the seven. */
+/** The limits the budget does not read (cursor, depth, safe integer): each present, an integer of at least 1 and no higher than its pin; and no key besides the seven. */
 function checkOtherLimits(ctx: Ctx): void {
   const limits = isObject(ctx.set.index['limits']) ? ctx.set.index['limits'] : {};
   for (const [key, pin] of LIMIT_PINS) {
-    if (FRAME_CAPS.includes(key)) continue;
+    if (FRAME_CAPS.has(key)) continue;
     const v = limits[key];
-    if (typeof v !== 'number' || !Number.isSafeInteger(v)) ctx.add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing or not an integer`);
+    if (!isLimit(v)) ctx.add('L9', 'limits', 'index.json#/limits', `limits.${key} is missing, not an integer or below 1`);
     else if (v > pin) ctx.add('L9', 'cap-raised', `index.json#/limits/${key}`, `limits.${key} is ${v}, above the design's ${pin}`);
   }
   for (const key of Object.keys(limits)) if (!LIMIT_PINS.has(key)) ctx.add('L9', 'limits-key', `index.json#/limits/${key}`, `limits.${key} is not one of the seven limits of 1.1: ${[...LIMIT_PINS.keys()].join(', ')}`);
@@ -1685,17 +1977,31 @@ function checkStart(b: Budget, bytes: number): void {
     b.ctx.add('L9', 'start-worst', label, `${START_OP} worst case is ${show(bytes)} bytes, above the design's ${START_WORST_BYTES}: a larger request is a decision for the design (tightening needs no change here)`);
 }
 
+/**
+ * The page cursor is the one def whose size is a pinned limit (1.1: 512 bytes), and a frame is priced with it at that size. So the def holds
+ * the limit itself: an ASCII class (one byte per character, so its characters are its bytes) whose maxLength, x-oc-max-bytes and
+ * repetition bound are each at most `limits.cursor_bytes` (the pin when index.json holds a lower figure that is not valid).
+ */
+function checkCursor(ctx: Ctx): void {
+  const def = commonDef(ctx.set, 'cursor');
+  const limits = isObject(ctx.set.index['limits']) ? ctx.set.index['limits'] : {};
+  const pin = LIMIT_PINS.get('cursor_bytes')!;
+  const cap = isLimit(limits['cursor_bytes']) ? Math.min(limits['cursor_bytes'], pin) : pin;
+  const single = isObject(def) && typeof def['pattern'] === 'string' ? SINGLE_CLASS.exec(def['pattern']) : null;
+  const bounds = isObject(def) && single !== null ? [bound(def, 'maxLength'), bound(def, 'x-oc-max-bytes'), Number(single[3] ?? single[2])] : [Infinity];
+  if (!bounds.every((n) => n <= cap))
+    ctx.add('L9', 'cursor', idOf('cursor'), `the cursor class must be one ASCII character class whose maxLength, x-oc-max-bytes and repetition bound are each at most limits.cursor_bytes (${cap}): ${bounds.map(show).join(', ')}`);
+}
+
 /** The named identifier and operator text defs of workflow.start, which are priced by their own rates, must be the shape those rates assume. */
 function checkNamedDefs(ctx: Ctx): void {
-  const common = ctx.set.files[COMMON]?.['$defs'];
-  const defOf = (name: string): JsonValue | undefined => (isObject(common) && Object.hasOwn(common, name) ? common[name] : undefined);
   for (const name of Object.keys(ASCII_IDENT_CLASSES)) {
-    const def = defOf(name);
+    const def = commonDef(ctx.set, name);
     if (!isObject(def) || 'pattern' in def || bound(def, 'maxLength') === Infinity)
       ctx.add('L9', 'start-def', idOf(name), 'a named identifier def must exist with a maxLength and no schema pattern (its grammar is a semantic rule)');
   }
   for (const name of OPERATOR_TEXT_DEFS) {
-    const def = defOf(name);
+    const def = commonDef(ctx.set, name);
     if (!isObject(def) || bound(def, 'x-oc-max-bytes') === Infinity || bound(def, 'maxLength') > bound(def, 'x-oc-max-bytes'))
       ctx.add('L9', 'operator-text', idOf(name), 'an OperatorInput text def needs x-oc-max-bytes and a maxLength no larger than it (it is priced by the byte cap)');
   }
@@ -1727,6 +2033,7 @@ function ruleL9(ctx: Ctx): number {
   for (const view of boundViews(ctx.set)) priceFrame(b, `bound view ${view.name}`, `${view.file}#/$defs/${view.name}`, b.caps.view);
   for (const problem of identClassProblems(ctx.options.identClasses ?? ASCII_IDENT_CLASSES)) ctx.add('L9', 'ident-class', COMMON, problem);
   checkOtherLimits(ctx);
+  checkCursor(ctx);
   checkNamedDefs(ctx);
   checkEveryDef(ctx, b.sizer);
   return b.priced;
@@ -1747,7 +2054,7 @@ function applyExceptions(raw: Finding[], exceptions: readonly LintException[]): 
     return e === undefined;
   });
   const stale = exceptions
-    .filter((e) => hits.get(e) === 0)
+    .filter((e) => hits.get(e) === 0 && e.retiring !== true)
     .map((e): Finding => ({ rule: 'exception', check: 'stale', where: e.where, message: `the ${e.rule} ${e.check} exception no longer matches anything: remove it (${e.reason})` }));
   return { findings: [...kept, ...stale], used: [...hits.values()].filter((n) => n > 0).length };
 }
@@ -1774,16 +2081,23 @@ export function lintSet(set: SchemaSet, options: LintOptions = {}): LintReport {
   rulePatterns(ctx);
   ruleAnnotationPlacement(ctx);
   ruleL1(ctx);
+  rulePositionClasses(ctx);
+  ruleCommandOnly(ctx);
+  ruleUnreferenced(ctx);
   ruleL2(ctx);
   const hostCodes = ruleL3(ctx);
   ruleL4(ctx);
   ruleL5(ctx);
+  ruleOptionalMembers(ctx);
+  ruleRequiredMembers(ctx);
+  ruleUnlistedMembers(ctx);
   const commandProperties = ruleL6(ctx);
   ruleL8(ctx);
   const pricedFrames = ruleL9(ctx);
   const boundViewCount = ruleL10(ctx);
   const actionLists = ruleL11(ctx);
   const unions = ruleL12(ctx);
+  ruleRetiring(ctx);
   const applied = applyExceptions(raw, options.exceptions ?? EXCEPTIONS);
   return {
     findings: applied.findings,
@@ -1830,3 +2144,1079 @@ export function lintDir(contractDir: string, options: LintOptions = {}): LintRep
   const report = lintFiles(readSchemaDir(join(contractDir, 'schema')), options);
   return { findings: [...report.findings, ...scanForFixtureMarker(readTree(contractDir))], stats: report.stats };
 }
+
+// ---- the frozen tables ---------------------------------------------------------------------------------------------
+// Generated from the schema as it stands (see the comment of each). Long, and never edited by hand except to add a decision.
+
+type PositionTable = Readonly<Record<string, Readonly<Record<string, Readonly<Record<string, string>>>>>>;
+/** Loads a frozen table written per file, per def and per path below the def, so that a position is `file#/$defs/def` plus the path. */
+function freezeTable(table: PositionTable): ReadonlyMap<string, string> {
+  const rows: [string, string][] = [];
+  for (const [file, defs] of Object.entries(table))
+    for (const [def, paths] of Object.entries(defs)) for (const [rel, value] of Object.entries(paths)) rows.push([`${file}#/$defs/${def}${rel}`, value]);
+  return new Map(rows);
+}
+
+/**
+ * The common class every `$ref` position names that is not Authored, frozen from the schema as it stands (a host id, a number, a time,
+ * a digest, an address, a URL, a cursor, an operator text). Keyed by position; an Authored position is POSITION_SOURCES's, and its row is
+ * not here. A position that names another class, is not in the table, or names no class of common now is a finding (rulePositionClasses).
+ */
+export const POSITION_CLASSES: ReadonlyMap<string, string> = freezeTable({
+  'commands.schema.json': {
+    'approval_decide_binding': { '/properties/digest': 'HostDigest', '/properties/request_id': 'HostId', '/properties/revision': 'HostNum' },
+    'approval_decide_data': { '/properties/receipt_id': 'HostId' },
+    'command_approval_decide_request': { '/properties/id': 'frame_id', '/properties/idempotency_key': 'idempotency_key' },
+    'command_approval_decide_response': { '/properties/id': 'frame_id' },
+    'command_inbox_resolve_request': { '/properties/id': 'frame_id', '/properties/idempotency_key': 'idempotency_key' },
+    'command_inbox_resolve_response': { '/properties/id': 'frame_id' },
+    'command_workflow_start_request': { '/properties/id': 'frame_id', '/properties/idempotency_key': 'idempotency_key' },
+    'command_workflow_start_response': { '/properties/id': 'frame_id' },
+    'inbox_resolve_binding_code_review_anomaly': {
+      '/properties/displayed_content_digest': 'HostDigest', '/properties/displayed_item_revision': 'HostNum', '/properties/item_id': 'HostId'
+    },
+    'inbox_resolve_binding_code_review_normal': {
+      '/properties/displayed_content_digest': 'HostDigest', '/properties/displayed_item_revision': 'HostNum',
+      '/properties/expected_artifact_digest': 'HostDigest', '/properties/expected_base_commit_sha': 'GitOid',
+      '/properties/expected_commit_sha': 'GitOid', '/properties/expected_lane_seq': 'HostNum', '/properties/expected_repo_id': 'ident_repo_id',
+      '/properties/expected_tree_oid': 'GitOid', '/properties/item_id': 'HostId', '/properties/review_pin_v2_sha256': 'HostDigest'
+    },
+    'inbox_resolve_binding_decision': {
+      '/properties/displayed_content_digest': 'HostDigest', '/properties/displayed_item_revision': 'HostNum',
+      '/properties/expected_lane_seq': 'HostNum', '/properties/item_id': 'HostId'
+    },
+    'inbox_resolve_data': { '/properties/receipt_id': 'HostId' },
+    'inbox_resolve_note': { '': 'inbox_resolve_note' },
+    'inbox_resolve_params': { '/properties/action_id': 'HostId', '/properties/note': 'inbox_resolve_note' },
+    'workflow_start_binding': { '/properties/workflow_plan_digest': 'HostDigest' },
+    'workflow_start_data': { '/properties/request_id': 'HostId', '/properties/workflow_plan_digest': 'HostDigest' },
+    'workflow_start_inputs': {
+      '/properties/base_commit_sha': 'start_commit_sha', '/properties/instance_name': 'start_instance_name', '/properties/repo_id': 'start_repo_id',
+      '/properties/task_brief_md': 'start_task_brief', '/properties/task_title': 'start_task_title'
+    },
+    'workflow_start_invalidate_item': { '/properties/key': 'HostId' },
+    'workflow_start_params': { '/properties/workflow_id': 'HostId' }
+  },
+  'common.schema.json': {
+    'Withheld': { '/properties/reason_code': 'withheld_reason' }
+  },
+  'envelope.schema.json': {
+    'cursor': { '': 'cursor' },
+    'error_response': { '/properties/id': 'frame_id' },
+    'frame_id': { '': 'frame_id' },
+    'idempotency_key': { '': 'idempotency_key' },
+    'invalidate_entry': { '/properties/key': 'HostId', '/properties/topic': 'topic' },
+    'invalidate_topic': { '': 'topic' },
+    'read_session_id': { '': 'read_session_id' },
+    'session': { '/properties/read_session_id': 'read_session_id' }
+  },
+  'events.schema.json': {
+    'data_session_expiring': { '/properties/in_ms': 'HostNum' },
+    'data_stream_open': { '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'data_thread_entries': {
+      '/properties/first_entry_seq': 'HostNum', '/properties/incarnation_id': 'HostId', '/properties/sandbox_addr': 'Addr',
+      '/properties/thread_id': 'thread_id'
+    },
+    'ev_invalidate': { '/properties/cursor': 'cursor', '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'ev_session_expiring': { '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'ev_session_retired': { '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'ev_stream_heartbeat': { '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'ev_stream_open': { '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'ev_stream_reset': { '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'ev_thread_entries': { '/properties/cursor': 'cursor', '/properties/epoch': 'DaemonEpoch', '/properties/seq': 'HostNum' },
+    'params_events_subscribe': { '/properties/cursor': 'cursor' },
+    'req_events_subscribe': { '/properties/id': 'frame_id' }
+  },
+  'queries.schema.json': {
+    'action': {
+      '/oneOf/0/properties/action_id': 'HostId', '/oneOf/1/properties/action_id': 'HostId', '/oneOf/2/properties/action_id': 'HostId',
+      '/oneOf/3/properties/action_id': 'HostId', '/oneOf/4/properties/action_id': 'HostId', '/oneOf/5/properties/action_id': 'HostId',
+      '/oneOf/6/properties/action_id': 'HostId', '/oneOf/7/properties/action_id': 'HostId'
+    },
+    'advisory_action': {
+      '/oneOf/0/properties/action_id': 'HostId', '/oneOf/1/properties/action_id': 'HostId', '/oneOf/2/properties/action_id': 'HostId'
+    },
+    'approval_calibration_replay_grant': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance',
+      '/properties/kind_body/properties/candidate_rubric_digest': 'HostDigest',
+      '/properties/kind_body/properties/candidate_spec_digest': 'HostDigest', '/properties/kind_body/properties/grant_expires_at_ms': 'HostTime',
+      '/properties/kind_body/properties/max_calls': 'HostNum', '/properties/kind_body/properties/max_spend_microusd': 'HostNum',
+      '/properties/kind_body/properties/model': 'HostId', '/properties/kind_body/properties/run_id': 'HostId',
+      '/properties/operator_session': 'HostId', '/properties/pin/properties/alias_generation': 'HostNum',
+      '/properties/pin/properties/revision': 'HostNum', '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId',
+      '/properties/request_id': 'HostId', '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'approval_config_propose_revision': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance',
+      '/properties/kind_body/properties/after_revision': 'HostNum', '/properties/kind_body/properties/after_sha256': 'HostDigest',
+      '/properties/kind_body/properties/before_revision': 'HostNum', '/properties/kind_body/properties/before_sha256': 'HostDigest',
+      '/properties/kind_body/properties/workflow_id': 'HostId', '/properties/operator_session': 'HostId',
+      '/properties/pin/properties/alias_generation': 'HostNum', '/properties/pin/properties/revision': 'HostNum',
+      '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId', '/properties/request_id': 'HostId',
+      '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'approval_head': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance', '/properties/operator_session': 'HostId',
+      '/properties/reference': 'HostId', '/properties/request_id': 'HostId', '/properties/revision': 'HostNum'
+    },
+    'approval_head_v1': { '/properties/digest': 'HostDigest', '/properties/request_id': 'HostId', '/properties/revision': 'HostNum' },
+    'approval_input_lease': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance',
+      '/properties/kind_body/properties/connection_id': 'HostId', '/properties/kind_body/properties/generation': 'HostNum',
+      '/properties/kind_body/properties/sandbox_incarnation': 'HostId', '/properties/kind_body/properties/target_addr': 'Addr',
+      '/properties/operator_session': 'HostId', '/properties/pin/properties/alias_generation': 'HostNum',
+      '/properties/pin/properties/revision': 'HostNum', '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId',
+      '/properties/request_id': 'HostId', '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'approval_paid_fallback_grant': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance',
+      '/properties/kind_body/properties/allowed_models/items': 'HostId', '/properties/kind_body/properties/api_key_id': 'HostId',
+      '/properties/kind_body/properties/grant_expires_at_ms': 'HostTime', '/properties/kind_body/properties/grant_id': 'HostId',
+      '/properties/kind_body/properties/max_concurrent': 'HostNum', '/properties/kind_body/properties/max_spend_microusd': 'HostNum',
+      '/properties/kind_body/properties/source_bucket_id': 'HostId', '/properties/kind_body/properties/target_api_route_id': 'HostId',
+      '/properties/operator_session': 'HostId', '/properties/pin/properties/alias_generation': 'HostNum',
+      '/properties/pin/properties/revision': 'HostNum', '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId',
+      '/properties/request_id': 'HostId', '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'approval_sandbox_launch_plan': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance', '/properties/kind_body/properties/addr': 'Addr',
+      '/properties/kind_body/properties/plan_digest': 'HostDigest', '/properties/operator_session': 'HostId',
+      '/properties/pin/properties/alias_generation': 'HostNum', '/properties/pin/properties/revision': 'HostNum',
+      '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId', '/properties/request_id': 'HostId',
+      '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'approval_workflow_resume_batch': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance',
+      '/properties/kind_body/properties/daemon_incarnation': 'DaemonEpoch', '/properties/operator_session': 'HostId',
+      '/properties/pin/properties/alias_generation': 'HostNum', '/properties/pin/properties/revision': 'HostNum',
+      '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId', '/properties/request_id': 'HostId',
+      '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'approval_workflow_run_lease': {
+      '/properties/alias': 'HostId', '/properties/digest': 'HostDigest', '/properties/expires_at': 'HostNum',
+      '/properties/expires_at_ms': 'HostTime', '/properties/incarnation': 'ControllerInstance',
+      '/properties/kind_body/properties/inputs/properties/base_commit_sha': 'git_sha1',
+      '/properties/kind_body/properties/inputs/properties/instance_name': 'ident_instance_name',
+      '/properties/kind_body/properties/inputs/properties/repo_id': 'ident_repo_id',
+      '/properties/kind_body/properties/lane_caps/properties/max_review_rounds': 'HostNum',
+      '/properties/kind_body/properties/lane_caps/properties/max_spawns': 'HostNum',
+      '/properties/kind_body/properties/lane_caps/properties/max_turns': 'HostNum',
+      '/properties/kind_body/properties/lease_expires_at_ms': 'HostTime', '/properties/kind_body/properties/max_blind_checks': 'HostNum',
+      '/properties/kind_body/properties/max_decisions': 'HostNum', '/properties/kind_body/properties/max_nudges': 'HostNum',
+      '/properties/kind_body/properties/run_id': 'HostId', '/properties/kind_body/properties/spec_digest': 'HostDigest',
+      '/properties/kind_body/properties/target_scope/items': 'Addr', '/properties/kind_body/properties/workflow_id': 'HostId',
+      '/properties/kind_body/properties/workflow_plan_digest': 'HostDigest', '/properties/operator_session': 'HostId',
+      '/properties/pin/properties/alias_generation': 'HostNum', '/properties/pin/properties/revision': 'HostNum',
+      '/properties/pin/properties/target': 'Addr', '/properties/reference': 'HostId', '/properties/request_id': 'HostId',
+      '/properties/revision': 'HostNum', '/properties/scope/properties/allowed_models/items': 'HostId',
+      '/properties/scope/properties/capabilities/items': 'HostId', '/properties/scope/properties/max_concurrent': 'HostNum',
+      '/properties/scope/properties/max_spend_microusd': 'HostNum', '/properties/scope/properties/model/properties/alias': 'HostId',
+      '/properties/scope/properties/model/properties/variant': 'HostId', '/properties/subject/properties/job_incarnation': 'HostId',
+      '/properties/subject/properties/worker_enrollment': 'HostId'
+    },
+    'data_approvals_list': { '/properties/next_cursor': 'cursor' },
+    'data_contract_describe': {
+      '/properties/epoch': 'DaemonEpoch', '/properties/limits/properties/cursor_bytes': 'HostNum',
+      '/properties/limits/properties/event_bytes': 'HostNum', '/properties/limits/properties/request_bytes': 'HostNum',
+      '/properties/limits/properties/response_bytes': 'HostNum', '/properties/schema_sha256': 'HostDigest'
+    },
+    'data_inbox_artifact': {
+      '/properties/blob_sha256': 'HostDigest', '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum',
+      '/properties/next_cursor': 'cursor'
+    },
+    'data_inbox_list': { '/properties/next_cursor': 'cursor' },
+    'data_run_surfaces': { '/properties/next_cursor': 'cursor', '/properties/run_id': 'HostId', '/properties/surface_count': 'HostNum' },
+    'data_sandbox_mailbox': { '/properties/next_cursor': 'cursor', '/properties/sandbox_addr': 'Addr' },
+    'data_sandbox_status': {
+      '/properties/incarnation_id': 'HostId', '/properties/max_concurrent': 'HostNum', '/properties/max_spend_microusd': 'HostNum',
+      '/properties/plan_digest': 'HostDigest', '/properties/sandbox_addr': 'Addr', '/properties/spent_microusd': 'HostNum'
+    },
+    'data_thread_events': {
+      '/properties/incarnation_id': 'HostId', '/properties/next_cursor': 'cursor', '/properties/sandbox_addr': 'Addr',
+      '/properties/thread_id': 'thread_id'
+    },
+    'data_workflow_definition': {
+      '/properties/skill_sha256': 'HostDigest', '/properties/spec_digest': 'HostDigest', '/properties/workflow_id': 'HostId',
+      '/properties/workflow_plan_digest': 'HostDigest', '/properties/workflow_rev': 'HostNum'
+    },
+    'data_workflow_run': {
+      '/properties/current_node_ref': 'HostNum', '/properties/grant_generation': 'HostNum', '/properties/instance_name': 'ident_instance_name',
+      '/properties/next_log_cursor': 'cursor', '/properties/run_id': 'HostId', '/properties/spec_digest': 'HostDigest',
+      '/properties/surface_count': 'HostNum', '/properties/workflow_id': 'HostId', '/properties/workflow_plan_digest': 'HostDigest'
+    },
+    'data_workspace_header': { '/properties/approval_inbox_pending': 'HostNum', '/properties/human_inbox_open': 'HostNum' },
+    'data_workspace_tree': { '/properties/next_cursor': 'cursor' },
+    'edge': { '/properties/peer': 'Addr' },
+    'effect': { '/properties/scope': 'HostId' },
+    'grant': { '/properties/name': 'HostId' },
+    'health': { '/oneOf/1/properties/minutes': 'HostNum', '/oneOf/4/properties/exit_code': 'HostNum' },
+    'held_run': { '/properties/run_id': 'HostId', '/properties/workflow_id': 'HostId' },
+    'inbox_get_advisory': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum', '/properties/snooze_until': 'HostTime' },
+    'inbox_get_code_review_anomaly': {
+      '/properties/content_digest': 'HostDigest', '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum'
+    },
+    'inbox_get_code_review_closed': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum' },
+    'inbox_get_code_review_normal': {
+      '/properties/content_digest': 'HostDigest', '/properties/evidence_artifact/properties/blob_sha256': 'HostDigest',
+      '/properties/expected_artifact_digest': 'HostDigest', '/properties/expected_base_commit_sha': 'GitOid',
+      '/properties/expected_commit_sha': 'GitOid', '/properties/expected_lane_seq': 'HostNum', '/properties/expected_repo_id': 'ident_repo_id',
+      '/properties/expected_tree_oid': 'GitOid', '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum',
+      '/properties/lane_key': 'HostId', '/properties/review_pin_v2_sha256': 'HostDigest', '/properties/spec_digest': 'HostDigest',
+      '/properties/step_id': 'HostId', '/properties/target_addr': 'Addr', '/properties/target_incarnation_id': 'HostId',
+      '/properties/workflow_plan_digest': 'HostDigest', '/properties/workflow_run_id': 'HostId'
+    },
+    'inbox_get_decision': {
+      '/properties/content_digest': 'HostDigest', '/properties/expected_lane_seq': 'HostNum', '/properties/item_id': 'HostId',
+      '/properties/item_revision': 'HostNum', '/properties/snooze_until': 'HostTime', '/properties/target_addr': 'Addr',
+      '/properties/target_incarnation_id': 'HostId', '/properties/workflow_run_id': 'HostId'
+    },
+    'inbox_row_advisory': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum' },
+    'inbox_row_anomaly': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum' },
+    'inbox_row_closed': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum' },
+    'inbox_row_decision': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum', '/properties/workflow_run_id': 'HostId' },
+    'inbox_row_normal': { '/properties/item_id': 'HostId', '/properties/item_revision': 'HostNum', '/properties/workflow_run_id': 'HostId' },
+    'lane': { '/properties/lane_key': 'HostId', '/properties/target_addr': 'Addr' },
+    'limits': { '/properties/value': 'HostNum' },
+    'link': { '/properties/id': 'HostId' },
+    'mailbox_row': {
+      '/properties/created_at': 'HostTime', '/properties/msg_id': 'HostId', '/properties/seq': 'HostNum', '/properties/target': 'Addr'
+    },
+    'model_ref': { '/properties/alias': 'HostId', '/properties/variant': 'HostId' },
+    'orchestrator_summary': { '/properties/last_activity': 'HostTime', '/properties/summary_params/items': 'HostNum' },
+    'params_approval_get': { '/properties/request_id': 'HostId' },
+    'params_approvals_list': { '/properties/cursor': 'cursor' },
+    'params_inbox_artifact': {
+      '/properties/blob_sha256': 'HostDigest', '/properties/cursor': 'cursor', '/properties/item_id': 'HostId',
+      '/properties/item_revision': 'HostNum'
+    },
+    'params_inbox_get': { '/properties/item_id': 'HostId' },
+    'params_inbox_list': { '/properties/cursor': 'cursor' },
+    'params_run_surfaces': { '/properties/cursor': 'cursor', '/properties/run_id': 'HostId' },
+    'params_sandbox_mailbox': { '/properties/cursor': 'cursor', '/properties/sandbox_addr': 'Addr' },
+    'params_sandbox_status': { '/properties/sandbox_addr': 'Addr' },
+    'params_thread_events': {
+      '/properties/cursor': 'cursor', '/properties/incarnation_id': 'HostId', '/properties/sandbox_addr': 'Addr',
+      '/properties/thread_id': 'thread_id'
+    },
+    'params_workflow_definition': { '/properties/workflow_id': 'HostId', '/properties/workflow_plan_digest': 'HostDigest' },
+    'params_workflow_run': { '/properties/log_cursor': 'cursor', '/properties/run_id': 'HostId' },
+    'params_workspace_tree': { '/properties/cursor': 'cursor' },
+    'pin': { '/properties/alias_generation': 'HostNum', '/properties/revision': 'HostNum', '/properties/target': 'Addr' },
+    'project': { '/properties/id': 'HostId' },
+    'quota_row': {
+      '/properties/provider_id': 'HostId', '/properties/resets_5h': 'HostTime', '/properties/resets_7d': 'HostTime',
+      '/properties/window_5h_pct': 'HostNum', '/properties/window_7d_pct': 'HostNum'
+    },
+    'req_approval_get': { '/properties/id': 'frame_id' },
+    'req_approvals_list': { '/properties/id': 'frame_id' },
+    'req_contract_describe': { '/properties/id': 'frame_id' },
+    'req_inbox_artifact': { '/properties/id': 'frame_id' },
+    'req_inbox_get': { '/properties/id': 'frame_id' },
+    'req_inbox_list': { '/properties/id': 'frame_id' },
+    'req_run_surfaces': { '/properties/id': 'frame_id' },
+    'req_sandbox_mailbox': { '/properties/id': 'frame_id' },
+    'req_sandbox_status': { '/properties/id': 'frame_id' },
+    'req_targets_list': { '/properties/id': 'frame_id' },
+    'req_thread_events': { '/properties/id': 'frame_id' },
+    'req_workflow_definition': { '/properties/id': 'frame_id' },
+    'req_workflow_run': { '/properties/id': 'frame_id' },
+    'req_workflows_list': { '/properties/id': 'frame_id' },
+    'req_workspace_header': { '/properties/id': 'frame_id' },
+    'req_workspace_tree': { '/properties/id': 'frame_id' },
+    'res_approval_get': { '/properties/id': 'frame_id' },
+    'res_approvals_list': { '/properties/id': 'frame_id' },
+    'res_contract_describe': { '/properties/id': 'frame_id' },
+    'res_inbox_artifact': { '/properties/id': 'frame_id' },
+    'res_inbox_get': { '/properties/id': 'frame_id' },
+    'res_inbox_list': { '/properties/id': 'frame_id' },
+    'res_run_surfaces': { '/properties/id': 'frame_id' },
+    'res_sandbox_mailbox': { '/properties/id': 'frame_id' },
+    'res_sandbox_status': { '/properties/id': 'frame_id' },
+    'res_targets_list': { '/properties/id': 'frame_id' },
+    'res_thread_events': { '/properties/id': 'frame_id' },
+    'res_workflow_definition': { '/properties/id': 'frame_id' },
+    'res_workflow_run': { '/properties/id': 'frame_id' },
+    'res_workflows_list': { '/properties/id': 'frame_id' },
+    'res_workspace_header': { '/properties/id': 'frame_id' },
+    'res_workspace_tree': { '/properties/id': 'frame_id' },
+    'resume_run': {
+      '/properties/grant_generation': 'HostNum', '/properties/head_hash': 'HostDigest', '/properties/instance_name': 'ident_instance_name',
+      '/properties/last_event_seq': 'HostNum', '/properties/lease_expires_at_ms': 'HostTime', '/properties/run_id': 'HostId',
+      '/properties/spec_digest': 'HostDigest', '/properties/state_version': 'HostNum', '/properties/target_scope/items': 'Addr',
+      '/properties/workflow_id': 'HostId', '/properties/workflow_plan_digest': 'HostDigest'
+    },
+    'ribbon_pill': {
+      '/oneOf/0/properties/percent': 'HostNum', '/oneOf/0/properties/provider_id': 'HostId', '/oneOf/1/properties/cap': 'HostNum',
+      '/oneOf/1/properties/count': 'HostNum', '/oneOf/1/properties/subject': 'Addr', '/oneOf/2/properties/subject': 'Addr',
+      '/oneOf/3/properties/count': 'HostNum', '/oneOf/4/properties/parked': 'HostNum', '/oneOf/4/properties/retired_sessions': 'HostNum'
+    },
+    'run_summary': { '/properties/instance_name': 'ident_instance_name', '/properties/run_id': 'HostId', '/properties/workflow_id': 'HostId' },
+    'sandbox_summary': {
+      '/properties/addr': 'Addr', '/properties/attention': 'HostNum', '/properties/id': 'HostId', '/properties/incarnation_id': 'HostId',
+      '/properties/last_meaningful_change': 'HostTime', '/properties/plan_digest': 'HostDigest', '/properties/worker_ref': 'HostId'
+    },
+    'scope': {
+      '/properties/allowed_models/items': 'HostId', '/properties/capabilities/items': 'HostId', '/properties/max_concurrent': 'HostNum',
+      '/properties/max_spend_microusd': 'HostNum'
+    },
+    'security_delta': {
+      '/oneOf/0/properties/endpoint': 'HostUrl', '/oneOf/0/properties/server': 'HostId', '/oneOf/1/properties/endpoint': 'HostUrl',
+      '/oneOf/1/properties/server': 'HostId', '/oneOf/2/properties/image_digest': 'HostDigest', '/oneOf/3/properties/route': 'HostId',
+      '/oneOf/5/properties/max_spend_microusd': 'HostNum'
+    },
+    'stage': { '/properties/node_ref': 'HostNum' },
+    'step_line': { '/properties/at': 'HostTime', '/properties/node_ref': 'HostNum', '/properties/seq': 'HostNum' },
+    'step_param': { '/oneOf/0/properties/value': 'HostNum', '/oneOf/1/properties/value': 'Addr' },
+    'subject': { '/properties/job_incarnation': 'HostId', '/properties/worker_enrollment': 'HostId' },
+    'target_row': { '/properties/addr': 'Addr', '/properties/id': 'HostId' },
+    'thread_entry_agent': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_operator': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_orchestrator': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_peer': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_sandbox_local_unverified': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_tool_call': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_tui_input': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_entry_workflow': {
+      '/oneOf/0/properties/authority_rank': 'HostNum', '/oneOf/0/properties/msg_id': 'HostId', '/oneOf/0/properties/sender': 'Addr',
+      '/oneOf/0/properties/seq': 'HostNum', '/oneOf/0/properties/time': 'HostTime', '/oneOf/0/properties/workflow_id': 'HostId',
+      '/oneOf/1/properties/authority_rank': 'HostNum', '/oneOf/1/properties/msg_id': 'HostId', '/oneOf/1/properties/sender': 'Addr',
+      '/oneOf/1/properties/seq': 'HostNum', '/oneOf/1/properties/time': 'HostTime', '/oneOf/1/properties/workflow_id': 'HostId'
+    },
+    'thread_node': { '/properties/parent_id': 'thread_id', '/properties/thread_id': 'thread_id', '/properties/unread': 'HostNum' },
+    'transition': { '/properties/from_ref': 'HostNum', '/properties/to_ref': 'HostNum' },
+    'workflow_summary': {
+      '/properties/spec_digest': 'HostDigest', '/properties/workflow_id': 'HostId', '/properties/workflow_plan_digest': 'HostDigest',
+      '/properties/workflow_rev': 'HostNum'
+    }
+  },
+  'surface.schema.json': {
+    'chip_orchestrator_overlay': { '/properties/target_id': 'HostId' },
+    'chip_workflow_default': { '/properties/target_id': 'HostId' },
+    'lane_orchestrator_overlay': { '/properties/lane_ref': 'HostId' },
+    'lane_workflow_default': { '/properties/lane_ref': 'HostId' },
+    'surface_orchestrator_overlay_action_chips': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_orchestrator_overlay_checklist_progress': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_orchestrator_overlay_kv_table': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_orchestrator_overlay_lane_health_matrix': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_orchestrator_overlay_metric_kpi': {
+      '/properties/of': 'HostNum', '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId', '/properties/value': 'HostNum'
+    },
+    'surface_orchestrator_overlay_sparkline_series': {
+      '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId', '/properties/values/items': 'HostNum'
+    },
+    'surface_orchestrator_overlay_status_card': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_orchestrator_overlay_timeline_log': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_workflow_default_action_chips': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_workflow_default_checklist_progress': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_workflow_default_kv_table': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_workflow_default_lane_health_matrix': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_workflow_default_metric_kpi': {
+      '/properties/of': 'HostNum', '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId', '/properties/value': 'HostNum'
+    },
+    'surface_workflow_default_sparkline_series': {
+      '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId', '/properties/values/items': 'HostNum'
+    },
+    'surface_workflow_default_status_card': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'surface_workflow_default_timeline_log': { '/properties/priority': 'HostNum', '/properties/surface_id': 'HostId' },
+    'timeline_orchestrator_overlay': { '/properties/at': 'HostTime' },
+    'timeline_workflow_default': { '/properties/at': 'HostTime' }
+  }
+});
+
+/**
+ * Every position that is optional (`o`: a property outside `required`) or nullable (`n`), frozen from the schema as it stands, for the
+ * defs of every frame (requests, responses, events, bound views, the error frame) and every other def alike. A position that is open in a
+ * way its row does not list, or is not in the table, is a finding (ruleOptionalMembers); a row whose position is now required stays
+ * behind and says nothing.
+ */
+export const OPTIONAL_MEMBERS: ReadonlyMap<string, string> = freezeTable({
+  'commands.schema.json': {
+    'approval_decide_data': { '/properties/replayed': 'o' },
+    'inbox_resolve_data': { '/properties/replayed': 'o' },
+    'inbox_resolve_params': { '/properties/note': 'o' },
+    'workflow_start_data': { '/properties/replayed': 'o' }
+  },
+  'common.schema.json': {
+    'authored_label_bors_n': { '': 'n' },
+    'authored_label_r_n': { '': 'n' }
+  },
+  'envelope.schema.json': {
+    'error': { '/properties/field': 'o', '/properties/reason': 'o', '/properties/retry_after_ms': 'o' },
+    'invalidate_entry': { '/properties/key': 'o' }
+  },
+  'events.schema.json': {
+    'params_events_subscribe': { '/properties/cursor': 'o' }
+  },
+  'queries.schema.json': {
+    'action': {
+      '/oneOf/0/properties/label': 'n', '/oneOf/1/properties/label': 'n', '/oneOf/2/properties/label': 'n', '/oneOf/3/properties/label': 'n',
+      '/oneOf/4/properties/label': 'n', '/oneOf/5/properties/label': 'n', '/oneOf/6/properties/label': 'n', '/oneOf/7/properties/label': 'n',
+      '/oneOf/7/properties/minutes': 'o'
+    },
+    'advisory_action': {
+      '/oneOf/0/properties/label': 'n', '/oneOf/1/properties/label': 'n', '/oneOf/2/properties/label': 'n', '/oneOf/2/properties/minutes': 'o'
+    },
+    'approval_calibration_replay_grant': {
+      '/properties/scope/properties/allowed_models': 'o', '/properties/scope/properties/capabilities': 'o',
+      '/properties/scope/properties/max_concurrent': 'o', '/properties/scope/properties/max_spend_microusd': 'o',
+      '/properties/scope/properties/model': 'o'
+    },
+    'approval_config_propose_revision': {
+      '/properties/scope/properties/allowed_models': 'o', '/properties/scope/properties/capabilities': 'o',
+      '/properties/scope/properties/max_concurrent': 'o', '/properties/scope/properties/max_spend_microusd': 'o',
+      '/properties/scope/properties/model': 'o'
+    },
+    'approval_input_lease': {
+      '/properties/scope/properties/allowed_models': 'o', '/properties/scope/properties/capabilities': 'o',
+      '/properties/scope/properties/max_concurrent': 'o', '/properties/scope/properties/max_spend_microusd': 'o',
+      '/properties/scope/properties/model': 'o'
+    },
+    'approval_paid_fallback_grant': {
+      '/properties/scope/properties/allowed_models': 'o', '/properties/scope/properties/capabilities': 'o',
+      '/properties/scope/properties/max_concurrent': 'o', '/properties/scope/properties/max_spend_microusd': 'o',
+      '/properties/scope/properties/model': 'o'
+    },
+    'approval_sandbox_launch_plan': {
+      '/properties/scope/properties/allowed_models': 'o', '/properties/scope/properties/capabilities': 'o',
+      '/properties/scope/properties/max_concurrent': 'o', '/properties/scope/properties/max_spend_microusd': 'o',
+      '/properties/scope/properties/model': 'o'
+    },
+    'approval_workflow_resume_batch': {
+      '/properties/scope/properties/allowed_models': 'o', '/properties/scope/properties/capabilities': 'o',
+      '/properties/scope/properties/max_concurrent': 'o', '/properties/scope/properties/max_spend_microusd': 'o',
+      '/properties/scope/properties/model': 'o'
+    },
+    'approval_workflow_run_lease': {
+      '/properties/kind_body/properties/resume_from_run_id': 'n', '/properties/scope/properties/allowed_models': 'o',
+      '/properties/scope/properties/capabilities': 'o', '/properties/scope/properties/max_concurrent': 'o',
+      '/properties/scope/properties/max_spend_microusd': 'o', '/properties/scope/properties/model': 'o'
+    },
+    'change_row': { '/properties/after': 'o', '/properties/before': 'o' },
+    'code_review_action': { '/oneOf/0/properties/label': 'n', '/oneOf/1/properties/label': 'n', '/oneOf/2/properties/label': 'n' },
+    'data_approvals_list': { '/properties/next_cursor': 'o' },
+    'data_inbox_artifact': { '/properties/next_cursor': 'o' },
+    'data_inbox_list': { '/properties/next_cursor': 'o' },
+    'data_run_surfaces': { '/properties/next_cursor': 'o', '/properties/surface': 'o' },
+    'data_sandbox_mailbox': { '/properties/next_cursor': 'o' },
+    'data_sandbox_status': {
+      '/properties/max_concurrent': 'o', '/properties/max_spend_microusd': 'o', '/properties/plan_digest': 'o', '/properties/spent_microusd': 'o'
+    },
+    'data_thread_events': { '/properties/next_cursor': 'o' },
+    'data_workflow_definition': { '/properties/description': 'o' },
+    'data_workflow_run': { '/properties/current_node_ref': 'o', '/properties/next_log_cursor': 'o' },
+    'data_workspace_tree': { '/properties/next_cursor': 'o' },
+    'effect': { '/properties/scope': 'o' },
+    'inbox_get_advisory': { '/properties/snooze_until': 'o' },
+    'inbox_get_code_review_normal': { '/properties/anomaly_reason': 'n', '/properties/evidence_artifact': 'o' },
+    'inbox_get_decision': { '/properties/snooze_until': 'o' },
+    'lane': { '/properties/target_addr': 'o' },
+    'orchestrator_summary': { '/properties/model': 'o' },
+    'params_approvals_list': { '/properties/cursor': 'o', '/properties/status': 'o' },
+    'params_inbox_artifact': { '/properties/cursor': 'o' },
+    'params_inbox_list': { '/properties/cursor': 'o', '/properties/status': 'o' },
+    'params_run_surfaces': { '/properties/cursor': 'o' },
+    'params_sandbox_mailbox': { '/properties/cursor': 'o', '/properties/limit': 'o', '/properties/statuses': 'o' },
+    'params_thread_events': { '/properties/cursor': 'o', '/properties/incarnation_id': 'o', '/properties/limit': 'o' },
+    'params_workflow_definition': { '/properties/workflow_plan_digest': 'o' },
+    'params_workflow_run': { '/properties/log_cursor': 'o' },
+    'params_workspace_tree': { '/properties/cursor': 'o', '/properties/include_historical': 'o', '/properties/include_revoked': 'o' },
+    'reject_action': { '/properties/label': 'n' },
+    'sandbox_summary': { '/properties/branch': 'o', '/properties/model': 'o', '/properties/plan_digest': 'o' },
+    'scope': {
+      '/properties/allowed_models': 'o', '/properties/capabilities': 'o', '/properties/max_concurrent': 'o', '/properties/max_spend_microusd': 'o',
+      '/properties/model': 'o'
+    },
+    'stage': { '/properties/guard': 'o' },
+    'step_line': { '/properties/detail': 'o' },
+    'target_row': { '/properties/addr': 'o' },
+    'thread_entry_agent': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_operator': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_orchestrator': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_peer': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_sandbox_local_unverified': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_tool_call': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_tui_input': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_entry_workflow': {
+      '/oneOf/0/properties/collapsed': 'o', '/oneOf/0/properties/sender': 'o', '/oneOf/0/properties/workflow_id': 'o',
+      '/oneOf/1/properties/collapsed': 'o', '/oneOf/1/properties/sender': 'o', '/oneOf/1/properties/workflow_id': 'o'
+    },
+    'thread_node': { '/properties/parent_id': 'o', '/properties/title': 'o' }
+  }
+});
+
+/**
+ * The bare-string classes that are OperatorInput and belong to a command alone (the five inputs of workflow.start and the note of
+ * inbox.resolve): a read-side frame, an event or a bound view that named one would carry free text no Authored cap or source holds. Each
+ * names the exact positions that may hold it, over and above POSITION_CLASSES.
+ */
+export const COMMAND_ONLY_CLASSES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['start_instance_name', ['commands.schema.json#/$defs/workflow_start_inputs/properties/instance_name']],
+  ['start_repo_id', ['commands.schema.json#/$defs/workflow_start_inputs/properties/repo_id']],
+  ['start_commit_sha', ['commands.schema.json#/$defs/workflow_start_inputs/properties/base_commit_sha']],
+  ['start_task_title', ['commands.schema.json#/$defs/workflow_start_inputs/properties/task_title']],
+  ['start_task_brief', ['commands.schema.json#/$defs/workflow_start_inputs/properties/task_brief_md']],
+  ['inbox_resolve_note', ['commands.schema.json#/$defs/inbox_resolve_note', 'commands.schema.json#/$defs/inbox_resolve_params/properties/note']]
+]);
+
+/**
+ * The required members of every object schema of every file, frozen from the schema as it stands: position to `a,b,c`. A two-way table: a
+ * required member that is gone from its object is a finding (ruleRequiredMembers), unless the row is retiring (RETIRING_ROWS).
+ */
+export const REQUIRED_MEMBERS: ReadonlyMap<string, string> = freezeTable({
+  'commands.schema.json': {
+    'approval_decide_binding': { '': 'request_id,revision,digest' },
+    'approval_decide_data': { '': 'status,receipt_id,invalidates' },
+    'approval_decide_params': { '': 'decision' },
+    'command_approval_decide_request': { '': 'kind,contract,minor,id,op,session,idempotency_key,binding,params' },
+    'command_approval_decide_response': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'command_inbox_resolve_request': { '': 'kind,contract,minor,id,op,session,idempotency_key,binding,params' },
+    'command_inbox_resolve_response': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'command_workflow_start_request': { '': 'kind,contract,minor,id,op,session,idempotency_key,binding,params' },
+    'command_workflow_start_response': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'inbox_resolve_binding_code_review_anomaly': { '': 'gate_kind,pin_state,item_id,displayed_item_revision,displayed_content_digest' },
+    'inbox_resolve_binding_code_review_normal': {
+      '': 'gate_kind,pin_state,item_id,displayed_item_revision,displayed_content_digest,expected_lane_seq,expected_repo_id,expected_base_commit_sha,expected_commit_sha,expected_tree_oid,expected_artifact_digest,review_pin_v2_sha256'
+    },
+    'inbox_resolve_binding_decision': { '': 'gate_kind,item_id,displayed_item_revision,displayed_content_digest,expected_lane_seq' },
+    'inbox_resolve_data': { '': 'receipt_id,invalidates' },
+    'inbox_resolve_params': { '': 'action_id' },
+    'workflow_start_binding': { '': 'workflow_plan_digest' },
+    'workflow_start_data': { '': 'request_id,workflow_plan_digest,invalidates' },
+    'workflow_start_inputs': { '': 'instance_name,repo_id,base_commit_sha,task_title,task_brief_md' },
+    'workflow_start_invalidate_item': { '': 'topic,key' },
+    'workflow_start_params': { '': 'workflow_id,inputs' }
+  },
+  'common.schema.json': {
+    'Authored': { '': 'text,source,truncated' },
+    'Withheld': { '': 'placeholder,reason_code' },
+    'authored_desc_bor': { '': 'text,source,truncated' },
+    'authored_desc_ors': { '': 'text,source,truncated' },
+    'authored_detail_bo': { '': 'text,source,truncated' },
+    'authored_detail_bor': { '': 'text,source,truncated' },
+    'authored_detail_brs': { '': 'text,source,truncated' },
+    'authored_detail_r': { '': 'text,source,truncated' },
+    'authored_detail_s': { '': 'text,source,truncated' },
+    'authored_entry_o': { '': 'text,source,truncated' },
+    'authored_entry_or': { '': 'text,source,truncated' },
+    'authored_entry_ors': { '': 'text,source,truncated' },
+    'authored_entry_r': { '': 'text,source,truncated' },
+    'authored_entry_s': { '': 'text,source,truncated' },
+    'authored_evidence_bors': { '': 'text,source,truncated' },
+    'authored_evidence_r': { '': 'text,source,truncated' },
+    'authored_label_bors_n': { '': 'text,source,truncated' },
+    'authored_label_r_n': { '': 'text,source,truncated' },
+    'authored_name_bo': { '': 'text,source,truncated' },
+    'authored_name_bor': { '': 'text,source,truncated' },
+    'authored_name_o': { '': 'text,source,truncated' },
+    'authored_name_or': { '': 'text,source,truncated' },
+    'authored_name_r': { '': 'text,source,truncated' },
+    'authored_name_s': { '': 'text,source,truncated' },
+    'authored_page_s': { '': 'text,source,truncated' },
+    'authored_summary_bors_md': { '': 'text,source,truncated' },
+    'authored_summary_r_md': { '': 'text,source,truncated' },
+    'authored_task_brief_or_md': { '': 'text,source,truncated' },
+    'authored_task_title_or': { '': 'text,source,truncated' },
+    'authored_title_bo': { '': 'text,source,truncated' },
+    'authored_title_bors': { '': 'text,source,truncated' },
+    'authored_title_ors': { '': 'text,source,truncated' },
+    'authored_title_r': { '': 'text,source,truncated' }
+  },
+  'envelope.schema.json': {
+    'error': { '': 'code' },
+    'error_response': { '': 'kind,contract,minor,id,ok,session,error' },
+    'invalidate_entry': { '': 'topic' },
+    'session': { '': 'read_session_id,session_generation' }
+  },
+  'events.schema.json': {
+    'data_invalidate': { '': 'topics' },
+    'data_session_expiring': { '': 'in_ms' },
+    'data_session_retired': { '': 'reason' },
+    'data_stream_open': { '': 'epoch,seq,resumed' },
+    'data_stream_reset': { '': 'reason' },
+    'data_thread_entries': { '': 'sandbox_addr,thread_id,incarnation_id,first_entry_seq,entries' },
+    'ev_invalidate': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,cursor,data' },
+    'ev_session_expiring': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,data' },
+    'ev_session_retired': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,data' },
+    'ev_stream_heartbeat': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,data' },
+    'ev_stream_open': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,data' },
+    'ev_stream_reset': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,data' },
+    'ev_thread_entries': { '': 'contract,minor,kind,event,delivery,epoch,seq,session,cursor,data' },
+    'req_events_subscribe': { '': 'kind,contract,minor,id,op,session,params' }
+  },
+  'queries.schema.json': {
+    'action': {
+      '/oneOf/0': 'kind,action_id,label',
+      '/oneOf/1': 'kind,action_id,label',
+      '/oneOf/2': 'kind,action_id,label',
+      '/oneOf/3': 'kind,action_id,label',
+      '/oneOf/4': 'kind,action_id,label',
+      '/oneOf/5': 'kind,action_id,label',
+      '/oneOf/6': 'kind,ordinal,action_id,label',
+      '/oneOf/7': 'kind,action_id,label'
+    },
+    'advisory_action': { '/oneOf/0': 'kind,action_id,label', '/oneOf/1': 'kind,action_id,label', '/oneOf/2': 'kind,action_id,label' },
+    'approval_calibration_replay_grant': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'requesting_principal,run_id,candidate_spec_digest,candidate_rubric_digest,sample_scope,route_kind,model,disclosure_policy,max_calls,max_spend_microusd,grant_expires_at_ms,rubric,choices',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'approval_config_propose_revision': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'config_kind,workflow_id,before_revision,after_revision,proposer_role,before_sha256,after_sha256,trigger_codes,effect_diff,changes',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'approval_head': {
+      '': 'request_id,revision,digest,kind,status,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role'
+    },
+    'approval_head_v1': { '': 'format_version,request_id,revision,digest,status' },
+    'approval_input_lease': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'target_addr,sandbox_incarnation,surface_kind,connection_id,generation',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'approval_paid_fallback_grant': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'grant_id,source_bucket_id,target_api_route_id,api_key_id,allowed_models,max_spend_microusd,max_concurrent,grant_expires_at_ms,security_delta',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'approval_sandbox_launch_plan': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'plan_digest,addr,security_delta',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'approval_workflow_resume_batch': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'daemon_incarnation,runs,held_apart',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'approval_workflow_run_lease': {
+      '': 'request_id,revision,digest,kind,status,format_version,subject,intent,operation,alias,pin,scope,capability,reference,expires_at_ms,expires_at,incarnation,operator_session,requester_role,kind_body',
+      '/properties/kind_body': 'requested_by,inputs,run_id,workflow_id,spec_digest,workflow_plan_digest,route_kind,owner_role,autonomy,target_scope,allowed_orchestrator_signals,reachable_effects,lane_caps,max_nudges,max_decisions,max_blind_checks,lease_expires_at_ms,semantics_version,is_resume_batch,resume_from_run_id',
+      '/properties/kind_body/properties/inputs': 'instance_name,repo_id,base_commit_sha,task_title,task_brief_md',
+      '/properties/kind_body/properties/lane_caps': 'max_turns,max_review_rounds,max_spawns',
+      '/properties/pin': 'target,revision,alias_generation',
+      '/properties/scope/properties/model': 'alias,variant',
+      '/properties/subject': 'worker_enrollment,job_incarnation,channel'
+    },
+    'change_path_elem': { '/oneOf/0': 'kind,code', '/oneOf/1': 'kind,key' },
+    'change_row': { '': 'path,op' },
+    'code_review_action': { '/oneOf/0': 'kind,action_id,label', '/oneOf/1': 'kind,action_id,label', '/oneOf/2': 'kind,action_id,label' },
+    'data_approvals_list': { '': 'approvals' },
+    'data_contract_describe': {
+      '': 'contract,minor,schema_sha256,epoch,host,enabled_ops,limits',
+      '/properties/limits': 'request_bytes,response_bytes,event_bytes,cursor_bytes'
+    },
+    'data_inbox_artifact': { '': 'item_id,item_revision,blob_sha256,page_number,total_pages,page' },
+    'data_inbox_list': { '': 'items' },
+    'data_run_surfaces': { '': 'run_id,surface_count' },
+    'data_sandbox_mailbox': { '': 'sandbox_addr,grant_state,rows' },
+    'data_sandbox_status': { '': 'sandbox_addr,incarnation_id,grants,edges,edges_truncated' },
+    'data_targets_list': { '': 'targets' },
+    'data_thread_events': { '': 'sandbox_addr,thread_id,incarnation_id,entries' },
+    'data_workflow_definition': {
+      '': 'workflow_id,origin,workflow_rev,name,spec_digest,workflow_plan_digest,skill_sha256,mode,autonomy,stages,transitions,effects,limits,triggers'
+    },
+    'data_workflow_run': {
+      '': 'run_id,workflow_id,instance_name,started_by_role,owner_role,status,lease_state,autonomy,mode,spec_digest,workflow_plan_digest,grant_generation,lanes,step_log,links,surface_count,surface_owners'
+    },
+    'data_workflows_list': { '': 'workflows,runs' },
+    'data_workspace_header': { '': 'approval_inbox_pending,human_inbox_open,health_ribbon,quota,paid_fallback,orchestrator', '/properties/paid_fallback': 'locked' },
+    'data_workspace_tree': { '': 'projects' },
+    'edge': { '': 'peer,state' },
+    'effect': { '': 'code' },
+    'grant': { '': 'kind,name' },
+    'health': { '/oneOf/0': 'code', '/oneOf/1': 'code,minutes', '/oneOf/2': 'code', '/oneOf/3': 'code', '/oneOf/4': 'code,exit_code', '/oneOf/5': 'code' },
+    'held_run': { '': 'run_id,workflow_id,reason' },
+    'inbox_get_advisory': { '': 'item_id,item_revision,kind,severity,status,source_kind,lane_paused,title,summary_md,evidence,actions' },
+    'inbox_get_code_review_anomaly': {
+      '': 'item_id,item_revision,content_digest,source_kind,gate_kind,pin_state,pin_anomaly,pin_verified,review_ready,anomaly_reason,severity,title,summary_md,actions'
+    },
+    'inbox_get_code_review_closed': { '': 'item_id,item_revision,source_kind,gate_kind,pin_state,status,pin_anomaly,pin_verified,review_ready,title,summary_md,actions' },
+    'inbox_get_code_review_normal': {
+      '': 'item_id,item_revision,kind,severity,status,source_kind,lane_paused,workflow_run_id,target_addr,target_incarnation_id,owner_role,expected_lane_seq,lane_key,step_id,spec_digest,workflow_plan_digest,expected_repo_id,expected_base_commit_sha,expected_commit_sha,expected_tree_oid,expected_artifact_digest,review_pin_v2_sha256,title,summary_md,evidence,actions,gate_kind,pin_state,pin_anomaly,pin_verified,review_ready,anomaly_reason,content_digest',
+      '/properties/evidence_artifact': 'blob_sha256,size_bytes,media_type,page_bytes,total_pages,content_too_large'
+    },
+    'inbox_get_decision': {
+      '': 'item_id,item_revision,kind,severity,status,source_kind,lane_paused,workflow_run_id,target_addr,target_incarnation_id,owner_role,expected_lane_seq,title,summary_md,evidence,actions,gate_kind,content_digest'
+    },
+    'inbox_row_advisory': { '': 'item_id,item_revision,title,kind,severity,status,source_kind,lane_paused' },
+    'inbox_row_anomaly': { '': 'item_id,item_revision,title,source_kind,gate_kind,pin_state,severity,anomaly_reason,pin_anomaly,pin_verified,review_ready' },
+    'inbox_row_closed': { '': 'item_id,item_revision,title,source_kind,gate_kind,pin_state,status,pin_anomaly,pin_verified,review_ready' },
+    'inbox_row_decision': { '': 'item_id,item_revision,title,gate_kind,kind,severity,status,source_kind,lane_paused,workflow_run_id' },
+    'inbox_row_normal': {
+      '': 'item_id,item_revision,title,gate_kind,pin_state,kind,severity,status,source_kind,lane_paused,workflow_run_id,pin_anomaly,pin_verified,review_ready'
+    },
+    'lane': { '': 'lane_key,state' },
+    'limits': { '': 'code,value' },
+    'link': { '': 'kind,id' },
+    'mailbox_row': { '': 'msg_id,seq,msg_kind,status,target,created_at,body' },
+    'model_ref': { '': 'alias,variant' },
+    'orchestrator_summary': { '': 'kind,status,summary_code,summary_params,last_activity' },
+    'params_approval_get': { '': 'request_id' },
+    'params_inbox_artifact': { '': 'item_id,item_revision,blob_sha256' },
+    'params_inbox_get': { '': 'item_id' },
+    'params_run_surfaces': { '': 'run_id' },
+    'params_sandbox_mailbox': { '': 'sandbox_addr' },
+    'params_sandbox_status': { '': 'sandbox_addr' },
+    'params_thread_events': { '': 'sandbox_addr,thread_id' },
+    'params_workflow_definition': { '': 'workflow_id' },
+    'params_workflow_run': { '': 'run_id' },
+    'pin': { '': 'target,revision,alias_generation' },
+    'project': { '': 'id,label,sandboxes' },
+    'quota_row': { '': 'provider_id,label,window_5h_pct,window_7d_pct,resets_5h,resets_7d' },
+    'reject_action': { '': 'action_id,kind,label' },
+    'req_approval_get': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_approvals_list': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_contract_describe': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_inbox_artifact': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_inbox_get': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_inbox_list': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_run_surfaces': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_sandbox_mailbox': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_sandbox_status': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_targets_list': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_thread_events': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_workflow_definition': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_workflow_run': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_workflows_list': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_workspace_header': { '': 'kind,contract,minor,id,op,session,params' },
+    'req_workspace_tree': { '': 'kind,contract,minor,id,op,session,params' },
+    'res_approval_get': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_approvals_list': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_contract_describe': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_inbox_artifact': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_inbox_get': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_inbox_list': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_run_surfaces': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_sandbox_mailbox': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_sandbox_status': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_targets_list': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_thread_events': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_workflow_definition': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_workflow_run': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_workflows_list': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_workspace_header': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'res_workspace_tree': { '': 'kind,contract,minor,id,ok,session,snapshot_seq,data' },
+    'resume_run': {
+      '': 'run_id,workflow_id,instance_name,spec_digest,workflow_plan_digest,route_kind,reachable_effects,owner_role,autonomy,remaining_limits,grant_generation,target_scope,allowed_orchestrator_signals,lease_expires_at_ms,state_version,last_event_seq,head_hash'
+    },
+    'ribbon_pill': {
+      '/oneOf/0': 'code,level,provider_id,window,percent',
+      '/oneOf/1': 'code,level,subject,count,cap',
+      '/oneOf/2': 'code,level,subject',
+      '/oneOf/3': 'code,level,count',
+      '/oneOf/4': 'code,level,retired_sessions,parked'
+    },
+    'run_summary': { '': 'run_id,workflow_id,instance_name,started_by_role,owner_role,mode,autonomy,status,lease_state' },
+    'sandbox_summary': { '': 'id,addr,worker_ref,incarnation_id,status,attention,grants,health,last_meaningful_change,threads' },
+    'security_delta': {
+      '/oneOf/0': 'code,server,endpoint',
+      '/oneOf/1': 'code,server,endpoint',
+      '/oneOf/2': 'code,image_digest',
+      '/oneOf/3': 'code,route,mode',
+      '/oneOf/4': 'code',
+      '/oneOf/5': 'code,max_spend_microusd',
+      '/oneOf/6': 'code',
+      '/oneOf/7': 'code'
+    },
+    'stage': { '': 'node_ref,kind,name,authored_key' },
+    'step_line': { '': 'seq,at,node_ref,event_code,outcome_code,params' },
+    'step_param': { '/oneOf/0': 'kind,value', '/oneOf/1': 'kind,value' },
+    'subject': { '': 'worker_enrollment,job_incarnation,channel' },
+    'target_row': { '': 'id,kind' },
+    'thread_entry_agent': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_operator': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_orchestrator': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_peer': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_sandbox_local_unverified': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_tool_call': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,tool,summary,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,tool,summary,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_tui_input': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_entry_workflow': {
+      '/oneOf/0': 'badge,provenance_anomaly,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time',
+      '/oneOf/1': 'badge,provenance_anomaly,anomaly_reason,untrusted_content,msg_kind,body,msg_id,seq,authority_rank,time'
+    },
+    'thread_node': { '': 'thread_id,kind,unread' },
+    'transition': { '': 'from_ref,to_ref,guard_present' },
+    'workflow_summary': { '': 'workflow_id,origin,workflow_rev,spec_digest,workflow_plan_digest,mode,autonomy,name' }
+  },
+  'surface.schema.json': {
+    'check_orchestrator_overlay': { '': 'text,done' },
+    'check_workflow_default': { '': 'text,done' },
+    'chip_orchestrator_overlay': { '': 'chip_kind,target_id' },
+    'chip_workflow_default': { '': 'chip_kind,target_id' },
+    'kv_row_orchestrator_overlay': { '': 'key,value' },
+    'kv_row_workflow_default': { '': 'key,value' },
+    'lane_orchestrator_overlay': { '': 'lane_ref,state' },
+    'lane_workflow_default': { '': 'lane_ref,state' },
+    'surface_orchestrator_overlay_action_chips': { '': 'surface_id,owner_kind,priority,title,kind,chips' },
+    'surface_orchestrator_overlay_checklist_progress': { '': 'surface_id,owner_kind,priority,title,kind,items' },
+    'surface_orchestrator_overlay_kv_table': { '': 'surface_id,owner_kind,priority,title,kind,rows' },
+    'surface_orchestrator_overlay_lane_health_matrix': { '': 'surface_id,owner_kind,priority,title,kind,lanes' },
+    'surface_orchestrator_overlay_metric_kpi': { '': 'surface_id,owner_kind,priority,title,kind,label,value,of' },
+    'surface_orchestrator_overlay_sparkline_series': { '': 'surface_id,owner_kind,priority,title,kind,label,values' },
+    'surface_orchestrator_overlay_status_card': { '': 'surface_id,owner_kind,priority,title,kind,status,detail' },
+    'surface_orchestrator_overlay_timeline_log': { '': 'surface_id,owner_kind,priority,title,kind,events' },
+    'surface_workflow_default_action_chips': { '': 'surface_id,owner_kind,priority,title,kind,chips' },
+    'surface_workflow_default_checklist_progress': { '': 'surface_id,owner_kind,priority,title,kind,items' },
+    'surface_workflow_default_kv_table': { '': 'surface_id,owner_kind,priority,title,kind,rows' },
+    'surface_workflow_default_lane_health_matrix': { '': 'surface_id,owner_kind,priority,title,kind,lanes' },
+    'surface_workflow_default_metric_kpi': { '': 'surface_id,owner_kind,priority,title,kind,label,value,of' },
+    'surface_workflow_default_sparkline_series': { '': 'surface_id,owner_kind,priority,title,kind,label,values' },
+    'surface_workflow_default_status_card': { '': 'surface_id,owner_kind,priority,title,kind,status,detail' },
+    'surface_workflow_default_timeline_log': { '': 'surface_id,owner_kind,priority,title,kind,events' },
+    'timeline_orchestrator_overlay': { '': 'at,text' },
+    'timeline_workflow_default': { '': 'at,text' }
+  }
+});
+
+/**
+ * The digest keys of every bound view, frozen from the schema as it stands, each with the paths it covers. A two-way table: a view that
+ * is new, or whose digest key is gone, emptied or shrunk, is a finding (ruleDigestCovers), unless the row is retiring.
+ */
+export const DIGEST_COVERS: DigestTable = new Map(
+  Object.entries({
+    'queries.schema.json#/$defs/approval_head_v1': {
+      '/digest': ['/format_version', '/request_id', '/revision']
+    },
+    'queries.schema.json#/$defs/approval_workflow_run_lease': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/requested_by',
+        '/kind_body/inputs/instance_name', '/kind_body/inputs/repo_id', '/kind_body/inputs/base_commit_sha', '/kind_body/inputs/task_title',
+        '/kind_body/inputs/task_brief_md', '/kind_body/run_id', '/kind_body/workflow_id', '/kind_body/spec_digest', '/kind_body/workflow_plan_digest',
+        '/kind_body/route_kind', '/kind_body/owner_role', '/kind_body/autonomy', '/kind_body/target_scope', '/kind_body/allowed_orchestrator_signals',
+        '/kind_body/reachable_effects', '/kind_body/lane_caps/max_turns', '/kind_body/lane_caps/max_review_rounds', '/kind_body/lane_caps/max_spawns',
+        '/kind_body/max_nudges', '/kind_body/max_decisions', '/kind_body/max_blind_checks', '/kind_body/lease_expires_at_ms',
+        '/kind_body/semantics_version', '/kind_body/is_resume_batch', '/kind_body/resume_from_run_id'
+      ]
+    },
+    'queries.schema.json#/$defs/approval_workflow_resume_batch': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/daemon_incarnation',
+        '/kind_body/runs/*/run_id', '/kind_body/runs/*/workflow_id', '/kind_body/runs/*/instance_name', '/kind_body/runs/*/spec_digest',
+        '/kind_body/runs/*/workflow_plan_digest', '/kind_body/runs/*/route_kind', '/kind_body/runs/*/reachable_effects',
+        '/kind_body/runs/*/owner_role', '/kind_body/runs/*/autonomy', '/kind_body/runs/*/remaining_limits/*/code',
+        '/kind_body/runs/*/remaining_limits/*/value', '/kind_body/runs/*/grant_generation', '/kind_body/runs/*/target_scope',
+        '/kind_body/runs/*/allowed_orchestrator_signals', '/kind_body/runs/*/lease_expires_at_ms', '/kind_body/runs/*/state_version',
+        '/kind_body/runs/*/last_event_seq', '/kind_body/runs/*/head_hash', '/kind_body/held_apart/*/run_id', '/kind_body/held_apart/*/workflow_id',
+        '/kind_body/held_apart/*/reason'
+      ]
+    },
+    'queries.schema.json#/$defs/approval_sandbox_launch_plan': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/plan_digest', '/kind_body/addr',
+        '/kind_body/security_delta/*/code', '/kind_body/security_delta/*/server', '/kind_body/security_delta/*/endpoint',
+        '/kind_body/security_delta/*/image_digest', '/kind_body/security_delta/*/route', '/kind_body/security_delta/*/mode',
+        '/kind_body/security_delta/*/max_spend_microusd'
+      ]
+    },
+    'queries.schema.json#/$defs/approval_paid_fallback_grant': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/grant_id', '/kind_body/source_bucket_id',
+        '/kind_body/target_api_route_id', '/kind_body/api_key_id', '/kind_body/allowed_models', '/kind_body/max_spend_microusd',
+        '/kind_body/max_concurrent', '/kind_body/grant_expires_at_ms', '/kind_body/security_delta/*/code', '/kind_body/security_delta/*/server',
+        '/kind_body/security_delta/*/endpoint', '/kind_body/security_delta/*/image_digest', '/kind_body/security_delta/*/route',
+        '/kind_body/security_delta/*/mode', '/kind_body/security_delta/*/max_spend_microusd'
+      ]
+    },
+    'queries.schema.json#/$defs/approval_calibration_replay_grant': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/requesting_principal', '/kind_body/run_id',
+        '/kind_body/candidate_spec_digest', '/kind_body/candidate_rubric_digest', '/kind_body/sample_scope', '/kind_body/route_kind',
+        '/kind_body/model', '/kind_body/disclosure_policy', '/kind_body/max_calls', '/kind_body/max_spend_microusd', '/kind_body/grant_expires_at_ms',
+        '/kind_body/rubric', '/kind_body/choices'
+      ]
+    },
+    'queries.schema.json#/$defs/approval_config_propose_revision': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/config_kind', '/kind_body/workflow_id',
+        '/kind_body/before_revision', '/kind_body/after_revision', '/kind_body/proposer_role', '/kind_body/before_sha256', '/kind_body/after_sha256',
+        '/kind_body/trigger_codes', '/kind_body/effect_diff', '/kind_body/changes/*/path/*/kind', '/kind_body/changes/*/path/*/code',
+        '/kind_body/changes/*/path/*/key', '/kind_body/changes/*/op', '/kind_body/changes/*/before', '/kind_body/changes/*/after'
+      ]
+    },
+    'queries.schema.json#/$defs/approval_input_lease': {
+      '/digest': [
+        '/request_id', '/revision', '/kind', '/format_version', '/subject/worker_enrollment', '/subject/job_incarnation', '/subject/channel',
+        '/intent', '/operation', '/alias', '/pin/target', '/pin/revision', '/pin/alias_generation', '/scope/allowed_models',
+        '/scope/max_spend_microusd', '/scope/max_concurrent', '/scope/capabilities', '/scope/model/alias', '/scope/model/variant', '/capability',
+        '/reference', '/expires_at_ms', '/expires_at', '/incarnation', '/operator_session', '/kind_body/target_addr', '/kind_body/sandbox_incarnation',
+        '/kind_body/surface_kind', '/kind_body/connection_id', '/kind_body/generation'
+      ]
+    },
+    'queries.schema.json#/$defs/inbox_get_decision': {
+      '/content_digest': [
+        '/item_id', '/item_revision', '/severity', '/title', '/summary_md', '/evidence', '/actions/*/action_id', '/actions/*/kind',
+        '/actions/*/minutes', '/actions/*/ordinal', '/actions/*/label', '/workflow_run_id', '/target_addr', '/target_incarnation_id'
+      ]
+    },
+    'queries.schema.json#/$defs/inbox_get_code_review_normal': {
+      '/content_digest': [
+        '/item_id', '/item_revision', '/severity', '/title', '/summary_md', '/evidence', '/actions/*/action_id', '/actions/*/kind', '/actions/*/label',
+        '/evidence_artifact/blob_sha256', '/evidence_artifact/size_bytes', '/evidence_artifact/media_type', '/evidence_artifact/page_bytes',
+        '/evidence_artifact/total_pages', '/evidence_artifact/content_too_large'
+      ],
+      '/review_pin_v2_sha256': [
+        '/expected_lane_seq', '/expected_repo_id', '/expected_base_commit_sha', '/expected_commit_sha', '/expected_tree_oid',
+        '/expected_artifact_digest', '/content_digest', '/item_id', '/item_revision', '/workflow_run_id', '/lane_key', '/step_id', '/spec_digest',
+        '/workflow_plan_digest', '/evidence_artifact/blob_sha256', '/target_addr', '/target_incarnation_id', '/actions/*/action_id', '/actions/*/kind',
+        '/actions/*/label'
+      ]
+    },
+    'queries.schema.json#/$defs/inbox_get_code_review_anomaly': {
+      '/content_digest': [
+        '/item_id', '/item_revision', '/pin_state', '/anomaly_reason', '/title', '/summary_md', '/severity', '/actions/*/action_id', '/actions/*/kind',
+        '/actions/*/label'
+      ]
+    },
+    'queries.schema.json#/$defs/inbox_get_code_review_closed': {},
+    'queries.schema.json#/$defs/inbox_get_advisory': {}
+  })
+);
+
+/**
+ * The rows of REQUIRED_MEMBERS (a member position `file#/$defs/def/properties/member`, or an object position) and of DIGEST_COVERS (a view
+ * position, or the view position followed by a digest key) that are being retired: the guard marks one here, a schema change removes what
+ * it freezes, and a guard change deletes the row and the mark. A mark excuses only what it names being gone: a member, an object or a view
+ * that is gone altogether (an object or view that stays, with a member or a digest shrunk, is still a finding), a digest key that is gone
+ * from a view that stays. It never excuses anything else, a widened or optional member included. The same mark carries a row added
+ * before the schema holds it. A mark that names no row is a finding.
+ */
+export const RETIRING_ROWS: ReadonlySet<string> = new Set<string>();
