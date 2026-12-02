@@ -266,6 +266,8 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_providers/standing_policy.py'))
         self.assertTrue(core_coverage.within('oc_google/registration.py'))
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
+        self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
+        self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
         self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):
@@ -687,6 +689,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
+    @unittest.skipUnless((ci.ROOT / '.git').exists(), 'needs the Git checkout; the coverage measurement runs on a copy of the tree without .git')
     def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
         settings = {}
         for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
@@ -727,6 +730,7 @@ class PortableTests(unittest.TestCase):
         expected = [
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_controller_core.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_orchestrator_text.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_orchestrator_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_account_binding.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_auth_offer.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_connect.py'),
@@ -769,6 +773,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_supervisor.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_toolchain.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_publisher.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_sonar_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_cli.py'),

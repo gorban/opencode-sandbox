@@ -2154,10 +2154,16 @@ class ControllerHelperTests(unittest.TestCase):
     def test_lease_bodies_check_the_actor_inputs_and_effects(self):
         build = adapter.build_workflow_run_lease_body
         inputs = _parameters(instance_name="other")
-        req = _lease_request(inputs=inputs, run_parameters_digest=canonical.compute_run_parameters_digest(inputs))
+        req = _lease_request(
+            semantics_version=ports.SEMANTICS_VERSION_WAVE1,
+            inputs=inputs,
+            run_parameters_digest=canonical.compute_run_parameters_digest(inputs),
+        )
         self.failed(adapter._ERR_UNSUPPORTED_ROLE, build, Principal(Role.JOB, "job-1"), req,
                     covered_lease_expires_at_ms=1)
-        self.failed("MISSING_RUN_INPUTS", build, OPERATOR, _lease_request(), covered_lease_expires_at_ms=1)
+        self.failed("UNSUPPORTED_SEMANTICS_VERSION", build, OPERATOR, _lease_request(), covered_lease_expires_at_ms=1)
+        self.failed("MISSING_RUN_INPUTS", build, OPERATOR, _lease_request(semantics_version=ports.SEMANTICS_VERSION_WAVE1),
+                    covered_lease_expires_at_ms=1)
         self.failed("INSTANCE_NAME_MISMATCH", build, OPERATOR, req, covered_lease_expires_at_ms=1)
         same = dataclasses.replace(req, instance_name="other", reachable_effects=frozenset({"launch_rockets"}))
         self.failed("DISALLOWED_REACHABLE_EFFECT", build, OPERATOR, same, covered_lease_expires_at_ms=1)

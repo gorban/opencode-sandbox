@@ -182,7 +182,7 @@ export function buildNegatives() {
   const written = [];
   for (const n of out) {
     const rel = `negative/${n.name}.json`;
-    putFile(rel, { scenario: 'negative', origin: 'neutral', now: T0_MS, frames: { [n.op]: n.frame }, extra: { expect: { error: n.error, path: n.path, stage: n.stage, ...(n.keyword ? { keyword: n.keyword } : {}), ...(n.stage === 'semantic' ? { pending: ['semantic-validator'] } : {}) }, defect: n.why, repair: n.repair, ...(n.expand ? { expand: n.expand } : {}) } });
+    putFile(rel, { scenario: 'negative', origin: 'neutral', now: T0_MS, frames: { [n.op]: n.frame }, extra: { expect: { error: n.error, path: n.path, stage: n.stage, ...(n.keyword ? { keyword: n.keyword } : {}) }, defect: n.why, repair: n.repair, ...(n.expand ? { expand: n.expand } : {}) } });
     written.push(rel);
   }
   return written;

@@ -150,6 +150,62 @@ chmod +x "$scratch/bin/sha256sum"
 expect_refused "install refuses package.json swapped for a link before the copy" "run.sh: refusing to use package.json" install
 rm -f "$scratch/bin/sha256sum" "$repo/$rel/package.json" && g checkout -q -- "$rel/package.json"
 
+# 10. The copy-back is bound to its own run: copy_back.py gets the stage's lock as fd 9. The stub Podman succeeds this time, so
+# `write-fixtures` reaches copy_back, and a stub copy_back.py records whether the fd 9 it inherited is the stage's .lock (same
+# device and inode). The control passes it; a run.sh that has lost fd 9 before the copy-back refuses and never calls it.
+mkdir -p "$scratch/bin-ok"
+printf '#!/bin/sh\nexit 0\n' > "$scratch/bin-ok/podman"
+chmod +x "$scratch/bin-ok/podman"
+cat > "$repo/$rel/copy_back.py" <<STUB
+import os, sys
+lock = os.path.join(os.path.dirname(os.getcwd()), ".lock")
+try:
+    held = os.fstat(9)
+    verdict = "same" if (held.st_dev, held.st_ino) == (os.stat(lock).st_dev, os.stat(lock).st_ino) else "different"
+except OSError:
+    verdict = "closed"
+with open("$scratch/copy_back.seen", "w") as out:
+    out.write(verdict + " " + " ".join(sys.argv[1:]) + "\n")
+STUB
+attempt_writer() {
+  rm -f "$scratch/copy_back.seen"
+  status=0
+  PATH="$scratch/bin-ok:$PATH" OC_UIC_CACHE="$scratch/cache" timeout 120 bash "$repo/$rel/run.sh" write-fixtures \
+    >"$scratch/out" 2>"$scratch/err" </dev/null || status=$?
+}
+attempt_writer
+if ((status == 0)) && [[ $(cat "$scratch/copy_back.seen" 2>/dev/null) == "same fixtures" ]]; then ok "copy_back.py inherits the stage's lock as fd 9"; else
+  bad "copy_back.py inherits the stage's lock as fd 9 (status $status, saw: $(cat "$scratch/copy_back.seen" 2>/dev/null || echo nothing))"; fi
+# the same run.sh with fd 9 closed just before the copy-back, as if something had replaced it
+# shellcheck disable=SC2016 # the pattern and replacement are literal text for sed, not expansions
+sed 's|^  local mode=\$1$|  local mode=$1; exec 9>\&-|' "$under_test" > "$repo/$rel/run.sh"
+grep -qF 'exec 9>&-' "$repo/$rel/run.sh" || { echo "FAIL the fd 9 mutant was not made"; fail=$((fail + 1)); }
+attempt_writer
+if ((status != 0)) && [[ ! -e $scratch/copy_back.seen ]] && grep -qF "run.sh: fd 9 is not this stage's lock" "$scratch/err"; then ok "a run.sh that lost fd 9 refuses before copy_back.py"; else
+  bad "a run.sh that lost fd 9 refuses before copy_back.py (status $status, saw: $(cat "$scratch/copy_back.seen" 2>/dev/null || echo nothing))"; fi
+cp "$under_test" "$repo/$rel/run.sh"
+rm -f "$repo/$rel/copy_back.py" "$scratch/copy_back.seen"
+
+# 11. The corpus directory is staged. apps/dashboard is a staged root, so a tracked and an untracked file under
+# fixtures/conformance/ (hand-written, and read by conformance.spec.ts) must be in the tree that the container mounts. The
+# Podman stub lists that directory in the mounted copy before it exits.
+mkdir -p "$repo/$fx/conformance"
+printf '{}\n' > "$repo/$fx/conformance/tracked.json"
+g add -A && g commit -q -m "corpus"
+printf '{}\n' > "$repo/$fx/conformance/untracked.json"
+cat > "$scratch/bin/podman" <<STUB
+#!/bin/sh
+for arg in "\$@"; do case "\$arg" in */tree:/work/repo:*) tree=\${arg%%:/work/repo:*};; esac; done
+ls "\$tree/$fx/conformance" > "$scratch/staged.list"
+echo called >> "$scratch/podman.calls"
+exit 97
+STUB
+chmod +x "$scratch/bin/podman"
+attempt
+if [[ -e $scratch/podman.calls ]] && [[ "$(cat "$scratch/staged.list" 2>/dev/null)" == $'tracked.json\nuntracked.json' ]]; then ok "tracked and untracked files under fixtures/conformance/ are staged"; else bad "tracked and untracked files under fixtures/conformance/ are staged (status $status, staged: $(tr '\n' ' ' < "$scratch/staged.list" 2>/dev/null))"; fi
+printf '#!/bin/sh\necho called >> "%s/podman.calls"\nexit 97\n' "$scratch" > "$scratch/bin/podman"
+rm -rf "$repo/$fx/conformance"; g add -A && g commit -q -m "drop the corpus"
+
 # Control again: after removing everything, the tree is accepted.
 attempt
 if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok "clean tree reaches podman again"; else bad "clean tree reaches podman again (status $status)"; fi

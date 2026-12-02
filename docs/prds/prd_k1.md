@@ -519,10 +519,38 @@ are implemented, with their tests, on `sonar-ci-coverage`.
       - Checks that an earlier step already guarantees were removed, or became asserts that keep
         the type narrowing. Each is justified in its commit. Compare-and-set misses are forced in
         tests with SQLite TEMP triggers.
-      - The worst-case baseline record grows to about 12 KB of the 16 KB `RECEIPT_LIMIT`. The
-        next packages must raise that limit.
-    - [ ] `tools` [74%], `oc_openai` [74%] and `oc_orchestrator` [65%], which need the most new
-      tests: `oc_openai/managed/*` is at 17–47%.
+      - The measurement receipt grew to about 13.5 KB of the 16 KB `RECEIPT_LIMIT`.
+    - [x] `RECEIPT_LIMIT` rose from 16 KiB to 64 KiB (`sonar-receipt-limit`), before the next
+      package. The receipt and the main baseline record name every measured file with its
+      counters. Naming all 150 production Python files, with wide counters and the longest
+      branch and repository names, takes about 27 KB. A test sizes both records for twice the
+      tree's current production files, so a limit that is too small fails at the change.
+    - [x] `oc_orchestrator` [68%] (`sonar-coverage-oc-orchestrator`). No change to the
+      measurement.
+      - The proof drives real Podman through `host-spawn` and runs parts of itself inside
+        namespaces. The new `tests/test_orchestrator_module_edges.py` therefore runs those parts
+        in process:
+        - `runtime` runs against an in-memory fake host that answers its Podman calls;
+        - the Claude fixture's entry points run through `runpy`, the shim through a symlink
+          named `claude-shim`;
+        - owner and relay run with patched descriptors, paths and sockets.
+      - One check is removed, with its proof in the commit: `reply_bytes` limited the size of a
+        body built from two fixed frames.
+      - `claude.seed` reads its size bound from a new `OPENCODE_SIZE_LIMIT` constant, so a test
+        can lower it.
+    - [x] `tools` [80%] (`sonar-coverage-tools`). The CI and Sonar tooling in `tools/ci` is now
+      measured like any package, by its seven suites.
+      - Most paths drive Git, Podman, Sonar, GitHub or signals, so the new
+        `tests/test_ci_module_edges.py` and edge classes in `test_sonar_ci.py` and
+        `test_ci_toolchain.py` run them in process against fakes. Nothing reaches a real
+        engine, network or terminal.
+      - The script entry points run through `runpy`. The attended publisher's handler is reached
+        through a `sys.flags` whose `isolated` raises, so `main()` never clears the test
+        process's environment.
+      - Two checks no input could reach are restructured, each with its proof in the commit:
+        the supervisor's `drained` guard in `execute`, and the publisher's parent walk in
+        `trusted_directory`.
+    - [ ] `oc_openai` [74%], which needs the most new tests: `oc_openai/managed/*` is at 17–47%.
     - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
       in-process tests first.
     - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).

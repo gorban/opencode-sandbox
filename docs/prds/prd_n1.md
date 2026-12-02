@@ -417,16 +417,15 @@ graph. These ideas carry over without its Python node functions or its graph run
 - [ ] Generate the workflow diagram on the host from the compiled plan. An agent never supplies
       diagram markup. Labels taken from authored fields stay inert, provenance-labelled text
       ([prd_n3](prd_n3.md#4-workflow-views-and-change-review)).
-- [ ] (decision needed) **Authoring surface.** Time estimates are rough.
-  - **Keep TOML as the one stored form, and generate the tables and diagram as a view
-    (recommended).** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
+- [x] **Authoring surface — Decided by the operator on 2026-12-01: Option A (TOML as the single stored form).**
+  - **Option A (Chosen): Keep TOML as the one stored form, and generate the tables and diagram as a view.** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
     store, journal and approval path. The readable form is always derived from what runs, so
     the two cannot disagree. Agents author TOML rather than tables. ~2–3 days for the generated
     view.
-  - **Markdown tables as the stored form, compiled to the same plan.** The format agents and
+  - **Option B (Not chosen): Markdown tables as the stored form, compiled to the same plan.** The format agents and
     people read is the format that is stored. Needs a second parser with its own hostile-input
     review, and differs from the other config kinds. ~1–2 weeks, and a Gate 1 return.
-  - **Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
+  - **Option C (Not chosen): Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
     to one canonical form anyway. ~2 weeks, and a Gate 1 return.
 
 ### Where deterministic work runs
@@ -605,3 +604,72 @@ for the crew pipeline.
     - *Cons:* Weakens restart-invalidates-grants unless bounded by short TTL and immutable plan
       digest verification on boot.
     - *Effort:* ~1 day (requires signed durable lease verification & extra Gate 1 review).
+
+### Wave 2C open items
+
+Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)
+(`semantics_version = "wave2-statechart-v1"`):
+
+- [x] **Coupled model/reasoning route pools — Decided by the operator on 2026-12-01 (Option 1):**
+      workflows may configure pinned coupled `(route_id, reasoning_effort, max_reasoning_effort)`
+      pools per non-deterministic stage and per host-brokered subagent preset so
+      cost/quota-equivalent pairs (e.g., `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`)
+      are selected quota-aware by the host (`host_auto_fallback`) with mandatory `QuotaLedger`
+      reservation/settlement. Worker-direct subagent route selection remains forbidden in Wave 2C.
+- [ ] (decision needed) **Who selects from a pinned stage/subagent route pool at runtime:**
+  - **Option A (Settled baseline in Wave 2C — Recommended for initial rollout):** Host-only
+    quota-aware selection (`host_auto_fallback`). The host walks the operator-approved coupled
+    pool in order, skipping routes whose `QuotaLedger` lacks headroom and reserving quota
+    atomically before launch.
+    - *Pros:* Smallest trust surface (`-o` cannot steer model/effort selection even within the
+      pool); deterministic, auditable failover; no extra `-o` MCP surface required in Wave 2C.
+    - *Cons:* `-o` cannot override pool order dynamically per task complexity (e.g., picking a
+      cheaper/faster entry on an easy step or a deeper entry on a hard step).
+    - *Effort:* Included in Wave 2C baseline (~0.5 days).
+  - **Option B (Deferred until operator chooses):** Allow opt-in `orchestrator_pick_from_pool`
+    on explicitly marked slots so `-o` may select any `(route_id, reasoning_effort)` inside the
+    approved pool up to `max_reasoning_effort` (still host-clamped against `ModelCatalog` and
+    mandatory `QuotaLedger` reservation, with `workflow.route_selected` event logging).
+    - *Pros:* Lets `-o` adapt cost/speed/reasoning depth per task within operator-approved
+      cost-equivalent bands.
+    - *Cons:* Widens `-o`'s runtime choice surface (can always pick the most expensive entry in
+      the approved pool if compromised or prompt-injected); requires additional Gate 1 review
+      when enabled.
+    - *Effort:* ~0.5 days follow-up once decided.
+- [ ] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/schema.py`,
+      `plan.py`, `engine.py`):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
+      `ref_id`), origin-and-chooser provenance tags (`host_verified`, `operator_input`,
+      `authored_inert`, `worker_derived`), loop/retry epoch invalidation, 4-column default-deny
+      recipient matrix (forbidding `worker_derived` in `verify` profiles, `[templates]`, gate
+      pins, and transition guards), `stage_contracts_digest`, and
+      `workflow_stage_contract_changed` / `workflow_route_pool_changed` security delta triggers.
+- [ ] **Host-generated workflow tables & allowlisted Mermaid diagram (`oc_workflow/diagram.py`):**
+      pure `render_workflow_view(plan)` from compiled TOML plan with strict printable-ASCII label
+      allowlist, closed 3-production line grammar, `[authored_inert]` trailing labels, zero `%%`
+      or HTML, and fail-closed size ceiling.
+- [ ] **Read-only `scout_lane`, isolated-worktree `parallel_lanes` with deterministic merge,
+      coupled stage/subagent route pools & `builtin/prd-delivery-pipeline-v2`
+      (`oc_workflow/schema.py`, `plan.py`, `engine.py`, `builtin_pipeline.py`):** `scout_lane`
+      (`:ro` mount, no push credentials, `network_egress = "none"`), `parallel_lanes` (`2..4`
+      isolated worktrees, deterministic fail-closed merge producing `host_verified`
+      `(merged_commit_sha, merged_tree_oid)`, `all_succeeded` / `fail_fast`, run-wide cumulative
+      cap enforcement), coupled `(route_id, reasoning_effort, max_reasoning_effort)` pools with
+      mandatory `QuotaLedger` reservation/settlement, stage-bound slot verification, and full v2
+      delivery pipeline asset.
+- [ ] **Workflow queue, closed worker registry, per-worker concurrency limits & fail-closed
+      blocker annotations (`oc_workflow/store.py`, `queue.py`):** additive STRICT tables
+      (`workflow_worker_concurrency_limits`, `workflow_run_queue`, `workflow_worker_reservations`),
+      closed operator-registered `prd_m2` RFC-1123 worker targets (with `"workstation"` safe
+      defaults), single-formula active-run/reserved-lane ceilings, terminal cleanup across
+      `completed | failed | cancelled | revoked`, orchestrator priority/share caps, and structured
+      `WorkflowBlocker` (with `created_by` / `created_by_role` and Jira/GitHub/Linear
+      `external_system`/`external_key` placeholders) enforcing `can_approve_and_start = False` and
+      `WORKFLOW_QUEUE_ENTRY_BLOCKED`.
+- [ ] **`oc_controller.py` & `ControllerWorkflowLeasePort` `wave2-statechart-v1` wiring:**
+      `_WAVE2_STATECHART_ALLOWED_EFFECTS`, closed 25-key run-lease covered body (binding
+      `route_pools_digest`, `stage_contracts_digest`, `worker_target`, `display_summary`, and
+      `display_summary_sha256`), `semantics_version`-dispatched 18-key resume entry,
+      `mint_auto_observer_lease` rejection for `"wave2-statechart-v1"`, direct display/digest/worker
+      checks on `OperatorDisplayConfirmation`, `make_engine_admit_fn`, and reconciliation, and
+      100% statement + branch coverage across all `oc_workflow/` files and all new/modified lines
+      in `oc_controller.py`.

@@ -5,13 +5,17 @@
 // A frame that follows the design where the schema cannot hold it is listed in schema-gaps.json with the patch that makes it
 // valid. The spec proves each use is still needed (the frame is invalid without it, op by op) and sufficient (valid with it), that a
 // set only adds a member and a relabel is declared by its gap, and that a gap outlives no schema fix (a gapped frame that turns valid
-// fails). It does NOT prove that a patch hides nothing else: a gap does not yet declare the paths it owns, so a second defect inside a
-// member the patch deletes or replaces (text_template, the relabelled escalation fields) is not seen until the schema holds
-// that member. Declaring each gap's owned paths, and checking that errors outside them are absent, is the next hardening step.
+// fails). Each gap also declares the operations and paths it may touch (`touches`, with the rewrites of a `map` and the length of a
+// `truncate`), and applyPatch refuses any step outside that declaration, so a second defect cannot hide inside a `relabel`, `delete`
+// or `map`; the spec proves every use stays inside its gap's declaration and every declaration is used.
+//
+// The semantic layer (contract/semantic.ts) runs over every valid frame and request, and over the nine semantic-stage negatives, which it
+// rejects at the stated path. The conformance corpus is conformance.spec.ts.
 import { readdirSync, readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import { applyPatch, type PatchOp } from './patch';
+import { checkSemanticAfterSchema, type SemanticResult } from '../contract/semantic';
+import { applyPatch, checkDeclared, type PatchOp, type Touch } from './patch';
 import { listJsonFiles, loadScenarios, pointer, readFixture } from './load';
 
 type O = { [key: string]: any };
@@ -58,7 +62,13 @@ const refForResponse = (op: string, frame: O): string => (frame['ok'] === false 
 const gaps = readFixture('schema-gaps.json') as O;
 const uses: O[] = gaps['uses'];
 const usesOf = (file: string, frame: string): O[] => uses.filter((u) => u['file'] === file && u['frame'] === frame);
-const patched = (frame: unknown, list: O[]): unknown => applyPatch(frame as never, list.flatMap((u) => u['patch'] as PatchOp[])).value;
+const touchesOf = (gap: string): Touch[] => (gaps['gaps'] as O[]).find((g) => g['id'] === gap)!['touches'] as Touch[];
+/** Whether a declared touch covers a step (same op, a declared path, a declared rewrite or length). */
+const declares = (touch: Touch, step: PatchOp): boolean => {
+  try { checkDeclared([step], [touch]); return true; } catch { return false; }
+};
+/** The uses applied in order, each inside the declaration of its own gap. */
+const patched = (frame: unknown, list: O[]): unknown => list.reduce<unknown>((value, u) => applyPatch(value as never, u['patch'] as PatchOp[], touchesOf(u['gap'])).value, frame);
 
 interface Item { id: string; file: string; ref: string; frame: any; ref_in_file: string; op: string; kind: 'response' | 'request' | 'event' }
 const items: Item[] = [];
@@ -84,11 +94,12 @@ for (const rel of ['events/pl-happy-path.json', 'events/pl-restart.json']) {
   });
 }
 const refOf = (it: Item): string => (it.kind === 'request' ? index.dispatch.requests[it.op] : it.kind === 'event' ? index.dispatch.events[it.op] : refForResponse(it.op, it.frame));
-const requestInvalid = (it: Item): boolean => {
-  if (it.kind !== 'request') return false;
-  const pair = ((readFixture(it.file) as O)['pairs'] as O[])[Number(it.ref_in_file.split(':')[1])]!;
-  return pair['request_invalid'] !== undefined;
-};
+const pairOf = (it: Item): O => ((readFixture(it.file) as O)['pairs'] as O[])[Number(it.ref_in_file.split(':')[1])]!;
+/** The op of the request that a response answers: an error reply is checked with it (semantic.error_op). */
+const opOf = (it: Item): string | undefined => (it.kind === 'response' ? it.op : undefined);
+const requestInvalid = (it: Item): boolean => it.kind === 'request' && pairOf(it)['request_invalid'] !== undefined;
+/** A start request that the pair answers with START_INPUTS_INVALID: schema-valid, refused by the semantic layer (1.3). */
+const startInputsRefused = (it: Item): boolean => it.kind === 'request' && pairOf(it)['response'].error?.code === 'START_INPUTS_INVALID';
 
 describe('registry', () => {
   it('compiles every def of every schema file in strict mode, no retriever', () => {
@@ -126,6 +137,36 @@ describe('every frame validates against the schema its op dispatches to', () => 
     expect(Object.keys(counts).length).toBeGreaterThan(20);
   });
 
+  // A frame that follows the design where the semantic layer cannot accept it. The approval `pin.target` is typed `Addr`, but a
+  // config-revision approval pins a workflow id (`user/docs-lint`), which is no address. The schema owner decides the type; until then the frame is valid in shape and fails `semantic.addr` at exactly this path, and the patch
+  // proves that it is the only defect. A use that starts to pass fails the spec.
+  const SEMANTIC_GAPS = [
+    { gap: 'approval-pin-target-addr', file: 'crew/pl-change-review.json', frame: 'query.approvals.list', path: '/data/approvals/0/pin/target' },
+    { gap: 'approval-pin-target-addr', file: 'crew/pl-change-review.json', frame: 'query.approval.get:apr-pl-04', path: '/data/pin/target' }
+  ];
+
+  it('passes the semantic layer as written, or with its gap patch (a start request that its pair refuses for its inputs is checked below)', () => {
+    let n = 0;
+    let gapped = 0;
+    for (const it of items) {
+      if (requestInvalid(it) || startInputsRefused(it)) continue;
+      const list = usesOf(it.file, it.ref_in_file);
+      const frame = (list.length === 0 ? it.frame : patched(it.frame, list)) as never;
+      const gap = SEMANTIC_GAPS.find((g) => g.file === it.file && g.frame === it.ref_in_file);
+      if (gap === undefined) {
+        expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${it.id} (${it.file})`).toEqual({ ok: true });
+      } else {
+        expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${gap.gap} on ${it.id} is not needed`).toEqual({ ok: false, rule: 'semantic.addr', path: gap.path, code: 'FRAME_INVALID' });
+        const fixed = applyPatch(frame, [{ op: 'relabel', path: gap.path, value: 'docs-lint' }]).value;
+        expect(checkSemanticAfterSchema(refOf(it), fixed as never, opOf(it)), `${gap.gap} on ${it.id} with its patch`).toEqual({ ok: true });
+        gapped += 1;
+      }
+      n += 1;
+    }
+    expect(n).toBeGreaterThan(300);
+    expect(gapped).toBe(SEMANTIC_GAPS.length);
+  });
+
   it('needs every gap use: each frame is invalid without any one of its uses', () => {
     for (const u of uses) {
       const it = items.find((i) => i.file === u['file'] && i.ref_in_file === u['frame']);
@@ -142,13 +183,90 @@ describe('every frame validates against the schema its op dispatches to', () => 
       const others = usesOf(u['file'], u['frame']).filter((x) => x !== u).flatMap((x) => x['patch'] as PatchOp[]);
       ops.forEach((op, i) => {
         const rest = [...others, ...ops.filter((_, j) => j !== i)];
-        expect(valid(refOf(it), applyPatch(it.frame as never, rest).value), `${u['gap']} on ${u['file']} ${u['frame']}: op ${i} (${op.op} ${op.path}) is not needed`).toBe(false);
+        const declared = usesOf(u['file'], u['frame']).flatMap((x) => touchesOf(x['gap']));
+        expect(valid(refOf(it), applyPatch(it.frame as never, rest, declared).value), `${u['gap']} on ${u['file']} ${u['frame']}: op ${i} (${op.op} ${op.path}) is not needed`).toBe(false);
         if (op.op === 'relabel') {
           const info = (gaps['gaps'] as O[]).find((g) => g['id'] === u['gap'])!;
           expect(info['schema'], `${u['gap']} relabels ${op.path}, so its entry must declare relabels`).toMatch(/relabels/);
         }
       });
     }
+  });
+
+  it('declares what every gap may touch, and every use stays inside its gap declaration', () => {
+    for (const g of gaps['gaps'] as O[]) {
+      expect(Array.isArray(g['touches']) && g['touches'].length > 0, `${g['id']} declares no touches`).toBe(true);
+      for (const u of uses.filter((x) => x['gap'] === g['id'])) {
+        expect(() => checkDeclared(u['patch'] as PatchOp[], g['touches']), `${g['id']} on ${u['file']} ${u['frame']}`).not.toThrow();
+      }
+    }
+  });
+
+  it('leaves no declared touch unused: each declared op and path, and each declared map rewrite, is used by some use of its gap', () => {
+    for (const g of gaps['gaps'] as O[]) {
+      const steps = uses.filter((u) => u['gap'] === g['id']).flatMap((u) => u['patch'] as PatchOp[]);
+      for (const touch of g['touches'] as Touch[]) {
+        const covering = steps.filter((step) => declares(touch, step));
+        expect(covering.length, `${g['id']} declares ${touch.op} ${touch.path} and no use needs it`).toBeGreaterThan(0);
+        if (touch.op === 'set' || touch.op === 'default') {
+          for (const value of touch.values) {
+            expect(covering.some((step) => declares({ ...touch, values: [value] }, step)), `${g['id']} declares ${touch.op} ${touch.path} = ${JSON.stringify(value)} and no use needs it`).toBe(true);
+          }
+        }
+        if (touch.op === 'map') {
+          for (const [from, to] of Object.entries(touch.table)) {
+            expect(covering.some((step) => step.op === 'map' && step.table[from] === to), `${g['id']} declares map ${from} -> ${to} at ${touch.path} and no use needs it`).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('refuses a second defect hidden in a use: an undeclared relabel, delete, map value or path added to any real use throws', () => {
+    for (const g of gaps['gaps'] as O[]) {
+      const real = uses.find((u) => u['gap'] === g['id'])!['patch'] as PatchOp[];
+      const extras: PatchOp[] = [
+        { op: 'relabel', path: '/data/hidden', value: 1 }, { op: 'delete', path: '/data/hidden' }, { op: 'set', path: '/data/hidden', value: 1 },
+        { op: 'map', path: '/data/hidden', table: { x: 'y' } }, { op: 'truncate', path: '/data/hidden', max: 0 }, { op: 'default', path: '/data/hidden', value: 1 }
+      ];
+      for (const extra of extras) expect(() => applyPatch({}, [...real, extra], g['touches']), `${g['id']} + ${extra.op}`).toThrow('is not declared by its gap');
+    }
+  });
+
+  it('refuses a use whose frame hides a second defect in what a relabel overwrites, a delete drops or a truncate cuts off (P3-1)', () => {
+    const hit: { [op: string]: number } = { relabel: 0, delete: 0, truncate: 0 };
+    for (const u of uses) {
+      const it = items.find((i) => i.file === u['file'] && i.ref_in_file === u['frame'])!;
+      for (const step of u['patch'] as PatchOp[]) {
+        if (step.op !== 'relabel' && step.op !== 'delete' && step.op !== 'truncate') continue;
+        const frame = structuredClone(it.frame) as O;
+        let parent: O = frame;
+        const tokens = step.path.split('/').slice(1);
+        for (const token of tokens.slice(0, -1)) parent = parent[token];
+        const key = tokens.at(-1)!;
+        if (!Object.hasOwn(parent, key)) continue; // the member is not there in this frame
+        if (step.op === 'truncate') parent[key].push({ hidden: 'a second defect' });
+        else parent[key] = step.op === 'relabel' ? 42 : { hidden: 'a second defect' };
+        expect(() => applyPatch(frame as never, u['patch'] as PatchOp[], touchesOf(u['gap'])), `${u['gap']} on ${u['file']} ${u['frame']}: ${step.op} ${step.path}`).toThrow('which its gap does not declare');
+        hit[step.op]! += 1;
+      }
+    }
+    expect(hit['relabel']).toBeGreaterThanOrEqual(4);
+    expect(hit['delete']).toBeGreaterThanOrEqual(2);
+    expect(hit['truncate']).toBeGreaterThanOrEqual(1);
+  });
+
+  it('refuses a use whose set writes a value its gap does not declare (Note 2)', () => {
+    let n = 0;
+    for (const u of uses) {
+      for (const [i, step] of (u['patch'] as PatchOp[]).entries()) {
+        if (step.op !== 'set') continue;
+        const patch = (u['patch'] as PatchOp[]).map((s, j) => (j === i ? { ...step, value: 'a second defect' } : s));
+        expect(() => applyPatch({}, patch, touchesOf(u['gap'])), `${u['gap']} on ${u['file']} ${u['frame']}: set ${step.path}`).toThrow('writes "a second defect", which its gap does not declare');
+        n += 1;
+      }
+    }
+    expect(n).toBeGreaterThan(10);
   });
 
   it('describes every gap that is used, and uses every gap that is described', () => {
@@ -177,6 +295,22 @@ describe('command pairs', () => {
       n += 1;
     }
     expect(n).toBeGreaterThanOrEqual(4);
+  });
+
+  it('refuses each start request that its pair answers with START_INPUTS_INVALID, naming the pair\'s field and reason, and passes every other request', () => {
+    let refused = 0;
+    for (const { p } of pairs) {
+      if (p['request_invalid']) continue;
+      const result = checkSemanticAfterSchema(index.dispatch.requests[p['request'].op], p['request']);
+      const error = p['response'].error;
+      if (error?.code === 'START_INPUTS_INVALID') {
+        expect(result, p['name']).toMatchObject({ ok: false, code: 'START_INPUTS_INVALID', rule: `semantic.start_input.${error.field}`, start: { field: error.field, reason: error.reason } });
+        refused += 1;
+      } else {
+        expect(result, p['name']).toEqual({ ok: true });
+      }
+    }
+    expect(refused).toBe(8);
   });
 
   it('holds the oversize request as a request that is valid in shape and only too large', () => {
@@ -251,22 +385,40 @@ describe('negative fixtures fail for the stated reason, and only that one', () =
     expect(truncateRemovesOne({ data: { list: [1] } }, { op: 'delete', path: '/data/list' })).toBe(false);
   });
 
-  // R2-4: no semantic validator exists yet, so the semantic-stage negatives are only proved schema-valid and repairable. They are reported
-  // as pending, one todo each, and the guard below fails as soon as a semantic validator appears in contract/.
-  it('reports the semantic-stage negatives as PENDING(semantic-validator): schema-valid today, never silently passing', () => {
-    expect(semantic.length).toBeGreaterThanOrEqual(8);
+  // The nine semantic-stage negatives (schema-valid, rejected by contract/semantic.ts). The rule is written out here, by hand, from
+  // the walkthrough, so a rule that fires for the wrong reason fails.
+  const SEMANTIC_NEGATIVES: { [name: string]: string } = {
+    'artifact-content-too-large-formula': 'semantic.evidence.content_too_large',
+    'artifact-pages-below-ceiling': 'semantic.evidence.total_pages',
+    'artifact-too-large-with-approving-action': 'semantic.evidence.approving_action',
+    'envelope-field-on-other-code': 'semantic.error_fields',
+    'envelope-start-inputs-without-field': 'semantic.error_fields',
+    'h19-duplicate-project-id': 'semantic.unique.project_id',
+    'hosturl-javascript-scheme': 'semantic.host_url',
+    'inbox-duplicate-action-kind': 'semantic.actions.kind',
+    'lease-effects-unsorted': 'semantic.sorted.reachable_effects'
+  };
+  const semanticResult = (doc: O, frame: unknown): SemanticResult => checkSemanticAfterSchema(refFor(Object.keys(doc['frames'])[0]!, frame as O), frame as never, Object.keys(doc['frames'])[0]!.split(':')[0]);
+
+  it('lists exactly the nine semantic-stage negatives, none marked pending', () => {
+    expect(semantic.map(({ rel }) => rel.slice(9, -5)).sort()).toEqual(Object.keys(SEMANTIC_NEGATIVES).sort());
+    for (const { rel, doc } of semantic) expect(doc['expect'].pending, rel).toBeUndefined();
+  });
+
+  it('is schema-valid, and rejected by the semantic layer at exactly the stated path with the stated rule and code', () => {
     for (const { rel, doc } of semantic) {
       const [op, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
-      expect(doc['expect'].pending, rel).toEqual(['semantic-validator']);
       expect(valid(refFor(op, frame), frame), `${rel} is a semantic negative and must pass the schema`).toBe(true);
+      const result = semanticResult(doc, frame);
+      expect(result, rel).toEqual({ ok: false, rule: SEMANTIC_NEGATIVES[rel.slice(9, -5)], path: doc['expect'].path, code: doc['expect'].error });
     }
-    console.info(`PENDING(semantic-validator): ${semantic.length} negatives are not rejected by anything yet (wave 2): ${semantic.map(({ rel }) => rel.slice(9, -5)).join(', ')}`);
   });
 
-  it('fails once a semantic validator exists in contract/, so these negatives get run through it', () => {
-    const found = readdirSync(new URL('../contract/', import.meta.url)).filter((n) => /^semantic[^/]*\.ts$/.test(n) && !n.endsWith('.spec.ts'));
-    expect(found, 'a semantic validator now exists: run the semantic negatives through it and drop the pending marker').toEqual([]);
+  it('passes the semantic layer once its one-op repair is applied (the rule fires for that defect only)', () => {
+    for (const { rel, doc } of semantic) {
+      const [, frame] = Object.entries(doc['frames'] as O)[0]! as [string, O];
+      const fixed = applyPatch(frame as never, doc['repair'] as PatchOp[]).value;
+      expect(semanticResult(doc, fixed), `${rel} repaired`).toEqual({ ok: true });
+    }
   });
-
-  for (const { rel } of semantic) it.todo(`PENDING(semantic-validator) ${rel.slice(9, -5)}`);
 });

@@ -604,6 +604,8 @@ def _metered_supervision_budget_ok(
     raw_effects: Sequence[str],
     caps: Mapping[str, Any],
     usage: Mapping[str, Any],
+    *,
+    plan_body: Mapping[str, Any] | None = None,
 ) -> bool:
     """Verify positive caps for reachable live model effects and remaining headroom."""
     max_dec = _strict_nonneg_int(caps, "max_decisions_spend_microusd")
@@ -618,7 +620,11 @@ def _metered_supervision_budget_ok(
     bc_used = _strict_nonneg_int(usage, "blind_check_spend_microusd") + _strict_nonneg_int(
         usage, "blind_check_reserved_microusd"
     )
-    if (max_dec > 0 and dec_used >= max_dec) or (max_bc > 0 and bc_used >= max_bc):
+    min_dec_unit = max(1, _strict_nonneg_int(plan_body or {}, "min_decisions_unit_cost_microusd"))
+    min_bc_unit = max(1, _strict_nonneg_int(plan_body or {}, "min_blind_check_unit_cost_microusd"))
+    if (max_dec > 0 and dec_used + min_dec_unit > max_dec) or (
+        max_bc > 0 and bc_used + min_bc_unit > max_bc
+    ):
         return False
     return True
 
@@ -665,7 +671,7 @@ def _satisfies_auto_resume_metered_supervision_in_tx(
         usage = _parse_json_object(str(run["cumulative_usage_json"]), "cumulative_usage_json")
     except WorkflowStoreError:
         return False
-    return _metered_supervision_budget_ok(raw_effects, caps, usage)
+    return _metered_supervision_budget_ok(raw_effects, caps, usage, plan_body=plan_body)
 
 
 def _suspend_and_coalesce_timers_in_tx(
@@ -2441,6 +2447,7 @@ class WorkflowRestartController:
                         str(run["effective_target_scope_json"])
                     ),
                     allowed_orchestrator_signals=(),
+                    semantics_version=str(run["semantics_version"]),
                 )
             )
         entries = tuple(entry_list)
@@ -2491,10 +2498,16 @@ class WorkflowRestartController:
         conn: sqlite3.Connection,
         run: Mapping[str, Any],
     ) -> tuple[str, ...]:
-        plan_body = _verify_run_snapshot_in_tx(conn, run)
-        if plan_body is None:
+        plan_doc = _verify_run_snapshot_in_tx(conn, run)
+        if plan_doc is None:
             return ()
-        raw_effects = plan_body.get("reachable_effects", ())
+        body = (
+            plan_doc["plan_body"]
+            if str(run.get("semantics_version", "")) == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            and isinstance(plan_doc.get("plan_body"), Mapping)
+            else plan_doc
+        )
+        raw_effects = body.get("reachable_effects", ())
         if not isinstance(raw_effects, (list, tuple)):
             return ()
         return tuple(sorted(str(e) for e in raw_effects if type(e) is str))
