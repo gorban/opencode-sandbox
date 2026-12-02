@@ -93,11 +93,11 @@ the operator can accept it. One reviewed rule is kept and needs no decision: the
   evidenced (5), and server-side tools, declared tools and native attempts held as build-level properties with tripwires
   (7). Options: (1) accept it with passthrough TLS (recommended; the harness and its trust store stay
   unmodified, the service never holds the access token or sees the harness's own system prompt and tool
-  declarations, pinning may make option 2 impossible; it is the less verifiable option, and the
+  declarations; it is the less verifiable option, and the
   workstation already handles prompt and reply text either way; about 2 to 3 weeks of proxy work already
   in the estimate); (2) terminate TLS at the proxy with a staged certificate authority (closes the gaps
   and can count requests, but the service also handles the access token and the harness's system prompt
-  and tool declarations, it is impossible if the build pins certificates, and it adds a 4 to 6 week
+  and tool declarations, it covers only the main client, and it adds a 4 to 6 week
   verifier); (3) no live use until a provider-side per-request record exists (no date). Recommended: (1)
   with text-only first.
 - [ ] (decision needed) (b) Measured keyring writes, which narrow the I4c native-holder stop rule. A
