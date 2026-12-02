@@ -201,6 +201,8 @@ confirm submission, close and record exact handoff; retire lease and verified ow
   exact approved bounds and billing before authorizing the live canary. Exhaustion,
   missing telemetry, or unverified enforcement blocks activation or closes the route.
 - Require five independent zero counts for every admitted successful live turn.
+  The [writer decisions](../ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+  require the revised Google writer design to restate these counts for OpenCode's tools.
   Count ACP callbacks, native tool attempts including denied attempts, native executions,
   upstream tool declarations or invocations, and external tool effects. Measure all
   five with fake upstream before any live run. Require evidence covering the same
