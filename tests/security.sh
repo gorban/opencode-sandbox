@@ -1178,8 +1178,14 @@ check "race: at least one save was published or retained privately" \
 # distrobox-host-exec only log their arguments, and HOME is a scratch directory. A regression (an
 # argument that should be refused but is not) then deletes nothing real.
 mkdir -p "$T/stub" "$T/dhome"
+printf '%s' '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","keyctl"],"action":"SCMP_ACT_ALLOW"}]}' \
+  > "$T/seccomp-default.json"
 cat > "$T/stub/podman" <<EOF
 #!/bin/sh
+# The launcher's seccomp derivation asks for the host default profile; answer with a fixture, unlogged.
+if [ "\${0##*/}" = podman ] && [ "\$*" = 'info --format {{.Host.Security.SECCOMPProfilePath}}' ]; then
+  printf '%s\n' "$T/seccomp-default.json"; exit 0
+fi
 if [ "\${0##*/}" = podman ] && [ "\${1:-}" = --remote=false ]; then
   printf '%s\n' 'host-local Podman' >> "$T/stub.log"
   shift
@@ -2414,7 +2420,13 @@ PYCODE
     cat > "$T/lib.sh" <<EOF
 H=(${H[*]}); pm() { "\${H[@]}" podman "\$@"; }
 AGENT_IMG=$TEST_AGENT_IMG AGENT_MEM=512m HOMEVOL=$VOL LEVEL=\${TEST_LEVEL:-s0:c7,c9} MANAGED_MODE=\${TEST_MANAGED_MODE:-0} SB=\$1; shift
-$(sed -n '/^safe_run() {/,/; }$/p' "$SCRIPT")
+STATE=$T/real-state; readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec; SECCOMP=""
+$(fn host_python)
+$(fn atomic_host_file)
+$(sed -n "/^SECCOMP_PY='/,/^sys.stdout.write.*'\$/p" "$SCRIPT")
+$(sed -n "/^SECCOMP_CHECK_PY='/,/unsafe seccomp profile: \" + path)'\$/p" "$SCRIPT")
+$(fn ensure_seccomp)
+$(fn safe_run)
 $(fn tree_run)
 $(sed -n "/^SANDBOX_TREE_PY=/,/os.makedirs(dest, exist_ok=True)'$/p" "$SCRIPT")
 $(fn init_sandbox_tree)
@@ -2427,6 +2439,7 @@ if [[ \$1 == init_sandbox_tree ]] && declare -F tree_run >/dev/null; then
 fi
 "\$@"
 EOF
+    mkdir -m 700 -p "$T/real-state"
     lib() { bash "$T/lib.sh" "$@"; }
     inbox() {
       local shell_code=$1
@@ -2438,6 +2451,17 @@ EOF
     lib "$T/isb" init_sandbox_tree construct >/dev/null 2>&1
     check "working directory created" [ -d "$T/isb/construct" ]
     check "bridge request spool created" [ -d "$T/isb/.bridge/requests" ]
+    real_keyring_refused() {
+      local out
+      out=$(lib "$T/isb" safe_run --entrypoint sh "$TEST_AGENT_IMG" -c 'ulimit -c; python3 -I -c "
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+for number in (250, 248, 249):  # keyctl, add_key, request_key on x86_64
+    print(libc.syscall(number, 0, 0, 0, 0, 0), os.strerror(ctypes.get_errno()))
+"' 2>&1) || return 1
+      [[ $out == $'0\n-1 Function not implemented\n-1 Function not implemented\n-1 Function not implemented' ]]
+    }
+    check "real: sandbox containers refuse the keyring calls and dump no core" real_keyring_refused
     for target in "$T/iv" ../iv; do
       mk; ln -s "$target" "$T/isb/construct"; lib "$T/isb" init_sandbox_tree construct/sub >/dev/null 2>&1
       check "cwd construct -> $target: nothing written on the host" [ "$(ls -A "$T/iv")" = keep ]

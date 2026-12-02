@@ -2161,6 +2161,11 @@ class SessionBrokerTests(unittest.TestCase):
         fake_podman.write_text(
             f"""#!/usr/bin/bash
 if [[ ${{1:-}} == --remote=false ]]; then shift; fi
+if [[ "$*" == 'info --format {{{{.Host.Security.SECCOMPProfilePath}}}}' ]]; then
+  profile="${{0%/*}}/seccomp-default.json"
+  [[ -s $profile ]] || printf '%s' '{{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}}' > "$profile"
+  printf '%s\\n' "$profile"; exit 0
+fi
 echo "podman $*" >> "{podman_log}"
 case "$1 $2" in
   "pod create"|"exec oc-chromium")
@@ -2933,6 +2938,11 @@ with os.fdopen(3) as requests:
         fake_podman = stub_dir / "podman"
         fake_podman.write_text(
             f"""#!/usr/bin/bash
+if [[ "$*" == 'info --format {{{{.Host.Security.SECCOMPProfilePath}}}}' ]]; then
+  profile="${{0%/*}}/seccomp-default.json"
+  [[ -s $profile ]] || printf '%s' '{{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}}' > "$profile"
+  printf '%s\\n' "$profile"; exit 0
+fi
 case "$1 $2" in
   "pod exists") exit 0 ;;
   "pod inspect") printf 'oc-relay-0\\n'; exit 0 ;;
