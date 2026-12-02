@@ -2273,6 +2273,11 @@ class OrdinaryAdmissionTests(unittest.TestCase):
 
         def trace(frame, event, _argument):
             frame.f_trace_opcodes = True
+            if event == "opcode" and dis.opname[frame.f_code.co_code[frame.f_lasti]] in ("NOP", "NOT_TAKEN"):
+                # Line and branch markers never raise or check for signals, and
+                # whether the compiler covers them in exception tables varies by
+                # CPython patch release. Only real instructions are delivery points.
+                return trace
             if event in ("call", "opcode") and owned():
                 seen[0] += 1
                 if seen[0] == index:
