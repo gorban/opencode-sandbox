@@ -6,7 +6,8 @@ Parent [I4f ordinary dual-provider acceptance](../../../prd_i4f.md#ordinary-gpt-
 
 This is the proposed production writer design for the ordinary launch in
 [PR #158](https://github.com/gorban/opencode-sandbox/pull/158).
-Gate 1 security and general review, operator decisions and production feasibility are open.
+Gate 1 security and general review and production feasibility are open. The operator decisions
+are recorded under [open decisions](#open-decisions-and-feasibility-gates).
 The runtime source references are pinned to the
 [audited main revision](https://github.com/gorban/opencode-sandbox/tree/6bbb3110897d0fe11cc8e5fb83fef3347c27884c)
 with #152 merged. Integration starts from the reviewed main containing #158 and the
@@ -46,28 +47,40 @@ that depend on an unproven provider or platform capability are contingent on tha
 | Quota window | Authoritative provider-window evidence (recommended) | Enforces the current aggregate cap and permits verified rollover. | Depends on independently attributable usage and window evidence, including late settlement. | 2–4 weeks if feasible |
 | Quota window | Disclosed persistent local cap with manual reconciliation | Retains a conservative bound when reliable window evidence is unavailable. | Adds operator work, provides no automatic rollover and still requires provider charging evidence. | 1–2 weeks |
 
-- [ ] (decision needed) Choose the [deployment principal and egress isolation](#separate-principals-and-cohort-migration).
-  Qualify the host-managed service and exclusive phase-specific connector. Keep the isolated
-  workstation VM with its separately administered vault as the production alternative. Prove
-  predecessor retirement, quarantine and revocation of old credentials before activating a new cohort.
-- [ ] (decision needed) Select and qualify [independent rollback protection](#separate-principals-and-cohort-migration).
-  Compare a separately protected host supervisor and monotonic store with an independently
-  hosted witness. Demonstrate continuity across restored data, crash, lost identity and reset.
-- [ ] (decision needed) Review [the deny-only retirement interface](#common-teardown-protocol),
-  [the in-authority policy API](#production-policy-api-and-exceptional-lock-order) and the
+The operator chose the options below on 2026-12-01. Each item stays open until its
+qualification is done.
+
+- [ ] Decided: a dedicated host service with exclusive phase-specific connectors for the
+  [deployment principal and egress isolation](#separate-principals-and-cohort-migration).
+  Qualify the host-managed service and connector, and keep the isolated workstation VM with its
+  separately administered vault as the production alternative. Prove predecessor retirement,
+  quarantine and revocation of old credentials before activating a new cohort.
+- [ ] Decided: a separately protected host supervisor and rollback-resistant monotonic store for
+  [independent rollback protection](#separate-principals-and-cohort-migration). Demonstrate
+  continuity across restored data, crash, lost identity and reset.
+- [ ] Decided: the recommended [deny-only retirement interface](#common-teardown-protocol),
+  [in-authority policy API](#production-policy-api-and-exceptional-lock-order) and
   [versioned standing-rule schema](#approval-lineage-and-current-token-revision). Prove exact
   deny readback, lock order, held-context evidence and same-lineage refresh with no grant reuse.
-- [ ] (decision needed) Choose the [GPT qualification and metadata phase](#gpt-phases-and-physical-writers).
-  Recommend a prequalified snapshot. A separately fenced metadata operation before activation
-  requires independent qualification. Demonstrate bounded physical writes for each GPT phase.
-- [ ] (decision needed) Choose and qualify the [Google physical writer and verifier](#google-phases-and-physical-writers).
-  Qualify exclusive service-owned writers or a pinned writer whose operation fence spans the
-  syscall. Prove exact ACP prompt and reply attribution, authenticated egress, and the independent
+- [ ] Decided: a credential-bearing metadata lookup for the
+  [GPT qualification and metadata phase](#gpt-phases-and-physical-writers), not a prequalified
+  snapshot. The picker shows each provider's current models from a live lookup, and the product
+  does not prequalify provider behaviour. The lookup result has a TTL and is refreshed while the
+  UI stays open. Demonstrate bounded physical writes for each GPT phase, including every refresh.
+- [ ] Decided: the unmodified `agy acp` harness runs on the workstation for the
+  [Google physical writer](#google-phases-and-physical-writers). oc-sandbox is an interface for
+  harnesses. The harness keeps its own agent loop; oc-sandbox is neither a separate agent loop
+  driving it nor an inference backend built on it. OpenCode's full tool suite stays available in
+  the session, and all LLM traffic, including Gemini under its subscription, leaves from the
+  workstation through its proxy. Provider terms change, so recheck this pattern against the
+  current terms before each qualification. This replaces both options in the table above and the
+  text-only ACP handoff below; that section needs a revised design before Gate 1 review, and the
+  revised design must show how both constraints hold. The independent
   [Google live gates](../google-live-route/WALKTHROUGH.md#live-gates) for subscription billing,
-  no paid fallback, bounds, request attribution, tool counts and terminal usage.
-- [ ] (decision needed) Establish authoritative [aggregate scope and window evidence](#aggregate-exposure-and-recovery),
-  and review retention and bounded growth. A separately disclosed persistent local cap without
-  automatic rollover requires review and remains subject to provider charging requirements.
+  no paid fallback, bounds, request attribution, tool counts and terminal usage still apply.
+- [ ] Decided: authoritative provider-window evidence for
+  [aggregate scope and window evidence](#aggregate-exposure-and-recovery). Review retention and
+  bounded growth.
 - [ ] Obtain security and general review of the proposed production design and record the
   accepted decisions. Qualify the deployment, continuity, scope and physical writers before
   production wiring or live activation. Qualify Full and Mini separately at the exact
@@ -390,6 +403,10 @@ leave the cross-writer ordering unproved.
 
 ## GPT phases and physical writers
 
+The operator chose the fenced credential-bearing metadata lookup with a TTL refresh while the UI
+is open (see [open decisions](#open-decisions-and-feasibility-gates)). The table's alternative
+row describes that lookup; the prequalified snapshot is not used.
+
 [`oc_openai/connection.py:1069–1074,1136–1154`][source-44] performs an authenticated
 `GET /v1/models` before constructing the ordinary attempt's write fence. The public
 `models` entry at line 1097 can refresh as well. [`oc_openai/connection.py:884–951,1017–1063`][source-45]
@@ -418,6 +435,11 @@ dispatch initiate refresh on 401, retry or fall back. Only applicable case below
 | Retiring or retired | Deny and read back ordinary authority first. With a separate, exact retirement-only operation, permit bounded issuer discovery (no token) and one refresh-token revocation to the pinned, validated issuer endpoint. Use only the exact retired credential moved into isolated retirement custody. It is never usable in a general API transport. A revoke permit derives from the verified deny and retirement journal and remains valid after foreground loss solely for that bounded action. Bind the endpoint to the exact qualified issuer and approved revocation method/path with no redirects, bound the deadline and spend, and record confirmed result, failure or uncertainty. A lost or failed remote result can leave revocation unresolved. It cannot reinstate selection, grant, local credential or dispatch. |
 
 ## Google phases and physical writers
+
+The operator chose the unmodified workstation `agy acp` harness behind oc-sandbox as an interface,
+with OpenCode's full tool suite and all LLM traffic leaving from the workstation
+(see [open decisions](#open-decisions-and-feasibility-gates)). The design below predates that
+decision and is kept as the audited baseline until the revised Google writer design replaces it.
 
 The audited [`oc_google/registration.py:960`][source-48] orders selected outbound metadata writes; enrollment
 [`oc_google/enrollment_session.py:86,136,170`][source-49] separately publishes native replies and manages channels.
