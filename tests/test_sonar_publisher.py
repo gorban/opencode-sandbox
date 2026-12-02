@@ -625,6 +625,12 @@ class SandboxTest(unittest.TestCase):
             for tool in tools.iterdir():
                 tool.chmod(0o755)
             script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            # The container's script ends by killing every process of its user. `kill` is a shell
+            # builtin that no PATH stub replaces, so the line goes before the script runs here.
+            signal_all = 'kill -KILL -1 2>/dev/null || :'
+            self.assertEqual(script.count(signal_all), 1)
+            script = script.replace(signal_all, ':')
+            self.assertNotIn('kill', script)
             try:
                 status = capture(['/bin/sh', '-ec', script, *entry[2:]], cwd=root,
                                  env={'PATH': f'{tools}:/usr/bin:/bin'}, limit=65536)[0]

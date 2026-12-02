@@ -185,11 +185,13 @@ class ProtocolTests(unittest.TestCase):
             text = wire._offline_exchange(process, owner_current=lambda: True, claim=lambda: True,
                                           retired=lambda: True, deadline=time.monotonic() + 5)
         finally:
+            # Closing the requests first ends the peer at once if the exchange failed early.
+            process.stdin.close()
             thread.join(5)
             for stream in (process.stdout, process.stderr):
                 stream.close()
-            if failures:
-                raise failures[0]
+        if failures:
+            raise failures[0]
         self.assertEqual(text, "ok")
 
 
