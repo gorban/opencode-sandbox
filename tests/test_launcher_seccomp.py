@@ -279,11 +279,11 @@ class RunningAgentReuseTests(unittest.TestCase):
 
     CURRENT = "seccomp-0123456789abcdef0123456789abcdef-core0"
 
-    def run_check(self, label, provider=""):
+    def run_check(self, label, provider="", raw=None):
         source = LAUNCHER.read_text()
         match = re.search(r"^running_agent_current\(\) \{.*?^\}$", source, re.MULTILINE | re.DOTALL)
         script = f"""set -euo pipefail
-pm() {{ printf '%s|%s\\n' "$FAKE_LABEL" "$FAKE_PROVIDER"; }}
+pm() {{ if [[ -n ${{FAKE_RAW+x}} ]]; then printf '%s\\n' "$FAKE_RAW"; else printf '%s|%s\\n' "$FAKE_LABEL" "$FAKE_PROVIDER"; fi; }}
 ensure_seccomp() {{ SECCOMP=/stub.json HARDENING={self.CURRENT}; }}
 die() {{ echo "$*" >&2; exit 2; }}
 ILABEL=default AGENT=oc-agent INST=
@@ -292,7 +292,17 @@ running_agent_current
 echo reused
 """
         return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
-                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label, "FAKE_PROVIDER": provider})
+                              env={"PATH": os.environ["PATH"], "FAKE_LABEL": label, "FAKE_PROVIDER": provider,
+                                   **({} if raw is None else {"FAKE_RAW": raw})})
+
+    def test_malformed_inspect_output_is_refused(self):
+        # Without the separator, or with a second line, the output is not trusted as either label.
+        for raw in (self.CURRENT, f"{self.CURRENT}|\nx|openai", f"x|openai\n{self.CURRENT}|"):
+            with self.subTest(raw=raw):
+                result = self.run_check("", raw=raw)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("could not inspect the running agent", result.stderr)
+                self.assertNotIn("reused", result.stdout)
 
     def test_a_managed_provider_agent_is_reused_as_before(self):
         # The provider broker starts these without a hardening label; -x and relaunch still reach them.
