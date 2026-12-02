@@ -67,6 +67,9 @@ routing, exposure or revocation goes through both reviews before use by another 
    synthetic bytes inside the sandbox and send one continuation through the same binding. Test
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
+   The Google writer decision in
+   [WRITER_GATE1](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+   keeps this gate for the Google route unless the operator records otherwise.
 
 ### Stock Mini model palette
 

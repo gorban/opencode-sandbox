@@ -42,7 +42,7 @@ that depend on an unproven provider or platform capability are contingent on tha
 | Standing rule | Versioned stable lineage with a separate monotonic token revision (recommended, chosen) | Allows new submissions after verified same-lineage refresh with existing assent. | Requires independent lineage evidence, revision fencing and attended schema migration. | 2–4 weeks |
 | Standing rule | Exact token-generation assent (not chosen) | Simplifies the approval binding. | Requires new assent at every refresh and fails the ordinary-launch experience. | 1–2 weeks for the rule change |
 | GPT model qualification | Prequalified account- and revision-bound snapshot (recommended, not chosen) | Keeps ordinary dispatch free of credential-bearing model lookup. | Stale evidence makes a row unavailable until a separate refresh of qualification. | 1–2 weeks |
-| GPT model qualification | Separately fenced metadata request before activation, then refreshed on a TTL while the UI is open (chosen) | Can qualify a current row without a prebuilt snapshot. | Adds a credential-bearing phase and activation latency. | 2–3 weeks |
+| GPT model qualification | Separately fenced metadata request before activation, then refreshed on a TTL while the UI is open (chosen) | Shows the current model list without a prebuilt snapshot. | Adds a credential-bearing phase and activation latency. | 2–3 weeks |
 | Google writer | Service-owned explicit I/O and independent verifier (recommended, not chosen) | Keeps physical writes and exact request and reply checks under one authority. | Requires measured native wire and ACP semantics and explicit TLS staging. | 4–6 weeks if feasible |
 | Google writer | Pinned in-namespace authority writer with a syscall-spanning fence (not chosen) | Retains the necessary namespace placement if the service cannot own the physical edge directly. | Adds supervisor coordination, attestation and process-loss proof for every write. | 5–8 weeks if feasible |
 | Google writer | Unmodified workstation `agy acp` harness behind oc-sandbox as an interface for harnesses (chosen) | Uses the subscription through the supported harness with OpenCode's full tool suite. | Puts a harness with its own agent loop on the trusted workstation, so the revised design must state and confine that boundary. | Estimated in the revised design |
@@ -54,8 +54,9 @@ qualification is done.
 
 - [ ] Decided: a dedicated host service with exclusive phase-specific connectors for the
   [deployment principal and egress isolation](#separate-principals-and-cohort-migration).
-  Qualify the host-managed service and connector, and keep the isolated workstation VM with its
-  separately administered vault as the production alternative. Prove predecessor retirement,
+  Qualify the host-managed service and connector. The isolated workstation VM with its
+  separately administered vault stays the documented alternative, but it is not pre-approved: if
+  the host service fails qualification, the choice returns to the operator. Prove predecessor retirement,
   quarantine and revocation of old credentials before activating a new cohort.
 - [ ] Decided: a separately protected host supervisor and rollback-resistant monotonic store for
   [independent rollback protection](#separate-principals-and-cohort-migration). Demonstrate
@@ -69,7 +70,9 @@ qualification is done.
 - [ ] Decided: a separately fenced, independently qualified credential-bearing metadata lookup
   for the [GPT qualification and metadata phase](#gpt-phases-and-physical-writers), not a
   prequalified snapshot. The picker shows each provider's current models from a live lookup, and
-  the product does not prequalify provider behaviour. The lookup result has a TTL and is
+  the product does not prequalify provider behaviour. The lookup decides what the picker shows.
+  Dispatch to a model still needs standing assent for that exact model and the
+  [I4f](../../../prd_i4f.md) placement qualification. The lookup result has a TTL and is
   refreshed while the UI stays open. Every refresh is a new fenced lookup with the same
   constraints as the first: one exact bearer-bound `GET /v1/models` to the qualified API origin,
   a current qualified registration, its own bounded metadata permit and stand-alone readback, no
@@ -81,9 +84,9 @@ qualification is done.
   automatic, credential-bearing host operation, bounded here. The refresh also needs a TTL floor
   and rate bound, at most one lookup in flight per account, no refresh while an ordinary attempt
   on the same account is between claim and settlement, serialization against the token refresh
-  and retirement fences, and fail-closed picker behaviour:
-  a row whose lookup has expired or failed is unavailable until a fresh lookup succeeds. A 401
-  never triggers a token refresh from this phase. Demonstrate bounded physical writes for each
+  and retirement fences, and fail-closed picker behaviour: a row whose lookup has expired or
+  failed is unavailable until a fresh lookup succeeds. Neither the frontend nor the worker can
+  request a lookup or shorten its interval. A 401 never triggers a token refresh from this phase. Demonstrate bounded physical writes for each
   GPT phase, including every refresh.
 - [ ] Decided: the unmodified `agy acp` harness runs on the workstation for the
   [Google physical writer](#google-phases-and-physical-writers). oc-sandbox is an interface for
@@ -93,7 +96,10 @@ qualification is done.
   [Google live gates](../google-live-route/WALKTHROUGH.md#live-gates) for subscription billing, no
   paid fallback, bounds, request attribution and terminal usage still apply, as do the I4f
   parent's independent Google wire and usage evidence before live admission; their tool counts
-  are reconciled in requirement 7. The revised design must show, each with its evidence:
+  are reconciled in requirement 7. I4f milestone 3, "Tools and continuation", also still applies:
+  live tools on the Google route need its separately reviewed and authorized step after live text,
+  unless the operator records that this decision replaces the text-first order. The revised design
+  must show, each with its evidence:
   1. The harness keeps its own agent loop. oc-sandbox is neither a separate agent loop driving it
      nor an inference backend built on it. Name the exact harness artifact and how it is pinned
      and verified as unmodified.
@@ -104,15 +110,22 @@ qualification is done.
      it.
   4. All LLM traffic, including Gemini under its subscription, leaves from the workstation
      through a named proxy, with evidence that the bytes that leave are the approved ones under
-     the subscription. This replaces the baseline's exact ACP prompt and reply attribution and
-     authenticated egress proofs, which stand until it does.
+     the subscription. State how that proxy relates to the chosen exclusive phase connector, and
+     whether the harness or the service holds the Google credential and ends the TLS session.
+     This replaces the baseline's exact ACP prompt and reply attribution and authenticated egress
+     proofs, which stand until it does.
   5. Credential custody, authority fencing and retirement or revocation hold across the
-     harness's multi-step loop, not only for a single prompt.
+     harness's multi-step loop, not only for a single prompt. State how one claim's worst-case
+     reservation, request count and usage ceilings bound the whole loop, and how a tool round is
+     told apart from a retry or fanout.
   6. Provider terms change, so recheck this pattern against the current terms before each
      qualification, and record the date and the terms page checked in the qualification record.
   7. Reconcile the live gates' tool counts. Their five zero counts were written for the text-only
-     handoff. The revised design keeps zero native or host-side tool attempts and executions by
-     the harness, and states how sandboxed OpenCode tool calls are mediated, bounded and counted.
+     handoff. The revised design restates all five counts and defines "native" so that the
+     channel carrying OpenCode's tools does not break it. It keeps zero native or host-side tool
+     attempts and executions by the harness, and states how sandboxed OpenCode tool calls are
+     mediated, bounded and counted in both directions. Tool results come from the sandbox, so it
+     also restates the no-bytes-before-settlement rule for mid-turn tool traffic.
 - [ ] Decided: authoritative provider-window evidence for
   [aggregate scope and window evidence](#aggregate-exposure-and-recovery). Review retention and
   bounded growth. If that evidence proves infeasible, the choice returns to the operator; the
@@ -483,6 +496,11 @@ The operator chose the unmodified workstation `agy acp` harness behind oc-sandbo
 with OpenCode's full tool suite and all LLM traffic leaving from the workstation
 (see [open decisions](#open-decisions-and-feasibility-gates)). The design below predates that
 decision and is kept as the audited baseline until the revised Google writer design replaces it.
+These also predate it and assume one text-only attempt per turn: ordering step 6's single attempt
+and reservation, the "Gemini physical ingress/egress" participant, the Google row of the
+[test matrix](#test-matrix), and the ordinary launch [walkthrough](WALKTHROUGH.md)'s text-only
+scope, which keeps worker tools out of the slice, rejects tool declarations, allows one inference
+attempt and requires the five zero tool counts.
 
 The audited [`oc_google/registration.py:960`][source-48] orders selected outbound metadata writes; enrollment
 [`oc_google/enrollment_session.py:86,136,170`][source-49] separately publishes native replies and manages channels.
