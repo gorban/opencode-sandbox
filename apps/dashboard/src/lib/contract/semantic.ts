@@ -1,14 +1,22 @@
 // The semantic-rule layer of the oc.dashboard@1 contract (walkthrough 2.4, 2.5, 1.3, 4.1; host question 8).
 //
 // Validation is a pure function of (frame bytes, contract): parse profile, envelope, dispatch, payload schema, then these rules.
-// This module is the last step. It runs on a frame that already passed the schema, never reads a session, a database or the clock,
-// and decides nothing about authority. A frame that is not schema-valid has no defined result here.
+// This module is the last step. It never reads a session, a database or the clock, and decides nothing about authority. Its entry point
+// is `validateFrame`, which runs the caller's schema step and then the rules. The rules alone are `checkSemanticAfterSchema`, named so
+// that nobody takes it for the whole check.
+//
+// What the walk guarantees on its own, with no schema step: it does not call a frame `ok` that it could not follow. A first pass checks the
+// SHAPE of the whole frame against the schema nodes it walks (no `oneOf` branch fits it, a type that the node does not allow, a property
+// the node lacks, a `required` property that is missing, a leaf outside its `enum` or `const`), and answers `semantic.unchecked` before
+// any rule runs, so no rule reads a frame that has the wrong shape. A second pass runs the rules. What the walk does NOT check, and the
+// schema step does, are the bounds: `minimum`, `maximum`, `minLength`, `maxLength`, `minItems`, `maxItems` and `pattern`. A frame that
+// passed neither step is not validated by this module: use `validateFrame`.
 //
 // Where a rule applies. The rules are keyed by schema address, so no rule can miss a position that the schema holds:
 //   - the address of a def is `<file>#/$defs/<name>`;
 //   - the address of a property is its parent's address plus `/<name>`, and of an array element the array's address plus `/*`,
 //     counted from the nearest enclosing def (a `$ref` starts a new address).
-// `checkSemantic` walks the frame against the committed schema files, in schema property order (so the first violation is the same
+// The walk goes over the frame against the committed schema files, in schema property order (so the first violation is the same
 // in every language when a frame has several), follows `$ref`, picks the branch of a tagged `oneOf` by its `const` tags, and runs
 // the rule registered at each address it reaches. `x-oc-max-bytes` is applied wherever the schema carries it. The Python and Rust
 // layers generate their tables from the same files; `semantic.spec.ts` proves every position that the schema marks as a semantic
@@ -79,6 +87,13 @@ export const RULE = {
   invalidateKey: 'semantic.invalidates.key'
 } as const;
 
+/**
+ * The rule of a frame that this layer could not check: a value that fits no branch of its `oneOf`, has a type that its schema node does
+ * not allow, holds a property that the node lacks, or meets a node that this walk does not follow. A schema-valid frame never gives it,
+ * so it is no case of the corpus; it is what a caller that skipped the schema step gets in place of a false `ok`.
+ */
+export const UNCHECKED_RULE = 'semantic.unchecked';
+
 export const operatorIdentRule = (field: OperatorIdentField): string => `semantic.operator_ident.${field}`;
 export const startInputRule = (field: StartField): string => `semantic.start_input.${field}`;
 
@@ -91,6 +106,7 @@ export class SemanticSchemaError extends Error {
 }
 
 const fail = (rule: string, path: string): Violation => ({ rule, path, code: 'FRAME_INVALID' });
+const unchecked = (path: string): Violation => fail(UNCHECKED_RULE, path);
 
 // ---- character classes ----------------------------------------------------------------------------------------------------
 
@@ -101,10 +117,14 @@ const isAlnum = (c: number): boolean => isDigit(c) || isLower(c);
 const isHexLower = (c: number): boolean => isDigit(c) || (c >= 0x61 && c <= 0x66);
 const HYPHEN = 0x2d;
 
-/** True when every UTF-16 unit of `text` from `from` satisfies `member`. A non-ASCII unit is never a member. */
-function allUnits(text: string, from: number, member: (unit: number) => boolean): boolean {
-  for (let index = from; index < text.length; index += 1) {
-    if (!member(text.charCodeAt(index))) {
+/**
+ * True when every code point of `text` from UTF-16 index `from` satisfies `member`. The string iterator reads a surrogate pair whole and a
+ * lone surrogate alone. Every `member` here is an ASCII class, so an astral code point and a lone surrogate both fail it. `from` is 0 or 1:
+ * a pair that index 1 cuts in half reads as its lone low surrogate, which fails too.
+ */
+function allCodePoints(text: string, from: number, member: (codePoint: number) => boolean): boolean {
+  for (const character of text.slice(from)) {
+    if (!member(character.codePointAt(0)!)) {
       return false;
     }
   }
@@ -116,8 +136,8 @@ function isLabel(text: string, max: number): boolean {
   if (text.length < 1 || text.length > max) {
     return false;
   }
-  const last = text.charCodeAt(text.length - 1);
-  return isAlnum(text.charCodeAt(0)) && isAlnum(last) && allUnits(text, 1, (c) => isAlnum(c) || c === HYPHEN);
+  const last = text.codePointAt(text.length - 1)!; // the length is at least 1; a low surrogate here is a lone one and not alphanumeric
+  return isAlnum(text.codePointAt(0)!) && isAlnum(last) && allCodePoints(text, 1, (c) => isAlnum(c) || c === HYPHEN);
 }
 
 // ---- Addr (4.1, 2.2; oc_address.py `parse_canonical_addr`) -------------------------------------------------------------------
@@ -151,7 +171,7 @@ export const isThreadId = (text: string): boolean => isLabel(text, 32);
 
 /** A git object id: 40 or 64 lower-case hex digits. The schema class is `{40,64}`; the length 40 or 64 is this rule (2.2, 4.1). */
 export function isGitOid(text: string): boolean {
-  return (text.length === 40 || text.length === 64) && allUnits(text, 0, isHexLower);
+  return (text.length === 40 || text.length === 64) && allCodePoints(text, 0, isHexLower);
 }
 
 /**
@@ -165,8 +185,8 @@ export function isOperatorIdent(field: OperatorIdentField, text: string): boolea
   return (
     text.length >= 1 &&
     text.length <= max &&
-    isAlnum(text.charCodeAt(0)) &&
-    allUnits(text, 1, (c) => isAlnum(c) || c === HYPHEN || (dotted && (c === 0x2e || c === 0x5f)))
+    isAlnum(text.codePointAt(0)!) &&
+    allCodePoints(text, 1, (c) => isAlnum(c) || c === HYPHEN || (dotted && (c === 0x2e || c === 0x5f)))
   );
 }
 
@@ -176,10 +196,10 @@ export function isOperatorIdent(field: OperatorIdentField, text: string): boolea
 const URL_SCHEMES: ReadonlySet<string> = new Set(['https', 'http']);
 /** The port that a canonical URL leaves out. */
 const DEFAULT_PORT: Readonly<Record<string, string>> = { https: '443', http: '80' };
-const UNRESERVED_EXTRA = new Set<number>([...'-._~'].map((c) => c.charCodeAt(0)));
-const SUB_DELIMS = new Set<number>([...`!$&'()*+,;=:@/`].map((c) => c.charCodeAt(0)));
+const UNRESERVED_EXTRA = new Set<number>([...'-._~'].map((c) => c.codePointAt(0)!));
+const SUB_DELIMS = new Set<number>([...`!$&'()*+,;=:@/`].map((c) => c.codePointAt(0)!));
 const PUNYCODE_BASE = 36;
-const PUNYCODE_LIMIT = 0x1_0000_0000;
+const PUNYCODE_LIMIT = 2 ** 32;
 
 function punycodeDigit(unit: number): number {
   if (isLower(unit)) {
@@ -189,7 +209,7 @@ function punycodeDigit(unit: number): number {
 }
 
 function punycodeAdapt(delta: number, count: number, first: boolean): number {
-  let value = first ? Math.floor(delta / 700) : delta >> 1;
+  let value = first ? Math.floor(delta / 700) : Math.floor(delta / 2); // not `>> 1`: a delta of 2^31 or more overflows a 32-bit shift
   value += Math.floor(value / count);
   let k = 0;
   while (value > 455) {
@@ -199,84 +219,112 @@ function punycodeAdapt(delta: number, count: number, first: boolean): number {
   return k + Math.floor((36 * value) / (value + 38));
 }
 
+/** The threshold of RFC 3492 for digit position `k` at `bias`: tmin 1 up to the bias, tmax 26 from bias + 26, the distance between. */
+function punycodeThreshold(k: number, bias: number): number {
+  if (k <= bias) {
+    return 1;
+  }
+  return k >= bias + 26 ? 26 : k - bias;
+}
+
+/** Whether `codePoint` may not be inserted: above U+10FFFF, or a surrogate. */
+const isUnusableCodePoint = (codePoint: number): boolean => codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff);
+
 /**
- * RFC 3492 decoding of the part of an A-label after `xn--`, as code points, or null when it is not valid Punycode. `text` is lower-case
- * ASCII `[a-z0-9-]` already. Every intermediate value stays under 2^32 times 36, so double arithmetic is exact. A leading hyphen is an
- * error here, as in the RFC (Python's codec reads it as an empty basic part).
+ * Reads one generalised variable-length integer (RFC 3492 section 6.2) from `text` at `position`, onto the running value `i` at `bias`:
+ * the new value and the position after it, or null for a digit that is no digit, a number that runs out, or a value above 2^32 (checked
+ * as soon as it is added, so the last digit cannot slip by). Once the threshold is 26 only a digit of 26 or more goes on, so `i` passes
+ * the limit well before the weight could, and every value stays under 2^32 times 36, where double arithmetic is exact.
+ */
+function readPunycodeDelta(text: string, position: number, i: number, bias: number): { value: number; next: number } | null {
+  let weight = 1;
+  let value = i;
+  for (let k = PUNYCODE_BASE, at = position; ; k += PUNYCODE_BASE, at += 1) {
+    const digit = at < text.length ? punycodeDigit(text.codePointAt(at)!) : -1;
+    value += Math.max(digit, 0) * weight;
+    if (digit < 0 || value > PUNYCODE_LIMIT) {
+      return null;
+    }
+    const threshold = punycodeThreshold(k, bias);
+    if (digit < threshold) {
+      return { value, next: at + 1 };
+    }
+    weight *= PUNYCODE_BASE - threshold;
+  }
+}
+
+/**
+ * RFC 3492 decoding of the part of an A-label after `xn--`, as code points, or null when it is not valid Punycode. `text` must be lower-case
+ * ASCII `[a-z0-9-]`: any other character (a surrogate pair included) is null, as the RFC says of a non-basic code point. A leading hyphen
+ * is an error here, as in the RFC (Python's codec reads it as an empty basic part). A value of 2^32 or more is an error too, where
+ * Python's codec, with no bound, would go on.
  */
 export function decodePunycode(text: string): number[] | null {
-  const delimiter = text.lastIndexOf('-');
-  const output: number[] = [];
-  for (let index = 0; index < delimiter; index += 1) {
-    output.push(text.charCodeAt(index));
+  if (!allCodePoints(text, 0, (codePoint) => codePoint < 0x80)) {
+    return null;
   }
+  const delimiter = text.lastIndexOf('-');
+  const output = Array.from(delimiter > 0 ? text.slice(0, delimiter) : '', (character) => character.codePointAt(0)!);
   let n = 128;
   let i = 0;
   let bias = 72;
   let position = delimiter > 0 ? delimiter + 1 : 0;
   while (position < text.length) {
-    const before = i;
-    let weight = 1;
-    for (let k = PUNYCODE_BASE; ; k += PUNYCODE_BASE) {
-      const digit = position < text.length ? punycodeDigit(text.charCodeAt(position)) : -1;
-      position += 1;
-      if (digit < 0) {
-        return null;
-      }
-      i += digit * weight;
-      const threshold = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
-      if (digit < threshold) {
-        break;
-      }
-      weight *= PUNYCODE_BASE - threshold;
-      // Once the threshold is 26 only a digit of 26 or more goes on, so `i` passes the limit well before `weight` could.
-      if (i > PUNYCODE_LIMIT) {
-        return null;
-      }
-    }
-    const length = output.length + 1;
-    bias = punycodeAdapt(i - before, length, before === 0);
-    n += Math.floor(i / length);
-    i %= length;
-    if (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) {
+    const read = readPunycodeDelta(text, position, i, bias);
+    if (read === null) {
       return null;
     }
-    output.splice(i, 0, n);
-    i += 1;
+    const length = output.length + 1;
+    bias = punycodeAdapt(read.value - i, length, i === 0);
+    n += Math.floor(read.value / length);
+    if (isUnusableCodePoint(n)) {
+      return null;
+    }
+    i = (read.value % length) + 1;
+    output.splice(i - 1, 0, n);
+    position = read.next;
   }
   return output;
 }
 
 function punycodeChar(digit: number): string {
-  return String.fromCharCode(digit < 26 ? 0x61 + digit : 0x30 + digit - 26);
+  return String.fromCodePoint(digit < 26 ? 0x61 + digit : 0x30 + digit - 26);
 }
+
+/** The digits of one delta (RFC 3492 section 6.3) at `bias`. */
+function punycodeDigits(delta: number, bias: number): string {
+  let output = '';
+  let q = delta;
+  for (let k = PUNYCODE_BASE; ; k += PUNYCODE_BASE) {
+    const threshold = punycodeThreshold(k, bias);
+    if (q < threshold) {
+      return output + punycodeChar(q);
+    }
+    output += punycodeChar(threshold + ((q - threshold) % (PUNYCODE_BASE - threshold)));
+    q = Math.floor((q - threshold) / (PUNYCODE_BASE - threshold));
+  }
+}
+
+/** The smallest code point of `codePoints` that is `n` or more (no spread, so a long label cannot overflow the argument limit). */
+const smallestFrom = (codePoints: readonly number[], n: number): number => codePoints.reduce((least, codePoint) => (codePoint >= n && codePoint < least ? codePoint : least), Infinity);
 
 /** RFC 3492 encoding of code points, the inverse of `decodePunycode`, without the `xn--` prefix. */
 export function encodePunycode(codePoints: readonly number[]): string {
   const basic = codePoints.filter((codePoint) => codePoint < 0x80);
-  let output = String.fromCharCode(...basic) + (basic.length > 0 ? '-' : '');
+  let output = basic.map((codePoint) => String.fromCodePoint(codePoint)).join('') + (basic.length > 0 ? '-' : '');
   let n = 128;
   let delta = 0;
   let bias = 72;
   let handled = basic.length;
   while (handled < codePoints.length) {
-    const next = Math.min(...codePoints.filter((codePoint) => codePoint >= n));
+    const next = smallestFrom(codePoints, n);
     delta += (next - n) * (handled + 1);
     n = next;
     for (const codePoint of codePoints) {
       if (codePoint < n) {
         delta += 1;
       } else if (codePoint === n) {
-        let q = delta;
-        for (let k = PUNYCODE_BASE; ; k += PUNYCODE_BASE) {
-          const threshold = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
-          if (q < threshold) {
-            break;
-          }
-          output += punycodeChar(threshold + ((q - threshold) % (PUNYCODE_BASE - threshold)));
-          q = Math.floor((q - threshold) / (PUNYCODE_BASE - threshold));
-        }
-        output += punycodeChar(q);
+        output += punycodeDigits(delta, bias);
         bias = punycodeAdapt(delta, handled + 1, handled === basic.length);
         delta = 0;
         handled += 1;
@@ -293,20 +341,25 @@ export function encodePunycode(codePoints: readonly number[]): string {
  * the shipped decoder gives the same answer on a WebView, a Node or a Rust build whatever Unicode data that runtime carries; the
  * Python and Rust layers generate theirs from the same Unicode 17.0 data (the devbox Python 3.15 gives them exactly) or read the file.
  * `semantic.spec.ts` checks the tables against the engine over U+0000 to U+10FFFF and fails if the engine's version is not this one.
- * A code point that is unassigned in this version is in no table of admitted categories, so it is refused.
+ * A code point that is unassigned in this version is in no table that admits, so it is refused.
  */
 export const UNICODE_VERSION = '17.0';
 
 /**
- * A flat ascending list of inclusive ranges: pairs [from, to, ...] for `admitted`, `mark` and `nfc_not_yes`, and triples
+ * A flat ascending list of inclusive ranges: pairs [from, to, ...] for `idna_label`, `mark`, `nfc_not_yes` and `format`, and triples
  * [from, to, class, ...] for `ccc`.
  */
 type RangeTable = readonly number[];
 interface LabelTables {
-  readonly admitted: RangeTable;
+  /** What a label may hold: the code points that RFC 5892 makes PVALID on Unicode 17.0, and the CONTEXTO digits U+0660 to 0669 and U+06F0 to 06F9. */
+  readonly idna_label: RangeTable;
   readonly mark: RangeTable;
   readonly nfc_not_yes: RangeTable;
   readonly ccc: RangeTable;
+  /** General category Cf, Zl or Zp. */
+  readonly format: RangeTable;
+  /** The ascending code points of decimal digit value 0, each the start of a block of ten digits of one script. */
+  readonly digit_zero: readonly number[];
 }
 
 /** The index of the range of a table (of `stride` numbers per range) that holds `codePoint`, or -1 (a binary search). */
@@ -365,10 +418,30 @@ export function tableProblem(table: RangeTable, stride: number): string | null {
   return null;
 }
 
+/**
+ * The problem with the list of digit zeros, or null: each is a code point, they ascend, and no two blocks of ten digits overlap (the
+ * next zero is at least ten above the one before).
+ */
+export function zeroListProblem(zeros: readonly number[]): string | null {
+  for (const [index, zero] of zeros.entries()) {
+    if (!Number.isInteger(zero) || zero < 0 || zero + 9 > 0x10ffff) {
+      return `zero ${index} leaves no room for ten digits inside the code space`;
+    }
+    if (index > 0 && zero < zeros[index - 1]! + 10) {
+      return `zero ${index} is not ten or more above the zero before`;
+    }
+  }
+  return null;
+}
+
 /** Throws if a table of the file is malformed (checked once, when the module loads). */
 export function assertLabelTables(tables: LabelTables): LabelTables {
-  for (const [name, stride] of [['admitted', 2], ['mark', 2], ['nfc_not_yes', 2], ['ccc', 3]] as const) {
-    const problem = tableProblem(tables[name], stride);
+  const problems = [
+    ...(['idna_label', 'mark', 'nfc_not_yes', 'format'] as const).map((name) => [name, tableProblem(tables[name], 2)] as const),
+    ['ccc', tableProblem(tables.ccc, 3)] as const,
+    ['digit_zero', zeroListProblem(tables.digit_zero)] as const
+  ];
+  for (const [name, problem] of problems) {
     if (problem !== null) {
       throw new SemanticSchemaError(`unicode17-label-tables.json ${name}: ${problem}`);
     }
@@ -377,6 +450,23 @@ export function assertLabelTables(tables: LabelTables): LabelTables {
 }
 
 export const LABEL_TABLES: LabelTables = assertLabelTables(labelTables as unknown as LabelTables);
+
+/** The zero of the block of ten decimal digits that `codePoint` belongs to, or -1 if it is no decimal digit (a binary search of `digit_zero`). */
+export function digitBlock(zeros: readonly number[], codePoint: number): number {
+  let low = 0;
+  let high = zeros.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (zeros[middle]! <= codePoint) {
+      found = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return found >= 0 && codePoint <= zeros[found]! + 9 ? zeros[found]! : -1;
+}
 
 /**
  * True when a label is in NFC by the quick check (UAX 15): none of its code points is in `nfc_not_yes`, and no code point of nonzero
@@ -406,33 +496,35 @@ export const DEFAULT_IGNORABLE: readonly (readonly [number, number])[] = [
 ];
 
 /**
- * A decoded code point that an A-label may not hold, whatever its category: a member of the `unicode-policy.json` `sanitise` set, a
- * default-ignorable code point, or U+0640 (ARABIC TATWEEL, a letter-modifier that IDNA2008 disallows).
- */
-function isRefusedInALabel(codePoint: number): boolean {
-  return isSanitiseMember(codePoint) || codePoint === 0x640 || DEFAULT_IGNORABLE.some(([from, to]) => codePoint >= from && codePoint <= to);
-}
-
-/**
- * The decoded form of an `xn--` label is admitted when it has a non-ASCII code point; each code point is `-` or in the `admitted` table
- * (general category Ll, Lm, Lo, Nd, Mn or Mc, so no control, format (Cf, which holds the bidi controls and the joiners), surrogate,
- * unassigned, space, symbol, punctuation, upper-case or other-number character) and no `isRefusedInALabel` names it; it has no hyphen at
- * either end, no combining mark first, and passes `isNfcQuickYes` (no code point of the `nfc_not_yes` table, and no nonzero combining
- * class below the one before it, so it is in NFC; this is stricter than NFC for a label that holds a combining mark that could compose
- * with the code point before it, and exact for composed text in canonical order); and encoding it
- * again gives the label (the canonical, shortest Punycode). This is a subset of IDNA2008 PVALID and no implementation of it: the
- * contextual rules (CONTEXTJ, CONTEXTO), the bidi rule and the script rules are not applied.
+ * The decoded form of an `xn--` label is admitted when it has a non-ASCII code point; each code point is in the `idna_label` table, the
+ * code points that RFC 5892 makes PVALID on Unicode 17.0 (the table is generated by the RFC's own algorithm, section 3: so no control,
+ * format character, surrogate, unassigned, space, symbol, punctuation, ignorable, filler or compatibility character, and the RFC's
+ * exceptions are in: sharp s, final sigma, the Tibetan tsheg, U+3007 and the Cherokee capitals) plus the CONTEXTO digits. It has no
+ * hyphen at either end, no `--` at its third and fourth positions (RFC 5891 section 4.2.3.1), no combining mark first, digits of
+ * one script only, and passes `isNfcQuickYes` (no code point of the `nfc_not_yes` table, and no nonzero combining class below the one
+ * before it, so it is in NFC; this is stricter than NFC for a label that holds a combining mark that could compose with the code
+ * point before it, and exact for composed text in canonical order); and encoding it again gives the label (the canonical, shortest
+ * Punycode).
+ *
+ * Every code point it admits is PVALID or a CONTEXTO digit, so it is a subset of what IDNA2008 allows, never a superset. It is no
+ * implementation of IDNA2008: the code points that the RFC admits only in context (ZWJ, ZWNJ, the middle dot, the Katakana middle
+ * dot, the Hebrew geresh and gershayim, the Greek lower numeral sign) are all refused here outright, a label that mixes decimal digits
+ * of two scripts is refused (which covers the RFC's rule for the Arabic-Indic and the extended Arabic-Indic digits, and more), and
+ * the bidi rule of RFC 5893 and the script rules are not applied (the remaining gap: a label of mixed directionality that IDNA2008
+ * would refuse can pass).
  */
 function isAdmittedALabel(rest: string): boolean {
   const decoded = decodePunycode(rest);
-  if (decoded === null || !decoded.some((codePoint) => codePoint >= 0x80) || decoded.some(isRefusedInALabel)) {
+  if (decoded === null || !decoded.some((codePoint) => codePoint >= 0x80)) {
     return false;
   }
   return (
-    decoded.every((codePoint) => codePoint === HYPHEN || inRangeTable(LABEL_TABLES.admitted, codePoint)) &&
+    decoded.every((codePoint) => inRangeTable(LABEL_TABLES.idna_label, codePoint)) &&
+    new Set(decoded.map((codePoint) => digitBlock(LABEL_TABLES.digit_zero, codePoint)).filter((zero) => zero >= 0)).size <= 1 &&
     isNfcQuickYes(decoded) &&
     decoded[0] !== HYPHEN &&
     decoded.at(-1) !== HYPHEN &&
+    !(decoded[2] === HYPHEN && decoded[3] === HYPHEN) &&
     !inRangeTable(LABEL_TABLES.mark, decoded[0]!) &&
     encodePunycode(decoded) === rest
   );
@@ -447,8 +539,8 @@ function isHostLabel(label: string): boolean {
 }
 
 /** A final label of digits, or `0x` and hex digits, reads as a number (WHATWG): `2130706433`, `0x7f.0.0.1` and `a.123` are not host names. */
-const NUMERIC_LABEL = /^(?:[0-9]+|0x[0-9a-f]*)$/;
-const DOTTED_QUAD = /^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/;
+const NUMERIC_LABEL = /^(?:\d+|0x[0-9a-f]*)$/;
+const DOTTED_QUAD = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
 
 /** A canonical dotted quad: four decimal numbers of 0 to 255 without a leading zero. */
 function isDottedQuad(host: string): boolean {
@@ -464,28 +556,106 @@ function isHostName(host: string): boolean {
 }
 
 function isPort(text: string): boolean {
-  return text.length >= 1 && text.length <= 5 && text.charCodeAt(0) !== 0x30 && allUnits(text, 0, isDigit) && Number(text) <= 65535;
+  return text.length >= 1 && text.length <= 5 && text.codePointAt(0) !== 0x30 && allCodePoints(text, 0, isDigit) && Number(text) <= 65535;
+}
+
+const BRAILLE_BLANK = 0x2800;
+
+/**
+ * Invisible, control, blank or format code points: the sanitise set, the default-ignorable ones, general category Cf, Zl or Zp, the 2.2
+ * blank list (U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000: every Zs but the space), and the Braille blank U+2800, which looks
+ * like a space and is in neither list.
+ */
+function isInvisible(codePoint: number): boolean {
+  return (
+    isSanitiseMember(codePoint) ||
+    DEFAULT_IGNORABLE.some(([from, to]) => codePoint >= from && codePoint <= to) ||
+    inRangeTable(LABEL_TABLES.format, codePoint) ||
+    isBlank(String.fromCodePoint(codePoint)) ||
+    codePoint === BRAILLE_BLANK
+  );
+}
+
+
+const hexUpper = (c: number): boolean => isDigit(c) || (c >= 0x41 && c <= 0x46);
+
+/** The byte of the escape `%HH` (upper-case hex) at `index`, or -1 if there is none there. */
+export function escapedByte(text: string, index: number): number {
+  if (index + 2 >= text.length || text.codePointAt(index) !== 0x25) {
+    return -1; // no room for `%HH` (codePointAt past the end is undefined, never read)
+  }
+  // a surrogate pair at index + 1 reads as one code point above 0xFFFF, which is no hex digit
+  return hexUpper(text.codePointAt(index + 1)!) && hexUpper(text.codePointAt(index + 2)!) ? Number.parseInt(text.slice(index + 1, index + 3), 16) : -1;
+}
+
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** True when the bytes of a run of escapes above 0x7F are well-formed UTF-8 and decode to no invisible, control or format code point. */
+function isCleanEscapedText(bytes: readonly number[]): boolean {
+  let text: string;
+  try {
+    text = STRICT_UTF8.decode(Uint8Array.from(bytes));
+  } catch {
+    return false;
+  }
+  return [...text].every((character) => !isInvisible(character.codePointAt(0)!));
+}
+
+/** True when `unit` is a path or query character that needs no escape: unreserved, a sub-delim, `:`, `@`, `/`, and `?` in the query. */
+function isPlainPathUnit(unit: number, allowQuestion: boolean): boolean {
+  return isAlnum(unit) || isUpper(unit) || UNRESERVED_EXTRA.has(unit) || SUB_DELIMS.has(unit) || (allowQuestion && unit === 0x3f);
+}
+
+/** An escape of an ASCII byte is canonical only if it is needed: not a control (C0, DEL) and not an unreserved character. */
+function isNeededAsciiEscape(byte: number): boolean {
+  return !(byte < 0x20 || byte === 0x7f || isAlnum(byte) || isUpper(byte) || UNRESERVED_EXTRA.has(byte));
+}
+
+/**
+ * Reads the escape or the run of escapes at `cursor` (a `%`): the cursor after it, or -1 if it is not allowed. A single ASCII escape must
+ * be needed (`isNeededAsciiEscape`). A run of consecutive escapes of bytes at or above 0x80 is read whole and must be clean UTF-8
+ * (`isCleanEscapedText`).
+ */
+function readEscapes(text: string, cursor: number): number {
+  const byte = escapedByte(text, cursor);
+  if (byte < 0x80) {
+    return byte >= 0 && isNeededAsciiEscape(byte) ? cursor + 3 : -1;
+  }
+  const bytes = [byte];
+  let next = cursor + 3;
+  let more = escapedByte(text, next);
+  while (more >= 0x80) {
+    bytes.push(more);
+    next += 3;
+    more = escapedByte(text, next);
+  }
+  return isCleanEscapedText(bytes) ? next : -1;
+}
+
+/** The cursor after the character or the escape run at `cursor`, or -1 if it is not allowed. An astral code point is read whole, is in no class, and fails. */
+function readPathUnit(text: string, cursor: number, allowQuestion: boolean): number {
+  const unit = text.codePointAt(cursor)!;
+  if (unit === 0x25) {
+    return readEscapes(text, cursor);
+  }
+  return isPlainPathUnit(unit, allowQuestion) ? cursor + 1 : -1;
 }
 
 /**
  * Path and query characters: unreserved, sub-delims, `:`, `@`, `/` (and `?` in the query), and `%` followed by two upper-case hex digits.
  * An escape is canonical only if it is needed: `%41` for an unreserved character is not, and an escaped control character (`%00`, `%0D`,
  * `%0A`, any of `%00` to `%1F` and `%7F`) is refused, so no host can smuggle a line break or a NUL into the shown bytes (fail closed).
+ * A run of escapes above 0x7F (the percent-encoded UTF-8 of a non-ASCII path) is admitted only if it is well-formed UTF-8 and decodes to
+ * no code point of the sanitise set, no default-ignorable code point, no code point of general category Cf, Zl or Zp, no blank code
+ * point of 2.2 and not the Braille blank: `%E2%80%AE` (U+202E) and `%C2%A0` (U+00A0) fail, `%C3%A9` passes. The URL is shown as ASCII and
+ * never percent-decoded for display, so this keeps a client that decodes it later (a link, a copy) from showing a bidi override, an
+ * invisible character or a blank that looks like a space.
  */
-function isEncodedPart(text: string, allowQuestion: boolean): boolean {
-  const hexUpper = (c: number): boolean => isDigit(c) || (c >= 0x41 && c <= 0x46);
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit === 0x25) {
-      if (!(hexUpper(text.charCodeAt(index + 1)) && hexUpper(text.charCodeAt(index + 2)))) {
-        return false;
-      }
-      const decoded = Number.parseInt(text.slice(index + 1, index + 3), 16);
-      if (decoded < 0x20 || decoded === 0x7f || isAlnum(decoded) || isUpper(decoded) || UNRESERVED_EXTRA.has(decoded)) {
-        return false;
-      }
-      index += 2;
-    } else if (!(isAlnum(unit) || isUpper(unit) || UNRESERVED_EXTRA.has(unit) || SUB_DELIMS.has(unit) || (allowQuestion && unit === 0x3f))) {
+export function isEncodedPart(text: string, allowQuestion: boolean): boolean {
+  let cursor = 0;
+  while (cursor < text.length) {
+    cursor = readPathUnit(text, cursor, allowQuestion);
+    if (cursor < 0) {
       return false;
     }
   }
@@ -501,7 +671,7 @@ function isEncodedPart(text: string, allowQuestion: boolean): boolean {
  * `fixtures/conformance/README.md`, so that the Python and Rust layers implement the same one.
  */
 export function isHostUrl(text: string): boolean {
-  if (text.length < 1 || text.length > 2048 || !allUnits(text, 0, (c) => c >= 0x21 && c <= 0x7e)) {
+  if (text.length < 1 || text.length > 2048 || !allCodePoints(text, 0, (c) => c >= 0x21 && c <= 0x7e)) {
     return false;
   }
   const colon = text.indexOf(':');
@@ -547,7 +717,7 @@ function matchesStartPattern(field: StartField, text: string): boolean {
   if (field === 'instance_name' || field === 'repo_id') {
     return isOperatorIdent(field, text);
   }
-  return text.length === 40 && allUnits(text, 0, isHexLower);
+  return text.length === 40 && allCodePoints(text, 0, isHexLower);
 }
 
 /**
@@ -698,7 +868,13 @@ const errorRule: Rule = (value, at) => {
     if (!(hasField && hasReason)) {
       return fail(RULE.errorFields, at.path);
     }
-    if (!REASONS_OF_FIELD[error['field'] as StartField].includes(error['reason'] as StartReason)) {
+    const field = error['field'];
+    // own properties only: `toString`, `__proto__` and the like are no field, and a non-string value is none either
+    const reasons = typeof field === 'string' && Object.hasOwn(REASONS_OF_FIELD, field) ? REASONS_OF_FIELD[field as StartField] : undefined;
+    if (reasons === undefined) {
+      return fail(RULE.errorFields, `${at.path}/field`);
+    }
+    if (!reasons.includes(error['reason'] as StartReason)) {
       return fail(RULE.errorFields, `${at.path}/reason`);
     }
     return at.op === START_OP ? null : fail(RULE.errorOp, `${at.path}/code`);
@@ -826,7 +1002,42 @@ const listOf = (node: SchemaNode, keyword: string): readonly unknown[] => {
   const value = node[keyword];
   return Array.isArray(value) ? value : [];
 };
-const DEF_REF = /^(.*)#\/\$defs\/([A-Za-z0-9_]+)$/;
+/** The JSON type of a value, as the `type` keyword names it (a number with no fraction is an `integer`). */
+function jsonKind(value: JsonValue): string {
+  if (value === null) {
+    return 'null';
+  }
+  if (Array.isArray(value)) {
+    return 'array';
+  }
+  return typeof value === 'number' && Number.isInteger(value) ? 'integer' : typeof value;
+}
+
+/** True when a leaf holds its `const` and is one of its `enum`: a scalar is compared as it is, anything else is not equal to a scalar. */
+function holdsLeaf(node: SchemaNode, value: JsonValue): boolean {
+  if (Object.hasOwn(node, 'const') && node['const'] !== value) {
+    return false;
+  }
+  const allowed = node['enum'];
+  return !Array.isArray(allowed) || allowed.includes(value);
+}
+
+/**
+ * True when this walk knows what to do with `value` at `node`: the node's `type` names the value's JSON type, or the node has no `type`
+ * and is a leaf (`const` or `enum`) that holds a scalar; and the value is the node's `const` and one of its `enum`. Anything else is a
+ * node that the walk does not follow, or a value outside it, and so a value it could not check.
+ */
+function accepts(node: SchemaNode, value: JsonValue): boolean {
+  const kind = jsonKind(value);
+  const declared = node['type'];
+  if (declared === undefined) {
+    return kind !== 'object' && kind !== 'array' && (Object.hasOwn(node, 'const') || Object.hasOwn(node, 'enum')) && holdsLeaf(node, value);
+  }
+  const kinds: readonly unknown[] = Array.isArray(declared) ? declared : [declared];
+  return (kinds.includes(kind) || (kind === 'integer' && kinds.includes('number'))) && holdsLeaf(node, value);
+}
+
+const DEF_REF = /^(.*)#\/\$defs\/(\w+)$/;
 
 interface Resolved {
   readonly file: string;
@@ -842,6 +1053,8 @@ export class SemanticChecker {
   readonly #ownBytes: ReadonlySet<string>;
   readonly #resolved = new Map<string, Resolved>();
   #op: string | undefined;
+  /** True during the first pass, which checks the shape only: no rule runs and no byte cap is measured. */
+  #shapeOnly = false;
 
   constructor(files: SchemaFiles, rules: ReadonlyMap<string, Rule> = RULE_TABLE, ownBytes: ReadonlySet<string> = OWN_BYTE_RULE) {
     this.#files = files;
@@ -856,7 +1069,10 @@ export class SemanticChecker {
   check(ref: string, frame: JsonValue, op?: string): SemanticResult {
     const root = this.resolve('', ref);
     this.#op = op;
-    const found = this.visit(root.file, root.node, frame, '', root.key, null);
+    this.#shapeOnly = true;
+    const shape = this.visit(root.file, root.node, frame, '', root.key, null);
+    this.#shapeOnly = false;
+    const found = shape ?? this.visit(root.file, root.node, frame, '', root.key, null);
     return found === null ? { ok: true } : { ok: false, ...found };
   }
 
@@ -883,7 +1099,7 @@ export class SemanticChecker {
 
   /** Runs the rule registered at `address`, then descends. */
   private visit(file: string, node: SchemaNode, value: JsonValue, path: string, address: string, prop: string | null): Violation | null {
-    const rule = this.#rules.get(address);
+    const rule = this.#shapeOnly ? undefined : this.#rules.get(address);
     return (rule === undefined ? null : rule(value, { path, prop, op: this.#op })) ?? this.descend(file, node, value, path, address, prop);
   }
 
@@ -896,26 +1112,51 @@ export class SemanticChecker {
     const branches = node['oneOf'];
     if (Array.isArray(branches)) {
       const branch = branches.find((candidate) => this.fits(file, candidate as SchemaNode, value));
-      return branch === undefined ? null : this.descend(file, branch as SchemaNode, value, path, address, prop);
+      return branch === undefined ? unchecked(path) : this.descend(file, branch as SchemaNode, value, path, address, prop);
+    }
+    if (!accepts(node, value)) {
+      return unchecked(path);
     }
     if (typeof value === 'string') {
-      const limit = node['x-oc-max-bytes'];
-      return typeof limit === 'number' && !this.#ownBytes.has(address) && utf8ByteLength(value) > limit ? fail(RULE.maxBytes, path) : null;
+      return this.checkString(node, value, path, address);
     }
     if (Array.isArray(value)) {
-      const items = recordOf(node, 'items');
-      for (const [index, element] of value.entries()) {
-        const found = this.visit(file, items, element, `${path}/${index}`, `${address}/*`, null);
-        if (found !== null) {
-          return found;
-        }
+      return this.descendArray(file, node, value, path, address);
+    }
+    return value === null || typeof value !== 'object' ? null : this.descendObject(file, node, value, path, address);
+  }
+
+  /** A string: `x-oc-max-bytes`, unless the address measures its own bytes. */
+  private checkString(node: SchemaNode, value: string, path: string, address: string): Violation | null {
+    const limit = node['x-oc-max-bytes'];
+    return !this.#shapeOnly && typeof limit === 'number' && !this.#ownBytes.has(address) && utf8ByteLength(value) > limit ? fail(RULE.maxBytes, path) : null;
+  }
+
+  private descendArray(file: string, node: SchemaNode, value: JsonValue[], path: string, address: string): Violation | null {
+    const items = node['items'];
+    if (!isRecord(items)) {
+      return unchecked(path);
+    }
+    for (const [index, element] of value.entries()) {
+      const found = this.visit(file, items, element, `${path}/${index}`, `${address}/*`, null);
+      if (found !== null) {
+        return found;
       }
-      return null;
     }
-    if (value === null || typeof value !== 'object') {
-      return null;
+    return null;
+  }
+
+  private descendObject(file: string, node: SchemaNode, value: JsonObject, path: string, address: string): Violation | null {
+    const properties = recordOf(node, 'properties');
+    const stranger = Object.keys(value).find((name) => !Object.hasOwn(properties, name));
+    if (stranger !== undefined) {
+      return unchecked(`${path}/${stranger}`);
     }
-    for (const [name, child] of Object.entries(recordOf(node, 'properties'))) {
+    const missing = listOf(node, 'required').find((name) => !Object.hasOwn(value, name as string));
+    if (missing !== undefined) {
+      return unchecked(`${path}/${missing as string}`);
+    }
+    for (const [name, child] of Object.entries(properties)) {
       if (Object.hasOwn(value, name)) {
         const found = this.visit(file, child as SchemaNode, value[name]!, `${path}/${name}`, `${address}/${name}`, name);
         if (found !== null) {
@@ -952,6 +1193,27 @@ export class SemanticChecker {
   }
 }
 
-/** The semantic layer over the committed schema files. `ref` is an `index.json` dispatch value; `frame` has passed the schema. */
+/** The semantic layer over the committed schema files: the walk, with the rules of this module. Used by `checkSemanticAfterSchema`. */
 export const SEMANTIC = new SemanticChecker(SCHEMA_FILES);
-export const checkSemantic = (ref: string, frame: JsonValue, op?: string): SemanticResult => SEMANTIC.check(ref, frame, op);
+
+/**
+ * The shape check and the rules, for a caller that has run the schema step on this frame and this `ref` itself; NOT the whole validation.
+ * It does not call a frame `ok` that it could not follow (the shape pass of the header), but it does not check the bounds of the schema
+ * (`minimum`, `maxLength`, `pattern` and the rest). Take `validateFrame` unless the schema step is yours to run.
+ */
+export const checkSemanticAfterSchema = (ref: string, frame: JsonValue, op?: string): SemanticResult => SEMANTIC.check(ref, frame, op);
+
+/** The schema step: true when `frame` is valid against the def at `ref` (an `index.json` dispatch value), in the caller's validator. */
+export type SchemaStep = (ref: string, frame: JsonValue) => boolean;
+
+/**
+ * THE ENTRY POINT of validation after the parse (2.4): the schema step, then the semantic rules, in that order, and the first failure
+ * wins. `ref` is the `index.json` dispatch value of the frame's message; `op` is the op of the request that an error reply answers (a
+ * reply carries none) and is required for an error reply; `schema` is the caller's validator (the generated Ajv validators, in the
+ * product). A schema failure is `{ok: false, rule: 'schema', path: '', code: 'FRAME_INVALID'}`; a semantic failure is the violation of
+ * `checkSemanticAfterSchema`. A schema step that says yes to everything still cannot make a frame of the wrong shape `ok`: the shape
+ * pass answers `semantic.unchecked`.
+ */
+export function validateFrame(frame: JsonValue, ref: string, op: string | undefined, schema: SchemaStep): SemanticResult {
+  return schema(ref, frame) ? checkSemanticAfterSchema(ref, frame, op) : { ok: false, rule: 'schema', path: '', code: 'FRAME_INVALID' };
+}

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 import { WIRE_CODE, parseFrame } from '../contract/parse';
-import { RULE, START_FIELDS, checkSemantic, operatorIdentRule, startInputRule } from '../contract/semantic';
+import { RULE, START_FIELDS, operatorIdentRule, startInputRule, validateFrame } from '../contract/semantic';
 import { resolveInside } from './clean';
 import { FIXTURE_MARKER, FIXTURES_DIR, readFixture } from './load';
 
@@ -65,12 +65,16 @@ function run(c: O, frames: O): Outcome {
   const result = parseFrame(inputBytes(c, frames), index.limits[c['limit'] ?? 'response_bytes']);
   if (!result.ok) return { verdict: 'reject', stage: 'parse', reason: result.reason, code: result.code };
   if (c['def'] === null) return { verdict: 'accept', stage: 'parse', reason: null, code: null };
-  const validate = ajv.getSchema(`${BASE}${c['def']}`);
-  if (!validate) throw new Error(`${c['id']}: no schema at ${c['def']}`);
-  if (!validate(result.value)) return { verdict: 'reject', stage: 'schema', reason: 'schema', code: 'FRAME_INVALID' };
-  const semantic = checkSemantic(c['def'], result.value, c['op']);
-  if (semantic.ok) return { verdict: 'accept', stage: 'semantic', reason: null, code: null };
-  return { verdict: 'reject', stage: 'semantic', reason: semantic.rule, code: semantic.code, ...(semantic.start === undefined ? {} : { error: { field: semantic.start.field, reason: semantic.start.reason } }) };
+  // validateFrame is the entry point: the schema step (Ajv here, the generated validators in the product), then the semantic rules
+  const schema = (ref: string, frame: unknown): boolean => {
+    const validate = ajv.getSchema(`${BASE}${ref}`);
+    if (!validate) throw new Error(`${c['id']}: no schema at ${ref}`);
+    return validate(frame) as boolean;
+  };
+  const outcome = validateFrame(result.value, c['def'], c['op'], schema as never);
+  if (outcome.ok) return { verdict: 'accept', stage: 'semantic', reason: null, code: null };
+  if (outcome.rule === 'schema') return { verdict: 'reject', stage: 'schema', reason: 'schema', code: 'FRAME_INVALID' };
+  return { verdict: 'reject', stage: 'semantic', reason: outcome.rule, code: outcome.code, ...(outcome.start === undefined ? {} : { error: { field: outcome.start.field, reason: outcome.start.reason } }) };
 }
 
 // ---- the corpus ---------------------------------------------------------------------------------------------------------------------
@@ -82,6 +86,13 @@ const cases = files.flatMap(({ name, doc }) => (doc['cases'] as O[]).map((c) => 
 const DEFS = new Set<string>([...Object.values(index.dispatch.requests as O), ...Object.values(index.dispatch.responses as O), ...Object.values(index.dispatch.events as O), index.dispatch.errors]);
 const REQUEST_DEFS = new Set<string>(Object.values(index.dispatch.requests as O) as string[]);
 const EVENT_DEFS = new Set<string>(Object.values(index.dispatch.events as O) as string[]);
+/** The key of `index.json` `limits` that caps a frame of this def: a request, an event, or (the default) a response. */
+function limitOf(def: string): string {
+  if (REQUEST_DEFS.has(def)) {
+    return 'request_bytes';
+  }
+  return EVENT_DEFS.has(def) ? 'event_bytes' : 'response_bytes';
+}
 const PARSE_REASONS = Object.keys(WIRE_CODE);
 const byId = (id: string): O => cases.find(({ c }) => c['id'] === id)!.c;
 const CASE_KEYS = new Set(['id', 'input_text', 'input_hex', 'input_parts', 'input_base', 'def', 'limit', 'verdict', 'stage', 'reason', 'code', 'error', 'cite', 'provisional', 'budget_ms', 'note', 'op']);
@@ -140,8 +151,7 @@ describe('the shape of each case', () => {
       expect(c['def'] === null || DEFS.has(c['def']), `${id}: def`).toBe(true);
       if (c['limit'] !== undefined) expect(Object.keys(index.limits)).toContain(c['limit']);
       if (c['def'] !== null) {
-        const wanted = REQUEST_DEFS.has(c['def']) ? 'request_bytes' : EVENT_DEFS.has(c['def']) ? 'event_bytes' : 'response_bytes';
-        expect(c['limit'] ?? 'response_bytes', `${id}: the limit of its def`).toBe(wanted);
+        expect(c['limit'] ?? 'response_bytes', `${id}: the limit of its def`).toBe(limitOf(c['def']));
       } else {
         expect(file, `${id}: only parse.json holds a def-less case`).toBe('parse.json');
       }
@@ -309,8 +319,15 @@ describe('what the corpus must cover (a thinner corpus fails here)', () => {
   });
 
   it('holds the GitOid at 39, 40, 41, 63, 64 and 65 characters, and the fourteen pattern rows', () => {
-    const expected: [string, string][] = [['schema.git_oid.39', 'schema'], ['schema.git_oid.40', 'accept'], ['semantic.git_oid.41', 'semantic'], ['semantic.git_oid.63', 'semantic'], ['schema.git_oid.64', 'accept'], ['schema.git_oid.65', 'schema']];
-    for (const [id, kind] of expected) expect(kind === 'accept' ? byId(id)['verdict'] : byId(id)['stage'], id).toBe(kind === 'accept' ? 'accept' : kind);
+    const expected: [string, string, string][] = [
+      ['schema.git_oid.39', 'reject', 'schema'],
+      ['schema.git_oid.40', 'accept', 'semantic'],
+      ['semantic.git_oid.41', 'reject', 'semantic'],
+      ['semantic.git_oid.63', 'reject', 'semantic'],
+      ['schema.git_oid.64', 'accept', 'semantic'],
+      ['schema.git_oid.65', 'reject', 'schema']
+    ];
+    for (const [id, verdict, stage] of expected) expect(byId(id), id).toMatchObject({ verdict, stage });
     const rows = cases.filter(({ c }) => (c['id'] as string).startsWith('pattern.git_oid.')).map(({ c }) => (c['id'] as string).slice('pattern.git_oid.'.length));
     expect(rows.sort()).toEqual(['cr_end', 'crlf_end', 'digit_nonascii', 'fullwidth', 'len_m', 'len_m_minus_1', 'len_n', 'len_n_plus_1', 'lf_end', 'lf_start', 'nel_end', 'space_end', 'space_start', 'u2028_end'].sort());
     for (const row of ['lf_end', 'lf_start', 'cr_end', 'crlf_end', 'u2028_end', 'nel_end', 'space_start', 'space_end', 'digit_nonascii', 'fullwidth']) expect(byId(`pattern.git_oid.${row}`), row).toMatchObject({ verdict: 'reject', stage: 'schema' });
@@ -325,8 +342,9 @@ describe('what the corpus must cover (a thinner corpus fails here)', () => {
     const provisional = cases.filter(({ c }) => c['provisional'] !== undefined).map(({ c }) => c['id'] as string);
     for (const id of ['parse.syntax.raw_nul_in_string', 'semantic.start_input.task_title.forbidden_char.tab_alone', 'semantic.note_bytes.reject.control_characters_grow_to_three_bytes_683', 'semantic.host_url.reject.ftp_scheme', 'semantic.host_url.reject.fragment']) expect(provisional, id).toContain(id);
     for (const { c } of cases.filter(({ c: x }) => /^semantic\.actions\.reject\.well_known_id\./.test(x['id']))) expect(provisional, c['id']).toContain(c['id']);
-    expect(cases.filter(({ c }) => /^semantic\.actions\.reject\.well_known_id\./.test(c['id'])).length).toBe(8);
-    for (const id of ['semantic.host_url.accept.escaped_c1_next_line', 'semantic.host_url.accept.escaped_line_separator']) expect(byId(id), id).toMatchObject({ verdict: 'accept' });
+    expect(cases.filter(({ c }) => /^semantic\.actions\.reject\.well_known_id\./.test(c['id']))).toHaveLength(8);
+    for (const id of ['semantic.host_url.accept.escaped_euro_and_tree', 'semantic.host_url.accept.trailing_slash', 'semantic.host_url.accept.https_bare_host']) expect(byId(id), id).toMatchObject({ verdict: 'accept' });
+    for (const id of ['semantic.host_url.reject.escaped_c1_next_line', 'semantic.host_url.reject.escaped_line_separator', 'semantic.host_url.reject.escaped_bidi_override']) expect(byId(id), id).toMatchObject({ verdict: 'reject', reason: 'semantic.host_url' });
     console.info(`provisional corpus cases (${provisional.length}): ${[...new Set(cases.filter(({ c }) => c['provisional'] !== undefined).map(({ c }) => c['provisional'] as string))].join(' | ')}`);
   });
 });
@@ -337,7 +355,7 @@ describe('the corpus is the corpus that was reviewed (dropping or renaming a cas
   const PINNED: Record<string, { count: number; sha256: string }> = {
     'parse.json': { count: 150, sha256: '752902c821b7cd3061807b52eaef5d7af51940ea6e87dae7db589061f1902f10' },
     'schema.json': { count: 81, sha256: '11015f74b81419ebd458dae12237794d742eabe503f1bb00939ed5a142af09b3' },
-    'semantic.json': { count: 513, sha256: 'd902eea4dc70186aa9fa4f40a5763d85b9bb60ca9cab6db7bda739d61e820a9e' }
+    'semantic.json': { count: 570, sha256: '654ba9e02b7e84d591347d4c74f2b7de60a97e506f85e8c1e18ef323bfb0c23e' }
   };
   it('has the pinned number of cases and the pinned ids in each file', () => {
     for (const { name, doc } of files) {

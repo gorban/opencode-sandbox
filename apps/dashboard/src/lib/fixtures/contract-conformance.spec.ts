@@ -14,7 +14,7 @@
 import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import { checkSemantic, type SemanticResult } from '../contract/semantic';
+import { checkSemanticAfterSchema, type SemanticResult } from '../contract/semantic';
 import { applyPatch, type PatchOp } from './patch';
 import { listJsonFiles, loadScenarios, pointer, readFixture } from './load';
 
@@ -148,11 +148,11 @@ describe('every frame validates against the schema its op dispatches to', () => 
       const frame = (list.length === 0 ? it.frame : patched(it.frame, list)) as never;
       const gap = SEMANTIC_GAPS.find((g) => g.file === it.file && g.frame === it.ref_in_file);
       if (gap === undefined) {
-        expect(checkSemantic(refOf(it), frame, opOf(it)), `${it.id} (${it.file})`).toEqual({ ok: true });
+        expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${it.id} (${it.file})`).toEqual({ ok: true });
       } else {
-        expect(checkSemantic(refOf(it), frame, opOf(it)), `${gap.gap} on ${it.id} is not needed`).toEqual({ ok: false, rule: 'semantic.addr', path: gap.path, code: 'FRAME_INVALID' });
+        expect(checkSemanticAfterSchema(refOf(it), frame, opOf(it)), `${gap.gap} on ${it.id} is not needed`).toEqual({ ok: false, rule: 'semantic.addr', path: gap.path, code: 'FRAME_INVALID' });
         const fixed = applyPatch(frame, [{ op: 'relabel', path: gap.path, value: 'docs-lint' }]).value;
-        expect(checkSemantic(refOf(it), fixed as never, opOf(it)), `${gap.gap} on ${it.id} with its patch`).toEqual({ ok: true });
+        expect(checkSemanticAfterSchema(refOf(it), fixed as never, opOf(it)), `${gap.gap} on ${it.id} with its patch`).toEqual({ ok: true });
         gapped += 1;
       }
       n += 1;
@@ -218,7 +218,7 @@ describe('command pairs', () => {
     let refused = 0;
     for (const { p } of pairs) {
       if (p['request_invalid']) continue;
-      const result = checkSemantic(index.dispatch.requests[p['request'].op], p['request']);
+      const result = checkSemanticAfterSchema(index.dispatch.requests[p['request'].op], p['request']);
       const error = p['response'].error;
       if (error?.code === 'START_INPUTS_INVALID') {
         expect(result, p['name']).toMatchObject({ ok: false, code: 'START_INPUTS_INVALID', rule: `semantic.start_input.${error.field}`, start: { field: error.field, reason: error.reason } });
@@ -315,7 +315,7 @@ describe('negative fixtures fail for the stated reason, and only that one', () =
     'inbox-duplicate-action-kind': 'semantic.actions.kind',
     'lease-effects-unsorted': 'semantic.sorted.reachable_effects'
   };
-  const semanticResult = (doc: O, frame: unknown): SemanticResult => checkSemantic(refFor(Object.keys(doc['frames'])[0]!, frame as O), frame as never, Object.keys(doc['frames'])[0]!.split(':')[0]);
+  const semanticResult = (doc: O, frame: unknown): SemanticResult => checkSemanticAfterSchema(refFor(Object.keys(doc['frames'])[0]!, frame as O), frame as never, Object.keys(doc['frames'])[0]!.split(':')[0]);
 
   it('lists exactly the nine semantic-stage negatives, none marked pending', () => {
     expect(semantic.map(({ rel }) => rel.slice(9, -5)).sort()).toEqual(Object.keys(SEMANTIC_NEGATIVES).sort());

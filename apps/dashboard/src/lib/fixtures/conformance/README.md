@@ -113,30 +113,44 @@ step for step. A URL is accepted when every step holds, in this order; a failing
    quad: exactly four labels, each `0` or one to three digits without a leading zero, each at most 255. So `127.0.0.1` passes
    and `2130706433`, `0x7f.0.0.1`, `a.123`, `1.2.3` and `01.1.1.1` fail.
 7. A label that starts with `xn--` is an A-label. Let `rest` be the text after the prefix. It is admitted only if all of these
-   hold. This is a subset of IDNA2008 (the PVALID letters, marks and digits, less some characters), not an implementation of it:
-   the contextual rules (CONTEXTJ, CONTEXTO), the bidi rule and the script rules are not applied.
+   hold. **Every code point it admits is PVALID under RFC 5892 on Unicode 17.0**, so the rule is a subset of what IDNA2008
+   allows, never a superset, and it is no implementation of IDNA2008: the code points that the RFC admits only in context (ZWJ and
+   ZWNJ, the middle dot, the Greek lower numeral sign, the Hebrew geresh and gershayim, the Katakana middle dot) are all refused
+   outright, a mix of digit scripts is refused (a stronger rule than the RFC's, which only keeps the Arabic-Indic digits from the
+   extended ones), and the bidi rule of RFC 5893 and the script rules are not applied. That is the remaining gap: a label of mixed
+   directionality that IDNA2008 would refuse can pass.
    - `rest` decodes by RFC 3492 (below) to code points, with at least one code point of U+0080 or more;
-   - each decoded code point has the Unicode general category Ll, Lm, Lo, Nd, Mn or Mc, or is `-`; so a control (Cc), a format
-     character (Cf, which holds the bidi controls and the joiners), a surrogate (Cs), an unassigned code point (Cn), a space, a
-     symbol, punctuation, an upper-case letter or an other-number character is refused. The categories are those of
+   - each decoded code point is in the table `idna_label`: the code points that RFC 5892 makes **PVALID** on Unicode 17.0, plus the
+     CONTEXTO digits U+0660 to U+0669 and U+06F0 to U+06F9 (the table's derivation is below). PVALID is the RFC's own set, so it
+     holds the Exceptions (F) sharp s U+00DF, final sigma U+03C2, U+06FD, U+06FE, the Tibetan tsheg U+0F0B and U+3007, and the
+     Cherokee capitals U+13A0 to U+13F5 (Unicode folds the small Cherokee letters to them), and it leaves out a control (Cc), a
+     format character (Cf, which holds the bidi controls and the joiners), a surrogate (Cs), an unassigned code point (Cn), a
+     space, a symbol, punctuation, an upper-case letter that folds (every other one), an other-number character, every
+     compatibility character that NFKC or case folding changes, the ignorable code points, the old Hangul jamo, the ignorable
+     blocks, the disallowed exceptions and the code points that the RFC admits only in context. The tables are those of
      **Unicode 17.0**, and **the client reads them from the committed table** `contract/unicode17-label-tables.json`
-     (`admitted`, `mark`, `nfc_not_yes` and `ccc`), never from the runtime, so a release WebView on another Unicode version
-     gives the host's answer. The Python and Rust layers either read that file or generate the same four tables from Unicode
-     17.0 data (the devbox Python 3.15, `unicodedata` 17.0, reproduces `admitted`, `mark` and `nfc_not_yes` exactly, and `ccc` is
-     its `unicodedata.combining`; the algorithm is below); a runner whose own data is another version must not generate them.
+     (`idna_label`, `mark`, `nfc_not_yes`, `ccc`, `format` and `digit_zero`), never from the runtime, so a release
+     WebView on another Unicode version gives the host's answer. The Python and Rust layers either read that file or generate the
+     same six tables from Unicode 17.0 data (the devbox Python 3.15, `unicodedata` 17.0, generated them; `ccc` is its
+     `unicodedata.combining`; the algorithms are below); a runner whose own data is another version must not generate them.
      `semantic.spec.ts` checks the file against Node's engine over U+0000 to U+10FFFF and fails if the engine's version is not
-     17.0. The file is pinned by its bytes, sha256 `d906817d7aaa4c0bdacc1324907c6aaa040796f28d6e75a6ab6fb25cd23eff0b`: the spec
+     17.0. The file is pinned by its bytes, sha256 `8a2f6a935fbed366a90737a25eed674e87a2ed5716a9444072b01b04161692d3`: the spec
      fails if the file changes without this line, so a port can compare the digest it was written against. (It is not in
      `DIGEST`: that file digests the schema, which this data is no part of, and the hash here is the simplest pin that fails
      loudly.) **A port checks the shape of every table when it loads the file, and refuses to start on a bad one**: an even
-     length for `admitted`, `mark` and `nfc_not_yes` (pairs) and a multiple of three for `ccc` (triples), every range inside
-     U+0000 to U+10FFFF with `from <= to`, ranges ascending with no overlap, no two ranges that touch (for `ccc`, two that
-     touch need different classes), and every class 1 to 254. The TypeScript layer checks the same when its module loads;
-   - no decoded code point is in the `sanitise` set of `schema/unicode-policy.json`, is default-ignorable (the Unicode 17.0
-     `Default_Ignorable_Code_Point` property: U+00AD, U+034F, U+061C, U+115F-1160, U+17B4-17B5, U+180B-180F, U+200B-200F,
-     U+202A-202E, U+2060-206F, U+3164, U+FE00-FE0F, U+FEFF, U+FFA0, U+FFF0-FFF8, U+1BCA0-1BCA3, U+1D173-1D17A, U+E0000-E0FFF;
-     a table, because Python has no such property), or is U+0640 (Arabic tatweel, an Lm that IDNA2008 disallows);
-   - the decoded label neither starts nor ends with `-`;
+     length for `idna_label`, `mark`, `nfc_not_yes` and `format` (pairs) and a multiple of three for `ccc`
+     (triples), every range inside U+0000 to U+10FFFF with `from <= to`, ranges ascending with no overlap, no two ranges that
+     touch (for `ccc`, two that touch need different classes), and every class 1 to 254; and for `digit_zero`, ascending zeros
+     each at least ten above the one before and leaving room for ten digits below U+10FFFF. The TypeScript layer checks the same
+     when its module loads;
+   - the decimal digits (general category Nd) of the label all belong to one block of ten: `digit_zero` lists the zero of
+     every block, and a digit's block is the greatest zero at or below it. A label that holds digits of two scripts, such as
+     U+0661 beside ASCII `1`, is refused;
+   - (the `sanitise` set of `schema/unicode-policy.json`, the default-ignorable code points and U+0640 need no test of their own:
+     none of them is PVALID, so none is in `idna_label`; the default-ignorable table below is used for escapes);
+   - the decoded label neither starts nor ends with `-`, and has no `-` at both its third and fourth code points (RFC 5891
+     section 4.2.3.1: `xn--ab---epa` decodes to `ab--` and e-acute, `xn--xn---epa` to `xn--` and e-acute; the check is on the
+     decoded label, because the A-label's own spelling never shows it);
    - the first decoded code point is not a mark (M);
    - the label is in Unicode normalisation form NFC by the quick check of UAX 15: no decoded code point is in `nfc_not_yes`, and
      no decoded code point has a nonzero combining class (`ccc`) lower than the nonzero class of the code point just before it
@@ -148,15 +162,35 @@ step for step. A URL is accepted when every step holds, in this order; a failing
    - encoding the decoded code points by RFC 3492 gives `rest` again (the canonical encoding).
 8. The rest of the URL is a path, then optionally `?` and a query; any `#` fails here. The path may be empty. Each character is
    one of `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ /`, or `?` in the query only, or `%` followed by two upper-case hex
-   digits. An escape is refused if the byte it stands for is an ASCII control (C0 and DEL only: `%00` to `%1F` and `%7F`, so `%0D%0A`
-   and `%00` fail, which is the fail-closed answer for an escaped line break or NUL; `%C2%85` and `%E2%80%A8`, the bytes of
-   U+0085 and U+2028, pass, which is harmless because the URL is shown as ASCII, never decoded) or is unreserved (`A-Z a-z 0-9 - . _ ~`: `%41` fails,
-   because the canonical form does not escape it). `%2F`, `%3F` and the like pass.
+   digits. An escape of a byte below 0x80 is refused if the byte is an ASCII control (`%00` to `%1F` and `%7F`, so `%0D%0A` and
+   `%00` fail, which is the fail-closed answer for an escaped line break or NUL) or is unreserved (`A-Z a-z 0-9 - . _ ~`: `%41`
+   fails, because the canonical form does not escape it); `%2F`, `%3F` and the like pass. **A run of consecutive escapes of
+   bytes at or above 0x80** (the percent-encoded UTF-8 of a non-ASCII path) is admitted only if it is well-formed UTF-8 (strict:
+   no overlong form, surrogate, truncated sequence or byte that starts nowhere) and no code point it decodes to is in the
+   `sanitise` set of `schema/unicode-policy.json`, is default-ignorable (the Unicode 17.0 `Default_Ignorable_Code_Point` property:
+   U+00AD, U+034F, U+061C, U+115F-1160, U+17B4-17B5, U+180B-180F, U+200B-200F, U+202A-202E, U+2060-206F, U+3164, U+FE00-FE0F, U+FEFF,
+   U+FFA0, U+FFF0-FFF8, U+1BCA0-1BCA3, U+1D173-1D17A, U+E0000-E0FFF; a table, because Python has no such property), is in the
+   `format` table (general category Cf, Zl or Zp), is in the 2.2 blank list (U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F,
+   U+3000: the `blank` ranges of `schema/unicode-policy.json`, apart from the ASCII ones, which a run of escapes of bytes at or
+   above 0x80 cannot hold), or is the Braille blank U+2800 (which looks like a space and is in neither list). So `%C3%A9` and `%E2%82%AC` pass, and `%E2%80%AE` (U+202E), `%E2%80%8B` (U+200B), `%C2%85`
+   (U+0085), `%E2%80%A8` (U+2028), `%EF%BB%BF` (U+FEFF), `%D8%80` (U+0600, Cf), `%C2%A0` (U+00A0), `%E3%80%80` (U+3000), `%E2%A0%80` (U+2800), `%80` and `%C3%28` fail. The check is on the
+   decoded code points because a client that later percent-decodes the URL (a link, a copy) would show them; the URL is shown
+   as ASCII and never decoded for display, so this is a second line, and it fails closed.
 9. No path segment (the path split on `/`) is `.` or `..`. Dots inside a longer segment (`.a`, `a.b`, `...`) pass.
 
-**The four tables**, from Unicode 17.0 data, as ranges `[from, to]` of consecutive code points over U+0000 to U+10FFFF
-(a lone surrogate is a code point with category Cs): `admitted` is the set of code points with category Ll, Lm, Lo, Nd, Mn or
-Mc; `mark` is those with category Mn, Mc or Me; `nfc_not_yes` is built in three steps. (1) {c: NFC(c) != c}. (2) The Maybe set: every code point that is a later element of the
+**Both `https://host` and `https://host/` are accepted.** The walkthrough does not say which form the host emits (an empty path
+or `/`), and refusing one could refuse real host output, so both pass, as does `https://host?x`. The bound bytes are what the
+operator sees and what the host compares, so two spellings of one endpoint cannot be mixed up by this layer. A later PRD L
+decision on the canonical form tightens this rule and the corpus together.
+
+**Loopback, private and link-local hosts are accepted** (`127.0.0.1`, `localhost`, `10.0.0.1`, `169.254.169.254`). Which
+endpoints a sandbox may be granted is host policy (admission of the grant, PRD L), not a property of the URL's shape: the URL
+is shown whole in monospace, never fetched or followed by the client, and the host that connects owns the guard against
+connecting to a local or metadata address. The contract refuses a malformed or deceptive URL, not a sensitive one.
+
+**The six tables**, from Unicode 17.0 data, as ranges `[from, to]` of consecutive code points over U+0000 to U+10FFFF
+(a lone surrogate is a code point with category Cs): `idna_label` is the set that RFC 5892 makes PVALID, plus the CONTEXTO digits
+(below); `mark` is those with category Mn, Mc or Me; `nfc_not_yes` is built in three steps. (1) {c: NFC(c) != c}. (2) The Maybe set: every code point that is a later element of the
 NFD form of some code point c with NFC(c) = c (so U+0301, U+093C, the Hangul vowel and trailing jamo, and the like). (3) The
 closure: add every c with NFC(c) = c whose NFD form has more than one code point and starts with a code point already in the set,
 and repeat until nothing changes. Step 3 matters because such a composite can itself combine with the code point before it
@@ -167,12 +201,29 @@ superset, so that a difference could only make the check stricter (fail closed),
 two differ. `semantic.spec.ts` checks the closure property directly (every NFC-stable code point whose decomposition starts
 with a member is a member) and brute-forces the pairs that can combine against `normalize('NFC')`. `ccc` is the list of triples `[from, to, class]` for the code points
 whose canonical combining class is not 0 (Python `unicodedata.combining`), consecutive code points of one class merged.
+`idna_label` is derived by the algorithm of RFC 5892 section 3 on Unicode 17.0, in this order: the Exceptions (F) U+00DF, U+03C2,
+U+06FD, U+06FE, U+0F0B and U+3007 are PVALID; the Exceptions (M, CONTEXTO) U+00B7, U+0375, U+05F3, U+05F4, U+30FB and the digits
+U+0660 to U+0669 and U+06F0 to U+06F9, and the Exceptions (D) U+0640, U+07FA, U+302E, U+302F, U+3031 to U+3035 and U+303B, are not
+PVALID; an unassigned code point (Cn) is not; a-z, 0-9 and the hyphen (LDH) are; the join controls U+200C and U+200D (CONTEXTJ)
+are not; otherwise a code point is not PVALID if it is Unstable (`NFKC(casefold(NFKC(c))) != c`, with Unicode's full case folding,
+Python `str.casefold`), default-ignorable, White_Space, a noncharacter, in the blocks U+20D0 to U+20FF, U+1D100 to U+1D1FF or
+U+1D200 to U+1D24F, or an old Hangul jamo (U+1100 to U+115F and U+A960 to U+A97C for L, U+1160 to U+11A7 and U+D7B0 to U+D7C6 for V,
+U+11A8 to U+11FF and U+D7CB to U+D7FB for T); and it is PVALID only if its category is Ll, Lu, Lo, Nd, Lm, Mn or Mc. The table is
+that PVALID set plus the CONTEXTO digits U+0660 to U+0669 and U+06F0 to U+06F9 (the rule on digit blocks, above, keeps their scripts
+apart). The Node spec cannot compute `casefold`, so it checks `idna_label` from one side: every member is assigned, of a letter or
+digit category (or an Exception (F) or the hyphen), stable under NFKC and under lower-casing (the Cherokee capitals excepted: Unicode
+folds the small Cherokee letters to them), not ignorable, not in the ignorable blocks or the old Hangul jamo, and not a disallowed or
+contextual exception; it also pins the size of the table and names members and non-members. A port generates it from the same data
+(the reviewer regenerated it independently). `format` is the set with general category Cf, Zl or Zp. `digit_zero` is the ascending list of the code points with category Nd and decimal digit value 0; each starts a block of
+ten consecutive Nd code points of values 0 to 9, and the blocks cover exactly Nd (the spec checks both against the engine).
 
 **RFC 3492 decoding** of `rest` (lower-case ASCII `a-z 0-9 -` already): the last `-` splits it into a basic part (copied as
 code points) and the deltas after it; if the last `-` is the first character (or there is none) the basic part is empty and
 the deltas start at index 0, so a leading hyphen reads `-` as a digit and fails. Digit values are `a`-`z` 0-25 and `0`-`9`
 26-35 (nothing else is a digit). The parameters are base 36, tmin 1, tmax 26, skew 38, damp 700, initial bias 72, initial n 128.
-Decoding fails if a number runs out of digits, if the running value `i` exceeds 2^32, or if `n` passes U+10FFFF or lands on a
+The adapt step halves a delta by integer division (floor), never by a 32-bit shift: a delta can pass 2^31 (a label of 2,000 ASCII
+characters followed by U+0080, U+10FFFE and U+10FFFF has one), and the shift reads it as negative.
+Decoding fails if the text holds a code point above U+007F, if a number runs out of digits, if the running value `i` exceeds 2^32 (checked the moment a digit is added, the last digit of a number included; Python's codec has no bound and would go on), or if `n` passes U+10FFFF or lands on a
 surrogate (U+D800 to U+DFFF; Python's codec accepts a surrogate, this contract refuses it). The codec is a bijection on what it
 accepts, so step 7's re-encoding only guards two implementations against disagreeing on a string that one of them decodes.
 

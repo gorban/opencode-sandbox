@@ -292,12 +292,15 @@ yet.
 3. **Foundation lane (pending).** A `START_INPUTS_INVALID` reply to any op but `command.workflow.start` is a host fault
    (`semantic.error_op`, needs the op of the request that the reply answers). The client must treat it like any `FRAME_INVALID`
    (F3): blank the view and enable no control. It must not take it for the form refusal of F21. No client code exists yet.
-   **The decoder must pass the op of the pending request** to the semantic layer for every error reply (`check(ref, frame, op)`):
+   **The decoder calls `validateFrame(frame, ref, op, schemaStep)`**, the one entry point that runs the schema step and then the rules
+   (`checkSemanticAfterSchema` alone is the shape pass and the rules, for a caller that has run the schema itself; it answers
+   `semantic.unchecked` for a frame of the wrong shape, a missing `required` property or a leaf outside its `enum` or `const`, but
+   does not check the schema's bounds). **The decoder must pass the op of the pending request** to the semantic layer for every error reply (`check(ref, frame, op)`):
    the layer throws `SemanticSchemaError` for an error reply without one, never passes it, because a reply carries no op of its
    own and the rule cannot be applied without it. The same holds for the Python and Rust layers.
    **An error reply that matches no pending request** (an unparseable `id`, a late reply, a duplicate) has no op to pass. The
    decoder drops it, or handles it as `FRAME_INVALID`, before the semantic step; it never reaches `check` without an op. Any throw
-   out of `checkSemantic` (a `SemanticSchemaError`, or anything else) counts as a rejection of the frame, never as an acceptance
-   and never as a crash that leaves the view as it was. There is no decoder in this repository yet, hence no natural entry point
-   to wrap (`checkSemantic` is the only entry); the contract for it is this note, to be held by the foundation lane's decoder and
+   out of `validateFrame` (a `SemanticSchemaError`, or anything else) counts as a rejection of the frame, never as an acceptance
+   and never as a crash that leaves the view as it was. There is no decoder in this repository yet, so nothing here wraps
+   `validateFrame` in a try and catch; the contract for the wrapper is this note, to be held by the foundation lane's decoder and
    its tests.

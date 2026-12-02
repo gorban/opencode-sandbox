@@ -13,22 +13,28 @@ import {
   combiningClass,
   isNfcQuickYes,
   tableProblem,
+  zeroListProblem,
+  digitBlock,
   OWN_BYTE_RULE,
   RULE,
   RULE_TABLE,
   SCHEMA_FILES,
   START_FIELDS,
+  UNCHECKED_RULE,
   UNICODE_VERSION,
+  validateFrame,
   SEMANTIC,
   SemanticChecker,
   SemanticSchemaError,
   checkActions,
-  checkSemantic,
+  checkSemanticAfterSchema,
   checkStartInput,
   checkStartInputs,
   REASONS_OF_FIELD,
   decodePunycode,
   encodePunycode,
+  escapedByte,
+  isEncodedPart,
   inRangeTable,
   isAddr,
   isGitOid,
@@ -56,7 +62,29 @@ const resume = (): O => frame('pl-restart-paused', 'query.approval.get:apr-pl-02
 const decision = (): O => frame('pl-decision-open', 'query.inbox.get:hi-pl-03');
 const tree = (): O => frame('design-triage', 'query.workspace.tree');
 const launch = (): O => frame('design-triage', 'query.approval.get:apr-a91d');
-const start = (inputs: O): O => ({ params: { workflow_id: 'builtin/prd-delivery-pipeline', inputs } });
+/** A whole frame, as the schema requires it: a partial one is `semantic.unchecked`, since the walk checks `required`. */
+const SESSION = { read_session_id: `${'s'.repeat(31)}1`, session_generation: 1 };
+const HEAD = { contract: 'oc.dashboard@1', minor: 0, id: 'q-0001', session: SESSION };
+const COMMAND = { idempotency_key: 'k'.repeat(22) };
+const request = (op: string, params: O, more: O = {}): O => ({ kind: 'request', ...HEAD, op, params, ...more });
+const reply = (data: O): O => ({ kind: 'response', ...HEAD, ok: true, snapshot_seq: 1, data });
+const failure = (error: O): O => ({ kind: 'response', ...HEAD, ok: false, error });
+const BINDING: O = {
+  gate_kind: 'code_review',
+  pin_state: 'normal',
+  item_id: 'hi-pl-01',
+  displayed_item_revision: 1,
+  displayed_content_digest: '0'.repeat(64),
+  expected_lane_seq: 3,
+  expected_repo_id: 'oc-sandbox',
+  expected_base_commit_sha: 'a'.repeat(40),
+  expected_commit_sha: 'b'.repeat(40),
+  expected_tree_oid: 'c'.repeat(40),
+  expected_artifact_digest: '1'.repeat(64),
+  review_pin_v2_sha256: '2'.repeat(64)
+};
+const resolve = (params: O, binding: O = BINDING): O => request('command.inbox.resolve', params, { ...COMMAND, binding });
+const start = (inputs: O): O => request('command.workflow.start', { workflow_id: 'builtin/prd-delivery-pipeline', inputs }, { ...COMMAND, binding: { workflow_plan_digest: 'a'.repeat(64) } });
 const INPUTS: O = { instance_name: 'crew-ship-01', repo_id: 'oc-sandbox', base_commit_sha: 'a'.repeat(40), task_title: 'Ship it', task_brief_md: 'Line one\n\tline two' };
 
 /** The op of the request that an error reply answers: the rule needs one (`semantic.error_op`). */
@@ -148,6 +176,13 @@ describe('HostUrl (4.1, host question 8)', () => {
     'https://a.b-c.example.invalid:65535/x%2F?q=1&r=a/b?c#'.slice(0, -1),
     'https://example.invalid?x=1',
     'https://example.invalid/%C3%A9',
+    'https://example.invalid/%E2%82%AC%F0%9F%8C%B2',
+    'https://example.invalid/',
+    'https://example.invalid',
+    'https://127.0.0.1:8443/mcp',
+    'https://localhost/',
+    'https://169.254.169.254/',
+    'https://10.0.0.1/',
     "https://example.invalid/a:b@c/!$&'()*+,;=-._~",
     'https://xn--80ak6aa92e.com/',
     'https://xn--bcher-kva.example/',
@@ -188,6 +223,21 @@ describe('HostUrl (4.1, host question 8)', () => {
     ['final dot-dot segment', 'https://example.invalid/a/..'],
     ['dot segment', 'https://example.invalid/./b'],
     ['final dot segment', 'https://example.invalid/a/.'],
+    ['escaped bidi override (U+202E)', 'https://example.invalid/%E2%80%AE'],
+    ['escaped zero width space (U+200B)', 'https://example.invalid/a%E2%80%8Bb'],
+    ['escaped next line (U+0085)', 'https://example.invalid/a%C2%85b'],
+    ['escaped line separator (U+2028)', 'https://example.invalid/a%E2%80%A8b'],
+    ['escaped byte order mark (U+FEFF)', 'https://example.invalid/%EF%BB%BF'],
+    ['escaped Arabic number sign (U+0600, Cf)', 'https://example.invalid/%D8%80'],
+    ['escaped grapheme joiner (U+034F)', 'https://example.invalid/%CD%8F'],
+    ['escaped tag character (U+E0001)', 'https://example.invalid/%F3%A0%80%81'],
+    ['escaped soft hyphen (U+00AD)', 'https://example.invalid/%C2%AD'],
+    ['escaped byte that is no UTF-8 (%80)', 'https://example.invalid/%80'],
+    ['escaped truncated sequence (%C3)', 'https://example.invalid/%C3'],
+    ['escaped lead byte before an ASCII escape', 'https://example.invalid/%C3%28'],
+    ['escaped overlong slash', 'https://example.invalid/%C0%AF'],
+    ['escaped surrogate', 'https://example.invalid/%ED%A0%80'],
+    ['bidi override escaped in the query', 'https://example.invalid/?a=%E2%80%AE'],
     ['escaped CR LF', 'https://example.invalid/a%0D%0Ab'],
     ['escaped NUL', 'https://example.invalid/%00'],
     ['escaped C0 control', 'https://example.invalid/%1F'],
@@ -355,144 +405,131 @@ describe('the walk over a real frame: one defect, the rule, the path and the cod
       [RES['query.approval.get'], resume()],
       [RES['query.approval.get'], launch()],
       [RES['query.workspace.tree'], tree()]
-    ] as [string, O][]) expect(checkSemantic(ref!, f as never)).toEqual(ok);
+    ] as [string, O][]) expect(checkSemanticAfterSchema(ref!, f as never)).toEqual(ok);
   });
 
   it('Addr in a response, in an array element and in a request', () => {
     const t = tree();
     t['data'].projects[0].sandboxes[0].addr = 'Bad Name';
-    expect(checkSemantic(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.addr, '/data/projects/0/sandboxes/0/addr'));
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.addr, '/data/projects/0/sandboxes/0/addr'));
     const r = resume();
     r['data'].kind_body.runs[0].target_scope = ['crew-impl', 'local / x'];
-    expect(checkSemantic(RES['query.approval.get']!, r as never)).toEqual(violation(RULE.addr, '/data/kind_body/runs/0/target_scope/1'));
-    expect(checkSemantic(REQ['query.sandbox.status']!, { params: { sandbox_addr: 'a\u202eb' } })).toEqual(violation(RULE.addr, '/params/sandbox_addr'));
-    expect(checkSemantic(REQ['query.sandbox.status']!, { params: { sandbox_addr: 'crew-impl' } })).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, r as never)).toEqual(violation(RULE.addr, '/data/kind_body/runs/0/target_scope/1'));
+    expect(checkSemanticAfterSchema(REQ['query.sandbox.status']!, request('query.sandbox.status', { sandbox_addr: 'a\u202eb' }))).toEqual(violation(RULE.addr, '/params/sandbox_addr'));
+    expect(checkSemanticAfterSchema(REQ['query.sandbox.status']!, request('query.sandbox.status', { sandbox_addr: 'crew-impl' }))).toEqual(ok);
   });
 
   it('thread id in a request', () => {
-    expect(checkSemantic(REQ['query.thread.events']!, { params: { sandbox_addr: 'a', thread_id: '-a' } })).toEqual(violation(RULE.threadId, '/params/thread_id'));
-    expect(checkSemantic(REQ['query.thread.events']!, { params: { sandbox_addr: 'a', thread_id: 'main' } })).toEqual(ok);
+    expect(checkSemanticAfterSchema(REQ['query.thread.events']!, request('query.thread.events', { sandbox_addr: 'a', thread_id: '-a' }))).toEqual(violation(RULE.threadId, '/params/thread_id'));
+    expect(checkSemanticAfterSchema(REQ['query.thread.events']!, request('query.thread.events', { sandbox_addr: 'a', thread_id: 'main' }))).toEqual(ok);
   });
 
   it('HostUrl and GitOid', () => {
     const l = launch();
     l['data'].kind_body.security_delta[0] = { code: 'remote_write_granted', server: 'mcp-docs', endpoint: 'https://example.invalid/mcp' };
-    expect(checkSemantic(RES['query.approval.get']!, l as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, l as never)).toEqual(ok);
     l['data'].kind_body.security_delta[0].endpoint = 'javascript:alert(1)';
-    expect(checkSemantic(RES['query.approval.get']!, l as never)).toEqual(violation(RULE.hostUrl, '/data/kind_body/security_delta/0/endpoint'));
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, l as never)).toEqual(violation(RULE.hostUrl, '/data/kind_body/security_delta/0/endpoint'));
     const g = gate();
     g['data'].expected_commit_sha = 'a'.repeat(41);
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.gitOid, '/data/expected_commit_sha'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.gitOid, '/data/expected_commit_sha'));
     g['data'].expected_commit_sha = 'a'.repeat(64);
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(ok);
   });
 
   it('OperatorIdent on a card, a response row and a request binding, each named by its own field', () => {
     const l = lease();
     l['data'].kind_body.inputs.instance_name = '-a';
-    expect(checkSemantic(RES['query.approval.get']!, l as never)).toEqual(violation(operatorIdentRule('instance_name'), '/data/kind_body/inputs/instance_name'));
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, l as never)).toEqual(violation(operatorIdentRule('instance_name'), '/data/kind_body/inputs/instance_name'));
     const l2 = lease();
     l2['data'].kind_body.inputs.repo_id = '.a';
-    expect(checkSemantic(RES['query.approval.get']!, l2 as never)).toEqual(violation(operatorIdentRule('repo_id'), '/data/kind_body/inputs/repo_id'));
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, l2 as never)).toEqual(violation(operatorIdentRule('repo_id'), '/data/kind_body/inputs/repo_id'));
     const g = gate();
     g['data'].expected_repo_id = '.a';
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(violation(operatorIdentRule('expected_repo_id'), '/data/expected_repo_id'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(violation(operatorIdentRule('expected_repo_id'), '/data/expected_repo_id'));
     const r = resume();
     r['data'].kind_body.runs[0].instance_name = '-x';
-    expect(checkSemantic(RES['query.approval.get']!, r as never)).toEqual(violation(operatorIdentRule('instance_name'), '/data/kind_body/runs/0/instance_name'));
-    const binding: O = {
-      gate_kind: 'code_review',
-      pin_state: 'normal',
-      item_id: 'hi-pl-01',
-      displayed_item_revision: 1,
-      displayed_content_digest: '0'.repeat(64),
-      expected_lane_seq: 3,
-      expected_repo_id: 'oc-sandbox',
-      expected_base_commit_sha: 'a'.repeat(40),
-      expected_commit_sha: 'b'.repeat(40),
-      expected_tree_oid: 'c'.repeat(40),
-      expected_artifact_digest: '1'.repeat(64),
-      review_pin_v2_sha256: '2'.repeat(64)
-    };
-    expect(checkSemantic(REQ['command.inbox.resolve']!, { binding } as never)).toEqual(ok);
-    expect(checkSemantic(REQ['command.inbox.resolve']!, { binding: { ...binding, expected_repo_id: '-a' } } as never)).toEqual(
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, r as never)).toEqual(violation(operatorIdentRule('instance_name'), '/data/kind_body/runs/0/instance_name'));
+    const binding = BINDING;
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, resolve({ action_id: 'approve' }, binding) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, resolve({ action_id: 'approve' }, { ...binding, expected_repo_id: '-a' }) as never)).toEqual(
       violation(operatorIdentRule('expected_repo_id'), '/binding/expected_repo_id')
     );
-    expect(checkSemantic(REQ['command.inbox.resolve']!, { binding: { ...binding, expected_tree_oid: 'c'.repeat(41) } } as never)).toEqual(violation(RULE.gitOid, '/binding/expected_tree_oid'));
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, resolve({ action_id: 'approve' }, { ...binding, expected_tree_oid: 'c'.repeat(41) }) as never)).toEqual(violation(RULE.gitOid, '/binding/expected_tree_oid'));
   });
 
   it('START_INPUTS_INVALID names the field and the reason, and carries no value', () => {
-    expect(checkSemantic(REQ['command.workflow.start']!, start(INPUTS) as never)).toEqual(ok);
-    const bad = checkSemantic(REQ['command.workflow.start']!, start({ ...INPUTS, task_title: 'a\u202eb' }) as never);
+    expect(checkSemanticAfterSchema(REQ['command.workflow.start']!, start(INPUTS) as never)).toEqual(ok);
+    const bad = checkSemanticAfterSchema(REQ['command.workflow.start']!, start({ ...INPUTS, task_title: 'a\u202eb' }) as never);
     expect(bad).toEqual({ ok: false, rule: 'semantic.start_input.task_title', path: '/params/inputs/task_title', code: 'START_INPUTS_INVALID', start: { field: 'task_title', reason: 'forbidden_char' } });
     expect(JSON.stringify(bad)).not.toContain('\u202e');
-    expect(checkSemantic(REQ['command.workflow.start']!, start({ ...INPUTS, instance_name: `${'a'.repeat(62)}-` }) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(REQ['command.workflow.start']!, start({ ...INPUTS, instance_name: `${'a'.repeat(62)}-` }) as never)).toEqual(ok);
     // the byte cap of the two text fields is `too_long`, not the generic rule, and a longer title in bytes still reaches START_INPUTS_INVALID
-    expect(checkSemantic(REQ['command.workflow.start']!, start({ ...INPUTS, task_title: '\u00e9'.repeat(101) }) as never)).toMatchObject({ code: 'START_INPUTS_INVALID', start: { field: 'task_title', reason: 'too_long' } });
+    expect(checkSemanticAfterSchema(REQ['command.workflow.start']!, start({ ...INPUTS, task_title: '\u00e9'.repeat(101) }) as never)).toMatchObject({ code: 'START_INPUTS_INVALID', start: { field: 'task_title', reason: 'too_long' } });
   });
 
   it('x-oc-max-bytes is checked wherever the schema carries it, on the bytes and not the characters', () => {
-    const page = (text: string): O => ({ data: { page: { text, source: 'sandbox', truncated: false } } });
-    expect(checkSemantic(RES['query.inbox.artifact']!, page('a'.repeat(16384)) as never)).toEqual(ok);
-    expect(checkSemantic(RES['query.inbox.artifact']!, page('\u00e9'.repeat(8192)) as never)).toEqual(ok);
-    expect(checkSemantic(RES['query.inbox.artifact']!, page('\u00e9'.repeat(8193)) as never)).toEqual(violation(RULE.maxBytes, '/data/page/text'));
-    expect(checkSemantic(RES['query.inbox.artifact']!, page('\u20ac'.repeat(5462)) as never)).toEqual(violation(RULE.maxBytes, '/data/page/text'));
+    const page = (text: string): O => reply({ item_id: 'hi-pl-01', item_revision: 1, blob_sha256: '0'.repeat(64), page_number: 1, total_pages: 1, page: { text, source: 'sandbox', truncated: false } });
+    expect(checkSemanticAfterSchema(RES['query.inbox.artifact']!, page('a'.repeat(16384)) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.inbox.artifact']!, page('\u00e9'.repeat(8192)) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.inbox.artifact']!, page('\u00e9'.repeat(8193)) as never)).toEqual(violation(RULE.maxBytes, '/data/page/text'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.artifact']!, page('\u20ac'.repeat(5462)) as never)).toEqual(violation(RULE.maxBytes, '/data/page/text'));
     const l = lease();
     l['data'].kind_body.inputs.task_brief_md.text = '\u20ac'.repeat(2731);
-    expect(checkSemantic(RES['query.approval.get']!, l as never)).toEqual(violation(RULE.maxBytes, '/data/kind_body/inputs/task_brief_md/text'));
+    expect(checkSemanticAfterSchema(RES['query.approval.get']!, l as never)).toEqual(violation(RULE.maxBytes, '/data/kind_body/inputs/task_brief_md/text'));
   });
 
   it('the resolve note is measured on its sanitised bytes: a control character grows to three, a tag character shrinks to three', () => {
-    const note = (text: string): O => ({ params: { action_id: 'approve', note: text } });
-    expect(checkSemantic(REQ['command.inbox.resolve']!, note('\u0001'.repeat(682)) as never)).toEqual(ok);
-    expect(checkSemantic(REQ['command.inbox.resolve']!, note('\u0001'.repeat(683)) as never)).toEqual(violation(RULE.noteBytes, '/params/note'));
-    expect(checkSemantic(REQ['command.inbox.resolve']!, note('\u{e0001}'.repeat(513)) as never)).toEqual(ok);
-    expect(checkSemantic(REQ['command.inbox.resolve']!, note('a'.repeat(2048)) as never)).toEqual(ok);
-    expect(checkSemantic(REQ['command.inbox.resolve']!, note('\u00e9'.repeat(1025)) as never)).toEqual(violation(RULE.noteBytes, '/params/note'));
+    const note = (text: string): O => resolve({ action_id: 'approve', note: text });
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note('\u0001'.repeat(682)) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note('\u0001'.repeat(683)) as never)).toEqual(violation(RULE.noteBytes, '/params/note'));
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note('\u{e0001}'.repeat(513)) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note('a'.repeat(2048)) as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note('\u00e9'.repeat(1025)) as never)).toEqual(violation(RULE.noteBytes, '/params/note'));
   });
 
   it('error: field and reason are present if and only if the code is START_INPUTS_INVALID', () => {
-    const err = (error: O): O => ({ kind: 'response', ok: false, error });
-    expect(checkSemantic(ERR, err({ code: 'FRAME_INVALID' }) as never, START)).toEqual(ok);
-    expect(checkSemantic(ERR, err({ code: 'START_INPUTS_INVALID', field: 'task_title', reason: 'blank' }) as never, START)).toEqual(ok);
-    expect(checkSemantic(ERR, err({ code: 'START_INPUTS_INVALID', reason: 'blank' }) as never, START)).toEqual(violation(RULE.errorFields, '/error'));
-    expect(checkSemantic(ERR, err({ code: 'START_INPUTS_INVALID', field: 'task_title' }) as never, START)).toEqual(violation(RULE.errorFields, '/error'));
-    expect(checkSemantic(ERR, err({ code: 'START_INPUTS_INVALID' }) as never, START)).toEqual(violation(RULE.errorFields, '/error'));
-    expect(checkSemantic(ERR, err({ code: 'FRAME_INVALID', field: 'task_title' }) as never, START)).toEqual(violation(RULE.errorFields, '/error/field'));
-    expect(checkSemantic(ERR, err({ code: 'FRAME_INVALID', reason: 'blank' }) as never, START)).toEqual(violation(RULE.errorFields, '/error/reason'));
-    expect(checkSemantic(ERR, err({ code: 'FRAME_INVALID', field: 'task_title', reason: 'blank' }) as never, START)).toEqual(violation(RULE.errorFields, '/error/field'));
+    const err = (error: O): O => failure(error);
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'FRAME_INVALID' }) as never, START)).toEqual(ok);
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'START_INPUTS_INVALID', field: 'task_title', reason: 'blank' }) as never, START)).toEqual(ok);
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'START_INPUTS_INVALID', reason: 'blank' }) as never, START)).toEqual(violation(RULE.errorFields, '/error'));
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'START_INPUTS_INVALID', field: 'task_title' }) as never, START)).toEqual(violation(RULE.errorFields, '/error'));
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'START_INPUTS_INVALID' }) as never, START)).toEqual(violation(RULE.errorFields, '/error'));
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'FRAME_INVALID', field: 'task_title' }) as never, START)).toEqual(violation(RULE.errorFields, '/error/field'));
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'FRAME_INVALID', reason: 'blank' }) as never, START)).toEqual(violation(RULE.errorFields, '/error/reason'));
+    expect(checkSemanticAfterSchema(ERR, err({ code: 'FRAME_INVALID', field: 'task_title', reason: 'blank' }) as never, START)).toEqual(violation(RULE.errorFields, '/error/field'));
   });
 
   it('workflow.start result: the invalidate key is the request_id', () => {
-    const data = (key: string): O => ({ data: { request_id: 'apr-1', workflow_plan_digest: '0'.repeat(64), invalidates: [{ topic: 'approvals', key }] } });
-    expect(checkSemantic(RES['command.workflow.start']!, data('apr-1') as never)).toEqual(ok);
-    expect(checkSemantic(RES['command.workflow.start']!, data('apr-2') as never)).toEqual(violation(RULE.invalidateKey, '/data/invalidates/0/key'));
+    const data = (key: string): O => reply({ request_id: 'apr-1', workflow_plan_digest: '0'.repeat(64), invalidates: [{ topic: 'approvals', key }] });
+    expect(checkSemanticAfterSchema(RES['command.workflow.start']!, data('apr-1') as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['command.workflow.start']!, data('apr-2') as never)).toEqual(violation(RULE.invalidateKey, '/data/invalidates/0/key'));
   });
 
   it('actions of a decision gate, an advisory item and a code_review gate', () => {
     const d = decision();
     const first = d['data'].actions[0];
     d['data'].actions.push({ ...first });
-    expect(checkSemantic(RES['query.inbox.get']!, d as never)).toEqual(violation(RULE.actionsOrdinal, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, d as never)).toEqual(violation(RULE.actionsOrdinal, '/data/actions'));
     const d2 = decision();
     d2['data'].actions[1].ordinal = d2['data'].actions[0].ordinal;
-    expect(checkSemantic(RES['query.inbox.get']!, d2 as never)).toEqual(violation(RULE.actionsOrdinal, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, d2 as never)).toEqual(violation(RULE.actionsOrdinal, '/data/actions'));
     const d3 = decision();
     d3['data'].actions[1].action_id = d3['data'].actions[0].action_id;
-    expect(checkSemantic(RES['query.inbox.get']!, d3 as never)).toEqual(violation(RULE.actionsId, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, d3 as never)).toEqual(violation(RULE.actionsId, '/data/actions'));
     const g = gate();
     g['data'].actions[1] = { ...g['data'].actions[0] };
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.actionsKind, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.actionsKind, '/data/actions'));
     const adv = frame('pl-gate-open-advisory', 'query.inbox.get:hi-pl-02');
-    expect(checkSemantic(RES['query.inbox.get']!, adv as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, adv as never)).toEqual(ok);
     adv['data'].actions.push({ kind: 'snooze', action_id: 'snooze-1', label: null, minutes: 5 });
-    expect(checkSemantic(RES['query.inbox.get']!, adv as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, adv as never)).toEqual(ok);
     adv['data'].actions.push({ kind: 'snooze', action_id: 'snooze-2', label: null });
-    expect(checkSemantic(RES['query.inbox.get']!, adv as never)).toEqual(violation(RULE.actionsKind, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, adv as never)).toEqual(violation(RULE.actionsKind, '/data/actions'));
     const a = frame('pl-gate-pin-anomaly', 'query.inbox.get:hi-pl-01');
-    expect(checkSemantic(RES['query.inbox.get']!, a as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, a as never)).toEqual(ok);
     a['data'].actions = [a['data'].actions[0], a['data'].actions[0]];
-    expect(checkSemantic(RES['query.inbox.get']!, a as never)).toEqual(violation(RULE.actionsKind, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, a as never)).toEqual(violation(RULE.actionsKind, '/data/actions'));
   });
 
   it('evidence descriptor: the formula, the page count and an approving action on a content_too_large item (1.3, V2)', () => {
@@ -503,7 +540,7 @@ describe('the walk over a real frame: one defect, the rule, the path and the cod
       if (actions !== undefined) g['data'].actions = actions;
       return g;
     };
-    const check = (g: O): O => checkSemantic(RES['query.inbox.get']!, g as never);
+    const check = (g: O): O => checkSemanticAfterSchema(RES['query.inbox.get']!, g as never);
     expect(check(at(40960, 3, false))).toEqual(ok);
     expect(check(at(262144, 16, false))).toEqual(ok);
     expect(check(at(262145, 17, true, []))).toEqual(ok);
@@ -526,22 +563,22 @@ describe('the walk over a real frame: one defect, the rule, the path and the cod
   it('unique project ids, and only the second use is reported', () => {
     const t = tree();
     t['data'].projects.push({ ...t['data'].projects[0] }, { ...t['data'].projects[1] });
-    expect(checkSemantic(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.uniqueProjectId, `/data/projects/${t['data'].projects.length - 2}/id`));
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.uniqueProjectId, `/data/projects/${t['data'].projects.length - 2}/id`));
   });
 
   it('reachable_effects is sorted and without a repeat, on a lease card and on a resume entry', () => {
-    for (const sorted of [['a', 'b', 'c'], ['a'], []]) {
+    for (const sorted of [['acquire_lane_lease', 'post_human_gate', 'run_safe_verify'], ['spawn_lane'], []]) {
       const l = lease();
       l['data'].kind_body.reachable_effects = sorted;
-      expect(checkSemantic(RES['query.approval.get']!, l as never)).toEqual(ok);
+      expect(checkSemanticAfterSchema(RES['query.approval.get']!, l as never)).toEqual(ok);
     }
-    for (const broken of [['b', 'a'], ['a', 'a'], ['a', 'c', 'b']]) {
+    for (const broken of [['post_human_gate', 'acquire_lane_lease'], ['spawn_lane', 'spawn_lane'], ['acquire_lane_lease', 'spawn_lane', 'run_safe_verify']]) {
       const l = lease();
       l['data'].kind_body.reachable_effects = broken;
-      expect(checkSemantic(RES['query.approval.get']!, l as never)).toEqual(violation(RULE.sortedEffects, '/data/kind_body/reachable_effects'));
+      expect(checkSemanticAfterSchema(RES['query.approval.get']!, l as never)).toEqual(violation(RULE.sortedEffects, '/data/kind_body/reachable_effects'));
       const r = resume();
       r['data'].kind_body.runs[0].reachable_effects = broken;
-      expect(checkSemantic(RES['query.approval.get']!, r as never)).toEqual(violation(RULE.sortedEffects, '/data/kind_body/runs/0/reachable_effects'));
+      expect(checkSemanticAfterSchema(RES['query.approval.get']!, r as never)).toEqual(violation(RULE.sortedEffects, '/data/kind_body/runs/0/reachable_effects'));
     }
   });
 
@@ -554,13 +591,13 @@ describe('the walk over a real frame: one defect, the rule, the path and the cod
     delete sandbox.addr;
     Object.assign(sandbox, { threads: reordered.threads, addr: 'Bad' });
     expect(Object.keys(sandbox).at(-1)).toBe('addr');
-    expect(checkSemantic(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.addr, '/data/projects/0/sandboxes/0/addr'));
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(violation(RULE.addr, '/data/projects/0/sandboxes/0/addr'));
   });
 
   it('is deterministic and does not mutate the frame', () => {
     const g = gate();
     const before = JSON.stringify(g);
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(checkSemantic(RES['query.inbox.get']!, g as never));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never));
     expect(JSON.stringify(g)).toBe(before);
   });
 });
@@ -579,6 +616,12 @@ describe('the walk on synthetic schemas (the engine, apart from the contract)', 
             own: { type: 'string', 'x-oc-max-bytes': 1 },
             nullable: { type: ['object', 'null'], properties: { x: { type: 'string' } } },
             bare: {},
+            count: { type: 'integer' },
+            ratio: { type: 'number' },
+            flag: { type: 'boolean' },
+            either: { type: ['integer', 'null'] },
+            fixed: { const: 'k' },
+            choice: { enum: [1, 2] },
             ref_with_prop: { $ref: '#/$defs/named' },
             named_again: { $ref: '#/$defs/named' }
           }
@@ -622,14 +665,39 @@ describe('the walk on synthetic schemas (the engine, apart from the contract)', 
     expect(run({ named_again: 'other' })).toEqual(ok);
   });
 
-  it('walks arrays and objects, and nulls and bare nodes are skipped', () => {
+  it('walks arrays and objects, and takes null where the type allows it', () => {
     expect(run({ list: [{ v: 'fine' }, { v: 'bad' }] })).toEqual(violation('r.leaf', '/list/1/v'));
     expect(run({ list: [{ v: 'fine' }] })).toEqual(ok);
-    expect(run({ nullable: null, bare: 5 })).toEqual(ok);
+    expect(run({ nullable: null })).toEqual(ok);
     expect(run({ nullable: { x: 'bad' } })).toEqual(violation('r.nullable', '/nullable/x'));
-    expect(run({ bare: { anything: 1 } })).toEqual(ok);
-    expect(run({ bare: ['x', true] })).toEqual(ok);
-    expect(run({ bare: true })).toEqual(ok);
+    expect(run({ count: 5, ratio: 1.5, flag: false, either: null, fixed: 'k', choice: 2 })).toEqual(ok);
+    expect(run({ ratio: 2 })).toEqual(ok); // an integer is a number
+  });
+
+  it('does not say ok to what it could not check: a node that the walk does not follow, a value of the wrong type, a property the node lacks', () => {
+    const unchecked = (path: string): O => violation(UNCHECKED_RULE, path);
+    expect(UNCHECKED_RULE).toBe('semantic.unchecked');
+    for (const value of [5, 'x', true, null, { anything: 1 }, ['x', true], []]) expect(run({ bare: value }), JSON.stringify(value)).toEqual(unchecked('/bare'));
+    expect(run({ count: 'x' })).toEqual(unchecked('/count'));
+    expect(run({ count: 1.5 })).toEqual(unchecked('/count'));
+    expect(run({ count: null })).toEqual(unchecked('/count'));
+    expect(run({ flag: 0 })).toEqual(unchecked('/flag'));
+    expect(run({ either: 'x' })).toEqual(unchecked('/either'));
+    expect(run({ text: 5 })).toEqual(unchecked('/text'));
+    expect(run({ list: {} })).toEqual(unchecked('/list'));
+    expect(run({ list: [5] })).toEqual(unchecked('/list/0'));
+    expect(run({ nullable: 'x' })).toEqual(unchecked('/nullable'));
+    expect(run({ nullable: { x: 'fine', y: 1 } })).toEqual(unchecked('/nullable/y'));
+    expect(run({ unknown: 1 })).toEqual(unchecked('/unknown'));
+    expect(run({ list: [{ v: 'fine', w: 1 }] })).toEqual(unchecked('/list/0/w'));
+    expect(run({ fixed: 5 })).toEqual(unchecked('/fixed')); // a const-only node holds its const and nothing else
+    expect(run({ fixed: 'j' })).toEqual(unchecked('/fixed'));
+    expect(run({ choice: 3 })).toEqual(unchecked('/choice')); // not one of the enum
+    expect(run({ choice: '1' })).toEqual(unchecked('/choice'));
+    expect(run({ choice: 1 })).toEqual(ok);
+    expect(checker.check('a.json#/$defs/root', 'x' as never)).toEqual(unchecked(''));
+    expect(checker.check('a.json#/$defs/root', [] as never)).toEqual(unchecked(''));
+    expect(checker.check('a.json#/$defs/root', null as never)).toEqual(unchecked(''));
   });
 
   it('applies x-oc-max-bytes to a string unless the address has its own rule', () => {
@@ -644,19 +712,16 @@ describe('the walk on synthetic schemas (the engine, apart from the contract)', 
     expect(run({ one: { tag: 'b', v: 'ok' } })).toEqual(ok);
     expect(run({ one: { tag: 'c' } })).toEqual(ok);
     expect(run({ one: { tag: null } })).toEqual(ok);
-    expect(run({ one: { tag: 'a', extra: 'bad' } })).toEqual(ok); // fits no branch: not schema-valid, so nothing is checked
-    expect(run({ one: { v: 'bad' } })).toEqual(ok); // a missing required tag fits no branch
-    expect(run({ one: 'bad' })).toEqual(ok); // not an object
-    expect(run({ one: ['bad'] })).toEqual(ok);
-    expect(run({ one: null })).toEqual(ok);
-    expect(run({ one: { tag: 'zzz', v: 'bad' } })).toEqual(ok);
+    // a value that fits no branch is a value that cannot be checked, never an ok
+    for (const value of [{ tag: 'a', extra: 'bad' }, { v: 'bad' }, 'bad', ['bad'], null, { tag: 'zzz', v: 'bad' }]) expect(run({ one: value }), JSON.stringify(value)).toEqual(violation(UNCHECKED_RULE, '/one'));
   });
 
-  it('a branch without required, properties or items is read as empty, never as an error', () => {
+  it('a branch without required, properties or items is read as empty, and an array without items cannot be checked', () => {
     const sparse = new SemanticChecker({ 's.json': { $defs: { top: { oneOf: [{ type: 'object' }] }, list: { type: 'array' } } } }, new Map());
     expect(sparse.check('s.json#/$defs/top', {} as never)).toEqual(ok);
-    expect(sparse.check('s.json#/$defs/top', { x: 1 } as never)).toEqual(ok); // closed by absence of properties: no branch fits
-    expect(sparse.check('s.json#/$defs/list', [1] as never)).toEqual(ok);
+    expect(sparse.check('s.json#/$defs/top', { x: 1 } as never)).toEqual(violation(UNCHECKED_RULE, '')); // closed by absence of properties: no branch fits
+    expect(sparse.check('s.json#/$defs/list', [1] as never)).toEqual(violation(UNCHECKED_RULE, ''));
+    expect(sparse.check('s.json#/$defs/list', [] as never)).toEqual(violation(UNCHECKED_RULE, ''));
   });
 
   it('refuses a $ref it cannot follow, as a load error and not as an instance verdict', () => {
@@ -677,21 +742,25 @@ describe('the walk on synthetic schemas (the engine, apart from the contract)', 
   });
 });
 
-describe('the default table covers every position that the schema marks as a semantic rule', () => {
-  /** What the walk can reach: every address of every def of every dispatch target, and the arrays by the def of their items. */
+/**
+ * What a walk of the schema can reach from the dispatch targets: every address, with the semantic comment found at it (on a def, on a
+ * property at any depth, on a `$ref` node) and, for an array, the def of its items.
+ */
+function reach(files: Record<string, O>, roots: string[]): Map<string, { comment: string | null; items: string | null }> {
   const reached = new Map<string, { comment: string | null; items: string | null }>();
-  const files = SCHEMA_FILES as Record<string, O>;
   const resolveRef = (file: string, ref: string): { file: string; key: string; node: O } => {
     const [path, fragment] = ref.split('#') as [string, string];
     const target = path === '' ? file : path;
     const name = fragment.replace('/$defs/', '');
     return { file: target, key: `${target}#/$defs/${name}`, node: files[target]!['$defs'][name] };
   };
+  const semanticComment = (node: O): string | null => (typeof node['$comment'] === 'string' && /semantic/i.test(node['$comment']) ? node['$comment'] : null);
   const visited = new Set<string>();
   function walk(file: string, node: O, address: string): void {
     if (typeof node['$ref'] === 'string') {
       const target = resolveRef(file, node['$ref']);
-      reached.set(address, { comment: null, items: null });
+      // a node that is a $ref can carry its own comment too (it is the comment of the position, not of the def it points to)
+      reached.set(address, { comment: semanticComment(node), items: null });
       if (!visited.has(`${address}>${target.key}`)) {
         visited.add(`${address}>${target.key}`);
         walk(target.file, target.node, target.key);
@@ -699,18 +768,53 @@ describe('the default table covers every position that the schema marks as a sem
       return;
     }
     const entry = reached.get(address) ?? { comment: null, items: null };
-    if (typeof node['$comment'] === 'string' && /semantic/i.test(node['$comment'])) entry.comment = node['$comment'];
+    entry.comment = semanticComment(node) ?? entry.comment;
     if (node['type'] === 'array' && typeof node['items']?.['$ref'] === 'string') entry.items = resolveRef(file, node['items']['$ref']).key;
     reached.set(address, entry);
     for (const branch of node['oneOf'] ?? []) walk(file, branch, address);
     for (const [name, child] of Object.entries<O>(node['properties'] ?? {})) walk(file, child, `${address}/${name}`);
     if (node['items'] !== undefined) walk(file, node['items'], `${address}/*`);
   }
-  const roots = [...Object.values(index.dispatch.requests), ...Object.values(index.dispatch.responses), ...Object.values(index.dispatch.events), index.dispatch.errors];
   for (const ref of roots) {
     const target = resolveRef('', ref);
     walk(target.file, target.node, target.key);
   }
+  return reached;
+}
+
+describe('the audit of schema comments sees a comment at any depth', () => {
+  it('finds one on a def, on a nested property, on a $ref node, in a oneOf branch and in an array element', () => {
+    const synthetic: Record<string, O> = {
+      'a.json': {
+        $defs: {
+          root: {
+            type: 'object',
+            $comment: 'a semantic rule at the def',
+            properties: {
+              inner: { type: 'object', properties: { deep: { type: 'string', $comment: 'semantic, nested' } } },
+              viaRef: { $ref: '#/$defs/leaf', $comment: 'a semantic rule on the ref node' },
+              plain: { $ref: '#/$defs/leaf' },
+              list: { type: 'array', items: { type: 'string', $comment: 'semantic, in an element' } },
+              either: { oneOf: [{ type: 'string', $comment: 'semantic, in a branch' }] },
+              quiet: { type: 'string', $comment: 'a note without the word' }
+            }
+          },
+          leaf: { type: 'string' }
+        }
+      }
+    };
+    const reached = reach(synthetic, ['a.json#/$defs/root']);
+    const commented = [...reached.entries()].filter(([, e]) => e.comment !== null).map(([address]) => address).sort();
+    expect(commented).toEqual(
+      ['a.json#/$defs/root', 'a.json#/$defs/root/either', 'a.json#/$defs/root/inner/deep', 'a.json#/$defs/root/list/*', 'a.json#/$defs/root/viaRef'].sort()
+    );
+  });
+});
+
+describe('the default table covers every position that the schema marks as a semantic rule', () => {
+  const files = SCHEMA_FILES as Record<string, O>;
+  const roots = [...Object.values(index.dispatch.requests), ...Object.values(index.dispatch.responses), ...Object.values(index.dispatch.events), index.dispatch.errors];
+  const reached = reach(files, roots);
 
   /** Positions whose comment names a semantic rule that this layer does not enforce, each with the reason. */
   const NOT_ENFORCED: Record<string, string> = {
@@ -719,6 +823,8 @@ describe('the default table covers every position that the schema marks as a sem
     'common.schema.json#/$defs/cursor': 'cursor decoding belongs to the host codec (projection spike 4.2) and the stream cursor to the host',
     'common.schema.json#/$defs/frame_id': 'a duplicate in-flight id needs the client state, which validation never reads (2.4)'
   };
+  /** Positions with a semantic comment whose rule sits on another address, which this says. */
+  const COVERED_ELSEWHERE: Record<string, string> = {};
   const ACTION_DEFS = ['queries.schema.json#/$defs/action', 'queries.schema.json#/$defs/advisory_action', 'queries.schema.json#/$defs/code_review_action', 'queries.schema.json#/$defs/reject_action'];
 
   it('reaches every address that has a rule (none is dead)', () => {
@@ -726,12 +832,19 @@ describe('the default table covers every position that the schema marks as a sem
     expect(reached.size).toBeGreaterThan(1500);
   });
 
-  it('has a rule for each def whose schema comment names a semantic rule, or lists why it has none', () => {
-    const commented = [...reached.entries()].filter(([address, e]) => e.comment !== null && !address.includes('/', address.indexOf('#/$defs/') + 8)).map(([address]) => address);
+  it('has a rule for each position, at any depth, whose schema comment names a semantic rule, or lists why it has none', () => {
+    const commented = [...reached.entries()].filter(([, e]) => e.comment !== null).map(([address]) => address);
+    expect(commented.length).toBeGreaterThan(10);
     const defaults = new Set(['queries.schema.json#/$defs/action', 'queries.schema.json#/$defs/code_review_action']);
+    const unaccounted: string[] = [];
     for (const address of commented) {
       if (defaults.has(address)) continue; // the multiplicity rules sit on the arrays of these defs, below
-      expect(RULE_TABLE.has(address) || address in NOT_ENFORCED, `${address} names a semantic rule and has none`).toBe(true);
+      if (!(RULE_TABLE.has(address) || address in NOT_ENFORCED || address in COVERED_ELSEWHERE)) unaccounted.push(address);
+    }
+    expect(unaccounted, 'positions whose comment names a semantic rule and that have no rule, no exemption and no covering rule').toEqual([]);
+    for (const [address, covering] of Object.entries(COVERED_ELSEWHERE)) {
+      expect(reached.get(address)?.comment, `${address} no longer has a semantic comment: drop it from COVERED_ELSEWHERE`).not.toBeNull();
+      expect(RULE_TABLE.has(covering) || covering in NOT_ENFORCED, `${address} says ${covering} covers it, and nothing does`).toBe(true);
     }
     for (const address of Object.keys(NOT_ENFORCED)) expect(RULE_TABLE.has(address), `${address} is listed as not enforced but has a rule`).toBe(false);
     for (const address of Object.keys(NOT_ENFORCED)) expect(files[address.split('#')[0]!]!['$defs'][address.split('/$defs/')[1]!]['$comment'], address).toMatch(/semantic/i);
@@ -740,7 +853,7 @@ describe('the default table covers every position that the schema marks as a sem
 
   it('has the multiplicity rule on every array of actions', () => {
     const arrays = [...reached.entries()].filter(([, e]) => e.items !== null && ACTION_DEFS.includes(e.items)).map(([address]) => address);
-    expect(arrays.length).toBe(5);
+    expect(arrays).toHaveLength(5);
     for (const address of arrays) expect(RULE_TABLE.has(address), address).toBe(true);
   });
 
@@ -754,8 +867,10 @@ describe('the default table covers every position that the schema marks as a sem
     expect([...OWN_BYTE_RULE].sort()).toEqual(['common.schema.json#/$defs/inbox_resolve_note', 'common.schema.json#/$defs/start_task_brief', 'common.schema.json#/$defs/start_task_title']);
   });
 
-  it('keys the default checker by the committed files, and a frame that is not an object is not an error', () => {
-    expect(SEMANTIC.check(RES['query.workspace.tree']!, { data: 5 } as never)).toEqual(ok);
+  it('keys the default checker by the committed files, and a frame that was not schema-checked is not ok', () => {
+    expect(SEMANTIC.check(RES['query.workspace.tree']!, { ...reply({}), data: 5 } as never)).toEqual(violation(UNCHECKED_RULE, '/data'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, reply({ gate_kind: 'nothing' }) as never)).toEqual(violation(UNCHECKED_RULE, '/data'));
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, reply({ projects: [], stray: 1 }) as never)).toEqual(violation(UNCHECKED_RULE, '/data/stray'));
     expect(Object.keys(SCHEMA_FILES).sort()).toEqual(['commands.schema.json', 'common.schema.json', 'envelope.schema.json', 'events.schema.json', 'queries.schema.json', 'surface.schema.json']);
   });
 });
@@ -831,14 +946,14 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
       const listed = DEFAULT_IGNORABLE.some(([from, to]) => codePoint >= from && codePoint <= to);
       if (listed !== property.test(String.fromCodePoint(codePoint))) throw new Error(`U+${codePoint.toString(16)}: the table and the engine disagree`);
     }
-    expect(DEFAULT_IGNORABLE.length).toBe(17);
+    expect(DEFAULT_IGNORABLE).toHaveLength(17);
   }, 60_000);
-  const tables = JSON.parse(readFileSync(new URL('./unicode17-label-tables.json', import.meta.url), 'utf8')) as { unicode_version: string; admitted: number[]; mark: number[]; nfc_not_yes: number[]; ccc: number[] };
+  const tables = JSON.parse(readFileSync(new URL('./unicode17-label-tables.json', import.meta.url), 'utf8')) as { unicode_version: string; idna_label: number[]; mark: number[]; nfc_not_yes: number[]; ccc: number[]; format: number[]; digit_zero: number[] };
   const inTable = (table: number[], codePoint: number): boolean => inRangeTable(table, codePoint);
 
   it('reads committed Unicode 17.0 tables, never the runtime\'s own data: the module has no property escape and no call of normalize', () => {
     expect(tables.unicode_version).toBe(UNICODE_VERSION);
-    expect([LABEL_TABLES.admitted, LABEL_TABLES.mark, LABEL_TABLES.nfc_not_yes, LABEL_TABLES.ccc]).toEqual([tables.admitted, tables.mark, tables.nfc_not_yes, tables.ccc]);
+    expect([LABEL_TABLES.idna_label, LABEL_TABLES.mark, LABEL_TABLES.nfc_not_yes, LABEL_TABLES.ccc, LABEL_TABLES.format, LABEL_TABLES.digit_zero]).toEqual([tables.idna_label, tables.mark, tables.nfc_not_yes, tables.ccc, tables.format, tables.digit_zero]);
     const source = readFileSync(new URL('./semantic.ts', import.meta.url), 'utf8');
     expect(source.includes('\\p{')).toBe(false);
     expect(source.includes('.normalize(')).toBe(false);
@@ -854,7 +969,8 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
   });
 
   it('has well-formed tables, which the module also checks when it loads', () => {
-    for (const [name, stride] of [['admitted', 2], ['mark', 2], ['nfc_not_yes', 2], ['ccc', 3]] as const) expect(tableProblem(tables[name], stride), name).toBeNull();
+    for (const [name, stride] of [['idna_label', 2], ['mark', 2], ['nfc_not_yes', 2], ['ccc', 3], ['format', 2]] as const) expect(tableProblem(tables[name], stride), name).toBeNull();
+    expect(zeroListProblem(tables.digit_zero)).toBeNull();
     expect(assertLabelTables(tables)).toBe(tables);
     expect(new Set(tables.ccc.filter((_, i) => i % 3 === 2)).size).toBe(55);
     expect(tables.ccc.filter((_, i) => i % 3 === 2).every((v) => v >= 1 && v <= 254)).toBe(true);
@@ -885,6 +1001,17 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
     expect(() => assertLabelTables(bad)).toThrow(SemanticSchemaError);
     expect(() => assertLabelTables(bad)).toThrow(/nfc_not_yes/);
     expect(() => assertLabelTables({ ...tables, ccc: [1, 2] })).toThrow(/ccc/);
+    expect(() => assertLabelTables({ ...tables, idna_label: [3] })).toThrow(/idna_label/);
+    expect(() => assertLabelTables({ ...tables, format: [5, 4] })).toThrow(/format/);
+    expect(() => assertLabelTables({ ...tables, digit_zero: [0x30, 0x35] })).toThrow(/digit_zero/);
+    expect(zeroListProblem([])).toBeNull();
+    expect(zeroListProblem([0x30, 0x40])).toBeNull();
+    expect(zeroListProblem([0x30, 0x3a])).toBeNull();
+    expect(zeroListProblem([0x30, 0x39])).toMatch(/ten or more/);
+    expect(zeroListProblem([0x40, 0x30])).toMatch(/ten or more/);
+    expect(zeroListProblem([-1])).toMatch(/room for ten/);
+    expect(zeroListProblem([0x10fff7])).toMatch(/room for ten/);
+    expect(zeroListProblem([1.5])).toMatch(/room for ten/);
   });
 
   it('refuses to load with a malformed table: the module throws when it is imported over one', async () => {
@@ -902,13 +1029,12 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
 
   it('pins the bytes of the file, as the README says, so that a port reads the same tables', () => {
     const sha256 = createHash('sha256').update(readFileSync(new URL('./unicode17-label-tables.json', import.meta.url))).digest('hex');
-    expect(sha256).toBe('d906817d7aaa4c0bdacc1324907c6aaa040796f28d6e75a6ab6fb25cd23eff0b');
+    expect(sha256).toBe('8a2f6a935fbed366a90737a25eed674e87a2ed5716a9444072b01b04161692d3');
     expect(readFileSync(new URL('../fixtures/conformance/README.md', import.meta.url), 'utf8')).toContain(`\`${sha256}\``);
   });
 
   // Full-range test: walks all of U+0000 to U+10FFFF (or a large brute force), which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
-  it('are the engine\'s own over U+0000 to U+10FFFF: the categories, the mark test, and NFC_Quick_Check No or Maybe', () => {
-    const admitted = /^[\p{Ll}\p{Lm}\p{Lo}\p{Nd}\p{Mn}\p{Mc}]$/u;
+  it('are the engine\'s own over U+0000 to U+10FFFF: the mark test, and NFC_Quick_Check No or Maybe', () => {
     const mark = /^\p{M}$/u;
     const maybe = new Set<number>();
     const changes = new Set<number>();
@@ -937,7 +1063,6 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
     for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 1) {
       const text = String.fromCodePoint(codePoint);
       const notYes = changes.has(codePoint) || maybe.has(codePoint) || closed.has(codePoint);
-      if (inTable(tables.admitted, codePoint) !== admitted.test(text)) throw new Error(`U+${codePoint.toString(16)}: admitted disagrees with the engine`);
       if (inTable(tables.mark, codePoint) !== mark.test(text)) throw new Error(`U+${codePoint.toString(16)}: mark disagrees with the engine`);
       if (inTable(tables.nfc_not_yes, codePoint) !== notYes) throw new Error(`U+${codePoint.toString(16)}: nfc_not_yes disagrees with the engine`);
     }
@@ -1056,10 +1181,10 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
       for (const part of parts.slice(1)) later.add(part.codePointAt(0)!);
     }
     for (let letter = 0x61; letter <= 0x7a; letter += 1) first.add(letter);
-    const seconds = [...new Set([...later, ...composed])].filter((c) => inTable(tables.admitted, c));
+    const seconds = [...new Set([...later, ...composed])].filter((c) => inTable(tables.idna_label, c));
     let pairs = 0;
     for (const starter of first) {
-      if (!inTable(tables.admitted, starter)) continue;
+      if (!inTable(tables.idna_label, starter)) continue;
       for (const second of seconds) {
         pairs += 1;
         if (isNfcQuickYes([starter, second])) {
@@ -1075,12 +1200,12 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
   it('is sound against the engine: no string is quick-Yes unless NFC leaves it alone, with combining marks drawn often', () => {
     const marks: number[] = [];
     const starters: number[] = [];
-    for (let i = 0; i < tables.ccc.length; i += 3) for (let codePoint = tables.ccc[i]!; codePoint <= tables.ccc[i + 1]!; codePoint += 1) if (inTable(tables.admitted, codePoint)) marks.push(codePoint);
-    for (let codePoint = 0x61; codePoint <= 0x10ffff; codePoint += 7) if (inTable(tables.admitted, codePoint) && combiningClass(tables.ccc, codePoint) === 0) starters.push(codePoint);
+    for (let i = 0; i < tables.ccc.length; i += 3) for (let codePoint = tables.ccc[i]!; codePoint <= tables.ccc[i + 1]!; codePoint += 1) if (inTable(tables.idna_label, codePoint)) marks.push(codePoint);
+    for (let codePoint = 0x61; codePoint <= 0x10ffff; codePoint += 7) if (inTable(tables.idna_label, codePoint) && combiningClass(tables.ccc, codePoint) === 0) starters.push(codePoint);
     for (const codePoint of [0x65, 0x61, 0x6f, 0x3b1, 0x5d0, 0x915, 0x1100, 0xac00, 0xe9, 0xc5]) starters.push(codePoint);
     // the scripts that Unicode 16 added with composites (Tulu-Tigalari, Gurung Khema, Kirat Rai), drawn often for both positions
     for (const [from, to] of [[0x11380, 0x113ff], [0x16100, 0x1613f], [0x16d40, 0x16d7f]] as const) {
-      for (let codePoint = from; codePoint <= to; codePoint += 1) if (inTable(tables.admitted, codePoint)) for (let i = 0; i < 40; i += 1) (combiningClass(tables.ccc, codePoint) === 0 ? starters : marks).push(codePoint);
+      for (let codePoint = from; codePoint <= to; codePoint += 1) if (inTable(tables.idna_label, codePoint)) for (let i = 0; i < 40; i += 1) (combiningClass(tables.ccc, codePoint) === 0 ? starters : marks).push(codePoint);
     }
     let seed = 20261203;
     const next = (): number => {
@@ -1113,19 +1238,24 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
   it('is exact for text without marks: a string of table-free starters is quick-Yes and its own NFC form', () => {
     const pool: number[] = [];
     for (let codePoint = 0x61; codePoint <= 0x10ffff; codePoint += 1) {
-      if (inTable(tables.admitted, codePoint) && !inTable(tables.nfc_not_yes, codePoint)) pool.push(codePoint);
+      // a code point of nonzero combining class is a mark: strings of marks in any order are not this test's (the soundness test above draws them)
+      if (inTable(tables.idna_label, codePoint) && !inTable(tables.nfc_not_yes, codePoint) && combiningClass(tables.ccc, codePoint) === 0) pool.push(codePoint);
     }
     let seed = 20261202;
     const next = (): number => {
       seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
       return seed >>> 8;
     };
+    let checked = 0;
     for (let round = 0; round < 20000; round += 1) {
       const label = Array.from({ length: 1 + (next() % 5) }, () => pool[next() % pool.length]!);
       const text = String.fromCodePoint(...label);
       if (text.normalize('NFC') !== text) throw new Error(`${JSON.stringify(text)} is not in NFC`);
-      if (label.every((c) => combiningClass(tables.ccc, c) === 0) && !isNfcQuickYes(label)) throw new Error(`${JSON.stringify(text)} has no marks and is refused`);
+      if (!isNfcQuickYes(label)) throw new Error(`${JSON.stringify(text)} is in NFC, has no mark of nonzero class and is refused`);
+      checked += 1;
     }
+    expect(checked).toBe(20000);
+    expect(pool.length).toBeGreaterThan(100000);
   }, 60_000);
 
   it('searches a range table at its edges, between ranges and when empty', () => {
@@ -1150,13 +1280,13 @@ describe('the HostUrl host: the A-label rule (decode, re-encode, category, NFC) 
 });
 
 describe('error: the field gives only its own reasons, and only a start reply carries START_INPUTS_INVALID', () => {
-  const err = (field: string, reason: string): O => ({ kind: 'response', ok: false, error: { code: 'START_INPUTS_INVALID', field, reason } });
+  const err = (field: string, reason: string): O => failure({ code: 'START_INPUTS_INVALID', field, reason });
   it('accepts every pair of the table and refuses every other pair', () => {
     const reasons = ['forbidden_char', 'blank', 'too_long', 'pattern'];
     for (const field of START_FIELDS) {
       for (const reason of reasons) {
         const allowed = REASONS_OF_FIELD[field].includes(reason as never);
-        expect(checkSemantic(ERR, err(field, reason) as never, START), `${field} ${reason}`).toEqual(allowed ? ok : violation(RULE.errorFields, '/error/reason'));
+        expect(checkSemanticAfterSchema(ERR, err(field, reason) as never, START), `${field} ${reason}`).toEqual(allowed ? ok : violation(RULE.errorFields, '/error/reason'));
       }
     }
     expect(REASONS_OF_FIELD.task_title).toEqual(['forbidden_char', 'blank', 'too_long']);
@@ -1164,20 +1294,20 @@ describe('error: the field gives only its own reasons, and only a start reply ca
   });
   it('runs on the op that the caller names: only command.workflow.start may carry the code', () => {
     const f = err('task_title', 'blank') as never;
-    expect(checkSemantic(ERR, f, 'command.workflow.start')).toEqual(ok);
-    expect(checkSemantic(ERR, f, 'command.approval.decide')).toEqual(violation(RULE.errorOp, '/error/code'));
-    expect(checkSemantic(ERR, f, 'query.workspace.tree')).toEqual(violation(RULE.errorOp, '/error/code'));
-    expect(checkSemantic(ERR, { kind: 'response', ok: false, error: { code: 'FRAME_INVALID' } } as never, 'command.approval.decide')).toEqual(ok);
-    expect(checkSemantic(ERR, err('task_title', 'pattern') as never, 'command.approval.decide')).toEqual(violation(RULE.errorFields, '/error/reason'));
+    expect(checkSemanticAfterSchema(ERR, f, 'command.workflow.start')).toEqual(ok);
+    expect(checkSemanticAfterSchema(ERR, f, 'command.approval.decide')).toEqual(violation(RULE.errorOp, '/error/code'));
+    expect(checkSemanticAfterSchema(ERR, f, 'query.workspace.tree')).toEqual(violation(RULE.errorOp, '/error/code'));
+    expect(checkSemanticAfterSchema(ERR, failure({ code: 'FRAME_INVALID' }) as never, 'command.approval.decide')).toEqual(ok);
+    expect(checkSemanticAfterSchema(ERR, err('task_title', 'pattern') as never, 'command.approval.decide')).toEqual(violation(RULE.errorFields, '/error/reason'));
     // the op of one call is not kept for the next
-    expect(() => checkSemantic(ERR, f)).toThrow(SemanticSchemaError);
+    expect(() => checkSemanticAfterSchema(ERR, f)).toThrow(SemanticSchemaError);
   });
   it('refuses to check an error reply without the op of its request, however the reply looks, and checks every other frame without one', () => {
     for (const error of [{ code: 'FRAME_INVALID' }, { code: 'START_INPUTS_INVALID', field: 'task_title', reason: 'blank' }, { code: 'START_INPUTS_INVALID' }]) {
-      expect(() => checkSemantic(ERR, { kind: 'response', ok: false, error } as never), JSON.stringify(error)).toThrow(/pass `op`/);
-      expect(() => checkSemantic(ERR, { kind: 'response', ok: false, error } as never, undefined), JSON.stringify(error)).toThrow(SemanticSchemaError);
+      expect(() => checkSemanticAfterSchema(ERR, failure(error) as never), JSON.stringify(error)).toThrow(/pass `op`/);
+      expect(() => checkSemanticAfterSchema(ERR, failure(error) as never, undefined), JSON.stringify(error)).toThrow(SemanticSchemaError);
     }
-    expect(checkSemantic(RES['query.workspace.tree']!, tree() as never)).toEqual(ok);
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, tree() as never)).toEqual(ok);
   });
 });
 
@@ -1195,7 +1325,7 @@ describe('well-known action ids belong to their own kind', () => {
   it('through the walk, on a decision gate', () => {
     const d = decision();
     d['data'].actions[0].action_id = 'approve';
-    expect(checkSemantic(RES['query.inbox.get']!, d as never)).toEqual(violation(RULE.actionsWellKnownId, '/data/actions'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, d as never)).toEqual(violation(RULE.actionsWellKnownId, '/data/actions'));
   });
 });
 
@@ -1204,9 +1334,9 @@ describe('order and edge cases that a mutant could slip through', () => {
     const g = gate();
     g['data'].expected_commit_sha = 'a'.repeat(41); // a child: the GitOid rule
     g['data'].evidence_artifact.content_too_large = true; // the def: the evidence rule (size 40960 and 3 pages are not too large)
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.evidenceTooLarge, '/data/evidence_artifact/content_too_large'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.evidenceTooLarge, '/data/evidence_artifact/content_too_large'));
     g['data'].evidence_artifact.content_too_large = false;
-    expect(checkSemantic(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.gitOid, '/data/expected_commit_sha'));
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, g as never)).toEqual(violation(RULE.gitOid, '/data/expected_commit_sha'));
   });
   it('blank is decided before the byte cap: 67 ideographic spaces are 201 bytes and blank', () => {
     const title = '\u3000'.repeat(67);
@@ -1215,11 +1345,349 @@ describe('order and edge cases that a mutant could slip through', () => {
     expect(checkStartInput('task_title', `${title}x`)).toBe('too_long');
   });
   it('the note is sanitised as one line: LF and TAB count three bytes each', () => {
-    const note = (text: string): O => ({ params: { action_id: 'approve', note: text } });
+    const note = (text: string): O => resolve({ action_id: 'approve', note: text });
     for (const ch of ['\n', '\t']) {
-      expect(checkSemantic(REQ['command.inbox.resolve']!, note(ch.repeat(682)) as never), JSON.stringify(ch)).toEqual(ok);
-      expect(checkSemantic(REQ['command.inbox.resolve']!, note(ch.repeat(683)) as never), JSON.stringify(ch)).toEqual(violation(RULE.noteBytes, '/params/note'));
+      expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note(ch.repeat(682)) as never), JSON.stringify(ch)).toEqual(ok);
+      expect(checkSemanticAfterSchema(REQ['command.inbox.resolve']!, note(ch.repeat(683)) as never), JSON.stringify(ch)).toEqual(violation(RULE.noteBytes, '/params/note'));
     }
+  });
+});
+
+describe('the A-label rule admits only what IDNA2008 allows (RFC 5892 PVALID, Unicode 17.0), and the tables that say so', () => {
+  const tables = LABEL_TABLES;
+  const inTable = inRangeTable;
+  const host = (label: string): boolean => isHostUrl(`https://${label}.example/`);
+  const a = (...codePoints: number[]): string => `xn--${encodePunycode(codePoints)}`;
+  it('refuses the compatibility characters that the category test let through, each decoded by Python to the code points named', () => {
+    const refused: [string, number[], string][] = [
+      ['xn--pple-zg0y', [0xff41, 0x70, 0x70, 0x6c, 0x65], 'fullwidth a, then pple'],
+      ['xn--ecure-zib', [0x17f, 0x65, 0x63, 0x75, 0x72, 0x65], 'long s'],
+      [a(0xb5, 0x61), [0xb5, 0x61], 'the micro sign'],
+      [a(0xfb01, 0x61), [0xfb01, 0x61], 'the fi ligature'],
+      ['xn--gz1hiaupa', [0x1d41a, 0x1d429, 0x1d429, 0x1d425, 0x1d41e], 'mathematical bold small letters'],
+      [a(0x2b0, 0x61), [0x2b0, 0x61], 'a modifier letter h'],
+      [a(0xff76, 0xff85), [0xff76, 0xff85], 'halfwidth katakana'],
+      [a(0x61, 0x31, 0x661), [0x61, 0x31, 0x661], 'an Arabic-Indic digit beside an ASCII digit'],
+      [a(0x661, 0x6f1), [0x661, 0x6f1], 'an Arabic-Indic digit beside an extended Arabic-Indic digit'],
+      [a(0x1100, 0x61), [0x1100, 0x61], 'an old Hangul choseong jamo'],
+      [a(0x20d0, 0x61), [0x20d0, 0x61], 'a combining mark for symbols (an ignorable block)'],
+      [a(0x7fa, 0x61), [0x7fa, 0x61], 'NKO lajanyalan (an RFC 5892 disallowed exception)'],
+      [a(0x302e, 0x61), [0x302e, 0x61], 'a Hangul single dot tone mark (an RFC 5892 disallowed exception)']
+    ];
+    for (const [label, cps, why] of refused) {
+      expect(decodePunycode(label.slice(4)), why).toEqual(cps);
+      expect(host(label), why).toBe(false);
+    }
+  });
+  it('still admits what IDNA2008 allows: sharp s and final sigma (the RFC exceptions), a label of digits of one script, and ordinary letters', () => {
+    for (const cps of [[0x73, 0x74, 0x72, 0x61, 0xdf, 0x65], [0x3c3, 0x3c2], [0x661, 0x662, 0x61], [0x31, 0x32, 0x61, 0xfc], [0x6f1, 0x6f2, 0x628], [0xe9, 0x31]]) {
+      expect(host(a(...cps)), cps.map((c) => c.toString(16)).join(' ')).toBe(true);
+    }
+  });
+  it('finds the block of a decimal digit, and none for any other code point', () => {
+    const zeros = tables.digit_zero;
+    expect(zeros).toHaveLength(77);
+    expect(digitBlock(zeros, 0x30)).toBe(0x30);
+    expect(digitBlock(zeros, 0x39)).toBe(0x30);
+    expect(digitBlock(zeros, 0x3a)).toBe(-1);
+    expect(digitBlock(zeros, 0x2f)).toBe(-1);
+    expect(digitBlock(zeros, 0x660)).toBe(0x660);
+    expect(digitBlock(zeros, 0x669)).toBe(0x660);
+    expect(digitBlock(zeros, 0x6f5)).toBe(0x6f0);
+    expect(digitBlock(zeros, 0x1d7ff)).toBe(0x1d7f6);
+    expect(digitBlock(zeros, 0x10ffff)).toBe(-1);
+    expect(digitBlock(zeros, 0)).toBe(-1);
+    expect(digitBlock([], 0x30)).toBe(-1);
+  });
+  // Full-range test: it walks all of U+0000 to U+10FFFF against the engine, which takes seconds, so it gets a timeout that a slower CI runner cannot hit.
+  it('has an idna_label table that the engine cannot contradict (every member is stable, assigned and of a letter or digit category, or an RFC exception), and format and digit_zero tables that it agrees with', () => {
+    const exceptionsF = new Set([0xdf, 0x3c2, 0x6fd, 0x6fe, 0xf0b, 0x3007]);
+    const letterDigit = /^[\p{Ll}\p{Lu}\p{Lo}\p{Nd}\p{Lm}\p{Mn}\p{Mc}]$/u;
+    const ignorable = /^[\p{Default_Ignorable_Code_Point}\p{White_Space}\p{Noncharacter_Code_Point}]$/u;
+    const unassigned = /^\p{Cn}$/u;
+    const disallowed = new Set([0x640, 0x7fa, 0x302e, 0x302f, 0x3031, 0x3032, 0x3033, 0x3034, 0x3035, 0x303b, 0x200c, 0x200d, 0xb7, 0x375, 0x5f3, 0x5f4, 0x30fb]);
+    const inRanges = (codePoint: number, ranges: readonly (readonly [number, number])[]): boolean => ranges.some(([from, to]) => codePoint >= from && codePoint <= to);
+    const blocks = [[0x20d0, 0x20ff], [0x1d100, 0x1d1ff], [0x1d200, 0x1d24f]] as const;
+    const oldHangul = [[0x1100, 0x115f], [0xa960, 0xa97c], [0x1160, 0x11a7], [0xd7b0, 0xd7c6], [0x11a8, 0x11ff], [0xd7cb, 0xd7fb]] as const;
+    const format = /^[\p{Cf}\p{Zl}\p{Zp}]$/u;
+    const decimal = /^\p{Nd}$/u;
+    let members = 0;
+    for (let codePoint = 0; codePoint <= 0x10ffff; codePoint += 1) {
+      const text = String.fromCodePoint(codePoint);
+      if (inTable(tables.idna_label, codePoint)) {
+        members += 1;
+        const contexto = (codePoint >= 0x660 && codePoint <= 0x669) || (codePoint >= 0x6f0 && codePoint <= 0x6f9);
+        const why = `U+${codePoint.toString(16)} is in idna_label`;
+        if (unassigned.test(text) || disallowed.has(codePoint) || ignorable.test(text) || inRanges(codePoint, blocks) || inRanges(codePoint, oldHangul)) throw new Error(`${why} and is unassigned, disallowed, ignorable, in an ignorable block or an old Hangul jamo`);
+        if (!letterDigit.test(text) && !exceptionsF.has(codePoint) && codePoint !== 0x2d) throw new Error(`${why} and is of no letter or digit category`);
+        // stable under NFKC; and under lower-casing, except for the Cherokee capitals, which Unicode's case folding keeps (it folds the small letters to them)
+        const cherokee = codePoint >= 0x13a0 && codePoint <= 0x13f5;
+        if (text.normalize('NFKC') !== text || (!cherokee && !contexto && text.toLowerCase() !== text)) throw new Error(`${why} and is unstable`);
+      }
+      if (inTable(tables.format, codePoint) !== format.test(text)) throw new Error(`U+${codePoint.toString(16)}: format disagrees with the engine`);
+      if ((digitBlock(tables.digit_zero, codePoint) >= 0) !== decimal.test(text)) throw new Error(`U+${codePoint.toString(16)}: digit blocks disagree with the engine`);
+    }
+    expect(members).toBe(143228);
+    const members_ = (list: number[]): void => list.forEach((codePoint) => expect(inTable(tables.idna_label, codePoint), `U+${codePoint.toString(16)} is in`).toBe(true));
+    const absent = (list: number[]): void => list.forEach((codePoint) => expect(inTable(tables.idna_label, codePoint), `U+${codePoint.toString(16)} is out`).toBe(false));
+    members_([0x2d, 0x30, 0x39, 0x61, 0x7a, 0xdf, 0x3c2, 0xfc, 0xe9, 0x430, 0x4e00, 0xac00, 0x661, 0x6f1, 0x6fd, 0x6fe, 0xf0b, 0x3007, 0x13a0, 0x13f5]);
+    absent([0x41, 0x5a, 0x640, 0x7fa, 0x302e, 0x3031, 0x200c, 0x200d, 0xb7, 0x30fb, 0xff41, 0x17f, 0xb5, 0xfb01, 0x1d41a, 0x2b0, 0xff76, 0x1100, 0x20d0, 0x1d167, 0x34f, 0xfe0f, 0xe0100, 0x13f8, 0xab70]);
+    for (let codePoint = 0x13a0; codePoint <= 0x13f5; codePoint += 1) expect(inTable(tables.idna_label, codePoint), `Cherokee capital U+${codePoint.toString(16)}`).toBe(true);
+    for (const zero of tables.digit_zero) for (let k = 0; k < 10; k += 1) if (!decimal.test(String.fromCodePoint(zero + k))) throw new Error(`block of U+${zero.toString(16)} holds a code point that is no Nd`);
+  }, 60_000);
+});
+
+describe('Punycode at the edges (the exported helpers)', () => {
+  // Reproductions of the review: both once gave a wrong answer. The first has a delta of 2^31 or more, which `>> 1` read as negative.
+  it('encodes and decodes a delta above 2^31 as Python does (the adapt step halves with Math.floor, not a 32-bit shift)', () => {
+    const codePoints = [...Array.from({ length: 2000 }, () => 0x61), 0x80, 0x10fffe, 0x10ffff];
+    const fromPython = `${'a'.repeat(2000)}-fwb87030314tiwba`; // Python 3.15: ''.join(map(chr, codePoints)).encode('punycode')
+    expect(encodePunycode(codePoints)).toBe(fromPython);
+    expect(decodePunycode(fromPython)).toEqual(codePoints);
+    // the shift of a delta of 2^31 or more is negative (this is what the old code did to the bias); the floor is not
+    expect(2 ** 31 >> 1).toBe(-(2 ** 30));
+    expect(Math.floor(2 ** 31 / 2)).toBe(2 ** 30);
+  });
+  it('stops at a value above 2^32 the moment it is added, even on the digit that ends the number', () => {
+    // 'bb000000z': digits 1, 1, then 26 six times, then 25: the last digit ends the number with i near 3.5e10. Python, with no bound, decodes it
+    // to a valid code point; this contract bounds the value (README), so it is null, not a code point from a number that the limit passed over.
+    const text = `${'a'.repeat(35000)}-bb000000z`;
+    expect(decodePunycode(text)).toBeNull();
+    expect(decodePunycode(`${'a'.repeat(10)}-bb000000z`)).toBeNull();
+    expect(decodePunycode('ls8h')).toEqual([0x1f4a9]); // an ordinary label is far below the bound
+  });
+  it('refuses input that is not ASCII, a surrogate pair included, before it reads a digit (the RFC: a basic code point is ASCII)', () => {
+    // the last two would decode (to U+0080 after a non-ASCII basic part) if the ASCII check were not there
+    for (const text of ['\u{1f332}', 'a\u{1f332}-b', 'ab-\u{1f332}', '\ud800', 'a-\u00e9', '\u{1f332}-a', '\u00e9-a']) expect(decodePunycode(text), JSON.stringify(text)).toBeNull();
+    expect(decodePunycode('a-ba')).toEqual([0x61, 0x80]);
+  });
+  it('reads every code point of a label by code point: a pair is one code point above U+FFFF, in the encoder and the label tests', () => {
+    expect(encodePunycode([0x1f332])).toBe('vh8h');
+    expect(decodePunycode(encodePunycode([0x1f332, 0x61]))).toEqual([0x1f332, 0x61]);
+    for (const text of ['a\u{1f332}', '\u{1f332}a', 'a\u{1f332}b', '\ud83c', '\udf32a']) {
+      expect(isAddr(text), JSON.stringify(text)).toBe(false);
+      expect(isThreadId(text), JSON.stringify(text)).toBe(false);
+      expect(isOperatorIdent('instance_name', text), JSON.stringify(text)).toBe(false);
+      expect(isOperatorIdent('repo_id', text), JSON.stringify(text)).toBe(false);
+      expect(isGitOid(text.padEnd(40, 'a')), JSON.stringify(text)).toBe(false);
+      expect(checkStartInput('base_commit_sha', text.padEnd(40, 'a')), JSON.stringify(text)).toMatch(/^(pattern|forbidden_char)$/); // a lone surrogate is in the sanitise set
+      expect(isHostUrl(`https://${text}.example/`), JSON.stringify(text)).toBe(false);
+      expect(isHostUrl(`https://a.example/${text}`), JSON.stringify(text)).toBe(false);
+      expect(isHostUrl(`https://a.example:1${text}/`), JSON.stringify(text)).toBe(false);
+    }
+  });
+  it('reads a percent escape without running past the text, and an astral code point beside it as no hex digit', () => {
+    expect(escapedByte('%41', 0)).toBe(0x41);
+    expect(escapedByte('a%41', 1)).toBe(0x41);
+    expect(escapedByte('%41', 1)).toBe(-1);
+    expect(escapedByte('%4', 0)).toBe(-1);
+    expect(escapedByte('%', 0)).toBe(-1);
+    expect(escapedByte('', 0)).toBe(-1);
+    expect(escapedByte('%41', 3)).toBe(-1);
+    expect(escapedByte('%4G', 0)).toBe(-1);
+    expect(escapedByte('%a1', 0)).toBe(-1);
+    expect(escapedByte('%\u{1f332}1', 0)).toBe(-1);
+    expect(escapedByte('%1\u{1f332}', 0)).toBe(-1);
+    expect(escapedByte('%\u{1f332}\u{1f332}', 0)).toBe(-1);
+    expect(isEncodedPart('a%C3%A9', false)).toBe(true);
+    for (const text of ['\u{1f332}', 'a\u{1f332}', '%\u{1f332}', '%C3%\u{1f332}', '%E2%80%AE', '%C3']) expect(isEncodedPart(text, true), JSON.stringify(text)).toBe(false);
+  });
+});
+
+describe('an A-label may not hold -- at its third and fourth positions (RFC 5891 4.2.3.1)', () => {
+  it('refuses the decoded label, not only the spelling: xn--ab---epa is "ab--" + e-acute', () => {
+    expect(decodePunycode('ab---epa')).toEqual([0x61, 0x62, 0x2d, 0x2d, 0xe9]);
+    expect(decodePunycode('xn---epa')).toEqual([0x78, 0x6e, 0x2d, 0x2d, 0xe9]);
+    expect(isHostUrl('https://xn--ab---epa.example/')).toBe(false);
+    expect(isHostUrl('https://xn--xn---epa.example/')).toBe(false);
+    // the same labels with one hyphen, or the pair elsewhere, are fine
+    expect(isHostUrl(`https://xn--${encodePunycode([0x61, 0x62, 0x2d, 0xe9])}.example/`)).toBe(true);
+    expect(isHostUrl(`https://xn--${encodePunycode([0x61, 0x2d, 0x2d, 0xe9])}.example/`)).toBe(true); // -- at positions 2 and 3
+    expect(isHostUrl(`https://xn--${encodePunycode([0x61, 0x62, 0x63, 0x2d, 0x2d, 0xe9])}.example/`)).toBe(true); // -- at positions 4 and 5
+  });
+});
+
+describe('errorRule on a field it does not know', () => {
+  const errorRule = RULE_TABLE.get('envelope.schema.json#/$defs/error')!;
+  const at = { path: '/error', prop: 'error', op: START };
+  it('answers a violation, never a crash, for a field that is no own property of the table: toString, __proto__, constructor and the rest', () => {
+    // called on the rule itself: the shape pass of the walk refuses a field outside the closed enum before the rule runs (below)
+    for (const field of ['toString', '__proto__', 'constructor', 'hasOwnProperty', 'valueOf', 'task_notes', '', 'TASK_TITLE', 5, null, true, ['task_title'], { task_title: 1 }]) {
+      expect(errorRule({ code: 'START_INPUTS_INVALID', field, reason: 'blank' } as never, at), JSON.stringify(field)).toEqual({ rule: RULE.errorFields, path: '/error/field', code: 'FRAME_INVALID' });
+    }
+    expect(errorRule({ code: 'START_INPUTS_INVALID', field: 'task_title', reason: 'blank' }, at)).toBeNull();
+    expect(errorRule({ code: 'START_INPUTS_INVALID', field: '__proto__', reason: 'blank' }, at)).toEqual({ rule: RULE.errorFields, path: '/error/field', code: 'FRAME_INVALID' });
+  });
+  it('is never reached by a field outside the enum: the walk answers semantic.unchecked first', () => {
+    const named = (field: unknown): never => failure({ code: 'START_INPUTS_INVALID', field, reason: 'blank' }) as never;
+    for (const field of ['toString', '__proto__', 'constructor', 'task_notes', 5, null]) {
+      expect(checkSemanticAfterSchema(ERR, named(field), START), JSON.stringify(field)).toEqual(violation(UNCHECKED_RULE, '/error/field'));
+    }
+    expect(checkSemanticAfterSchema(ERR, named('task_title'), START)).toEqual(ok);
+  });
+});
+
+describe('the walk is fail-closed for shape: required properties, enum and const, before any rule runs', () => {
+  const unchecked = (path: string): O => violation(UNCHECKED_RULE, path);
+  const noSchema = (): boolean => true; // a schema step that checks nothing: the walk must still not call these frames ok
+  it('does not call ok an error reply without its error, an error code that is no code, or an empty frame', () => {
+    const noError = { ...failure({}) };
+    delete noError['error'];
+    const wrongCode = failure({ code: 'NOT_A_CODE' });
+    for (const [what, frameValue, ref, expected] of [
+      ['an error reply without `error`', noError, ERR, unchecked('/error')],
+      ['an error code that is no code', wrongCode, ERR, unchecked('/error/code')],
+      ['an error reply without `code`', failure({}), ERR, unchecked('/error/code')],
+      ['{} as query.workspace.tree', {}, RES['query.workspace.tree']!, unchecked('/kind')],
+      ['a response without data', (({ data, ...rest }) => rest)(reply({}) as O), RES['query.workspace.tree']!, unchecked('/data')]
+    ] as [string, O, string, O][]) {
+      expect(checkSemanticAfterSchema(ref, frameValue as never, START), what).toEqual(expected);
+      expect(validateFrame(frameValue as never, ref, START, noSchema), `${what}, through validateFrame with a schema step that says yes`).toEqual(expected);
+    }
+  });
+  it('checks a const and an enum of a leaf, and the closed tags: a wrong contract, a wrong kind, a code outside the table', () => {
+    const wrongContract = { ...failure({ code: 'FRAME_INVALID' }), contract: 'oc.dashboard@2' };
+    expect(checkSemanticAfterSchema(ERR, wrongContract as never, START)).toEqual(unchecked('/contract'));
+    expect(checkSemanticAfterSchema(ERR, { ...failure({ code: 'FRAME_INVALID' }), ok: true } as never, START)).toEqual(unchecked('/ok'));
+    expect(checkSemanticAfterSchema(ERR, { ...failure({ code: 'FRAME_INVALID' }), kind: 'request' } as never, START)).toEqual(unchecked('/kind'));
+    const t = tree();
+    t['data'].projects[0].sandboxes[0].status = 'on_fire';
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(unchecked('/data/projects/0/sandboxes/0/status'));
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, tree() as never)).toEqual(ok);
+  });
+  it('answers semantic.unchecked, never a crash, where a rule would have read a property that is missing', () => {
+    // the rule of workflow_start_data reads `invalidates`; without the shape pass it would throw on this frame
+    const noInvalidates = reply({ request_id: 'apr-1', workflow_plan_digest: '0'.repeat(64) });
+    expect(checkSemanticAfterSchema(RES['command.workflow.start']!, noInvalidates as never)).toEqual(unchecked('/data/invalidates'));
+    const noActions = gate();
+    delete noActions['data'].actions;
+    expect(checkSemanticAfterSchema(RES['query.inbox.get']!, noActions as never)).toEqual(unchecked('/data')); // no leaf of the union fits a gate without actions
+  });
+  it('reports a shape problem before a rule violation, even when the rule violation comes first in the frame', () => {
+    const t = tree();
+    t['data'].projects[0].sandboxes[0].addr = 'Bad Name'; // a rule violation
+    t['data'].projects[1].sandboxes[0].status = 'on_fire'; // a shape problem, later in the frame
+    expect(checkSemanticAfterSchema(RES['query.workspace.tree']!, t as never)).toEqual(unchecked('/data/projects/1/sandboxes/0/status'));
+  });
+  it('checks the required list of a plain object and the enum of a node that has no type', () => {
+    const files: SchemaFiles = { 'r.json': { $defs: { top: { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required: ['a', 'b'] }, bare: { enum: ['x', 'y'] } } } };
+    const checker = new SemanticChecker(files, new Map());
+    expect(checker.check('r.json#/$defs/top', { a: 'x', b: 'y' } as never)).toEqual(ok);
+    expect(checker.check('r.json#/$defs/top', { a: 'x' } as never)).toEqual(unchecked('/b'));
+    expect(checker.check('r.json#/$defs/top', {} as never)).toEqual(unchecked('/a'));
+    expect(checker.check('r.json#/$defs/bare', 'x' as never)).toEqual(ok);
+    expect(checker.check('r.json#/$defs/bare', 'z' as never)).toEqual(unchecked(''));
+    expect(checker.check('r.json#/$defs/bare', ['x'] as never)).toEqual(unchecked(''));
+  });
+});
+
+describe('what is PVALID is admitted: the Cherokee capitals, the Tibetan tsheg, U+3007, U+06FD and U+06FE', () => {
+  const host = (...codePoints: number[]): boolean => isHostUrl(`https://xn--${encodePunycode(codePoints)}.example/`);
+  it('admits each of them, in a label as a host gives it', () => {
+    expect(isHostUrl('https://xn--58dcd.example/')).toBe(true); // three Cherokee capitals
+    expect(decodePunycode('58dcd')).toEqual([0x13a0, 0x13a1, 0x13a2]);
+    expect(isHostUrl('https://xn--nbd9he.example/')).toBe(true); // Tibetan KA, tsheg, KHA
+    expect(decodePunycode('nbd9he')).toEqual([0xf40, 0xf0b, 0xf41]);
+    expect(isHostUrl('https://xn--w6j351g.example/')).toBe(true); // ideographic number zero and one
+    expect(decodePunycode('w6j351g')).toEqual([0x3007, 0x4e00]);
+    expect(host(0x6fd, 0x61)).toBe(true);
+    expect(host(0x6fe, 0x61)).toBe(true);
+    expect(host(0x13a0, 0x13f5)).toBe(true);
+    expect(host(0x61, 0xf0b, 0x62)).toBe(true);
+  });
+  it('still refuses what the RFC refuses beside them: the small Cherokee letters (they fold to capitals), the disallowed exceptions, contextual code points', () => {
+    for (const codePoint of [0x13f8, 0xab70, 0x640, 0x7fa, 0x302e, 0x3031, 0x303b, 0x200c, 0x200d, 0xb7, 0x375, 0x5f3, 0x30fb, 0xff41, 0xb5]) {
+      expect(host(codePoint, 0x61), `U+${codePoint.toString(16)}`).toBe(false);
+    }
+    expect(host(0x661, 0x6f1)).toBe(false); // two digit scripts
+    expect(host(0x661, 0x662)).toBe(true);
+  });
+});
+
+describe('a percent-escape that decodes to a blank is refused (the 2.2 blank list and the Braille blank)', () => {
+  it('refuses every blank code point above U+007F, and keeps the escaped space', () => {
+    const blanks = ['%C2%A0', '%E1%9A%80', '%E2%80%80', '%E2%80%8A', '%E2%80%AF', '%E2%81%9F', '%E3%80%80', '%E2%A0%80'];
+    for (const escaped of blanks) {
+      expect(isEncodedPart(`a${escaped}b`, false), escaped).toBe(false);
+      expect(isHostUrl(`https://example.invalid/a${escaped}b`), escaped).toBe(false);
+      expect(isHostUrl(`https://example.invalid/?a=${escaped}`), escaped).toBe(false);
+    }
+    expect(isEncodedPart('a%20b', false)).toBe(true); // a space is escaped as %20, which is needed, and below 0x80
+    expect(isEncodedPart('a%C3%A9b', false)).toBe(true);
+  });
+});
+
+describe('validateFrame: the entry point (the schema step, then the rules)', () => {
+  it('runs the caller\'s schema step first, with the ref and the frame, and the rules after it', () => {
+    const calls: [string, unknown][] = [];
+    const accept = (ref: string, frame: unknown): boolean => {
+      calls.push([ref, frame]);
+      return true;
+    };
+    const good = tree();
+    expect(validateFrame(good as never, RES['query.workspace.tree']!, undefined, accept as never)).toEqual(ok);
+    expect(calls).toEqual([[RES['query.workspace.tree'], good]]);
+    const broken = tree();
+    broken['data'].projects[0].sandboxes[0].addr = 'Bad Name';
+    expect(validateFrame(broken as never, RES['query.workspace.tree']!, undefined, accept as never)).toEqual(violation(RULE.addr, '/data/projects/0/sandboxes/0/addr'));
+  });
+  it('stops at a schema failure, with the rule `schema`: the rules are not run on a frame that the schema refused', () => {
+    const broken = tree();
+    broken['data'].projects[0].sandboxes[0].addr = 'Bad Name'; // the addr rule would fire on it
+    expect(validateFrame(broken as never, RES['query.workspace.tree']!, undefined, () => false)).toEqual({ ok: false, rule: 'schema', path: '', code: 'FRAME_INVALID' });
+  });
+  it('gives an error reply its op, and refuses a reply without one', () => {
+    const answer = failure({ code: 'FRAME_INVALID' }) as never;
+    expect(validateFrame(answer, ERR, 'command.workflow.start', () => true)).toEqual(ok);
+    expect(() => validateFrame(answer, ERR, undefined, () => true)).toThrow(SemanticSchemaError);
+    expect(validateFrame(answer, ERR, undefined, () => false)).toEqual({ ok: false, rule: 'schema', path: '', code: 'FRAME_INVALID' });
+  });
+  it('is not fooled by a schema step that says yes to a frame that the walk cannot follow: that is `semantic.unchecked`, never ok', () => {
+    expect(validateFrame({ ...reply({}), data: 5 } as never, RES['query.workspace.tree']!, undefined, () => true)).toEqual(violation(UNCHECKED_RULE, '/data'));
+  });
+});
+
+describe('the schema files use only the keywords that the walk follows (so a keyword added later cannot hide a ruled def)', () => {
+  /** What a node may hold: the keywords of the portable subset (2.2). A sub-schema is reached only through `$ref`, `oneOf`, `items` and `properties`. */
+  const LEAF = new Set(['type', 'enum', 'const', 'minimum', 'maximum', 'minLength', 'maxLength', 'minItems', 'maxItems', 'pattern', 'required', 'additionalProperties', '$comment', 'title', 'description']);
+  const FOLLOWED = new Set(['$ref', 'oneOf', 'items', 'properties']);
+  const files = SCHEMA_FILES as Record<string, O>;
+  const problems: string[] = [];
+  function node(where: string, value: O): void {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      problems.push(`${where}: not a schema object`);
+      return;
+    }
+    for (const key of Object.keys(value)) {
+      if (!LEAF.has(key) && !FOLLOWED.has(key) && !key.startsWith('x-oc-')) problems.push(`${where}: keyword ${key} is not one that the walk follows or ignores`);
+    }
+    if ('additionalProperties' in value && value['additionalProperties'] !== false) problems.push(`${where}: additionalProperties holds a schema or true`);
+    if ('$ref' in value && Object.keys(value).some((key) => key !== '$ref' && key !== '$comment')) problems.push(`${where}: a $ref with siblings (the walk follows the $ref and nothing else)`);
+    if ('oneOf' in value && Object.keys(value).some((key) => key !== 'oneOf' && key !== '$comment' && key !== 'title' && key !== 'description' && !key.startsWith('x-oc-'))) problems.push(`${where}: a oneOf with siblings that the walk would skip`);
+    if ('items' in value) node(`${where}/items`, value['items']);
+    for (const [name, child] of Object.entries<O>(value['properties'] ?? {})) node(`${where}/${name}`, child);
+    (value['oneOf'] ?? []).forEach((branch: O, i: number) => node(`${where}/oneOf/${i}`, branch));
+  }
+  it('has no sub-schema under a keyword other than $ref, oneOf, items and properties, in any of the six files', () => {
+    expect(Object.keys(files)).toHaveLength(6);
+    let defs = 0;
+    for (const [file, doc] of Object.entries(files)) {
+      expect(Object.keys(doc).every((key) => ['$schema', '$id', '$defs', '$comment', 'title', 'description'].includes(key)), `${file} top-level keywords`).toBe(true);
+      for (const [name, def] of Object.entries<O>(doc['$defs'])) {
+        node(`${file}#/$defs/${name}`, def);
+        defs += 1;
+      }
+    }
+    expect(defs).toBeGreaterThan(300);
+    expect(problems).toEqual([]);
+  });
+  it('would see a hidden sub-schema: the check itself fails on allOf, anyOf, not, if, patternProperties, an open additionalProperties, and a sibling of $ref', () => {
+    const before = problems.length;
+    for (const hidden of [{ allOf: [{}] }, { anyOf: [{}] }, { not: {} }, { if: {}, then: {} }, { patternProperties: {} }, { additionalProperties: { type: 'string' } }, { $ref: '#/$defs/x', type: 'string' }, { oneOf: [], properties: {} }, { prefixItems: [] }]) {
+      node('probe', hidden as O);
+    }
+    expect(problems.length - before).toBeGreaterThanOrEqual(9);
+    problems.length = before;
   });
 });
 
@@ -1227,7 +1695,7 @@ describe('worst-case inputs run in linear time', () => {
   it('a 2,048-character URL of escapes, a 253-character host and a 64-character address are decided at once', () => {
     const started = performance.now();
     const url = `https://example.invalid/${'%2F'.repeat(674)}`;
-    expect(url.length).toBe(2046);
+    expect(url).toHaveLength(2046);
     for (let i = 0; i < 200; i += 1) {
       expect(isHostUrl(url)).toBe(true);
       expect(isHostUrl(`https://${'a-'.repeat(31)}a.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}/`)).toBe(true);
