@@ -30,21 +30,22 @@ that depend on an unproven provider or platform capability are contingent on tha
 
 | Decision | Option | Benefit | Cost or limitation | Estimated effort |
 |---|---|---|---|---|
-| Deployment and egress | Dedicated host service and exclusive phase connectors (recommended) | Fits the workstation launch and binds credential custody and egress to protected principals. | Requires root-owned deployment, SELinux policy and proof that existing connections and predecessors are closed. | 3–5 weeks |
+| Deployment and egress | Dedicated host service and exclusive phase connectors (recommended, chosen) | Fits the workstation launch and binds credential custody and egress to protected principals. | Requires root-owned deployment, SELinux policy and proof that existing connections and predecessors are closed. | 3–5 weeks |
 | Deployment and egress | Isolated workstation VM, verified exclusive connector and separate vault | Provides a separate operating-system boundary when host policy is unavailable. | Adds VM provisioning, updates, launch integration and connector verification. | 4–7 weeks |
-| Rollback protection | Separately protected host supervisor and rollback-resistant monotonic store (recommended) | Keeps continuity checks local and bounds dependency on network availability. | Requires platform-specific crash consistency, reset and hardware availability qualification. | 2–4 weeks |
+| Rollback protection | Separately protected host supervisor and rollback-resistant monotonic store (recommended, chosen) | Keeps continuity checks local and bounds dependency on network availability. | Requires platform-specific crash consistency, reset and hardware availability qualification. | 2–4 weeks |
 | Rollback protection | Independently hosted monotonic witness | Preserves continuity across workstation data restoration and host replacement. | Adds a service dependency with privacy and deadline constraints. Unavailable witness blocks entry. | 3–5 weeks |
-| Retirement | Deny-only service operation with mandatory cleanup receipts (recommended) | Serializes denial with writes and serves both active and detached cleanup owners. | Active-generation cleanup remains blocked when the service cannot attest denial. | 1–2 weeks |
+| Retirement | Deny-only service operation with mandatory cleanup receipts (recommended, chosen) | Serializes denial with writes and serves both active and detached cleanup owners. | Active-generation cleanup remains blocked when the service cannot attest denial. | 1–2 weeks |
 | Retirement | Add an independent recovery-only supervisor to the deny operation | Enables verified retirement after service loss. | Must prove old-cohort quiescence and publish a matching receipt, with additional authority to secure. | 2–3 additional weeks |
-| Policy API | In-authority validation returning held-context evidence (recommended) | Releases policy leaves before reservations and transport writes. | Adds typed state and explicit revalidation on each use. | 2–3 weeks |
+| Policy API | In-authority validation returning held-context evidence (recommended, chosen) | Releases policy leaves before reservations and transport writes. | Adds typed state and explicit revalidation on each use. | 2–3 weeks |
 | Policy API | Transaction callback under the participant locks | Gives the callback a single locked view of the participating stores. | Extends lock holds across durability work and requires proof against inversions and recovery stalls. | 3–5 weeks if feasible |
-| Standing rule | Versioned stable lineage with a separate monotonic token revision (recommended) | Allows new submissions after verified same-lineage refresh with existing assent. | Requires independent lineage evidence, revision fencing and attended schema migration. | 2–4 weeks |
+| Standing rule | Versioned stable lineage with a separate monotonic token revision (recommended, chosen) | Allows new submissions after verified same-lineage refresh with existing assent. | Requires independent lineage evidence, revision fencing and attended schema migration. | 2–4 weeks |
 | Standing rule | Exact token-generation assent | Simplifies the approval binding. | Requires new assent at every refresh and fails the ordinary-launch experience. | 1–2 weeks for the rule change |
-| GPT model qualification | Prequalified account- and revision-bound snapshot (recommended) | Keeps ordinary dispatch free of credential-bearing model lookup. | Stale evidence makes a row unavailable until a separate refresh of qualification. | 1–2 weeks |
-| GPT model qualification | Separately fenced metadata request before activation | Can qualify a current row without a prebuilt snapshot. | Adds a credential-bearing phase and activation latency. | 2–3 weeks |
-| Google writer | Service-owned explicit I/O and independent verifier (recommended) | Keeps physical writes and exact request and reply checks under one authority. | Requires measured native wire and ACP semantics and explicit TLS staging. | 4–6 weeks if feasible |
-| Google writer | Pinned in-namespace authority writer with a syscall-spanning fence | Retains the necessary namespace placement if the service cannot own the physical edge directly. | Adds supervisor coordination, attestation and process-loss proof for every write. | 5–8 weeks if feasible |
-| Quota window | Authoritative provider-window evidence (recommended) | Enforces the current aggregate cap and permits verified rollover. | Depends on independently attributable usage and window evidence, including late settlement. | 2–4 weeks if feasible |
+| GPT model qualification | Prequalified account- and revision-bound snapshot (recommended, not chosen) | Keeps ordinary dispatch free of credential-bearing model lookup. | Stale evidence makes a row unavailable until a separate refresh of qualification. | 1–2 weeks |
+| GPT model qualification | Separately fenced metadata request before activation, refreshed on a TTL while the UI is open (chosen) | Can qualify a current row without a prebuilt snapshot. | Adds a credential-bearing phase and activation latency. | 2–3 weeks |
+| Google writer | Service-owned explicit I/O and independent verifier (recommended, not chosen) | Keeps physical writes and exact request and reply checks under one authority. | Requires measured native wire and ACP semantics and explicit TLS staging. | 4–6 weeks if feasible |
+| Google writer | Pinned in-namespace authority writer with a syscall-spanning fence (not chosen) | Retains the necessary namespace placement if the service cannot own the physical edge directly. | Adds supervisor coordination, attestation and process-loss proof for every write. | 5–8 weeks if feasible |
+| Google writer | Unmodified workstation `agy acp` harness behind oc-sandbox as an interface for harnesses (chosen) | Uses the subscription through the supported harness with OpenCode's full tool suite. | Puts a harness with its own agent loop on the trusted workstation, so the revised design must state and confine that boundary. | Estimated in the revised design |
+| Quota window | Authoritative provider-window evidence (recommended, chosen) | Enforces the current aggregate cap and permits verified rollover. | Depends on independently attributable usage and window evidence, including late settlement. | 2–4 weeks if feasible |
 | Quota window | Disclosed persistent local cap with manual reconciliation | Retains a conservative bound when reliable window evidence is unavailable. | Adds operator work, provides no automatic rollover and still requires provider charging evidence. | 1–2 weeks |
 
 The operator chose the options below on 2026-12-01. Each item stays open until its
@@ -57,30 +58,54 @@ qualification is done.
   quarantine and revocation of old credentials before activating a new cohort.
 - [ ] Decided: a separately protected host supervisor and rollback-resistant monotonic store for
   [independent rollback protection](#separate-principals-and-cohort-migration). Demonstrate
-  continuity across restored data, crash, lost identity and reset.
+  continuity across restored data, crash, lost identity and reset. If the store fails its
+  hardware availability qualification, the choice returns to the operator; the hosted witness is
+  not pre-approved.
 - [ ] Decided: the recommended [deny-only retirement interface](#common-teardown-protocol),
   [in-authority policy API](#production-policy-api-and-exceptional-lock-order) and
   [versioned standing-rule schema](#approval-lineage-and-current-token-revision). Prove exact
   deny readback, lock order, held-context evidence and same-lineage refresh with no grant reuse.
-- [ ] Decided: a credential-bearing metadata lookup for the
-  [GPT qualification and metadata phase](#gpt-phases-and-physical-writers), not a prequalified
-  snapshot. The picker shows each provider's current models from a live lookup, and the product
-  does not prequalify provider behaviour. The lookup result has a TTL and is refreshed while the
-  UI stays open. Demonstrate bounded physical writes for each GPT phase, including every refresh.
+- [ ] Decided: a separately fenced, independently qualified credential-bearing metadata lookup
+  for the [GPT qualification and metadata phase](#gpt-phases-and-physical-writers), not a
+  prequalified snapshot. The picker shows each provider's current models from a live lookup, and
+  the product does not prequalify provider behaviour. The lookup result has a TTL and is
+  refreshed while the UI stays open. Every refresh is a new fenced lookup with the same
+  constraints as the first: one exact bearer-bound `GET /v1/models` to the qualified API origin,
+  a current qualified registration, its own bounded metadata permit and stand-alone readback, no
+  worker grant or inference authority, no credential or token refresh, and never between a
+  validated body or claim and the first inference bytes. The host service performs the lookup
+  and every refresh. The stock frontend stays discovery-only and keyless, with no grant, bearer or
+  listener, and makes no probes of its own, so the [I4f](../../../prd_i4f.md) picker requirements
+  for zero automatic probes and a keyless discovery frontend still hold. Demonstrate bounded
+  physical writes for each GPT phase, including every refresh.
 - [ ] Decided: the unmodified `agy acp` harness runs on the workstation for the
   [Google physical writer](#google-phases-and-physical-writers). oc-sandbox is an interface for
-  harnesses. The harness keeps its own agent loop; oc-sandbox is neither a separate agent loop
-  driving it nor an inference backend built on it. OpenCode's full tool suite stays available in
-  the session, and all LLM traffic, including Gemini under its subscription, leaves from the
-  workstation through its proxy. Provider terms change, so recheck this pattern against the
-  current terms before each qualification. This replaces both options in the table above and the
-  text-only ACP handoff below; that section needs a revised design before Gate 1 review, and the
-  revised design must show how both constraints hold. The independent
-  [Google live gates](../google-live-route/WALKTHROUGH.md#live-gates) for subscription billing,
-  no paid fallback, bounds, request attribution, tool counts and terminal usage still apply.
+  harnesses. This replaces both options in the table above and the text-only ACP handoff below.
+  That section needs a revised design, and Google stays closed until the revised design passes
+  Gate 1 review. The revised design must show, each with its evidence:
+  1. The harness keeps its own agent loop. oc-sandbox is neither a separate agent loop driving it
+     nor an inference backend built on it. Name the exact harness artifact and how it is pinned
+     and verified as unmodified.
+  2. OpenCode's full tool suite stays available in the session, and every tool call runs inside
+     the sandbox. The harness's own tools cannot act on the workstation.
+  3. The trust boundary on the workstation: what the harness process can read, write and
+     execute, including other providers' credentials and host-trusted state, and what confines
+     it.
+  4. All LLM traffic, including Gemini under its subscription, leaves from the workstation
+     through a named proxy, with evidence that the bytes that leave are the approved ones under
+     the subscription. This replaces the baseline's exact ACP prompt and reply attribution and
+     authenticated egress proofs, which stand until it does.
+  5. Provider terms change, so recheck this pattern against the current terms before each
+     qualification, and record the date and the terms page checked in the qualification record.
+
+  The independent [Google live gates](../google-live-route/WALKTHROUGH.md#live-gates) for
+  subscription billing, no paid fallback, bounds, request attribution, tool counts and terminal
+  usage still apply, as do the I4f parent's independent Google wire and usage evidence before
+  live admission.
 - [ ] Decided: authoritative provider-window evidence for
   [aggregate scope and window evidence](#aggregate-exposure-and-recovery). Review retention and
-  bounded growth.
+  bounded growth. If that evidence proves infeasible, the choice returns to the operator; the
+  disclosed local cap is not pre-approved and remains subject to provider charging requirements.
 - [ ] Obtain security and general review of the proposed production design and record the
   accepted decisions. Qualify the deployment, continuity, scope and physical writers before
   production wiring or live activation. Qualify Full and Mini separately at the exact
@@ -405,7 +430,10 @@ leave the cross-writer ordering unproved.
 
 The operator chose the fenced credential-bearing metadata lookup with a TTL refresh while the UI
 is open (see [open decisions](#open-decisions-and-feasibility-gates)). The table's alternative
-row describes that lookup; the prequalified snapshot is not used.
+row describes one such lookup. The decision repeats it on a TTL while the UI is open, with the
+same constraints on every refresh, and the picker shows the result. "Refresh" in the table below
+still means the credential or token refresh, which the lookup never performs. The prequalified
+snapshot is not used.
 
 [`oc_openai/connection.py:1069–1074,1136–1154`][source-44] performs an authenticated
 `GET /v1/models` before constructing the ordinary attempt's write fence. The public
