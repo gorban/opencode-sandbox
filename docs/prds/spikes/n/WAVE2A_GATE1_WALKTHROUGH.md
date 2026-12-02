@@ -251,13 +251,13 @@ Every supervision tick on an active lane runs in strict two-stage order on `trus
    - **`$0` strictly non-metered `observe_only` (`is_metered == False`, `excerpt_disclosure.mode == "none"`):** Auto-resumes on clean same-boot daemon restart (subject to `.coord_degraded`, valid lease, and zero blocking pause reasons).
    - **Metered `observe_only`:** Defaults to pause-for-batched-Tier-A-resume (`[restart].auto_resume_metered_observe_only = false`). When opted in (`true`), auto-resumes on **same-boot** daemon restarts ONLY when zero blocking pause reasons exist (`.coord_degraded` clean, lease unexpired and unrevoked, spend cap remaining, and `_has_uncertain_steps_in_tx` false).
    - **Host reboot behavior (exact Wave 1D alignment):** Across a host reboot, `boot_id` changes and Wave 1D `restart.py` **revokes** prior-boot runs (`lease_boot_id_unprovable`, terminal) — including both metered and `$0` supervisors! After a host reboot:
-     - The `$0` built-in `builtin/firstmate-supervisor` (when enabled in daemon configuration) is started as a **fresh `$0` auto-observer run** under the new `boot_id` by daemon startup (`ensure_builtin_supervisor_running`) after `boot_workflow_engine()` completes cleanly and `.coord_degraded` is absent.
+     - The `$0` built-in `builtin/firstmate-supervisor` (when enabled in daemon configuration) is started as a **fresh `$0` auto-observer run** under the new `boot_id` by `ensure_builtin_supervisor_running(actor=...)` after `boot_workflow_engine()` completes cleanly and `.coord_degraded` is absent. In Wave 2A, `ControllerWorkflowLeasePort` refuses all `wave2-supervision-v1` runs across all three admission entry points until Wave 2B, so `ensure_builtin_supervisor_running` operates against `InMemoryWorkflowLeasePort` in Wave 2A (with an explicit validated operator/orchestrator startup principal, e.g. `Principal(Role.OPERATOR, "host_daemon_startup", channel="host_internal")`).
      - Any metered supervisor requires a **fresh operator Tier-A start approval** after a host reboot (never auto-restarted across reboots).
-   - **Boot-discovered crash `uncertain` rows & operator resolution:** `_has_uncertain_steps_in_tx(conn, run_id)` checks BOTH `workflow_steps` AND `supervision_dispatch_log` (`status IN ('in_flight', 'uncertain') OR settlement_status = 'pending'`). On boot after an unclean crash:
-     - Rows found `status = 'reserving'` (zero transmission possible) are released cleanly (`status = 'rejected_quota'`, `settlement_status = 'released'`, zero `_REASON_NEEDS_RECONCILE`).
-     - Rows found `status = 'settled'` with `settlement_status = 'pending'` (response already persisted before crash) are idempotently settled in `QuotaLedgerPort` at their stored `actual_cost_microusd` and marked `settlement_status = 'settled'` (zero `_REASON_NEEDS_RECONCILE`).
-     - Rows found `status = 'in_flight'` (crash during possible network transmission) transition to `status = 'uncertain'`, retain full `reserved_microusd`, add `_REASON_NEEDS_RECONCILE`, and **block auto-resume** (`paused` even if `auto_resume_metered_observe_only = true`).
-     - **Explicit operator resolution action (`reconcile_supervision_dispatch(operator_session, run_id)`):** Settles every `status = 'uncertain'` row for `run_id` at full conservative `reserved_microusd` (`status = 'settled_unknown_outcome'`, `settlement_status = 'settled'`, `actual_cost_microusd = reserved_microusd`, `QuotaLedgerPort.settle(...)`), writes an `audit_log` entry, and clears `_REASON_NEEDS_RECONCILE` so the run becomes eligible for batched Tier-A resume.
+   - **Boot-discovered crash `uncertain` rows & operator resolution (dedicated pause reason):** `_has_uncertain_steps_in_tx(conn, run_id)` checks BOTH `workflow_steps` AND `supervision_dispatch_log` (`status IN ('in_flight', 'uncertain') OR settlement_status = 'pending'`), and crash-abandoned supervision dispatches record their own distinct pause reason **`"supervision_dispatch_reconcile"`** (strictly separate from Wave 1D's `"needs_reconcile"` unclean-session / lost-revocation hold). On boot after an unclean crash:
+     - Rows found `status = 'reserving'` (zero transmission possible) are released cleanly (`status = 'rejected_quota'`, `settlement_status = 'released'`).
+     - Rows found `status IN ('settled', 'settled_unknown_outcome') AND settlement_status = 'pending'` are idempotently settled in `QuotaLedgerPort` at their stored `actual_cost_microusd` and marked `settlement_status = 'settled'` (and live ticks run periodic `retry_pending_settlements()` for transient ledger errors; if only `quota_ledger.settle(...)` fails in Step 6 after persisting `status = 'settled', settlement_status = 'pending'`, the valid parsed verdict is still returned while the pending settlement is retried on the next tick/boot).
+     - Rows found `status = 'in_flight'` (crash during possible network transmission) transition to `status = 'uncertain'`, retain full `reserved_microusd`, add **`"supervision_dispatch_reconcile"`**, and **block auto-resume** (`paused` even if `auto_resume_metered_observe_only = true`).
+     - **Explicit operator resolution action (`reconcile_supervision_dispatch(operator_session, run_id)`):** Settles every `status = 'uncertain'` row for `run_id` at full conservative `reserved_microusd` (`status = 'settled_unknown_outcome'`, `settlement_status = 'settled'`, `actual_cost_microusd = reserved_microusd`, `QuotaLedgerPort.settle(...)`), writes an `audit_log` entry, and clears **only `"supervision_dispatch_reconcile"`** (never lifting an independent Wave 1D `"needs_reconcile"` hold).
 
 ---
 
@@ -426,6 +426,24 @@ class TrustedLaneMetrics:
      ) STRICT;
      ```
      Pruned when `run_id` reaches terminal state or beyond `1_000` inactive incidents per run.
+  6. `supervision_lane_progress_state` (persists per-boot monotonic progress clocks, stage wall-budget clock, Class A reset counter, and already-counted pinned test/check IDs across clean same-boot daemon restarts; standalone lanes outside a statechart run scope their stage to the lane's current task/incarnation epoch, reset only on operator gate/inbox resolution or lane handoff):
+     ```sql
+     CREATE TABLE IF NOT EXISTS supervision_lane_progress_state (
+         run_id                         TEXT NOT NULL REFERENCES workflow_runs(run_id),
+         lane_key                       TEXT NOT NULL,
+         incarnation_id                 TEXT NOT NULL,
+         boot_id                        TEXT NOT NULL,
+         last_progress_monotonic_us     INTEGER NOT NULL CHECK (last_progress_monotonic_us >= 0),
+         stage_started_monotonic_us     INTEGER NOT NULL CHECK (stage_started_monotonic_us >= 0),
+         host_verified_progress_seq     INTEGER NOT NULL DEFAULT 0 CHECK (host_verified_progress_seq >= 0),
+         class_a_resets_this_stage      INTEGER NOT NULL DEFAULT 0 CHECK (class_a_resets_this_stage >= 0),
+         counted_pinned_test_ids_json   TEXT NOT NULL DEFAULT '[]',
+         counted_pinned_check_ids_json  TEXT NOT NULL DEFAULT '[]',
+         updated_at_us                  INTEGER NOT NULL,
+         PRIMARY KEY (run_id, lane_key)
+     ) STRICT;
+     ```
+     Pruned when `run_id` reaches terminal state or on `boot_id` change; on a missing row within the same boot, initializes conservatively from `now_monotonic_us`. Actual host-metered cost in `compute_host_catalog_cost` records any overage above `reserved_microusd` verbatim in `actual_cost_microusd` and `quota_ledger.settle(...)` (never hiding overage).
 
 ### 3.2 Closed request/response policies, runtime disclosure gate & host-side spend settlement (`oc_workflow/supervision_policy.py`)
 

@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oc_google import connect, enrollment, metadata_destination, metadata_workflow, registration
+from oc_google import enrollment_session as enrollment_session_module
 from oc_google.account_binding import AccountBindingError
 from oc_google.auth_offer import Callback
 from oc_google.enrollment import EnrollmentMetadataError
@@ -1223,3 +1224,208 @@ class ColdMetadataSessionTest(unittest.TestCase):
         self.assertIs(self.journal.status().phase, registration.Phase.COLD_CHECKING)
         with self.assertRaises(registration.RegistrationUnavailable):
             self.journal.begin_cold_check(self.check.enrollment)
+
+
+class ColdHeldProfileRefusalTest(unittest.TestCase):
+    """The cold profile's replica staging, native binding and custody receipt refusals."""
+
+    setUp = ColdMetadataSessionTest.setUp
+    make_replica_root = ColdMetadataSessionTest.make_replica_root
+    catalog_peer = ColdMetadataSessionTest.catalog_peer
+    destination = ColdMetadataSessionTest.destination
+    session = ColdMetadataSessionTest.session
+
+    @property
+    def held(self):
+        return self.profile.stage_cold_source.__self__
+
+    def test_a_closed_profile_has_no_cold_source(self):
+        held = self.held
+        self.profile_scope.close()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "cold credential is unavailable"):
+            held.verify_cold_source()
+
+    def test_staging_needs_a_valid_unit_and_a_private_fresh_runtime_root(self):
+        root, unit = self.make_replica_root()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "replica authority"):
+            self.profile.stage_cold_source(root, "other.service", authorized=lambda: True)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "Unrecognized"):
+            self.profile.stage_cold_source(root.parent / "elsewhere", unit, authorized=lambda: True)
+        root.parent.chmod(0o750)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "parent is not private"):
+            self.profile.stage_cold_source(root, unit, authorized=lambda: True)
+        root.parent.chmod(0o700)
+        (root / "profile").mkdir()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "not private and fresh"):
+            self.profile.stage_cold_source(root, unit, authorized=lambda: True)
+
+    def test_an_interrupted_cleanup_after_a_failed_stage_is_reported_on_the_interrupt(self):
+        root, unit = self.make_replica_root()
+        write_private = registration._write_private
+        interruption = KeyboardInterrupt("cleanup interrupted")
+
+        def fail_settings(directory, name, payload):
+            if name == "settings.json":
+                raise OSError("disk full")
+            return write_private(directory, name, payload)
+
+        with patch.object(registration, "_write_private", side_effect=fail_settings), \
+                patch.object(registration.ColdReplica, "abandon_unlaunched", side_effect=interruption), \
+                self.assertRaises(KeyboardInterrupt) as raised:
+            self.profile.stage_cold_source(root, unit, authorized=lambda: True)
+        self.assertIs(raised.exception, interruption)
+        self.assertTrue(interruption.cleanup_uncertainties)
+        self.held._replica = None
+
+    def test_launch_and_binding_need_the_owned_replica_and_its_unit(self):
+        root, unit = self.make_replica_root()
+        replica = self.profile.stage_cold_source(root, unit, authorized=lambda: True)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "does not own its replica"):
+            self.held.reserve_cold_spawn(object(), lambda: True)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "service identity is invalid"):
+            self.profile.bind_native_invocation(object(), authorized=lambda: True)
+        identity = NativeInvocation("oc-google-acp-" + "c" * 24 + ".service", "c" * 32, b"/fixture", 123)
+        service = NativeService(identity.unit, Mock(), "fixture")
+        object.__setattr__(service, "attested", identity)
+        self.enterContext(patch.object(NativeService, "invocation", return_value=identity))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "was not authorized"):
+            self.profile.bind_native_invocation(service, authorized=lambda: True)
+        replica.reserve_spawn(lambda: True)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "belongs to another unit"):
+            self.profile.bind_native_invocation(service, authorized=lambda: True)
+
+    def test_the_live_invocation_needs_its_replica_and_receipt(self):
+        held = self.held
+        held._native = Mock(invocation=Mock(return_value="identity"))
+        held._invocation = "identity"
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "exact staged replica"):
+            _NATIVE_CURRENT(held)
+        root, unit = self.make_replica_root()
+        self.profile.stage_cold_source(root, unit, authorized=lambda: True)
+        held._native = Mock(invocation=Mock(return_value=SimpleNamespace(invocation_id="a" * 32)))
+        held._invocation = held._native.invocation()
+        registration._write_private(held._slot.directory.fd, registration._INVOCATION,
+                                    json.dumps({"unit": unit, "invocation": "b" * 32}).encode())
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "invocation receipt changed"):
+            _NATIVE_CURRENT(held)
+
+    def test_custody_events_are_closed_and_only_for_launch_phases(self):
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "event is invalid"):
+            self.profile.record_native_custody("deleted", {})
+        held = self.held
+        current = held._record
+        held._record = replace(current, phase=registration.Phase.ENROLLMENT_RETIRED, check_nonce=None)
+        try:
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "phase is unavailable"):
+                self.profile.record_native_custody("launch", {})
+        finally:
+            held._record = current
+
+    def test_storage_and_authority_failures_are_redacted(self):
+        with patch.object(registration.os, "pread", side_effect=OSError("key unreadable")), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "subject binding storage"):
+            self.profile.bind_subject(b"bearer", SUBJECT, authorized=lambda: True)
+
+        def broken():
+            raise RuntimeError("owner check failed")
+
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "dispatch authority"):
+            self.held._check_authority(broken)
+
+    def test_credential_bytes_must_match_the_pinned_file(self):
+        held = self.held
+        pread = os.pread
+        with patch.object(registration.os, "pread", side_effect=lambda fd, size, offset: pread(fd, size, offset) + b"x"), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "credential changed"):
+            registration._credential_bytes(held._profile, held._record)
+
+    def test_a_diagnostic_scope_from_a_finished_round_trip_cannot_mark(self):
+        authorities = []
+        scoped = enrollment_session_module.scoped_post_token
+
+        def capture(diagnostic, fence, authority):
+            authorities.append(authority)
+            return scoped(diagnostic, fence, authority)
+
+        with patch.object(enrollment_session_module, "scoped_post_token", side_effect=capture):
+            self.session()
+        self.assertTrue(authorities)
+        self.assertFalse(authorities[0]())
+
+    def test_refresh_and_spend_storage_failures_are_redacted(self):
+        with patch.object(registration._HeldProfile, "_verify_cold_bytes", side_effect=OSError("gone")), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "refresh credential"):
+            self.profile.refresh_form(refresh_form())
+        with patch.object(registration._HeldProfile, "_save", side_effect=OSError("gone")), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "enrollment storage"):
+            self.profile.spend_metadata(TOKEN, lambda: None, authorized=lambda: True)
+
+
+class RegistrationReceiptCodecTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+
+    def write(self, name, data):
+        path = self.directory / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def test_private_receipts_must_be_single_linked_json_objects(self):
+        path = self.write("receipt", b"{}")
+        os.link(path, self.directory / "alias")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "custody receipt"):
+            registration._read_private_record(self.fd, "receipt")
+        for data in (b"{bad", b"[]"):
+            self.write("other-" + str(len(data)), data)
+            with self.subTest(data=data), self.assertRaisesRegex(registration.RegistrationUnavailable, "custody receipt"):
+                registration._read_private_record(self.fd, "other-" + str(len(data)))
+
+    def test_custody_and_invocation_receipts_must_match_their_check(self):
+        slot = SimpleNamespace(directory=SimpleNamespace(fd=self.fd))
+        self.write(registration._CUSTODY, b'{"unexpected":1}')
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "does not match"):
+            registration._custody_record(slot, SimpleNamespace(enrollment=None, check_nonce=None))
+        self.write(registration._INVOCATION, b'{"unit":"other","invocation":"x"}')
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "invocation receipt"):
+            registration._custody_invocation(slot, {"unit": "unit"})
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "observation is incomplete"):
+            registration._require_cold_observation(None, object())
+
+    def test_held_profile_cleanup_failure_keeps_an_existing_cause(self):
+        held = Mock()
+        held.close.side_effect = ValueError("cleanup failed")
+        cause = OSError("original cause")
+        with self.assertRaises(RuntimeError) as raised:
+            with registration._held_profile_lifetime(held):
+                raise RuntimeError("primary") from cause
+        self.assertIs(raised.exception.__cause__, cause)
+        self.assertIn("cleanup remains unresolved", raised.exception.__notes__[0])
+
+    def test_historical_pins_keep_the_first_close_error(self):
+        first, second = OSError("first"), OSError("second")
+        pins = registration._HistoricalPins()
+        pins.callback(Mock(side_effect=second))
+        pins.callback(Mock(side_effect=first))
+        with self.assertRaises(OSError) as raised:
+            with pins:
+                pass
+        self.assertIs(raised.exception, first)
+
+    def test_historical_pins_report_interrupts_from_outside_their_callbacks(self):
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        pins = registration._HistoricalPins()
+        pins.push(interrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            with pins:
+                pass
+        pins = registration._HistoricalPins()
+        pins.callback(interrupt)
+        pins.callback(interrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            with pins:
+                pass
