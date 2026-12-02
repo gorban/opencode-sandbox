@@ -1257,5 +1257,312 @@ class ConstructionTests(unittest.TestCase):
         self.assertNotIn("construct_unprepared_relay", source)
 
 
+class _HoldOnce:
+    """A custody that refuses its first descriptor, as when the bound is reached."""
+
+    def hold(self, _descriptor, _identity):
+        raise text_relay.GoogleRelayConstructionError("source descriptor bound exceeded")
+
+
+class RelayHelperRefusalTests(unittest.TestCase):
+    """Each pinning, reading and staging helper refuses a changed or unexpected object."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-google-helper-", dir="/tmp")))
+        self.root.chmod(0o700)
+
+    def directory(self, name, mode=0o700):
+        path = self.root / name
+        path.mkdir()
+        path.chmod(mode)
+        return path
+
+    def pin(self, path, *, private=True):
+        pinned = text_relay._pin(path, private=private)
+        self.addCleanup(pinned.close)
+        return pinned
+
+    def test_a_pin_refuses_a_changed_parent_a_replaced_directory_or_a_writable_checkout(self):
+        pinned = self.pin(self.directory("a"))
+        self.root.chmod(0o750)
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "pinned parent changed"):
+            pinned.verify(private=True)
+        self.root.chmod(0o700)
+        spare = self.directory("spare")
+        pinned = self.pin(self.directory("b"))
+        # Swap names so the parent's link count, and so its identity, stays the same.
+        (self.root / "b").rename(self.root / "b-moved")
+        spare.rename(self.root / "b")
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "pinned directory changed"):
+            pinned.verify(private=True)
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "writable by another user"):
+            text_relay._pin(self.directory("shared", 0o775), private=False)
+
+    def test_a_pin_needs_an_openable_directory_with_the_measured_identity(self):
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "lexical"):
+            text_relay._safe_absolute(5)
+        with patch.object(text_relay, "_open_owned_dir_pin", return_value=None), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "could not be pinned"):
+            text_relay._pin(self.root / "missing", private=True)
+        real = text_relay._open_owned_dir_pin
+
+        def moved(path):
+            parent_fd, root_fd, dev, ino = real(path)
+            return parent_fd, root_fd, dev, ino + 1
+
+        with patch.object(text_relay, "_open_owned_dir_pin", side_effect=moved), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "pin identity changed"):
+            text_relay._pin(self.directory("c"), private=True)
+
+    def test_custody_and_diagnostics_keep_their_bounds_and_the_primary_error(self):
+        with patch.object(text_relay, "_MAX_HELD_DESCRIPTORS", 0), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "bound exceeded"):
+            text_relay._Custody().hold(0, None)
+        primary = text_relay.GoogleRelayConstructionError("primary")
+
+        def unexpected():
+            raise ValueError("unexpected")
+
+        with self.assertRaises(ValueError) as raised:
+            text_relay._run_diagnostic(unexpected, primary=primary)
+        self.assertIs(raised.exception.__context__, primary)
+
+        def failed():
+            raise OSError("diagnostic failed")
+
+        text_relay._run_diagnostic(failed, primary=primary)
+        self.assertIn("diagnostic also failed", primary.__notes__[0])
+
+    def test_reads_and_writes_refuse_growth_and_short_writes(self):
+        folder = self.directory("files")
+        (folder / "member").write_bytes(b"1234")
+        (folder / "member").chmod(0o444)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with patch.object(text_relay.os, "read", return_value=b"12345"), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "source member changed"):
+            text_relay._read_file(fd, "member", max_size=4)
+        with patch.object(text_relay.os, "write", return_value=0), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "short write"):
+            text_relay._write_once(fd, "written", b"data", 0o400)
+
+    def test_directories_must_have_the_expected_mode(self):
+        self.directory("open", 0o755)
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "invalid directory: open"):
+            text_relay._open_dir(fd, "open")
+
+    def test_an_absolute_child_must_keep_its_identity(self):
+        child = self.directory("child")
+        identity = text_relay._Identity.from_stat(os.lstat(child))
+        text_relay._verify_absolute_child(self.root, "child", identity)
+        child.chmod(0o750)
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "absolute child changed"):
+            text_relay._verify_absolute_child(self.root, "child", identity)
+
+    def test_the_failed_marker_is_written_once_and_read_back(self):
+        control = self.directory("control")
+        fd = os.open(control, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        text_relay._record_failed_marker(fd)
+        before = (control / text_relay._FAILED_RECORD).stat()
+        text_relay._record_failed_marker(fd)
+        self.assertEqual((control / text_relay._FAILED_RECORD).stat().st_ino, before.st_ino)
+        (control / text_relay._FAILED_RECORD).unlink()
+        changed = text_relay._File("name", b"other", None, 5, "")
+        with patch.object(text_relay, "_read_file", return_value=changed):
+            text_relay._record_failed_marker(fd)  # a diagnostic never raises
+
+    def test_control_directory_refusals_close_what_they_opened(self):
+        root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, root_fd)
+        job = SimpleNamespace(root_fd=root_fd)
+        with self.assertRaises(FileNotFoundError):
+            text_relay._open_control_directory(job, None)
+        self.directory("google-relay-control")
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "google-relay-control"):
+            text_relay._open_control_directory(job, None)
+        text_relay._recover_control_failure(job, None, None, None, None)
+        path_fd = os.open(self.root / "google-relay-control", os.O_PATH | os.O_DIRECTORY)
+        self.addCleanup(os.close, path_fd)
+        text_relay._recover_control_failure(job, path_fd, (0, 0), None, None)
+        self.assertEqual(list((self.root / "google-relay-control").iterdir()), [])
+
+    def test_builder_arguments_must_keep_the_hardened_prefix(self):
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "hardening changed"):
+            text_relay._validate_builder_args([], {"pod": "oc", "instance": "default"}, None, 1, 8401, "google/x")
+
+
+class RelayConstructionRaceTests(unittest.TestCase):
+    """Faults injected into one construction step refuse the whole relay."""
+
+    setUp = ConstructionTests.setUp
+    _construct = ConstructionTests._construct
+    _copy_checkout = ConstructionTests._copy_checkout
+
+    def refused(self, message, **changes):
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, message):
+            self._construct(**changes)
+
+    def test_an_invalid_spec_or_job_is_refused_before_staging(self):
+        with patch.object(text_relay.relay_mod, "_validate_spec", side_effect=ValueError("bad")):
+            self.refused("invalid relay specification")
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "invalid session job"):
+            text_relay._validate_job(object())
+        original = self.job.source_dir
+        self.job.source_dir = self.root / "grant"
+        try:
+            self.refused("job layout changed")
+        finally:
+            self.job.source_dir = original
+
+    def test_checkout_sources_must_be_private_held_and_unchanged(self):
+        checkout = self._copy_checkout()
+        (checkout / "oc_openai").chmod(0o775)
+        self.refused("untrusted source directory", checkout_root=checkout)
+        (checkout / "oc_openai").chmod(0o755)
+        pinned = text_relay._pin(checkout, private=False)
+        self.addCleanup(pinned.close)
+        before = os.listdir("/proc/self/fd")
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "bound exceeded"):
+            text_relay._source_path(pinned, "oc_openai/session_relay.py", custody=_HoldOnce())
+        self.assertEqual(os.listdir("/proc/self/fd"), before)
+        read = text_relay._read_file
+
+        def chmod_parent(parent_fd, name, **kwargs):
+            os.chmod(f"/proc/self/fd/{parent_fd}", 0o750)
+            return read(parent_fd, name, **kwargs)
+
+        with patch.object(text_relay, "_read_file", side_effect=chmod_parent), \
+                self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "source parent changed"):
+            text_relay._source_path(pinned, "oc_openai/session_relay.py")
+        (checkout / "oc_openai").chmod(0o755)
+        trusted = text_relay._load_trusted_sources(pinned, None)
+        with (checkout / "oc_google/google_relay_entry.py").open("ab") as stream:
+            stream.write(b"# changed\n")
+        with self.assertRaisesRegex(text_relay.GoogleRelayConstructionError, "checkout source changed"):
+            text_relay._verify_checkout_sources(pinned, trusted)
+
+    def test_an_existing_or_shared_control_directory_is_refused(self):
+        (self.root / "google-relay-control").mkdir(mode=0o700)
+        self.refused("job root is not closed")
+        (self.root / "google-relay-control").rmdir()
+        mkdir = os.mkdir
+
+        def preexisting(name, mode=0o777, *, dir_fd=None):
+            mkdir(name, mode, dir_fd=dir_fd)
+            if name == "google-relay-control":
+                raise FileExistsError(name)
+
+        with patch.object(text_relay.os, "mkdir", side_effect=preexisting):
+            self.refused("control directory already exists")
+
+    def fsync_then(self, action):
+        real = os.fsync
+        done = []
+
+        def fsync(descriptor):
+            info = os.fstat(descriptor)
+            root = self.root.stat()
+            if not done and (info.st_dev, info.st_ino) == (root.st_dev, root.st_ino) \
+                    and (self.root / "google-relay-control").exists():
+                done.append(True)
+                action()
+            return real(descriptor)
+
+        return patch.object(text_relay.os, "fsync", side_effect=fsync)
+
+    def test_control_directory_link_accounting_and_emptiness_are_checked(self):
+        with self.fsync_then(lambda: (self.root / "intruder").mkdir()):
+            self.refused("link accounting failed")
+        for leftover in ("intruder", "google-relay-control"):
+            shutil.rmtree(self.root / leftover)
+        self.job.prepare() if not self.job.source_dir.exists() else None
+        with self.fsync_then(lambda: (self.root / "google-relay-control" / "planted").write_bytes(b"")):
+            self.refused("control directory is not empty")
+
+    def test_staging_and_the_ready_record_must_stay_closed(self):
+        write = text_relay._write_once
+
+        def plant_after(target, planted):
+            def wrapped(parent_fd, name, data, mode):
+                write(parent_fd, name, data, mode)
+                if name == target:
+                    os.close(os.open(planted, os.O_CREAT | os.O_WRONLY, 0o400, dir_fd=parent_fd))
+            return wrapped
+
+        with patch.object(text_relay, "_write_once",
+                          side_effect=plant_after(text_relay._GOOGLE_ENTRY_SOURCE, "extra.py")):
+            self.refused("staged source is not closed")
+
+    def test_the_ready_record_bound_and_contents_are_checked(self):
+        with patch.object(text_relay, "_MAX_RECORD", 16):
+            self.refused("ready record is too large")
+
+    def test_the_ready_record_cannot_gain_a_sibling(self):
+        write = text_relay._write_once
+
+        def plant(parent_fd, name, data, mode):
+            write(parent_fd, name, data, mode)
+            if name == text_relay._READY_RECORD:
+                os.close(os.open("planted", os.O_CREAT | os.O_WRONLY, 0o400, dir_fd=parent_fd))
+
+        with patch.object(text_relay, "_write_once", side_effect=plant):
+            self.refused("ready record changed")
+
+    def test_a_job_root_entry_or_aliased_layout_is_refused(self):
+        payload = text_relay._ready_payload
+
+        def plant_file(*args):
+            (self.root / "planted").write_bytes(b"")
+            return payload(*args)
+
+        with patch.object(text_relay, "_ready_payload", side_effect=plant_file):
+            self.refused("job root changed")
+
+    def test_aliased_job_directories_are_refused(self):
+        opened = text_relay._open_job_layout
+
+        def aliased(job_pin):
+            layout = opened(job_pin)
+            return [*layout[:3], (layout[3][0], layout[0][1])]
+
+        with patch.object(text_relay, "_open_job_layout", side_effect=aliased):
+            self.refused("aliased job layout")
+
+    def test_a_job_that_moves_during_projection_is_refused(self):
+        validate = text_relay._validate_job
+        calls = []
+
+        def moved(job):
+            calls.append(job)
+            return validate(job) if len(calls) == 1 else Path("/elsewhere")
+
+        with patch.object(text_relay, "_validate_job", side_effect=moved):
+            self.refused("job changed during projection")
+
+    def test_staged_members_and_the_ready_record_are_reverified(self):
+        verify = text_relay._verify_source_artifact
+
+        def tamper(case):
+            def wrapped(source_fd, control_fd, trusted, staged, marker):
+                if case == "extra":
+                    os.close(os.open("extra", os.O_CREAT | os.O_WRONLY, 0o400, dir_fd=control_fd))
+                elif case == "member":
+                    staged = {**staged, "relay.py": replace(staged["relay.py"], digest="0" * 64)}
+                else:
+                    marker = replace(marker, data=b"other")
+                return verify(source_fd, control_fd, trusted, staged, marker)
+            return wrapped
+
+        for case, message in (("extra", "artifact set changed"), ("member", "staged member identity changed"),
+                              ("marker", "ready record changed")):
+            with self.subTest(case=case):
+                self.setUp()
+                with patch.object(text_relay, "_verify_source_artifact", side_effect=tamper(case)):
+                    self.refused(message)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,7 +47,9 @@ RECEIPT_KEYS = {'schema', 'run_id', 'event', 'head', 'base', 'pr', 'branch', 're
 STATE_KEYS = {'schema', 'run_id', 'base', 'identity', 'policy', 'baseline_run', 'baseline'}
 BASELINE_KEYS = {'schema', 'main', 'identity', 'policy', 'task', 'analysis', 'date', 'measures'}
 META_LIMIT = 1024
-RECEIPT_LIMIT = 16_384
+# A receipt and a main baseline record name every measured file with its counters. The plan holds
+# every production Python file to 100%, so size them for all of those, with room to grow.
+RECEIPT_LIMIT = 65_536
 # Long enough for the bound main's own run, queued behind the previous main's run, to publish.
 BASELINE_WAIT = 900
 REPORT = 'report.xml'
@@ -213,18 +215,28 @@ def scratch(name):
     return path
 
 
+def measured_files(tree):
+    """The files the trusted harness requires in a report of this tree."""
+    try:
+        return wheel.measured_files(tree)
+    except (OSError, RecursionError, SyntaxError, ValueError) as error:
+        fail(f'Could not list the measured files: {error}')
+
+
 def measure(repo):
     """Coverage of the PR tree, measured by this trusted checkout's pinned harness.
 
     The PR supplies its code and suites only. The harness (`core_coverage.COVERAGE_ENTRY`, the
-    hash-pinned Coverage.py wheel and the include list) comes from main, and the PR tree is mounted
-    read-only in a container with no network. A report in the producer's artifact is never read.
+    hash-pinned Coverage.py wheel, the suites and the include list) comes from main, and the PR
+    tree is mounted read-only in a container with no network. A report in the producer's artifact
+    is never read.
     """
+    measured = measured_files(repo)
     tooling = scratch('sonar-measure')
     sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
     with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-measure-store') as store:
         raw = sandbox.measure(store, repo, tooling, wheel)
-    return coverage.canonical_report(raw, repo, wheel.CORES)
+    return coverage.canonical_report(raw, repo, measured, wheel.CORES)
 
 
 def validate(opts):
@@ -246,7 +258,7 @@ def validate(opts):
         'base': revision.base, 'pr': revision.number, 'branch': revision.branch,
         'repository': revision.repository, 'merge_base': merge_base,
         'report_sha256': sha256(report.xml).hexdigest(), 'counts': report.metrics,
-        'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, wheel.CORES)),
+        'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, report.metrics)),
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml),
     })
     output('target', revision.number or 'main')
@@ -271,7 +283,7 @@ def receipt_revision(receipt, base=None):
 def identity(base):
     return {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
             'wheel': wheel.WHEEL_HASH, 'properties': sha256(SETTINGS.read_bytes()).hexdigest(),
-            'cores': sorted(wheel.CORES)}
+            'cores': sorted(wheel.INCLUDE)}
 
 
 def current_policy():
@@ -355,7 +367,7 @@ def baseline(opts):
     record = read_json(opts.baseline / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
     base = state['base']
     if (record['main'] != base or record['policy'] != state['policy']
-            or set(record['measures']) != set(wheel.CORES)):
+            or not isinstance(record['measures'], dict) or not set(wheel.CORES) <= set(record['measures'])):
         fail('The main baseline was not published by this trusted code and policy')
     if record['identity'] != state['identity']:
         claimed = record['identity'] if isinstance(record['identity'], dict) else {}
@@ -364,11 +376,28 @@ def baseline(opts):
             # retry dispatched now runs that main's code.
             raise Skip(f'Main {base} changed the coverage harness; a retry runs its code', retry=True)
         fail('The main baseline was not published by this trusted code and policy')
+    baseline_measures(opts.trusted, base == receipt['base'], record['measures'])
     published_is_bound(base, record['analysis'])
     cloud.verify_metrics(checkout.Revision(base, base), record['measures'], set(record['measures']))
     published_is_bound(base, record['analysis'])
     state['baseline'] = record['analysis']
     write_json(opts.work / STATE, state)
+
+
+def baseline_measures(trusted, same_tree, measures):
+    """Require the files a main baseline measured to be the ones this harness measures there.
+
+    The trusted checkout is the bound main's tree only when the run did not bind late. A newer
+    main may add or remove measured files, so then every file must be within the include list,
+    which the harness identity has already proved is this one. Every core is checked earlier.
+    """
+    names = set(measures)
+    if same_tree:
+        expected = names == measured_files(trusted)[0]
+    else:
+        expected = all(wheel.within(name) for name in names)
+    if not expected:
+        fail('The main baseline did not measure the files this harness measures')
 
 
 def scanner_properties(revision):

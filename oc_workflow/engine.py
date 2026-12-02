@@ -78,6 +78,8 @@ from oc_workflow.ports import (
     WorkflowLeaseProposalReceipt,
     WorkflowRunLeaseGrant,
     WorkflowRunLeaseRequest,
+    persisted_lease_expiry_reason,
+    read_clock_bracket,
 )
 from oc_workflow.schema import (
     ALLOWED_WAVE1_AUTONOMY,
@@ -233,6 +235,7 @@ def _build_lease_request(
     requested_ttl_us: int,
     limits_digest: str | None = None,
     run_id: str | None = None,
+    inputs: Mapping[str, str] | None = None,
 ) -> WorkflowRunLeaseRequest:
     owner_role = "operator" if actor.role == Role.OPERATOR else "orchestrator"
     return WorkflowRunLeaseRequest(
@@ -254,6 +257,7 @@ def _build_lease_request(
         requested_ttl_us=requested_ttl_us,
         limits_digest=limits_digest,
         run_id=run_id,
+        inputs=dict(inputs) if inputs is not None else None,
     )
 
 
@@ -406,7 +410,8 @@ def _insert_admitted_run_in_tx(
                 mode, route_kind, semantics_version, status, pause_reasons_json,
                 autonomy, is_exclusive, state_version, state_json,
                 run_parameters_json, run_parameters_digest, lease_request_id,
-                grant_generation, lease_expires_at_us, effective_target_scope_json,
+                grant_generation, lease_expires_at_us, lease_boot_id,
+                lease_boottime_expires_at_us, effective_target_scope_json,
                 lease_caps_json, cumulative_usage_json, owner_principal, owner_role,
                 started_by, started_by_role, survives_restart, last_event_seq,
                 last_tick_at_us, paused_at_us, created_at_us, updated_at_us
@@ -416,6 +421,7 @@ def _insert_admitted_run_in_tx(
                 ?, ?, 1, '{}',
                 ?, ?, ?,
                 ?, ?, ?,
+                ?, ?,
                 ?, '{}', ?, ?,
                 ?, ?, ?, 0,
                 NULL, NULL, ?, ?
@@ -437,6 +443,8 @@ def _insert_admitted_run_in_tx(
                 grant.lease_request_id,
                 grant.grant_generation,
                 grant.expires_at_us,
+                grant.boot_id,
+                grant.boottime_expires_at_us,
                 canonical_json_str(grant.effective_target_scope.to_canonical_dict()),
                 lease_caps_json,
                 grant.owner_principal,
@@ -932,6 +940,7 @@ class WorkflowEngine:
             requested_ttl_us=requested_ttl_us,
             limits_digest=_compute_limits_digest(plan),
             run_id=run_id,
+            inputs=params,
         )
         return self.lease_port.propose_run_lease(
             actor,
@@ -1009,7 +1018,14 @@ class WorkflowEngine:
     ) -> WorkflowRunLeaseGrant:
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            decision_now_us = self.clock.wall_us()
+            from oc_workflow.queue import assert_instance_not_blocked_in_tx
+
+            assert_instance_not_blocked_in_tx(
+                conn,
+                params["instance_name"],
+                starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+            )
+            boot_before_us, decision_now_us, _, current_boot_id = read_clock_bracket(self.clock)
             active_row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM workflow_runs
@@ -1029,6 +1045,8 @@ class WorkflowEngine:
                 req,
                 display_confirmation=display_confirmation,
                 now_us=decision_now_us,
+                boottime_us=boot_before_us,
+                boot_id=current_boot_id,
             )
             try:
                 _persist_spec_snapshot_in_tx(conn, plan, lock_json_str, decision_now_us)
@@ -1093,9 +1111,13 @@ class WorkflowEngine:
         )
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
-            promote_now_us = self.clock.wall_us()
+            _, promote_now_us, promote_boot_after, promote_boot_id = read_clock_bracket(self.clock)
             run = conn.execute(
-                "SELECT status, lease_expires_at_us FROM workflow_runs WHERE run_id = ?",
+                """
+                SELECT status, lease_expires_at_us, lease_boot_id, lease_boottime_expires_at_us
+                  FROM workflow_runs
+                 WHERE run_id = ?
+                """,
                 (grant.run_id,),
             ).fetchone()
             if run is None or str(run["status"]) != "admitted_staging":
@@ -1103,9 +1125,16 @@ class WorkflowEngine:
                     "RUN_NOT_IN_ADMITTED_STAGING",
                     f"Run {grant.run_id} is no longer in admitted_staging",
                 )
-            if int(run["lease_expires_at_us"]) <= promote_now_us:
+            exp_reason = persisted_lease_expiry_reason(
+                run,
+                wall_us=promote_now_us,
+                boottime_us=promote_boot_after,
+                boot_id=promote_boot_id,
+            )
+            if exp_reason is not None:
                 raise WorkflowLeaseError(
-                    "LEASE_EXPIRED", f"Lease expired during staging for {grant.run_id}"
+                    "LEASE_EXPIRED",
+                    f"Lease expired during staging for {grant.run_id}: {exp_reason}",
                 )
             self.lease_port.verify_active_lease(
                 conn,
@@ -1118,6 +1147,8 @@ class WorkflowEngine:
                 expected_instance_name=instance_name,
                 expected_run_parameters_digest=params_digest,
                 now_us=promote_now_us,
+                boottime_us=promote_boot_after,
+                boot_id=promote_boot_id,
             )
             initial = plan.initial_state
             step_id = "main.s1"
@@ -1207,6 +1238,9 @@ class WorkflowEngine:
                 (fail_now_us, run_id),
             )
             if cur.rowcount == 1:
+                from oc_workflow.queue import release_worker_reservation_in_tx
+
+                release_worker_reservation_in_tx(conn, run_id=run_id)
                 self.lease_port.release_run_lease_in_tx(
                     conn,
                     run_id=run_id,
@@ -1318,10 +1352,22 @@ class WorkflowEngine:
         run: Mapping[str, Any],
         *,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> None:
-        if int(run["lease_expires_at_us"]) <= now_us:
+        eff_boottime = boottime_us
+        eff_boot_id = boot_id
+        if eff_boottime is None or eff_boot_id is None:
+            _, _, eff_boottime, eff_boot_id = read_clock_bracket(self.clock)
+        exp_reason = persisted_lease_expiry_reason(
+            run,
+            wall_us=now_us,
+            boottime_us=eff_boottime,
+            boot_id=eff_boot_id,
+        )
+        if exp_reason is not None:
             raise WorkflowLeaseError(
-                "LEASE_EXPIRED", f"Lease expired for run {run['run_id']}"
+                "LEASE_EXPIRED", f"Lease expired for run {run['run_id']}: {exp_reason}"
             )
         self.lease_port.verify_active_lease(
             conn,
@@ -1334,6 +1380,8 @@ class WorkflowEngine:
             expected_instance_name=str(run["instance_name"]),
             expected_run_parameters_digest=str(run["run_parameters_digest"]),
             now_us=now_us,
+            boottime_us=eff_boottime,
+            boot_id=eff_boot_id,
         )
 
     def _fail_exhausted_step_attempts_in_tx(
@@ -1836,6 +1884,10 @@ class WorkflowEngine:
         )
         conn.execute(
             "DELETE FROM workflow_lane_leases WHERE owner_workflow_run_id = ?",
+            (run_id,),
+        )
+        conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
             (run_id,),
         )
         conn.execute(

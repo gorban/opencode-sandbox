@@ -1,0 +1,59 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dtaeugslwwrnp2tpfr2pumxugm5",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 1,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "dmn-pl-02",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/epoch",
+    "stage": "schema",
+    "keyword": "pattern"
+  },
+  "defect": "DaemonEpoch shape",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/epoch",
+      "value": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c"
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    }
+  ]
+}

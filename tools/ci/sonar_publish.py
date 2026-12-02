@@ -68,9 +68,8 @@ def trusted_directory(path, home):
     sandbox = (home / 'opencode-sandbox').resolve()
     if path.is_relative_to(sandbox):
         raise ValueError('The publisher checkout must be outside the sandbox home')
-    for item in (path, *path.parents):
-        if not item.is_relative_to(home):
-            break
+    # The path and its parents up to and including home: the ancestors under home form a prefix.
+    for item in (path, *(parent for parent in path.parents if parent.is_relative_to(home))):
         info = item.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError('Publisher checkout or Git directory is not owner-controlled')
@@ -155,6 +154,7 @@ def scanner_properties(revision, cloud):
 
 
 def verify_baseline(cloud, checkout, revision, state, identity, policy):
+    import core_coverage as wheel
     from sonar_exec import PublishError
     from sonar_state import read_baseline
 
@@ -165,8 +165,8 @@ def verify_baseline(cloud, checkout, revision, state, identity, policy):
         raise PublishError('Current main or publisher policy differs from the attested baseline')
     baseline = checkout.Revision(revision.base, revision.base)
     metrics = old['result']['measures']
-    if set(metrics) != set(identity['cores']):
-        raise PublishError('The main baseline does not contain both measured cores')
+    if not set(wheel.CORES) <= set(metrics) or not all(map(wheel.within, metrics)):
+        raise PublishError('The main baseline does not contain the measured files')
     cloud.verify_metrics(baseline, metrics, set(metrics))
     if cloud.latest_main() != current:
         raise PublishError('The main analysis changed during verification')
@@ -191,23 +191,28 @@ def publish(opts, root, state, config):
     import sonar_cloud as cloud
     import sonar_coverage as coverage
     import sonar_sandbox as sandbox
+    from sonar_exec import PublishError
     from sonar_state import record_baseline
 
     revision = checkout.resolve(cloud.github, opts.head, opts.base, opts.pr)
     identity = {'publisher': opts.publisher, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
                 'wheel': wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
-                'cores': sorted(wheel.CORES)}
+                'cores': sorted(wheel.INCLUDE)}
     if not opts.prepare_only:
         policy = verify_admission(opts, revision, checkout, cloud, state, identity)
     source, git_env, merge_base = checkout.checkout(root, revision)
-    required = checkout.changed_cores(source, git_env, merge_base, revision, wheel.CORES)
+    try:
+        measured = wheel.measured_files(source)
+    except (OSError, RecursionError, SyntaxError, ValueError) as error:
+        raise PublishError(f'Could not list the measured files: {error}') from error
     measurement = root / 'measure'
     measurement.mkdir(mode=0o700)
     sandbox.measurement_inputs(measurement, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
     print(f'Measuring coverage for {revision.head} without credentials.', flush=True)
     with sandbox.private_store(root / 'measure-store') as store:
         raw = sandbox.measure(store, source, measurement, wheel)
-    report = coverage.canonical_report(raw, source, wheel.CORES)
+    report = coverage.canonical_report(raw, source, measured, wheel.CORES)
+    required = checkout.changed_cores(source, git_env, merge_base, revision, report.metrics)
     receipt = {'identity': identity, 'head': revision.head, 'base': revision.base, 'pr': revision.number,
                'head_repository': revision.repository, 'merge_base': merge_base,
                'report_sha256': sha256(report.xml).hexdigest()}

@@ -78,7 +78,7 @@ Every row needs review. "Host owners" are PRD M coordination and PRD N workflows
 | DP-20 | Automation build: no credential code, fixture daemon declares `host: "fixture"`, private per-run socket. E2E runs the release build with one `EXPECTED_HOST` constant changed, and a positive check asserts that the release output's `EXPECTED_HOST` is `daemon`. `host` guards packaging accidents; it does not authenticate | [1.8](#18-sessions-and-transports) | Tauri owners, security, foundation lane |
 | DP-21 | Loopback: contract routes under `/api/dashboard/v1/`, reads need CSRF, `touch=False` for reads and stream, activity throttled to one touch a minute (option A), NDJSON event carrier (option A) | [1.8](#18-sessions-and-transports) | host owners, security, foundation lane |
 | DP-22 | JSON Schema draft 2020-12 | [2.1](#21-draft-layout-identifiers-digest) | security, host owners, foundation lane |
-| DP-23 | Layout: `$id` under `.invalid`, no retriever, `index.json`, `DIGEST`, `-text`. A schema change lands as one joint change with the pins | [2.1](#21-draft-layout-identifiers-digest) | foundation lane, host owners, Tauri owners |
+| DP-23 | Layout: `$id` under `.invalid`, no retriever, `index.json`, `DIGEST`, LF only (CR refused by a check). A schema change lands as one joint change with the pins | [2.1](#21-draft-layout-identifiers-digest) | foundation lane, host owners, Tauri owners |
 | DP-24 | Portable subset: allowlist enforced by every loader, no floats, integers inside ±(2^53 − 1), depth 16, code-point lengths plus byte caps, `pattern` only as one bounded class with whole-string semantics (DP-53), `oneOf` only with a required `const` discriminator, `GitOid` as a class plus a semantic rule | [2.2](#22-the-portable-subset) | security, host owners, Tauri owners, foundation lane |
 | DP-25 | One `unicode-policy.json` that all three languages generate their tables from, with the full replacement set enumerated, a fixed CR and CRLF algorithm, joiners U+200C and U+200D kept in `Authored`, and a corpus test of every G case against it. The `reject` list stays a constant in `oc_address.py` | [2.2](#22-the-portable-subset) | security, host owners, design owner |
 | DP-26 | Python: a hand-written stdlib validator plus a required differential CI job against `jsonschema` 4.26.0 | [2.3](#23-one-validator-per-language) | host owners, security, foundation lane |
@@ -295,7 +295,9 @@ all covered and displayed. On a `normal` or `decision` leaf it also shows `item_
 of the review pin (`lane_key`, `step_id`, `spec_digest`, `workflow_plan_digest`). The frame echoes
 only the bound fields in the table above; the host takes target and incarnation from the live row
 ([4.3](#43-command-binding-to-what-the-operator-saw)), and every row update bumps `item_revision`,
-which fences them. `expected_lane_seq` is a `fence`: it moves only when the lane has moved, and the
+which fences them. On a `decision` leaf, whose binding has no pins, `content_digest` also covers
+`workflow_run_id`, `target_addr` and `target_incarnation_id`, so a click binds what the card named
+by digest as well as by revision (decided 2026-12-01 in the PR #218 review). `expected_lane_seq` is a `fence`: it moves only when the lane has moved, and the
 host reads the frame's value only in an equality comparison. `content_digest` and
 `review_pin_v2_sha256` are the digests a Tier B leaf's `x-oc-digest-covers` names (both on `normal`,
 `content_digest` alone on `anomaly`); like Tier A's `digest` they are echoed, not displayed, and L10
@@ -1450,8 +1452,8 @@ never fetched. A CI test builds each validator with a retriever that fails the t
 
 **`DIGEST`** is one line: SHA-256 over `<path>`, tab, `<file sha256>`, newline, for every regular
 file in `schema/` except `DIGEST`, sorted by path bytes. It covers `index.json`. The `schema_sha256`
-in `contract.describe` ([1.5](#15-versioning)) is this value. Bytes are LF and `.gitattributes`
-marks `schema/**` and `fixtures/**` `-text` (byte-exact), with a CI check for CR. Because the digest
+in `contract.describe` ([1.5](#15-versioning)) is this value. Bytes are LF, and a CI check refuses
+a CR byte in `schema/**` and `fixtures/**` (no `.gitattributes`: a checkout converted to CRLF fails the check, and nothing normalises it back). Because the digest
 is the exact-match key, a schema change lands as one joint change that updates the files, `DIGEST`,
 the generated TypeScript and the Python and Rust pins, and `contract:check` fails until every pin
 matches.
@@ -2068,7 +2070,8 @@ follows the approval of `pl-lease-pending`, and `pl-decision-open` (`run-pl-06`,
 `pl-decision-open-reject` variant) is a side fixture;
 `pl-resumed` follows `pl-restart-recovered`;
 `pl-restart-changed` and `pl-restart-twice` fork from `pl-restart-paused`, and `pl-restart-reissued`
-follows `pl-restart-changed`. The new screens take their remaining states from `empty`, `stale`
+follows `pl-restart-changed`; the Wave 2 `pl-restart-observe-only` and `pl-restart-twice-observe-only` are
+variants of `pl-restart-paused` and `pl-restart-twice`. The new screens take their remaining states from `empty`, `stale`
 (`as_of` four minutes before `now`) and `denied` (an error frame), which hold no workflow data.
 
 **(b) Lease approval.** A dashboard start is a proposal: `command.workflow.start`
@@ -2150,7 +2153,8 @@ Restart runs, scenarios and pairs are in
 `pl-restart-changed` the operator pauses `run-pl-05` at 15:42:40, after the card was shown, so the
 reissued card holds it apart as `operator_paused`. Scenarios:
 `pl-restart-paused`, `pl-restart-degraded`, `pl-restart-recovered`, `pl-restart-changed`,
-`pl-restart-reissued`, `pl-resumed`, `pl-restart-twice`. Pairs: `resume.approve.ok`,
+`pl-restart-reissued`, `pl-resumed`, `pl-restart-twice`, and the Wave 2 variants that add `run-pl-03`,
+`pl-restart-observe-only` and `pl-restart-twice-observe-only`. Pairs: `resume.approve.ok`,
 `.replay-same-key`, `.second-key` (`APPROVAL_NOT_PENDING`), `.stale-incarnation` and `.changed`
 (`CARD_SUPERSEDED`), `.held-apart-changed` (`CARD_SUPERSEDED`; skipped with
 `PENDING(prdn-held-apart-reread)` until PRD N's request 2 lands), `.degraded` (`STORE_DEGRADED`) and
@@ -2985,7 +2989,7 @@ lane that takes X" is unreserved.
   ([2.2](#22-the-portable-subset)).
 - Shared config: exact `ajv@8.20.0` as a dev dependency (no `ajv-formats`) reviewed under
   [prd_f](../../../prd_f.md); `json.namedExports: false`; a coverage include for `contract/*.ts`;
-  `.gitattributes` `-text`; scripts `contract:generate` and `contract:check`.
+  a CI check that refuses CR bytes (no `.gitattributes`); scripts `contract:generate` and `contract:check`.
 - A required CI job running the corpus and generated cases through `jsonschema` 4.26.0 from a
   hash-locked dev-only requirements file ([2.3](#23-one-validator-per-language)).
 - The build-graph check, post-build greps, positive-control probe build, `static/` scan and

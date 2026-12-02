@@ -1,13 +1,16 @@
 """Exercise Google registration authority using fake profiles under a scratch home."""
 
-from dataclasses import replace
+from contextlib import ExitStack
+from dataclasses import asdict, replace
 import errno
 import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +27,10 @@ FAKE_CREDENTIAL = b"synthetic fixture bytes never copied into the registration"
 FAKE_SUBJECT = b'{"id":"408903144981226013344"}'
 FAKE_BEARER = b"fixture-enrollment-bearer"
 FAKE_REFRESHED = b"fixture-reopened-bearer"
+_CATALOG_FIELD = "historical_catalog_models"
+_NATIVE_CURRENT = registration._HeldProfile._native_current
+_CATALOG_REFUSAL = "historical catalog is unavailable"
+_FLASH = "gemini-2.5-flash"
 
 
 class RegistrationTests(unittest.TestCase):
@@ -339,6 +346,308 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn(check.nonce.encode(), self.receipt.read_bytes())
         with self.assertRaises(registration.RegistrationUnavailable):
             record_cold_observation(self.journal, check, proof)
+
+    def historical_catalog(self, *, build=BUILD, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 1
+        return self.journal.read_historical_catalog(expected_build_digest=build, deadline=deadline)
+
+    def legacy_terminal_record(self):
+        check, _ = self.checked()
+        observation = registration.ColdObservation(check, True, 0, True)
+        status = record_cold_observation(self.journal, check, observation)
+        return status, json.loads(self.receipt.read_bytes())
+
+    def seed_historical_receipt(self):
+        _, legacy = self.legacy_terminal_record()
+        values = legacy | {"version": 2, "enrollment_metadata_spent": 3, "cold_metadata_spent": 4,
+                           _CATALOG_FIELD: [_FLASH]}
+        self.receipt.write_text(json.dumps(values), encoding="ascii")
+        return values
+
+    def test_historical_catalog_refuses_missing_and_legacy_receipts_without_creating_evidence(self):
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        self.assertFalse(self.root.exists())
+        status, legacy = self.legacy_terminal_record()
+        self.assertEqual(legacy["version"], 1)
+        self.assertNotIn(_CATALOG_FIELD, legacy)
+        self.assertEqual(self.journal.status(), status)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        self.assertEqual(json.loads(self.receipt.read_bytes()), legacy)
+
+    def test_historical_catalog_codec_is_terminal_and_closed(self):
+        valid = self.seed_historical_receipt()
+        without_models = {key: value for key, value in valid.items() if key != _CATALOG_FIELD}
+        for label, values in {
+            "missing": without_models,
+            "v1 with evidence": valid | {"version": 1},
+            "unknown": valid | {"version": 3},
+            "bool": valid | {"version": True},
+            "floating": valid | {"version": 2.0},
+            "extra": valid | {"extra": "fixture"},
+            "other-phase": valid | {"phase": "cold-checking", "check_nonce": "b" * 32},
+            "partial enrollment": valid | {"enrollment_metadata_spent": 2},
+            "partial cold": valid | {"cold_metadata_spent": 3},
+            "pending": valid | {"metadata_pending": True},
+            "wrong model": valid | {_CATALOG_FIELD: ["gemini-fixture"]},
+            "many": valid | {_CATALOG_FIELD: [_FLASH] * 2},
+            "null": valid | {_CATALOG_FIELD: None},
+            "scalar": valid | {_CATALOG_FIELD: _FLASH},
+            "nonstandard constant": valid | {_CATALOG_FIELD: float("nan")},
+        }.items():
+            with self.subTest(label=label):
+                self.receipt.write_text(json.dumps(values), encoding="ascii")
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog()
+
+    def test_historical_catalog_refuses_non_ascii_and_duplicate_record_bytes(self):
+        valid = json.dumps(self.seed_historical_receipt())
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
+        duplicate = (valid[:-1] + ', "historical_catalog_models": []}').encode("ascii")
+        other_encodings = (valid.encode(encoding) for encoding in (
+            "utf-16", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"
+        ))
+        for raw in (duplicate, *other_encodings, b'["version"]'):
+            with self.subTest(raw=raw[:30]):
+                self.receipt.write_bytes(raw)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog()
+
+    def test_historical_catalog_checks_label_build_and_lock_identity(self):
+        valid = self.seed_historical_receipt()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog(build="b" * 64)
+        different = valid | {"enrollment": valid["enrollment"] | {"label": "another"}}
+        self.receipt.write_text(json.dumps(different), encoding="ascii")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        self.receipt.write_text(json.dumps(valid), encoding="ascii")
+        self.replace_private_file(self.lock)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+
+    def test_historical_catalog_preflight_refuses_invalid_deadlines_before_storage(self):
+        now = time.monotonic()
+        with patch.object(self.journal, "_registration_root", side_effect=AssertionError("storage was touched")):
+            for deadline in (False, now - 1, float("nan"), float("inf"), "future", object()):
+                with self.subTest(deadline=deadline):
+                    with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                        self.historical_catalog(deadline=deadline)
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog(build="invalid")
+
+    def test_historical_catalog_uses_a_shared_lock_and_refuses_writer_within_deadline(self):
+        self.seed_historical_receipt()
+        with self.lock.open("rb") as peer:
+            fcntl.flock(peer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertEqual(self.historical_catalog().models, (_FLASH,))
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (patch.object(registration, "_LOCK_TIME", 10),
+                  patch.object(registration.time, "monotonic", side_effect=(10, 10, 10, 10.05, 10.1)),
+                  patch.object(registration.time, "sleep") as wait):
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog(deadline=10.1)
+                wait.assert_called_once_with(.025)
+
+    def test_historical_catalog_rechecks_deadline_after_closing_all_pins(self):
+        self.seed_historical_receipt()
+        with patch.object(registration.time, "monotonic", side_effect=(10, 10, 10, 11)):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog(deadline=11)
+
+    def test_historical_catalog_refuses_held_lock_and_changed_ready_marker(self):
+        self.seed_historical_receipt()
+        for marker in (b"", b"!", b"RR"):
+            with self.subTest(marker=marker):
+                self.lock.write_bytes(marker)
+                with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                    self.historical_catalog()
+        self.lock.write_bytes(b"R")
+        real_pread = os.pread
+
+        def change_marker(fd, length, offset):
+            if length == registration._LIMIT + 1:
+                self.lock.write_bytes(b"!")
+            return real_pread(fd, length, offset)
+
+        with patch.object(registration.os, "pread", side_effect=change_marker):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+
+    def test_historical_catalog_refuses_same_byte_replacement_with_original_descriptor_open(self):
+        self.seed_historical_receipt()
+        original = self.receipt.stat()
+        real_decode = registration._decode
+
+        def replace_after_read(raw):
+            self.replace_private_file(self.receipt)
+            return real_decode(raw)
+
+        with patch.object(registration, "_decode", side_effect=replace_after_read):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+        self.assertNotEqual(self.receipt.stat().st_ino, original.st_ino)
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
+
+    def test_historical_catalog_refuses_in_place_metadata_change(self):
+        self.seed_historical_receipt()
+        real_decode = registration._decode
+
+        def change_after_read(raw):
+            info = self.receipt.stat()
+            os.utime(self.receipt, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
+            return real_decode(raw)
+
+        with patch.object(registration, "_decode", side_effect=change_after_read):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+
+    def test_historical_catalog_refuses_short_oversized_and_linked_record_reads(self):
+        self.seed_historical_receipt()
+        original = self.receipt.read_bytes()
+        real_pread = os.pread
+
+        def short(fd, length, offset):
+            raw = real_pread(fd, length, offset)
+            return raw[:-1] if length == registration._LIMIT + 1 else raw
+
+        with patch.object(registration.os, "pread", side_effect=short):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+        self.receipt.write_bytes(original.ljust(registration._LIMIT + 1))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+        other = self.slot / "fixture-record"
+        self.receipt.rename(other)
+        other.write_bytes(original)
+        self.receipt.symlink_to(other.name)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.historical_catalog()
+
+    def test_historical_catalog_uses_only_read_only_pins_and_exposes_only_models(self):
+        self.seed_historical_receipt()
+        real_open = os.open
+        opened = []
+        pins = []
+
+        def read_only(path, flags, *args, **kwargs):
+            self.assertEqual(flags & (os.O_ACCMODE | os.O_CREAT | os.O_TRUNC), os.O_RDONLY)
+            if not flags & os.O_DIRECTORY:
+                opened.append(path)
+            fd = real_open(path, flags, *args, **kwargs)
+            pins.append(fd)
+            return fd
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(registration.os, "open", side_effect=read_only))
+            for operation in ("mkdir", "fsync", "fchmod", "write", "pwrite", "unlink", "rename", "replace"):
+                stack.enter_context(patch.object(registration.os, operation,
+                                                 side_effect=AssertionError("historical read attempted a write")))
+            receipt = self.historical_catalog()
+        self.assertEqual(asdict(receipt), {"models": (_FLASH,)})
+        self.assertEqual(opened, ["registration.lock", "registration.json"])
+        for fd in pins:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_historical_catalog_propagates_control_flow_and_closes_all_pins(self):
+        self.seed_historical_receipt()
+        original = self.receipt.stat()
+        real_close = os.close
+
+        def close_with_error(fd):
+            sampled = os.path.samestat(original, os.fstat(fd))
+            real_close(fd)
+            if sampled:
+                raise OSError(errno.EIO, "synthetic close failure")
+
+        for interruption in (KeyboardInterrupt(), SystemExit(1)):
+            with self.subTest(interruption=type(interruption)):
+                with (patch.object(registration, "_decode", side_effect=interruption),
+                      patch.object(registration.os, "close", side_effect=close_with_error)):
+                    with self.assertRaises(type(interruption)) as raised:
+                        self.historical_catalog()
+                self.assertIs(raised.exception, interruption)
+                self.assertEqual(self.historical_catalog().models, (_FLASH,))
+        with patch.object(registration.os, "close", side_effect=close_with_error):
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+                self.historical_catalog()
+        self.assertEqual(self.historical_catalog().models, (_FLASH,))
+
+    def test_historical_catalog_cleanup_preserves_first_interrupt(self):
+        self.seed_historical_receipt()
+        for later_control in (None, SystemExit(1)):
+            with self.subTest(later_control=later_control):
+                self.assert_historical_catalog_cleanup_priority(KeyboardInterrupt(), later_control)
+
+    def test_historical_catalog_cleanup_preserves_first_exit(self):
+        self.seed_historical_receipt()
+        for later_control in (None, KeyboardInterrupt()):
+            with self.subTest(later_control=later_control):
+                self.assert_historical_catalog_cleanup_priority(SystemExit(1), later_control)
+
+    def test_historical_catalog_cleanup_preserves_control_from_the_read_body(self):
+        self.seed_historical_receipt()
+        for body_control, first, later in (
+            (KeyboardInterrupt(), SystemExit(2), KeyboardInterrupt()),
+            (SystemExit(1), KeyboardInterrupt(), SystemExit(2)),
+        ):
+            with self.subTest(body_control=type(body_control)):
+                self.assert_historical_catalog_cleanup_priority(
+                    first, later, body_error=body_control, body_context=OSError(errno.EIO, "synthetic read error"),
+                )
+
+    def test_historical_catalog_cleanup_keeps_read_error_as_control_cause(self):
+        self.seed_historical_receipt()
+        for first, later in ((KeyboardInterrupt(), SystemExit(1)), (SystemExit(1), KeyboardInterrupt())):
+            with self.subTest(first=type(first)):
+                self.assert_historical_catalog_cleanup_priority(
+                    first, later, body_error=OSError(errno.EIO, "synthetic read error"),
+                )
+
+    def assert_historical_catalog_cleanup_priority(self, first_control, later_control, *,
+                                                   body_error=None, body_context=None):
+        real_open, real_close = os.open, os.close
+        opened, closed = [], []
+        failures = {1: first_control, 2: OSError(errno.EIO, "ordinary close failure")}
+        if later_control is not None:
+            failures[3] = later_control
+
+        def remember_open(*args, **kwargs):
+            fd = real_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        def interrupt_close(fd):
+            closed.append(fd)
+            real_close(fd)
+            if failure := failures.get(len(closed)):
+                raise failure
+
+        def fail_read(_raw):
+            if body_context is None:
+                raise body_error
+            try:
+                raise body_context
+            except OSError:
+                raise body_error
+
+        with (ExitStack() as faults,
+              patch.object(registration.os, "open", side_effect=remember_open),
+              patch.object(registration.os, "close", side_effect=interrupt_close)):
+            if body_error is not None:
+                faults.enter_context(patch.object(registration, "_decode", side_effect=fail_read))
+            with self.assertRaises((KeyboardInterrupt, SystemExit)) as raised:
+                self.historical_catalog()
+        expected = body_error if isinstance(body_error, (KeyboardInterrupt, SystemExit)) else first_control
+        self.assertIs(raised.exception, expected)
+        self.assertEqual(closed, list(reversed(opened)))
+        if isinstance(body_error, OSError):
+            self.assertIs(raised.exception.__cause__, body_error)
+        if body_context is not None:
+            self.assertIs(raised.exception.__context__, body_context)
 
     def test_wrong_generation_and_unstarted_cold_check_cannot_record_observation(self):
         enrollment, _ = self.enroll()
@@ -878,6 +1187,283 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaises(registration.RegistrationUnavailable):
             self.journal.begin(BUILD)
         self.assertEqual(list(someplace.iterdir()), [])
+
+
+def _record_values(**changes):
+    enrollment = registration.Enrollment(LABEL, "1" * 32, "2" * 32, "3" * 32, BUILD,
+                                         registration.FileIdentity(1, 2), registration.FileIdentity(1, 3))
+    record = registration._Record(1, enrollment, registration.FileIdentity(1, 4), registration.Phase.PENDING)
+    values = registration._encode(record)
+    values.update(changes)
+    return values
+
+
+class RegistrationCodecTest(unittest.TestCase):
+    def decode(self, **changes):
+        return registration._decode(json.dumps(_record_values(**changes)).encode())
+
+    def test_a_valid_pending_record_round_trips(self):
+        self.assertIs(self.decode().phase, registration.Phase.PENDING)
+
+    def test_identities_nonces_credentials_and_labels_must_match_the_phase(self):
+        enrollment = _record_values()["enrollment"]
+        for name, changes in (
+            ("negative device", {"lock_identity": {"device": -1, "inode": 4}}),
+            ("nonce while pending", {"check_nonce": "a" * 32}),
+            ("credential while pending", {"credential_identity": {"device": 1, "inode": 5}}),
+            ("invalid label", {"enrollment": {**enrollment, "label": "Bad Label"}}),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(registration.RegistrationUnavailable, "receipt"):
+                self.decode(**changes)
+
+    def test_storage_errors_become_one_redacted_refusal(self):
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "settlement storage"):
+            with registration._metadata_storage_errors():
+                raise OSError("private path detail")
+
+
+class ColdReplicaTest(unittest.TestCase):
+    def setUp(self):
+        self.runtime = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-google-replica-")))
+        self.runtime.chmod(0o700)
+        self.root = self.runtime / "oc-g-replica"
+        (self.root / "profile").mkdir(parents=True, mode=0o700)
+        self.fds = [os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                    for path in (self.runtime, self.root, self.root / "profile")]
+        for fd in self.fds:
+            self.addCleanup(os.close, fd)
+
+    def replica(self):
+        replica = registration.ColdReplica(self.root, *self.fds, "unit", lambda *_: None, lambda *_: None)
+        self.addCleanup(replica.close)
+        return replica
+
+    def test_descriptor_duplication_failure_leaves_nothing_open(self):
+        duplicate = os.dup
+        calls = []
+
+        def fail_second(fd):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError("descriptor limit")
+            return duplicate(fd)
+
+        before = os.listdir("/proc/self/fd")
+        with patch.object(registration.os, "dup", side_effect=fail_second), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "descriptors are unavailable"):
+            registration.ColdReplica(self.root, *self.fds, "unit", None, None)
+        self.assertEqual(os.listdir("/proc/self/fd"), before)
+
+    def test_a_closed_or_moved_replica_cannot_be_mounted(self):
+        replica = self.replica()
+        self.assertEqual(replica.mount_path(), self.root / "profile")
+        (self.root / "profile").rename(self.root / "moved")
+        (self.root / "profile").mkdir(mode=0o700)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "mount changed"):
+            replica.mount_path()
+        shutil.rmtree(self.root / "profile")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "mount changed"):
+            replica.mount_path()
+        replica.close()
+        replica.close()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "retired"):
+            replica.mount_path()
+
+    def test_binding_is_one_service_and_invocation(self):
+        replica = self.replica()
+        service = object()
+        replica._bind(service, "invocation")
+        replica._bind(service, "invocation")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "already bound"):
+            replica._bind(object(), "invocation")
+
+    def test_removal_refuses_an_existing_quarantine_a_swapped_tree_or_an_incomplete_delete(self):
+        replica = self.replica()
+        (self.runtime / replica._quarantine).mkdir()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "cleanup is unavailable"):
+            replica._remove_files()
+        (self.runtime / replica._quarantine).rmdir()
+        decoy = self.runtime / "decoy"
+        decoy.mkdir(mode=0o700)
+        rename = os.rename
+
+        def swap(source, target, **kwargs):
+            if target == "replica":
+                return rename("decoy", target, **kwargs)
+            return rename(source, target, **kwargs)
+
+        with patch.object(registration.os, "rename", side_effect=swap), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "could not identify"):
+            replica._remove_files()
+
+    def test_removal_must_be_confirmed_absent(self):
+        replica = self.replica()
+        with patch.object(replica, "_deletion_absent", return_value=False), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "incomplete"):
+            replica._remove_files()
+        with patch.object(registration.os, "fstat", side_effect=OSError("gone")), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "cannot be verified"):
+            replica._deletion_absent()
+
+
+class RegistrationStorageRefusalTest(unittest.TestCase):
+    """The journal's storage pins, lock and receipt checks."""
+
+    setUp = RegistrationTests.setUp
+
+    def begun(self):
+        self.journal.begin(BUILD)
+
+    def test_labels_bindings_and_typed_inputs_are_checked_first(self):
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "invalid Google registration label"):
+            registration.RegistrationJournal("Bad Label")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "artifact binding"):
+            self.journal.begin("short")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "invalid Google enrollment"):
+            self.enterContext(self.journal.enrollment_profile(object()))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "invalid Google cold check"):
+            self.enterContext(self.journal.cold_profile(object()))
+        enrollment = registration.Enrollment(LABEL, "1" * 32, "2" * 32, "3" * 32, BUILD,
+                                             registration.FileIdentity(1, 2), registration.FileIdentity(1, 3))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "registration is unavailable"):
+            self.enterContext(self.journal.enrollment_profile(enrollment))
+
+    def test_state_needs_the_workstation_account_and_no_sandbox_overlap(self):
+        with patch.object(registration.os, "geteuid", return_value=0), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "workstation account"):
+            self.journal.status()
+        (self.home / ".local").mkdir()
+        (self.home / "opencode-sandbox").symlink_to(self.home / ".local")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "overlaps the sandbox"):
+            self.journal.begin(BUILD)
+
+    def test_missing_storage_while_creating_is_unavailable(self):
+        with patch.object(self.journal, "_registration_root", side_effect=FileNotFoundError("gone")), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "storage is unavailable"):
+            self.journal.begin(BUILD)
+
+    def test_a_new_profile_must_be_empty(self):
+        enrollment = self.journal.begin(BUILD)
+        (self.root / "profiles" / enrollment.generation / "planted").write_bytes(b"")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "not empty"):
+            self.enterContext(self.journal.enrollment_profile(enrollment))
+
+    def test_registration_directories_must_stay_private(self):
+        self.begun()
+        with self.journal._locked() as slot:
+            self.slot.chmod(0o750)
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "not private"):
+                slot.directory.verify()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "not private"):
+            self.journal.status()
+        self.slot.chmod(0o700)
+        with ExitStack() as pins, self.journal._locked() as slot, self.assertRaises(FileExistsError):
+            registration._child(pins, slot.root, "registrations", create=True, exclusive=True)
+
+    def test_the_lock_and_receipt_must_be_the_private_files_that_were_opened(self):
+        self.begun()
+        with self.journal._locked() as slot:
+            replacement = self.slot / "replacement"
+            replacement.write_bytes(self.lock.read_bytes())
+            replacement.chmod(0o600)
+            os.replace(replacement, self.lock)
+            with self.assertRaisesRegex(registration.RegistrationUnavailable, "lock changed"):
+                slot.verify()
+
+    def test_a_linked_or_oversized_receipt_is_refused(self):
+        self.begun()
+        alias = self.slot / "alias"
+        os.link(self.receipt, alias)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "unsafe"):
+            self.journal.status()
+        alias.unlink()
+        self.receipt.write_bytes(b" " * (registration._LIMIT + 1))
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "oversized"):
+            self.journal.status()
+
+    def test_lock_markers_must_be_written_whole(self):
+        write = os.pwrite
+
+        def short(marker):
+            return lambda fd, data, offset: 0 if data == marker else write(fd, data, offset)
+
+        with patch.object(registration.os, "pwrite", side_effect=short(registration._LOCK_HOLD)), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "writes are unavailable"):
+            self.journal.begin(BUILD)
+
+    def test_a_ready_marker_that_cannot_be_written_relatches_the_lock(self):
+        write = os.pwrite
+
+        def short_ready(fd, data, offset):
+            return 0 if data == registration._LOCK_READY else write(fd, data, offset)
+
+        with patch.object(registration.os, "pwrite", side_effect=short_ready), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "ready marker"):
+            self.journal.begin(BUILD)
+        self.assertEqual(self.lock.read_bytes(), registration._LOCK_HOLD)
+
+    def test_an_interrupted_lock_parking_reports_its_uncertainty(self):
+        self.begun()
+        with self.journal._locked() as slot, \
+                patch.object(registration._Slot, "verify", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt) as raised:
+            slot._park_lock(None)
+        self.assertTrue(raised.exception.__notes__)
+
+    def test_temporary_cleanup_tolerates_absence_and_keeps_an_interrupt(self):
+        self.begun()
+        for error in (FileNotFoundError("gone"), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__), self.journal._locked() as slot, \
+                    patch.object(registration.os, "replace", side_effect=OSError("replace failed")), \
+                    patch.object(registration.os, "unlink", side_effect=error), \
+                    self.assertRaises((OSError, KeyboardInterrupt)) as raised:
+                slot.store(slot.fetch())
+            if isinstance(error, KeyboardInterrupt):
+                self.assertIs(raised.exception, error)
+            for leftover in self.slot.glob(".registration-*"):
+                leftover.unlink()
+            self.lock.write_bytes(registration._LOCK_READY)
+
+    def test_acquisition_checks_the_owner_errors_and_the_deadline(self):
+        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "owner is unavailable"):
+            registration._acquire(fd, authorized=lambda: False)
+        with patch.object(registration.fcntl, "flock", side_effect=OSError(errno.EBADF, "bad")), \
+                self.assertRaises(OSError):
+            registration._acquire(fd)
+        clock = iter((0.0, 0.0, 100.0))
+        with patch.object(registration.fcntl, "flock", side_effect=OSError(errno.EAGAIN, "busy")), \
+                patch.object(registration.time, "monotonic", side_effect=lambda: next(clock, 100.0)), \
+                self.assertRaisesRegex(registration.RegistrationUnavailable, "busy"):
+            registration._acquire(fd)
+
+
+class EnrollmentHeldProfileTest(unittest.TestCase):
+    """Native binding and completion checks of a held enrollment profile."""
+
+    setUp = RegistrationTests.setUp
+
+    def test_binding_completion_and_saving_need_the_enrollment_phase(self):
+        from oc_google.native_service import NativeInvocation, NativeService
+
+        enrollment = self.journal.begin(BUILD)
+        with self.journal.enrollment_profile(enrollment) as profile:
+            held = profile.bind_subject.__self__
+            identity = NativeInvocation("unit", "c" * 32, b"/fixture", 123)
+            service = NativeService("unit", None, "fixture", enrollment_scope=object())
+            object.__setattr__(service, "attested", identity)
+            profile.reserve_enrollment_spawn(lambda: True)
+            with patch.object(NativeService, "invocation", return_value=identity), \
+                    self.assertRaisesRegex(registration.RegistrationUnavailable, "launch phase is unavailable"):
+                profile.bind_native_invocation(service, authorized=lambda: True)
+            held._native = SimpleNamespace(invocation=lambda: identity)
+            held._invocation = identity
+            _NATIVE_CURRENT(held)
+            with patch.object(held, "_phase_retirement"), \
+                    self.assertRaisesRegex(registration.RegistrationUnavailable, "enrollment is not active"):
+                profile.complete_enrollment(service, None, completion=None, authorized=lambda: True)
+            held._save(held._record)
 
 
 if __name__ == "__main__":

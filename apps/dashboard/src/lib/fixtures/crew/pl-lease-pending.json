@@ -1,0 +1,565 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "pl-lease-pending",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:32:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.header": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "approval_inbox_pending": 1,
+        "human_inbox_open": 0,
+        "health_ribbon": [],
+        "quota": [],
+        "paid_fallback": {
+          "locked": true
+        },
+        "orchestrator": {
+          "kind": "orchestrator",
+          "status": "offline",
+          "summary_code": "idle",
+          "summary_params": [],
+          "last_activity": 1795642200000
+        }
+      }
+    },
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "projects": [
+          {
+            "id": "pl-proj-1",
+            "label": {
+              "text": "crew-demo",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": []
+          }
+        ]
+      }
+    },
+    "query.targets.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "targets": []
+      }
+    },
+    "query.approvals.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "approvals": [
+          {
+            "request_id": "apr-pl-01",
+            "revision": 1,
+            "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
+            "kind": "workflow_run_lease",
+            "status": "pending",
+            "subject": {
+              "worker_enrollment": "local",
+              "job_incarnation": "inc-pl-dashboard",
+              "channel": "operator"
+            },
+            "intent": {
+              "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
+              "source": "operator",
+              "truncated": false
+            },
+            "operation": "start_workflow",
+            "alias": "run-pl-01",
+            "pin": {
+              "target": "run-pl-01",
+              "revision": 1,
+              "alias_generation": 1
+            },
+            "scope": {},
+            "capability": "workflow_run",
+            "reference": "ref-apr-pl-01",
+            "expires_at_ms": 1795644000000,
+            "expires_at": 1,
+            "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+            "operator_session": "op-session-pl-01",
+            "requester_role": "operator"
+          }
+        ]
+      }
+    },
+    "query.approval.get:apr-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "request_id": "apr-pl-01",
+        "revision": 1,
+        "digest": "0000000000000000e6a12690ef76ec7b42e49cb2821906149453842ca26a419d",
+        "kind": "workflow_run_lease",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "operator"
+        },
+        "intent": {
+          "text": "Start builtin/prd-delivery-pipeline as crew-ship-01",
+          "source": "operator",
+          "truncated": false
+        },
+        "operation": "start_workflow",
+        "alias": "run-pl-01",
+        "pin": {
+          "target": "run-pl-01",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "workflow_run",
+        "reference": "ref-apr-pl-01",
+        "expires_at_ms": 1795644000000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "operator",
+        "kind_body": {
+          "requested_by": "operator",
+          "inputs": {
+            "instance_name": "crew-ship-01",
+            "repo_id": "oc-sandbox",
+            "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "task_title": {
+              "text": "Ship Wave 1 gate",
+              "source": "operator",
+              "truncated": false
+            },
+            "task_brief_md": {
+              "text": "Ship the Wave 1 gate.\n\t- scope: `oc-sandbox` only\n\t- title: \"Ship Wave 1 gate\"\n\t- notes: C:\\fixture\\notes\n\t- team: \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 (ZWJ sequence)\n\t- tree: \ud83c\udf32\n",
+              "source": "operator",
+              "truncated": false
+            }
+          },
+          "run_id": "run-pl-01",
+          "workflow_id": "builtin/prd-delivery-pipeline",
+          "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+          "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+          "route_kind": "synthetic",
+          "owner_role": "operator",
+          "autonomy": "nudge_bounded",
+          "target_scope": [],
+          "allowed_orchestrator_signals": [],
+          "reachable_effects": [
+            "acquire_lane_lease",
+            "post_human_gate",
+            "run_safe_verify",
+            "spawn_lane",
+            "terminal_complete",
+            "terminal_fail",
+            "terminal_reject"
+          ],
+          "lane_caps": {
+            "max_turns": 12,
+            "max_review_rounds": 2,
+            "max_spawns": 4
+          },
+          "max_nudges": 0,
+          "max_decisions": 0,
+          "max_blind_checks": 0,
+          "lease_expires_at_ms": 1795649400000,
+          "semantics_version": "wave1-statechart-v1",
+          "is_resume_batch": false,
+          "resume_from_run_id": null
+        }
+      }
+    },
+    "query.inbox.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "items": []
+      }
+    },
+    "query.workflows.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "workflows": [
+          {
+            "workflow_id": "builtin/prd-delivery-pipeline",
+            "origin": "builtin",
+            "workflow_rev": 1,
+            "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+            "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "name": {
+              "text": "PRD delivery pipeline",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "runs": []
+      }
+    },
+    "query.workflow.definition:builtin/prd-delivery-pipeline": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 110,
+      "data": {
+        "workflow_id": "builtin/prd-delivery-pipeline",
+        "origin": "builtin",
+        "workflow_rev": 1,
+        "name": {
+          "text": "PRD delivery pipeline",
+          "source": "builtin",
+          "truncated": false
+        },
+        "description": {
+          "text": "Ship one lane, verify it with a deterministic probe, then wait for a human review that pauses only this lane.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "skill_sha256": "0000000000000000b99b1d807412db19a9a96d6210b6533afdc4c1e77128c7c2",
+        "mode": "statechart",
+        "autonomy": "nudge_bounded",
+        "stages": [
+          {
+            "node_ref": 0,
+            "kind": "ship_lane",
+            "name": {
+              "text": "Ship lane",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "ship",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 1,
+            "kind": "deterministic",
+            "name": {
+              "text": "Verify",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "verify",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 2,
+            "kind": "human_gate_async",
+            "name": {
+              "text": "PRD human review",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "prd_human_review",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 3,
+            "kind": "terminal",
+            "name": {
+              "text": "Completed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "completed",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 4,
+            "kind": "terminal",
+            "name": {
+              "text": "Rejected",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "rejected",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "node_ref": 5,
+            "kind": "terminal",
+            "name": {
+              "text": "Failed",
+              "source": "builtin",
+              "truncated": false
+            },
+            "authored_key": {
+              "text": "failed",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "transitions": [
+          {
+            "from_ref": 0,
+            "to_ref": 1,
+            "guard_present": true
+          },
+          {
+            "from_ref": 0,
+            "to_ref": 5,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 2,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 0,
+            "guard_present": true
+          },
+          {
+            "from_ref": 1,
+            "to_ref": 5,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 3,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 0,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 4,
+            "guard_present": true
+          },
+          {
+            "from_ref": 2,
+            "to_ref": 5,
+            "guard_present": true
+          }
+        ],
+        "effects": [
+          {
+            "code": "acquire_lane_lease"
+          },
+          {
+            "code": "post_human_gate"
+          },
+          {
+            "code": "run_safe_verify"
+          },
+          {
+            "code": "spawn_lane"
+          },
+          {
+            "code": "terminal_complete"
+          },
+          {
+            "code": "terminal_fail"
+          },
+          {
+            "code": "terminal_reject"
+          }
+        ],
+        "limits": [
+          {
+            "code": "max_turns",
+            "value": 12
+          },
+          {
+            "code": "max_review_rounds",
+            "value": 2
+          },
+          {
+            "code": "max_spawns",
+            "value": 4
+          },
+          {
+            "code": "max_nudges",
+            "value": 0
+          },
+          {
+            "code": "max_decisions",
+            "value": 0
+          },
+          {
+            "code": "max_blind_checks",
+            "value": 0
+          }
+        ],
+        "triggers": []
+      }
+    },
+    "query.workflow.run:run-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dviaxh5lgls3gm5ptujzdsy2vlm",
+      "ok": false,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "error": {
+        "code": "UNAUTHORIZED"
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    },
+    {
+      "path": "/frames/query.approvals.list/data/approvals/0/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/digest",
+      "label": "crew/approval/apr-pl-01/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-01/data/kind_body/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.workflow.definition:builtin~1prd-delivery-pipeline/data/skill_sha256",
+      "label": "crew/skill/prd-delivery-pipeline"
+    }
+  ]
+}

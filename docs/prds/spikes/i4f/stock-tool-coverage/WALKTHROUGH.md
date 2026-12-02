@@ -259,3 +259,9 @@ identity and completeness needed to make a coverage claim.
   both hops, an independently pinned expected manifest, and the existing V3
   receipt checker. Keep capture and transfer identity supplied by their owners.
   The model-facing projection and actual tool effects require separate evidence.
+- [x] Join pretrusted V3 patch pilot and Add File workspace receipts
+  (`codex/stock-pilot-workspace-v3`). The offline entry verifies the independent
+  manifest pin, binds the workspace to the same placement, generation, call and
+  both transfers, and checks the in-process effect and role-matched visibility
+  receipts. V2 receipts retain their existing entry. Physical observation and
+  capture custody remain open.

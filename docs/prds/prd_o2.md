@@ -246,9 +246,10 @@ tests.
   integration in hosted CI vs local-only).
 - [ ] `(decision needed)` Select Option O2-G or O2-H for Tier 2 (protected-Environment `main`-only
   live inference smoke vs local-only; PR-triggered secrets remain disallowed).
-- [ ] `(decision needed)` Decide whether `tools/ci/core_coverage.py` should expand beyond
+- [x] Decide whether `tools/ci/core_coverage.py` should expand beyond
   `oc_bridge_merge.py` and `oc_controller.py` as additional Python modules stabilize.
-  The same list feeds SonarQube Cloud coverage, including `tools/dashboard/` after
-  `dashboard-gates` merges. Keep it in step with
+  **Decided by the owner on 2026-12-01: by package, each at 100%, one PR per package.** The
+  same list feeds SonarQube Cloud coverage, including `tools/dashboard/` after
+  `dashboard-gates` merges. The order and status are in
   [prd_k1 section 2](prd_k1.md#2--what-the-report-measures).
 - [ ] Run Gate 1 walkthrough review before implementing each selected tier.

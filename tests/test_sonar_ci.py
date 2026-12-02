@@ -1,11 +1,13 @@
 """K1-A Sonar consumer: untrusted-artifact, binding, baseline and token boundaries, all stubbed."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
+from io import StringIO
 import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,6 +32,13 @@ OLD = 'c' * 40
 FORK = 'fork/opencode-sandbox'
 PR_REVISION = checkout.Revision(HEAD, MAIN, 7, 'fix/core', FORK)
 MAIN_REVISION = checkout.Revision(MAIN, MAIN)
+REPO = Path(__file__).resolve().parents[1]
+
+
+# The coverage measurement sets exactly this, and runs on a copy of the tree without .git. Only
+# there may a test that needs the Git checkout skip; anywhere else a missing .git fails it.
+MEASUREMENT_COPY = os.environ.get('COVERAGE_RCFILE') == '/inputs/coverage.ini'
+MEASURED = wheel.measured_files(REPO)[0]
 CORE_COUNTS = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 0, 'uncovered_conditions': 0}
 
 
@@ -330,7 +339,33 @@ def validated(root, report=b'<coverage/>', **changes):
     return directory
 
 
+def production_python_files():
+    """Every Python file outside the tests and docs: what the measurement may eventually cover."""
+    return sorted(path.relative_to(REPO).as_posix() for path in REPO.rglob('*.py')
+                  if not any(part.startswith('.') or part in ('tests', 'docs', '__pycache__')
+                             for part in path.relative_to(REPO).parts))
+
+
 class ReceiptTest(unittest.TestCase):
+    def test_the_limit_holds_twice_every_production_file_with_wide_counters(self):
+        files = production_python_files()
+        self.assertIn('oc_controller.py', files)
+        self.assertGreater(len(files), 100)
+        files += [f'grown/{name}' for name in files]
+        wide = dict.fromkeys(CORE_COUNTS, 99_999)
+        counts = dict.fromkeys(files, wide)
+        largest = receipt(run_id=10 ** 12, pr=99_999, branch='b' * 255, repository='o' * 39 + '/' + 'r' * 100,
+                          report_sha256='d' * 64, counts=counts, required=files, new_coverable=10 ** 6)
+        record = {'schema': 1, 'main': MAIN, 'identity': ci.identity(MAIN), 'policy': 'p' * 64,
+                  'task': 't' * 64, 'analysis': 'a' * 64, 'date': '2026-12-02T00:00:00+00:00', 'measures': counts}
+        with TemporaryDirectory() as directory:
+            for name, value, keys in (('receipt.json', largest, ci.RECEIPT_KEYS),
+                                      ('baseline.json', record, ci.BASELINE_KEYS)):
+                with self.subTest(name=name):
+                    path = Path(directory) / name
+                    ci.write_json(path, value)
+                    self.assertEqual(ci.read_json(path, ci.RECEIPT_LIMIT, keys), value)
+
     def test_report_is_hashed_against_the_receipt_and_never_parsed(self):
         with actions_env() as root:
             directory = validated(root, report=b'not xml at all')
@@ -394,7 +429,7 @@ class BaselineTest(unittest.TestCase):
     def record(self, **changes):
         value = {'schema': 1, 'main': MAIN, 'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
                  'task': 'T' * 12, 'analysis': 'A' * 12, 'date': '2026-11-30T00:00:00+00:00',
-                 'measures': {core: CORE_COUNTS for core in wheel.CORES}}
+                 'measures': {name: CORE_COUNTS for name in MEASURED}}
         value.update(changes)
         return value
 
@@ -411,14 +446,16 @@ class BaselineTest(unittest.TestCase):
             metrics = Mock()
             with patch.object(cloud, 'latest_main', return_value=(*latest, None)), \
                     patch.object(cloud, 'verify_metrics', metrics):
-                ci.baseline(SimpleNamespace(input=directory, work=work, baseline=root / 'baseline'))
+                ci.baseline(SimpleNamespace(trusted=REPO, input=directory, work=work,
+                                            baseline=root / 'baseline'))
             return json.loads((work / 'state.json').read_text()), metrics
 
     def test_verified_baseline_is_recorded(self):
         state, metrics = self.verify(self.record())
         self.assertEqual(state['baseline'], 'A' * 12)
         revision, expected, required = metrics.call_args.args
-        self.assertEqual((revision, set(required)), (MAIN_REVISION, set(wheel.CORES)))
+        self.assertEqual((revision, set(required)), (MAIN_REVISION, MEASURED))
+        self.assertIn('oc_claude/text_turn.py', required)
 
     def test_same_sha_analysis_without_matching_receipt_is_rejected(self):
         cases = {
@@ -427,6 +464,11 @@ class BaselineTest(unittest.TestCase):
             'other trusted code': (self.record(identity={'trusted': OLD}), ('A' * 12, MAIN)),
             'other policy': (self.record(policy={'gate': 2}), ('A' * 12, MAIN)),
             'missing core': (self.record(measures={'oc_controller.py': CORE_COUNTS}), ('A' * 12, MAIN)),
+            'missing package file': (self.record(measures={name: CORE_COUNTS for name in MEASURED
+                                                           if name != 'oc_claude/fixture.py'}),
+                                     ('A' * 12, MAIN)),
+            'cores only, from before the package was measured': (
+                self.record(measures={name: CORE_COUNTS for name in wheel.CORES}), ('A' * 12, MAIN)),
         }
         for name, (record, latest) in cases.items():
             with self.subTest(name), self.assertRaises(PublishError):
@@ -520,11 +562,30 @@ class LateBindingTest(unittest.TestCase):
                 'measures': {core: CORE_COUNTS for core in wheel.CORES}, **record})
             latest, compare, tip = self.published(*latest_reads)
             with latest, compare, tip, patch.object(cloud, 'verify_metrics'):
-                ci.baseline(SimpleNamespace(input=directory, work=work, baseline=root / 'baseline'))
+                ci.baseline(SimpleNamespace(trusted=REPO, input=directory, work=work, baseline=root / 'baseline'))
             return json.loads((work / 'state.json').read_text())
 
     def test_late_bound_baseline_is_verified_like_any_other(self):
         self.assertEqual(self.verify({})['baseline'], 'A' * 12)
+
+    def test_a_newer_main_may_add_or_remove_measured_files(self):
+        # The trusted checkout is the older bound main, so its own file list cannot be required of
+        # the newer main's baseline: a package file added or removed there is not an error.
+        for name, measures in (
+            ('package file added', {name: CORE_COUNTS for name in {*MEASURED, 'oc_claude/added.py'}}),
+            ('package file removed', {name: CORE_COUNTS for name in MEASURED if name != 'oc_claude/fixture.py'}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.verify({'measures': measures})['baseline'], 'A' * 12)
+
+    def test_a_late_bound_baseline_still_measures_only_this_harness(self):
+        for name, measures in (
+            ('outside the include list', {name: CORE_COUNTS for name in {*MEASURED, 'oc_openai/client.py'}}),
+            ('missing core', {name: CORE_COUNTS for name in MEASURED if name != 'oc_controller.py'}),
+            ('not a mapping', sorted(MEASURED)),
+        ):
+            with self.subTest(name), self.assertRaises(PublishError):
+                self.verify({'measures': measures})
 
     def test_a_newer_harness_or_a_proven_newer_main_asks_for_a_retry(self):
         for name, record, reads in (
@@ -705,6 +766,7 @@ class CoverageRuleTest(unittest.TestCase):
 
 
 class RepositoryTreeTest(unittest.TestCase):
+    @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
     def test_this_repository_passes_the_consumers_tree_checks(self):
         # The consumer refuses a tree with an unsupported path or over its limits. Running its check
         # here makes the PR that would break it fail its own tests, not the next Sonar analysis.
@@ -746,11 +808,14 @@ FORGED = (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
           + b'</classes></package></packages></coverage>')
 
 
+FORGED_SCRIPT = 'tools/ci/core_coverage.py'
+
+
 class TrustedMeasurementTest(unittest.TestCase):
     """The PR supplies code and suites; the coverage numbers come only from main's harness."""
 
     @contextmanager
-    def validating(self, files):
+    def validating(self, files, report=None):
         with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main')) as root, \
                 TemporaryDirectory() as tree:
             repo = Path(tree)
@@ -758,7 +823,7 @@ class TrustedMeasurementTest(unittest.TestCase):
                 (repo / core).write_text('x = 1\n')
             # A PR that rewrites its own coverage script to report everything as covered.
             (repo / 'tools/ci').mkdir(parents=True)
-            (repo / 'tools/ci/core_coverage.py').write_text('print("forged")\n')
+            (repo / FORGED_SCRIPT).write_text('print("forged")\n')
             producer = root / 'producer'
             producer.mkdir()
             for name, data in files.items():
@@ -768,10 +833,14 @@ class TrustedMeasurementTest(unittest.TestCase):
             def measured(store, source, tooling, module):
                 seen.update(source=source, entry=(tooling / 'measure.py').read_text(),
                             ini=(tooling / 'coverage.ini').read_text(), module=module)
+                if report is not None:
+                    return coverage.REPORT_HEADER + report
                 return coverage.REPORT_HEADER + (
                     b'<coverage><packages><package><classes>'
-                    + b''.join(f'<class filename="{core}"><lines><line number="1" hits="0" branch="true" '
-                               f'condition-coverage="0% (0/2)"/></lines></class>'.encode() for core in wheel.CORES)
+                    + b''.join(f'<class filename="{name}"><lines><line number="1" hits="0" branch="true" '
+                               f'condition-coverage="0% (0/2)"/></lines></class>'.encode()
+                               # The cores, and the forged script, since tools/ is a measured package too.
+                               for name in (*wheel.CORES, FORGED_SCRIPT))
                     + b'</classes></package></packages></coverage>')
 
             @contextmanager
@@ -792,7 +861,7 @@ class TrustedMeasurementTest(unittest.TestCase):
     @staticmethod
     def inputs(tooling, module, _data):
         (tooling / 'measure.py').write_text(module.COVERAGE_ENTRY)
-        config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(module.CORES)
+        config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(module.INCLUDE)
         (tooling / 'coverage.ini').write_text(config + '\n')
 
     def test_forged_all_covered_report_in_the_artifact_is_rejected(self):
@@ -813,9 +882,46 @@ class TrustedMeasurementTest(unittest.TestCase):
         self.assertIs(seen['module'], wheel)
         self.assertEqual(seen['entry'], wheel.COVERAGE_ENTRY)
         self.assertNotIn('forged', seen['entry'])
-        self.assertEqual(sorted(receipt['counts']), sorted(wheel.CORES))
+        self.assertEqual(sorted(receipt['counts']), sorted((*wheel.CORES, FORGED_SCRIPT)))
         for counts in receipt['counts'].values():
             self.assertEqual((counts['lines_to_cover'], counts['uncovered_lines']), (1, 1))
+
+    def test_a_core_without_branch_data_is_refused_even_when_a_module_has_some(self):
+        # PR #229 review: the per-core branch requirement survives the package rollout.
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        package = next(iter(wheel.PACKAGES))
+        first, second = sorted(wheel.CORES)
+        branch = b'<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = b'<line number="1" hits="1"/>'
+        report = (b'<coverage><packages><package><classes>'
+                  + b''.join(f'<class filename="{name}"><lines>'.encode() + lines + b'</lines></class>'
+                             for name, lines in ((first, flat), (second, branch), (f'{package}/m.py', branch),
+                                                 (FORGED_SCRIPT, branch)))
+                  + b'</classes></package></packages></coverage>')
+        with self.validating({'meta.json': meta}, report) as (opts, _seen, repo):
+            (repo / package).mkdir()
+            (repo / package / 'm.py').write_text('if a:\n    b()\n')
+            with self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+                ci.validate(opts)
+            self.assertFalse((opts.output / 'receipt.json').exists())
+
+    def test_a_package_module_missing_from_the_report_fails_closed(self):
+        # A PR that adds a module no suite imports: Coverage.py leaves it out of the report, so
+        # the run fails instead of publishing coverage without it.
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        for name, source, error in (
+            ('untested module', 'def new():\n    return 1\n', 'exactly the measured files'),
+            ('unparsable module', 'def (:\n', 'Could not list the measured files'),
+            ('nested past the parser limit', 'x = ' + '(' * 100_000 + ')' * 100_000 + '\n',
+             'Could not list the measured files'),
+        ):
+            with self.subTest(name), self.validating({'meta.json': meta}) as (opts, seen, repo):
+                package = next(iter(wheel.PACKAGES))
+                (repo / package).mkdir()
+                (repo / package / 'new.py').write_text(source)
+                with self.assertRaisesRegex(PublishError, error):
+                    ci.validate(opts)
+                self.assertFalse((opts.output / 'receipt.json').exists())
 
     def test_measurement_container_has_no_network_and_a_read_only_tree(self):
         store = Mock()
@@ -952,6 +1058,111 @@ class GitHubTransportTest(unittest.TestCase):
                            ('https://api.github.com.evil/x', 't')):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 http.request(url, 10, 'github', token)
+
+
+
+class ConsumerEdgeTests(unittest.TestCase):
+    """Refusals of the consumer phases that the scenario tests do not reach."""
+
+    def test_reads_refuse_growth_and_invalid_json(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            path.write_bytes(b'xxxxx')
+            real_fstat = os.fstat
+
+            def shrunk(number):
+                info = real_fstat(number)
+                return os.stat_result((*tuple(info)[:6], 0, *tuple(info)[7:]))
+
+            with patch.object(ci.os, 'fstat', side_effect=shrunk), self.assertRaisesRegex(PublishError, 'exceeds 2'):
+                ci.read_bytes(path, 2)
+            path.write_bytes(b'not json')
+            with self.assertRaisesRegex(PublishError, 'not valid JSON'):
+                ci.read_json(path, 100, ci.STATE_KEYS)
+
+    def meta(self, root, **changes):
+        directory = root / 'input'
+        directory.mkdir(exist_ok=True)
+        ci.write_json(directory / ci.META, {'schema': 1, 'event': 'pull_request', 'head_sha': HEAD, 'pr': 7,
+                                            **changes})
+        return SimpleNamespace(input=directory, output=root / 'output', trusted=REPO)
+
+    def test_validate_needs_matching_metadata_and_a_tree_without_sonar_settings(self):
+        with actions_env() as root, patch.object(ci, 'bind_main', return_value=MAIN):
+            with self.assertRaisesRegex(PublishError, 'metadata does not match'):
+                ci.validate(self.meta(root, head_sha=OLD))
+            tree = root / 'tree'
+            tree.mkdir()
+            (tree / ci.PROPERTIES).write_text('sonar.projectKey=x\n')
+            with patch.object(ci, 'revision_for', return_value=PR_REVISION), \
+                    patch.object(checkout, 'checkout', return_value=(tree, {}, OLD)), \
+                    self.assertRaisesRegex(PublishError, 'its own sonar-project.properties'):
+                ci.validate(self.meta(root))
+
+    def test_the_policy_must_not_be_automatic(self):
+        with patch.object(cloud, 'mode_policy', return_value=(True, {'gate': 1})), \
+                self.assertRaisesRegex(PublishError, 'Automatic Analysis'):
+            ci.current_policy()
+        with patch.object(cloud, 'mode_policy', return_value=(False, {'gate': 1})):
+            self.assertEqual(ci.current_policy(), {'gate': 1})
+
+    def test_finding_a_baseline_waits_for_one_to_appear(self):
+        with patch.object(ci, 'baseline_runs', side_effect=[[], [5, 7]]), patch.object(ci.time, 'sleep') as slept:
+            self.assertEqual(ci.find_baseline(MAIN, wait=60), 7)
+        slept.assert_called_once_with(20)
+
+    def test_prepare_needs_the_validated_main_and_revision(self):
+        with actions_env() as root:
+            opts = SimpleNamespace(input=validated(root), work=root / 'work', trusted=REPO)
+            with patch.object(ci, 'bind_main', return_value=OLD), \
+                    self.assertRaisesRegex(PublishError, 'validated against another main'):
+                ci.prepare(opts)
+            with patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(checkout, 'main_at_or_after', return_value=MAIN), \
+                    patch.object(ci, 'revision_for', return_value=MAIN_REVISION), \
+                    self.assertRaisesRegex(PublishError, 'no longer matches the validated revision'):
+                ci.prepare(opts)
+
+    def test_baseline_expects_a_pull_request_run(self):
+        with actions_env() as root:
+            work = root / 'work'
+            work.mkdir()
+            ci.write_json(work / ci.STATE, {'schema': 1, 'run_id': 99, 'base': MAIN, 'identity': {}, 'policy': {},
+                                            'baseline_run': None, 'baseline': None})
+            opts = SimpleNamespace(input=validated(root), work=work, baseline=root / 'baseline')
+            with self.assertRaisesRegex(PublishError, 'No pull request baseline is expected'):
+                ci.baseline(opts)
+
+    def test_scan_admission_and_report_integrity(self):
+        self.assertIn('sonar.pullrequest.key=7', ci.scanner_properties(PR_REVISION))
+        state = {'base': MAIN, 'policy': {'gate': 1}}
+        with patch.object(ci, 'revision_for', return_value=PR_REVISION), \
+                patch.object(ci, 'current_policy', return_value={'gate': 2}), \
+                self.assertRaisesRegex(PublishError, 'gate policy changed'):
+            ci.admitted(producer_run(), {'pr': 7}, state, PR_REVISION)
+        with actions_env() as root, patch.dict(os.environ, {'SONAR_TOKEN': 'token'}), \
+                patch.object(ci, 'workflow_run', return_value=producer_run()), \
+                patch.object(ci, 'load_receipt', return_value={'report_sha256': '0' * 64, 'pr': None}), \
+                patch.object(ci, 'read_json', return_value={'run_id': 41, 'base': MAIN}), \
+                patch.object(ci, 'receipt_revision', return_value=MAIN_REVISION), \
+                patch.object(ci, 'read_bytes', return_value=b'<coverage/>'), \
+                self.assertRaisesRegex(PublishError, 'report changed after validation'):
+            ci.scan(SimpleNamespace(input=root, work=root, output=root / 'out'))
+
+    def test_arguments_and_the_script_entry_point(self):
+        with patch('sys.stderr', StringIO()), self.assertRaises(SystemExit):
+            ci.arguments(['validate', '--input', 'x'])
+        with patch.dict(os.environ, {}, clear=True), patch.object(ci, 'validate', side_effect=ci.Skip('newer run')), \
+                redirect_stdout(StringIO()) as printed:
+            self.assertEqual(ci.main(['validate', '--input', 'x', '--output', 'y']), 0)
+        self.assertIn('Skipped: newer run', printed.getvalue())
+        stderr = StringIO()
+        with patch.dict(os.environ, {'SONAR_TOKEN': 'token'}, clear=True), \
+                patch.object(sys, 'argv', ['sonar_ci.py', 'validate', '--input', 'x', '--output', 'y']), \
+                patch('sys.stderr', stderr), self.assertRaises(SystemExit) as exited:
+            runpy.run_path(ci.__file__, run_name='__main__')
+        self.assertEqual(exited.exception.code, 1)
+        self.assertIn('validate must run without the Sonar token', stderr.getvalue())
 
 
 if __name__ == '__main__':

@@ -1,0 +1,111 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "hello-vectors",
+  "_origin": "m3.6-new",
+  "note": "Bridge hello vectors (1.8 Hello row). The credential is a synthetic 32-byte value derived from a label; no real credential is ever in a fixture. The Tauri lane supplies its own reference computation to compare with; these were also reproduced by an independent Python hmac with a hand-written HKDF.",
+  "vectors": {
+    "credential_hex": "d8a131ff543016d4fbbf37e536d935533f7061c89c9143bed42a77cad6b3662a",
+    "proof_key_hex": "d06f7b810313173de6969b48bff1c69a9f3e6a8388d5f15f6ab7537d42cc7e31",
+    "hello_begin": {
+      "nonce": "ce241706f092fe04cbc4d504c03a2b63",
+      "runtime_id": "ffb22c4236504c007d78961c91506f39"
+    },
+    "daemon_reply": {
+      "nonce": "ce241706f092fe04cbc4d504c03a2b63",
+      "runtime_id": "ffb22c4236504c007d78961c91506f39",
+      "host": "daemon",
+      "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf",
+      "proof": "f56d75d57825d9c0c96ee5f370f14202213336c2048d385b9ee7ddb4048ef6a2"
+    },
+    "client_hello": {
+      "runtime_id": "ffb22c4236504c007d78961c91506f39",
+      "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf",
+      "client_proof": "8818184f943bce96fd5aa01bd61addf168375832ed1502c93228b0d7d0cc7146"
+    }
+  },
+  "bad_proofs": [
+    {
+      "id": "nonce_only",
+      "proof": "4f77e0964f498b77ccf7c2721ff67d795f4ec3775b23affa6355bca11e4bd9fa",
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "without_daemon_nonce",
+      "proof": "f4f0d388d74ea5a3792508b64ad3187b968dc92b0dcd954afc5e47199819b885",
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "without_runtime_id",
+      "proof": "88419cb2dc7cab166ea0464ae28753c63d67bf17bfc3315f50cfbfb08369a0b5",
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "without_host",
+      "proof": "586c04d5d25d143772eb846f0610f2584f468644d4d318e9bb250e2019d0f28f",
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "other_daemon_nonce",
+      "proof": "65c0f067594c01c0ae44a0b028c7d36da93ee59facc1242a582972febc10951d",
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "other_host_string",
+      "proof": "8b4be5dc212c545d92f3dc551cf58c2c25df9db39e59bfe8e005a53dc89e7b8a",
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "random_proof",
+      "proof": "18e7ab87a027eb9f3e7f038f77946d4fa32309f3e9b25ca71dc5918ec940e0b8",
+      "expect": "host_unavailable_no_latch"
+    }
+  ],
+  "host_cases": [
+    {
+      "id": "daemon-valid-proof",
+      "reply": {
+        "host": "daemon",
+        "proof": "f56d75d57825d9c0c96ee5f370f14202213336c2048d385b9ee7ddb4048ef6a2",
+        "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf"
+      },
+      "expect": "send_bridge_hello"
+    },
+    {
+      "id": "fixture-valid-proof",
+      "reply": {
+        "host": "fixture",
+        "proof": "8b4be5dc212c545d92f3dc551cf58c2c25df9db39e59bfe8e005a53dc89e7b8a",
+        "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf"
+      },
+      "expect": "latch_host_refused"
+    },
+    {
+      "id": "fixture-bad-proof",
+      "reply": {
+        "host": "fixture",
+        "proof": "0000000000000000000000000000000000000000000000000000000000000000",
+        "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf"
+      },
+      "expect": "latch_host_refused"
+    },
+    {
+      "id": "host-empty",
+      "reply": {
+        "host": "",
+        "proof": "0000000000000000000000000000000000000000000000000000000000000000",
+        "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf"
+      },
+      "expect": "host_unavailable_no_latch"
+    },
+    {
+      "id": "host-256-bytes",
+      "reply": {
+        "host": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+        "proof": "0000000000000000000000000000000000000000000000000000000000000000",
+        "daemon_nonce": "f1048059e8bf313b80d8c1b1da16cedf"
+      },
+      "expect": "host_unavailable_no_latch"
+    }
+  ]
+}

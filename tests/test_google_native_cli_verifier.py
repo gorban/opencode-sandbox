@@ -528,12 +528,14 @@ class VerifierTests(unittest.TestCase):
             __getitem__ = __iter__ = get = tripwire
 
         with ExitStack() as stack:
+            # Resolve these targets before os is patched: a coverage tracer inspects newly loaded
+            # code with the os functions that the tripwires replace.
+            stack.enter_context(patch("builtins.open", side_effect=tripwire))
+            stack.enter_context(patch.object(verifier, "_openat2", side_effect=tripwire))
             for name in ("open", "fstat", "stat", "lstat", "scandir", "read", "dup", "fspath", "getenv",
                          "getuid", "geteuid", "uname", "close"):
                 stack.enter_context(patch.object(os, name, side_effect=tripwire))
             stack.enter_context(patch.object(os, "environ", UnexpectedInput()))
-            stack.enter_context(patch("builtins.open", side_effect=tripwire))
-            stack.enter_context(patch.object(verifier, "_openat2", side_effect=tripwire))
             for args in ((fd, 1000, pin), (UnexpectedInput(), UnexpectedInput(), UnexpectedInput())):
                 with self.assertRaisesRegex(verifier.ArtifactRefusal, "^Google CLI native admission is closed$"):
                     verifier.refuse_native_admission(*args)

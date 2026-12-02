@@ -250,6 +250,21 @@ uncertain custody. Preserve only identified private custody records and scratch 
 failure. The result slot remains empty after a winning host stop, including between guest
 seal and publication.
 
+## Proposal A image build component
+
+The [candidate image builder](build_projection_image.py) turns the four verified retained ELF
+members into canonical USTAR, checks its inventory and padding, and passes it to two separate
+offline formatter capabilities. It assembles each immutable result as contiguous EROFS data and
+an exact-size dm-verity tree. It offers a candidate only after byte-for-byte repetition and
+independent readback of the same raw bytes, recipe, geometry and interpreted EROFS extent.
+Adoption still uses the separately pinned manifest and the existing image comparison.
+
+The [component tests](test_build_projection_image.py) use pinned inert inputs and fake
+formatter and verifier capabilities. Running the actual formatter and full independent image
+verification requires exact review of the confined tool package, its readback and its cleanup.
+The [guest projection readback](VERIFIED_PROJECTION_GATE1.md) and the later entry release
+retain separate reviews.
+
 ## Later native holder prerequisites
 
 1. **Signed-out characterization.** Separately review the exact vendor launch capsule
