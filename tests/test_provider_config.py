@@ -2,11 +2,14 @@
 
 import os
 from pathlib import Path
+import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from unittest.mock import patch
 
+from oc_providers import config as provider_config
 from oc_providers.config import (
     CONFIG_FILENAME,
     MAX_CONFIG_BYTES,
@@ -175,6 +178,76 @@ class ProviderConfigTests(unittest.TestCase):
                 with patch.dict(os.environ, bad_env, clear=True):
                     with self.assertRaises(ProviderConfigError):
                         default_config_dir()
+
+    def test_schema_rejects_every_other_malformed_table_and_value(self):
+        instance = '[providers.claude.personal]\nenabled = true\nauth_mode = "subscription"\n'
+        cases = (
+            ("providers not a table", "providers = 1\n"),
+            ("unknown provider kind", '[providers.mistral.personal]\nenabled = true\nauth_mode = "subscription"\n'),
+            ("kind not a table", "[providers]\nopenai = 1\n"),
+            ("unsupported auth_mode", '[providers.openai.personal]\nenabled = true\nauth_mode = "oauth"\n'),
+            ("cli_path not a string", instance + "cli_path = 5\n"),
+            ("invalid instance default_model", instance + 'default_model = "Bad Model"\n'),
+            ("provider_defaults not a table", "provider_defaults = 1\n" + instance),
+            ("provider_defaults unknown kind", instance + '[provider_defaults]\nmistral = "personal"\n'),
+            ("invalid launch default_model", instance + '[launch]\ndefault_provider = "claude/personal"\n'
+                                              'default_model = "Bad Model"\n'),
+        )
+        for name, body in cases:
+            with self.subTest(case=name):
+                _write_toml(self.cfg_dir, body)
+                with self.assertRaises(ProviderConfigError):
+                    self._load()
+
+    def test_a_clean_cli_path_and_instance_default_model_are_kept(self):
+        _write_toml(self.cfg_dir, '[providers.claude.personal]\nenabled = true\nauth_mode = "subscription"\n'
+                                  'cli_path = "/usr/local/bin/claude"\ndefault_model = "claude-model-id"\n')
+        (spec,) = self._load().instances
+        self.assertEqual((spec.cli_path, spec.default_model), ("/usr/local/bin/claude", "claude-model-id"))
+
+    def test_config_directory_walk_refuses_relative_unnormalized_and_linked_paths(self):
+        for target in (Path("relative/config"), self.cfg_dir / ".." / "config"):
+            with self.subTest(target=target), self.assertRaisesRegex(ProviderConfigError, "absolute|normalized"):
+                provider_config._open_trusted_dir(target, sandbox=self.sandbox)
+        linked = self.tmp / "linked"
+        linked.symlink_to(self.cfg_dir)
+        with self.assertRaisesRegex(ProviderConfigError, "unsafe provider config directory"):
+            provider_config._open_trusted_dir(linked / "inner", sandbox=self.sandbox)
+
+    def test_directory_status_must_be_a_protected_directory_owned_by_the_user(self):
+        def info(mode, uid):
+            return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+        check = provider_config._check_dir_stat
+        directory = stat.S_IFDIR | 0o700
+        here = Path("/somewhere")
+        for name, status, is_target, message in (
+            ("not a directory", info(stat.S_IFREG | 0o600, 1000), False, "not a directory"),
+            ("group writable", info(directory | 0o020, 1000), False, "not protected"),
+            ("another owner", info(directory, 1001), False, "not protected"),
+            ("target owned by root", info(directory, 0), True, "not owned by user"),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ProviderConfigError, message):
+                check(status, current=here, is_target=is_target, uid=1000)
+        check(info(directory, 0), current=here, is_target=False, uid=1000)
+        check(info(stat.S_IFDIR | stat.S_ISVTX | 0o777, 65534), current=Path("/tmp"), is_target=False, uid=1000)
+
+    def test_default_config_dir_requires_home_to_be_the_account_home(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        other = self.tmp / "other"
+        other.mkdir()
+        account = SimpleNamespace(pw_dir=str(home))
+        with patch.object(provider_config.pwd, "getpwuid", return_value=account):
+            with patch.dict(os.environ, {"HOME": str(home)}, clear=True):
+                self.assertEqual(default_config_dir(), home.resolve() / ".config" / "oc-sandbox")
+            for env_home, message in ((self.tmp / "missing", "untrusted HOME"), (other, "does not match")):
+                with self.subTest(home=env_home), patch.dict(os.environ, {"HOME": str(env_home)}, clear=True), \
+                        self.assertRaisesRegex(ProviderConfigError, message):
+                    default_config_dir()
+        with patch.object(provider_config.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir="relative")), \
+                self.assertRaisesRegex(ProviderConfigError, "not absolute"):
+            default_config_dir()
 
 
 if __name__ == "__main__":

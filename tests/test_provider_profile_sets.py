@@ -173,6 +173,8 @@ class ProviderProfileSetTests(unittest.TestCase):
             (_SAMPLE.replace(_LAUNCH, _LAUNCH + 'default_model = "gpt-6.2-sol"\n'), "conflicts"),
             ("unexpected = 0\n" + _SAMPLE, "unexpected top-level"),
             ("profile_sets = true\n", "must be a table"),
+            ("[profile_sets]\nsubscriptions = 5\n", "invalid name or fields"),
+            ("launch = 5\n" + _SET, "invalid fields in .*launch"),
             (_SAMPLE.replace("[profile_sets.subscriptions.members]", 'billing = "subscription"\n[profile_sets.subscriptions.members]'), "invalid name or fields"),
             (_SAMPLE.split('"openai/harbor" = [')[0], "requires 1 to .* members"),
             (_SAMPLE.replace('["gpt-6.2-sol", "gpt-extra"]', "[]"), "requires 1 to .* models"),
@@ -313,6 +315,7 @@ class ProviderProfileSetTests(unittest.TestCase):
         for raw, reason in (
             (_DECLARATIONS + malformed, "invalid profile set member model ID"),
             (disabled + _SAMPLE, "selected profile set default is disabled"),
+            ("unexpected = 0\n" + _DECLARATIONS, "unexpected top-level"),
         ):
             with (self.subTest(reason=reason),
                   patch.object(provider_config, "_read_trusted_toml_bytes", return_value=raw.encode("utf-8")),
