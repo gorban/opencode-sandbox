@@ -2112,16 +2112,31 @@ function objectFits(v: JsonObject, schema: JsonObject): boolean {
   });
 }
 
-/** The keywords of a registry `value` schema that `fits` implements. Any other keyword, or a `type` that is not one name, allows nothing: it fails closed. */
-const REGISTRY_KEYWORDS: ReadonlySet<string> = new Set([
-  'type', 'enum', 'const', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'items', 'maxItems', 'required', 'properties', 'additionalProperties', 'maxProperties'
+const isNumber = (v: JsonValue): boolean => typeof v === 'number';
+const isText = (v: JsonValue): boolean => typeof v === 'string';
+
+/**
+ * The keywords of a registry `value` schema that `fits` implements, each with the shape its value must have. A keyword that is not here, or
+ * one here whose value is of another shape, makes the schema allow nothing: `fits` fails closed, and never ignores what it does not read.
+ */
+const REGISTRY_KEYWORDS: ReadonlyMap<string, (v: JsonValue) => boolean> = new Map([
+  ['type', isText], ['enum', (v) => Array.isArray(v) && v.length > 0], ['const', () => true], ['minimum', isNumber], ['maximum', isNumber],
+  ['minLength', isCount], ['maxLength', isCount], ['maxItems', isCount], ['maxProperties', isCount], ['pattern', isText], ['items', isObject],
+  ['required', (v) => Array.isArray(v) && v.every(isText)], ['properties', (v) => isObject(v) && Object.values(v).every(isObject)],
+  ['additionalProperties', (v) => typeof v === 'boolean' || isObject(v)]
 ]);
+
+/** True when every keyword of a registry schema, and of each schema below it, is one `fits` implements with a value of its shape. */
+function wellFormed(schema: JsonObject): boolean {
+  if (!Object.entries(schema).every(([k, v]) => DOCUMENTATION_KEYWORDS.has(k) || REGISTRY_KEYWORDS.get(k)?.(v) === true)) return false;
+  const below = [schema['items'], schema['additionalProperties'], ...Object.values(isObject(schema['properties']) ? schema['properties'] : {})].filter(isObject);
+  return below.every(wellFormed);
+}
 
 /** True when a value is one that a registry `value` schema allows: the subset of 2.2 that the registry itself is written in. */
 function fits(v: JsonValue | undefined, schema: JsonObject): boolean {
-  if (Object.keys(schema).some((k) => !REGISTRY_KEYWORDS.has(k) && !DOCUMENTATION_KEYWORDS.has(k))) return false;
+  if (!wellFormed(schema)) return false;
   const type = schema['type'];
-  if (type !== undefined && typeof type !== 'string') return false;
   if (typeof type === 'string' && jsonType(v) !== type) return false;
   if (Array.isArray(schema['enum']) && !schema['enum'].some((e) => same(e, v))) return false;
   if ('const' in schema && !same(schema['const'], v)) return false;

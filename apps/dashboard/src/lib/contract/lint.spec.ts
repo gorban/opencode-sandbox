@@ -2859,6 +2859,31 @@ describe('B1: the live schema is held to the frozen baseline, keyword by keyword
       ['a format', (v: Json) => { v.items.format = 'date'; }]
     ] as const)
       expect(at(lintWith(registry(mutate)), 'S1.annotation-value').length, label).toBeGreaterThan(0);
+    // an implemented keyword with a value of the wrong shape allows nothing, at the top of the schema, below it, and in a part that no value reaches
+    const deprecatedFirst = (mutate: (v: Json) => void) => (s: Mut): void => { def(s, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 1, removal: 3 }; mutate(s.index.annotations['x-oc-deprecated'].value); };
+    const wrong: [string, Json[]][] = [
+      ['type', [5, ['array'], null, true]], ['enum', ['header', [], {}, null]], ['minimum', ['1', null, true, [1]]], ['maximum', ['1', null, {}]],
+      ['minLength', ['x', -1, 1.5, null]], ['maxLength', ['x', -1, 1.5, null]], ['maxItems', ['x', -1, 1.5, null, true]], ['maxProperties', ['x', -1, 1.5, null]],
+      ['pattern', [5, null, ['a']]], ['items', [true, 'x', [], null, 5]], ['required', ['a', [1], {}, null, [null]]],
+      ['properties', [[], 'x', null, { a: 5 }, { a: true }, { a: [] }]], ['additionalProperties', ['x', 0, null, []]]
+    ];
+    for (const [key, values] of wrong)
+      for (const value of values) {
+        const label = `${key} ${JSON.stringify(value)}`;
+        expect(at(lintWith(registry((v) => { v[key] = value; })), 'S1.annotation-value').length, `${label} on the schema`).toBeGreaterThan(0);
+        expect(at(lintWith(registry((v) => { v.items[key] = value; })), 'S1.annotation-value').length, `${label} on the items`).toBeGreaterThan(0);
+      }
+    // and where no value reaches the items (an empty list), or the schema for extra members (a value with none)
+    expect(at(lintWith((s) => { def(s, QUERIES, 'req_approval_get')['x-oc-topics'] = []; s.index.annotations['x-oc-topics'].value.items.minimum = 'x'; }), 'S1.annotation-value')).toContain(`${QUERIES}#/$defs/req_approval_get`);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'req_approval_get')['x-oc-topics'] = []; }), 'S1.annotation-value')).toEqual([]);
+    expect(at(lintWith(deprecatedFirst((v) => { v.additionalProperties = { maxLength: 'x' }; })), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // a malformed keyword in a part of the schema that no value reaches (a property that is not in the value, an additionalProperties schema) is refused too
+    const deprecated = (mutate: (v: Json) => void) => (s: Mut): void => { def(s, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 1, removal: 3 }; mutate(s.index.annotations['x-oc-deprecated'].value); };
+    expect(hits(lintWith(deprecated(() => undefined)), 'S1')).toEqual([]);
+    expect(at(lintWith(deprecated((v) => { v.properties.zz = { type: 'integer', minimum: 'x' }; })), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    expect(at(lintWith(deprecated((v) => { v.properties.zz = { type: 'object', additionalProperties: { maxLength: 'x' } }; })), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // and what is right is still right: a const of any value, a words keyword, an additionalProperties of true
+    expect(hits(lintWith(deprecated((v) => { v.properties.zz = { const: 5, description: 'w' }; v.required = ['since_minor', 'removal']; })), 'S1')).toEqual([]);
     // a registry schema with no type names an enum or a const alone, and holds the value to that
     expect(at(lintWith(registry((v) => { delete v.items.type; })), 'S1.annotation-value')).toEqual([]);
     expect(at(lintWith(registry((v) => { delete v.items.type; v.items.enum = ['header']; })), 'S1.annotation-value').length).toBeGreaterThan(0);
