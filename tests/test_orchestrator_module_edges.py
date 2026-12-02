@@ -918,3 +918,87 @@ class RuntimeEdgeTests(unittest.TestCase):
 class RuntimeScratchTests(unittest.TestCase):
     def test_the_scratch_parent_is_the_user_runtime_directory(self):
         self.assertEqual(runtime.scratch_parent(), Path("/run/user") / str(os.getuid()))
+
+
+class ClaudeLaunchEdgeTests(unittest.TestCase):
+    """The launcher normally runs inside the synthetic OpenCode namespace."""
+
+    @classmethod
+    def setUpClass(cls):
+        saved = list(sys.path)
+        try:
+            from oc_orchestrator import claude_launch
+        finally:
+            sys.path[:] = saved
+        cls.launch = claude_launch
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.log = self.root / "server.log"
+
+    def test_the_endpoint_waits_for_the_listening_line_while_the_server_runs(self):
+        self.log.write_text("starting\n")
+
+        def later(_seconds):
+            self.log.write_text("starting\nserver listening on http://127.0.0.1:4096\n")
+
+        with patch.object(self.launch.time, "sleep", side_effect=later):
+            self.assertEqual(self.launch.endpoint(SimpleNamespace(poll=lambda: None), self.log),
+                             "http://127.0.0.1:4096")
+        with self.assertRaisesRegex(RuntimeError, "did not listen"):
+            self.launch.endpoint(SimpleNamespace(poll=lambda: 1), self.log)
+
+    def test_requests_go_to_the_pinned_binary_and_the_given_server(self):
+        with patch.object(self.launch.subprocess, "run", return_value="done") as run:
+            self.assertEqual(self.launch.request("http://127.0.0.1:1", "models"), "done")
+        self.assertEqual(run.call_args.args[0], [self.launch.CODE, "models", "--server", "http://127.0.0.1:1"])
+
+    def run_stage(self, stage, *, models=(claude_protocol.STOCK_MODEL.encode(),), kill=None):
+        server = unittest.mock.MagicMock()
+        server.__enter__.return_value = server
+        if kill is not None:
+            server.kill.side_effect = kill
+        calls = []
+
+        def request(address, *args):
+            calls.append(args)
+            return SimpleNamespace(stdout=b"\n".join(models) if args == ("models",) else b"turn output")
+
+        out = io.BytesIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(self.launch, "verify_frontend_boundary"))
+            stack.enter_context(patch.object(self.launch, "Path", return_value=self.log))
+            stack.enter_context(patch.object(self.launch.subprocess, "Popen", return_value=server))
+            stack.enter_context(patch.object(self.launch, "endpoint", return_value="http://127.0.0.1:2"))
+            stack.enter_context(patch.object(self.launch, "request", side_effect=request))
+            stack.enter_context(patch.object(sys, "stdout", SimpleNamespace(buffer=out)))
+            stack.enter_context(patch.dict(os.environ))
+            self.launch.run(stage)
+        server.wait.assert_called_once_with(timeout=2)
+        return out.getvalue(), calls
+
+    def test_discovery_reports_the_stock_model_and_a_turn_returns_the_run_output(self):
+        output, calls = self.run_stage("discovery")
+        self.assertEqual(output, claude_protocol.STOCK_MODEL.encode() + b"\n")
+        self.assertEqual(calls, [("auth", "login", "claude-agent"), ("models",)])
+        output, calls = self.run_stage("turn", kill=ProcessLookupError())
+        self.assertEqual(output, b"turn output")
+        self.assertEqual(calls[-1][:2], ("run", "--agent"))
+
+    def test_unknown_stages_and_a_missing_model_are_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "unknown fixture stage"):
+            self.launch.run("other")
+        with patch.object(self.launch.time, "monotonic", side_effect=[0, 0, 0, 100]), \
+                patch.object(self.launch.time, "sleep"), self.assertRaisesRegex(RuntimeError, "model unavailable"):
+            self.run_stage("discovery", models=(b"other",))
+
+    def test_the_script_entry_point_runs_the_named_stage(self):
+        saved = list(sys.path)
+        try:
+            with patch.object(sys, "argv", [self.launch.__file__, "other"]), \
+                    self.assertRaisesRegex(RuntimeError, "unknown fixture stage"):
+                runpy.run_path(self.launch.__file__, run_name="__main__")
+        finally:
+            sys.path[:] = saved
