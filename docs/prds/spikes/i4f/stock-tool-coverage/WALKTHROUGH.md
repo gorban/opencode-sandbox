@@ -248,3 +248,14 @@ positive, wrong role or changed probe method, and broken or incomplete
 capture despite a reported negative. Reuse the existing protocol, fence
 and accounting test suites; this unit verifies the cross-evidence
 identity and completeness needed to make a coverage claim.
+
+## Offline worker ingress observer
+
+- [x] Derive the V3 worker ingress observation from bounded request bytes on
+  `codex/stock-pilot-raw-ingress`. Hash the original body and each complete
+  declaration in its observed order. Distinguish omitted and empty tool lists
+  and refuse malformed input with a fixed reason. The tests use synthetic bytes.
+- [ ] Compose the observer with independently captured stock request bytes for
+  both hops, an independently pinned expected manifest, and the existing V3
+  receipt checker. Keep capture and transfer identity supplied by their owners.
+  The model-facing projection and actual tool effects require separate evidence.

@@ -1,4 +1,4 @@
-"""Exercise V1 closure with literal synthetic evidence and the existing stock checker."""
+"""Exercise attempt closure with literal synthetic evidence and the existing stock checker."""
 
 import ast
 import builtins
@@ -9,6 +9,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 from typing import Union, cast
 import unittest
@@ -1047,7 +1048,7 @@ class AttemptClosureTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
         self.assertEqual(imported, {
-            "dataclasses", "errno", "hashlib", "ipaddress", "json", "re", "types", "typing", "uuid",
+            "dataclasses", "errno", "hashlib", "ipaddress", "json", "re", "stat", "types", "typing", "uuid",
             "fake_pair_probe", "oc_providers.worker_handoff", "submit_witness",
         })
         blocked = {"open", "socket", "Popen", "system", "read_text", "write_text", "monotonic", "getenv", "connect"}
@@ -1061,6 +1062,500 @@ class AttemptClosureTests(unittest.TestCase):
             result = closure.reconcile(self.policy, self.batch)
             self.assertEqual(result.writes.count, 5)
             self.refuses("peer", batch=replace(self.batch, peer=replace(self.batch.peer, bytes_seen=1)))
+
+
+def dynamic_prepared(fixture):
+    old_policy, old_batch = prepared(fixture)
+    capture = old_policy.capture
+    control = capture.control
+    stock, relay, owner = old_policy.roles
+    listener = closure.SocketFd(22, closure.SocketId(553, 2553, owner.actor.netns), CONTROL, 0)
+    cap = closure.Capability("connect", CONTROL)
+    extra_relay = tuple(closure.LifecycleRule(action, CONTROL) for action in ("create", "assign"))
+    roles = (
+        stock,
+        replace(relay, starting=(relay.starting[0],), enabled=(*relay.enabled, cap),
+                dynamic=(*relay.dynamic, *extra_relay)),
+        replace(owner, starting=(listener,),
+                dynamic=(*owner.dynamic, closure.LifecycleRule("accept", CONTROL, owner.actor))),
+    )
+    common = replace(old_policy, roles=roles)
+    epoch = common.epoch
+    when = call(epoch, relay.actor, control.relay, "connect", "unix-call", 533, 540)
+    destination = b"/run/oc-fixture.sock\x00"
+    connect_record = closure.UnixAttemptV2(2, when, "native", CONTROL, 0, destination, 23, 0, 0)
+    events = (
+        event(epoch, 527, "create", relay.actor, control.relay),
+        event(epoch, 537, "accept", owner.actor, control.owner, origin=closure.FdOrigin(owner.actor, listener.number)),
+        event(epoch, 543, "assign", relay.actor, control.relay),
+        event(epoch, 560, "close", owner.actor, listener),
+    )
+    ordered = tuple(sorted((*old_batch.inventory.events, *events), key=lambda item: item.at))
+    observed = batch_for(common, attempts=old_batch.attempts, writes=old_batch.writes, events=ordered,
+                         packets=old_batch.packets, capture=old_batch.capture)
+
+    path = b"/private-case/owner.sock\x00"
+    mount = closure.UnixMount(12, 16, closure.VfsIdentity(8, 17, 25001), closure.VfsIdentity(8, 17, 25002))
+    label = closure.UnixLabels(
+        b"system_u:system_r:container_t:s0:c101,c102",
+        b"system_u:object_r:container_file_t:s0:c101,c102",
+        b"system_u:system_r:fixture_peer_t:s0:c101,c102",
+    )
+    stock_label = b"system_u:system_r:container_t:s0:c201,c202"
+    custody_source = producer(8)
+    expected = closure.UnixControlPin(custody_source, listener, mount, path, label, stock_label)
+    listener_state = closure.UnixFdState(listener, path, None)
+    relay_before = closure.UnixFdState(control.relay, None, None)
+    earlier = closure.UnixPathReadback(
+        510, owner.actor, relay.actor, mount, path, destination, listener_state,
+        mount.socket_file, mount.socket_file, closure.UnixDiagnosticVfs((8 << 20) | 17, 25002),
+        owner.actor.uid, stat.S_IFDIR | 0o700, owner.actor.uid, stat.S_IFSOCK | 0o600,
+        stat.S_IFSOCK | 0o600, 1, label.relay_mount, True, True, True,
+        ("ro", "nosuid", "nodev", "noexec"),
+    )
+    peer_readback = closure.UnixPeerReadback(
+        550, owner.actor, relay.actor, closure.UnixFdState(control.owner, path, None),
+        closure.UnixFdState(control.relay, None, path), control.relay.socket, control.owner.socket,
+        control.relay_credentials, label,
+    )
+    retired = closure.UnixPathRetirement(558, 999, mount.owner_parent, mount.owner_mount_id, mount.socket_file, True)
+    custody = closure.UnixCustodyV2(
+        epoch, common.window, custody_source, earlier, closure.UnixClientReadback(530, relay.actor, relay_before),
+        replace(earlier, at=549), replace(earlier, at=556), peer_readback,
+        closure.StockControlReadback(480, stock.actor, stock_label, False, False), retired,
+    )
+    schema, mode = "attempt-closure-v2", "dynamic-prepared"
+    peer = closure.PeerActivityV2(common.peer, epoch, common.window, 0, 0)
+    batch = closure.DynamicBatchV2(schema, mode, observed, connect_record, custody, peer)
+    return closure.DynamicPolicyV2(schema, mode, common, expected), with_unix_attempt(batch, connect_record)
+
+
+def with_unix_attempt(batch, connect_record):
+    """Rebuild sequencing and clocks so semantic mutations reach reconciliation."""
+    observed = batch.common
+    native_tcp = observed.attempts
+    first = connect_record.sequence - 1
+    raw = sequenced((*native_tcp[:first], connect_record, *native_tcp[first:]))
+    calls = tuple(
+        closure.AttemptClockV1(item.site.invocation, bracket(item.site.entry.first), bracket(item.site.exit.last))
+        for item in raw
+    )
+    coverage = replace(observed.attempt_coverage, count=len(raw), first_seq=1, next_seq=len(raw) + 1)
+    clocks = replace(observed.clocks, calls=calls)
+    common = replace(observed, attempts=tuple(item for item in raw if type(item) is closure.RawAttemptV1),
+                     attempt_coverage=coverage, clocks=clocks)
+    return replace(batch, common=common, connect=connect_record)
+
+
+def late_unix_control(policy, batch):
+    common, observed = policy.common, batch.common
+    stock, relay, owner = common.roles
+    roles = (stock, replace(relay, lifetime=replace(relay.lifetime, last=1080)),
+             replace(owner, lifetime=replace(owner.lifetime, last=1090)))
+    control = replace(common.capture.control, window=closure.Span(1035, 1065))
+    common = replace(common, roles=roles, capture=replace(common.capture, control=control))
+    event_times = {
+        527: 987, 537: 1000, 543: 1007, 560: 1030, 578: 1049, 590: 1055, 592: 1057, 705: 1075,
+        960: 1076, 965: 1077, 980: 1080, 990: 1090,
+    }
+    events = tuple(replace(item, at=event_times.get(item.at, item.at)) for item in observed.inventory.events)
+    events = tuple(sorted(events, key=lambda item: item.at))
+    observed = replace_stream(common, observed, "inventory", events)
+
+    control_times = {"challenge-call": (1040, 1043), "proof-call": (1046, 1052), "close-call": (1056, 1058)}
+    writes = []
+    for record in observed.writes:
+        site = record.site
+        if site.invocation in control_times:
+            enter, leave = control_times[site.invocation]
+            site = replace(site, entry=closure.Span(enter, enter), exit=closure.Span(leave, leave))
+        writes.append(replace(record, site=site))
+    observed = replace_stream(common, observed, "writes", tuple(writes))
+    capture = observed.capture
+    received = replace(capture.owner, at=1060)
+    handoff = replace(capture.handoff, returned=received, control=control)
+    frame = replace(capture.frame, owner=received, captured=closure.Span(1061, 1070))
+    observed = replace(observed, capture=replace(capture, owner=received, frame=frame, handoff=handoff))
+
+    custody = batch.custody
+    custody = replace(
+        custody, before=replace(custody.before, at=980), client_before=replace(custody.client_before, at=991),
+        during=replace(custody.during, at=1011), before_unlink=replace(custody.before_unlink, at=1020),
+        peer=replace(custody.peer, at=1016),
+        retirement=replace(custody.retirement, unlinked_at=1025, absent_at=1095),
+    )
+    site = replace(batch.connect.site, entry=closure.Span(995, 995), exit=closure.Span(1003, 1003))
+    connect_record = replace(batch.connect, site=site)
+    return replace(policy, common=common), with_unix_attempt(replace(batch, common=observed, custody=custody), connect_record)
+
+
+class DynamicAttemptClosureTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = stock_fixture.ScriptedFullChecks()
+        self.fixture.setUp()
+        self.policy, self.batch = dynamic_prepared(self.fixture)
+
+    def refuses(self, code, *, policy=None, batch=None):
+        with self.assertRaises(closure.ClosureRefused) as refusal:
+            closure.reconcile_dynamic_prepared(
+                self.policy if policy is None else policy, self.batch if batch is None else batch,
+            )
+        self.assertEqual(refusal.exception.args, (code,))
+
+    def test_dynamic_accepted_during_connect_projects_the_two_original_tcp_flows(self):
+        with self.assertRaisesRegex(closure.ClosureRefused, "^policy$"):
+            closure.reconcile(self.policy.common, self.batch.common)
+        result = closure.reconcile_dynamic_prepared(self.policy, self.batch)
+        self.assertEqual((result.schema, result.mode), ("attempt-closure-v2", "dynamic-prepared"))
+        self.assertEqual((result.attempts.count, result.packets.count, result.writes.count), (3, 2, 5))
+        old_policy, old_batch = prepared(self.fixture)
+        previous = closure.reconcile(old_policy, old_batch)
+        self.assertEqual(result.ledger, previous.ledger)
+        self.assertNotEqual(result.attempts.sha256, previous.attempts.sha256)
+        self.assertTrue(result.ledger.no_forward_inventory)
+        self.assertEqual(result, closure.reconcile_dynamic_prepared(self.policy, self.batch))
+        for private in ("private-case", "fixture_peer_t", "oc-fixture.sock"):
+            for data in (self.policy, self.batch, result):
+                with self.subTest(private=private, data_type=type(data)):
+                    self.assertNotIn(private, repr(data))
+
+    def test_schema_and_legacy_boundaries(self):
+        self.refuses("schema", policy=replace(self.policy, schema="unknown"))
+        self.refuses("schema", batch=replace(self.batch, mode="prepared"))
+        self.refuses("shape", policy=self.policy.common)
+        self.refuses("shape", batch=self.batch.common)
+        with self.assertRaisesRegex(closure.ClosureRefused, "^shape$"):
+            closure.reconcile(self.policy, self.batch)
+
+    def test_only_exact_native_path_bytes_length_and_success(self):
+        attempt = self.batch.connect
+        changes = (
+            {"sun_path": b"/run/oc-fixture.sock"}, {"sun_path": attempt.sun_path + b"x"},
+            {"sun_path": b"\x00run/oc-fixture.sock"}, {"sun_path": b"run/oc-fixture.sock\x00"},
+            {"sun_path": b"/run//oc-fixture.sock\x00"}, {"addrlen": 22}, {"addrlen": 24},
+            {"result": -1, "errno": closure.EINPROGRESS}, {"result": -1, "errno": closure.EACCES},
+            {"syscall_family": "io_uring"}, {"protocol": 6},
+            {"site": replace(attempt.site, actor=self.policy.common.roles[0].actor)},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.refuses("unix-connect", batch=with_unix_attempt(self.batch, replace(attempt, **change)))
+
+    def test_control_connect_remains_in_coverage_and_clocks(self):
+        observed = self.batch.common
+        fewer = replace(observed.attempt_coverage, count=2, next_seq=3)
+        self.refuses("sequence", batch=replace(self.batch, common=replace(observed, attempt_coverage=fewer)))
+        calls = tuple(item for item in observed.clocks.calls if item.invocation != self.batch.connect.site.invocation)
+        clocks = replace(observed.clocks, calls=calls)
+        self.refuses("clock", batch=replace(self.batch, common=replace(observed, clocks=clocks)))
+        duplicate = replace(self.batch.connect, site=replace(self.batch.connect.site, invocation="a-call"))
+        self.refuses("clock", batch=with_unix_attempt(self.batch, duplicate))
+        self.refuses("shape", batch=replace(self.batch, connect=None))
+
+    def test_extra_attempt_local_failure_and_synthetic_syn_do_not_qualify(self):
+        observed = self.batch.common
+        extra = replace(observed.attempts[1], site=replace(observed.attempts[1].site, invocation="retry"))
+        retries = replace(observed, attempts=(*observed.attempts, extra))
+        self.refuses("unix-connect", batch=with_unix_attempt(replace(self.batch, common=retries), self.batch.connect))
+        failure = closure.LocalFailureV1(
+            self.policy.common.epoch, self.policy.common.attempts, self.batch.connect.site, CAPTURE, closure.EACCES, SHA,
+        )
+        self.refuses("unix-connect", batch=replace(self.batch, common=replace(observed, local_failures=(failure,))))
+        forged_syn = replace(observed.packets[-1], socket=self.batch.connect.site.socket, flow_token="forged-unix-syn")
+        packets = replace_stream(self.policy.common, observed, "packets", (*observed.packets, forged_syn))
+        forged = with_unix_attempt(replace(self.batch, common=packets), self.batch.connect)
+        self.refuses("packet", batch=forged)
+
+    def test_independent_custody_source_and_epoch_are_mandatory(self):
+        pin, custody = self.policy.control, self.batch.custody
+        for source in (
+            replace(pin.producer, identifier=self.policy.common.attempts.identifier),
+            replace(pin.producer, pid=self.policy.common.roles[0].actor.pid),
+            replace(pin.producer, pid=self.policy.common.clock.pid),
+            replace(pin.producer, output=self.policy.common.inventory.output),
+        ):
+            with self.subTest(source=source):
+                self.refuses("policy", policy=replace(self.policy, control=replace(pin, producer=source)))
+        self.refuses("unix-custody", batch=replace(
+            self.batch, custody=replace(custody, producer=replace(pin.producer, source_sha256="e" * 64)),
+        ))
+        self.refuses("unix-custody", batch=replace(
+            self.batch, custody=replace(custody, epoch=replace(custody.epoch, generation=99)),
+        ))
+
+    def test_path_custody_checks_all_three_held_readbacks(self):
+        custody = self.batch.custody
+        for readback_name in ("before", "during", "before_unlink"):
+            readback = getattr(custody, readback_name)
+            changes = (
+                {"owner_path": b"/other-case/owner.sock\x00"},
+                {"relay_path": b"/other.sock\x00"},
+                {"mount": replace(readback.mount, relay_mount_id=readback.mount.relay_mount_id + 1)},
+                {"bound_vfs": replace(readback.bound_vfs, inode=readback.listener.descriptor.socket.inode)},
+                {"bound_vfs": replace(readback.bound_vfs, device=(8 << 8) | 17)},
+                {"owner_file": replace(readback.owner_file, inode=readback.owner_file.inode + 1)},
+                {"relay_file": replace(readback.relay_file, inode=readback.relay_file.inode + 1)},
+                {"parent_mode": stat.S_IFDIR | 0o755}, {"parent_mode": stat.S_IFREG | 0o700},
+                {"socket_mode": stat.S_IFREG | 0o600}, {"relay_mode": stat.S_IFREG | 0o600},
+                {"socket_nlink": 2}, {"no_other_writer": False},
+                {"parent_nofollow": False}, {"single_file_mount": False},
+                {"mount_label": self.policy.control.labels.owner_peer},
+                {"restrictions": ("rw", "nosuid", "nodev", "noexec")},
+            )
+            for change in changes:
+                with self.subTest(readback=readback_name, change=change):
+                    mutated = replace(custody, **{readback_name: replace(readback, **change)})
+                    self.refuses("unix-path", batch=replace(self.batch, custody=mutated))
+
+    def test_owner_path_bounds_and_unambiguous_diagnostic_identity(self):
+        pin = self.policy.control
+        for invalid in (
+            b"relative/owner.sock\x00", b"/private//owner.sock\x00", b"/private/../owner.sock\x00",
+            b"/private/./owner.sock\x00", b"/private\x00hidden/owner.sock\x00",
+            b"/" + b"x" * 100 + b"/owner.sock\x00",
+        ):
+            with self.subTest(path=invalid):
+                self.refuses("unix-policy", policy=replace(self.policy, control=replace(pin, owner_path=invalid)))
+        mount = replace(pin.mount, socket_file=replace(pin.mount.socket_file, inode=2**32 + 25002))
+        self.refuses("unix-policy", policy=replace(self.policy, control=replace(pin, mount=mount)))
+        mount = replace(pin.mount, relay_mount_id=pin.mount.owner_mount_id)
+        self.refuses("unix-policy", policy=replace(self.policy, control=replace(pin, mount=mount)))
+
+    def test_each_peer_identity_join_is_exact(self):
+        custody = self.batch.custody
+        peer = custody.peer
+        changes = (
+            {"owner": replace(peer.owner, start=peer.owner.start + 1)},
+            {"relay": replace(peer.relay, pid=peer.relay.pid + 1)},
+            {"relay_credentials": replace(peer.relay_credentials, gid=peer.relay_credentials.gid + 1)},
+            {"owner_peer": replace(peer.owner_peer, cookie=peer.owner_peer.cookie + 1)},
+            {"relay_peer": replace(peer.relay_peer, netns="other-netns")},
+            {"owner_fd": replace(peer.owner_fd, remote=b"/unexpected.sock\x00")},
+            {"relay_fd": replace(peer.relay_fd, remote=self.batch.connect.sun_path)},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                self.refuses("unix-peer", batch=replace(self.batch, custody=replace(custody, peer=replace(peer, **change))))
+        initialized = replace(custody.client_before, state=replace(custody.client_before.state, remote=peer.relay_fd.remote))
+        self.refuses("unix-client", batch=replace(self.batch, custody=replace(custody, client_before=initialized)))
+
+    def test_labels_match_full_context_and_disjoint_mcs(self):
+        custody = self.batch.custody
+        labels = custody.peer.labels
+        for name in ("relay_process", "relay_mount", "owner_peer"):
+            label = getattr(labels, name).replace(b"system_u", b"other_u")
+            peer = replace(custody.peer, labels=replace(labels, **{name: label}))
+            with self.subTest(label=name):
+                self.refuses("unix-peer", batch=replace(self.batch, custody=replace(custody, peer=peer)))
+        pin = self.policy.control
+        overlap = pin.stock_label.replace(b"c201", b"c101")
+        self.refuses("unix-labels", policy=replace(self.policy, control=replace(pin, stock_label=overlap)))
+
+    def test_stock_identity_label_mount_and_fd_denial_are_independently_checked(self):
+        custody = self.batch.custody
+        stock = custody.stock
+        changes = (
+            {"stock": replace(stock.stock, uid=stock.stock.uid + 1)},
+            {"label": stock.label.replace(b"system_u", b"other_u")},
+            {"has_socket_mount": True},
+            {"has_control_fd": True},
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                readback = replace(stock, **change)
+                self.refuses("stock-control", batch=replace(self.batch, custody=replace(custody, stock=readback)))
+
+    def test_late_unix_ready_requires_live_stock_evidence_before_actual_exit(self):
+        policy, batch = late_unix_control(self.policy, self.batch)
+        custody = batch.custody
+        stock_exit = batch.common.clocks.stock_exit.clock.monotonic_ns
+        self.assertLess(custody.stock.at, stock_exit)
+        self.assertLess(stock_exit, batch.connect.site.entry.first)
+        self.assertLess(batch.connect.site.exit.last, custody.peer.at)
+        result = closure.reconcile_dynamic_prepared(policy, batch)
+        self.assertEqual((result.attempts.count, len(result.ledger.attempts)), (3, 2))
+        for invalid in (stock_exit, custody.peer.at):
+            with self.subTest(at=invalid):
+                readback = replace(custody.stock, at=invalid)
+                self.refuses("stock-control-time", policy=policy,
+                             batch=replace(batch, custody=replace(custody, stock=readback)))
+
+    def test_path_readback_requires_relay_start_strictly_before_observation(self):
+        common = self.policy.common
+        stock, relay, owner = common.roles
+        before = self.batch.custody.before.at
+        def with_relay_start(start):
+            live_relay = replace(relay, lifetime=replace(relay.lifetime, first=start))
+            return replace(self.policy, common=replace(common, roles=(stock, live_relay, owner)))
+
+        for start in (before + 1, before):
+            with self.subTest(relay_start=start):
+                self.refuses("unix-path-time", policy=with_relay_start(start))
+        result = closure.reconcile_dynamic_prepared(with_relay_start(before - 1), self.batch)
+        self.assertEqual(result.attempts.count, 3)
+
+    def test_later_mount_readbacks_remain_inside_relay_lifetime(self):
+        custody = self.batch.custody
+        last = self.policy.common.roles[1].lifetime.last
+        for name in ("during", "before_unlink"):
+            for at in (last, last + 1):
+                with self.subTest(readback=name, at=at):
+                    readback = replace(getattr(custody, name), at=at)
+                    batch = replace(self.batch, custody=replace(custody, **{name: readback}))
+                    self.refuses("unix-path-time", batch=batch)
+
+    def test_accept_setup_retirement_and_peer_time_bounds(self):
+        custody = self.batch.custody
+        attempt = self.batch.connect
+        too_late = replace(attempt, site=replace(attempt.site, entry=closure.Span(538, 538), exit=closure.Span(542, 542)))
+        self.refuses("unix-connect-time", batch=with_unix_attempt(self.batch, too_late))
+        too_early = replace(custody.client_before, at=526)
+        self.refuses("ownership", batch=replace(self.batch, custody=replace(custody, client_before=too_early)))
+        during_connect = replace(custody.during, at=539)
+        self.refuses("unix-path-time", batch=replace(self.batch, custody=replace(custody, during=during_connect)))
+        after_challenge = replace(custody.peer, at=568)
+        self.refuses("unix-peer-time", batch=replace(self.batch, custody=replace(custody, peer=after_challenge)))
+        for retired in (replace(custody.retirement, absent_at=989), replace(custody.retirement, absent=False),
+                        replace(custody.retirement, removed=custody.retirement.parent)):
+            with self.subTest(retired=retired):
+                self.refuses("unix-retirement", batch=replace(self.batch, custody=replace(custody, retirement=retired)))
+
+    def test_control_close_and_accept_origin_come_from_independent_inventory(self):
+        common = self.batch.common
+        for name, change, code in (
+            ("close", None, "unix-inventory"),
+            ("accept", replace(next(item for item in common.inventory.events if item.at == 537),
+                               origin=closure.FdOrigin(self.policy.common.capture.owner, 23)), "inventory"),
+        ):
+            selected = 560 if name == "close" else 537
+            events = tuple(item if item.at != selected else change for item in common.inventory.events)
+            changed = replace_stream(self.policy.common, common, "inventory",
+                                     tuple(item for item in events if item is not None))
+            with self.subTest(name=name):
+                self.refuses(code, batch=replace(self.batch, common=changed))
+
+    def test_extra_socket_and_control_transfer_cannot_enter_the_capture(self):
+        policy, common = self.policy.common, self.batch.common
+        stock, relay, owner = policy.roles
+        idle_socket = fd(39, 777, stock.actor.netns)
+        events = (
+            *common.inventory.events,
+            event(policy.epoch, 395, "create", stock.actor, idle_socket),
+            event(policy.epoch, 935, "close", stock.actor, idle_socket),
+        )
+        changed = replace_stream(policy, common, "inventory", tuple(sorted(events, key=lambda item: item.at)))
+        self.refuses("inventory", batch=replace(self.batch, common=changed))
+
+        control = policy.capture.control
+        passed = replace(control.relay, number=99)
+        alias = event(policy.epoch, 554, "transfer", owner.actor, passed,
+                      origin=closure.FdOrigin(relay.actor, control.relay.number), handoff="unapproved")
+        events = tuple(sorted((*common.inventory.events, alias), key=lambda item: item.at))
+        changed = replace_stream(policy, common, "inventory", events)
+        self.refuses("unix-inventory", batch=replace(self.batch, common=changed))
+
+    def test_tcp_listener_requires_exactly_one_held_descriptor(self):
+        common, policy = self.batch.common, self.policy.common
+        stock, relay, owner = policy.roles
+        listener = relay.starting[0]
+        alias = replace(listener, number=99)
+        aliased_relay = replace(relay, starting=(listener, alias))
+        policy = replace(policy, roles=(stock, aliased_relay, owner))
+        starting = tuple(replace(item, sockets=aliased_relay.starting) if item.actor == relay.actor else item
+                         for item in common.inventory.starting)
+        proofs = tuple(replace(item, starting=aliased_relay.starting) if item.actor == relay.actor else item
+                       for item in common.containment)
+        inventory = replace(common.inventory, starting=starting)
+        common = replace(common, inventory=inventory, containment=proofs)
+        events = (*inventory.events, event(policy.epoch, 951, "close", relay.actor, alias))
+        observed = replace_stream(policy, common, "inventory", tuple(sorted(events, key=lambda item: item.at)))
+        self.refuses("inventory", policy=replace(self.policy, common=policy), batch=replace(self.batch, common=observed))
+
+    def test_each_stock_connect_requires_exactly_one_descriptor_lifetime(self):
+        common, policy = self.batch.common, self.policy.common
+        stock, relay, owner = policy.roles
+        duplicate = closure.LifecycleRule("duplicate", TCP, stock.actor)
+        stock_role = replace(stock, dynamic=(*stock.dynamic, duplicate))
+        policy = replace(policy, roles=(stock_role, relay, owner))
+        for assign_at, duplicate_at, close_at in ((505, 506, 934), (905, 906, 941)):
+            origin = next(item.descriptor for item in common.inventory.events if item.at == assign_at)
+            alias = replace(origin, number=99)
+            source = closure.FdOrigin(stock.actor, origin.number)
+            events = (
+                *common.inventory.events,
+                event(policy.epoch, duplicate_at, "duplicate", stock.actor, alias, origin=source),
+                event(policy.epoch, close_at, "close", stock.actor, alias),
+            )
+            observed = replace_stream(policy, common, "inventory", tuple(sorted(events, key=lambda item: item.at)))
+            with self.subTest(assign_at=assign_at):
+                self.refuses("inventory", policy=replace(self.policy, common=policy),
+                             batch=replace(self.batch, common=observed))
+
+    def test_owner_namespace_must_stay_outside_stock_and_relay_namespace(self):
+        capture = self.policy.common.capture
+        owner, relay = capture.owner, capture.relay
+
+        def rebound(value):
+            if value == owner:
+                return replace(owner, netns=relay.netns)
+            if type(value) is closure.SocketId and value.netns == owner.netns:
+                return replace(value, netns=relay.netns)
+            if type(value) is tuple:
+                return tuple(rebound(item) for item in value)
+            if is_dataclass(value):
+                return replace(value, **{item.name: rebound(getattr(value, item.name)) for item in fields(value)})
+            return value
+
+        policy = cast(closure.DynamicPolicyV2, rebound(self.policy))
+        batch = cast(closure.DynamicBatchV2, rebound(self.batch))
+        self.refuses("unix-policy", policy=policy, batch=batch)
+
+    def test_unix_socket_cannot_alias_tcp_cookie_or_inode(self):
+        common = self.batch.common
+        listener = self.policy.control.listener
+        stock_socket = common.attempts[0].site.socket
+        for attribute in ("cookie", "inode"):
+            with self.subTest(attribute=attribute):
+                colliding_id = replace(listener.socket, **{attribute: getattr(stock_socket, attribute)})
+                nested_policy, nested_batch = alias_socket(self.policy, self.batch, listener.socket, colliding_id)
+                self.refuses("inventory", policy=nested_policy, batch=nested_batch)
+
+    def test_outbound_write_cannot_pass_as_captured_worker_body(self):
+        common = self.batch.common
+        sent = common.writes[0]
+        original = common.capture.owner
+        outside = replace(
+            sent,
+            site=call(self.policy.common.epoch, original.actor, original.descriptor, "write", "owner-outbound", 620, 622),
+            local=original.descriptor.local,
+            remote=original.descriptor.remote,
+        )
+        owner = self.policy.common.roles[-1]
+        approved = replace(owner, enabled=(*owner.enabled, closure.Capability("write", TCP)))
+        policy = replace(self.policy.common, roles=(*self.policy.common.roles[:-1], approved))
+        contained = replace(common.containment[-1], enabled=approved.enabled)
+        common = replace(common, containment=(*common.containment[:-1], contained),
+                         attempt_coverage=cover(policy, policy.attempts, common.attempts, closure._DESTINATION))
+        common = replace_stream(policy, common, "writes", (*common.writes, outside))
+        batch = with_unix_attempt(replace(self.batch, common=common), self.batch.connect)
+        self.refuses("write", policy=replace(self.policy, common=policy), batch=batch)
+
+    def test_entry_point_only_uses_supplied_observations(self):
+        with ExitStack() as stack:
+            for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
+                                      (socket, "socket"), (subprocess, "Popen")):
+                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError("unexpected I/O")))
+            result = closure.reconcile_dynamic_prepared(self.policy, self.batch)
+            self.assertEqual(result.attempts.count, 3)
+
+    def test_peer_counts_refuse_activity(self):
+        peer = self.batch.peer
+        for changed in (replace(peer, attempts=1), replace(peer, accepts=1),
+                        replace(peer, producer=self.policy.control.producer)):
+            with self.subTest(peer=changed):
+                self.refuses("peer", batch=replace(self.batch, peer=changed))
+        common = replace(self.batch.common, peer=replace(self.batch.common.peer, bytes_seen=1))
+        self.refuses("peer", batch=replace(self.batch, common=common))
 
 
 if __name__ == "__main__":

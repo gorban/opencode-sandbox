@@ -6,6 +6,7 @@ from hashlib import sha256
 from ipaddress import IPv4Address, IPv6Address
 import json
 import re
+from stat import S_IFDIR, S_IFSOCK
 from types import UnionType
 from typing import Union, get_args, get_origin
 from uuid import UUID
@@ -482,6 +483,197 @@ class AttemptClosureV1:
     ledger: ScopedLedger | None
 
 
+_DYNAMIC_SCHEMA = "attempt-closure-v2"
+_DYNAMIC_MODE = "dynamic-prepared"
+_RELAY_PATH = b"/run/oc-fixture.sock\x00"
+_RELAY_ADDRLEN = 23
+_SELINUX_CONTEXT = re.compile(
+    rb"[a-z0-9_]+:[a-z0-9_]+:[a-z0-9_]+:s0:c(0|[1-9]\d{0,3}),c(0|[1-9]\d{0,3})"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VfsIdentity:
+    major: int
+    minor: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class UnixDiagnosticVfs:
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class UnixMount:
+    owner_mount_id: int
+    relay_mount_id: int
+    owner_parent: VfsIdentity
+    socket_file: VfsIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class UnixLabels:
+    relay_process: bytes = field(repr=False)
+    relay_mount: bytes = field(repr=False)
+    owner_peer: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class UnixControlPin:
+    producer: Producer
+    listener: SocketFd
+    mount: UnixMount
+    owner_path: bytes = field(repr=False)
+    labels: UnixLabels
+    stock_label: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class UnixFdState:
+    descriptor: SocketFd
+    local: bytes | None = field(repr=False)
+    remote: bytes | None = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class UnixPathReadback:
+    at: int
+    owner: Actor
+    relay: Actor
+    mount: UnixMount
+    owner_path: bytes = field(repr=False)
+    relay_path: bytes = field(repr=False)
+    listener: UnixFdState
+    owner_file: VfsIdentity
+    relay_file: VfsIdentity
+    bound_vfs: UnixDiagnosticVfs
+    parent_uid: int
+    parent_mode: int
+    socket_uid: int
+    socket_mode: int
+    relay_mode: int
+    socket_nlink: int
+    mount_label: bytes = field(repr=False)
+    parent_nofollow: bool
+    no_other_writer: bool
+    single_file_mount: bool
+    restrictions: tuple[str, str, str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class UnixClientReadback:
+    at: int
+    relay: Actor
+    state: UnixFdState
+
+
+@dataclass(frozen=True, slots=True)
+class UnixPeerReadback:
+    at: int
+    owner: Actor
+    relay: Actor
+    owner_fd: UnixFdState
+    relay_fd: UnixFdState
+    owner_peer: SocketId
+    relay_peer: SocketId
+    relay_credentials: PeerCredentials
+    labels: UnixLabels
+
+
+@dataclass(frozen=True, slots=True)
+class StockControlReadback:
+    at: int
+    stock: Actor
+    label: bytes = field(repr=False)
+    has_socket_mount: bool
+    has_control_fd: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UnixPathRetirement:
+    unlinked_at: int
+    absent_at: int
+    parent: VfsIdentity
+    owner_mount_id: int
+    removed: VfsIdentity
+    absent: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UnixCustodyV2:
+    epoch: Epoch
+    window: Span
+    producer: Producer
+    before: UnixPathReadback
+    client_before: UnixClientReadback
+    during: UnixPathReadback
+    before_unlink: UnixPathReadback
+    peer: UnixPeerReadback
+    stock: StockControlReadback
+    retirement: UnixPathRetirement
+
+
+@dataclass(frozen=True, slots=True)
+class UnixAttemptV2:
+    sequence: int
+    site: CallSite
+    syscall_family: str
+    category: SocketClass
+    protocol: int
+    sun_path: bytes = field(repr=False)
+    addrlen: int
+    result: int
+    errno: int
+
+    @property
+    def epoch(self):
+        return self.site.epoch
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicPolicyV2:
+    schema: str
+    mode: str
+    common: MonitorPolicyV1
+    control: UnixControlPin
+
+
+@dataclass(frozen=True, slots=True)
+class PeerActivityV2:
+    producer: Producer
+    epoch: Epoch
+    window: Span
+    attempts: int
+    accepts: int
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicBatchV2:
+    schema: str
+    mode: str
+    common: ObservationBatchV1
+    connect: UnixAttemptV2
+    custody: UnixCustodyV2
+    peer: PeerActivityV2
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptClosureV2:
+    schema: str
+    mode: str
+    epoch: Epoch
+    attempts: StreamReceipt
+    writes: StreamReceipt
+    socket_inventory: StreamReceipt
+    packets: StreamReceipt
+    custody_sha256: str
+    clock_sha256: str
+    metadata_sha256: str
+    ledger: ScopedLedger
+
+
 # Existing DTOs have postponed annotations. Only their closed, data-only fields
 # are accepted by the structural validator.
 _EXISTING_SHAPES = {
@@ -730,7 +922,7 @@ def _role_policy(role, roles, window):
             _require(rule.origin is None, "policy")
 
 
-def _policy_roles(policy):
+def _policy_roles(policy, dynamic=None):
     _require(policy.mode in {"calibration", "discovery", "prepared"} and _span(policy.window)
              and policy.epoch.generation > 0, "policy")
     stock = policy.pins.stock
@@ -749,6 +941,8 @@ def _policy_roles(policy):
     _require(len(stocks) == 1, "policy")
     producers = (policy.attempts, policy.writes, policy.inventory, policy.packets, policy.peer, policy.clock,
                  *(role.containment.producer for role in policy.roles))
+    if dynamic is not None:
+        producers += (dynamic.producer,)
     _require(all(_producer_valid(producer) for producer in producers), "policy")
     _unique((producer.identifier for producer in producers), "policy")
     producer_outputs = _unique((producer.output for producer in producers), "policy")
@@ -757,11 +951,11 @@ def _policy_roles(policy):
     _require(not actor_pids & producer_pids and policy.attempts.identifier == policy.pins.observer, "policy")
     _require(_endpoint_valid(policy.peer_target.endpoint, _TCP) and policy.peer_target.endpoint.port > 0
              and policy.peer_target != PeerTarget(stock.namespace, _CAPTURE_ENDPOINT), "policy")
-    _mode_policy(policy, roles, stocks[0])
+    _mode_policy(policy, roles, stocks[0], dynamic)
     return roles, stocks[0]
 
 
-def _mode_policy(policy, roles, stock):
+def _mode_policy(policy, roles, stock, dynamic):
     capture = policy.capture
     calibration = policy.calibration
     _require((policy.mode == "prepared") == (capture is not None)
@@ -775,7 +969,9 @@ def _mode_policy(policy, roles, stock):
         _require(binding.worker_incarnation == policy.pins.worker_incarnation
                  and binding.relay_incarnation == policy.pins.relay_incarnation
                  and binding.listening_port == CAPTURE_PORT, "policy")
-        _control_policy(capture, roles)
+        if dynamic is not None:
+            _require(capture.relay.netns == stock.netns != capture.owner.netns, "unix-policy")
+        _control_policy(capture, roles, dynamic)
     if calibration is not None:
         targets = _distinct(calibration.actors, "policy")
         _require(targets == roles.keys() and _loopback(calibration.target)
@@ -784,7 +980,7 @@ def _mode_policy(policy, roles, stock):
                          for actor in targets), "policy")
 
 
-def _control_policy(capture, roles):
+def _control_policy(capture, roles, dynamic):
     pin = capture.control
     _require(pin.owner.socket != pin.relay.socket
              and pin.relay_credentials.pid == capture.relay.pid
@@ -795,6 +991,8 @@ def _control_policy(capture, roles):
         capture.relay: (LifecycleRule(_ENQUEUE, _TCP),),
         capture.owner: (LifecycleRule(_INSTALL, _TCP, capture.relay),),
     }
+    if dynamic is not None:
+        _dynamic_control_pin(capture, dynamic)
     for actor, role in roles.items():
         _require(tuple(rule for rule in role.dynamic if rule.action in _RIGHTS_ACTIONS)
                  == rights_rules.get(actor, ()), "policy")
@@ -805,14 +1003,28 @@ def _control_policy(capture, roles):
         if descriptor is None:
             _require(not local and not lifecycle and not enabled, "policy")
             continue
-        _require(local == (descriptor,) and descriptor.category == _CONTROL and descriptor.protocol == 0
+        _require(descriptor.category == _CONTROL and descriptor.protocol == 0
                  and descriptor.local is None and descriptor.remote is None
-                 and lifecycle == (LifecycleRule("close", _CONTROL),)
                  and _inside(pin.window, role.lifetime), "policy")
-        allowed = _SEND if actor == capture.owner else _SEND | {"sendmsg"}
+        is_relay = actor == capture.relay
+        expected_start, expected_rules = _control_socket_lifecycle(actor, descriptor, dynamic, is_relay)
+        _require(local == expected_start and set(lifecycle) == expected_rules, "policy")
+        allowed = _SEND if not is_relay else _SEND | {"sendmsg"}
+        if dynamic is not None and is_relay:
+            allowed |= {"connect"}
+            _require(Capability("connect", _CONTROL) in enabled, "policy")
         operations = {cap.operation for cap in enabled}
         _require(all(cap.category == _CONTROL for cap in enabled) and operations <= allowed
                  and bool(operations & _SEND) and ("sendmsg" in operations) == (actor == capture.relay), "policy")
+
+
+def _control_socket_lifecycle(actor, descriptor, dynamic, is_relay):
+    close = LifecycleRule("close", _CONTROL)
+    if dynamic is None:
+        return (descriptor,), {close}
+    if is_relay:
+        return (), {close, LifecycleRule("create", _CONTROL), LifecycleRule("assign", _CONTROL)}
+    return (dynamic.listener,), {close, LifecycleRule("accept", _CONTROL, actor)}
 
 
 def _coverage(policy, coverage, producer, events, operations=frozenset()):
@@ -868,8 +1080,11 @@ class _OwnedFd:
 
 
 class _Inventory:
-    def __init__(self, roles, starting, final):
+    def __init__(self, roles, starting, final, unix_accept=None):
         self._roles = roles
+        self._unix_accept = unix_accept
+        self.control_accept = None
+        self.tcp_accepts = {}
         self._final = final
         self._active = {actor: {} for actor in roles}
         self._history = {}
@@ -954,20 +1169,31 @@ class _Inventory:
 
     def _accept(self, event, descriptor):
         listener = self._fd(event.origin.actor, event.origin.number, event.at)
+        if self._unix_accept is not None and descriptor.category == _CONTROL:
+            _require(self.control_accept is None
+                     and (event.actor, listener, descriptor) == self._unix_accept, "inventory")
+            self.control_accept = event
+        else:
+            self._accept_addressed(event, descriptor, listener)
+            if self._unix_accept is not None and descriptor.category == _TCP:
+                self.tcp_accepts[descriptor.socket] = (event.actor, listener)
+        self._introduce(descriptor)
+        self._open(event.actor, descriptor, event.at, event.action)
+
+    def _accept_addressed(self, event, descriptor, listener):
         _require(event.origin.actor == event.actor and listener.category == descriptor.category
                  and listener.protocol == descriptor.protocol and listener.local == descriptor.local and listener.remote is None
                  and descriptor.local is not None and descriptor.remote is not None
                  and listener.socket.netns == descriptor.socket.netns, "inventory")
-        self._introduce(descriptor)
-        self._open(event.actor, descriptor, event.at, event.action)
 
     def _assign(self, event, descriptor):
         previous = self._fd(event.actor, descriptor.number, event.at)
+        if self._unix_accept is None or descriptor.category != _CONTROL:
+            _require(previous != descriptor, "inventory")
         _require(previous.socket == descriptor.socket and previous.category == descriptor.category
                  and previous.protocol == descriptor.protocol
                  and (previous.local is None or previous.local == descriptor.local)
-                 and (previous.remote is None or previous.remote == descriptor.remote)
-                 and previous != descriptor, "inventory")
+                 and (previous.remote is None or previous.remote == descriptor.remote), "inventory")
         updated = descriptor.category, descriptor.protocol, descriptor.local, descriptor.remote
         for descriptors in self._active.values():
             for fd, entry in descriptors.items():
@@ -1025,6 +1251,14 @@ class _Inventory:
                 return entry
         raise ClosureRefused("ownership")
 
+    def covers_only(self, sockets):
+        return self._sockets.keys() == set(sockets)
+
+    def sole_holder(self, socket, actor, number):
+        owners = [(holder, fd) for (holder, fd), entries in self._history.items()
+                  for entry in entries if entry.states[0][1].socket == socket]
+        return owners == [(actor, number)]
+
     def owners(self, socket):
         return tuple(entry for entries in self._history.values() for entry in entries
                      if entry.states[0][1].socket == socket)
@@ -1036,14 +1270,14 @@ def _same_socket(left, right):
     )
 
 
-def _inventory(batch, policy, roles, stock):
+def _inventory(batch, policy, roles, stock, unix_accept=None):
     inventory = batch.inventory
     _coverage(policy, inventory.coverage, policy.inventory, inventory.events)
     starting = _census(inventory.starting, roles)
     final = _census(inventory.final, roles)
     _require(all(starting[actor] == {fd.number: fd for fd in role.starting}
                  for actor, role in roles.items()), "inventory")
-    timeline = _Inventory(roles, starting, final)
+    timeline = _Inventory(roles, starting, final, unix_accept)
     previous = policy.window.first
     stock_exit = batch.clocks.stock_exit
     for event in inventory.events:
@@ -1206,7 +1440,15 @@ def _clock_brackets(clock):
             yield packet.completion
 
 
-def _clock_index(policy, batch):
+def _raw_attempts(batch, connect):
+    if connect is None:
+        return batch.attempts
+    before = connect.sequence - 1
+    _require(0 <= before <= len(batch.attempts), "sequence")
+    return batch.attempts[:before] + (connect,) + batch.attempts[before:]
+
+
+def _clock_index(policy, batch, connect=None):
     clock = batch.clocks
     _require((clock.epoch, clock.producer, clock.window) == (policy.epoch, policy.clock, policy.window)
              and (clock.stock_exit is not None) == (policy.mode == "prepared"), "clock")
@@ -1214,16 +1456,17 @@ def _clock_index(policy, batch):
                  for bracket in _clock_brackets(clock)), "clock")
     call_ids = _unique((record.invocation for record in clock.calls), "clock")
     packet_ids = _unique((record.flow_token for record in clock.packets), "clock")
-    _require(call_ids == {attempt.site.invocation for attempt in batch.attempts}
+    expected_calls = {attempt.site.invocation for attempt in _raw_attempts(batch, connect)}
+    _require(call_ids == expected_calls
              and packet_ids == {packet.flow_token for packet in batch.packets}, "clock")
     return ({record.invocation: record for record in clock.calls},
             {record.flow_token: record for record in clock.packets})
 
 
-def _flow_evidence(batch, policy, roles, timeline, offsets_seen):
+def _flow_evidence(batch, policy, roles, timeline, offsets_seen, connect=None):
     packets = _packets(batch.packets)
-    call_clocks, packet_clocks = _clock_index(policy, batch)
-    _unique((attempt.site.invocation for attempt in batch.attempts), "invocation")
+    call_clocks, packet_clocks = _clock_index(policy, batch, connect)
+    _unique((attempt.site.invocation for attempt in _raw_attempts(batch, connect)), "invocation")
     _unique((write.site.invocation for write in batch.writes), "invocation")
     _unique((failure.site.invocation for failure in batch.local_failures), "local-failure")
     failures = {failure.site.invocation: failure for failure in batch.local_failures}
@@ -1243,8 +1486,8 @@ def _flow_evidence(batch, policy, roles, timeline, offsets_seen):
     _require(not packets and not failures, "packet")
     for write in batch.writes:
         _write(write, roles, timeline)
-    _dual_calls(batch.attempts, batch.writes)
-    return resolved
+    _dual_calls(_raw_attempts(batch, connect), batch.writes)
+    return resolved, call_clocks
 
 
 def _capture_transfer(evidence, policy, timeline, packet):
@@ -1294,15 +1537,16 @@ def _control_write(write, actor, descriptor, operations, length, window):
              and _inside(Span(site.entry.first, site.exit.last), window), "control")
 
 
-def _control_custody(timeline, pin, packet, accepted):
+def _control_custody(timeline, pin, packet, accepted, dynamic=False):
     sockets = (pin.owner.socket, pin.relay.socket, packet.socket, accepted.socket)
     _unique((socket.cookie for socket in sockets), "control")
     _unique((socket.inode for socket in sockets), "control")
-    for descriptor in (pin.owner, pin.relay):
+    introduced = ("accept", "create") if dynamic else ("starting", "starting")
+    for descriptor, introduction in zip((pin.owner, pin.relay), introduced, strict=True):
         owners = timeline.owners(descriptor.socket)
         _require(len(owners) == 1, "control")
         owner = owners[0]
-        _require(owner.introduction == "starting" and owner.explicit_close and pin.window.last < owner.closed
+        _require(owner.introduction == introduction and owner.explicit_close and pin.window.last < owner.closed
                  and owner.state_at(pin.window) == descriptor, "control")
 
 
@@ -1340,7 +1584,7 @@ def _stock_exit(exit_proof, stock, lifetime, resolved, offsets_seen):
     return stock_exit
 
 
-def _capture_bytes(batch, policy, stock, stock_exit, timeline, resolved, projections):
+def _capture_bytes(batch, policy, stock, stock_exit, timeline, resolved, projections, dynamic):
     evidence = batch.capture
     _require(evidence is not None, "frame")
     ingress = evidence.ingress
@@ -1352,7 +1596,7 @@ def _capture_bytes(batch, policy, stock, stock_exit, timeline, resolved, project
     _require(len(pairs) == 1, "frame")
     packet, _ = pairs[0]
     enqueued, relay_closed = _capture_transfer(evidence, policy, timeline, packet)
-    _control_custody(timeline, policy.capture.control, packet, evidence.accepted.descriptor)
+    _control_custody(timeline, policy.capture.control, packet, evidence.accepted.descriptor, dynamic)
     _control_frames(control, policy.capture, evidence, enqueued, relay_closed)
     frame = ingress.head + ingress.body
     _require(evidence.frame.length == len(frame) and evidence.frame.sha256 == sha256(frame).hexdigest(), "frame")
@@ -1368,7 +1612,7 @@ def _capture_bytes(batch, policy, stock, stock_exit, timeline, resolved, project
     _require(b"".join(write.accepted for write in worker) == frame, "frame")
 
 
-def _prepared(batch, policy, stock, roles, timeline, resolved, offsets_seen):
+def _prepared(batch, policy, stock, roles, timeline, resolved, offsets_seen, dynamic=False):
     _require(len(batch.attempts) == len(resolved) == EXPECTED_FLOWS, "prepared")
     projections = []
     for attempt, packet, entry_clock, syn_clock in resolved:
@@ -1381,7 +1625,7 @@ def _prepared(batch, policy, stock, roles, timeline, resolved, offsets_seen):
         transport = TransportIdentity(stock.netns, _LISTENER, (packet.local.address, packet.local.port))
         projections.append(DestinationAttempt(policy.pins.stock, transport, entry_clock, syn_clock, packet.flow_token))
     exited = _stock_exit(batch.clocks.stock_exit, policy.pins.stock, roles[stock].lifetime, resolved, offsets_seen)
-    _capture_bytes(batch, policy, stock, exited, timeline, resolved, projections)
+    _capture_bytes(batch, policy, stock, exited, timeline, resolved, projections, dynamic)
     return tuple(projections)
 
 
@@ -1427,7 +1671,7 @@ def _reconcile(policy, batch, metadata):
     _require(batch.peer.target == policy.peer_target and batch.peer.bytes_seen == 0, "peer")
     timeline = _inventory(batch, policy, roles, stock)
     offsets_seen = []
-    resolved = _flow_evidence(batch, policy, roles, timeline, offsets_seen)
+    resolved, _ = _flow_evidence(batch, policy, roles, timeline, offsets_seen)
     if policy.mode == "calibration":
         _calibrate(batch, policy, resolved)
         ledger = None
@@ -1443,4 +1687,248 @@ def _reconcile(policy, batch, metadata):
         policy.epoch, policy.mode, _receipt(batch.attempts), _receipt(batch.writes),
         _receipt(batch.inventory, count=len(batch.inventory.events)), _receipt(batch.packets),
         sha256(metadata).hexdigest(), ledger,
+    )
+
+
+def _canonical_owner_path(path):
+    if not (2 <= len(path) <= 108 and path.startswith(b"/") and path.endswith(b"/owner.sock\x00")):
+        return False
+    parts = path[1:-1].split(b"/")
+    return len(parts) >= 2 and all(part and part not in {b".", b".."} and b"\x00" not in part for part in parts)
+
+
+def _mcs(label):
+    match = _SELINUX_CONTEXT.fullmatch(label) if len(label) <= 255 else None
+    _require(match is not None, "unix-labels")
+    low, high = map(int, match.groups())
+    _require(low < high <= 1023, "unix-labels")
+    return {low, high}
+
+
+def _valid_vfs(identity):
+    return 0 <= identity.major < 2**12 and 0 <= identity.minor < 2**20 and identity.inode > 0
+
+
+def _dynamic_control_pin(capture, dynamic):
+    listener, mount = dynamic.listener, dynamic.mount
+    sockets = (listener, capture.control.owner, capture.control.relay)
+    owners = (capture.owner, capture.owner, capture.relay)
+    for fd, owner in zip(sockets, owners, strict=True):
+        # Refuse socket inode values that cannot be matched without truncation
+        # to the kernel UNIX peer diagnostic field used by this evidence contract.
+        _require(_descriptor_valid(fd) and fd.category == _CONTROL and fd.protocol == 0
+                 and fd.local is None and fd.remote is None and fd.socket.netns == owner.netns
+                 and fd.socket.inode < 2**32, "unix-policy")
+    _require(_canonical_owner_path(dynamic.owner_path)
+             and _valid_vfs(mount.owner_parent) and _valid_vfs(mount.socket_file)
+             and mount.socket_file.inode < 2**32 and mount.owner_parent != mount.socket_file
+             and mount.owner_mount_id > 0 and mount.relay_mount_id > 0
+             and mount.owner_mount_id != mount.relay_mount_id, "unix-policy")
+    labels = dynamic.labels
+    categories = _mcs(labels.relay_process)
+    _require(categories == _mcs(labels.relay_mount) == _mcs(labels.owner_peer)
+             and categories.isdisjoint(_mcs(dynamic.stock_label)), "unix-labels")
+
+
+def _unix_attempt(connect, clock, capture, timeline, roles, offsets_seen):
+    site = connect.site
+    relay_fd = capture.control.relay
+    relay_role, full = _event_timing(site, roles)
+    _require((site.actor, site.fd, site.socket) == (capture.relay, relay_fd.number, relay_fd.socket)
+             and site.operation == "connect" and connect.syscall_family == "native"
+             and connect.category == _CONTROL and connect.protocol == 0
+             and (connect.sun_path, connect.addrlen) == (_RELAY_PATH, _RELAY_ADDRLEN)
+             and (connect.result, connect.errno) == (0, 0), "unix-connect")
+    _capability(relay_role, site.operation, _CONTROL, _DESTINATION)
+    owned = timeline.owned(site.actor, site.fd, site.socket, full)
+    _require(owned.state_at(full) == relay_fd and owned.introduction == "create", "unix-connect")
+    entry = _clock_mapping(site.entry, clock.entry, offsets_seen)
+    exit_time = _clock_mapping(site.exit, clock.exit, offsets_seen)
+    _require(entry.latest_ns < exit_time.earliest_ns, "clock")
+    return owned
+
+
+def _unix_inventory_events(events, capture, listener):
+    """The common inventory tracks descriptor identity; UNIX addresses stay in V2."""
+    pin = capture.control
+    expected = {
+        (capture.relay, "create", pin.relay), (capture.relay, "assign", pin.relay),
+        (capture.relay, "close", pin.relay), (capture.owner, "accept", pin.owner),
+        (capture.owner, "close", pin.owner), (capture.owner, "close", listener),
+    }
+    actual = _unique(
+        ((event.actor, event.action, event.descriptor) for event in events
+         if event.descriptor is not None and event.descriptor.category.family == _UNIX),
+        "unix-inventory",
+    )
+    _require(actual == expected, "unix-inventory")
+
+
+def _unix_paths(custody, dynamic, capture, timeline, listener, connector, challenge):
+    path = dynamic.owner_path
+    mount = dynamic.mount
+    retire = custody.retirement
+    accepted = timeline.control_accept.at
+    expected_diagnostic = UnixDiagnosticVfs(
+        (mount.socket_file.major << 20) | mount.socket_file.minor, mount.socket_file.inode,
+    )
+    for readback in (custody.before, custody.during, custody.before_unlink):
+        at = Span(readback.at, readback.at)
+        expected_listener = UnixFdState(dynamic.listener, path, None)
+        _require(readback.owner == capture.owner and readback.relay == capture.relay
+                 and readback.mount == mount
+                 and readback.owner_file == readback.relay_file == mount.socket_file
+                 and readback.bound_vfs == expected_diagnostic
+                 and readback.owner_path == path and readback.relay_path == _RELAY_PATH
+                 and readback.mount_label == dynamic.labels.relay_mount
+                 and readback.listener == expected_listener and listener.state_at(at) == dynamic.listener,
+                 "unix-path")
+        _require((readback.parent_uid, readback.socket_uid) == (capture.owner.uid, capture.owner.uid)
+                 and readback.parent_mode == S_IFDIR | 0o700
+                 and readback.socket_mode == readback.relay_mode == S_IFSOCK | 0o600
+                 and readback.socket_nlink == 1
+                 and readback.parent_nofollow and readback.no_other_writer and readback.single_file_mount
+                 and set(readback.restrictions) == {"ro", "nosuid", "nodev", "noexec"}, "unix-path")
+    _require(custody.before.at < connector.entry.first
+             and max(accepted, connector.exit.last) < custody.during.at <= custody.peer.at < custody.before_unlink.at
+             < retire.unlinked_at < listener.closed < challenge, "unix-path-time")
+    _require(retire.parent == mount.owner_parent and retire.owner_mount_id == mount.owner_mount_id
+             and retire.removed == mount.socket_file and retire.absent, "unix-retirement")
+
+
+def _unix_peer(custody, dynamic, capture, timeline, listener, client, challenge):
+    credentials = capture.control.relay_credentials
+    owner_fd, relay_fd = capture.control.owner, capture.control.relay
+    peers = custody.peer
+    at = Span(peers.at, peers.at)
+    owner = timeline.owned(capture.owner, owner_fd.number, owner_fd.socket, at)
+    _require(owner.state_at(at) == owner_fd and client.state_at(at) == relay_fd, "unix-peer")
+    _require(peers.owner == capture.owner and peers.relay == capture.relay
+             and peers.owner_fd == UnixFdState(owner_fd, dynamic.owner_path, None)
+             and peers.relay_fd == UnixFdState(relay_fd, None, dynamic.owner_path)
+             and peers.owner_peer == relay_fd.socket and peers.relay_peer == owner_fd.socket
+             and peers.relay_credentials == credentials and peers.labels == dynamic.labels, "unix-peer")
+    initialized = custody.client_before
+    initial = Span(initialized.at, initialized.at)
+    _require(initialized.relay == capture.relay and initialized.state == UnixFdState(relay_fd, None, None)
+             and client.state_at(initial) == relay_fd, "unix-client")
+    assigned, _ = client.states[-1]
+    _require(len(client.states) == 2 and assigned < peers.at < challenge, "unix-peer-time")
+    _require(listener.introduction == "starting" and listener.explicit_close
+             and len(timeline.owners(dynamic.listener.socket)) == 1, "unix-retirement")
+    return assigned
+
+
+def _live_stock_control(common, observed, role, readback, label):
+    exit_proof = observed.clocks.stock_exit
+    _require(exit_proof is not None and exit_proof.stock == common.pins.stock
+             and role.lifetime.first < readback.at < exit_proof.clock.monotonic_ns <= role.lifetime.last,
+             "stock-control-time")
+    _require(readback.stock == role.actor and readback.label == label
+             and not readback.has_socket_mount and not readback.has_control_fd, "stock-control")
+
+
+def _dynamic_custody(policy, batch, stock_role, relay_role, timeline, client):
+    capture = policy.common.capture
+    dynamic, custody = policy.control, batch.custody
+    _require((custody.epoch, custody.window, custody.producer)
+             == (policy.common.epoch, policy.common.window, dynamic.producer), "unix-custody")
+    _live_stock_control(policy.common, batch.common, stock_role, custody.stock, dynamic.stock_label)
+    # The held listener proves the owner's view. Each readback also needs a live relay mount view.
+    relay_lifetime = relay_role.lifetime
+    _require(all(relay_lifetime.first < readback.at < relay_lifetime.last
+                 for readback in (custody.before, custody.during, custody.before_unlink)), "unix-path-time")
+    _require(timeline.control_accept is not None, "unix-inventory")
+    listener, = timeline.owners(dynamic.listener.socket)
+    tcp_accept = batch.common.capture.accepted
+    _, control = _split_writes(policy.common, batch.common.writes)
+    _require(len(control) == 3, "control")
+    site = batch.connect.site
+    window = capture.control.window
+    accepted_at = timeline.control_accept.at
+    _require(timeline.control_accept.origin == FdOrigin(capture.owner, dynamic.listener.number), "unix-inventory")
+    tcp_entry = timeline.owned(tcp_accept.actor, tcp_accept.descriptor.number, tcp_accept.descriptor.socket,
+                               Span(tcp_accept.at, tcp_accept.at))
+    assigned = _unix_peer(custody, dynamic, capture, timeline, listener, client, window.first)
+    _require(tcp_entry.opened < client.opened < custody.client_before.at < site.entry.first
+             and site.entry.last < accepted_at
+             and site.exit.last < assigned and max(accepted_at, assigned) < custody.peer.at, "unix-connect-time")
+    _unix_paths(custody, dynamic, capture, timeline, listener, site, window.first)
+    lifetime = max(role.lifetime.last for role in policy.common.roles)
+    _require(lifetime < custody.retirement.absent_at < custody.window.last, "unix-retirement")
+
+
+def reconcile_dynamic_prepared(policy: DynamicPolicyV2, batch: DynamicBatchV2) -> AttemptClosureV2:
+    """Reconcile supplied V2 evidence for one no-forward dynamic prepared fixture."""
+    try:
+        _require(type(policy) is DynamicPolicyV2 and type(batch) is DynamicBatchV2, "shape")
+        _cap_inputs(policy.common, batch.common)
+        _check_shape(policy, DynamicPolicyV2)
+        _check_shape(batch, DynamicBatchV2)
+    except AttributeError:
+        raise ClosureRefused("shape") from None
+    _require((policy.schema, policy.mode) == (batch.schema, batch.mode) == (_DYNAMIC_SCHEMA, _DYNAMIC_MODE)
+             and policy.common.mode == "prepared" and batch.common.capture is not None, "schema")
+    _cap_write_slices(policy.common, batch.common.writes)
+    try:
+        return _reconcile_dynamic(policy, batch)
+    except WitnessError:
+        raise ClosureRefused("clock") from None
+
+
+def _dynamic_peer_counts(policy, observed, peer):
+    coverage = observed.coverage
+    _coverage(policy, coverage, policy.peer, ())
+    _require(observed.target == policy.peer_target
+             and (observed.bytes_seen, peer.attempts, peer.accepts) == (0, 0, 0)
+             and (peer.producer, peer.epoch, peer.window) == (coverage.producer, coverage.epoch, coverage.window),
+             "peer")
+
+
+def _dynamic_socket_scope(policy, observed, timeline):
+    capture = policy.common.capture
+    control = capture.control
+    original = observed.capture.accepted.descriptor.socket
+    accepted_from = timeline.tcp_accepts.get(original)
+    _require(accepted_from is not None and len(timeline.tcp_accepts) == 1, "inventory")
+    relay, listener = accepted_from
+    _require(relay == capture.relay and timeline.sole_holder(listener.socket, relay, listener.number), "inventory")
+    _require(all(timeline.sole_holder(site.socket, site.actor, site.fd)
+                 for site in (attempt.site for attempt in observed.attempts)), "inventory")
+    # The original accepted TCP socket's sole relay-to-owner transfer is
+    # checked separately by _capture_transfer.
+    sockets = (
+        policy.control.listener.socket, control.owner.socket, control.relay.socket,
+        original, listener.socket, *(packet.socket for packet in observed.packets),
+    )
+    _distinct(sockets, "inventory")
+    _require(timeline.covers_only(sockets), "inventory")
+
+
+def _reconcile_dynamic(policy, batch):
+    common, observed = policy.common, batch.common
+    roles, stock = _policy_roles(common, policy.control)
+    _containment(common, observed.containment, roles)
+    attempts = _raw_attempts(observed, batch.connect)
+    _require(len(attempts) == EXPECTED_FLOWS + 1 and not observed.local_failures, "unix-connect")
+    _coverage(common, observed.attempt_coverage, common.attempts, attempts, _DESTINATION)
+    _coverage(common, observed.write_coverage, common.writes, observed.writes, _WRITES)
+    _coverage(common, observed.packet_coverage, common.packets, observed.packets)
+    _dynamic_peer_counts(common, observed.peer, batch.peer)
+    capture = common.capture
+    _unix_inventory_events(observed.inventory.events, capture, policy.control.listener)
+    unix_accept = (capture.owner, policy.control.listener, capture.control.owner)
+    timeline = _inventory(observed, common, roles, stock, unix_accept)
+    offsets = []
+    resolved, calls = _flow_evidence(observed, common, roles, timeline, offsets, batch.connect)
+    client = _unix_attempt(batch.connect, calls[batch.connect.site.invocation], capture, timeline, roles, offsets)
+    _dynamic_socket_scope(policy, observed, timeline)
+    _dynamic_custody(policy, batch, roles[stock], roles[capture.relay], timeline, client)
+    projections = _prepared(observed, common, stock, roles, timeline, resolved, offsets, dynamic=True)
+    _require(max(low for low, _ in offsets) <= min(high for _, high in offsets), "clock")
+    return AttemptClosureV2(
+        policy.schema, policy.mode, common.epoch, _receipt(attempts), _receipt(observed.writes),
+        _receipt(observed.inventory, count=len(observed.inventory.events)), _receipt(observed.packets),
+        sha256(_encoded(batch.custody)).hexdigest(), sha256(_encoded(observed.clocks)).hexdigest(),
+        sha256(_encoded((policy, batch))).hexdigest(), ScopedLedger(common.pins, projections, 0, 0, 0, True),
     )

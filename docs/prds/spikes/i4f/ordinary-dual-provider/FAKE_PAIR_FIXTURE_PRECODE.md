@@ -28,6 +28,12 @@ close it. Do not add a TUI plugin or stock instrumentation and call its output s
 If the agreed marker cannot be observed on a required build or scenario, record a
 failed feasibility result for that build or scenario.
 
+The offline `three-provider` case on `codex/three-provider-discovery-pane` models
+Full and Mini panes with OpenAI, two Google instances, and Claude sharing one model
+ID. It checks exact Claude selection and refuses incomplete or ambiguous evidence.
+All four routes are discovery-only. The corresponding real stock pane and public
+launch checks remain open.
+
 - Freeze this ordinary catalog. Use exact labels built as
   `<modelID> - <kind>/<instance> [synthetic subscription]`. Rows are
   `openai--personal/gpt-fixture`, `google--personal/gpt-fixture` and

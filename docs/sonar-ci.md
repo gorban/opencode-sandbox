@@ -7,9 +7,10 @@ Two workflows import Python coverage into SonarQube Cloud for every pull request
 `main` commit. The design is K1-A in [PRD K1](prds/prd_k1.md). It passed its Gate 1 reviews as
 walkthrough revision 2.
 
-They are **dormant**. Nothing is sent to Sonar until the owner completes
-[Switching on](#switching-on). Until then, automatic analysis keeps posting the required checks.
-Sonar rejects scanner runs while automatic analysis is on.
+They are **on** since 2026-12-01: the owner set `SONAR_CI_ANALYSIS` to `on` and turned automatic
+analysis off. Setting the variable to anything else makes them dormant again, and then automatic
+analysis must be turned back on, as in [Switching on](#switching-on). Sonar rejects scanner runs
+while automatic analysis is on.
 
 ## How it works
 
@@ -20,9 +21,13 @@ Sonar rejects scanner runs while automatic analysis is on.
    coverage. A PR controls its own copy of this workflow, so every field is a claim, and any
    other file in the artifact is rejected.
 2. [`sonar-analysis.yml`](../.github/workflows/sonar-analysis.yml) (the consumer) runs on
-   `workflow_run`, so GitHub always loads it from `main`. Both of its jobs check that the
-   workflow's own commit is the current `main` tip. Otherwise they stop, and the run for the
-   newer `main` publishes.
+   `workflow_run`, so GitHub always loads it from `main`. Its jobs bind the `main` commit the
+   workflow's own checkout is, the newest `main` when GitHub created the run. Upstream `main`
+   must still contain it; merges after that are expected and do not stop the run, but a
+   rewritten `main` fails it. A run for a push to `main` analyzes that bound commit, whichever
+   push's producer started it, so a late producer for an older push still publishes the current
+   `main`. Runs for `main` queue in one concurrency group, and none publishes over a newer `main`
+   analysis that Sonar already has.
    - `validate` has no environment and no secrets. It is the only code that reads the
      producer's files. It resolves the PR from the GitHub API, not from the artifact, and
      fetches the PR head (not the merge commit) as data. The PR is compared with the current
@@ -47,13 +52,21 @@ Sonar rejects scanner runs while automatic analysis is on.
 3. After a `main` analysis is confirmed, `scan` uploads `sonar-baseline-<sha>`, kept for 90 days.
    It does so even when `main`'s own quality gate fails: the run succeeds with a warning, and
    Sonar's check on that commit shows the failure. Otherwise one red `main` would block every PR.
-   A PR run accepts only the newest such receipt from a successful `main` consumer run at the
-   PR's exact base. It also requires that the receipt's analysis is Sonar's latest `main`
-   analysis and that Sonar's imported counters match the receipt.
+   A PR run binds, just before its scan, to the newest `main` that keeps the PR's merge base,
+   and accepts only the newest such receipt from a successful `main` consumer run at that
+   commit, made by the same harness. It also requires that the receipt's analysis is Sonar's
+   latest `main` analysis and that Sonar's imported counters match the receipt.
+4. When a PR run cannot use the newest `main` (its merge base changed, the newer `main` changed
+   the harness, that `main`'s baseline never appeared, or Sonar published a proven newer `main`
+   during the run), it skips, and the `retry` job dispatches the consumer again for the same
+   producer run, up to twice. `retry` holds `actions: write`, checks out nothing, reads no
+   artifact, and does not dispatch once the PR is closed or its head has moved. Scans of one PR
+   never overlap, whichever way their runs started.
 
 The `scan` job runs these phases of `sonar_ci.py`:
 
-- `prepare` checks the receipt and fetches the PR tree. On a PR, it finds the `main` baseline.
+- `prepare` checks the receipt, binds the `main` to scan against, and fetches the tree. On a PR,
+  it finds that `main`'s baseline.
 - `baseline` verifies that baseline against SonarQube Cloud.
 - `scan` runs the scanner, then `confirm`.
 
@@ -118,7 +131,7 @@ Sonar settings.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| PR has no Sonar check | Producer failed, fork run awaiting approval, or the run stopped because `main` moved while it ran. A push to the PR starts its own new run, but a change to `main` does not | Fix tests, approve, or re-run the PR's producer (updating the branch is not needed) |
+| PR has no Sonar check | Producer failed, fork run awaiting approval, or three dispatched retries could not use a newer `main` while merges kept landing. A push to the PR starts its own new run | Fix tests, approve, or re-run the PR's producer when merges are quiet (updating the branch is not needed) |
 | "No verified K1-A baseline for main" | The `main` consumer failed or has not finished | Re-run the `main` producer, then re-run the PR's producer |
 | Authentication failure | Token expired or revoked | The owner rotates `SONAR_TOKEN` in the environment |
 | "Git tree contains an unsupported file mode or path", or "exceeds size limits" | The tree has a path or size the consumer refuses. The repository-tree test in `tests/test_sonar_ci.py` should have failed on the PR that added it | Roll back the switch if it is on. Rename the path, or change the bounds in `tools/ci/sonar_checkout.py` in a reviewed PR |

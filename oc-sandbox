@@ -2343,7 +2343,7 @@ ensure_image "$AGENT_IMG"  Containerfile.agent    "$agent_hash"  agent --build-a
 ensure_image "$CHROME_IMG" Containerfile.chromium "$chrome_hash" chromium
 if (( MANAGED_MODE )); then
   atomic_host_file "$BUILD/Containerfile.relay" 0644 <<'EOF'
-FROM docker.io/library/python:3.12-alpine@sha256:6d43704baacd1bfbe7c295d7f13079d5d8104ed33568873133f8fc69980419df
+FROM docker.io/library/python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
 EOF
   relay_hash=$(cd "$BUILD" && sha256sum Containerfile.relay | cut -d' ' -f1)
   ensure_image "$RELAY_IMG" Containerfile.relay "$relay_hash" relay

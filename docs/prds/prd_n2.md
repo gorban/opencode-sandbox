@@ -337,6 +337,15 @@ sample_stratum, inclusion_status)` metadata:
      **separate Tier-A `Approval Inbox`** grant displaying both `security_delta` (including
      `workflow_rubric_or_predicate_changed`, `workflow_template_changed`, and
      `workflow_excerpt_disclosure_changed`) and the stratified replay scorecard.
+4. **System-1 error-rate inspection and `/btw` tuning surface (Wave 2/3, visual layout with
+   [Dashboard design](prd_m3a1.md)):** Keep System-1 strictly non-authoritative (it only requests
+   real-agent health checks, bounded nudges, or Human Inbox escalations). Give the operator a
+   dedicated calibration inspection view showing Type I (`FP`) and Type II (`FN`) error rates
+   (confusion matrix, precision/recall/FPR/FNR trends by sample stratum, and recent audited
+   examples) alongside a read-only view of the active System-1 configuration—its prompt/rubric,
+   signal/stat weights, input metric set, output wording/class enum, and trigger-to-action
+   mapping—plus a button to fork a `/btw` orchestrator side conversation to discuss and stage
+   candidate adjustments through the Tier-A revision approval flow above.
 
 ### 6. Clean-room `firstmate` pattern extraction matrix
 
@@ -383,9 +392,10 @@ Wave 2 (observe-only supervisor first):
 Wave 3 (live nudging, calibration and replay):
 
 - [ ] **(Wave 3)** Bounded nudging on live routes through the `health_nudge_lane` tool.
-- [ ] **(Wave 3)** Calibration drift alerts, `calibration_examples_query`, and the
-      rubric-digest-bound `CalibrationReplayGrant`-gated `workflow_calibration_replay` with
-      per-record authorization.
+- [ ] **(Wave 3)** Calibration drift alerts, `calibration_examples_query`, the System-1 Type I /
+      Type II error-rate and rubric/signal/trigger inspection view (with `/btw` orchestrator fork
+      for proposing adjustments via Tier-A approval), and the rubric-digest-bound
+      `CalibrationReplayGrant`-gated `workflow_calibration_replay` with per-record authorization.
 - [ ] **(decision needed, settle before Wave 2)** Dedicated model tier for the blind real-model health check (Trap T2):
   - **Option A (Recommended):** Allow `workflow@1` (`[supervision.blind_check].model_profile`) to
     pin a dedicated lightweight reasoning model/profile in `ModelCatalog` (e.g., fast Sonnet /

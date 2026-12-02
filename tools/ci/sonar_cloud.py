@@ -75,9 +75,11 @@ def mode_policy():
     return navigation['autoscanEnabled'], policy
 
 
-def latest_main():
+def latest_main(*, allow_none=False):
     latest = sonar('project_analyses/search', project=PROJECT, branch='main', ps=1)['analyses']
     if not latest:
+        if allow_none:
+            return None
         raise PublishError('Sonar has no published main analysis')
     return latest[0]['key'], latest[0]['revision'], stamp(latest[0]['date'])
 
