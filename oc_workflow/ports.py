@@ -234,6 +234,8 @@ class WorkflowNudgeRequest:
     template_id: str
     body: str
     grant_generation: int
+    hub_edge_id: str | None = None
+    hub_edge_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +252,8 @@ class OrchestratorWakeRequest:
     dossier_json: str
     dossier_sha256: str
     grant_generation: int
+    hub_edge_id: str | None = None
+    hub_edge_generation: int | None = None
 
 
 class DefiniteNudgeDeliveryFailure(RuntimeError):

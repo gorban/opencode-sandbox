@@ -395,8 +395,10 @@ Wave 3 (live nudging, calibration and replay; Gate 1 design in [WAVE3A_GATE1_WAL
       `orchestrator_signal` incident-dossier wakes through `health_wake_orchestrator`).
   - [x] Schema, controller, hub coordination, durable caps/grace, canary-scanned IncidentDossier
         (control-char stripping, tag neutralization, length clamping, and `OverlapCanaryScanner`),
-        `HubWorkflowCoordinationAdapter`, local-first revocation wiring into `revoke_lease` /
-        `WorkflowEngine.revoke_run_in_tx`, and unit/integration suites *(branch `prd-n-wave3a`)*.
+        `HubWorkflowCoordinationAdapter`, local-first revocation wiring into `revoke_lease`,
+        `revoke_pending_proposal`, and `WorkflowEngine.revoke_run_in_tx` (engine and lease-port
+        paths only; restart paths remain part of the open daemon-wiring item below), and
+        unit/integration suites *(branch `prd-n-wave3a`)*.
   - [ ] Live daemon process wiring: grant `workflow:<run_id>` hub edges at run startup and
         construct `ObserveOnlySupervisor.configure_wave3_live_actions(...)` with live
         `HubWorkflowCoordinationAdapter` and `OrchestratorSubtreeAuthorizerPort` before enabling

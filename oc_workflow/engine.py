@@ -1,6 +1,7 @@
 """Wave 1 event-sourced workflow statechart engine (Flows A/B/C/D and awakeable hooks)."""
 
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -3078,7 +3079,8 @@ class WorkflowEngine:
         self.assert_store_not_degraded()
         notify_fn = getattr(self.lease_port, "notify_run_revoked_local_first", None)
         if callable(notify_fn):
-            notify_fn(run_id, reason)
+            with suppress(Exception):
+                notify_fn(run_id, reason, conn=conn)
         return store_revoke_run_in_tx(
             conn,
             run_id=run_id,

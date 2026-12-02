@@ -2,11 +2,13 @@
 
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 import secrets
+import sqlite3
 from typing import Any, Literal
 
 from oc_workflow.builtin_supervisor import (
@@ -654,10 +656,15 @@ class ObserveOnlySupervisor:
         self._enable_drift_alerts = enable_drift_alerts or self._plan.spec.autonomy != "observe_only"
         register_hook = getattr(self._lease_port, "register_supervision_revocation_hook", None)
         if callable(register_hook):
-            register_hook(self._run_id, self._handle_local_first_revocation)
+            try:
+                register_hook(self._run_id, self._handle_local_first_revocation, accepts_conn=True)
+            except TypeError:
+                register_hook(self._run_id, self._handle_local_first_revocation)
         return self
 
-    def _handle_local_first_revocation(self, run_id: str, reason: str) -> None:
+    def _handle_local_first_revocation(
+        self, run_id: str, reason: str, conn: sqlite3.Connection | None = None
+    ) -> None:
         self.fence_local()
         errors: list[str] = []
         if self._nudge_port is not None:
@@ -671,18 +678,20 @@ class ObserveOnlySupervisor:
             except Exception as exc:
                 errors.append(f"signal_port_revoke_failed:{type(exc).__name__}")
         if errors:
-            self._upsert_tier_b_item(
-                kind="advisory",
-                severity="high",
-                dedupe_key=f"incomplete_revocation:{run_id}",
-                lane_key="run",
-                target_addr="run",
-                target_incarnation_id="run",
-                title=f"Incomplete revocation on {run_id}",
-                summary_md=f"Local-first revocation failed on port cancel: {', '.join(errors)}.",
-                evidence={"errors": errors, "reason": reason, "run_id": run_id},
-                now_wall_us=self._clock.wall_us(),
-            )
+            with suppress(Exception):
+                self._upsert_tier_b_item(
+                    kind="advisory",
+                    severity="high",
+                    dedupe_key=f"incomplete_revocation:{run_id}",
+                    lane_key="run",
+                    target_addr="run",
+                    target_incarnation_id="run",
+                    title=f"Incomplete revocation on {run_id}",
+                    summary_md=f"Local-first revocation failed on port cancel: {', '.join(errors)}.",
+                    evidence={"errors": errors, "reason": reason, "run_id": run_id},
+                    now_wall_us=self._clock.wall_us(),
+                    conn=conn,
+                )
 
     def fence_local(self) -> None:
         """Immediately latch the in-memory local deny fence for this supervisor instance."""
@@ -732,6 +741,10 @@ class ObserveOnlySupervisor:
         return self._fault_coalescer
 
     def _verify_active_run_lease(self) -> dict[str, Any]:
+        if self._fenced_local:
+            raise WorkflowLeaseError(
+                "SUPERVISION_LOCAL_FENCE", f"Supervision run {self._run_id!r} is locally fenced"
+            )
         if degraded_marker_present_or_unsafe(self._store.state_dir, _DEGRADED_MARKER):
             raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
         _, now_wall_us, now_boot_us, current_boot_id = read_clock_bracket(self._clock)
@@ -1098,6 +1111,7 @@ class ObserveOnlySupervisor:
         evidence: Mapping[str, Any],
         now_wall_us: int,
         allow_displace_lower_severity: bool = False,
+        conn: sqlite3.Connection | None = None,
     ) -> str | None:
         evidence_json = canonical_json_str(dict(evidence))
         actions_json = canonical_json_str(["acknowledge", "dismiss"])
@@ -1109,7 +1123,9 @@ class ObserveOnlySupervisor:
         review_pin = hashlib.sha256(
             f"supervision:{self._run_id}:{dedupe_key}:{content_digest}".encode("utf-8")
         ).hexdigest()
-        with self._store.write_tx() as conn:
+        tx_cm = nullcontext(conn) if conn is not None else self._store.write_tx()
+        with tx_cm as tx_conn:
+            conn = tx_conn
             existing = conn.execute(
                 """
                 SELECT item_id, content_digest, severity FROM human_inbox_items

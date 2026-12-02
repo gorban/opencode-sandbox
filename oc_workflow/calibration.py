@@ -9,6 +9,7 @@ import hmac
 import json
 import secrets
 import sqlite3
+import time
 from typing import Any, Literal
 
 import oc_controller
@@ -565,7 +566,7 @@ def calibration_examples_query(
     cursor_created_at_us: int | None = None,
     cursor_sample_id: str | None = None,
     active_disclosure: ExcerptDisclosurePolicy | None = None,
-    now_wall_us: int = 0,
+    now_wall_us: int | None = None,
 ) -> CalibrationExamplesPage:
     """Per-record authorized, bounded keyset-paginated calibration examples query."""
     require_strict_int(limit, label="limit", min_value=1, max_value=MAX_CALIBRATION_QUERY_LIMIT)
@@ -616,6 +617,7 @@ def calibration_examples_query(
         for row in page_rows
     ]
     if canary_hits:
+        audit_now_us = now_wall_us if now_wall_us is not None else (time.time_ns() // 1_000)
         with store.write_tx() as wconn:
             for hit_sample_id in canary_hits:
                 append_audit_log_in_tx(
@@ -625,7 +627,7 @@ def calibration_examples_query(
                     target=hit_sample_id,
                     outcome="stripped",
                     detail={"run_id": run_id, "sample_id": hit_sample_id},
-                    now_us=now_wall_us,
+                    now_us=audit_now_us,
                 )
     next_ts = records[-1].created_at_us if has_more else None
     next_id = records[-1].sample_id if has_more else None
@@ -869,6 +871,16 @@ def _load_and_verify_replay_samples(
     ]
 
 
+def _assert_replay_run_not_revoked(
+    conn: sqlite3.Connection, run_row: Mapping[str, Any], run_id: str
+) -> None:
+    rev = conn.execute(
+        "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if str(run_row["status"]) == "revoked" or rev is not None:
+        raise WorkflowPolicyError("REPLAY_RUN_REVOKED", "Calibration replay is forbidden on revoked runs")
+
+
 def build_calibration_replay_grant_body(
     *,
     store: WorkflowStore,
@@ -887,8 +899,7 @@ def build_calibration_replay_grant_body(
     """Validate proposal preconditions and construct the closed 23-key calibration_replay_grant body."""
     with store.read_conn() as conn:
         run_row = _authorize_run_for_caller(conn, caller, run_id)
-        if str(run_row["status"]) == "revoked":
-            raise WorkflowPolicyError("REPLAY_RUN_REVOKED", "Calibration replay is forbidden on revoked runs")
+        _assert_replay_run_not_revoked(conn, run_row, run_id)
         if str(run_row["workflow_id"]) != active_plan.workflow_id:
             raise WorkflowPolicyError("REPLAY_WORKFLOW_MISMATCH", "Run workflow_id mismatch")
         _load_and_verify_replay_samples(conn, caller=caller, run_id=run_id, sample_ids=sample_ids)
@@ -1303,8 +1314,7 @@ def _load_and_verify_replay_preconditions(
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], Any]:
     with store.read_conn() as conn:
         run_row = _authorize_run_for_caller(conn, caller, run_id)
-        if str(run_row["status"]) == "revoked":
-            raise WorkflowPolicyError("REPLAY_RUN_REVOKED", "Cannot replay against a revoked run")
+        _assert_replay_run_not_revoked(conn, run_row, run_id)
         grant_row = conn.execute(
             "SELECT * FROM calibration_replay_grants WHERE grant_id = ?", (grant_id,)
         ).fetchone()
@@ -1490,13 +1500,20 @@ def _execute_replay_sample(
         and verdict.kind is VerdictKind.EVALUATED
         and verdict.action_class == "none"
     ):
-        if counters.calls_used >= int(grant["max_replay_calls"]) or not _replay_still_authorized_in_db(
-            store,
-            grant_id=str(grant["grant_id"]),
-            run_id=str(grant["run_id"]),
-            controller_request_id=str(grant["controller_request_id"]),
-            is_degraded_fn=runtime.is_degraded_fn,
-            check_controller_active_fn=runtime.check_controller_active_fn,
+        recheck_wall_us = runtime.clock.wall_us()
+        recheck_boot_us = runtime.clock.boottime_us()
+        if (
+            counters.calls_used >= int(grant["max_replay_calls"])
+            or (recheck_wall_us // 1_000) >= int(grant["expires_at_ms"])
+            or recheck_boot_us >= int(grant["expires_at_boot_us"])
+            or not _replay_still_authorized_in_db(
+                store,
+                grant_id=str(grant["grant_id"]),
+                run_id=str(grant["run_id"]),
+                controller_request_id=str(grant["controller_request_id"]),
+                is_degraded_fn=runtime.is_degraded_fn,
+                check_controller_active_fn=runtime.check_controller_active_fn,
+            )
         ):
             verdict = System1Verdict(
                 kind=VerdictKind.ABSTAIN,
@@ -1562,15 +1579,16 @@ def _finalize_replay_grant_in_db(
 ) -> None:
     final_status = "completed" if completed_cleanly else "revoked"
     with store.write_tx() as conn:
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE calibration_replay_grants
                SET status = ?, completed_at_us = ?
-             WHERE grant_id = ?
+             WHERE grant_id = ? AND status = 'executing'
             """,
             (final_status, final_ts, grant_id),
         )
-        if not completed_cleanly:
+        effective_status = final_status if cur.rowcount == 1 else "revoked"
+        if effective_status != "completed":
             conn.execute(
                 """
                 UPDATE calibration_replay_calls
@@ -1584,7 +1602,7 @@ def _finalize_replay_grant_in_db(
             actor=caller_principal,
             action="calibration_replay_finished",
             target=grant_id,
-            outcome=final_status,
+            outcome=effective_status,
             detail={
                 "calls_used": counters.calls_used,
                 "canary_blocked_samples": counters.canary_blocked,
@@ -1710,6 +1728,15 @@ def execute_calibration_replay(
             if row_result is None:
                 break
             after_rows.append(row_result)
+        if not halted_revoked and not _replay_still_authorized_in_db(
+            store,
+            grant_id=grant_id,
+            run_id=run_id,
+            controller_request_id=req_id,
+            is_degraded_fn=runtime.is_degraded_fn,
+            check_controller_active_fn=runtime.check_controller_active_fn,
+        ):
+            halted_revoked = True
         completed_cleanly = not halted_revoked
     finally:
         _finalize_replay_grant_in_db(

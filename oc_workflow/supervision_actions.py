@@ -1253,6 +1253,9 @@ class InMemoryOrchestratorSubtreeAuthorizer:
         return (sandbox_addr, incarnation_id) in allowed
 
 
+# Only pre-enqueue admission/policy/incarnation refusals map to Definite*Failure.
+# CoordBackpressureError and DeadlockCycleError are intentionally excluded so they
+# fail conservatively as 'uncertain' and remain charged against nudge/wake caps.
 _PRE_ADMISSION_HUB_ERROR_NAMES: frozenset[str] = frozenset(
     {
         "AddressError",
@@ -1276,6 +1279,49 @@ class HubWorkflowCoordinationAdapter:
     def __init__(self, *, hub: Any, operator_principal: Any) -> None:
         self._hub = hub
         self._operator = operator_principal
+        self._edge_pins: dict[tuple[str, str, str], tuple[str, int]] = {}
+
+    def grant_workflow_edge(
+        self,
+        *,
+        run_id: str,
+        dst_addr: str,
+        allowed_msg_kinds: tuple[str, ...],
+        allowed_threads: tuple[str, ...] = ("main",),
+        lease_request_id: str | None = None,
+        hub_edge_generation: int = 1,
+    ) -> tuple[str, int]:
+        """Grant a workflow:<run_id> hub edge and record its (edge_id, hub_edge_generation) pin."""
+        edge = self._hub.grant_edge(
+            self._operator,
+            src_actor=f"workflow:{run_id}",
+            dst_addr=dst_addr,
+            allowed_threads=allowed_threads,
+            allowed_msg_kinds=allowed_msg_kinds,
+            lease_request_id=lease_request_id,
+            grant_generation=hub_edge_generation,
+        )
+        pin = (str(edge.edge_id), int(edge.grant_generation))
+        for msg_kind in allowed_msg_kinds:
+            self._edge_pins[(run_id, dst_addr, msg_kind)] = pin
+        return pin
+
+    def _resolve_expected_edge_generation(
+        self,
+        *,
+        run_id: str,
+        dst_addr: str,
+        msg_kind: str,
+        explicit_generation: int | None,
+    ) -> int | None:
+        if explicit_generation is not None:
+            return explicit_generation
+        pin = self._edge_pins.get((run_id, dst_addr, msg_kind))
+        return pin[1] if pin is not None else None
+
+    def _clear_run_edge_pins(self, run_id: str) -> None:
+        for key in [k for k in self._edge_pins if k[0] == run_id]:
+            del self._edge_pins[key]
 
     def _workflow_principal(self, run_id: str) -> Any:
         from oc_coord_contract import CoordRole, PrincipalCtx
@@ -1283,6 +1329,17 @@ class HubWorkflowCoordinationAdapter:
         return PrincipalCtx(role=CoordRole.WORKFLOW, actor_id=run_id)
 
     def send_nudge(self, request: WorkflowNudgeRequest) -> str:
+        expected_edge_gen = self._resolve_expected_edge_generation(
+            run_id=request.run_id,
+            dst_addr=request.target_addr,
+            msg_kind="nudge",
+            explicit_generation=request.hub_edge_generation,
+        )
+        if expected_edge_gen is None:
+            raise DefiniteNudgeDeliveryFailure(
+                "HUB_EDGE_NOT_PINNED",
+                f"No pinned hub edge generation for workflow:{request.run_id} -> {request.target_addr}",
+            )
         caller = self._workflow_principal(request.run_id)
         try:
             res = self._hub.send(
@@ -1293,7 +1350,7 @@ class HubWorkflowCoordinationAdapter:
                 body_text=request.body,
                 workflow_id=request.workflow_id,
                 expected_dst_incarnation=request.target_incarnation_id,
-                expected_grant_generation=request.grant_generation,
+                expected_grant_generation=expected_edge_gen,
             )
             return str(res["msg_id"])
         except Exception as exc:
@@ -1302,6 +1359,17 @@ class HubWorkflowCoordinationAdapter:
             raise
 
     def deliver_incident_dossier(self, request: OrchestratorWakeRequest) -> str:
+        expected_edge_gen = self._resolve_expected_edge_generation(
+            run_id=request.run_id,
+            dst_addr=request.recipient_orchestrator_addr,
+            msg_kind="incident_dossier",
+            explicit_generation=request.hub_edge_generation,
+        )
+        if expected_edge_gen is None:
+            raise DefiniteWakeDeliveryFailure(
+                "HUB_EDGE_NOT_PINNED",
+                f"No pinned hub edge generation for workflow:{request.run_id} -> {request.recipient_orchestrator_addr}",
+            )
         caller = self._workflow_principal(request.run_id)
         try:
             res = self._hub.send(
@@ -1312,7 +1380,7 @@ class HubWorkflowCoordinationAdapter:
                 body_text=request.dossier_json,
                 workflow_id=request.workflow_id,
                 expected_dst_incarnation=request.recipient_orchestrator_incarnation_id,
-                expected_grant_generation=request.grant_generation,
+                expected_grant_generation=expected_edge_gen,
             )
             return str(res["msg_id"])
         except Exception as exc:
@@ -1321,7 +1389,9 @@ class HubWorkflowCoordinationAdapter:
             raise
 
     def revoke_run_edges(self, run_id: str, reason: str = "workflow_lease_revoked") -> list[str]:
+        self._clear_run_edge_pins(run_id)
         return list(self._hub.revoke_workflow_edges(self._operator, run_id=run_id, reason=reason))
 
     def revoke_run_signals(self, run_id: str, reason: str = "workflow_lease_revoked") -> list[str]:
+        self._clear_run_edge_pins(run_id)
         return list(self._hub.revoke_workflow_edges(self._operator, run_id=run_id, reason=reason))
