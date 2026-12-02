@@ -147,11 +147,16 @@ the operator can accept it. One reviewed rule is kept and needs no decision: the
   so the model may attempt them and the zero-native-attempt count cannot be met; requirement 7 is not
   met and the route stays closed until this is decided. Options: (1) measure a supervisor-owned custom
   agent definition that excludes the default components, with the tool-enabling experiment flags
-  switched on in the capture, and adopt it if it removes the declarations (recommended first step; about
-  1 to 2 weeks, outside the 8 to 11 week estimate); (2) if it does not, accept denied attempts as a
-  counted, bounded signal with effects at zero (requirement 7 stays not met as written, and the model
-  wastes rounds on denied tools); (3) wait for a different pinned build with a structural switch (no
-  date); (4) stop. Recommended: (1), then (3) or (4) unless (2) is accepted.
+  switched on in the capture, and consider it only if exact build-level qualification establishes
+  absence of native declarations and of any native dispatch path, including undeclared names
+  (recommended first step; about 1 to 2 weeks for the candidate measurement, outside the 8 to 11
+  week estimate); (2) if it does
+  not, consider denied attempts only after a separately reviewed independent instrument proves
+  complete coverage, including internally denied attempts invisible to ACP and logs, and fails
+  closed on loss. Only then can an operator-approved counted ceiling be enforced; requirement 7
+  remains not met as written, and the model may waste rounds on denied tools. Without that proof,
+  option 2 leaves the route held. (3) wait for a different pinned build with a structural switch
+  (no date); (4) stop. Recommended: measure (1), then (3) or (4) unless (2) is accepted and qualified.
 
 These two are needed before implementation and do not block Gate 1.
 

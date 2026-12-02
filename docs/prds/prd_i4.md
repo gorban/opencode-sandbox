@@ -41,6 +41,36 @@ the order of implementation and tests. Later adapter: [Amazon Bedrock](prd_i4e.m
       design only. Use mocks or the API-key baseline while authorization is unclear. If the proposed
       subscription route is unsupported, record it as blocked and keep it disabled. See
       [Anthropic authentication guidance](https://code.claude.com/docs/en/legal-and-compliance).
+      Finding (read 2026-12-01, [authorization analysis](spikes/i4/claude-stage0/AUTHORIZATION.md)):
+      no source read confirms or denies any topology analysed there. The current design, a native
+      Claude Code holder as a tool-less backend under OpenCode's own loop, is unclear, at elevated
+      risk and not confirmed, so keep it disabled and run no live test of it until Anthropic confirms
+      the exact topology in writing. Stock OpenCode's Claude Agent provider, where unmodified `claude`
+      keeps its own loop with its tools off and OpenCode's tools offered over MCP, is unclear and
+      leans permitted. It ran live once in this repository ([I4b](prd_i4b.md#local-opencode-acceptance)).
+      Placed on the host behind a sandbox shim, with the holder invariants and closed protocol table in
+      the analysis, it carries OpenCode's tools with no host execution and no credential in the
+      sandbox. It is the recommended primary route, with no live test until the written confirmation
+      arrives. An API key is permitted and carries OpenCode's own loop and tools. It is the technical
+      fallback and needs M1's pre-dispatch reservation rules. Stage 0 stays open and is unchanged.
+- [ ] (decision needed) **Primary Claude route** — host-held stock Claude Agent provider with a
+      sandbox shim and hardened holder (recommended, about 37–54 days excluding I3a: it also needs the
+      closed protocol, media re-encoder, usage bounds, credential non-disclosure gate and the open I4b
+      holder items; uses the subscription; no live test
+      before written confirmation; the first qualification is text-only with OpenCode's tools off, behind
+      one switch for a later, separately authorized tools step per I4f milestone 3), or the API-key route only (5–7 days after M1.1, M1.3 and I3a
+      land, about 13–21 days if M1.1 and M1.3 must also be built, excluding I3a; pay per token), or
+      defer Claude.
+- [ ] (decision needed) **Ask Anthropic in writing** — the user sends the draft questions in the
+      analysis, which name the text-only and tools-on profiles separately (no engineering, open-ended wait), or does not send them, in which case the
+      subscription route stays disabled unless the next item is chosen.
+- [ ] (decision needed) **Amend Stage 0 for T2c** — allow a recorded operator acceptance to stand in for
+      written confirmation, for the stock-provider topology only. The analysis specifies the record
+      (topology, binary and SDK versions, account lineage, sources read, expiry, revocation). Not
+      the I4d billing approval, which does not authorize a provider topology. Without this change,
+      Stage 0 stands as written.
+- [ ] (decision needed) **API-fallback monthly cap and billing mode** — set once the primary route
+      is chosen, before any live paid test.
 - [ ] **Baseline** — OpenCode's built-in Claude Agent provider invokes the user's installed
       Claude Code through the Agent SDK. Its maintainer reports permission for that
       integration, whose specification requires both components on the same machine and

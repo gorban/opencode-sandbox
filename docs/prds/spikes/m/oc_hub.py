@@ -82,9 +82,11 @@ from oc_coord_contract import (  # noqa: E402
     sha256_canonical_body,
     validate_opaque_token,
     validate_reason_text,
+    validate_role_msg_kind,
     validate_sandbox_rel_path,
     validate_stream_text,
     validate_task_brief,
+    validate_workflow_id,
 )
 from oc_schema import (  # noqa: E402
     PolicyError,
@@ -142,6 +144,7 @@ _STATE_LOCK_NAME = ".coord_hub.lock"
 _EPHEMERAL_LEASE_PREFIX = "ephemeral-lease:"
 _ORCH_ACTOR_PREFIX = "orchestrator:"
 _OP_ACTOR_PREFIX = "operator:"
+_WORKFLOW_ACTOR_PREFIX = "workflow:"
 _PATCH_SUFFIX = ".patch"
 
 
@@ -250,6 +253,7 @@ class RegistryStore(Protocol):
         max_queued_msgs: int,
         max_queued_bytes: int,
         check_in_reply_to: tuple[str, str, str] | None = None,
+        workflow_id: str | None = None,
     ) -> tuple[int, Envelope]: ...
 
     def list_outbox(
@@ -3166,8 +3170,10 @@ class CoordHub:
     ) -> str | None:
         if caller.role is not CoordRole.ORCHESTRATOR:
             return clean_src_inc
-        if src_actor.startswith(_OP_ACTOR_PREFIX):
+        if src_actor.lower().startswith(_OP_ACTOR_PREFIX):
             raise CoordAuthError("orchestrator_cannot_grant_operator_edge")
+        if src_actor.lower().startswith(_WORKFLOW_ACTOR_PREFIX):
+            raise CoordAuthError("orchestrator_cannot_grant_workflow_edge")
         if caller.sandbox_addr is None:
             return clean_src_inc
         subtree = self._subtree_addrs(caller.sandbox_addr)
@@ -3467,6 +3473,7 @@ class CoordHub:
         dst_incarnation: str,
         in_reply_to: str | None,
         all_refs: tuple[ArtifactRef, ...],
+        workflow_id: str | None = None,
     ) -> tuple[int, Envelope]:
         sender_id = caller.canonical_sender
         wire_body = clean_body
@@ -3494,6 +3501,9 @@ class CoordHub:
             created_at=time.time(),
         )
         reply_check = (in_reply_to, sender_id, thread_id) if in_reply_to is not None else None
+        extra_kwargs: dict[str, Any] = {}
+        if workflow_id is not None:
+            extra_kwargs["workflow_id"] = workflow_id
         return self._registry.admit_and_enqueue_send(
             edge_id=edge.edge_id,
             expected_grant_generation=edge.grant_generation,
@@ -3504,6 +3514,7 @@ class CoordHub:
             max_queued_msgs=EDGE_MAX_QUEUED_MSGS,
             max_queued_bytes=EDGE_MAX_QUEUED_BYTES,
             check_in_reply_to=reply_check,
+            **extra_kwargs,
         )
 
     def _check_external_row_eligible(
@@ -3594,6 +3605,10 @@ class CoordHub:
         in_reply_to: str | None = None,
         artifact_blobs: Sequence[bytes] = (),
         artifact_refs: Sequence[ArtifactRef] = (),
+        workflow_id: str | None = None,
+        expected_dst_incarnation: str | None = None,
+        expected_grant_generation: int | None = None,
+        expected_edge_id: str | None = None,
     ) -> dict[str, Any]:
         self._enter_fg_op()
         try:
@@ -3606,9 +3621,72 @@ class CoordHub:
                 in_reply_to=in_reply_to,
                 artifact_blobs=artifact_blobs,
                 artifact_refs=artifact_refs,
+                workflow_id=workflow_id,
+                expected_dst_incarnation=expected_dst_incarnation,
+                expected_grant_generation=expected_grant_generation,
+                expected_edge_id=expected_edge_id,
             )
         finally:
             self._exit_fg_op()
+
+    def _check_external_fence_send(self, caller: PrincipalCtx, clean_kind: str) -> None:
+        if not self._is_externally_fenced():
+            return
+        if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
+            raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
+        if clean_kind != _KIND_PROMPT:
+            raise CoordPolicyError(_ERR_EXTERNAL_PROMPT_ONLY)
+
+    def _validate_send_inputs(
+        self,
+        caller: PrincipalCtx,
+        *,
+        msg_kind: str,
+        workflow_id: str | None,
+        expected_dst_incarnation: str | None,
+        expected_grant_generation: int | None,
+        expected_edge_id: str | None,
+    ) -> tuple[str, str | None, str | None, str | None]:
+        clean_kind = validate_role_msg_kind(caller.role, msg_kind)
+        if caller.role is CoordRole.WORKFLOW:
+            clean_workflow_id: str | None = validate_workflow_id(workflow_id)
+        elif workflow_id is not None:
+            raise CoordValidationError("workflow_id_not_allowed_for_role")
+        else:
+            clean_workflow_id = None
+        clean_expected_dst_inc = (
+            validate_opaque_token(expected_dst_incarnation, "expected_dst_incarnation")
+            if expected_dst_incarnation is not None
+            else None
+        )
+        if expected_grant_generation is not None and (
+            type(expected_grant_generation) is not int or expected_grant_generation < 1
+        ):
+            raise CoordValidationError("invalid_expected_grant_generation")
+        clean_expected_edge_id = (
+            validate_opaque_token(expected_edge_id, "expected_edge_id")
+            if expected_edge_id is not None
+            else None
+        )
+        self._check_external_fence_send(caller, clean_kind)
+        return clean_kind, clean_workflow_id, clean_expected_dst_inc, clean_expected_edge_id
+
+    @staticmethod
+    def _assert_send_expectations(
+        *,
+        dst_incarnation: str,
+        expected_gen: int,
+        edge_id: str,
+        clean_expected_dst_inc: str | None,
+        expected_grant_generation: int | None,
+        clean_expected_edge_id: str | None,
+    ) -> None:
+        if clean_expected_dst_inc is not None and dst_incarnation != clean_expected_dst_inc:
+            raise IncarnationMismatchError("dst_incarnation_mismatch")
+        if expected_grant_generation is not None and expected_gen != expected_grant_generation:
+            raise CoordPolicyError("grant_generation_mismatch")
+        if clean_expected_edge_id is not None and edge_id != clean_expected_edge_id:
+            raise CoordPolicyError("edge_id_mismatch")
 
     def _send_tracked(
         self,
@@ -3621,6 +3699,10 @@ class CoordHub:
         in_reply_to: str | None = None,
         artifact_blobs: Sequence[bytes] = (),
         artifact_refs: Sequence[ArtifactRef] = (),
+        workflow_id: str | None = None,
+        expected_dst_incarnation: str | None = None,
+        expected_grant_generation: int | None = None,
+        expected_edge_id: str | None = None,
     ) -> dict[str, Any]:
         with self._meta_lock:
             start_rec_gen = self._recovery_generation
@@ -3628,12 +3710,19 @@ class CoordHub:
         self._verify_caller_live(caller)
         addr = parse_local_target(target)
         clean_thread = validate_thread_id(thread_id)
-        clean_kind = validate_msg_kind(msg_kind)
-        if self._is_externally_fenced():
-            if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
-                raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
-            if clean_kind != _KIND_PROMPT:
-                raise CoordPolicyError(_ERR_EXTERNAL_PROMPT_ONLY)
+        (
+            clean_kind,
+            clean_workflow_id,
+            clean_expected_dst_inc,
+            clean_expected_edge_id,
+        ) = self._validate_send_inputs(
+            caller,
+            msg_kind=msg_kind,
+            workflow_id=workflow_id,
+            expected_dst_incarnation=expected_dst_incarnation,
+            expected_grant_generation=expected_grant_generation,
+            expected_edge_id=expected_edge_id,
+        )
         clean_body = canonicalize_body_text(body_text)
         validated_refs = self._validate_artifact_inputs(artifact_blobs, artifact_refs)
         sender_id = caller.canonical_sender
@@ -3657,6 +3746,14 @@ class CoordHub:
                     msg_kind=clean_kind,
                     control_prio=control_prio,
                     artifact_blobs=artifact_blobs,
+                )
+                self._assert_send_expectations(
+                    dst_incarnation=dst_incarnation,
+                    expected_gen=expected_gen,
+                    edge_id=edge.edge_id,
+                    clean_expected_dst_inc=clean_expected_dst_inc,
+                    expected_grant_generation=expected_grant_generation,
+                    clean_expected_edge_id=clean_expected_edge_id,
                 )
 
             staged_refs: tuple[ArtifactRef, ...] = (
@@ -3689,6 +3786,7 @@ class CoordHub:
                     dst_incarnation=dst_incarnation,
                     in_reply_to=in_reply_to,
                     all_refs=all_refs,
+                    workflow_id=clean_workflow_id,
                 )
                 if reservation is not None:
                     self._publish_or_rollback_outbox(reservation, dst_incarnation, persisted.msg_id)
@@ -5088,6 +5186,34 @@ class CoordHub:
                 if self._is_closed():
                     raise CoordPolicyError(_ERR_HUB_CLOSED)
                 return self._revoke_unlocked(caller, target=target, reason=reason)
+        finally:
+            self._exit_fg_op()
+
+    def revoke_workflow_edges(
+        self,
+        caller: PrincipalCtx,
+        *,
+        run_id: str,
+        reason: str = "workflow_lease_revoked",
+    ) -> list[str]:
+        """Revoke all active workflow:<run_id> edges and cancel pending outbox rows."""
+        if caller.role is not CoordRole.OPERATOR:
+            raise CoordAuthError("only_operator_may_revoke_workflow_edges")
+        clean_run = validate_opaque_token(run_id, "run_id")
+        clean_reason = validate_reason_text(reason, "reason")
+        src_actor = f"{_WORKFLOW_ACTOR_PREFIX}{clean_run}"
+        self._enter_fg_op()
+        try:
+            edges = self._registry.list_edges(src_actor=src_actor, active_only=True)
+            revoked: list[str] = []
+            for edge in edges:
+                revoked.extend(
+                    self._registry.revoke_grant_and_cancel_outbox(
+                        edge_id=edge.edge_id,
+                        reason=clean_reason,
+                    )
+                )
+            return revoked
         finally:
             self._exit_fg_op()
 

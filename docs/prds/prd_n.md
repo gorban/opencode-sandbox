@@ -426,6 +426,9 @@ Decisions:
   reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
 - Whether the managed-tier workspace lockout should cover only the product floor: open, for
   the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
+- Network egress: the relay and credential broker decisions are open in
+  [prd_l1a](prd_l1a.md#decisions-and-open-items), and the interim path for the Wave 0 lockfile
+  review is open in [prd_m Wave 0](prd_m.md#wave-0-egress-relay). Both are for the operator.
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).
@@ -444,6 +447,12 @@ Dependencies owned elsewhere:
 - Credential brokering for sandboxes: [prd_i3](prd_i3.md), [prd_i3a](prd_i3a.md),
   [prd_i4](prd_i4.md) and [prd_l1](prd_l1.md). The dashboard's part is the Approval Inbox and
   grant revocation.
+- Network egress for sandboxes and dashboard boxes: the common egress relay and its operator
+  permits ([prd_l1a](prd_l1a.md)). Wave 0's networked steps wait on it
+  ([prd_m Wave 0](prd_m.md#wave-0-egress-relay)), and so does anything in a workflow that runs a
+  networked step in a sandbox. Permits are grants, so the Approval Inbox is where the operator
+  approves a requested one. [prd_m](prd_m.md#shared-blockers-and-decisions) carries the same
+  bullet; keep the two in step.
 - Sandbox profiles and the config tools the orchestrator uses: the
   [prd_l](prd_l.md) production port.
 - Named workstream [reservations](README.md#workstream-reservations). Take an epic by reserving it

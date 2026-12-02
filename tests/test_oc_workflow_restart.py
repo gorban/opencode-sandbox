@@ -2733,5 +2733,112 @@ class TestRestartRefusalEdges(unittest.TestCase):
         self.assertTrue(fresh)
         self.assertGreater(generation, 0)
 
+    def test_wave3a_reconcile_interrupted_replay_grants_on_boot_and_direct(self) -> None:
+        from oc_workflow.restart import reconcile_interrupted_replay_grants
+
+        self._seed_run(run_id="run_w3", instance_name="run-w3")
+        now_us = self.clock.wall_us()
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO calibration_replay_candidates (
+                    candidate_spec_digest, candidate_rubric_digest, workflow_id,
+                    compiled_candidate_json, created_by, created_at_us
+                ) VALUES (?, ?, 'user/w3-sup', '{}', 'operator:alice', ?)
+                """,
+                ("a" * 64, "b" * 64, now_us),
+            )
+            for gid, inc, status, exp_ms in (
+                ("crg_prior_active_1", "0" * 64, "active", (now_us // 1_000) + 60_000),
+                ("crg_prior_exec_002", "0" * 64, "executing", (now_us // 1_000) + 60_000),
+                ("crg_curr_live_0003", "1" * 64, "active", (now_us // 1_000) + 60_000),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO calibration_replay_grants (
+                        grant_id, controller_request_id, grant_generation, daemon_incarnation,
+                        requesting_principal, owner_role, run_id, workflow_id,
+                        active_spec_digest, active_rubric_digest,
+                        candidate_spec_digest, candidate_rubric_digest,
+                        sample_set_digest, approved_sample_ids_json,
+                        approved_decisions_route, approved_model_effort, route_kind,
+                        excerpt_disclosure_json, max_replay_samples, max_replay_calls,
+                        max_replay_spend_microusd, expires_at_ms, expires_at_boot_us,
+                        status, created_at_us
+                    ) VALUES (
+                        ?, ?, 1, ?,
+                        'operator:alice', 'operator', 'run_w3', 'user/w3-sup',
+                        ?, ?, ?, ?,
+                        ?, '["s1"]',
+                        'decisions:local-rules-v1', 'none', 'synthetic',
+                        '{}', 1, 1,
+                        0, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        gid,
+                        f"req_{gid}",
+                        inc,
+                        "c" * 64,
+                        "d" * 64,
+                        "a" * 64,
+                        "b" * 64,
+                        "e" * 64,
+                        exp_ms,
+                        self.clock.boottime_us() + 60_000_000,
+                        status,
+                        now_us,
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO calibration_replay_calls (
+                    call_id, grant_id, sample_id, call_phase, route_id, reasoning_effort,
+                    reservation_id, reserved_microusd, settled_microusd, status,
+                    candidate_verdict_kind, candidate_label, candidate_class,
+                    candidate_confusion_outcome, created_at_us
+                ) VALUES (
+                    'crc_inflight_1', 'crg_prior_exec_002', 's1', 'primary',
+                    'decisions:local-rules-v1', 'none', NULL, 0, 0, 'in_flight',
+                    NULL, NULL, NULL, NULL, ?
+                )
+                """,
+                (now_us,),
+            )
+
+        res = reconcile_interrupted_replay_grants(
+            self.store,
+            current_daemon_incarnation="1" * 64,
+            now_wall_us=now_us,
+        )
+        self.assertEqual(res["expired_grant_ids"], ["crg_prior_active_1"])
+        self.assertEqual(res["revoked_executing_grant_ids"], ["crg_prior_exec_002"])
+        self.assertEqual(res["uncertain_call_ids"], ["crc_inflight_1"])
+        with self.store.read_conn() as conn:
+            statuses = {
+                r["grant_id"]: r["status"]
+                for r in conn.execute("SELECT grant_id, status FROM calibration_replay_grants").fetchall()
+            }
+            call_status = conn.execute(
+                "SELECT status FROM calibration_replay_calls WHERE call_id = 'crc_inflight_1'"
+            ).fetchone()["status"]
+        self.assertEqual(statuses["crg_prior_active_1"], "expired")
+        self.assertEqual(statuses["crg_prior_exec_002"], "revoked")
+        self.assertEqual(statuses["crg_curr_live_0003"], "active")
+        self.assertEqual(call_status, "uncertain")
+
+        # Also test executing grant with zero in_flight calls (false branch of uncertain_call_ids)
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE calibration_replay_grants SET status = 'executing' WHERE grant_id = 'crg_curr_live_0003'"
+            )
+        res2 = reconcile_interrupted_replay_grants(
+            self.store,
+            current_daemon_incarnation="2" * 64,
+            now_wall_us=now_us + 1000,
+        )
+        self.assertEqual(res2["revoked_executing_grant_ids"], ["crg_curr_live_0003"])
+        self.assertEqual(res2["uncertain_call_ids"], [])
+
 if __name__ == "__main__":
     unittest.main()

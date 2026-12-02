@@ -3564,6 +3564,7 @@ max_reasoning_effort = "medium"
             _resume_entry_to_body_dict,
             make_supervision_admit_fn,
         )
+        from oc_workflow.errors import LeaseCheckUnavailableError
         from oc_workflow.ports import (
             MAX_ACTIVE_WORKFLOW_RUNS,
             WorkflowResumeBatchEntry,
@@ -4533,6 +4534,633 @@ class TestLeasePortEdges(unittest.TestCase):
         self.assertEqual(self.code(WorkflowLeaseError, self.port.reconcile_proposal, _OP_DASH, "x"),
                          ERR_DAEMON_SHUTTING_DOWN)
         self.assertEqual(self.code(WorkflowLeaseError, self.propose, req), ERR_DAEMON_SHUTTING_DOWN)
+
+    def test_wave3a_supervision_lease_resume_human_lease_and_replay_grant_adapter(self) -> None:
+        import json
+        from hashlib import sha256
+        from oc_workflow.controller_adapter import (
+            _resume_entry_to_body_dict,
+            build_workflow_run_lease_body,
+        )
+        from oc_workflow.errors import LeaseCheckUnavailableError
+        from oc_workflow.ports import (
+            DefiniteNudgeDeliveryFailure,
+            DefiniteWakeDeliveryFailure,
+            HumanLeaseCheckResult,
+            InMemoryWorkflowLeasePort,
+            OrchestratorTarget,
+            SEMANTICS_VERSION_WAVE3_SUPERVISION,
+            WorkflowResumeBatchEntry,
+        )
+        from oc_workflow.supervision_schema import (
+            build_wave2a_offline_catalog,
+            compile_supervision_plan,
+            parse_and_validate_supervision_toml,
+        )
+
+        # Cover ports.py Wave 3A helper classes + InMemoryWorkflowLeasePort three-state human lease
+        nf = DefiniteNudgeDeliveryFailure("NUDGE_DENIED", "denied")
+        wf = DefiniteWakeDeliveryFailure("WAKE_DENIED", "denied")
+        self.assertEqual((nf.code, wf.code), ("NUDGE_DENIED", "WAKE_DENIED"))
+        ot = OrchestratorTarget("orch:main", "inc_orch_1")
+        self.assertEqual(ot.to_canonical_dict()["orchestrator_addr"], "orch:main")
+
+        mem = InMemoryWorkflowLeasePort("a" * 64)
+        self.assertEqual(mem.check_human_input_lease("lane-a", "inc_1").state, "inactive")
+        mem.set_human_input_lease("lane-a", "inc_1", True)
+        self.assertTrue(mem.has_active_human_input_lease("lane-a", "inc_1"))
+        self.assertEqual(mem.check_human_input_lease("lane-a", "inc_1").state, "active")
+        mem.record_human_input_lease_release("lane-a", "inc_1", released_boot_us=500, boot_id="boot-1")
+        rel_res = mem.check_human_input_lease("lane-a", "inc_1")
+        self.assertEqual((rel_res.state, rel_res.last_released_boot_us, rel_res.last_released_boot_id), ("inactive", 500, "boot-1"))
+        mem.human_input_lease_unavailable = True
+        self.assertEqual(mem.check_human_input_lease("lane-a", "inc_1").state, "unavailable")
+        with self.assertRaises(LeaseCheckUnavailableError):
+            mem.has_active_human_input_lease("lane-a", "inc_1")
+
+        # Build a valid Wave 3A supervision plan (orchestrator_signal with nudging enabled)
+        w3_toml = """
+schema_version = "workflow@1"
+id = "user/w3-adapter"
+kind = "workflow"
+mode = "supervision"
+autonomy = "orchestrator_signal"
+description = "Wave 3A controller adapter test"
+orchestrator_skill = "skills/w3.md"
+
+[scope]
+target_selector = "launched_targets"
+bound_targets = []
+allow_remote_workers = false
+
+[limits]
+tick_interval_s = 30
+throttle_period_s = 300
+wake_grace_after_host_sleep_s = 120
+max_open_inbox_items = 16
+max_decisions_calls_per_hour = 60
+max_decisions_spend_microusd = 0
+fleet_max_concurrent_checks = 4
+fleet_max_checks_per_hour = 24
+fleet_audit_checks_per_hour = 6
+max_blind_check_spend_microusd = 0
+max_nudges_per_target_per_hour = 2
+min_nudge_interval_s = 300
+max_total_nudges_per_run = 10
+max_nudges_per_incident = 2
+defer_nudge_during_human_lease = true
+human_lease_release_grace_s = 120
+max_orchestrator_wakes_per_hour = 4
+max_total_orchestrator_wakes_per_run = 10
+min_orchestrator_wake_interval_s = 300
+
+[restart]
+auto_resume_metered_observe_only = false
+
+[templates]
+nudge_recheck = "Please verify failing tests."
+
+[supervision.system1]
+decision_type = "choice"
+rubric = "Evaluate lane health metrics."
+choices = ["healthy", "stalled"]
+healthy_choice = "healthy"
+framing_template_id = "system1_lane_health_v1"
+max_output_tokens = 16
+canary_enabled = false
+
+[supervision.system1.choice_class]
+healthy = "none"
+stalled = "check"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "decisions:local-rules-v1"
+reasoning_effort = "none"
+
+[supervision.blind_check]
+framing_template_id = "blind_lane_health_v1"
+allowed_template_ids = ["nudge_recheck"]
+allowed_reason_codes = ["wake_lane_stalled"]
+allowed_categories = ["lane_stalled"]
+max_output_tokens = 128
+
+[[supervision.blind_check.route_pool.entries]]
+route_id = "synthetic:blind-verifier-v1"
+reasoning_effort = "none"
+
+[supervision.excerpt_disclosure]
+mode = "none"
+
+[supervision.orchestrator_signals]
+allowed_orchestrator_signals = ["wake_lane_stalled"]
+
+[supervision.tier0]
+"""
+        plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(w3_toml, workflow_id="user/w3-adapter"),
+            model_catalog=build_wave2a_offline_catalog(),
+            skill_bytes=b"# w3",
+        )
+        req = plan.build_lease_request(
+            run_id="w3_adp_1",
+            instance_name="w3-adp-inst",
+            owner_principal=_OP_CLI.identifier,
+            owner_role="operator",
+            requested_ttl_us=60_000_000,
+            orchestrator_target=ot,
+        )
+        # Refusal branches of _build_wave3_supervision_run_lease_body
+        for bad_req, code in (
+            (replace(req, autonomy="observe_only"), "WAVE3_SUPERVISION_AUTONOMY_INVALID"),
+            (replace(req, auto_resume_metered_observe_only=True), "AUTO_RESUME_FORBIDDEN"),
+            (replace(req, supervision_params=None), "MISSING_SUPERVISION_PARAMS"),
+            (replace(req, run_parameters_digest="0" * 64), "RUN_PARAMETERS_DIGEST_MISMATCH"),
+            (replace(req, reachable_effects=frozenset({"spawn_lane"})), "DISALLOWED_REACHABLE_EFFECT"),
+            (replace(req, templates_digest=None), "MISSING_TEMPLATES_DIGEST"),
+        ):
+            self.assertEqual(
+                self.code(
+                    WorkflowPolicyError,
+                    build_workflow_run_lease_body,
+                    _OP_DASH,
+                    bad_req,
+                    covered_lease_expires_at_ms=2_000_000_000_000,
+                ),
+                code,
+            )
+
+        # Mint operator lease with Wave 3A display confirmation (+ missing supervision_params check)
+        disp = OperatorDisplayConfirmation(
+            workflow_plan_digest=req.workflow_plan_digest,
+            spec_digest=req.spec_digest,
+            limits_digest=req.limits_digest or "",
+            run_parameters_digest=req.run_parameters_digest,
+            reachable_effects=req.reachable_effects,
+            route_kind=req.route_kind,
+            confirmed_by=_OP_CLI.identifier,
+            confirmed_at_us=self.clk.wall_us(),
+            candidate_rubric_digest=req.candidate_rubric_digest,
+            route_pools_digest=req.route_pools_digest,
+            supervision_policy_digest=req.supervision_policy_digest,
+            display_summary_sha256=sha256(req.display_summary.encode("utf-8")).hexdigest(),
+        )
+        with self.store.write_tx() as conn:
+            self.assertEqual(
+                self.code(
+                    WorkflowPolicyError,
+                    self.port.mint_operator_lease,
+                    conn,
+                    _OP_CLI,
+                    replace(req, supervision_params=None),
+                    display_confirmation=disp,
+                    now_us=self.clk.wall_us(),
+                    boottime_us=self.clk.boottime_us(),
+                    boot_id=self.clk.boot_id(),
+                ),
+                "MISSING_SUPERVISION_PARAMS",
+            )
+            grant = self.port.mint_operator_lease(
+                conn,
+                _OP_CLI,
+                req,
+                display_confirmation=disp,
+                now_us=self.clk.wall_us(),
+                boottime_us=self.clk.boottime_us(),
+                boot_id=self.clk.boot_id(),
+            )
+        self.assertEqual(grant.run_id, "w3_adp_1")
+
+        # Full Tier-A proposal & approval path through oc_controller for Wave 3A supervision
+        req_prop = replace(req, run_id="w3_adp_prop", instance_name="w3-adp-prop", owner_principal=_OP_DASH.identifier)
+        receipt = self.propose(req_prop, expected=req_prop.workflow_plan_digest)
+        self.assertTrue(receipt.request_id)
+
+        # _resume_entry_to_body_dict for wave3-supervision-v1 (valid + invalid)
+        w3_entry = WorkflowResumeBatchEntry(
+            run_id="w3_adp_1",
+            workflow_id=plan.workflow_id,
+            spec_digest=plan.spec_digest,
+            workflow_plan_digest=plan.workflow_plan_digest,
+            semantics_version=SEMANTICS_VERSION_WAVE3_SUPERVISION,
+            route_kind=plan.route_kind,
+            instance_name="w3-adp-inst",
+            autonomy="orchestrator_signal",
+            started_by_role="operator",
+            state_version=1,
+            last_event_seq=1,
+            head_hash="a" * 64,
+            reserved_grant_generation=2,
+            target_scope=req.requested_target_scope,
+            allowed_orchestrator_signals=tuple(sorted(req.allowed_orchestrator_signals)),
+            reachable_effects=tuple(sorted(req.reachable_effects)),
+            remaining_limits_json='{"remaining":{"max_review_rounds":0,"max_spawns":0,"max_turns":0}}',
+            fresh_lease_expires_at_us=self.clk.wall_us() + 60_000_000,
+        )
+        entry_body = _resume_entry_to_body_dict(w3_entry)
+        self.assertEqual(entry_body["semantics_version"], SEMANTICS_VERSION_WAVE3_SUPERVISION)
+        self.assertEqual(
+            self.code(
+                WorkflowPolicyError,
+                _resume_entry_to_body_dict,
+                replace(w3_entry, autonomy="observe_only"),
+            ),
+            "DISALLOWED_REACHABLE_EFFECT",
+        )
+
+        # ControllerWorkflowLeasePort three-state human-input lease checks + restart durability (S-P2-5)
+        self.port.record_human_input_lease_release(
+            "lane-a", "inc_1", released_boot_us=777, boot_id=self.clk.boot_id()
+        )
+        self.port._human_input_lease_checker = lambda _addr: HumanLeaseCheckResult(state="active", reason="direct")
+        self.port._human_lease_checker_takes_incarnation = False
+        self.assertEqual(self.port.check_human_input_lease("lane-a", "inc_1").reason, "direct")
+        self.port._human_input_lease_checker = lambda _addr: False
+        rel = self.port.check_human_input_lease("lane-a", "inc_1")
+        self.assertEqual(
+            (rel.state, rel.last_released_boot_us, rel.last_released_boot_id),
+            ("inactive", 777, self.clk.boot_id()),
+        )
+        # Simulate same-boot daemon restart (empty in-memory dict) -> MUST recover persisted release from SQLite!
+        with self.port._lock:
+            self.port._human_lease_releases.clear()
+        rel_restarted = self.port.check_human_input_lease("lane-a", "inc_1")
+        self.assertEqual(
+            (rel_restarted.state, rel_restarted.last_released_boot_us, rel_restarted.last_released_boot_id),
+            ("inactive", 777, self.clk.boot_id()),
+        )
+        self.assertEqual(self.port.check_human_input_lease("lane-other", "inc_2").state, "inactive")
+
+        # Seed workflow_runs row so controller-verified approve_calibration_replay_grant mints durably into SQLite
+        from tests.test_oc_workflow_store import _insert_dummy_run_in_tx
+
+        with self.store.write_tx() as conn:
+            _insert_dummy_run_in_tx(conn, run_id="w3_adp_1", instance_name="w3-adp-inst")
+
+        # Calibration replay grant propose -> approve -> consume (and revoke + non-operator refusal)
+        ob = {
+            "canary_enabled": False,
+            "choice_class": {"healthy": "none", "stalled": "check"},
+            "choices": ["healthy", "stalled"],
+            "decision_type": "choice",
+            "framing_template_id": "system1_lane_health_v1",
+            "healthy_choice": "healthy",
+            "max_output_tokens": 16,
+            "rubric": "Evaluate lane health metrics.",
+        }
+        ob_bytes = json.dumps(ob, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        cand_rubric_digest = sha256(b"oc-workflow:supervision-rubric:v1:" + ob_bytes).hexdigest()
+        sample_ids = ["supcal_a"]
+        sample_bytes = json.dumps(sample_ids, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        sample_digest = sha256(b"oc-workflow:replay-samples:v1:" + sample_bytes).hexdigest()
+        exp_ms = (self.clk.wall_us() // 1_000) + 60_000
+        flags = {
+            "canary_changed": False,
+            "choice_class_changed": False,
+            "choices_changed": False,
+            "excerpt_disclosure_changed": False,
+            "healthy_choice_changed": False,
+            "rubric_changed": True,
+        }
+        disc = {"allowed_routes": [], "max_bytes": 0, "mode": "none", "permitted_uses": [], "sources": []}
+        def _mk_replay_body(gid: str) -> dict:
+            lines = [
+                f"grant_id={gid} run_id=w3_adp_1 workflow=user/w3-adapter "
+                f"requester={_OP_DASH.identifier} owner_role=operator",
+                f"digests: active_rubric={'a' * 64} candidate_spec={'b' * 64} candidate_rubric={cand_rubric_digest}",
+                "route: decisions=decisions:local-rules-v1 effort=none route_kind=synthetic",
+                f"samples: count=1 max_calls=1 max_spend_microusd=0 sample_set_digest={sample_digest} expires_at_ms={exp_ms}",
+                'excerpt_disclosure: mode=none sources=[] routes=[] uses=[] max_bytes=0',
+                f"diff_flags: {json.dumps(flags, sort_keys=True, separators=(',', ':'))}",
+                "outbound_policy: decision_type=choice healthy_choice=healthy canary=false framing=system1_lane_health_v1 max_output_tokens=16",
+                f"outbound_choices: {json.dumps(ob['choice_class'], sort_keys=True, separators=(',', ':'))}",
+                f"outbound_rubric_json={json.dumps(ob['rubric'], ensure_ascii=True)}",
+            ]
+            summary = "\n".join(lines)
+            return {
+                "active_rubric_digest": "a" * 64,
+                "active_spec_digest": "c" * 64,
+                "approved_decisions_route": "decisions:local-rules-v1",
+                "approved_model_effort": "none",
+                "authorized_sample_scope": {"sample_ids": sample_ids, "sample_set_digest": sample_digest},
+                "candidate_rubric_digest": cand_rubric_digest,
+                "candidate_spec_digest": "b" * 64,
+                "diff_flags": flags,
+                "display_summary": summary,
+                "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
+                "excerpt_disclosure": disc,
+                "expires_at_ms": exp_ms,
+                "grant_id": gid,
+                "max_replay_calls": 1,
+                "max_replay_samples": 1,
+                "max_replay_spend_microusd": 0,
+                "outbound_rubric_params": ob,
+                "owner_role": "operator",
+                "requesting_principal": _OP_DASH.identifier,
+                "route_kind": "synthetic",
+                "run_id": "w3_adp_1",
+                "semantics_version": "wave3-calibration-replay-v1",
+                "workflow_id": "user/w3-adapter",
+            }
+
+        st_p = self.port.propose_calibration_replay_grant(_OP_DASH, _mk_replay_body("crg_adp_0001"), ttl_ms=30_000)
+        view_p = self.port._controller.view(
+            oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+            st_p.request_id,
+        )
+        self.assertEqual(
+            self.code(
+                WorkflowAuthError,
+                self.port.approve_calibration_replay_grant,
+                _ORCH,
+                request_id=st_p.request_id,
+                revision=1,
+                digest=view_p.digest,
+            ),
+            "UNSUPPORTED_ROLE",
+        )
+        st_app = self.port.approve_calibration_replay_grant(
+            _OP_DASH, request_id=st_p.request_id, revision=1, digest=view_p.digest
+        )
+        self.assertEqual(st_app.state, oc_controller.State.APPROVED)
+        # S-P2-2: approval MUST durably mint active calibration_replay_grants row with controller-clamped expiry!
+        with self.store.read_conn() as conn:
+            minted = conn.execute(
+                "SELECT status, expires_at_ms FROM calibration_replay_grants WHERE grant_id = 'crg_adp_0001'"
+            ).fetchone()
+        self.assertIsNotNone(minted)
+        self.assertEqual(minted["status"], "active")
+        self.assertEqual(minted["expires_at_ms"], view_p.payload.expires_at_ms)
+        st_con = self.port.consume_calibration_replay_grant(st_p.request_id)
+        self.assertEqual(st_con.state, oc_controller.State.SUCCEEDED)
+
+        st_r = self.port.propose_calibration_replay_grant(_OP_DASH, _mk_replay_body("crg_adp_0002"), ttl_ms=30_000)
+        view_r = self.port._controller.view(
+            oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+            st_r.request_id,
+        )
+        self.port.approve_calibration_replay_grant(
+            _OP_DASH, request_id=st_r.request_id, revision=1, digest=view_r.digest
+        )
+        self.assertEqual(
+            self.code(
+                WorkflowAuthError,
+                self.port.revoke_calibration_replay_grant,
+                _ORCH,
+                request_id=st_r.request_id,
+            ),
+            "UNSUPPORTED_ROLE",
+        )
+        st_rev = self.port.revoke_calibration_replay_grant(_OP_DASH, request_id=st_r.request_id)
+        self.assertTrue(st_rev.revoked)
+        with self.store.read_conn() as conn:
+            rev_row = conn.execute(
+                "SELECT status FROM calibration_replay_grants WHERE grant_id = 'crg_adp_0002'"
+            ).fetchone()
+        self.assertEqual(rev_row["status"], "revoked")
+
+        # Expired approval does NOT mint a row; mismatched view digest raises REPLAY_GRANT_MINT_MISMATCH
+        st_e = self.port.propose_calibration_replay_grant(_OP_DASH, _mk_replay_body("crg_adp_0003"), ttl_ms=10_000)
+        view_e = self.port._controller.view(
+            oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+            st_e.request_id,
+        )
+        self.clk.advance_us(15_000_000)
+        st_e_app = self.port.approve_calibration_replay_grant(
+            _OP_DASH, request_id=st_e.request_id, revision=1, digest=view_e.digest
+        )
+        self.assertEqual(st_e_app.state, oc_controller.State.EXPIRED)
+        with self.store.read_conn() as conn:
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM calibration_replay_grants WHERE grant_id = 'crg_adp_0003'").fetchone()
+            )
+        self.assertEqual(
+            self.code(
+                WorkflowPolicyError,
+                self.port._mint_approved_calibration_replay_grant,
+                oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier),
+                request_id=st_p.request_id,
+                expected_digest="0" * 64,
+            ),
+            "REPLAY_GRANT_MINT_MISMATCH",
+        )
+
+        # Local-first supervision revocation hook fires from both revoke_lease and WorkflowEngine.revoke_run_in_tx
+        hook_calls: list[tuple[str, str]] = []
+        self.port.register_supervision_revocation_hook("w3_adp_1", lambda rid, rsn: hook_calls.append((rid, rsn)))
+        with self.store.write_tx() as conn:
+            self.engine.revoke_run_in_tx(
+                conn, run_id="w3_adp_1", actor_id="op-1", reason="engine_revoke_test", now_us=self.clk.wall_us()
+            )
+        self.assertEqual(hook_calls, [("w3_adp_1", "engine_revoke_test")])
+        with self.store.read_conn() as conn:
+            self.assertEqual(
+                conn.execute("SELECT status FROM workflow_runs WHERE run_id = 'w3_adp_1'").fetchone()["status"],
+                "revoked",
+            )
+
+        # S-P2-3 regressions: a raising hook OR a real ObserveOnlySupervisor hook whose port cancel fails
+        # and writes a Tier-B incomplete-revocation notice MUST NOT abort either revoke_run_in_tx or revoke_lease!
+        from oc_workflow import (
+            HostMetricsAggregator,
+            InMemoryQuotaLedger,
+            ObserveOnlySupervisor,
+            admit_supervision_run,
+        )
+        from oc_workflow.supervision_schema import build_wave2a_offline_catalog
+
+        req_b = plan.build_lease_request(
+            run_id="w3_adp_2",
+            instance_name="inst-w3-2",
+            owner_principal=_OP_CLI.identifier,
+            owner_role="operator",
+            requested_ttl_us=300 * 1_000_000,
+            orchestrator_target=req.orchestrator_target,
+        )
+        disp_b = replace(
+            disp,
+            display_summary_sha256=sha256(req_b.display_summary.encode("utf-8")).hexdigest(),
+        )
+        admit_supervision_run(
+            store=self.store,
+            lease_port=self.port,
+            clock=self.clk,
+            plan=plan,
+            run_id="w3_adp_2",
+            instance_name="inst-w3-2",
+            owner_principal=_OP_CLI.identifier,
+            owner_role="operator",
+            requested_ttl_us=300 * 1_000_000,
+            orchestrator_target=req.orchestrator_target,
+            operator_session=OperatorSession(principal_id=_OP_CLI.identifier, session_id="sess-b"),
+            display_confirmation=disp_b,
+        )
+
+        class _BoomPorts:
+            def revoke_run_edges(self, _rid: str, reason: str = "") -> list[str]:
+                raise RuntimeError("hub down")
+
+            def revoke_run_signals(self, _rid: str, reason: str = "") -> list[str]:
+                raise RuntimeError("hub down")
+
+        sup_b = ObserveOnlySupervisor(
+            plan=plan,
+            run_id="w3_adp_2",
+            store=self.store,
+            clock=self.clk,
+            lease_port=self.port,
+            metrics=HostMetricsAggregator(store=self.store, clock=self.clk, run_id="w3_adp_2"),
+            quota_ledger=InMemoryQuotaLedger(total_budget_microusd=0),
+            model_catalog=build_wave2a_offline_catalog(),
+            evaluator=None,  # type: ignore[arg-type]
+        )
+        sup_b.configure_wave3_live_actions(
+            nudge_port=_BoomPorts(),  # type: ignore[arg-type]
+            signal_port=_BoomPorts(),  # type: ignore[arg-type]
+            orchestrator_target=req.orchestrator_target,
+        )
+        # Engine revoke inside active write_tx uses caller's conn (no NESTED_TRANSACTION) and persists BOTH revoke and OPEN notice (S-P2-1)!
+        with self.store.write_tx() as conn:
+            self.engine.revoke_run_in_tx(
+                conn, run_id="w3_adp_2", actor_id="op-1", reason="engine_boom_port_test", now_us=self.clk.wall_us()
+            )
+        self.assertTrue(sup_b._fenced_local)
+        with self.store.read_conn() as conn:
+            self.assertEqual(
+                conn.execute("SELECT status FROM workflow_runs WHERE run_id = 'w3_adp_2'").fetchone()["status"],
+                "revoked",
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM human_inbox_items "
+                    "WHERE workflow_run_id = 'w3_adp_2' AND dedupe_key = 'incomplete_revocation:w3_adp_2' AND status = 'open'"
+                ).fetchone()["c"],
+                1,
+            )
+
+        # S-P3-1 / S-P3-14: raising hook on engine.revoke_run_in_tx is audited AND 2-arg custom lease port notify still runs!
+        self.port.register_supervision_revocation_hook("w3_adp_2", lambda _rid, _rsn: (_ for _ in ()).throw(RuntimeError("boom")))
+        with self.store.write_tx() as conn:
+            self.engine.revoke_run_in_tx(
+                conn, run_id="w3_adp_2", actor_id="op-1", reason="engine_hook_audit_test", now_us=self.clk.wall_us()
+            )
+        with self.store.read_conn() as conn:
+            self.assertGreaterEqual(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM audit_log WHERE action = 'supervision_revocation_hook_incomplete' AND target = 'w3_adp_2'"
+                ).fetchone()["c"],
+                1,
+            )
+        orig_lp = self.engine.lease_port
+        two_arg_calls: list[tuple[str, str]] = []
+
+        class _TwoArgLeasePort:
+            def notify_run_revoked_local_first(self, rid: str, rsn: str) -> None:
+                two_arg_calls.append((rid, rsn))
+
+            def release_run_lease_in_tx(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+        self.engine.lease_port = _TwoArgLeasePort()  # type: ignore[assignment]
+        try:
+            with self.store.write_tx() as conn:
+                self.engine.revoke_run_in_tx(
+                    conn, run_id="w3_adp_2", actor_id="op-1", reason="two_arg_fallback", now_us=self.clk.wall_us()
+                )
+        finally:
+            self.engine.lease_port = orig_lp
+        self.assertEqual(two_arg_calls, [("w3_adp_2", "two_arg_fallback")])
+
+        class _RaisingLeasePort:
+            def notify_run_revoked_local_first(self, _rid: str, _rsn: str, *, conn: object = None) -> None:
+                raise RuntimeError("custom port boom")
+
+            def release_run_lease_in_tx(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+        self.engine.lease_port = _RaisingLeasePort()  # type: ignore[assignment]
+        try:
+            with self.store.write_tx() as conn:
+                self.engine.revoke_run_in_tx(
+                    conn, run_id="w3_adp_2", actor_id="op-1", reason="raising_port_audit", now_us=self.clk.wall_us()
+                )
+        finally:
+            self.engine.lease_port = orig_lp
+        with self.store.read_conn() as conn:
+            row_rp = conn.execute(
+                "SELECT detail_json FROM audit_log WHERE action = 'supervision_revocation_hook_incomplete' "
+                "AND target = 'w3_adp_2' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        self.assertIsNotNone(row_rp)
+        self.assertIn("revocation_hook_failed:RuntimeError", row_rp["detail_json"])
+
+        # Arbitrary raising hook MUST NOT prevent revoke_lease from persisting its durable tombstone!
+        req_c = plan.build_lease_request(
+            run_id="w3_adp_3",
+            instance_name="inst-w3-3",
+            owner_principal=_OP_CLI.identifier,
+            owner_role="operator",
+            requested_ttl_us=300 * 1_000_000,
+            orchestrator_target=req.orchestrator_target,
+        )
+        disp_c = replace(
+            disp,
+            display_summary_sha256=sha256(req_c.display_summary.encode("utf-8")).hexdigest(),
+        )
+        with self.store.write_tx() as conn:
+            self.port.mint_operator_lease(
+                conn,
+                _OP_CLI,
+                req_c,
+                display_confirmation=disp_c,
+                now_us=self.clk.wall_us(),
+                boottime_us=self.clk.boottime_us(),
+                boot_id=self.clk.boot_id(),
+            )
+
+        def _raising_hook(_rid: str, _rsn: str) -> None:
+            raise RuntimeError("hook crashed")
+
+        self.port.register_supervision_revocation_hook("w3_adp_3", _raising_hook)
+        rev_c = self.port.revoke_lease(_OP_CLI, "w3_adp_3", "operator_stop_with_raising_hook")
+        self.assertEqual(rev_c.run_id, "w3_adp_3")
+        with self.store.read_conn() as conn:
+            self.assertIsNotNone(
+                conn.execute("SELECT 1 FROM workflow_lease_revocations WHERE run_id = 'w3_adp_3'").fetchone()
+            )
+
+        # S-P2-2 regression: backwards wall-clock step between propose & approve — even across a fresh restarted
+        # adapter instance with zero in-memory cache — cannot extend boottime expiry past controller monotonic deadline!
+        st_bt = self.port.propose_calibration_replay_grant(
+            _OP_DASH, _mk_replay_body("crg_adp_bt_clamp"), ttl_ms=30_000
+        )
+        ctrl_op_p = oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_DASH.identifier)
+        view_bt = self.ctrl.view(ctrl_op_p, st_bt.request_id)
+        controller_boot_exp_us = self.ctrl.boottime_deadline_ms(ctrl_op_p, st_bt.request_id) * 1000
+        # Step wall clock backwards by 1 hour while boottime advances 1s
+        self.clk._now_us = max(1_000_000, self.clk._now_us - 3_600 * 1_000_000)
+        self.clk._boottime_us += 1_000_000
+        # Approve through a brand-new adapter instance (simulating post-restart empty in-memory state)
+        port_restarted = ControllerWorkflowLeasePort(
+            store=self.store,
+            controller=self.ctrl,
+            proposer_job=self.port._proposer_job,
+            proposal_template=self.port._proposal_template,
+            fixture_adapter=self.port._fixture_adapter,
+            clock=self.clk,
+            daemon_incarnation=self.port.daemon_incarnation,
+        )
+        port_restarted.approve_calibration_replay_grant(
+            _OP_DASH,
+            request_id=st_bt.request_id,
+            revision=1,
+            digest=view_bt.digest,
+        )
+        with self.store.read_conn() as conn:
+            bt_row = conn.execute(
+                "SELECT expires_at_boot_us FROM calibration_replay_grants WHERE grant_id = 'crg_adp_bt_clamp'"
+            ).fetchone()
+        self.assertLessEqual(int(bt_row["expires_at_boot_us"]), controller_boot_exp_us)
+        self.clk._now_us += 3_600 * 1_000_000
 
 
 if __name__ == "__main__":

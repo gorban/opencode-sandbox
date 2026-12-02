@@ -217,21 +217,25 @@ trust domain, with no secret.
 | Process | Where | Principal | Holds |
 |---|---|---|---|
 | OpenCode v2.3.0 with the plugin (and, tool switch on, its own tools) | Pod (agent container) | Agent | Per-instance channel bearer, project, no LLM credential |
-| Broker channel endpoint | Workstation, per-instance Unix socket | Harness authority service | Frame schema, bounds, per-turn grant |
+| Broker channel endpoint | Workstation, per-instance Unix socket | Parser principal (distinct, unprivileged) | Raw bounded pod frames; emits typed records to the controller |
 | Controller (deny and kill authority, ledger, reservations, settlement) | Workstation | Harness authority service | Pin, policy, evidence; no credential |
 | Parser (pod, ACP and MCP frame parsing, frame credential scan) | Workstation, per slot, no network | Parser principal (distinct, unprivileged) | No credential and no privilege; emits typed records only |
 | Pinned `agy acp` (and, tool switch on, the MCP shim) | Workstation, inside the holder confinement | Holder principal (distinct, constrained) | The credential in memory only, obtained over the mediated bus |
 | Secret Service and its bus mediator | Workstation, separate mount namespace | Keyring principal (distinct) | The credential at rest |
 | In-namespace forwarder | Workstation, the holder's network namespace | Forwarder principal | No credential; carries TCP to `llm-egress` |
-| Log sink | Workstation, no network, no pod channel | Sink principal (distinct) | No credential; scans and discards the holder's log bytes and reports a count and a flag |
+| Log and scratch sink | Workstation, no network, no pod channel | Sink principal (distinct) | No credential; scans and discards the holder's log bytes, scans scratch read-only under a frozen holder cgroup, and reports counts, flags and schema verdicts |
 | `llm-egress` proxy | Workstation | Egress service principal | Allowlist, counters, per-turn windows |
 | Launcher | Workstation | Operator | No Google credential; starts and retires the above |
 
-Only the broker channel crosses the pod boundary. It carries closed, bounded frames:
+Only the broker channel crosses the pod boundary. Its raw frames terminate at
+`oc-parse-<slot>`; the privileged controller receives typed parser records. The channel carries
+closed, bounded frames:
 
 ```text
-pod -> host   turn.begin {instance, model, effort, human_message_text, instructions_text, tools[]}
-              tool.result {call_id, status, text}                      (tool switch on only)
+pod -> host   turn.begin {instance, model, effort, human_message_text, instructions_text, tools[],
+                         checkpoint_text?, chunk_index?, chunk_count?, total_bytes?}
+              tool.result {call_id, status, text, chunk_index?, chunk_count?, total_bytes?}
+                                                                     (tool switch on only)
               turn.cancel
 host -> pod   text.delta, reasoning.delta, turn.end {usage, finish}, error {code}
               tool.call {call_id, name, input_json}                    (tool switch on only)
@@ -270,13 +274,19 @@ history change), and the chunk fields `chunk_index`, `chunk_count` and `total_by
 | `tool.call` `input_json` | 192 KiB, so that it and its envelope fit one frame |
 | `turn.end` and `error` | 4 KiB |
 
-The other channels are sized from these. The MCP frame cap between the shim and the harness is 256 KiB,
-which holds the largest tool result with its envelope. The ACP frame cap (3.6) is 1 MiB, at least twice
-the MCP cap, because a result echoed in an ACP update is escaped a second time as a string inside a
-string, which at most doubles it, and because the first prompt frame carries the human message, the
-instructions and the preamble together. A tool output whose serialized form exceeds its cap is truncated
-by the plugin with a typed notice. Tests check the worst case: a result made only of quotes, backslashes
-and control characters.
+The host pins a canonical UTF-8 JSON serializer with shortest required escapes and no optional HTML
+escaping. The plugin's serialized field and the host's reserialized field are each checked against the
+applicable cap; a shorter incoming form is never assumed to stay short after reserialization. Their
+serialization behavior must be measured together before the caps are fixed. The other channels are
+sized from these. The MCP frame cap between the shim and the harness is 256 KiB,
+which holds the largest accepted tool result with its envelope after checking that hop's serialization.
+The proposed ACP frame cap (3.6) is 1 MiB. A result echoed in an ACP update can expand when escaped
+again, and the first prompt frame carries the human message, instructions and preamble together.
+The pinned harness's ACP escaping must be measured before fixing that cap; a larger measured expansion
+holds the route until the cap or chunking is revised.
+A tool output whose serialized form exceeds its cap is truncated by the plugin with a typed notice.
+Tests include quotes, backslashes, control characters, non-ASCII text and `<>&` at every serialization
+boundary.
 
 ### 1.5 What drives a prompt
 
@@ -369,8 +379,9 @@ tools (section 8).
 
 - The plugin receives OpenCode's function tools on each model call. It sends a bounded copy of their
   definitions in `turn.begin`. The holder serves them as one MCP server named `opencode` through a
-  pinned stdio shim that runs inside the confinement and relays `tools/list` and `tools/call` to the
-  controller over a dedicated Unix socket (3.2). Tool names reuse the Claude provider's scheme: sanitized to `[A-Za-z0-9_-]` with a short
+  pinned stdio shim that runs inside the confinement and relays raw `tools/list` and `tools/call`
+  frames to `oc-parse-<slot>` over a dedicated Unix socket (3.2). Only typed parsed records reach the
+  controller. Tool names reuse the Claude provider's scheme: sanitized to `[A-Za-z0-9_-]` with a short
   hash suffix beyond the length limit.
 - The shim contains no tool implementation and no file or process code beyond framing. It is a few
   hundred lines, pinned by digest and reviewed.
@@ -575,7 +586,10 @@ work, and it is not a fallback for this route. Concretely, on the Fedora target:
     non-thread `clone` are allowed in this profile and EPERM no longer applies. A child that runs before
     its exec shares the harness's memory image, and it stays in the holder domain, so the no-exec rule is
     what limits it: the only exec the policy allows is the shim file type, with a domain transition to
-    `oc_shim_t`. Any other exec is refused, and `TasksMax=` still bounds forks.
+    `oc_shim_t`. The transition is a secure exec: policy grants no `noatsecure`. The pinned shim is
+    statically linked, ignores its inherited environment and refuses arguments beyond its own path.
+    The holder domain has no `ptrace`, signal or `/proc` access to the shim domain. Any other exec is
+    refused, and `TasksMax=` still bounds forks.
   - **Descriptor inheritance.** The design does not assume the build marks its bus connection
     close-on-exec, because the build opens it and oc-sandbox cannot force the flag. Isolation rests on
     policy instead: `oc_shim_t` has no permission to use or to read, write or connect through the
@@ -584,7 +598,7 @@ work, and it is not a fallback for this route. Concretely, on the Fedora target:
     descriptor that policy cannot deny, or the domain transition cannot be made to work (G0.13),
     switch-on mode stays closed. The harness starts a stdio MCP command itself and cannot attach to a unit
     started elsewhere, so no weaker fallback exists. Text-only mode is unaffected.
-  - **Shim channel.** The shim reaches the controller through one Unix socket,
+  - **Shim channel.** The shim reaches `oc-parse-<slot>` through one Unix socket,
     `/run/oc-holder/<slot>/shim.sock`, which is visible only to the shim and has its own SELinux type.
     `oc_shim_t` may connect and do nothing more with it. `oc_holder_t` is denied every access to the
     socket, so a compromised harness cannot bypass the shim, and the independent shim counter in 7.3
@@ -772,10 +786,12 @@ Timing and refusal rules follow from the build's behavior, and they matter more 
     only counters, and reports an overflow flag that fails the turn and retires the holder.
   - **Scratch scan.** The sink also reads the scratch tmpfs, through a read-only mount, for the
     pre-settlement scan (7.4). The controller freezes the holder's control group for the duration of each
-    scan, so no thread can mutate a file during it. The sink compares the tmpfs's used bytes with the sum
-    of the sizes of the files it can see, and a difference, which would mean bytes hidden in an unlinked
-    open file, is a hit. Within one holder generation the harness can still read back what it wrote to
-    scratch earlier. That adds nothing to what it already holds, and the scan at each round or prompt
+    scan, so no thread can mutate a file during it. The sink compares filesystem-used blocks with
+    allocated blocks summed once per visible inode, accounting for measured directory and metadata
+    overhead. An unexplained surplus is a hidden-bytes hit; the scan fails closed if the accounting
+    cannot be reconciled. Hard links and sparse files are hits unless the exact measured build requires
+    and separately accounts for them. Within one holder generation the harness can still read back what
+    it wrote to scratch earlier. That adds nothing to what it already holds, and the scan at each round or prompt
     boundary retires the holder on a hit before any reply is delivered.
 - **Verifier and lineage source:** a helper in the keyring unit returns only two values: the item
   generation, a counter of writes to the selected item, and the account lineage. Lineage is a keyed digest,
@@ -791,8 +807,13 @@ Timing and refusal rules follow from the build's behavior, and they matter more 
     available yet and blocks live admission, so decision (g), option 1, is safe only because B1 blocks.
     No identity document is stored, so there is no signature, audience or issuer to check, and the design
     does not pretend to.
-  - **Write credit.** Each `auth`-class connection that carried a response grants one write credit. The
-    credit is valid until it is used, or until 30 seconds (a proposal) after the connection's last byte,
+  - **Write credit.** Each `auth`-class connection with a `response_seen` event grants one write credit.
+    Under passthrough TLS, this event means downstream application-data bytes after the first upstream
+    application-data record exceed a pinned, measured handshake/control floor. It is an observable
+    proxy heuristic, not proof of an HTTP response or of a token refresh; if it cannot be measured
+    reliably, no credit is granted and the route stops on a required write. The credit becomes usable
+    while the connection remains open, so a keep-alive refresh write need not wait for close. It is
+    valid until used or until 30 seconds (a proposal) after the connection's last byte,
     so a refresh whose token connection has already closed when the harness writes the keyring is still
     allowed. At most 2 credits are outstanding, so a connection opened only to obtain a credit buys a
     bounded number of writes. The credit is not the identity boundary. A write must still keep the lineage
@@ -802,10 +823,17 @@ Timing and refusal rules follow from the build's behavior, and they matter more 
     first create, when no item exists, is allowed once under the attended enrollment and establishes the
     lineage. Later phases require an existing item and a credit.
   - **Egress state channel.** The channel from `llm-egress` to the mediator is one-way. A message is a
-    closed record: holder generation, connection id, opened or closed, and a flag for whether the
-    connection carried a response. The mediator checks the sender by its credentials, validates the
-    record, and sends nothing back. It is the keyring unit's only input besides the bus connection, the
-    controller's commands and the attended terminal.
+    closed record: holder generation, connection id, one of `opened`, `response_seen`, `last_byte`
+    or `closed`, and the corresponding monotonic observation time. `response_seen` is emitted once
+    on the first qualifying downstream application-data evidence above; `last_byte` advances the
+    credit's expiry for the same connection, including while it remains open. The mediator checks the
+    sender by its credentials, validates the record order and generation, and sends nothing back. It
+    is the keyring unit's only input besides the bus connection, the controller's commands and the
+    attended terminal.
+  - **Controller commands.** `seal` and `wipe` are separate closed records with a fixed command kind,
+    slot, holder generation and lease epoch, and no credential or arbitrary payload. The keyring unit
+    authenticates the controller sender and rejects malformed or stale-epoch commands; `wipe` also requires
+    the attended confirmation in 5.3. Neither command returns credential bytes.
   - **Violation channel.** A violation from the keyring unit goes to the controller, and not through the
     parser, as a closed record of holder generation and a kind from a fixed enum, with checked sender
     credentials and no payload. The controller runs the deny-first teardown (5.3) on it at once, so an
@@ -958,7 +986,7 @@ Residuals and mitigations:
 | Write | The per-generation scratch tmpfs, the single small status file (3.1, 3.2), and the log sink, which it can write and cannot read | Everything else, including its own settings, hooks, plugins, rules, every credential-storage location other than the keyring, and the working directory |
 | Execute | Only the initial entry of the pinned `antigravity`. No exec after start in text-only mode. Switch on: one exec of the shim into its own domain. | Any shell, interpreter or workstation binary, and a second copy of the pinned binary |
 | Network | Loopback listener of the forwarder | Any other address, DNS, the pod, other holders, host services |
-| IPC | Its stdio to the controller, the shim pipe, the mediated bus socket. Only the shim, and not the holder, reaches the shim channel socket | Any other bus, socket or shared memory |
+| IPC | Its ACP stdio to `oc-parse-<slot>`, the shim pipe, the mediated bus socket. Only the shim, and not the holder, reaches the parser-owned shim channel socket | Any other bus, socket or shared memory |
 
 ### 3.5 Sandbox-influenced inputs
 
@@ -967,7 +995,7 @@ Residuals and mitigations:
 | `session/new` parameters | Fixed constants. Working directory, MCP list and capabilities never vary. |
 | Prompt content | Text blocks only. Resource and resource-link blocks (file URIs), images and audio are refused. User text is always preceded by a fixed preamble that starts with neither a slash nor an `@`, so a message cannot begin a slash command or a subagent mention (`@type:role`). The preamble protects only the first byte, so the design does not rely on it: mentions and slash forms inside a message or after a newline are covered by the measurement in G0.8 and by confinement. Mentions are documented as text that does not paste contents, but their effect over ACP is unmeasured. The test below checks that no mention or slash command reads a path, changes settings or starts a native subagent. |
 | MCP tool definitions (switch on) | Count ≤ 128, name ≤ 48 characters, description ≤ 2 KiB, schema ≤ 16 KiB, depth ≤ 16, total ≤ 256 KiB. Two tools whose sanitized names collide are refused, and so is a schema that carries an identifier or a reference to anything other than a local fragment (`$id`, `$dynamicRef`, `$recursiveRef`, or a `$ref` that does not start with `#/`). They enter the model's context, so they are data that influences model behavior, and they are part of what the model could be told to leak. |
-| Tool results (switch on) | Text only, ≤ 256 KiB per call (a larger output is truncated by the plugin with a typed notice), ≤ 8 MiB per prompt. Images and PDFs are refused or replaced by a typed placeholder. |
+| Tool results (switch on) | Text only, ≤ 192 KiB serialized bytes per call (a larger output is truncated by the plugin with a typed notice), ≤ 8 MiB per prompt. Images and PDFs are refused or replaced by a typed placeholder. |
 | Model and effort | Enums from the live catalog (section 9). |
 | Environment, argv, files | None. |
 | Permission replies | Computed by the holder policy only. |
@@ -1057,7 +1085,8 @@ slot-to-account binding.
   them.
 - **Supervisor principals.** The supervisor is split into a parser and a controller.
   - The parser, `oc-parse-<slot>`, runs unprivileged in its own user and domain with no network and no
-    credential. It parses hostile pod, ACP and MCP frames, runs the frame credential scan (it sees only
+    credential. It owns the pod broker endpoint and the shim channel socket, receives the holder's
+    ACP stdio, parses all three hostile raw frame streams, runs the frame credential scan (it sees only
     decoys), and turns them into typed records.
   - The controller, the harness authority service, holds the privilege to kill the slot's units and to
     publish deny, and it owns the ledger, the reservations and the settlement. It accepts only typed
@@ -1099,8 +1128,9 @@ unchanged.
   - the main client trusts the CA in `SSL_CERT_FILE` and does not pin certificates, so the fake upstream's
     test CA works and G0.9 passes for it;
   - at least one other client does not use that CA or the proxy settings and dials directly. All egress
-    is confined to the named proxy, and any direct connection is blocked by the network namespace and
-    counted as an attempt (H3 and H5);
+    is confined to the named proxy, and the namespace blocks direct connections. A blocked attempt to
+    a destination in the approved expected set counts as E under its ceiling; an E overrun fails the
+    run at that ceiling, while any other destination fails H3 and H5 (7.2);
   - the main client's protocol version is recorded privately, and it matters for request counting
     (5.6);
   - the service origin is pinned to one allowlisted origin, which stays pinned through onboarding. Which origin works for the personal-account auth method is a
@@ -1200,7 +1230,7 @@ LLM traffic or mediate a tool call re-checks the same authority. A prompt-level 
 | Each forwarded chunk on an open connection (bounded to 16 KiB) | The same deny table, so a revoked window ends within one chunk |
 | Each `tools/call` from the shim to the supervisor (switch on) | Lease current and tool declared. Otherwise it is not relayed to the pod. |
 | Each `tool.result` from the pod to the supervisor (switch on) | Lease, epoch and call ID current. A late result is dropped, not delivered to the shim. |
-| Each token refresh the harness performs inside the window | Refresh connections are an `auth` class in the same window. `llm-egress` sends the connection state to the mediator over the one-way channel in 3.3, and each `auth`-class connection that carried a response grants one write credit that lasts 30 seconds after the connection's last byte, so a write after the token connection has closed is still allowed. The verifier validates each write in memory before the store is touched, and commits only a valid one. A changed lineage, a missing identifier, a write with no credit, or a write by any other call is acknowledged and dropped, the turn fails, and the keyring unit's violation record makes the controller run the deny-first teardown in 5.3 at once, so any open tunnel closes within one chunk. |
+| Each token refresh the harness performs inside the window | Refresh connections are an `auth` class in the same window. `llm-egress` sends the observable `response_seen` and last-byte state to the mediator over the one-way channel in 3.3; a qualifying connection grants one write credit usable before or after close and expiring 30 seconds after its last byte. The verifier validates each write in memory before the store is touched, and commits only a valid one. A changed lineage, a missing identifier, a write with no credit, or a write by any other call is acknowledged and dropped, the turn fails, and the keyring unit's violation record makes the controller run the deny-first teardown in 5.3 at once, so any open tunnel closes within one chunk. |
 | Catalog and enrollment phases | Separate windows with their own lease and allowlist |
 
 ### 5.3 Revocation and retirement order
@@ -1405,9 +1435,15 @@ states rather than hides:
 - **H2 under the default agent.** Built-in tools are declared and cannot be removed (2.2), so the model
   may attempt them and H2 cannot be zero. Qualification runs a fake upstream that requests every built-in
   tool in the measured declared set and records which signals appear. A denied attempt may leave no ACP
-  event and no log line, so H2 cannot be a per-turn live count even if it were allowed. Safety rests on
-  H3 and H5: an attempt produced no effect, because the harness has nothing to act on. The zero-attempt
-  gate itself is **not met** with this build under the default agent, and decision (h) settles what
+  event and no log line, so ACP and log absence cannot establish a per-turn zero or bounded attempt
+  count. This limitation persists if a custom agent is selected: removing declarations is a
+  build-level structural qualification, not a live H2 counter. That qualification must also show
+  that the exact configuration cannot accept or dispatch a native call by an undeclared name or
+  remote-enabled path; declaration absence alone is insufficient. A live numerical ceiling for denied
+  attempts requires a separately reviewed, independently complete attempt instrument that also sees
+  the internally denied cases; loss or incomplete coverage holds the route. Safety against workstation
+  effects rests on H3 and H5: an attempt produced no effect, because the harness has nothing to act on.
+  The zero-attempt gate itself is **not met** with this build under the default agent, and decision (h) settles what
   replaces it.
 - H4 cannot be read per turn under passthrough TLS. The declared-tool measurement also covers every
   server-side request the build can send, including a secondary grounded request that a tool call can
@@ -1418,7 +1454,8 @@ states rather than hides:
   build-level property. Safety against effects on the workstation does not depend on it, because
   whatever tool a flag enables there has nothing to act on (H3, H5). Server-side tools are different.
 - An unavailable counter fails the run for H1, H3 and H5. H2 and H4 are build-level and are checked at
-  qualification, at each repin and when any input changes.
+  qualification, at each repin and when any input changes. Option (h) 2 adds a live attempt ceiling
+  only after its independent complete-coverage instrument qualifies; instrument loss then fails the run.
 
 #### Server-side tools
 
@@ -1461,7 +1498,7 @@ to harness is the result.
 | M1 Tool calls made | Harness to sandbox | Three independent counters: ACP `tool_call` events for `opencode/*`, `tools/call` at the shim, and `tool.call` frames sent to the pod | The counters differ on a normally completed turn, or the total exceeds 100 for a prompt. On a cancelled or retired turn a queued call that was dropped before relay appears in the ACP and shim counters and not in the pod counter, and the difference must equal the recorded dropped calls |
 | M2 Tool executions | Sandbox | The supervisor's `tool.call` and `tool.result` frames are the authority. OpenCode's session record in the pod corroborates. | Executions plus refused plus orphaned plus dropped queued calls do not equal M1, or a result arrives for an unknown call |
 | M3 Undeclared tool names | Harness to sandbox | Shim and supervisor | Any call to a name not in the declared set |
-| M4 Result bytes | Sandbox to harness | Supervisor | A result over 256 KiB, or over 8 MiB for a prompt |
+| M4 Result bytes | Sandbox to harness | Supervisor | A result over 192 KiB serialized bytes, or over 8 MiB for a prompt |
 | M5 Refusals and orphans | Both | Supervisor and pod | An unexplained refusal. Orphans after retirement are recorded and must equal the calls in flight at retirement. |
 | M6 Credential scan | Harness to sandbox | Tripwire in 3.3, on call arguments as well as text | Any hit |
 
@@ -1502,14 +1539,18 @@ Two kinds of checks are kept apart, and a count is not both.
 | Kind | Items | When | If it fails |
 |---|---|---|---|
 | Live counts | H1, H3 and H5 (with the blocked-attempt ceiling E), M1 to M6, the byte, time, round and usage ceilings, the frame and scratch scans, the lineage and write checks | On every prompt or round | The turn fails and the holder is retired |
-| Build qualification | H2, H4, gate G0, B1, S_min, the declared-tool set and the fallback selectors | At qualification, at each repin, and when an input changes | Live use is blocked |
+| Build qualification | H2, H4, gate G0, B1, the declared-tool set and the fallback selectors | At qualification, at each repin, and when an input changes | Live use is blocked |
+
+`S_min` is a measurement used to size byte ceilings and compare heuristic exchange counts, not a
+pass/fail threshold or a request-count bound. An absent or incomplete measurement leaves the proposed
+byte ceilings unqualified and live use blocked.
 
 How each operator option changes these checks:
 
 | Decision and option | Change |
 |---|---|
-| (h) 1, a custom agent removes the built-in declarations | H2 becomes a live zero count, and H4 is re-measured with that agent and the tool-enabling flags on |
-| (h) 2, accept denied attempts | H2 stays a qualification item, and a live counted-and-bounded attempt ceiling is added. Requirement 7 stays not met as written |
+| (h) 1, a custom agent removes the built-in declarations | H2 remains a build-level structural qualification, not a live zero count. Re-measure the exact agent, settings and tool-enabling flags for H2 and H4; prove that no native dispatch path, including an undeclared name or remote-enabled path, remains. Any observed native signal fails the turn, but absence of a signal does not prove zero attempts. Incomplete proof holds the route. |
+| (h) 2, accept denied attempts | Requirement 7 stays not met as written. A live bounded-attempt ceiling is available only after a separately reviewed independent instrument proves complete coverage of internally denied attempts on the exact build and fails closed on loss. Until then, option 2 cannot qualify live use and the route stays held. |
 | (h) 3 or 4 | The route stays closed, and no live count applies |
 | (a) 1, accept the residual with passthrough TLS | H4 and the request count stay qualification and heuristic items |
 | (a) 2, terminate TLS | H4 and the request count become live per-request checks, and the service gains the access token and a verifier |
@@ -1536,7 +1577,7 @@ milestone 3 step may turn it on, with its own qualification record.
 | ACP `tool_call` events | Any one fails the turn | Only declared `opencode/*` |
 | Permission requests | Any one fails the turn | Only declared `opencode/*` |
 | Settlement | One terminal settlement, no bytes before it | Per-round settlement (7.4) |
-| Counts | H1, H3 and H5 zero and no M counts exist. H2 and H4 depend on decision (h): built-ins are declared under the default agent, so H2 is not zero unless a custom agent removes them. | Same, and M1 to M6 bounded |
+| Counts | H1, H3 and H5 remain zero; approved blocked attempts are counted separately as E under its ceiling, and no M counts exist. H2 starts as build-level qualification under decision (h); neither ACP nor log silence is a live H2 zero. Option (h) 2 adds a live ceiling only after its complete-coverage instrument qualifies. | Same, and M1 to M6 bounded |
 | Turn ceilings | 5.6 without the round ceiling | 5.6 |
 
 Specified and tested on its own, the text-only configuration has these properties:
@@ -1783,17 +1824,24 @@ recorded. Decisions (a) to (h) are open.
      configuration. Capture whether it removes the built-in declarations and whether the session setting
      then takes effect for a non-default agent, with the experiment flags that enable tools switched on in
      the fake upstream's responses, because a remote flag may add tools that an agent definition does not
-     exclude. If it does remove them, adopt it and add one agent file and one argv flag. About 1 to 2 weeks
-     to measure and adopt, outside the 8 to 11 week estimate.
-  2. If the capture shows the declarations remain, accept denied attempts: redefine the harness attempt
-     count as counted and bounded, keep the effect counts at zero, and record that requirement 7 is not
-     met as written. Pros: the route can proceed. Cons: the reviewed zero-attempt gate is relaxed, and the
-     UX cost above remains.
+     exclude. Only adopt it if the exact build-level qualification establishes absence of native
+     declarations and of any native dispatch path, including undeclared names, across those inputs;
+     the lack of an ACP or log event is not proof. Otherwise the route stays held. About 1 to 2 weeks
+     to measure the candidate, outside the 8 to 11 week estimate, plus any work needed to close an
+     uncovered path.
+  2. If the capture shows the declarations remain, consider accepting denied attempts, with effects
+     still zero and requirement 7 still not met as written. A counted ceiling is not available from
+     ACP or logs: this option cannot qualify live use unless a separately reviewed independent
+     instrument first proves complete coverage of internally denied attempts on the exact build and
+     fails closed on loss. Pros if that proof succeeds: the route could proceed under an explicit
+     relaxed gate. Cons: the reviewed zero-attempt gate is relaxed, the model can waste rounds on denied
+     tools, and the extra instrument has no current qualification or estimate.
   3. Wait for a different pinned build with a structural switch. Pros: meets the gate. Cons: no date, and a
      new receipt and review.
   4. Stop. Google stays closed.
-  Until this is decided the route stays closed. Recommendation: option 1, then option 3 or 4 unless the
-  operator accepts option 2.
+  Until this is decided and the chosen option's evidence gate passes, the route stays closed.
+  Recommendation: measure option 1 first, then option 3 or 4 unless the operator accepts option 2
+  and its independent instrument qualifies.
 
 ### 11.2 Decisions needed before implementation
 
@@ -1889,7 +1937,7 @@ launch items, the I4fa lane table, the README reservation) belong to their owner
 | A delete (or any write outside the set) on the keyring item | Acknowledge without applying, fail the turn, retire the holder, hold | Treat as a leak: the retirement sequence in 5.3 runs (seal, attended revocation at the account, confirmation), with a whole-view scan |
 | Credential-shaped material in a frame, or decoy seen | Refuse the turn, retire holder, hold | Treat as a leak: the retirement sequence in 5.3 runs, and the operator revokes at the account and confirms |
 | Window ceiling exceeded or unknown destination | Close the window, hold | Operator reviews counters |
-| Lineage change, or a keyring write with no credit | Drop the write before the store is touched, close the window, retire the grant, hold | Reapproval after reverification |
+| Lineage change, or a keyring write with no credit | Drop the write before the store is touched, close the window, retire the grant, hold. If a rotated token was dropped, the last stored token may now be unusable; no retry or fallback is inferred. | Re-enroll after attended revocation and reverification |
 | Auth, quota or safety block | Typed non-retryable error, no fallback | Operator action; no automatic switch |
 | Unsupported region | Typed error, no fallback | Operator action |
 | Revoked or leaked credential (the provider disables it) | Typed error, instance held | Re-enroll after revocation at the account |
@@ -1967,9 +2015,13 @@ security tests and parallel tests for placement changes.
     lineage continues. A replacement carrying a different account identifier, or none, is denied, the
     store is untouched and the instance is held. A write with no credit is dropped without
     touching the store, and a crash of the keyring unit at that point leaves the last valid item. A write
-    that arrives after its token connection has closed, within the credit lifetime, is committed (the
-    close-before-write case), and one that arrives after the lifetime is dropped. A connection that carried no
-    response issues no credit. A mediator delayed beyond the build's keyring-operation timer, with every token and marker path
+    on an open keep-alive connection after `response_seen`, or after that connection closes but within
+    the credit lifetime, is committed; one after the lifetime is dropped. TLS handshake bytes alone
+    and a connection without the measured downstream application-data evidence issue no credit.
+    The one-way state channel rejects reordered, duplicate and wrong-generation events. The controller's
+    `seal` and `wipe` records require the correct sender, slot, generation and lease epoch; `wipe`
+    without attended confirmation is refused. A mediator delayed beyond the build's keyring-operation
+    timer, with every token and marker path
     read-only, leaves no file and shows a visible failure. Creation of a file outside the scratch tmpfs
     is refused. Lease release wipes the listed state, a rebind without a wiped store is refused, and a second instance on one account gets
     `slot_busy`. An earlier lease epoch cannot reach the slot.
@@ -1978,7 +2030,11 @@ security tests and parallel tests for placement changes.
     second mediator connection is refused. Switch on: process creation is allowed and the only exec is the
     shim, in its own domain, whose descriptor table holds only stdio and which cannot use an inherited
     descriptor of the mediator socket's type, and any other exec is refused. The shim channel socket is unreachable to the holder domain, and the shim
-    domain cannot use the scratch, the log sink, the mediator socket or the proxy port. A
+    domain cannot use the scratch, the log sink, the mediator socket or the proxy port. The transition
+    is a secure exec without `noatsecure`; the shim ignores hostile environment values, refuses extra
+    arguments, and the holder cannot ptrace, signal or inspect it through `/proc`. Raw pod broker,
+    holder ACP and shim MCP frames reach only the parser; the controller rejects raw frames and
+    accepts only authenticated typed parser, keyring and sink records. A
     changed pin, allowlist, ceiling, cap or slot binding in operator-writable files has no effect, and
     only the attended installation changes them. A pod, orchestrator or worker cannot lease, enroll or
     disconnect.
@@ -2003,19 +2059,30 @@ security tests and parallel tests for placement changes.
     retry storm. Mounts, seccomp results (ENOSYS, EPERM, allowed `prctl`, loopback listeners) and the
     failure of every exec are each tested for a non-fatal outcome. The log sink reports only a count
     and a flag, and the supervisor receives no log byte, which a marked-token test proves.
-23. **Tool declarations.** The declared set at the fake upstream is recorded for the default agent and,
-    if decision (h) option 1 is pursued, for the custom agent, including every server-side request, and
-    it is repeated when the experiment set changes.
-24. **Frames and caps.** Every cap is checked on the serialized form. The worst case, a tool result made
-    only of quotes, backslashes and control characters, fits the broker, shim and ACP frame caps in order, a
+23. **Tool declarations and native attempts.** The declared set at the fake upstream is recorded for
+    the default agent and, if decision (h) option 1 is pursued, for the custom agent, including every
+    server-side request and the tool-enabling experiment flags. Repeat on an input or experiment-set
+    change. Force each known native tool class against the candidate; absence of an ACP event or log
+    line alone cannot pass H2. A native dispatch path for an undeclared name, or an unexplained
+    declaration or path, holds the route. If decision (h)
+    option 2 is pursued, a separate independent attempt instrument must observe both signalled and
+    internally denied controls, reject a missing or lost instrument, and enforce the chosen ceiling;
+    until that complete-coverage control passes, no live bounded-attempt claim is made.
+24. **Frames and caps.** Every cap is checked on the serialized form after each hop's serializer, not
+    inferred from the incoming byte count. The host serializer and the pinned harness's ACP escaping
+    are measured before fixing caps. Accepted boundary cases made of quotes, backslashes, control
+    characters, non-ASCII text and `<>&` fit the broker, shim and ACP frame caps in order, a
     full-size `input_json` fits one frame, a `turn.begin` with every field at its cap fits its total, and each
     over-cap input is refused with zero ACP writes.
 25. **Retirement accounting, sink and scans.** Bytes between the deny readback and the confirmed proxy
     closure are at most one 16 KiB chunk per open connection and are recorded, and zero bytes are forwarded
     after the closure. The supervisor receives no log or scratch byte, which a marked-token test proves. A
-    scan runs with the holder frozen, a hidden-bytes mismatch is a hit, and a stderr overflow past the
+    scan runs with the holder frozen, and unexplained filesystem-used blocks beyond unique visible
+    allocated blocks and measured metadata overhead are a hidden-bytes hit. Hard links and sparse
+    files are refused unless independently measured and accounted for. A stderr overflow past the
     per-prompt cap fails the turn without blocking the holder or leaving a byte unscanned. The expected
-    blocked attempts stay under their ceiling and any other blocked attempt fails the run.
+    blocked attempts stay under their ceiling; an over-ceiling E attempt fails the run at that ceiling,
+    while a blocked attempt to any other destination fails H3 and H5.
 26. **Redaction.** Credential, prompt and reply markers absent from logs, receipts and errors.
 
 ## 17. Open items and unverified points
