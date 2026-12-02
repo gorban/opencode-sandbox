@@ -202,7 +202,8 @@ class CoalescedThrottler:
             elif stratum == "uniform_scheduled":
                 self._uniform_audit_timestamps.append(ts_boot)
                 self._widened_due_timestamps.append(ts_boot)
-            elif stratum == "near_threshold":
+            else:
+                # audit_stratum has a CHECK that allows exactly these four values.
                 self._near_threshold_timestamps.append(ts_boot)
                 self._lane_last_near_threshold_us[str(row["lane_key"])] = ts_boot
 

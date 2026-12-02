@@ -265,6 +265,7 @@ class CoverageTests(unittest.TestCase):
         self.assertIn('oc_providers/*', core_coverage.INCLUDE)
         self.assertTrue(core_coverage.within('oc_providers/standing_policy.py'))
         self.assertTrue(core_coverage.within('oc_google/registration.py'))
+        self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):
@@ -832,6 +833,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover',
              '-s', 'docs/prds/spikes/i4f/ordinary-dual-provider', '-p', 'test_attempt_closure.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_supply_chain_pins.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_schema_plan.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_store.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_workflow_staging.py'),
