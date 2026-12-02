@@ -3216,6 +3216,10 @@ class TestLeasePortEdges(unittest.TestCase):
         req, _ = _make_lease_request(self.plan, run_id="run_edge_2", instance_name="lane-edge")
         first = self.propose(req)
         self.assertEqual(self.propose(req).request_id, first.request_id)
+        # A different run for the same instance is refused while the first is pending. The threaded
+        # race test reaches this only when the second thread loses after the first registers.
+        self.assertEqual(self.code(WorkflowLeaseError, self.propose, replace(req, run_id="run_edge_other")),
+                         ERR_START_ALREADY_PENDING)
         self.port.settle_proposal("unknown-request")
         with self.port._lock:
             self.port._pending_start_by_instance["lane-edge"] = "other-request"
