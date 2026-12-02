@@ -193,7 +193,14 @@ class SandboxEdgeTests(unittest.TestCase):
         root = self.base / 'verify-root'
         self.podman.store_root = root
         self.podman.answers['info'] = (0, b'/elsewhere|/run|overlay|false\n', b'')
-        with patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
+        real_owner = sandbox.owner_directory
+
+        def session_or_real(path, private):
+            # The measurement container has no /run/user session directory.
+            return None if path == Path(f'/run/user/{os.getuid()}') else real_owner(path, private=private)
+
+        with patch.object(sandbox, 'owner_directory', side_effect=session_or_real), \
+                patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
                 patch.object(sandbox.Store, 'release', autospec=True, side_effect=released.append), \
                 self.assertRaisesRegex(PublishError, 'expected private rootless store'):
             with sandbox.private_store(root):
