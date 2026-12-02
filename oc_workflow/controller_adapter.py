@@ -46,10 +46,12 @@ from oc_workflow.ports import (
     SEMANTICS_VERSION_WAVE1,
     SEMANTICS_VERSION_WAVE2_STATECHART,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SEMANTICS_VERSION_WAVE3_SUPERVISION,
     SUPERVISION_METERED_EFFECTS,
     WAVE1_ALLOWED_EFFECTS,
     WAVE2_STATECHART_ALLOWED_EFFECTS,
     ClockPort,
+    HumanLeaseCheckResult,
     EffectiveTargetScope,
     LaneCaps,
     OperatorDisplayConfirmation,
@@ -189,7 +191,10 @@ def _unsupported_semantics_error(version: object) -> WorkflowSchemaError:
 
 
 def _expected_decisions_caps_json(req: WorkflowRunLeaseRequest) -> str:
-    if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+    if req.semantics_version in (
+        SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        SEMANTICS_VERSION_WAVE3_SUPERVISION,
+    ):
         return canonical_json_str(
             {
                 "max_calls_per_hour": req.max_decisions_calls_per_hour,
@@ -324,23 +329,48 @@ def _validate_supervision_digests_and_summary(
             f"display_summary exceeds {_MAX_DISPLAY_SUMMARY_BYTES} UTF-8 bytes",
         )
     summary_sha = hashlib.sha256(summary_bytes).hexdigest()
-    try:
-        oc_controller._validate_supervision_display_summary(
+    summary_body: dict[str, Any] = {
+        "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+        "decisions_caps": {
+            "max_calls_per_hour": req.max_decisions_calls_per_hour,
+            "max_spend_microusd": req.max_decisions_spend_microusd,
+        },
+        "display_summary": req.display_summary,
+        "display_summary_sha256": summary_sha,
+        "excerpt_disclosure_mode": req.excerpt_disclosure_mode,
+        "is_metered": req.is_metered,
+        "route_kind": req.route_kind,
+        "supervision_params": dict(params),
+        "workflow_id": req.workflow_id,
+    }
+    if req.semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION:
+        if req.templates_digest is None:
+            raise WorkflowPolicyError(
+                "MISSING_TEMPLATES_DIGEST", "wave3-supervision-v1 requires templates_digest"
+            )
+        digests["templates_digest"] = validate_hex_sha256(
+            req.templates_digest, label="templates_digest"
+        )
+        summary_body.update(
             {
-                "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
-                "decisions_caps": {
-                    "max_calls_per_hour": req.max_decisions_calls_per_hour,
-                    "max_spend_microusd": req.max_decisions_spend_microusd,
-                },
-                "display_summary": req.display_summary,
-                "display_summary_sha256": summary_sha,
-                "excerpt_disclosure_mode": req.excerpt_disclosure_mode,
-                "is_metered": req.is_metered,
-                "route_kind": req.route_kind,
-                "supervision_params": dict(params),
-                "workflow_id": req.workflow_id,
+                "allowed_orchestrator_signals": sorted(req.allowed_orchestrator_signals),
+                "autonomy": req.autonomy,
+                "nudge_caps": json.loads(req.nudge_caps_json),
+                "orchestrator_target": (
+                    req.orchestrator_target.to_canonical_dict()
+                    if req.orchestrator_target is not None
+                    else None
+                ),
+                "orchestrator_wake_caps": json.loads(req.orchestrator_wake_caps_json),
+                "orchestrator_wake_excerpt_disclosure": req.orchestrator_wake_excerpt_disclosure,
+                "supervision_digests": digests,
             }
         )
+        validator = oc_controller._validate_wave3_supervision_display_summary
+    else:
+        validator = oc_controller._validate_supervision_display_summary
+    try:
+        validator(summary_body)
     except oc_controller.InvalidRequest as exc:
         raise WorkflowPolicyError(
             "DISPLAY_SUMMARY_MISMATCH",
@@ -451,6 +481,87 @@ def _build_supervision_run_lease_body(
         "route_kind": req.route_kind,
         "run_id": req.run_id,
         "semantics_version": SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        "spec_digest": req.spec_digest,
+        "supervision_digests": digests,
+        "supervision_params": dict(params),
+        "target_scope": req.requested_target_scope.to_canonical_dict(),
+        "workflow_id": req.workflow_id,
+        "workflow_plan_digest": req.workflow_plan_digest,
+    }
+
+
+_WAVE3_SUPERVISION_ALLOWED_EFFECTS = _SUPERVISION_ALLOWED_EFFECTS | frozenset(
+    {"nudge_lane", "wake_orchestrator"}
+)
+
+
+def _build_wave3_supervision_run_lease_body(
+    actor: Principal,
+    req: WorkflowRunLeaseRequest,
+    *,
+    covered_lease_expires_at_ms: int,
+) -> dict[str, Any]:
+    _validate_instance_name(req.instance_name, label="instance_name")
+    if req.autonomy not in ("nudge_bounded", "orchestrator_signal"):
+        raise WorkflowPolicyError(
+            "WAVE3_SUPERVISION_AUTONOMY_INVALID",
+            f"wave3-supervision-v1 requires nudge_bounded or orchestrator_signal, got {req.autonomy!r}",
+        )
+    if req.auto_resume_metered_observe_only:
+        raise WorkflowPolicyError(
+            "AUTO_RESUME_FORBIDDEN",
+            "wave3-supervision-v1 forbids auto_resume_metered_observe_only",
+        )
+    if req.supervision_params is None:
+        raise WorkflowPolicyError("MISSING_SUPERVISION_PARAMS", "supervision_params required")
+    params = validate_supervision_run_parameters(req.supervision_params)
+    if not hmac.compare_digest(
+        compute_supervision_run_parameters_digest(params), req.run_parameters_digest
+    ):
+        raise WorkflowPolicyError(
+            "RUN_PARAMETERS_DIGEST_MISMATCH",
+            "supervision_params digest does not match run_parameters_digest",
+        )
+    nudge_caps = json.loads(req.nudge_caps_json)
+    wake_caps = json.loads(req.orchestrator_wake_caps_json)
+    effects = sorted(set(req.reachable_effects))
+    unknown_effects = sorted(set(effects) - _WAVE3_SUPERVISION_ALLOWED_EFFECTS)
+    if unknown_effects:
+        raise WorkflowPolicyError(
+            _ERR_DISALLOWED_REACHABLE_EFFECT,
+            f"Unknown wave3 supervision reachable_effects: {', '.join(unknown_effects)}",
+        )
+    digests, summary_sha = _validate_supervision_digests_and_summary(req, params=params)
+    orch_target = (
+        req.orchestrator_target.to_canonical_dict() if req.orchestrator_target is not None else None
+    )
+    return {
+        "allowed_orchestrator_signals": sorted(req.allowed_orchestrator_signals),
+        "autonomy": req.autonomy,
+        "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+        "decisions_caps": {
+            "max_calls_per_hour": req.max_decisions_calls_per_hour,
+            "max_spend_microusd": req.max_decisions_spend_microusd,
+        },
+        "display_summary": req.display_summary,
+        "display_summary_sha256": summary_sha,
+        "excerpt_disclosure_mode": req.excerpt_disclosure_mode,
+        "expires_at_ms": covered_lease_expires_at_ms,
+        "instance_name": req.instance_name,
+        "is_metered": req.is_metered,
+        "is_resume_batch": False,
+        "lane_caps": req.lane_caps.to_canonical_dict(),
+        "nudge_caps": nudge_caps,
+        "orchestrator_target": orch_target,
+        "orchestrator_wake_caps": wake_caps,
+        "orchestrator_wake_excerpt_disclosure": req.orchestrator_wake_excerpt_disclosure,
+        "owner_role": "operator",
+        "reachable_effects": effects,
+        "requested_by": actor.identifier,
+        "resume_from_run_id": None,
+        "route_kind": req.route_kind,
+        "run_id": req.run_id,
+        "semantics_version": SEMANTICS_VERSION_WAVE3_SUPERVISION,
         "spec_digest": req.spec_digest,
         "supervision_digests": digests,
         "supervision_params": dict(params),
@@ -606,6 +717,10 @@ def build_workflow_run_lease_body(
         return _build_supervision_run_lease_body(
             actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
         )
+    if req.semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION:
+        return _build_wave3_supervision_run_lease_body(
+            actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
+        )
     if req.semantics_version == SEMANTICS_VERSION_WAVE2_STATECHART:
         return _build_wave2_statechart_run_lease_body(
             actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
@@ -719,6 +834,17 @@ def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any
     if entry.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
         _validate_supervision_resume_entry(entry)
         base["semantics_version"] = SEMANTICS_VERSION_WAVE2_SUPERVISION
+        return base
+    if entry.semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION:
+        unknown_effects = sorted(
+            set(entry.reachable_effects) - _WAVE3_SUPERVISION_ALLOWED_EFFECTS
+        )
+        if unknown_effects or entry.autonomy not in ("nudge_bounded", "orchestrator_signal"):
+            raise WorkflowPolicyError(
+                _ERR_DISALLOWED_REACHABLE_EFFECT,
+                "Invalid wave3-supervision-v1 resume entry autonomy or effects",
+            )
+        base["semantics_version"] = SEMANTICS_VERSION_WAVE3_SUPERVISION
         return base
     if entry.semantics_version == SEMANTICS_VERSION_WAVE2_STATECHART:
         unknown_effects = sorted(set(entry.reachable_effects) - WAVE2_STATECHART_ALLOWED_EFFECTS)
@@ -2027,6 +2153,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         self._human_lease_checker_takes_incarnation = _checker_accepts_incarnation(
             human_input_lease_checker
         )
+        self._human_lease_releases: dict[tuple[str, str], tuple[int, str]] = {}
+        self._supervision_revocation_hooks: dict[str, tuple[Callable[..., None], bool]] = {}
 
         self._lock = threading.Lock()
         self._quiesce_cv = threading.Condition(self._lock)
@@ -2295,6 +2423,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             SEMANTICS_VERSION_WAVE1,
             SEMANTICS_VERSION_WAVE2_SUPERVISION,
             SEMANTICS_VERSION_WAVE2_STATECHART,
+            SEMANTICS_VERSION_WAVE3_SUPERVISION,
         ):
             raise _unsupported_semantics_error(req.semantics_version)
         require_strict_int(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
@@ -2713,6 +2842,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             return self._dispatch_run_lease(req_id, pending_lease, ctx)
         if ctx.kind == oc_controller.TYPED_KIND_RESUME_BATCH and pending_resume is not None:
             return self._dispatch_resume_batch(req_id, pending_resume, ctx)
+        if ctx.kind == oc_controller.TYPED_KIND_CALIBRATION_REPLAY_GRANT:
+            return oc_controller.Outcome.SUCCEEDED
         return self._record_definite_failure(
             req_id,
             error_code="PENDING_PROPOSAL_MISSING",
@@ -3223,6 +3354,9 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 revoked=False,
                 boottime_expires_at_us=boottime_us + req.requested_ttl_us,
                 boot_id=boot_id,
+                orchestrator_wake_caps_json=req.orchestrator_wake_caps_json,
+                orchestrator_target=req.orchestrator_target,
+                templates_digest=req.templates_digest,
             )
             with self._lock:
                 if req.run_id in self._revoked_run_ids:
@@ -3231,6 +3365,37 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             return grant
         finally:
             self._end_admission_slot()
+
+    def _verify_supervision_display_confirmation(
+        self,
+        req: WorkflowRunLeaseRequest,
+        display_confirmation: OperatorDisplayConfirmation,
+    ) -> None:
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            _, _, _, digests, summary_sha = _validate_supervision_request_fields(req)
+        else:
+            if req.supervision_params is None:
+                raise WorkflowPolicyError("MISSING_SUPERVISION_PARAMS", "supervision_params required")
+            digests, summary_sha = _validate_supervision_digests_and_summary(
+                req, params=validate_supervision_run_parameters(req.supervision_params)
+            )
+        sup_pairs = (
+            (display_confirmation.candidate_rubric_digest, digests["candidate_rubric_digest"]),
+            (display_confirmation.route_pools_digest, digests["route_pools_digest"]),
+            (
+                display_confirmation.supervision_policy_digest,
+                digests["supervision_policy_digest"],
+            ),
+            (display_confirmation.display_summary_sha256, summary_sha),
+        )
+        if any(
+            actual is None or not _safe_str_equal(actual, expected)
+            for actual, expected in sup_pairs
+        ):
+            raise WorkflowAuthError(
+                _ERR_OPERATOR_RECONFIRM_REQUIRED,
+                "OperatorDisplayConfirmation supervision digests/display_summary do not match request",
+            )
 
     def _verify_operator_display_confirmation(
         self,
@@ -3272,25 +3437,11 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     _ERR_OPERATOR_RECONFIRM_REQUIRED,
                     "OperatorDisplayConfirmation wave2-statechart fields do not match request",
                 )
-        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
-            _, _, _, digests, summary_sha = _validate_supervision_request_fields(req)
-            sup_pairs = (
-                (display_confirmation.candidate_rubric_digest, digests["candidate_rubric_digest"]),
-                (display_confirmation.route_pools_digest, digests["route_pools_digest"]),
-                (
-                    display_confirmation.supervision_policy_digest,
-                    digests["supervision_policy_digest"],
-                ),
-                (display_confirmation.display_summary_sha256, summary_sha),
-            )
-            if any(
-                actual is None or not _safe_str_equal(actual, expected)
-                for actual, expected in sup_pairs
-            ):
-                raise WorkflowAuthError(
-                    _ERR_OPERATOR_RECONFIRM_REQUIRED,
-                    "OperatorDisplayConfirmation supervision digests/display_summary do not match request",
-                )
+        if req.semantics_version in (
+            SEMANTICS_VERSION_WAVE2_SUPERVISION,
+            SEMANTICS_VERSION_WAVE3_SUPERVISION,
+        ):
+            self._verify_supervision_display_confirmation(req, display_confirmation)
 
     def _assert_actor_matches_owner(
         self, actor: Principal, req: WorkflowRunLeaseRequest
@@ -3329,6 +3480,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             SEMANTICS_VERSION_WAVE1,
             SEMANTICS_VERSION_WAVE2_SUPERVISION,
             SEMANTICS_VERSION_WAVE2_STATECHART,
+            SEMANTICS_VERSION_WAVE3_SUPERVISION,
         ):
             raise _unsupported_semantics_error(req.semantics_version)
         self._verify_operator_display_confirmation(actor, req, display_confirmation)
@@ -3566,6 +3718,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             self._in_flight_revocations += 1
 
         try:
+            self.notify_run_revoked_local_first(run_id, reason)
             revoked_at_us = self._read_revocation_wall_us(run_id=run_id, reason=reason)
             ok, err = self._persist_tombstone_bounded(
                 run_id=run_id,
@@ -3660,6 +3813,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             self._in_flight_revocations += 1
 
         try:
+            if run_id is not None:
+                self.notify_run_revoked_local_first(run_id, reason)
             revoked_at_us = self._read_revocation_wall_us(run_id=run_id, reason=reason)
             if run_id is not None:
                 self._persist_and_fence_pending_run(
@@ -3702,19 +3857,246 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                     )
                 )
 
+    def register_supervision_revocation_hook(
+        self,
+        run_id: str,
+        hook: Callable[..., None],
+        *,
+        accepts_conn: bool = False,
+    ) -> None:
+        """Register a local-first supervision revocation hook invoked before DB/controller revoke."""
+        validate_opaque_id(run_id, label="run_id")
+        with self._lock:
+            self._supervision_revocation_hooks[run_id] = (hook, accepts_conn)
+
+    def notify_run_revoked_local_first(
+        self, run_id: str, reason: str, *, conn: sqlite3.Connection | None = None
+    ) -> str | None:
+        """Invoke any registered local-first supervision hook without ever aborting revocation."""
+        with self._lock:
+            entry = self._supervision_revocation_hooks.get(run_id)
+        if entry is None:
+            return None
+        hook, accepts_conn = entry
+        try:
+            if conn is not None and accepts_conn:
+                hook(run_id, reason, conn)
+            else:
+                hook(run_id, reason)
+        except Exception as exc:
+            return f"revocation_hook_failed:{type(exc).__name__}"
+        return None
+
     def has_active_human_input_lease(
         self,
         sandbox_addr: str,
         incarnation_id: str = "",
     ) -> bool:
+        return self.check_human_input_lease(sandbox_addr, incarnation_id).state != "inactive"
+
+    def record_human_input_lease_release(
+        self,
+        sandbox_addr: str,
+        incarnation_id: str,
+        *,
+        released_boot_us: int,
+        boot_id: str,
+    ) -> None:
+        target_key = f"{sandbox_addr}@{incarnation_id}" if incarnation_id else sandbox_addr
+        now_wall_us = self._clock.wall_us()
+        with self._lock:
+            self._human_lease_releases[(sandbox_addr, incarnation_id)] = (
+                released_boot_us,
+                boot_id,
+            )
+        with self._store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO supervision_human_lease_releases (
+                    target_addr, boot_id, released_boot_us, released_wall_us
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(target_addr, boot_id) DO UPDATE SET
+                    released_boot_us = excluded.released_boot_us,
+                    released_wall_us = excluded.released_wall_us
+                """,
+                (target_key, boot_id, released_boot_us, now_wall_us),
+            )
+
+    def _load_persisted_human_lease_release(
+        self, sandbox_addr: str, incarnation_id: str
+    ) -> tuple[int, str] | None:
+        target_key = f"{sandbox_addr}@{incarnation_id}" if incarnation_id else sandbox_addr
+        cur_boot_id = self._clock.boot_id()
+        with self._store.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT released_boot_us, boot_id
+                  FROM supervision_human_lease_releases
+                 WHERE target_addr = ? AND boot_id = ?
+                """,
+                (target_key, cur_boot_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return int(row["released_boot_us"]), str(row["boot_id"])
+
+    def check_human_input_lease(
+        self,
+        sandbox_addr: str,
+        incarnation_id: str = "",
+    ) -> HumanLeaseCheckResult:
+        """Three-state human InputLease check (never collapsing unavailable into active)."""
         if self._human_input_lease_checker is None:
-            return True
+            return HumanLeaseCheckResult(
+                state="unavailable", reason="human_input_lease_checker_not_configured"
+            )
         try:
-            if self._human_lease_checker_takes_incarnation:
-                return bool(self._human_input_lease_checker(sandbox_addr, incarnation_id))
-            return bool(self._human_input_lease_checker(sandbox_addr))
+            raw = (
+                self._human_input_lease_checker(sandbox_addr, incarnation_id)
+                if self._human_lease_checker_takes_incarnation
+                else self._human_input_lease_checker(sandbox_addr)
+            )
         except Exception:
-            return True
+            return HumanLeaseCheckResult(
+                state="unavailable", reason="human_input_lease_checker_error"
+            )
+        if isinstance(raw, HumanLeaseCheckResult):
+            return raw
+        if bool(raw):
+            return HumanLeaseCheckResult(state="active")
+        with self._lock:
+            rel = self._human_lease_releases.get((sandbox_addr, incarnation_id))
+        if rel is None:
+            rel = self._load_persisted_human_lease_release(sandbox_addr, incarnation_id)
+        if rel is not None:
+            return HumanLeaseCheckResult(
+                state="inactive",
+                last_released_boot_us=rel[0],
+                last_released_boot_id=rel[1],
+            )
+        return HumanLeaseCheckResult(state="inactive")
+
+    def propose_calibration_replay_grant(
+        self,
+        requester: Principal,
+        body: dict[str, Any],
+        *,
+        ttl_ms: int,
+    ) -> oc_controller.Status:
+        """Propose a Tier-A calibration_replay_grant in oc_controller bound to requester."""
+        ctrl_req = oc_controller.Principal(
+            oc_controller.Role(requester.role.value), requester.identifier
+        )
+        status = self._controller.propose_typed(
+            self._proposer_job,
+            self._proposal_template,
+            kind=oc_controller.TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+            body=body,
+            ttl_ms=ttl_ms,
+            requester=ctrl_req,
+        )
+        with self._lock:
+            self._dispatch_contexts[status.request_id] = _DispatchContext(
+                kind=oc_controller.TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+            )
+        return status
+
+    def approve_calibration_replay_grant(
+        self,
+        operator: Principal,
+        *,
+        request_id: str,
+        revision: int,
+        digest: str,
+    ) -> oc_controller.Status:
+        """Operator-only Tier-A approval that verifies and durably mints the calibration_replay_grant."""
+        if operator.role != Role.OPERATOR:
+            raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "Replay grant approval requires OPERATOR")
+        ctrl_op = oc_controller.Principal(oc_controller.Role.OPERATOR, operator.identifier)
+        status = self._controller.decide(
+            ctrl_op,
+            request_id,
+            revision,
+            digest,
+            oc_controller.Decision.APPROVE,
+        )
+        if status.state is oc_controller.State.APPROVED:
+            self._mint_approved_calibration_replay_grant(
+                ctrl_op, request_id=request_id, expected_digest=digest
+            )
+        return status
+
+    def _mint_approved_calibration_replay_grant(
+        self,
+        ctrl_op: oc_controller.Principal,
+        *,
+        request_id: str,
+        expected_digest: str,
+    ) -> None:
+        from oc_workflow.calibration import persist_approved_calibration_replay_grant
+
+        view = self._controller.view(ctrl_op, request_id)
+        if (
+            not isinstance(view.payload, oc_controller.TypedPayload)
+            or view.payload.kind != oc_controller.TYPED_KIND_CALIBRATION_REPLAY_GRANT
+            or view.digest != expected_digest
+            or view.body is None
+        ):
+            raise WorkflowPolicyError(
+                "REPLAY_GRANT_MINT_MISMATCH",
+                "Approved controller request does not match calibration_replay_grant digest",
+            )
+        now_wall_us = self._clock.wall_us()
+        now_boot_us = self._clock.boottime_us()
+        clamped_exp_ms = int(view.payload.expires_at_ms)
+        remaining_ms = min(
+            oc_controller._MAX_REPLAY_TTL_MS,
+            max(0, clamped_exp_ms - (now_wall_us // 1000)),
+        )
+        ctrl_boot_exp_us = self._controller.boottime_deadline_ms(ctrl_op, request_id) * 1000
+        boottime_exp_us = min(ctrl_boot_exp_us, now_boot_us + remaining_ms * 1000)
+        approved_body = dict(view.body)
+        approved_body["expires_at_ms"] = clamped_exp_ms
+        with self._store.write_tx() as conn:
+            gen = allocate_generations_in_tx(conn, 1)[0]
+        persist_approved_calibration_replay_grant(
+            store=self._store,
+            body=approved_body,
+            controller_request_id=request_id,
+            grant_generation=gen,
+            daemon_incarnation=self.daemon_incarnation,
+            expires_at_boot_us=boottime_exp_us,
+            now_wall_us=now_wall_us,
+        )
+
+    def consume_calibration_replay_grant(self, request_id: str) -> oc_controller.Status:
+        """Single-use controller-side consumption of an approved calibration_replay_grant."""
+        return self._controller.invoke(self._proposer_job, request_id)
+
+    def revoke_calibration_replay_grant(
+        self,
+        operator: Principal,
+        *,
+        request_id: str,
+    ) -> oc_controller.Status:
+        """Operator revocation of a pending or approved calibration_replay_grant (controller + SQLite)."""
+        if operator.role != Role.OPERATOR:
+            raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "Replay grant revocation requires OPERATOR")
+        status = self._controller.revoke(
+            oc_controller.Principal(oc_controller.Role.OPERATOR, operator.identifier),
+            request_id,
+        )
+        with self._store.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE calibration_replay_grants
+                   SET status = 'revoked'
+                 WHERE controller_request_id = ?
+                   AND status IN ('active', 'executing')
+                """,
+                (request_id,),
+            )
+        return status
 
     def _enter_shutdown_draining_or_wait(self, *, drain_timeout_ms: int) -> bool | None:
         """Transition running->draining->committing, or wait if secondary caller.

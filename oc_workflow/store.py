@@ -76,6 +76,12 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "workflow_run_queue",
         "workflow_worker_reservations",
         "workflow_stage_outputs",
+        "supervision_nudge_events",
+        "supervision_orchestrator_wakes",
+        "supervision_human_lease_releases",
+        "calibration_replay_candidates",
+        "calibration_replay_grants",
+        "calibration_replay_calls",
     }
 )
 
@@ -1419,6 +1425,21 @@ _WAVE1D_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
         "consuming_request_id",
         "ALTER TABLE workflow_resume_batch_cards ADD COLUMN consuming_request_id TEXT",
     ),
+    (
+        "supervision_calibration_log",
+        "snapshot_payload_json",
+        "ALTER TABLE supervision_calibration_log ADD COLUMN snapshot_payload_json TEXT",
+    ),
+    (
+        "supervision_calibration_log",
+        "replay_excerpt_json",
+        "ALTER TABLE supervision_calibration_log ADD COLUMN replay_excerpt_json TEXT",
+    ),
+    (
+        "supervision_calibration_log",
+        "replay_excerpt_sha256",
+        "ALTER TABLE supervision_calibration_log ADD COLUMN replay_excerpt_sha256 TEXT",
+    ),
 )
 
 _WAVE1D_NEW_TABLES: tuple[str, ...] = (
@@ -1523,11 +1544,15 @@ _WAVE2A_NEW_TABLES: tuple[str, ...] = (
                                      )),
         freshness_suppressed         INTEGER NOT NULL DEFAULT 0 CHECK (freshness_suppressed IN (0, 1)),
         freshness_reason             TEXT,
+        snapshot_payload_json        TEXT,
+        replay_excerpt_json          TEXT,
+        replay_excerpt_sha256        TEXT,
         created_at_us                INTEGER NOT NULL,
         CHECK (
             (blind_verdict_kind = 'abstain')
             OR (blind_route_id IS NOT NULL AND blind_reasoning_effort IS NOT NULL)
-        )
+        ),
+        CHECK ((replay_excerpt_json IS NULL) = (replay_excerpt_sha256 IS NULL))
     ) STRICT
     """,
     """
@@ -1649,6 +1674,158 @@ _WAVE2C_POST_CREATE_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_WAVE3A_TABLE_NAMES: tuple[str, ...] = (
+    "supervision_nudge_events",
+    "supervision_orchestrator_wakes",
+    "supervision_human_lease_releases",
+    "calibration_replay_candidates",
+    "calibration_replay_grants",
+    "calibration_replay_calls",
+)
+
+_WAVE3A_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS supervision_nudge_events (
+        nudge_id         TEXT PRIMARY KEY,
+        run_id           TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        workflow_id      TEXT NOT NULL,
+        lane_key         TEXT NOT NULL,
+        sandbox_addr     TEXT NOT NULL,
+        incarnation_id   TEXT NOT NULL,
+        incident_id      TEXT NOT NULL,
+        template_id      TEXT NOT NULL,
+        thread_id        TEXT NOT NULL,
+        status           TEXT NOT NULL CHECK (status IN (
+                             'reserved', 'sent', 'failed', 'uncertain', 'cancelled_before_send'
+                         )),
+        grant_generation INTEGER NOT NULL CHECK (grant_generation >= 1),
+        boot_id          TEXT NOT NULL,
+        created_at_us    INTEGER NOT NULL CHECK (created_at_us >= 0),
+        created_boot_us  INTEGER NOT NULL CHECK (created_boot_us >= 0),
+        error_code       TEXT
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_orchestrator_wakes (
+        wake_id                              TEXT PRIMARY KEY,
+        run_id                               TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        workflow_id                          TEXT NOT NULL,
+        recipient_orchestrator_addr          TEXT NOT NULL,
+        recipient_orchestrator_incarnation_id TEXT NOT NULL,
+        reason_code                          TEXT NOT NULL,
+        lane_key                             TEXT NOT NULL,
+        sandbox_addr                         TEXT NOT NULL,
+        incarnation_id                       TEXT NOT NULL,
+        snapshot_id                          TEXT NOT NULL,
+        snapshot_sha256                      TEXT NOT NULL CHECK (length(snapshot_sha256) = 64),
+        dossier_sha256                       TEXT NOT NULL CHECK (length(dossier_sha256) = 64),
+        excerpt_included                     INTEGER NOT NULL CHECK (excerpt_included IN (0, 1)),
+        thread_id                            TEXT NOT NULL,
+        status                               TEXT NOT NULL CHECK (status IN (
+                                                 'reserved', 'sent', 'failed', 'uncertain', 'cancelled_before_send'
+                                             )),
+        grant_generation                     INTEGER NOT NULL CHECK (grant_generation >= 1),
+        boot_id                              TEXT NOT NULL,
+        created_at_us                        INTEGER NOT NULL CHECK (created_at_us >= 0),
+        created_boot_us                      INTEGER NOT NULL CHECK (created_boot_us >= 0),
+        error_code                           TEXT
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS calibration_replay_candidates (
+        candidate_spec_digest   TEXT NOT NULL CHECK (length(candidate_spec_digest) = 64),
+        candidate_rubric_digest TEXT NOT NULL CHECK (length(candidate_rubric_digest) = 64),
+        workflow_id             TEXT NOT NULL,
+        compiled_candidate_json TEXT NOT NULL,
+        created_by              TEXT NOT NULL,
+        created_at_us           INTEGER NOT NULL CHECK (created_at_us >= 0),
+        PRIMARY KEY (candidate_spec_digest, candidate_rubric_digest)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS calibration_replay_grants (
+        grant_id                 TEXT PRIMARY KEY,
+        controller_request_id    TEXT NOT NULL UNIQUE,
+        grant_generation         INTEGER NOT NULL CHECK (grant_generation >= 1),
+        daemon_incarnation       TEXT NOT NULL CHECK (length(daemon_incarnation) = 64),
+        requesting_principal     TEXT NOT NULL,
+        owner_role               TEXT NOT NULL CHECK (owner_role IN ('operator', 'orchestrator')),
+        run_id                   TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        workflow_id              TEXT NOT NULL,
+        active_spec_digest       TEXT NOT NULL CHECK (length(active_spec_digest) = 64),
+        active_rubric_digest     TEXT NOT NULL CHECK (length(active_rubric_digest) = 64),
+        candidate_spec_digest    TEXT NOT NULL CHECK (length(candidate_spec_digest) = 64),
+        candidate_rubric_digest  TEXT NOT NULL CHECK (length(candidate_rubric_digest) = 64),
+        sample_set_digest        TEXT NOT NULL CHECK (length(sample_set_digest) = 64),
+        approved_sample_ids_json TEXT NOT NULL,
+        approved_decisions_route TEXT NOT NULL,
+        approved_model_effort    TEXT NOT NULL,
+        route_kind               TEXT NOT NULL CHECK (route_kind IN ('synthetic', 'live')),
+        excerpt_disclosure_json  TEXT NOT NULL,
+        max_replay_samples       INTEGER NOT NULL CHECK (max_replay_samples >= 1 AND max_replay_samples <= 200),
+        max_replay_calls         INTEGER NOT NULL CHECK (max_replay_calls >= 1 AND max_replay_calls <= 400),
+        max_replay_spend_microusd INTEGER NOT NULL CHECK (max_replay_spend_microusd >= 0),
+        expires_at_ms            INTEGER NOT NULL CHECK (expires_at_ms >= 1),
+        expires_at_boot_us       INTEGER NOT NULL CHECK (expires_at_boot_us >= 0),
+        status                   TEXT NOT NULL CHECK (status IN (
+                                     'active', 'executing', 'completed', 'revoked', 'expired'
+                                 )),
+        created_at_us            INTEGER NOT NULL CHECK (created_at_us >= 0),
+        completed_at_us          INTEGER CHECK (completed_at_us IS NULL OR completed_at_us >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS calibration_replay_calls (
+        call_id                     TEXT PRIMARY KEY,
+        grant_id                    TEXT NOT NULL REFERENCES calibration_replay_grants(grant_id),
+        sample_id                   TEXT NOT NULL,
+        call_phase                  TEXT NOT NULL CHECK (call_phase IN ('primary', 'metrics_only_recheck')),
+        route_id                    TEXT NOT NULL,
+        reasoning_effort            TEXT NOT NULL,
+        reservation_id              TEXT,
+        reserved_microusd           INTEGER NOT NULL CHECK (reserved_microusd >= 0),
+        settled_microusd            INTEGER NOT NULL CHECK (settled_microusd >= 0),
+        status                      TEXT NOT NULL CHECK (status IN (
+                                        'in_flight', 'completed', 'abstain', 'uncertain', 'canary_blocked'
+                                    )),
+        candidate_verdict_kind      TEXT,
+        candidate_label             TEXT,
+        candidate_class             TEXT,
+        candidate_confusion_outcome TEXT,
+        created_at_us               INTEGER NOT NULL CHECK (created_at_us >= 0),
+        UNIQUE (grant_id, sample_id, call_phase)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS supervision_human_lease_releases (
+        target_addr      TEXT NOT NULL,
+        boot_id          TEXT NOT NULL,
+        released_boot_us INTEGER NOT NULL CHECK (released_boot_us >= 0),
+        released_wall_us INTEGER NOT NULL CHECK (released_wall_us >= 0),
+        PRIMARY KEY (target_addr, boot_id)
+    ) STRICT
+    """,
+)
+
+_WAVE3A_POST_CREATE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_sup_nudge_run_time
+        ON supervision_nudge_events(run_id, created_at_us)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sup_nudge_run_addr_boot
+        ON supervision_nudge_events(run_id, sandbox_addr, boot_id, created_boot_us)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sup_wake_run_time
+        ON supervision_orchestrator_wakes(run_id, created_at_us)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sup_wake_run_boot
+        ON supervision_orchestrator_wakes(run_id, boot_id, created_boot_us)
+    """,
+)
+
 
 def _collect_missing_wave1d_columns(conn: sqlite3.Connection) -> list[str]:
     missing: list[str] = []
@@ -1670,20 +1847,26 @@ def _collect_missing_wave1d_tables(conn: sqlite3.Connection) -> list[str]:
     }
     missing: list[str] = []
     wave2c_added = False
+    wave3a_added = False
     all_names = (
         "workflow_lease_revocations",
         "workflow_daemon_sessions",
         *_WAVE2A_TABLE_NAMES,
         *_WAVE2C_TABLE_NAMES,
+        *_WAVE3A_TABLE_NAMES,
     )
-    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES)
+    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES, *_WAVE3A_NEW_TABLES)
     for tbl_name, create_sql in zip(all_names, all_ddls, strict=True):
         if tbl_name not in existing_tables:
             missing.append(create_sql)
             if tbl_name in _WAVE2C_TABLE_NAMES:
                 wave2c_added = True
+            elif tbl_name in _WAVE3A_TABLE_NAMES:
+                wave3a_added = True
     if wave2c_added:
         missing.extend(_WAVE2C_POST_CREATE_STATEMENTS)
+    if wave3a_added:
+        missing.extend(_WAVE3A_POST_CREATE_STATEMENTS)
     return missing
 
 
@@ -1734,6 +1917,8 @@ def _initialize_schema(
         *_WAVE2A_NEW_TABLES,
         *_WAVE2C_NEW_TABLES,
         *_WAVE2C_POST_CREATE_STATEMENTS,
+        *_WAVE3A_NEW_TABLES,
+        *_WAVE3A_POST_CREATE_STATEMENTS,
     )
     conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
@@ -2324,6 +2509,7 @@ def _supersede_all_run_awakeables_in_tx(
             SELECT * FROM human_inbox_items
              WHERE workflow_run_id = ?
                AND status = 'open'
+               AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'incomplete_revocation:%')
             """,
             (run_id,),
         ).fetchall()
@@ -2394,6 +2580,16 @@ def _cleanup_revoked_run_resources_in_tx(
         new_status="superseded",
         reason=reason,
         now_us=now_us,
+    )
+    conn.execute(
+        """
+        UPDATE calibration_replay_grants
+           SET status = 'revoked',
+               completed_at_us = COALESCE(completed_at_us, ?)
+         WHERE run_id = ?
+           AND status IN ('active', 'executing')
+        """,
+        (now_us, run_id),
     )
     conn.execute(
         """
