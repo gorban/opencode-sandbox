@@ -65,7 +65,7 @@ export function runData(r) {
   const d = {
     run_id: r.run_id, workflow_id: r.workflow_id ?? WF, instance_name: r.instance, started_by_role: r.started_by_role ?? 'operator', owner_role: r.owner_role ?? 'operator',
     status: r.status, lease_state: r.lease_state, autonomy: r.autonomy ?? 'nudge_bounded', mode: 'statechart',
-    spec_digest: spec(r.workflow_id ?? WF), workflow_plan_digest: plan(r.workflow_id ?? WF), grant_generation: r.generation ?? 0,
+    spec_digest: spec(r.digest_key ?? r.workflow_id ?? WF), workflow_plan_digest: plan(r.digest_key ?? r.workflow_id ?? WF), grant_generation: r.generation ?? 0,
     lanes: r.lanes ?? [], step_log: r.log ?? [], links: r.links ?? [], surface_count: r.surface_count ?? owners.length + 1, surface_owners: owners
   };
   if (r.node_ref !== undefined) d.current_node_ref = r.node_ref;
@@ -93,7 +93,7 @@ export const listFrame = (defs, runs, ok) => {
 };
 
 export function surfaceStatusCard(r, text) {
-  return { surface_id: `srf-${r.run_id}-status`, owner_kind: 'workflow_default', priority: 1, title: B('PRD delivery pipeline'), kind: 'status_card', status: r.status, detail: B(text) };
+  return { surface_id: `srf-${r.run_id}-status`, owner_kind: 'workflow_default', priority: 1, title: B(r.title ?? 'PRD delivery pipeline'), kind: 'status_card', status: r.status, detail: B(text) };
 }
 export function surfaceTimeline(r) {
   return { surface_id: `srf-${r.run_id}-timeline`, owner_kind: 'workflow_default', priority: 2, title: B('Run timeline'), kind: 'timeline_log', events: (r.log ?? []).slice(-4).map((e) => ({ at: e.at, text: B(e.event_code.replaceAll('_', ' ')) })) };

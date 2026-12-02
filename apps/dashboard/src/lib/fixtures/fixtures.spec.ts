@@ -160,8 +160,9 @@ describe('manifest and worlds (R1, R2, R4)', () => {
     const w1 = ['pl-idle', 'pl-lease-pending', 'pl-decision-open', 'pl-ship-running', 'pl-verify-running', 'pl-verify-failed', 'pl-gate-open', 'pl-gate-evidence-spooled', 'pl-gate-too-large', 'pl-gate-too-large-17', 'pl-gate-run-paused', 'pl-gate-pin-anomaly', 'pl-gate-revised', 'pl-gate-target-changed', 'pl-gate-superseded', 'pl-completed'];
     for (const id of w1) expect(byId.get(id)?.wave, id).toBe(1);
     for (const id of ['pl-lease-pending-o', 'pl-gate-open-advisory', 'pl-change-review']) expect(byId.get(id)?.wave, id).toBe(2);
-    for (const id of ['pl-restart-paused', 'pl-restart-degraded', 'pl-restart-recovered', 'pl-restart-changed', 'pl-restart-reissued', 'pl-resumed', 'pl-restart-twice']) expect(byId.has(id), id).toBe(true);
-    for (const id of ['pl-gate-pin-anomaly-badid', 'pl-gate-pin-anomaly-norun', 'pl-gate-pin-anomaly-noplan', 'pl-decision-open-reject']) expect(byId.get(id)?.['variant_of'], id).toBeDefined();
+    for (const id of ['pl-restart-paused', 'pl-restart-degraded', 'pl-restart-recovered', 'pl-restart-changed', 'pl-restart-reissued', 'pl-resumed', 'pl-restart-twice']) expect(byId.get(id)?.wave, id).toBe(1);
+    for (const id of ['pl-restart-observe-only', 'pl-restart-twice-observe-only']) expect(byId.get(id)?.wave, id).toBe(2);
+    for (const id of ['pl-gate-pin-anomaly-badid', 'pl-gate-pin-anomaly-norun', 'pl-gate-pin-anomaly-noplan', 'pl-decision-open-reject', 'pl-restart-observe-only', 'pl-restart-twice-observe-only']) expect(byId.get(id)?.['variant_of'], id).toBeDefined();
     for (const id of ['empty', 'stale', 'denied', 'design-triage', 'design-follow', 'mini-gen1', 'mini-gen2']) expect(byId.has(id), id).toBe(true);
     expect((byId.get('stale') as O)['as_of']).toBeDefined();
   });
@@ -449,6 +450,48 @@ describe('crew projection is consistent', () => {
     expect(re.runs).toHaveLength(1);
     expect(re.runs[0].grant_generation).toBe(9);
     expect(re.held_apart[0]).toMatchObject({ run_id: 'run-pl-05', reason: 'operator_paused' });
+  });
+});
+
+describe('run-pl-03, the observe_only run that auto-resumes at boot (3.4 (d), fixtures.md restart set; Wave 2)', () => {
+  const at = (hhmmss: string): number => Date.parse(`2026-11-25T${hhmmss}-06:00`);
+  const cases: [string, string, string, number, string[]][] = [
+    ['pl-restart-observe-only', 'pl-restart-paused', 'apr-pl-02', 6, ['15:41:06']],
+    ['pl-restart-twice-observe-only', 'pl-restart-twice', 'apr-pl-03', 9, ['15:41:06', '15:48:06']]
+  ];
+
+  for (const [id, base, card, generation, resumes] of cases) {
+    it(`${id}: running at boot, observe_only, generation ${generation}, never on the resume card`, () => {
+      const run = data(id, 'query.workflow.run:run-pl-03');
+      expect(run).toMatchObject({ run_id: 'run-pl-03', workflow_id: 'user/docs-lint', autonomy: 'observe_only', status: 'running', lease_state: 'active', grant_generation: generation, lanes: [] });
+      expect(run.step_log.map((e: O) => [e['event_code'], e['at']])).toEqual([['run_started', at('15:35:20')], ...resumes.map((r) => ['run_resumed', at(r)])]);
+      expect(run.step_log.some((e: O) => e['event_code'] === 'run_paused'), 'an observe_only run is never paused by a restart').toBe(false);
+      const body = data(id, `query.approval.get:${card}`).kind_body;
+      expect(body.runs.map((r: O) => r['run_id'])).toEqual(['run-pl-01', 'run-pl-05']);
+      expect(body.held_apart.map((r: O) => r['run_id'])).toEqual(['run-pl-02', 'run-pl-04']);
+    });
+
+    it(`${id}: shown as the Wave 2 definition says, and the other four runs and the card are the Wave 1 scenario's`, () => {
+      const definition = data(id, 'query.workflow.definition:user/docs-lint');
+      expect(definition).toMatchObject({ workflow_id: 'user/docs-lint', autonomy: 'observe_only', workflow_rev: 3 });
+      const run = data(id, 'query.workflow.run:run-pl-03');
+      expect([run.spec_digest, run.workflow_plan_digest]).toEqual([definition.spec_digest, definition.workflow_plan_digest]);
+      const list = data(id, 'query.workflows.list');
+      expect(list.workflows.map((w: O) => w['workflow_id'])).toEqual(['builtin/prd-delivery-pipeline', 'user/docs-lint']);
+      expect(list.runs.map((r: O) => [r['run_id'], r['autonomy'], r['status']]).at(-1)).toEqual(['run-pl-03', 'observe_only', 'running']);
+      expect(list.runs.filter((r: O) => r['run_id'] !== 'run-pl-03')).toEqual(data(base, 'query.workflows.list').runs);
+      for (const name of ['run-pl-01', 'run-pl-05', 'run-pl-02', 'run-pl-04']) expect(data(id, `query.workflow.run:${name}`), name).toEqual(data(base, `query.workflow.run:${name}`));
+      expect(data(id, `query.approval.get:${card}`)).toEqual(data(base, `query.approval.get:${card}`));
+      expect(data(id, 'query.run.surfaces:run-pl-03:1').surface).toMatchObject({ kind: 'status_card', status: 'running' });
+      expect(get(id, 'query.workflow.run:run-pl-03')['snapshot_seq']).toBe(byId.get(id)!.seq);
+    });
+  }
+
+  it('is allocated generation 6 in the restart world and 9 after the second restart, on the log those scenarios are checked against', () => {
+    const log = readFixture('crew/generation-log.json') as O;
+    expect((log['allocations'] as O[]).filter((a) => a['run_id'] === 'run-pl-03').map((a) => [a['n'], a['branch'], a['kind'], a['generation']])).toEqual([[5, 'restart', 'first_lease', 5], [6, 'restart', 'auto_resume', 6], [9, 'restart-twice', 'auto_resume', 9]]);
+    const branch = (id: string): string => (log['branches'] as O[]).find((b) => (b['scenarios'] as string[]).includes(id))!['id'];
+    expect([branch('pl-restart-observe-only'), branch('pl-restart-twice-observe-only')]).toEqual(['restart', 'restart-twice']);
   });
 });
 

@@ -5,13 +5,13 @@
 // A frame that follows the design where the schema cannot hold it is listed in schema-gaps.json with the patch that makes it
 // valid. The spec proves each use is still needed (the frame is invalid without it, op by op) and sufficient (valid with it), that a
 // set only adds a member and a relabel is declared by its gap, and that a gap outlives no schema fix (a gapped frame that turns valid
-// fails). It does NOT prove that a patch hides nothing else: a gap does not yet declare the paths it owns, so a second defect inside a
-// member the patch deletes or replaces (text_template, the relabelled escalation fields) is not seen until the schema holds
-// that member. Declaring each gap's owned paths, and checking that errors outside them are absent, is the next hardening step.
+// fails). Each gap also declares the operations and paths it may touch (`touches`, with the rewrites of a `map` and the length of a
+// `truncate`), and applyPatch refuses any step outside that declaration, so a second defect cannot hide inside a `relabel`, `delete`
+// or `map`; the spec proves every use stays inside its gap's declaration and every declaration is used.
 import { readdirSync, readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
-import { applyPatch, type PatchOp } from './patch';
+import { applyPatch, checkDeclared, type PatchOp, type Touch } from './patch';
 import { listJsonFiles, loadScenarios, pointer, readFixture } from './load';
 
 type O = { [key: string]: any };
@@ -58,7 +58,13 @@ const refForResponse = (op: string, frame: O): string => (frame['ok'] === false 
 const gaps = readFixture('schema-gaps.json') as O;
 const uses: O[] = gaps['uses'];
 const usesOf = (file: string, frame: string): O[] => uses.filter((u) => u['file'] === file && u['frame'] === frame);
-const patched = (frame: unknown, list: O[]): unknown => applyPatch(frame as never, list.flatMap((u) => u['patch'] as PatchOp[])).value;
+const touchesOf = (gap: string): Touch[] => (gaps['gaps'] as O[]).find((g) => g['id'] === gap)!['touches'] as Touch[];
+/** Whether a declared touch covers a step (same op, a declared path, a declared rewrite or length). */
+const declares = (touch: Touch, step: PatchOp): boolean => {
+  try { checkDeclared([step], [touch]); return true; } catch { return false; }
+};
+/** The uses applied in order, each inside the declaration of its own gap. */
+const patched = (frame: unknown, list: O[]): unknown => list.reduce<unknown>((value, u) => applyPatch(value as never, u['patch'] as PatchOp[], touchesOf(u['gap'])).value, frame);
 
 interface Item { id: string; file: string; ref: string; frame: any; ref_in_file: string; op: string; kind: 'response' | 'request' | 'event' }
 const items: Item[] = [];
@@ -142,13 +148,90 @@ describe('every frame validates against the schema its op dispatches to', () => 
       const others = usesOf(u['file'], u['frame']).filter((x) => x !== u).flatMap((x) => x['patch'] as PatchOp[]);
       ops.forEach((op, i) => {
         const rest = [...others, ...ops.filter((_, j) => j !== i)];
-        expect(valid(refOf(it), applyPatch(it.frame as never, rest).value), `${u['gap']} on ${u['file']} ${u['frame']}: op ${i} (${op.op} ${op.path}) is not needed`).toBe(false);
+        const declared = usesOf(u['file'], u['frame']).flatMap((x) => touchesOf(x['gap']));
+        expect(valid(refOf(it), applyPatch(it.frame as never, rest, declared).value), `${u['gap']} on ${u['file']} ${u['frame']}: op ${i} (${op.op} ${op.path}) is not needed`).toBe(false);
         if (op.op === 'relabel') {
           const info = (gaps['gaps'] as O[]).find((g) => g['id'] === u['gap'])!;
           expect(info['schema'], `${u['gap']} relabels ${op.path}, so its entry must declare relabels`).toMatch(/relabels/);
         }
       });
     }
+  });
+
+  it('declares what every gap may touch, and every use stays inside its gap declaration', () => {
+    for (const g of gaps['gaps'] as O[]) {
+      expect(Array.isArray(g['touches']) && g['touches'].length > 0, `${g['id']} declares no touches`).toBe(true);
+      for (const u of uses.filter((x) => x['gap'] === g['id'])) {
+        expect(() => checkDeclared(u['patch'] as PatchOp[], g['touches']), `${g['id']} on ${u['file']} ${u['frame']}`).not.toThrow();
+      }
+    }
+  });
+
+  it('leaves no declared touch unused: each declared op and path, and each declared map rewrite, is used by some use of its gap', () => {
+    for (const g of gaps['gaps'] as O[]) {
+      const steps = uses.filter((u) => u['gap'] === g['id']).flatMap((u) => u['patch'] as PatchOp[]);
+      for (const touch of g['touches'] as Touch[]) {
+        const covering = steps.filter((step) => declares(touch, step));
+        expect(covering.length, `${g['id']} declares ${touch.op} ${touch.path} and no use needs it`).toBeGreaterThan(0);
+        if (touch.op === 'set' || touch.op === 'default') {
+          for (const value of touch.values) {
+            expect(covering.some((step) => declares({ ...touch, values: [value] }, step)), `${g['id']} declares ${touch.op} ${touch.path} = ${JSON.stringify(value)} and no use needs it`).toBe(true);
+          }
+        }
+        if (touch.op === 'map') {
+          for (const [from, to] of Object.entries(touch.table)) {
+            expect(covering.some((step) => step.op === 'map' && step.table[from] === to), `${g['id']} declares map ${from} -> ${to} at ${touch.path} and no use needs it`).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('refuses a second defect hidden in a use: an undeclared relabel, delete, map value or path added to any real use throws', () => {
+    for (const g of gaps['gaps'] as O[]) {
+      const real = uses.find((u) => u['gap'] === g['id'])!['patch'] as PatchOp[];
+      const extras: PatchOp[] = [
+        { op: 'relabel', path: '/data/hidden', value: 1 }, { op: 'delete', path: '/data/hidden' }, { op: 'set', path: '/data/hidden', value: 1 },
+        { op: 'map', path: '/data/hidden', table: { x: 'y' } }, { op: 'truncate', path: '/data/hidden', max: 0 }, { op: 'default', path: '/data/hidden', value: 1 }
+      ];
+      for (const extra of extras) expect(() => applyPatch({}, [...real, extra], g['touches']), `${g['id']} + ${extra.op}`).toThrow('is not declared by its gap');
+    }
+  });
+
+  it('refuses a use whose frame hides a second defect in what a relabel overwrites, a delete drops or a truncate cuts off (P3-1)', () => {
+    const hit: { [op: string]: number } = { relabel: 0, delete: 0, truncate: 0 };
+    for (const u of uses) {
+      const it = items.find((i) => i.file === u['file'] && i.ref_in_file === u['frame'])!;
+      for (const step of u['patch'] as PatchOp[]) {
+        if (step.op !== 'relabel' && step.op !== 'delete' && step.op !== 'truncate') continue;
+        const frame = structuredClone(it.frame) as O;
+        let parent: O = frame;
+        const tokens = step.path.split('/').slice(1);
+        for (const token of tokens.slice(0, -1)) parent = parent[token];
+        const key = tokens.at(-1)!;
+        if (!Object.hasOwn(parent, key)) continue; // the member is not there in this frame
+        if (step.op === 'truncate') parent[key].push({ hidden: 'a second defect' });
+        else parent[key] = step.op === 'relabel' ? 42 : { hidden: 'a second defect' };
+        expect(() => applyPatch(frame as never, u['patch'] as PatchOp[], touchesOf(u['gap'])), `${u['gap']} on ${u['file']} ${u['frame']}: ${step.op} ${step.path}`).toThrow('which its gap does not declare');
+        hit[step.op]! += 1;
+      }
+    }
+    expect(hit['relabel']).toBeGreaterThanOrEqual(4);
+    expect(hit['delete']).toBeGreaterThanOrEqual(2);
+    expect(hit['truncate']).toBeGreaterThanOrEqual(1);
+  });
+
+  it('refuses a use whose set writes a value its gap does not declare (Note 2)', () => {
+    let n = 0;
+    for (const u of uses) {
+      for (const [i, step] of (u['patch'] as PatchOp[]).entries()) {
+        if (step.op !== 'set') continue;
+        const patch = (u['patch'] as PatchOp[]).map((s, j) => (j === i ? { ...step, value: 'a second defect' } : s));
+        expect(() => applyPatch({}, patch, touchesOf(u['gap'])), `${u['gap']} on ${u['file']} ${u['frame']}: set ${step.path}`).toThrow('writes "a second defect", which its gap does not declare');
+        n += 1;
+      }
+    }
+    expect(n).toBeGreaterThan(10);
   });
 
   it('describes every gap that is used, and uses every gap that is described', () => {

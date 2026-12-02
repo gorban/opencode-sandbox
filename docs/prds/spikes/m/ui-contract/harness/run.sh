@@ -140,9 +140,13 @@ stage_out() {
 }
 
 # Copy a writer's checked outputs back into the checkout (see copy_back.py).
-# It runs from inside the output directory and derives its target itself.
+# It runs from inside the output directory and derives its target itself. copy_back.py refuses unless its
+# inherited fd 9 is the stage's .lock (same device and inode), which proves the caller is the run that holds it,
+# not just that some run does. fd 9 has been that lock since the stage was created, and the subshell below passes it
+# on; the check here refuses first if anything has since replaced fd 9 or the lock file.
 copy_back() {
   local mode=$1
+  [[ /proc/self/fd/9 -ef "$stage/.lock" ]] || { echo "run.sh: fd 9 is not this stage's lock; refusing to copy back" >&2; exit 2; }
   (cd "$stage/out" && umask 022 && python3 -I -B "$here/copy_back.py" "$mode")
 }
 
