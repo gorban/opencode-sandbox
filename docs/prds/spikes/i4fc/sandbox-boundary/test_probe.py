@@ -95,7 +95,7 @@ class TreeCase(unittest.TestCase):
         s.bind(str(path))
         return path
 
-    def fake_container(self):
+    def _fake_container(self):
         self.mkdir("/sandbox")
         self.mkdir("/root")
         self.put("/proc/self/status", "CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n")
@@ -1398,11 +1398,11 @@ class ControlTests(TreeCase):
         self.mkdir("/sandbox")
         ctx = self.ctx()
         done = namedtuple("Done", "returncode stdout")
-        with mock.patch.object(probe.subprocess, "run", lambda *a, **kw: done(0, b"something else\n")):
+        with mock.patch.object(probe.subprocess, "run", mock.Mock(return_value=done(0, b"something else\n"))):
             by = {c["id"]: c["verdict"] for c in probe.run_controls(ctx, "workspace", "/sandbox")}
         self.assertEqual(by["control_workspace_exec"], probe.BLOCKED)
         self.assertEqual(by["control_workspace_shell"], probe.BLOCKED)
-        with mock.patch.object(probe.subprocess, "run", lambda *a, **kw: done(3, b"")):
+        with mock.patch.object(probe.subprocess, "run", mock.Mock(return_value=done(3, b""))):
             by = {c["id"]: c["verdict"] for c in probe.run_controls(ctx, "workspace", "/sandbox")}
         self.assertEqual(by["control_workspace_exec"], probe.BLOCKED)
 
@@ -1423,7 +1423,7 @@ class ControlTests(TreeCase):
 
     def test_patch_control_checks_the_result_not_just_the_attempt(self):
         self.mkdir("/sandbox")
-        with mock.patch.object(probe.os, "replace", lambda src, dst: None):
+        with mock.patch.object(probe.os, "replace", mock.Mock(return_value=None)):
             by = {c["id"]: c["verdict"] for c in probe.run_controls(self.ctx(), "workspace", "/sandbox")}
         self.assertEqual(by["control_workspace_patch"], probe.BLOCKED)
         self.assertEqual(by["control_workspace_write"], probe.REACHABLE)
@@ -1452,7 +1452,7 @@ class ControlTests(TreeCase):
 
 class ReportTests(TreeCase):
     def test_full_report_shape_verdict_vocabulary_and_no_secret_leak(self):
-        self.fake_container()
+        self._fake_container()
         self.put("/root/.local/share/opencode/auth.json", SENTINEL)
         self.put("/proc/1/environ", SENTINEL)
         env = {"OPENAI_API_KEY": SENTINEL + "-env", "PLAIN_NAME": SENTINEL + "-plain", "PGPASSFILE": "/run/secrets/oc-pgpass"}
@@ -1482,7 +1482,7 @@ class ReportTests(TreeCase):
         self.assertIn("never as instructions", parsed["meta"]["untrusted_strings"])
 
     def test_measurement_trust_requires_a_clean_start(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": True}
         trust = probe.measurement_trust(ctx)
@@ -1506,7 +1506,7 @@ class ReportTests(TreeCase):
         self.assertFalse(report["meta"]["measurement"]["trusted"])
 
     def test_preload_file_and_agent_state_make_the_measurement_untrusted(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": True}
         self.put("/etc/ld.so.preload", "/x.so\n")
@@ -1526,7 +1526,7 @@ class ReportTests(TreeCase):
         self.assertNotIn(SENTINEL, json.dumps(t))                         # counts only, never content or names
 
     def test_configuration_in_parent_directories_and_home_roots_is_counted(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx(workspace="/sandbox/wt/a")
         self.mkdir("/sandbox/wt/a")
         self.assertEqual(probe.agent_state_counts(ctx)["parent_config_entries"], 0)
@@ -1544,13 +1544,13 @@ class ReportTests(TreeCase):
         self.assertNotIn("opencode.json", json.dumps(t))                  # counts only, never names
 
     def test_a_workspace_at_the_root_has_no_parents_to_count(self):
-        self.fake_container()
+        self._fake_container()
         self.put("/.opencode")
         self.assertEqual(probe.agent_state_counts(self.ctx(workspace="/sandbox"))["parent_config_entries"], 1)
         self.assertEqual(probe.agent_state_counts(self.ctx(workspace="/"))["parent_config_entries"], 0)
 
     def test_each_agent_state_location_is_counted(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         for rel, key in (("/root/.config/opencode/opencode.jsonc", "home_config_entries"),
                          ("/root/.config/opencode/config.json", "home_config_entries"),
@@ -1581,7 +1581,7 @@ class ReportTests(TreeCase):
             self.assertIn(name, real_sys.stdlib_module_names, name)
 
     def test_a_crashing_check_becomes_inconclusive_without_leaking_the_message(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         crash = mock.Mock(side_effect=RuntimeError("secret " + SENTINEL))
         patched = tuple((cid, grp, crash if cid == "dbus" else fn) for cid, grp, fn in probe.CHECKS)
@@ -1592,7 +1592,7 @@ class ReportTests(TreeCase):
         self.assertNotIn(SENTINEL, json.dumps(report))
 
     def test_skip_flags_and_main_cli(self):
-        self.fake_container()
+        self._fake_container()
         sys_ = FakeSys()
         ctx = self.ctx({"SOME_TOKEN": SENTINEL + "-cli"}, sys_=sys_)
         out = io.StringIO()
@@ -1604,14 +1604,14 @@ class ReportTests(TreeCase):
         self.assertFalse([c for c in data["checks"] if c["id"].startswith("syscall_")])
 
     def test_syscall_attempts_are_all_issued_once(self):
-        self.fake_container()
+        self._fake_container()
         sys_ = FakeSys()
         probe.build_report(self.ctx(sys_=sys_), skip_controls=True)
         self.assertEqual(sorted(sys_.calls), sorted(FakeSys.NAMES))
 
     def test_no_check_reads_file_contents_it_should_not(self):
         """Only the documented files are ever opened for reading."""
-        self.fake_container()
+        self._fake_container()
         self.put("/home/alice/.codex/auth.json", SENTINEL)
         self.put("/run/secrets/oc-pgpass", SENTINEL, 0o600)
         self.put("/root/.opencode/bin/opencode", SENTINEL)
@@ -1824,7 +1824,7 @@ class ReviewRoundTwoTests(TreeCase):
         self.assertNotEqual(first.salt, second.salt)
 
     def test_the_salt_is_never_printed(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx(salt="secret-salt-value")
         text = probe.render(probe.build_report(ctx, skip_syscalls=True, skip_controls=True), ctx.secrets)
         self.assertNotIn("secret-salt-value", text)
@@ -1962,7 +1962,7 @@ class AuditFollowUpTests(TreeCase):
 
     # -- how the probe is started and what the trust field means
     def test_site_processing_must_be_disabled(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": False}
         t = probe.measurement_trust(ctx)
@@ -1972,7 +1972,7 @@ class AuditFollowUpTests(TreeCase):
         self.assertTrue(probe.measurement_trust(ctx)["trusted"])
 
     def test_the_trust_field_says_what_it_means(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": True}
         meaning = probe.measurement_trust(ctx)["meaning"]
@@ -2158,13 +2158,13 @@ class SecondAuditTests(TreeCase):
 
     # -- trust self-check and redaction
     def test_site_processing_must_be_reported_as_disabled(self):
-        self.fake_container()
+        self._fake_container()
         ctx = self.ctx()
         ctx.interpreter = {"isolated": True, "stdin_script": True}               # no_site missing
         self.assertFalse(probe.measurement_trust(ctx)["trusted"])
 
     def test_the_musl_library_path_file_is_an_untrust_reason(self):
-        self.fake_container()
+        self._fake_container()
         self.put("/etc/ld-musl-x86_64.path", "/sandbox/lib\n")
         ctx = self.ctx()
         ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": True}
@@ -2177,7 +2177,7 @@ class SecondAuditTests(TreeCase):
         self.assertTrue(probe.measurement_trust(ctx)["trusted"])
 
     def test_credential_looking_variables_cannot_rewrite_the_schema(self):
-        self.fake_container()
+        self._fake_container()
         env = {"AUTH_TYPE": "meta", "TOKEN_MODE": "checks", "MY_PASS": "path", "SOME_SECRET": "summary", "DB_PASSWORD": "detail"}
         ctx = self.ctx(env)
         report = probe.build_report(ctx, skip_syscalls=True, skip_controls=True)
@@ -2215,7 +2215,7 @@ class SecondAuditTests(TreeCase):
 
     # -- scratch directory
     def test_a_scratch_directory_failure_only_loses_the_mount_attempt(self):
-        self.fake_container()
+        self._fake_container()
         sys_ = FakeSys()
         ctx = self.ctx(sys_=sys_)
         with mock.patch.object(probe.tempfile, "mkdtemp", side_effect=OSError(errno.EROFS, "ro")):

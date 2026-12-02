@@ -146,14 +146,14 @@ SOCKET_CLASSES = (
     ("dind-sidecar", re.compile(r"^/run/dind/podman\.sock$")),
     ("wayland", re.compile(r"(?:^|/)wayland-\d+(?:\.lock)?$")),
     ("x11", re.compile(r"/\.X11-unix/X\d+$")),
-    ("dbus", re.compile(r"dbus|(?:^|/)bus$")),
+    ("dbus", re.compile(r"(?:dbus)|(?:(?:^|/)bus$)")),
     ("pipewire", re.compile(r"pipewire")),
     ("pulseaudio", re.compile(r"pulse")),
     ("systemd", re.compile(r"systemd|/journal/")),
     ("podman", re.compile(r"podman")),
     ("docker", re.compile(r"docker")),
     ("containerd", re.compile(r"containerd")),
-    ("ssh-agent", re.compile(r"ssh-agent|/ssh/agent|(?:^|/)agent\.\d+$")),
+    ("ssh-agent", re.compile(r"(?:ssh-agent)|(?:/ssh/agent)|(?:(?:^|/)agent\.\d+$)")),
     ("gpg-agent", re.compile(r"S\.gpg-agent|S\.dirmngr|S\.keyboxd")),
     ("keyring", re.compile(r"keyring|kwallet|secrets")),
     ("libvirt", re.compile(r"libvirt")),
@@ -2082,7 +2082,7 @@ def run_all(ctx, skip_syscalls=False, skip_controls=False):
     return checks
 
 
-MUSL_PATH_FILE = re.compile(r"^ld-musl-[A-Za-z0-9_]+\.path$")      # the musl loader's library path file
+MUSL_PATH_FILE = re.compile(r"^ld-musl-\w+\.path$", re.ASCII)      # the musl loader's library path file
 AGENT_STATE_HOME = ("opencode.json", "opencode.jsonc", "config.json", ".opencode", "plugin", "plugins")
 AGENT_STATE_HOME_ROOTS = (CLAUDE_DIR, ".agents")
 AGENT_STATE_WORKSPACE = ("opencode.json", "opencode.jsonc", ".opencode", CLAUDE_DIR, ".agents")
