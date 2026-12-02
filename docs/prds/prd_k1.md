@@ -538,8 +538,19 @@ are implemented, with their tests, on `sonar-ci-coverage`.
         body built from two fixed frames.
       - `claude.seed` reads its size bound from a new `OPENCODE_SIZE_LIMIT` constant, so a test
         can lower it.
-    - [ ] `tools` [80%] and `oc_openai` [74%], which need the most new tests:
-      `oc_openai/managed/*` is at 17–47%.
+    - [x] `tools` [80%] (`sonar-coverage-tools`). The CI and Sonar tooling in `tools/ci` is now
+      measured like any package, by its seven suites.
+      - Most paths drive Git, Podman, Sonar, GitHub or signals, so the new
+        `tests/test_ci_module_edges.py` and edge classes in `test_sonar_ci.py` and
+        `test_ci_toolchain.py` run them in process against fakes. Nothing reaches a real
+        engine, network or terminal.
+      - The script entry points run through `runpy`. The attended publisher's handler is reached
+        through a `sys.flags` whose `isolated` raises, so `main()` never clears the test
+        process's environment.
+      - Two checks no input could reach are restructured, each with its proof in the commit:
+        the supervisor's `drained` guard in `execute`, and the publisher's parent walk in
+        `trusted_directory`.
+    - [ ] `oc_openai` [74%], which needs the most new tests: `oc_openai/managed/*` is at 17–47%.
     - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
       in-process tests first.
     - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).

@@ -114,6 +114,15 @@ PACKAGES = {
         'test_orchestrator_module_edges.py',
         'test_orchestrator_text.py',
     ),
+    'tools': (
+        'test_ci_module_edges.py',
+        'test_ci.py',
+        'test_ci_supervisor.py',
+        'test_ci_toolchain.py',
+        'test_sonar_ci.py',
+        'test_sonar_publisher.py',
+        'test_supply_chain_pins.py',
+    ),
 }
 # The inventory reads only regular files, never through a link, within fixed bounds. The consumer's
 # checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.
