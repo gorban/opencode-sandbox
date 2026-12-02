@@ -30,10 +30,16 @@ export type Touch =
 
 type Declared<Op extends Touch['op']> = Touch & { op: Op };
 
+/** Code-unit order, as `Array#sort` uses without a comparator: never locale-dependent, so canonical JSON stays byte for byte. Exported for the spec. */
+export function byCodeUnit(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
 /** Equal JSON values, whatever the order of the keys of an object. */
 const sorted = (value: Json): Json => {
   if (Array.isArray(value)) return value.map(sorted);
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted((value as { [key: string]: Json })[key]!)]));
+  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort(byCodeUnit).map((key) => [key, sorted((value as { [key: string]: Json })[key]!)]));
   return value;
 };
 const sameJson = (a: Json, b: Json): boolean => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));

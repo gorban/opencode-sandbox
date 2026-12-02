@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ARMING_DWELL_MS, Arming, type BoundView, type ClickEvent, type Decision, type InitiatingEvent, type KeyDownEvent, type KeyUpEvent } from './arming';
+import { ARMING_DWELL_MS, Arming, notAbove, notAtMost, type BoundView, type ClickEvent, type Decision, type InitiatingEvent, type KeyDownEvent, type KeyUpEvent } from './arming';
 
 /** A controlled clock and one card. Every time here is in milliseconds of the same time base as `event.timeStamp`. */
 function card(visible = true) {
@@ -46,6 +46,18 @@ const press = (a: ReturnType<typeof armed>, down = a.down) => {
 describe('the constant', () => {
   it('is 750 ms, the only home of the dwell', () => {
     expect(ARMING_DWELL_MS).toBe(750);
+  });
+});
+
+describe('the NaN-safe comparisons', () => {
+  const values = [Number.NaN, Number.NEGATIVE_INFINITY, -1, 0, 1, Number.POSITIVE_INFINITY];
+
+  it('notAtMost(a, b) is true exactly when a <= b does not hold, so NaN on either side is true', () => {
+    for (const a of values) for (const b of values) expect(notAtMost(a, b), `${a} ${b}`).toBe((a <= b) === false);
+  });
+
+  it('notAbove(a, b) is true exactly when a > b does not hold, so NaN on either side is true', () => {
+    for (const a of values) for (const b of values) expect(notAbove(a, b), `${a} ${b}`).toBe((a > b) === false);
   });
 });
 
@@ -307,6 +319,18 @@ describe('the dwell', () => {
       expect(g.arming.activate(click(g.at(), 1))).toEqual({ allow: true });
     });
 
+    it('a click judged while the arming is undated is refused for the dwell, whatever the press that began it', () => {
+      const g = glitchy(Number.NaN);
+      g.arming.publish(tierA(), true);
+      g.advance(ARMING_DWELL_MS + 10);
+      g.arming.pointerdown(pointer(g.at())); // armed: a press that began while armed
+      g.arming.setVisible(false);
+      g.glitchOnCall(1);
+      g.arming.setVisible(true); // undated: the bad reading is mark's
+      g.glitchOnCall(1); // the click: the timestamp check reads the clock (call 0), judge folds it (call 1) on a bad reading
+      expect(refused(g.arming.activate(click(g.at(), 1)))).toBe('dwell');
+    });
+
     it('a card left undated by a bad reading is dated by the next good one, whichever call reads it', () => {
       const g = glitchy(Number.NaN);
       g.arming.publish(tierA(), true);
@@ -348,6 +372,12 @@ describe('the dwell', () => {
     arming.setVisible(true);
     t += ARMING_DWELL_MS;
     expect(arming.state().armed).toBe(true);
+    const shown = new Arming(() => t, true);
+    shown.publish(tierA(), true);
+    // @ts-expect-error not a boolean: hidden, as in the constructor
+    shown.setVisible('yes');
+    t += 10 * ARMING_DWELL_MS;
+    expect(shown.state()).toMatchObject({ armed: false, dwell_ms: 0 });
     for (const truthy of ['yes', 1, {}, []]) {
       // @ts-expect-error not a boolean: hidden as well, whatever its truthiness
       const odd = new Arming(() => t, truthy);
@@ -1160,6 +1190,80 @@ describe('keys named by key when code names nothing (S-P3-2)', () => {
       a.arming.keyup(up('', true, { key: 'constructor' }));
       a.arming.keydown(key(a.at(), { code: 'Enter', key: 'Enter', repeat: false }));
       expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat'); // Enter is still held
+    });
+  });
+
+  describe('a key that names nothing is tracked as a press of its own (N3)', () => {
+    for (const [code, name] of [['', 'Unidentified'], ['Unidentified', 'Unidentified'], ['', '']] as [string, string][]) {
+      const nothing = { code, key: name };
+      const label = `code ${JSON.stringify(code)} and key ${JSON.stringify(name)}`;
+
+      it(`${label}: held across a change and auto-repeating, its clicks never take the assistive-technology path`, () => {
+        const c = card();
+        c.arming.publish(tierA(1), true);
+        c.advance(ARMING_DWELL_MS + 10);
+        c.arming.keydown(key(c.at(), nothing));
+        expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true }); // its first click, at revision 1
+        c.advance(5);
+        c.arming.publish(tierA(2), true);
+        for (let i = 0; i < 3; i += 1) {
+          c.advance(ARMING_DWELL_MS);
+          c.arming.keydown(key(c.at(), { ...nothing, repeat: false }));
+          expect(refused(c.arming.activate(click(c.at(), 0))), `repeat ${i}`).toBe('initiator_repeat');
+        }
+      });
+
+      it(`${label}: a press held from before the change refuses an assistive-technology click while it is held, and ends with a keyup that names nothing`, () => {
+        const c = card();
+        c.arming.publish(tierA(1), true);
+        c.advance(ARMING_DWELL_MS + 10);
+        c.arming.keydown(key(c.at(), nothing));
+        c.advance(5);
+        c.arming.publish(tierA(2), true);
+        c.advance(ARMING_DWELL_MS);
+        expect(refused(c.arming.activate(click(c.at(), 0)))).toBe('initiator_before_change'); // judged against the held press
+        c.arming.keyup(up(code, true, { key: name }));
+        expect(c.arming.activate(click(c.at(), 0))).toEqual({ allow: true }); // spent and ended: an assistive-technology click
+      });
+
+      it(`${label}: a keyup that names nothing ends it, and a fresh press after the dwell is allowed`, () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, nothing));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.arming.keyup(up(code, true, { key: name }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), nothing));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      });
+
+      it(`${label}: blur ends it, and its next keydown is a repeat until a keyup naming nothing is seen`, () => {
+        const a = armed();
+        a.arming.keydown(key(a.down, nothing));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+        a.arming.blur(); // the clicked press is dropped, and the key is remembered as down
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true }); // nothing held: an assistive-technology click
+        a.advance(1);
+        a.arming.keydown(key(a.at(), { ...nothing, repeat: false }));
+        expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat');
+        a.arming.keyup(up(code, true, { key: name }));
+        a.advance(1);
+        a.arming.keydown(key(a.at(), nothing));
+        expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      });
+    }
+
+    it('is not ended by a named keyup, and an untrusted nameless keydown is ignored', () => {
+      const a = armed();
+      a.arming.keydown(key(a.down, { code: '', key: 'Unidentified' }));
+      expect(a.arming.activate(click(a.at(), 0))).toEqual({ allow: true });
+      a.arming.keyup(up('KeyQ', true, { key: 'q' }));
+      a.arming.keyup(up('Enter', true, { key: 'Enter' }));
+      a.advance(1);
+      a.arming.keydown(key(a.at(), { code: '', key: 'Unidentified', repeat: false }));
+      expect(refused(a.arming.activate(click(a.at(), 0)))).toBe('initiator_repeat'); // still held
+      const b = armed();
+      b.arming.keydown(key(b.down, { code: '', key: 'Unidentified', isTrusted: false }));
+      expect(b.arming.activate(click(b.at(), 0))).toEqual({ allow: true }); // no press: an assistive-technology click
     });
   });
 

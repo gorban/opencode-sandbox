@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyPatch, checkDeclared, type PatchOp, type Touch } from './patch';
+import { applyPatch, byCodeUnit, checkDeclared, type PatchOp, type Touch } from './patch';
 
 const doc = { a: { list: [{ k: 'x', n: [1, 2, 3] }, { k: 'y', n: [4] }], 'b/c': 1 }, s: 'old' };
 
@@ -236,5 +236,22 @@ describe('a gap declaration (the paths and operations a patch may touch)', () =>
     const two: Touch[] = [{ op: 'map', path: '/a/*/kind', table: { terminal: 'plain' } }, { op: 'map', path: '/a/*/kind', table: { other: 'x' } }, { op: 'truncate', path: '/a', max: 1, dropped: [] }, { op: 'truncate', path: '/a', max: 2, dropped: [] }];
     expect(() => checkDeclared([{ op: 'map', path: '/a/*/kind', table: { terminal: 'plain', other: 'x' } }], two)).not.toThrow();
     expect(() => checkDeclared([{ op: 'truncate', path: '/a', max: 2 }], two)).not.toThrow();
+  });
+});
+
+describe('byCodeUnit (the order of the keys in a canonical comparison)', () => {
+  it('orders by UTF-16 code unit, never by locale, and is zero only for equal strings', () => {
+    expect(byCodeUnit('a', 'b')).toBe(-1);
+    expect(byCodeUnit('b', 'a')).toBe(1);
+    expect(byCodeUnit('a', 'a')).toBe(0);
+    expect(['b', 'B', 'a', 'A', '\u00e4', 'z', '10', '9'].sort(byCodeUnit)).toEqual(['10', '9', 'A', 'B', 'a', 'b', 'z', '\u00e4']); // not localeCompare's order
+    expect(['\ud83d\ude00', '\uffff'].sort(byCodeUnit)).toEqual(['\ud83d\ude00', '\uffff']); // by code unit, as Array#sort does: a surrogate sorts before U+FFFF
+  });
+
+  it('keeps the comparison of objects independent of the order of their keys', () => {
+    const a = { z: 1, a: { y: 2, b: 3 }, \u00e4: [{ q: 1, p: 2 }] };
+    const b = { \u00e4: [{ p: 2, q: 1 }], a: { b: 3, y: 2 }, z: 1 };
+    const touches: Touch[] = [{ op: 'delete', path: '/x', from: [a] }];
+    expect(applyPatch({ x: b }, [{ op: 'delete', path: '/x' }], touches).value).toEqual({});
   });
 });

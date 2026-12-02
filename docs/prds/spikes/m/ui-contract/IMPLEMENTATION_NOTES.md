@@ -260,7 +260,7 @@ complete until the semantic layer enforces the rules listed under host question 
   and the operator starts a new press; an assistive-technology click needs its own timestamp at or after arming. A
   press that began while armed survives a disarm and a fresh read of the same value. Known residual of
   the assistive-technology path, by the spec: repeating `detail 0` clicks with no key event at all are allowed
-  from arming. Keys are tracked by `code`, or by `key` where `code` is empty or `Unidentified`. Second accepted
+  from arming. Keys are tracked by `code`, or by `key` where `code` is empty or `Unidentified`. A trusted keydown that names nothing (no `code`, and a `key` that is empty or `Unidentified`) is tracked as one nameless press, judged like an Enter: while it is held an AT click is judged against it, and a repeat of it is refused. A `keyup` with no `code`, and blur, end it; a device that pairs nameless keydowns with named keyups strands it until a blur or a nameless `keyup`, and clicks meanwhile are refused (fail closed). Second accepted
   residual: a `keyup` with an empty or `Unidentified` `code` and `key: 'Enter'` (or `' '`) ends a physical Enter (or
   Space) press, because such a keyup can only be matched by its `key`. It matters only when all three hold: a second
   device sends the code-less keyup, Enter is held across a change, and the platform sets no `repeat` on

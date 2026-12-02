@@ -44,7 +44,12 @@
 // must be at or after the moment the view became armed. A press that began while armed stays valid across a
 // disarm and a fresh read of the same value (restore without a new activation).
 // Keys are known by `code`, and by `key` where `code` is empty or `Unidentified`; `key` `Enter` or ` ` marks an
-// activation key whatever its `code`. A `keyup` ends its own `code`, and the presses tracked by `key` (their
+// activation key whatever its `code`. A trusted `keydown` that names nothing (no `code`, and a `key` that is empty or
+// `Unidentified`) could be any key, so it is tracked as one nameless press, judged like an Enter that clicks on `keydown`:
+// while it is held an assistive-technology click is judged against it and cannot take the AT path, and a repeat of it is
+// refused. A `keyup` with no `code`, and blur, end it; a named `keyup` does not, because it names some other key. A
+// device that pairs nameless keydowns with named keyups strands the press until a blur or a nameless `keyup`, and
+// clicks in the meantime are refused (fail closed). A `keyup` ends its own `code`, and the presses tracked by `key` (their
 // `keydown` had no `code`) that its `key` stands for; it never ends a different named key, so a NumpadEnter tap or a
 // remapped key does not release a held Enter. A `keyup` with no `code` can only be matched by its `key` and ends
 // every press that `key` stands for; that is how a mismatch recovers, and the accepted residual is a second device
@@ -173,10 +178,24 @@ const unnamed = (code: string): boolean => code === '' || code === 'Unidentified
 /** The press ids that an activation `key` can stand for: ` ` is the `Space` press, `Enter` is `Enter` or `NumpadEnter`. */
 const KEY_IDS: ReadonlyMap<string, readonly string[]> = new Map([[' ', ['Space']], ['Enter', ['Enter', 'NumpadEnter']]]);
 /** What a press is tracked under: its `code`, or the press its `key` names (`Space`, `Enter`) when `code` names nothing. */
-const pressId = (event: { readonly code: string; readonly key: string }): string => (unnamed(event.code) ? KEY_IDS.get(event.key)![0]! : event.code);
-/** An activation key by `code`, or by `key` whatever its `code` says. */
-const isActivation = (event: { readonly code: string; readonly key: string }): boolean => ACTIVATION_CODES.has(event.code) || event.key === 'Enter' || event.key === ' ';
-const clicksOnKeydown = (event: { readonly code: string; readonly key: string }): boolean => CLICKS_ON_KEYDOWN.has(event.code) || event.key === 'Enter';
+const pressId = (event: { readonly code: string; readonly key: string }): string => (unnamed(event.code) ? (KEY_IDS.get(event.key)?.[0] ?? NAMELESS_ID) : event.code);
+/** A key that names nothing at all: no `code` and no `key`. It could be any key, so it is tracked as a press of its own. */
+const nameless = (event: { readonly code: string; readonly key: string }): boolean => unnamed(event.code) && (event.key === '' || event.key === 'Unidentified');
+/** The press id of a nameless key. */
+const NAMELESS_ID = '(nameless)';
+/** An activation key by `code`, or by `key` whatever its `code` says, or a key that names nothing (it might be one). */
+const isActivation = (event: { readonly code: string; readonly key: string }): boolean => ACTIVATION_CODES.has(event.code) || event.key === 'Enter' || event.key === ' ' || nameless(event);
+/** Enter clicks on `keydown`; a nameless key is assumed to, which is the stricter reading (it clicks again on every repeat). */
+const clicksOnKeydown = (event: { readonly code: string; readonly key: string }): boolean => CLICKS_ON_KEYDOWN.has(event.code) || event.key === 'Enter' || nameless(event);
+
+/**
+ * Comparisons that stay false-safe for NaN: `notAtMost(a, b)` is true unless `a <= b`, and `notAbove(a, b)` is true unless
+ * `a > b`, so a NaN on either side is always "not", where a plain `a > b` or `a <= b` would let it through. Written out
+ * so that the NaN case is explicit and cannot be lost by rewriting a negated comparison. Exported for the spec, which
+ * pins their truth table; they are not part of the module's interface.
+ */
+export const notAtMost = (a: number, b: number): boolean => Number.isNaN(a) || Number.isNaN(b) || a > b;
+export const notAbove = (a: number, b: number): boolean => Number.isNaN(a) || Number.isNaN(b) || a <= b;
 
 const sameDigests = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>): boolean => {
   const keys = Object.keys(a);
@@ -184,6 +203,11 @@ const sameDigests = (a: Readonly<Record<string, string>>, b: Readonly<Record<str
 };
 
 const sameView = (a: BoundView, b: BoundView): boolean => a.revision === b.revision && a.pin_state === b.pin_state && sameDigests(a.digests, b.digests);
+
+const publicationOf = (shown: BoundView | undefined, view: BoundView): Publication => {
+  if (shown === undefined) return 'first';
+  return sameView(shown, view) ? 'same' : 'changed';
+};
 
 /** The arming state of one bound view. One instance per open card; create a new one when the card closes. */
 export class Arming {
@@ -233,7 +257,7 @@ export class Arming {
       this.dwell = Math.min(ARMING_DWELL_MS, before + elapsed);
       if (before < ARMING_DWELL_MS && this.dwell >= ARMING_DWELL_MS) this.armedSince = this.since + (ARMING_DWELL_MS - before);
     }
-    if (!(at <= this.since)) this.since = at;
+    if (notAtMost(at, this.since)) this.since = at;
     this.mark(at); // a card left undated by a bad reading is dated by the next good one
     return true;
   }
@@ -266,7 +290,7 @@ export class Arming {
   /** Page Visibility or the card's IntersectionObserver: whether the open card is visible now. */
   setVisible(visible: boolean): void {
     this.transition();
-    this.visible = visible;
+    this.visible = visible === true; // as in the constructor: anything but `true` is hidden
     this.mark();
   }
 
@@ -286,7 +310,7 @@ export class Arming {
    */
   publish(view: BoundView, fresh: boolean): Publication {
     this.transition();
-    const kind: Publication = this.shown === undefined ? 'first' : sameView(this.shown, view) ? 'same' : 'changed';
+    const kind = publicationOf(this.shown, view);
     if (kind === 'same') {
       this.fresh ||= fresh;
     } else {
@@ -303,7 +327,7 @@ export class Arming {
 
   private initiatorOf(event: InitiatingEvent): Initiator {
     this.fold();
-    return { isTrusted: event.isTrusted, timeStamp: event.timeStamp, visible: this.visible, ahead: !(event.timeStamp <= this.now()), armed: this.armedSince !== Number.POSITIVE_INFINITY && event.timeStamp >= this.armedSince };
+    return { isTrusted: event.isTrusted, timeStamp: event.timeStamp, visible: this.visible, ahead: notAtMost(event.timeStamp, this.now()), armed: this.armedSince !== Number.POSITIVE_INFINITY && event.timeStamp >= this.armedSince };
   }
 
   /** A `keydown` on the control. Only a trusted activation key counts; a second `keydown` before its `keyup` is a repeat. */
@@ -333,11 +357,11 @@ export class Arming {
    * The press ids that a `keyup` ends. A keyup that names a key ends that key, and the presses tracked by `key`
    * (their `keydown` had no `code`) that its `key` stands for, so a mismatch recovers; it never ends a different
    * named key, so a NumpadEnter tap or a remapped key does not release a held Enter. A keyup that names no key can
-   * only be matched by its `key`, and ends every press that `key` stands for.
+   * only be matched by its `key`, and ends every press that `key` stands for and a nameless press.
    */
   private releasedBy(event: { readonly code: string; readonly key: string }): string[] {
     const stands = KEY_IDS.get(event.key) ?? [];
-    if (unnamed(event.code)) return [...stands];
+    if (unnamed(event.code)) return [...stands, NAMELESS_ID]; // a keyup that names no key may be the end of a nameless press
     return [event.code, ...stands.filter((id) => this.keys.get(id)?.byKey === true || this.blurred.get(id) === true)];
   }
 
@@ -362,7 +386,7 @@ export class Arming {
    */
   blur(): void {
     for (const [code, press] of this.keys) if (!press.released) this.blurred.set(code, press.byKey);
-    for (const code of [...this.keys.keys()]) this.release(code);
+    for (const code of this.keys.keys()) this.release(code); // release only deletes, which a Map iteration allows
     this.pointer = undefined;
   }
 
@@ -390,12 +414,12 @@ export class Arming {
   }
 
   private judge(click: ClickEvent): Decision {
-    if (!(click.timeStamp <= this.now())) return { allow: false, reason: 'bad_timestamp' };
+    if (notAtMost(click.timeStamp, this.now())) return { allow: false, reason: 'bad_timestamp' };
     if (this.shown === undefined) return { allow: false, reason: 'no_view' };
     const state = this.state();
     if (!state.fresh) return { allow: false, reason: 'disarmed' };
     if (!this.visible) return { allow: false, reason: 'hidden' };
-    if (!(state.remaining_ms <= 0)) return { allow: false, reason: 'dwell' };
+    if (!state.armed) return { allow: false, reason: 'dwell' }; // fresh and visible here, so: the dwell is not met, or no moment dates the arming
     const presses = this.pressesOf(click);
     if (presses.length === 0) return { allow: false, reason: 'no_initiator' };
     for (const press of presses) {
@@ -422,7 +446,7 @@ export class Arming {
     if (initiator.ahead) return 'bad_timestamp';
     if (!initiator.visible) return 'initiator_hidden';
     if (key !== undefined && (key.repeated || key.clicked)) return 'initiator_repeat';
-    if (!(initiator.timeStamp > this.changedAt)) return 'initiator_before_change';
+    if (notAbove(initiator.timeStamp, this.changedAt)) return 'initiator_before_change';
     if (!initiator.armed) return 'initiator_before_arming';
     return undefined;
   }
@@ -433,7 +457,7 @@ export class Arming {
    * somebody else's click and the press stays as it was.
    */
   private settleKeys(): void {
-    for (const [code, key] of [...this.keys]) {
+    for (const [code, key] of this.keys) { // only deletes the current entry, which a Map iteration allows
       if (key.released) this.keys.delete(code);
       else if (key.clicksOnKeydown) key.clicked = true;
     }

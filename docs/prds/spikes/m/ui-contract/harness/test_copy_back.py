@@ -158,9 +158,19 @@ class CopyBackTest(unittest.TestCase):
         self.assertFalse((fixtures / "crew" / "old.json").exists())
 
     def test_the_command_line_works_when_the_lock_is_already_fd_9(self):
-        """open() returns 9 when fds 3 to 8 are taken (a busy test runner): dup2(9, 9) must still hand the lock down."""
+        """open() returns 9 when fds 3 to 8 are taken (a busy test runner): dup2(9, 9) must still hand the lock down.
+
+        fd 9 may already be open here (a runner started with `9</dev/null`): it is saved and closed first, and put
+        back afterwards, so the test does not depend on it being free.
+        """
         script, fixtures = self.scratch_checkout()
         stage = self.make_stage()
+        saved = None
+        try:
+            saved = (os.dup(9), os.get_inheritable(9))
+            os.close(9)
+        except OSError:  # fd 9 is free, as it usually is
+            pass
         filler = []
         try:
             while (fd := os.open(os.devnull, os.O_RDONLY)) < 9:
@@ -173,6 +183,9 @@ class CopyBackTest(unittest.TestCase):
         finally:
             for fd in filler:
                 os.close(fd)
+            if saved is not None:
+                os.dup2(saved[0], 9, inheritable=saved[1])
+                os.close(saved[0])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((fixtures / "crew" / "a.json").read_text(), '{"ok": 1}\n')
 
