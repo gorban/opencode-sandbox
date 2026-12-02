@@ -7,7 +7,7 @@ calls were built for a distrobox on a machine that has none. The probes now run 
 for both machines (outside a distrobox: no CONTAINER_ID and none of the container marker files; inside one) with the real guard and
 the fake host of the guard tests: nothing here starts Podman.
 
-Also here: the real probes' control networks (plain pasta, `--map-gw`, the host network) need `box.negative_control_networks()`, and
+Also here: the probe host has no door to a network (the control-network fixture of the guard is gone), and
 a host runner that refuses (or fails) in the canary listener's thread is named in the error instead of lost in a thread traceback.
 """
 
@@ -118,8 +118,9 @@ class RealProbesFollowTheMachine(guard.Base):
         images.SEEN_IMAGE_IDS.clear()
         self.addCleanup(images.SEEN_IMAGE_IDS.clear)
         created = images.Created(host)
-        step('build', images.build_one, 'userspace', host, context=top, containerfile=top / 'Containerfile', lock=lock, playwright_lock=None,
-             created=created, canary=(30000, 'ab' * 16))
+        with support.none_network_build():                    # (a build on the pasta network is refused for now: test_images_nonet)
+            step('build', images.build_one, 'userspace', host, context=top, containerfile=top / 'Containerfile', lock=lock, playwright_lock=None,
+                 created=created, canary=(30000, 'ab' * 16))
         name = box.probe_name('tamper')                                                  # the tamper probe: create (its ID), start, commit, rm by ID, rmi the commit
         container = host.create_container(support.tamper_create(name, IMAGE_ID, ['/usr/bin/touch', '/etc/ld.so.preload']), timeout=20)
         results = [('tamper start', host.raw_podman(['start', '--attach', container], timeout=20))]
@@ -133,7 +134,8 @@ class RealProbesFollowTheMachine(guard.Base):
         results.append(('config rm', host.raw_podman(['rm', '--force', container], timeout=20)))
         host.containers.remove(container)
         variant = box.probe_tag('variant')                                               # the libatomic probe: a build, a run, an rmi
-        results.append(('variant build', host.podman(support.variant_build(variant, top / 'Containerfile', top), timeout=20)))
+        with support.none_network_build():
+            results.append(('variant build', host.podman(support.variant_build(variant, top / 'Containerfile', top), timeout=20)))
         results.append(('libatomic run', host.raw_podman([*support.libatomic_flags(str(top / 'node')), variant, 'node', '--version'], timeout=20)))
         results.append(('variant rmi', host.raw_podman(['rmi', variant], timeout=20)))
         for label, result in results:
@@ -163,37 +165,24 @@ class RealProbesFollowTheMachine(guard.Base):
                      'PACKAGE_SET_SHA256=unlocked'):
             self.assertIn(word, argv)
 
-    def test_the_control_networks_need_the_fixture_and_the_probe_host_passes_them_inside_it(self):
+    def test_the_probe_host_has_no_door_to_a_network_for_a_build_or_a_box(self):
+        """The control networks (plain pasta, `--map-gw`, the host network) were admitted for the real probes by a fixture of the guard; it is gone (no-network
+        round 2, docs/prds/prd_l1.md): the probe host, like every host, gets `--network=none` or a refusal, for a build and for a box, and starts nothing."""
         host = ProbeHost()
-        build = ['build', '--pull=never', '--no-cache', '--tag', guard.BUILD_TAG, '--file', self.top + '/Containerfile', self.top]
-        reach = support.plain_pasta_reachability(images.base_reference(), 31000)
-        for network in ('pasta', 'pasta:--map-guest-addr,none,--map-gw', 'host'):
-            with self.subTest(network=network):
-                with self.assertRaisesRegex(box.PodmanRefused, 'none'):
-                    host.podman([*build[:3], f'--network={network}', *build[3:]], timeout=20)
-                with box.negative_control_networks():
-                    self.assertEqual(host.podman([*build[:3], f'--network={network}', *build[3:]], timeout=20).status, 0)
-        with self.assertRaisesRegex(box.PodmanRefused, 'none'):
-            host.raw_podman(reach, timeout=20)
-        with box.negative_control_networks():
-            self.assertEqual(host.raw_podman(reach, timeout=20).status, 0)
-
-    def test_the_two_control_probes_run_inside_the_fixture(self):
-        """The probes that use a control network are skipped without OC_DASHBOARD_PODMAN=1, so the stubbed suite reads their source: the call
-        that starts the box (a build of images.build, or the raw_podman run) is inside `with box.negative_control_networks()`."""
-        tree = ast.parse(Path(test_images.__file__).read_text())
-        wanted = {'test_negative_controls_the_canary_catches_a_box_that_reaches_the_host': 'build',
-                  'test_the_canary_listener_is_reachable_from_a_plain_box_so_the_controls_are_not_blind': 'raw_podman'}
-        found = {}
-        for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in wanted):
-            for block in (node for node in ast.walk(function) if isinstance(node, ast.With)):
-                fixture = any(isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Attribute)
-                              and item.context_expr.func.attr == 'negative_control_networks' for item in block.items)
-                calls = {call.func.attr for call in ast.walk(block) if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)}
-                if fixture and wanted[function.name] in calls:
-                    found[function.name] = True
-        self.assertEqual(sorted(found), sorted(wanted))
-
+        before = self.calls()
+        build = ['build', '--pull=never', '--no-cache', '--tag', guard.BUILD_TAG, '--file', self.cf, self.top]
+        run = ['run', '--rm', '--pull=never', '--cap-drop=all', images.base_reference(), 'true']
+        with machine(False):
+            for network in ('pasta', 'pasta:--map-guest-addr,none,--map-gw', 'host'):
+                with self.subTest(network=network):
+                    with self.assertRaisesRegex(box.BoxError, 'egress relay'):
+                        host.podman([*build[:3], f'--network={network}', *build[3:]], timeout=20)
+                    with self.assertRaisesRegex(box.BoxError, 'egress relay'):
+                        host.raw_podman([*run[:4], f'--network={network}', *run[4:]], timeout=20)
+            for words, label in ((build, 'a build'), (run, 'a box')):
+                with self.subTest(label + ' with no network word'), self.assertRaises(box.BoxError):          # (netns is pinned to none, and every call names it once)
+                    (host.podman if words is build else host.raw_podman)(words, timeout=20)
+        self.assertEqual(self.calls(), before, 'nothing was started')
 
     def test_no_setup_of_a_real_class_names_the_wrapper_or_the_host_root(self):
         """The real classes' own setUp, setUpClass and tearDown names never mention `use_wrapper` or `HOST_ROOT` (a patch of either brings the run-1 bug

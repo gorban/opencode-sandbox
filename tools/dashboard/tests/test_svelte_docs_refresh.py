@@ -13,7 +13,7 @@ from unittest import mock
 
 from tools.dashboard import box, gate, svelte_docs as sd
 from tools.dashboard.tests import svelte_docs_support as support
-from tools.dashboard.tests.box_support import quiet_fake_host
+from tools.dashboard.tests.box_support import Scratch as BoxScratch, quiet_fake_host
 from tools.dashboard.tests.svelte_docs_support import FakeRunner, Scratch, Upstream
 
 APP = support.app_lock_bytes()
@@ -448,8 +448,11 @@ class Pnpm(unittest.TestCase):
 
 
 class BoxArgv(unittest.TestCase):
-    """The argv of the two real refresh boxes, built by box.py's one builder from its `refresh-install` and
-    `refresh-sync` steps, with every mount source below a scratch root made by box.py."""
+    """The argv of the refresh's one box that still runs, the sync box (box.py's `refresh-sync` step: no network), built by box.py's
+    one builder with every mount source below a scratch root made by box.py. The install box has a network, and no networked step runs
+    until the egress relay lands (docs/prds/prd_l1.md): box.py refuses `refresh-install` with `box.NETWORKED_REFUSAL`, whatever the
+    spec; what is still ours to pin about it (its command, its mounts, the pnpm entry point) is pinned on the spec, and the tests of
+    the refusal say that no box starts."""
 
     IMAGE = 'ab' * 32
     ID = '1' * 32
@@ -474,12 +477,35 @@ class BoxArgv(unittest.TestCase):
             self.session.finish()
         self.tmp.__exit__()
 
-    def test_box_py_takes_the_real_pnpm_entry_point_and_no_other(self):
-        self.args('install')                                 # an earlier draft of box.PNPM_BIN accepted /opt/pnpm/bin/pnpm.mjs
+    def refused_as_networked(self, spec):
+        with self.assertRaises(box.BoxError) as caught:
+            sd.box_argv(spec, self.node, str(self.persistent), self.session)
+        self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
+        return str(caught.exception)
+
+    def test_the_pnpm_entry_point_of_the_install_command_is_the_one_box_py_pins(self):
+        """box.py takes the real entry point and no other (an earlier draft of box.PNPM_BIN accepted /opt/pnpm/bin/pnpm.mjs). The install
+        step is refused before its command is looked at, so the pin is read off the command the refresh would pass: the real entry point
+        is the one box.PNPM_BIN accepts, and every other file of the package is a command it does not."""
+        good = sd.install_command('bin/pnpm.mjs')
+        self.assertEqual(good[1], box.PNPM_ENTRY)
+        self.assertTrue(box.PNPM_BIN.fullmatch(good[1]))
         for other in ('bin/pnpx.mjs', 'bin/pnx.mjs', 'dist/pnpm.mjs', 'pnpm.cjs'):
-            with self.assertRaises(box.BoxError, msg=other):
-                sd.box_argv(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other), self.node,
-                            str(self.persistent), self.session)
+            self.assertFalse(box.PNPM_BIN.fullmatch(sd.install_command(other)[1]), other)
+            self.assertEqual(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other).command, sd.install_command(other))
+
+    def test_the_install_box_is_refused_whatever_its_spec_with_the_one_message(self):
+        for other in ('bin/pnpm.mjs', 'bin/pnpx.mjs', 'dist/pnpm.mjs'):
+            message = self.refused_as_networked(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other))
+            self.assertIn('refresh-install', message)
+            self.assertIn('docs/prds/prd_l1.md', message)
+        spec = self.spec('install')
+        for changed in (box.RunSpec(step=spec.step, image=spec.image, command=spec.command, mounts=spec.mounts[:-1]),
+                        box.RunSpec(step=spec.step, image='localhost/image:tag', command=spec.command, mounts=spec.mounts),
+                        box.RunSpec(step=spec.step, image=spec.image, command=('/bin/sh', '-c', 'id'), mounts=spec.mounts)):
+            self.refused_as_networked(changed)
+        self.assertNotIn('refresh-install', box.STEPS)
+        self.assertIn('refresh-install', box.NETWORKED_STEPS)
 
     def spec(self, kind, **kw):
         return sd.box_spec(kind, kw.get('image', self.IMAGE), kw.get('scratch', self.scratch), self.node, 'bin/pnpm.mjs')
@@ -498,15 +524,15 @@ class BoxArgv(unittest.TestCase):
             self.assertEqual(ours, theirs, name)
         self.assertEqual(tuple(sd.REPO_LINK.values()), box.REPO_LINKS)
 
-    def test_the_fetch_and_install_box_has_the_network_and_the_sync_box_has_none(self):
-        install, sync = self.args('install'), self.args('sync')
-        self.assertIn('--network=pasta:--map-guest-addr,none', install)
-        self.assertNotIn('--network=none', install)
+    def test_the_fetch_and_install_box_is_refused_and_the_sync_box_has_no_network(self):
+        self.refused_as_networked(self.spec('install'))
+        sync = self.args('sync')
         self.assertIn('--network=none', sync)
         self.assertFalse([w for w in sync if w.startswith('--network=') and w != '--network=none'])
+        self.assertFalse([w for w in sync if 'pasta' in w or w == '--dns' or w.startswith('--dns=')])
 
-    def test_both_boxes_run_by_image_id_with_the_fixed_hardening(self):
-        for kind in ('install', 'sync'):
+    def test_the_sync_box_runs_by_image_id_with_the_fixed_hardening(self):
+        for kind in ('sync',):
             args = self.args(kind)
             self.assertIn(self.IMAGE, args)
             for flag in ('--rm', '--pull=never', '--cap-drop=all', '--read-only', '--no-hosts', '--http-proxy=false'):
@@ -518,8 +544,8 @@ class BoxArgv(unittest.TestCase):
             self.assertEqual(args[0], 'create')
 
     def test_the_install_form_is_the_only_one(self):
-        args = self.args('install')
-        self.assertEqual(args[args.index(self.IMAGE) + 1:],
+        """Pinned on the spec (box.py refuses the step before it reads the command): the form is what the refresh will pass once a network exists."""
+        self.assertEqual(list(self.spec('install').command),
                          ['/opt/node/bin/node', '/opt/pnpm/bin/pnpm.mjs', '--dir', '/work/svelte.dev', 'install',
                           '--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile', '--pm-on-fail=ignore',
                           '--store-dir=/work/svelte.dev/.pnpm-store'])
@@ -547,16 +573,18 @@ class BoxArgv(unittest.TestCase):
         self.assertEqual(len([m for m in mounts if m.endswith(':ro,Z')]), 4)
 
     def test_the_install_box_mounts_the_runtime_pnpm_and_the_one_writable_checkout(self):
-        self.assertEqual(self.mounts(self.args('install')), [
+        """Pinned on the spec: the argv of this box is refused (no network until the relay lands)."""
+        self.assertEqual([m.text() for m in self.spec('install').mounts], [
             '%s:/opt/node:ro,z' % self.node, '%s/pnpm:/opt/pnpm:ro,Z' % self.scratch,
             '%s/src/svelte.dev:/work/svelte.dev:rw,Z' % self.scratch])
 
     def test_no_home_credential_socket_or_repository_path_is_ever_a_source(self):
-        for kind in ('install', 'sync'):
-            for mount in self.mounts(self.args(kind)):
-                src = mount.split(':')[0]
-                self.assertFalse(src.startswith(os.path.expanduser('~/.ssh')))
-                self.assertFalse(src.startswith(str(sd.REPO_ROOT)))
+        mounts = self.mounts(self.args('sync')) + [m.text() for m in self.spec('install').mounts]      # the install box's from its spec: its argv is refused
+        self.assertEqual(len(mounts), 7 + 3)
+        for mount in mounts:
+            src = mount.split(':')[0]
+            self.assertFalse(src.startswith(os.path.expanduser('~/.ssh')))
+            self.assertFalse(src.startswith(str(sd.REPO_ROOT)))
 
     def refused(self, spec):
         with self.assertRaises(box.BoxError):
@@ -566,8 +594,7 @@ class BoxArgv(unittest.TestCase):
         elsewhere = self.tmp.path / 'elsewhere'
         for name in ('src/svelte.dev', 'src/svelte', 'src/kit', 'src/cli', 'src/ai-tools', 'out', 'pnpm'):
             (elsewhere / name).mkdir(parents=True)
-        for kind in ('install', 'sync'):
-            self.refused(self.spec(kind, scratch=elsewhere))
+        self.refused(self.spec('sync', scratch=elsewhere))        # (the install box is refused for its network before a source is looked at)
 
     def test_a_source_that_is_a_link_is_refused(self):
         (self.scratch / 'out').rmdir()
@@ -583,10 +610,10 @@ class BoxArgv(unittest.TestCase):
             kept = tuple(m for m in spec.mounts if m.dst != extra.dst)
             self.refused(box.RunSpec(step=spec.step, image=spec.image, command=spec.command, mounts=kept + (extra,)))
 
-    def test_the_install_step_does_not_take_the_overlay_and_the_sync_step_does_not_take_a_writable_checkout(self):
+    def test_the_sync_step_does_not_take_a_writable_checkout_and_the_install_step_takes_nothing(self):
         install, sync = self.spec('install'), self.spec('sync')
         swapped = tuple(box.Mount(m.src, m.dst, 'O') if m.dst == sd.WORK_SVELTE_DEV else m for m in install.mounts)
-        self.refused(box.RunSpec(step='refresh-install', image=self.IMAGE, command=install.command, mounts=swapped))
+        self.refused_as_networked(box.RunSpec(step='refresh-install', image=self.IMAGE, command=install.command, mounts=swapped))
         swapped = tuple(box.Mount(m.src, m.dst, 'rw,Z') if m.dst == sd.WORK_SVELTE_DEV else m for m in sync.mounts)
         self.refused(box.RunSpec(step='refresh-sync', image=self.IMAGE, command=sync.command, mounts=swapped))
 
@@ -597,7 +624,7 @@ class BoxArgv(unittest.TestCase):
         self.refused(box.RunSpec(step=spec.step, image=spec.image, command=spec.command + ('-p',), mounts=spec.mounts))
         self.refused(box.RunSpec(step=spec.step, image=spec.image, command=('/bin/sh', '-c', 'id'), mounts=spec.mounts))
 
-    def test_the_runner_opens_one_session_for_the_scratch_and_both_boxes_and_finishes_it(self):
+    def test_the_runner_opens_one_session_for_the_scratch_and_the_sync_box_and_finishes_it(self):
         runner = sd.BoxRunner(self.node, self.IMAGE, persistent=str(self.persistent))
         seen = {'runs': []}
         real_session = self.session
@@ -621,12 +648,11 @@ class BoxArgv(unittest.TestCase):
                 mock.patch.object(box, 'run_box', run_box):
             scratch, remove = sd.make_scratch(runner, '/nonexistent')
             self.assertEqual(scratch, self.scratch)
-            runner.run('install', scratch, 'bin/pnpm.mjs')
             runner.run('sync', scratch)
             remove()
         reap.assert_called_once()
-        self.assertEqual([r[0].step for r in seen['runs']], ['refresh-install', 'refresh-sync'])
-        self.assertEqual([r[1]['timeout'] for r in seen['runs']], [sd.INSTALL_TIMEOUT, sd.SYNC_TIMEOUT])
+        self.assertEqual([r[0].step for r in seen['runs']], ['refresh-sync'])
+        self.assertEqual([r[1]['timeout'] for r in seen['runs']], [sd.SYNC_TIMEOUT])
         for _spec, kw in seen['runs']:
             self.assertIsInstance(kw['session'], FakeSession)
             self.assertEqual(kw['node_root'], self.node)
@@ -654,11 +680,30 @@ class BoxArgv(unittest.TestCase):
             scratch, remove = sd.make_scratch(runner, '/nonexistent')
             try:
                 with self.assertRaises(sd.DocsError) as caught:
-                    runner.run('install', scratch, 'bin/pnpm.mjs')
+                    runner.run('sync', scratch)
             finally:
                 remove()
         self.assertIn('boom', str(caught.exception))
         self.assertEqual(finished, [1])
+
+    def test_the_runner_refuses_the_install_box_with_the_one_message_and_no_box_starts(self):
+        """The real run_box on box.py's recording fake Podman: the install box is refused at the builder, before `podman create`, so the fake
+        Podman is never called (not even for `info`), and the refusal reaches the refresh as a DocsError."""
+        with BoxScratch() as host:
+            session = box.Session.start(host.base)
+            runner = sd.BoxRunner(host.node, self.IMAGE, persistent=str(host.base))
+            runner.session = session
+            scratch = pathlib.Path(box.new_scratch(session))
+            for name in ('src/svelte.dev', 'pnpm'):
+                (scratch / name).mkdir(parents=True)
+            with self.assertRaises(sd.DocsError) as caught:
+                runner.run('install', scratch, 'bin/pnpm.mjs')
+            self.assertEqual(host.calls(), [])
+            self.assertEqual((host.runs(), host.starts(), host.containers()), ([], [], {}))
+            self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
+            self.assertIn('refresh-install', str(caught.exception))
+            runner.session = None
+            session.finish()
 
     def test_a_box_py_refusal_is_a_refusal_of_the_refresh(self):
         runner = sd.BoxRunner(self.node, self.IMAGE, persistent=str(self.persistent / 'missing'))
@@ -786,6 +831,32 @@ class Cli(unittest.TestCase):
             with mock.patch.object(sd, 'Net', lambda: up.net()), mock.patch.object(sd, 'make_runner', lambda root: FakeRunner()), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(sd.main(argv2), 1)      # --out must be absent or empty
+
+    def test_the_real_runner_is_refused_before_the_refresh_asks_anything(self):
+        """`make_runner` is what `refresh` and `rederive` call for the real boxes: it refuses with box.py's message before it looks at the
+        toolchain or the image."""
+        with mock.patch.object(box, 'verified_image', side_effect=AssertionError('the image was looked at first')):
+            with self.assertRaises(sd.DocsError) as caught:
+                sd.make_runner('/nonexistent')
+        self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
+        self.assertIn('refresh-install', str(caught.exception))
+
+    def test_refresh_through_main_with_the_real_runner_is_refused_with_no_request_and_no_box(self):
+        with Scratch() as s:
+            up = Upstream(s.path)                                # (its git work is the test's own, done before the recording host is up)
+            (s.path / 'app.json').write_bytes(APP)
+            (s.path / 'inputs.json').write_text(json.dumps(up.inputs()))
+            net = up.net()
+            argv = ['refresh', '--inputs', str(s.path / 'inputs.json'), '--app-lock', str(s.path / 'app.json'),
+                    '--out', str(s.path / 'out'), '--sv-version', '1.7.1', '--scratch', str(s.path / 'scratch'),
+                    '--remote-base', up.remote_base]
+            out, err = io.StringIO(), io.StringIO()
+            with BoxScratch() as host, mock.patch.object(sd, 'Net', lambda: net), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(sd.main(argv), 1)
+                calls = host.calls()
+            self.assertEqual((net.calls, calls, out.getvalue()), ([], [], ''))
+            self.assertIn(box.NETWORKED_REFUSAL, err.getvalue())
+            self.assertFalse((s.path / 'out').exists())
 
     def test_a_refresh_under_the_sandbox_directory_is_refused(self):
         sandbox = os.path.join(gate.account_home(), 'opencode-sandbox', 'x')

@@ -784,19 +784,31 @@ for host in sorted({'127.0.0.1', address}):
     server.settimeout(0.1)
     servers.append(server)
 say('ready', address)
+
+def serve(server):
+    # Take one connection that is waiting; record it and send the nonce. False when none is waiting. A failure to record it is not caught: the listener exits non-zero.
+    try:
+        connection, peer = server.accept()
+    except OSError:
+        return False
+    say('hits', server.getsockname()[0] + ' <- ' + peer[0] + '\n', 'a')
+    try:
+        connection.sendall(nonce.encode() + b'\n')
+    except OSError:
+        pass
+    connection.close()
+    return True
+
 end = time.monotonic() + limit
 while time.monotonic() < end and not os.path.exists(os.path.join(directory, 'stop')):
     for server in servers:
-        try:
-            connection, peer = server.accept()
-        except OSError:
-            continue
-        say('hits', server.getsockname()[0] + ' <- ' + peer[0] + '\n', 'a')
-        try:
-            connection.sendall(nonce.encode() + b'\n')
-        except OSError:
-            pass
-        connection.close()
+        serve(server)
+# told to stop (or out of time): a connection already queued on a socket is still a connection to the host. One last non-blocking pass over every socket, bounded.
+for server in servers:
+    server.settimeout(0)
+    for _ in range(1000):
+        if not serve(server):
+            break
 """
 
 
@@ -808,6 +820,7 @@ class ListenerRun:
         self.thread = self.result = self.failure = None
         self.started = time.monotonic()
         self.alive_at_stop = None          # set by finish(): was the listener still running when it was told to stop?
+        self.alive_after_join = None       # set by finish(), right after the join: still running JOIN_WAIT after the stop? (lost() reads this, never the thread again)
 
 
 class CanaryListener:
@@ -891,22 +904,39 @@ class CanaryListener:
         path = self.directory / 'hits'
         return path.read_text().splitlines() if path.exists() else []
 
+    def _how(self, attempt):
+        """How the listener's process ended, as words; None when it ended cleanly (no failure of the runner, an answer with status 0)."""
+        if attempt.failure is not None:
+            return f'its runner failed: {ascii(str(attempt.failure))}'
+        if attempt.result is None:
+            return 'it ended without an answer'
+        if attempt.result.status != 0:
+            return f'it exited with status {attempt.result.status}: {ascii((attempt.result.stderr or b"")[-300:].decode("utf-8", "replace"))}'
+        return None
+
     def lost(self):
-        """None while the listener is running (or was running until `finish` told it to stop); otherwise the text of the error: it stopped by itself."""
+        """None while the listener is running, and after `finish` only when it was running when told to stop AND then ended cleanly: the thread is no
+        longer alive, no failure, an answer with status 0. Anything else is the text of the error: it stopped by itself before it was told to, it
+        did not end within JOIN_WAIT of the stop, its runner failed (also after the stop), or it exited non-zero (a failure to record a connection
+        among them): what it recorded cannot be trusted then, and the host-side half of the check proves nothing."""
         attempt = self.attempt
         if attempt is None or attempt.thread is None:
             return None
-        running = attempt.thread.is_alive() if attempt.alive_at_stop is None else attempt.alive_at_stop
-        if running:
-            return None
-        if attempt.failure is not None:
-            how = f'its runner failed: {ascii(str(attempt.failure))}'
-        elif attempt.result is not None and attempt.result.status != 0:
-            how = f'it exited with status {attempt.result.status}: {ascii((attempt.result.stderr or b"")[-300:].decode("utf-8", "replace"))}'
+        thread = attempt.thread
+        if attempt.alive_at_stop is None and thread.is_alive():
+            return None                                   # running, not yet told to stop
+        if attempt.alive_at_stop is None or not attempt.alive_at_stop:
+            how = self._how(attempt) or f'it exited (its limit of {self.limit} s ran out, or it stopped on its own)'
+            return ('The canary listener stopped before the build ended (' + how + '): the build ran with no listener on the host, so the network check '
+                    'is blind and nothing proves the build box could not reach the host')
+        if attempt.alive_after_join is not False:         # the value recorded by finish() (not yet recorded: still stopping, so not clean): a listener that stalled and ended later is still the one that stalled
+            how = f'it was still running {self.JOIN_WAIT} s after it was told to stop'
         else:
-            how = f'it exited (its limit of {self.limit} s ran out, or it stopped on its own)'
-        return ('The canary listener stopped before the build ended (' + how + '): the build ran with no listener on the host, so the network check '
-                'is blind and nothing proves the build box could not reach the host')
+            how = self._how(attempt)                      # it had ended when the join returned: its failure and its answer were final then
+        if how is None:
+            return None
+        return ('The canary listener did not end cleanly when it was told to stop (' + how + '): what it recorded cannot be trusted, so nothing proves the '
+                'build box could not reach the host')
 
     def require_running(self, seconds):
         """Before a build that may take `seconds`: the listener is running and its limit outlasts the build."""
@@ -930,6 +960,7 @@ class CanaryListener:
             (self.directory / 'stop').touch()
             if attempt is not None and attempt.thread is not None:
                 attempt.thread.join(timeout=self.JOIN_WAIT)
+                attempt.alive_after_join = attempt.thread.is_alive()           # recorded once: what happens to the listener after this cannot change the verdict
         return self.hits()
 
     def __exit__(self, *_exc):
@@ -1234,6 +1265,11 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
     """Build `kind`, check it against its lock, record it in images.json and return the record."""
     if kind not in KINDS:
         raise CheckError(f'Unknown image kind {ascii(kind)}')
+    # No networked step runs until the egress relay lands (docs/prds/prd_l1.md): box.py refuses a build on the pasta build network at the `podman build` call
+    # (and `box.py image build` before it gets here). Ask first, with box.py's own judgement of the one word this module gives its builds, so that a direct
+    # caller does nothing networked either: no pull of the base, no listener, no directory, no context. (Raises box.PodmanRefused with box.py's message.)
+    from tools.dashboard import box
+    box.refuse_networked_build(['build', f'--network={BUILD_NETWORK}'])
     lock = lock or read_images_lock()
     if directory:
         directory = Path(directory)
@@ -1270,7 +1306,6 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         pass
     # `podman build` applies the host's mounts.conf to every RUN step just as `podman create` does, so a mounts.conf that adds a mount the argv
     # does not name stops the build here, before any Podman call (S2's check: no process, no Podman call of its own; raises box.BoxError)
-    from tools.dashboard import box
     box.check_mounts_conf()
     created = Created(host)
     context = make_context(directory)

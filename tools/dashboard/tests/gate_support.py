@@ -190,7 +190,7 @@ jobs:
 
 def good_trusted_yml(sha=SHA):
     """A complete dashboard-trusted.yml of the round 3 merge-tree shape (the two steps are the checkout of main and one run step)."""
-    lines = '\n          '.join(list(gate.TRUSTED_GIT_LINES) + [gate.trusted_judge_line(n) for n in gate.TRUSTED_JUDGES])
+    lines = '\n          '.join(list(gate.TRUSTED_RUN_LINES) + [gate.trusted_judge_line(n) for n in gate.TRUSTED_JUDGES])
     return '''name: oc-sandbox dashboard-trusted
 on:
   pull_request_target:

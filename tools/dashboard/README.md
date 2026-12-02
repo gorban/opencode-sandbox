@@ -17,7 +17,7 @@ guard against an easy mistake, not a control.
 | `supervisor.py` | Whole-tree process supervision used by `provision`. Copied from `tools/ci/supervisor.py`. |
 | `treehash.py` | Canonical tree hash used to verify images and trees. Never follows a link. |
 | `images.py`, `images.lock`, `images/` | The userspace and browsers images and their locks. |
-| `box.py`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`. |
+| `box.py`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`. `image build` and `refresh-docs` refuse until the egress relay lands. |
 | `mcp_filter.py`, `svelte-docs-preload.mjs` | The stdio filter between the client and the MCP server, and the preload that serves the committed docs. |
 | `svelte_docs.py` | Refresh, re-derivation, `check` and `compare` for the docs snapshot (`apps/dashboard/svelte-docs/`). |
 | `lock_review.py`, `review-policy.json` | Pre-install review of `package-lock.json` and its stamp. |
@@ -34,7 +34,13 @@ The workflows are `.github/workflows/dashboard.yml` (on `pull_request`; jobs `ga
 change to an action pin in it. A change to the file is therefore two pull requests: a tools change that adds the new content as `.template.next`, then the workflow change that equals
 it. `workflow_run` is admitted for that file only. The workflow name `oc-sandbox sonar coverage`, which it listens for, may be carried only by `.github/workflows/sonar-coverage.yml`,
 and that file must carry exactly it. A `workflow_run` trigger in any other workflow is red, and the control-name, `checks` and `statuses` rules apply to both files as to any other
-workflow.
+workflow. The current pinned copy `tools/dashboard/sonar-analysis.yml.template` cannot be deleted, and both pinned copies are held to printable ASCII and line feeds, like the
+workflow they become.
+
+No workflow other than `sonar-analysis.yml` may name an environment or a secret: a key `environment` or `secrets` at any depth, or an expression that names the `secrets` or
+`environment` context, in any spelling, is red. The trigger names and the `on` key are compared after case folding, so `On:`, `Pull_Request_Target:` and `WORKFLOW_RUN:` are the
+reserved triggers. A job-level permission of every editable workflow is `read` or `none`; the only write is the CodeQL job's `security-events: write` in `ci-baselines.yml`, listed in
+`tools/dashboard/gate.py`, and a new write is added to that list in a tools change first.
 
 The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way: `tools/ci/sonar_ci.py` and every file under `tools/ci/` that it imports or names (today `sonar_checkout.py`,
 `sonar_cloud.py`, `sonar_coverage.py`, `sonar_exec.py`, `sonar_http.py`, `sonar_publish.py`, `sonar_sandbox.py`, `sonar_state.py`, `core_coverage.py` and `sonar-project.properties` under
@@ -69,8 +75,11 @@ rootless Podman container started by `box.py`, never on the host.
   few fixed variables. No host environment, no `NODE_OPTIONS`.
 - The image is chosen by its local 64-hex ID, never by a tag. `box.py image build|verify userspace|browsers`
   builds an image and checks it against `images.lock` (package set, three `InRelease` hashes, tree hash).
-- Network is `--network=none`. Steps that need a network use `--network=pasta:--map-guest-addr,none`, so the
-  host is not reachable through the gateway address. The MCP server box never has a network.
+- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build (images.py names its build network
+  `pasta:--map-guest-addr,none`) and any other `--network` word are refused with one message until the egress relay (docs/prds/prd_l1.md) lands and can control which destinations a box
+  reaches. `box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`,
+  `run package|browsers`, `canary` and the `generate` and `refresh-sync` steps need no network and work. Images already built and verified stay usable; a machine without one cannot get one
+  until the relay lands. No flag and no environment variable re-enables a network.
 - Mounts come from a closed list: the repository only as `:O` (writes vanish), never `:z` or `:Z`; the
   persistent Node root as `:ro,z`; a per-session run directory `:ro,Z`. Never `HOME`, `~/.npmrc`, `~/.ssh`,
   a socket, the runtime directory or the sandbox directory.
@@ -100,7 +109,7 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
 - `run` and `create` are judged against box.py's step table (`STEPS`, its mount slots) or, for a probe, against mounts of scratch
   directories this process made (`box.make_scratch_dir`, `/tmp/oc-box-real-*` or `/tmp/oc-box-scratch-*`, recorded with their
   device and inode, no link on the way): never the home, a store, a socket, `/` or a Podman volume; options `ro`, `rw`, `z`, `Z`,
-  `O` only; `--cap-drop=all`, `--pull=never`, `--security-opt no-new-privileges`, and `none` or `pasta` networks only.
+  `O` only; `--cap-drop=all`, `--pull=never`, `--security-opt no-new-privileges`, and the `none` network only.
 - `--root`, `--runroot`, `--tmpdir` and the other storage, remote and connection options are refused, except on a call marked
   `scratch=True` that carries `--root` and `--runroot` literally below a scratch directory. Pass the flags in the argv you build;
   never inject them with a patch.
@@ -157,14 +166,17 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   (`rev-parse`, `merge-base`, `ls-tree`, `ls-files`, `cat-file`, `fetch` of https github, never `status`). The repository is the
   repository root, a checkout a gate registered with `box.git_subject` (read only, never the sandbox home), or a scratch directory. The writer
   subcommands (`init`, `add`, `commit`, ...) run only in scratch repositories through `box.git_writer_command`/`box.run_git_writer`.
-- Networks: `none`, or `pasta:--map-guest-addr,none` (the build network); `pasta`, `--map-gw` and `host` exist only inside
-  `box.negative_control_networks()`. A real-Podman test that needs plain `pasta` or `host` runs the call inside `box.negative_control_networks()`. A build's
-  image ID is read from `--iidfile` only.
-- `box.negative_control_networks()` is for the tests of the lane only: when it is asked for and again when its context is entered, every frame on the stack
-  must be a file below `tools/dashboard/tests` (or a genuine frame of a file outside the lane such as the test runner: code compiled at run time under a
-  library file's name is refused), so product code that enters a context a test made is refused; the fixture is for the main thread only and the networks
-  are open to the entering thread only; no file outside `tests/` names it or imports anything from `tests/`, reads an attribute `tests`, names
-  `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).
+- Networks: `none` only, for run, create, create-from-a-step and build, and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, a `--net` alias, two words) is refused with the one message about the egress relay; so is a build that names images.py's pasta build network, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network: `box.negative_control_networks()` was removed, and the relay PR brings its own controls.
+  A build's image ID is read from `--iidfile` only.
+- A build reads its Containerfile from one file (`--file PATH`), never from stdin, and the guard reads that file before the build starts and refuses it fail-closed, in
+  the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or line-separator character; the words
+  `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is not bound by the build's own `--network=none`); an empty
+  line right after a line-continuation backslash; a parser directive (`# syntax=`, `# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse:
+  an `ADD` of a URL or git source (`scheme://`, `git@`, `.git`, `--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an
+  image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage, and a `RUN` option other than `--mount` (bind, cache or tmpfs, `from` an
+  earlier stage). images.py's Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside
+  what the guard can see.
+- No file outside `tests/` imports anything from `tests/`, reads an attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).
 - A test that needs a fake host uses `box.fake_host` (the one fixture: scripts that are exactly one of `box.FAKE_TEMPLATES` (sha256 of the
   text with scratch paths put back to `@P@`), in scratch directories of this process, recorded by device and inode and judged again at every
   start; the code they run is one of box.py's pinned hashes) and `box.isolated_registry` (a registry of its own); it never patches
@@ -189,6 +201,8 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   real wrapper and the real engine unless a fake host is installed, and puts `OC_DASHBOARD_NO_REAL_HOST=1` into the environment of every child
   (whatever env the caller passed; `OC_DASHBOARD_PODMAN` is removed) together with `OC_DASHBOARD_REAL_HOST_LOG`, the file every latched process
   appends its real-host starts and refusals to. `tests/test_zz_no_real_host.py` asserts that the file is empty: children are covered too.
+- Under the kill switch `default_persistent()` is refused unless the password-database home is a scratch directory of this process, `conf_path` then leaves the committed file where it is, and the suite's last tests (`test_zzz_home_sentinel`) prove that nothing in a fake account home, and no write below the real persistent directory or directly in the real home, happened during the run. Residual: gate.py, toolchain.py, svelte_docs.py and lock_review.py resolve the account's home by their own lookups; the suite's sentinel points all of them at the fake home through the one password-database lookup, but a module that looked the home up at its own import keeps the real one (the audit hook of the sentinel is what catches a write there).
+- `remove_labelled` validates its session id (32 lower-case hex digits) and the guard refuses a `ps` label filter that has no key or no value: the answer to such a filter is what `remove_labelled` removes.
 - `python3 tools/dashboard/box.py clean-scratch [--hours N]` (N is 24 or more) removes `/tmp/oc-box-*` directories whose `.oc-box-owner`
   marker records this user and a process (PID and start time) that is gone, at least 24 hours old, with the pinned remover. A directory
   without a marker is never touched.
@@ -206,21 +220,12 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   `--stop-timeout`, else Podman's 10 s). Any other `org.systemd.property.*`, and any other value, is refused in `podman inspect` and in the final OCI spec alike, and a refusal
   prints every key with its value. The two stop annotations are accepted in exactly the form Podman 6.2.0 was seen to write: `KillSignal` `15` and `TimeoutStopUSec` `uint64 10000000` (the number the flags imply, in that
   form, with no other type word and no bare number). The `Mode` of a labelled bind mount is the empty string or exactly the argv's own letter and nothing else (no `ro`/`rw`, no list).
-  `HostConfig.NetworkMode` is `pasta` exactly for a pasta box (no prefix match) and `none` for a box without a network. A box states how it is stopped itself (`--stop-signal=SIGTERM --stop-timeout=10`), so the stop annotations Podman writes are the
+  `HostConfig.NetworkMode` is `none` exactly (no prefix match). A box states how it is stopped itself (`--stop-signal=SIGTERM --stop-timeout=10`), so the stop annotations Podman writes are the
   argv's own and do not depend on the operator's containers.conf `stop_timeout`; a different value is a refusal.
-- The final spec names no namespace by path, with one exception: the network namespace of a box whose network is pasta, which Podman creates itself and names at `<runtime dir>/netns/netns-<uuid>`
-  (the same path `podman inspect` gives as the sandbox key); any other namespace, a box without a pasta network, another directory, name or link is refused.
+- The final spec names no namespace by path: a box has no network of its own to join, so any `path` on a namespace is refused.
   A `/run/secrets` mount in the final spec is accepted only as the container's own empty `userdata/run/secrets` (the vendor `mounts.conf` line, accepted while its source copies
   nothing), and `create_box` lists it and requires it empty.
-- **The pasta canary judges what the box saw against a control, and the host listener's record is the proof.** `box.py canary` (and the real-Podman test) starts the pinned host listener
-  (the same code the image build uses, on the host's loopback and its own address, in a scratch directory of this process) before the first canary box and stops it after the last one is
-  removed, so it records every connection that reaches it, whenever it arrives, even after a probe has given up. In the pasta box each probe is classified as connected, refused,
-  unreachable (no route), timed out, or other; the host address (169.254.1.2, ports 9 and the listener's) is probed beside a control address of the same link-local range that cannot be
-  the host (169.254.77.77, which pasta and Podman give no meaning), and the gateway is probed too; a pasta box with no usable gateway reports its two gateway probes as `other`, with the reason: no default route, more than one default route, an on-link default route (one without the gateway flag), a malformed route field, or a gateway that is not a usable unicast address (0.x.x.x, loopback, multicast or above), which is red like any other unplaced outcome; only a single default route with the gateway flag and a usable address is probed; and a gateway line that is missing from the pasta box's output is red too: the gateway probes cannot be skipped. The result is red when any probe connected (host, control or gateway); an outcome is
-  `other` or unknown; a host probe's outcome differs from its control's on the same port; a host, control or gateway probe line is missing; the result has no pasta row though the pasta box was asked for (it is always asked for by `box.py canary`; a caller that passes `probe_pasta=False` says so in the result, `asked: {pasta: False}`, and only then is a missing pasta row not red); the listener's record is missing, shows a connection, or says the
-  listener was lost while the boxes ran. A refusal and a time-out are both accepted when the control answered the same way (a network that refuses, as the Podman-machine VM does for these link-local addresses, and one that drops are both a network that does not lead to the host; what refuses them is not established, and the gateway itself timed out in run 5); the gateway is judged only for a connection, because on a real host it is the real router and a link-local control is
-  not like for like. The control is not a security boundary of its own: the listener's record is. Residual: a probe set that all time out says nothing alone; only the listener's silence
-  over the whole span proves no box reached the host.
+- **The canary runs one box, the one without a network.** `box.py canary` starts the `canary-none` box on the verified userspace image and judges what it saw: the committed override is in effect, no proxy variable reached it, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation is on, its mount points are the baseline and the app, it has no network interface but `lo`, the overlay is writable inside it and nothing was written through to the host app directory. It probes no address and starts no listener. The pasta canary (probes of the host's addresses, the control address, the wildcard listener) went with the pasta network; the egress relay PR brings the canary its network needs.
 - **Accepted limit.** A non-persistent Node root (CI `--github-path`) is verified against the manifest built from the tree a moment before: there is no
   committed hash of the Node binary to compare it with. The device, inode, size and mtime re-checked at every start close the window after the verification
   (the persistent root is also checked against its manifest on disk).
@@ -273,6 +278,10 @@ that a reviewer reading the diff or the meta-test would see:
 - **R-11 The owner marker and the voucher are files.** Any code already running as the same user can write a `.oc-box-owner` marker and a voucher, and so make
   a child take over a `/tmp/oc-box-*` directory it created itself. That is outside the threat model (it is the user's own host code, which can do anything the
   user can; the agent sandbox cannot reach host `/tmp`); `clean-scratch` trusts the same marker.
+- **R-12 The audit hook's socket refusal.** With the kill switch on the hook refuses a UNIX-socket client (connect, sendto, sendmsg; abstract addresses included) outside a scratch directory of this process. It does not judge other socket families (a TCP service on the loopback), and a socket that was connected before the hook could judge it (a descriptor inherited from the process that started this one, one received over a UNIX socket with SCM_RIGHTS, `socket.socket(fileno=...)`) is not seen. The hook judges the address, not what the socket says its family is: a tuple passes, every other address must be an exact `str` or `bytes` path below a scratch directory with one link only (a hard link into scratch is refused); a subclass of `socket.socket` that lies about its `family`, a path-like object, a bytearray and an abstract address are refused. Deliberate code, like R-1 to R-11.
+- **R-13 withdrawn (no-network round), the bound outbound interface:** no box has a network, so there is no bound interface; it returns with the egress relay if the relay needs it.
+- **R-14 withdrawn (no-network round), an address that the bound interface owns:** no box has a network, so there is no bound interface; it returns with the egress relay if the relay needs it.
+- **R-15 withdrawn (no-network round), a VPN with a routing table of its own:** no box has a network, so there is no bound interface; it returns with the egress relay if the relay needs it.
 
 ### Before the real-Podman tests are trusted
 
@@ -289,15 +298,16 @@ that a reviewer reading the diff or the meta-test would see:
 - **Supervised run 4 happened on 2026-12-01**, on the same virtual machine (Fedora CoreOS 45, rootless Podman 6.2.0, pasta, SELinux enforcing, on its own system outside any container,
   3 CPUs and 5 GB). The store was identical before and after, with nothing left behind, and nothing that existed before it was removed or untagged. Every dashboard module passed except
   the pasta canary, whose time-out rule reported the host as reachable: the connections the canary tried were refused, the source of the refusals is not established, and a time-out rule
-  cannot tell a refusal by the network from one by the host. Run 4 did not establish whether its box reached the host listener; the rebuilt rule is described in "Podman safety" ("The pasta
-  canary judges what the box saw against a control").
+  cannot tell a refusal by the network from one by the host. Run 4 did not establish whether its box reached the host listener.
 - **Supervised run 5 happened on 2026-12-01**, on the same virtual machine. `test_box_podman` ran 20 tests, all OK with no skips, including the pasta canary and its positive control. The
-  canary's verdict: each host probe was refused exactly as its control was, the gateway probes timed out, and the host listener recorded 0 hits over the boxes' whole life; the positive
+  canary that ran was the earlier one, before the wildcard listener, the probes of every host address and the bound pasta network. The canary's verdict: each host probe was refused exactly as its control was, the gateway probes timed out, and the host listener recorded 0 hits over the boxes' whole life; the positive
   control (a plain pasta network) was red, as designed. The store was identical before and after, with nothing left behind, and nothing that existed before it was removed or untagged.
-  **The canary has now passed on the Podman-machine virtual machine; a Linux host has not run it yet.** Until it has, the real-Podman classes, the `--iidfile` build parsing, `rmi` without
-  `--force`, the `image mount` recording and the read paths recorded from `inspect` are not trusted on a Linux host. Their failure mode is a refusal, not damage. A supervised run is done this
+  **The earlier canary has now passed on the Podman-machine virtual machine.** Until a supervised run of the current no-network code has passed on a Linux host, the real-Podman classes,
+  `rmi` without `--force`, the `image mount` recording and the read paths recorded from `inspect` are not trusted there; the `--iidfile` build parsing waits for the egress relay, as image builds
+  do. Their failure mode is a refusal, not damage. A supervised run is done this
   way: the store backed up; only the real-Podman modules, because `OC_DASHBOARD_PODMAN=1` lifts the latch for the whole process; watched, with no other lane on the store; and a before/after diff of
   `podman ps -a`, `podman images` and `podman volume ls`.
+- Supervised runs 6 to 6g were made against the code since removed. Everything in these records about the pasta canary, the pasta network and the outbound binding describes code that was removed in the no-network round (no networked step runs until the egress relay lands); the supervised runs have to be repeated for the relay's network.
 - The `:O` overlay on the repository's own file system (`<repo>/apps/dashboard`, which PR 1 does not have) is first tested by PR 2's first `box.py canary` on the operator's host.
 - The read-back of what Podman lists for an `:O` mount (`Mounts`, `Binds`) and of its annotations (keys and values) is the best reading of Podman 6 from supervised run 1. The
   forms accepted for the argv-derived annotations and for the `Mode` of a labelled mount are the ones observed in supervised run 3; a refusal prints every key with its value and the
@@ -403,13 +413,19 @@ is not empty and no path matched.
 
 Other items for the merger:
 
-- **Provenance of the green trusted check.** The green trusted check must have come from the trusted workflow on the
-  current `main`. Run the command below beside the precondition-1 command and paste its output; the last line must start
-  with `PASS` and show `moved=no`. Anything else, or no output, is red: a cancelled, failed, queued or running trusted
-  run, a check run that no Actions job stands behind, a same-named commit status, a run of another workflow or event, or
-  a run that is not listed under this pull request with base `main`. The command trusts everyone with write access to
-  the repository (see the "required workflow" item): it does not hold against such a
-  principal. Untested until the Gate 2 probes.
+- **Provenance of the green trusted check.** `dashboard-trusted.yml` runs on `pull_request_target`, so its run belongs to the base branch, not to the head of the pull
+  request: GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha` (see the `pull_request_target` entry of GitHub's "Events that trigger
+  workflows", https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target). Run the command below beside the
+  precondition-1 command and paste its output; it checks three things apart, and the last line must start with `PASS` and show `moved=no`: (1) the check run is the trusted
+  workflow's, on the base commit, and that commit is the current tip of `main` (a run on an older tip is red, and the merger starts a new run); (2) the run is this pull request's: it
+  is chosen by the head its job judged, not by the run's `pull_requests` list, which GitHub fills by matching a head or branch and which a run against the base branch probably does not
+  fill; the job prints one line, `judged pr_head=<40 hex> base=<40 hex>`, right after it tests its fetch against the head of the event (`test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"`),
+  and the command reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it; a run that judged another
+  head is another pull request's, or an older head's, and is ignored; (3) the newest run chosen that way judged the current head of the pull request (`judged=` equals `pr_head=`)
+  and merged it into the tip of `main`. Anything else, or no output, is red. Of the runs that judged the current head, the newest decides: if it was cancelled, failed, queued or running, the command is red. A run that stopped before its judged line judged nothing and is not counted, so an older run that judged the same head on the current tip then decides. Also red: a check run that no Actions job stands behind, a
+  same-named commit status, a run of another workflow or event, no run that judged the current head, a run on another base commit than the tip of `main`, or a judged base that is not
+  the tip. The command trusts everyone with write access to the repository (see the "required workflow" item): it does not hold against such a principal. Untested until the Gate 2
+  probes.
 
 ```
 bash <<'EOF'
@@ -421,7 +437,10 @@ d=$(mktemp -d); cd "$d"; echo "files in $d"
 sha1=$(gh pr view "$n" --repo "$r" --json headRefOid --jq .headRefOid < /dev/null)
 test "${#sha1}" -eq 40
 printf '%s\n' "$sha1" | grep -Eqx '[0-9a-f]{40}'
-gh api --paginate "repos/$r/commits/$sha1/check-runs?filter=all&per_page=100" --jq '.check_runs[] | select(.name == "oc-sandbox dashboard-trusted / required") | "\(.id) app=\(if .app.slug == "github-actions" then "yes" else "no" end)"' > cr.txt < /dev/null
+main_sha=$(gh api "repos/$r/branches/main" --jq .commit.sha < /dev/null)
+test "${#main_sha}" -eq 40
+printf '%s\n' "$main_sha" | grep -Eqx '[0-9a-f]{40}'
+gh api --paginate "repos/$r/commits/$main_sha/check-runs?filter=all&per_page=100" --jq '.check_runs[] | select(.name == "oc-sandbox dashboard-trusted / required") | "\(.id) app=\(if .app.slug == "github-actions" then "yes" else "no" end)"' > cr.txt < /dev/null
 test -s cr.txt
 : > runs.txt
 while read -r id app_ok; do
@@ -429,27 +448,36 @@ while read -r id app_ok; do
   test "$(wc -l < job.txt)" -eq 1
   grep -Eqx '[0-9]+ [0-9]+ [0-9]+ [0-9]+ ok=(yes|no)' job.txt
   read -r job_id check_id run_id attempt job_ok < job.txt
-  gh api "repos/$r/actions/runs/$run_id" --jq '"\(.run_number) path=\(.path as $p | if any([".github/workflows/dashboard-trusted.yml", ".github/workflows/dashboard-trusted.yml@main", ".github/workflows/dashboard-trusted.yml@refs/heads/main"][]; . == $p) then "yes" else "no" end) event=\(if .event == "pull_request_target" then "yes" else "no" end) head=\(if .head_sha == "'"$sha1"'" then "yes" else "no" end) match=\(if any(.pull_requests[]?; .number == '"$n"' and .base.ref == "main") then "yes" else "no" end)"' > run.txt < /dev/null
+  gh api "repos/$r/actions/runs/$run_id" --jq '"\(.run_number) path=\(.path as $p | if any([".github/workflows/dashboard-trusted.yml", ".github/workflows/dashboard-trusted.yml@main", ".github/workflows/dashboard-trusted.yml@refs/heads/main"][]; . == $p) then "yes" else "no" end) event=\(if .event == "pull_request_target" then "yes" else "no" end) head=\(if .head_sha == "'"$main_sha"'" then "yes" else "no" end)"' > run.txt < /dev/null
   test "$(wc -l < run.txt)" -eq 1
-  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no) match=(yes|no)' run.txt
-  read -r run_number path_ok event_ok head_ok pr_match < run.txt
+  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no)' run.txt
+  read -r run_number path_ok event_ok head_ok < run.txt
+  gh run view "$run_id" --repo "$r" --job "$job_id" --log > jlog.txt < /dev/null
+  awk -F'\t' '$2 == "Test-merge the head into main as objects and judge the merge"' jlog.txt > jstep.txt
+  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' jstep.txt || true)
+  pr_match=match=no
+  test "$(echo "$jline" | cut -d' ' -f2)" = "pr_head=$sha1" && pr_match=match=yes
   echo "$run_number $attempt $id $job_id $check_id $job_ok $path_ok $event_ok $head_ok $pr_match $app_ok $run_id" >> runs.txt
 done < cr.txt
 test "$(wc -l < runs.txt)" = "$(wc -l < cr.txt)"
 gh api --paginate "repos/$r/commits/$sha1/statuses?per_page=100" --jq '.[] | select(.context == "oc-sandbox dashboard-trusted / required") | .state' > st.txt < /dev/null
 test "$(wc -c < st.txt)" -eq 0
 sort -n -k1,1 -k2,2 -k3,3 runs.txt > sorted.txt
-awk '(seen[$1 " " $2]++ == 0 && NF == 12 && ($3 "") == ($4 "") && ($3 "") == ($5 "") && $7 == "path=yes" && $8 == "event=yes" && $9 == "head=yes" && $10 == "match=yes" && $11 == "app=yes") == 0 {bad=1} {ok=$6} END {exit (bad || NR == 0 || (ok == "ok=yes") == 0)}' sorted.txt
-newest=$(tail -n 1 sorted.txt); run_id=$(echo "$newest" | cut -d' ' -f12); job_id=$(echo "$newest" | cut -d' ' -f4)
+awk '$10 == "match=yes"' sorted.txt > ours.txt
+test -s ours.txt
+awk '(seen[$1 " " $2]++ == 0 && NF == 12 && ($3 "") == ($4 "") && ($3 "") == ($5 "") && $7 == "path=yes" && $8 == "event=yes" && $9 == "head=yes" && $11 == "app=yes") == 0 {bad=1} {ok=$6} END {exit (bad || NR == 0 || (ok == "ok=yes") == 0)}' ours.txt
+newest=$(tail -n 1 ours.txt); run_id=$(echo "$newest" | cut -d' ' -f12); job_id=$(echo "$newest" | cut -d' ' -f4)
 gh run view "$run_id" --repo "$r" --job "$job_id" --log > log.txt < /dev/null
 checkout=$(grep -m 1 -o 'HEAD is now at [0-9a-f]\{7,40\}' log.txt | cut -d' ' -f5)
 test -n "$checkout"
-main_sha=$(gh api "repos/$r/branches/main" --jq .commit.sha < /dev/null)
-test "${#main_sha}" -eq 40
-printf '%s\n' "$main_sha" | grep -Eqx '[0-9a-f]{40}'
 case "$main_sha" in "$checkout"*) moved=no ;; *) moved=yes ;; esac
 test "$moved" = no
-echo "PASS head=$sha1 runs=$(wc -l < runs.txt) newest=$newest checkout=$checkout main=$main_sha moved=$moved"
+awk -F'\t' '$2 == "Test-merge the head into main as objects and judge the merge"' log.txt > step.txt
+line=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' step.txt)
+judged=$(echo "$line" | cut -d' ' -f2 | cut -d= -f2); judged_base=$(echo "$line" | cut -d' ' -f3 | cut -d= -f2)
+test "$judged" = "$sha1"
+test "$judged_base" = "$main_sha"
+echo "PASS pr_head=$sha1 judged=$judged base=$main_sha runs=$(wc -l < runs.txt) newest=$newest checkout=$checkout moved=$moved"
 EOF
 ```
 
@@ -555,7 +583,9 @@ Each is a decision or a check of the operator, not something a file can do.
   is red: find out why before merging. If `main` has moved since that commit, push again or close and reopen the pull
   request.
 - **Gate 2 probes** (hosted, before the check is made required): the list is in the operator's private notes. Record
-  the observed behaviour there.
+  the observed behaviour there. Two questions have to be settled before the trusted check is made required: whether a required-check ruleset sees the trusted check run, which may be
+  attached to the tip of `main` (the run is against the base branch) and not to the head of the pull request; and whether `gh run view --log` maps log lines to step names (the provenance
+  command reads the judged line from the lines of one named step, and is red if it cannot).
 - **Allowed merge methods (ruleset `27794764` and the repository settings).** The repository settings allow merge
   commits only. Optional backstop: set the ruleset's `allowed_merge_methods` to merge only, so that a later change of
   the repository settings cannot turn another method on unseen. Rebase merges must stay off.

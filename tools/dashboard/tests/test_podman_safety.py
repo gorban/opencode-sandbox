@@ -81,8 +81,8 @@ HOST_PROGRAMS = ('/usr/bin/ls', '/usr/bin/cat', '/usr/bin/podman')
 # One frozen tuple of every name of box.py's guard and executor (host_command ... run_command, and the constants the guard reads): no patch, no
 # assignment, no setattr may name one. test_the_frozen_tuple_covers_the_guard_section compares it with the names box.py defines there.
 GUARD_NAMES = frozenset((
-    'ALL_FLAG', 'BIND_PROBE_CODE', 'BUILD_ARG_NAMES', 'BUILD_OPTIONS', 'BUILD_TAG_OK', 'CANARY_LISTENER', 'CANARY_LISTENER_SHA256',
-    'CONTAINER_ID', 'CONTROL_NETWORKS', 'DIGEST_REF', 'ENGINE_NAME', 'ENGINE_WORD', 'ENV_BIN', 'FAKE_MARKER', 'FAKE_TEMPLATES',
+    'CONTAINERFILE_LIMIT', '_REFUSED_WORDS', '_PARSER_DIRECTIVE', '_logical_lines', '_CONTINUATION_GAP', '_BLANK_AFTER_CONTINUATION', '_REMOTE_SOURCE', '_PINNED_IMAGE', '_MOUNT_TYPES', 'containerfile_problem', '_containerfile_ok', '_one_network_none', 'IMAGE_BUILD_NETWORK', 'NETWORKED_REFUSAL', 'NETWORKED_STEPS', 'refuse_networked', 'refuse_networked_build', 'SOCKET_EVENTS', '_check_label_filters', 'ALL_FLAG', 'BIND_PROBE_CODE', 'BUILD_ARG_NAMES', 'BUILD_OPTIONS', 'BUILD_TAG_OK', 'CANARY_LISTENER', 'CANARY_LISTENER_SHA256',
+    'CONTAINER_ID', 'DIGEST_REF', 'ENGINE_NAME', 'ENGINE_WORD', 'ENV_BIN', 'FAKE_MARKER', 'FAKE_TEMPLATES',
     'FILE_LIMITED_EXEC_SHA256', 'GIT', 'GIT_ENV', 'GIT_FLAGS', 'GIT_REV', 'GROUPS', 'GUARD_ENV_NAMES', 'GuardPlan', 'HOST_DISPATCH',
     'HOST_PATH', 'HOST_PROGRAMS', 'HOST_PYTHON', 'HostCommand', 'HostRunner', 'IMAGE_ID', 'IMAGE_REF', 'MIN_STALE_SECONDS',
     'MISE_BINARY_SHA256', 'MOUNT_OPTIONS', 'NAME_OK', 'NAME_PREFIX', 'NETWORK_BUILD', 'NETWORK_RUN', 'OWNER_MARKER', 'PODMAN', 'PROBE_NAME',
@@ -108,8 +108,8 @@ GUARD_NAMES = frozenset((
     'check_host_podman', 'check_program', 'check_run_args', 'checked_scratch_path', 'child_env', 'confirm_plan', 'entries_digest',
     'fake_host', 'fake_template_digest', 'git_argv', 'git_command', 'git_subject', 'git_writer_command', 'guard_command', 'guard_refuse',
     'host_command', 'host_inner_env', 'isolated_registry', 'kill_group', 'lane_root', 'latch_active', 'load_module', 'make_scratch_dir',
-    'make_scratch_storage', 'mentions_engine', 'negative_control_networks', 'observe_spawns', 'podman_guard', 'podman_run', 'probe_name',
-    'probe_tag', 'SCRATCH_DROPPED', 'SCRATCH_ENV', 'SCRATCH_VOUCHER', 'SCRATCH_VOUCHER_PATIENCE', '_scratch_vouched', '_vouch_for_child', '_stack_is_tests_only', '_open_recorded_dir', '_lane_file_child', '_sweep_dead_vouchers', '_remove_vouchers', '_remove_vouchers_when_done', '_MODULE_CODES', '_codes_of', '_cell_values', '_FILE_CODES', '_codes_of_file', '_equal_to_its_files_code', '_is_its_modules_own_code', '_register_module', 'record_lane_modules', 'mount_mode_ok', '_adopt_scratch', '_control_networks', '_inherit_scratch', '_scratch_entry_problem', '_scratch_for_children', 'real_host_attempts', 'real_host_latched', 'real_host_log_path', 'real_host_starts', 'record_read_path',
+    'make_scratch_storage', 'mentions_engine', 'observe_spawns', 'podman_guard', 'podman_run', 'probe_name',
+    'probe_tag', 'SCRATCH_DROPPED', 'SCRATCH_ENV', 'SCRATCH_VOUCHER', 'SCRATCH_VOUCHER_PATIENCE', '_scratch_vouched', '_vouch_for_child', '_open_recorded_dir', '_lane_file_child', '_sweep_dead_vouchers', '_remove_vouchers', '_remove_vouchers_when_done', '_MODULE_CODES', '_codes_of', '_cell_values', '_FILE_CODES', '_codes_of_file', '_equal_to_its_files_code', '_is_its_modules_own_code', '_register_module', 'record_lane_modules', 'mount_mode_ok', '_adopt_scratch', '_control_networks', '_inherit_scratch', '_scratch_entry_problem', '_scratch_for_children', 'real_host_attempts', 'real_host_latched', 'real_host_log_path', 'real_host_starts', 'record_read_path',
     'registry_contents', 'remove_scratch_tree', 'run_command', 'run_git_writer', 'run_program', 'spawn', 'stale_scratch_dirs', 'start',
     'supervised_start', 'sweep_stale_scratch', 'system_tmp',))
 PATCHERS = {'patch', 'object', 'setattr', 'multiple', 'setitem', 'dict'}
@@ -1367,15 +1367,14 @@ class TheTree(unittest.TestCase):
             self.assertIn(name, GUARD_NAMES)
         self.assertIsInstance(GUARD_NAMES, frozenset)
 
-    def test_only_tests_name_the_negative_control_networks_and_only_box_names_the_scratch_variable(self):
-        """Run-1 fix round 2. (a) `box.negative_control_networks()` opens the networks that reach the host; box.py defines it and refuses a caller that is
-        not a file below tools/dashboard/tests (a test asserts that), and no file outside tests/ names it at all. (b) `OC_DASHBOARD_SCRATCH` is written
+    def test_no_file_names_the_negative_control_networks_and_only_box_names_the_scratch_variable(self):
+        """Run-1 fix round 2, no-network round 2. (a) `negative_control_networks()` is gone (the last deliberate network door): only the tests that assert its absence name it. (b) `OC_DASHBOARD_SCRATCH` is written
         by `box._child_env` and nowhere else: no file but box.py (and the guard's own two tests, which build forged lists) names it, and box.py assigns
         it in exactly one place."""
         for path in sorted(DASHBOARD.rglob('*.py')):
             rel = path.relative_to(DASHBOARD).as_posix()
             text = path.read_text(encoding='utf-8')
-            if not rel.startswith('tests/') and rel != 'box.py':
+            if rel not in (*EXEMPT, 'tests/test_no_network.py'):
                 self.assertNotIn('negative_control_networks', text, rel)
                 self.assertNotIn('_control_networks', text, rel)
             if rel not in ('box.py', *EXEMPT):
@@ -1396,9 +1395,6 @@ class TheTree(unittest.TestCase):
                  and any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Subscript) and getattr(t.slice, 'id', '') == 'SCRATCH_ENV' for t in n.targets)
                          for n in ast.walk(fn))]
         self.assertEqual(owner, ['_child_env'])
-        calls = [fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
-                 and any(isinstance(n, ast.Call) and getattr(n.func, 'id', '') == '_control_networks' for n in ast.walk(fn))]
-        self.assertEqual(calls, ['negative_control_networks'])
 
     def test_no_product_module_imports_anything_from_the_tests(self):
         """Run-1 fix round 3 (R2-P3-1): the fixture of the negative controls and every other test-only door judge the files on the stack; a product file that

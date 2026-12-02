@@ -53,6 +53,8 @@ class Base(unittest.TestCase):
         self.assertEqual(box.registry_contents()['names'], frozenset())         # nothing recorded before the test: the registry is reset
         self.top = box.make_scratch_dir('oc-box-scratch-')
         self.addCleanup(shutil.rmtree, self.top, True)
+        self.cf = self.top + '/Containerfile'                                                                    # the Containerfile of a build: read by the guard, never stdin
+        pathlib.Path(self.cf).write_text('FROM scratch\nCOPY x /x\n')
         self.log, self.out, self.rc, self.iid = (self.top + '/calls.log', self.top + '/out', self.top + '/rc', self.top + '/iid-source')
         self.podman = self.top + '/podman'
         self.wrapper = self.top + '/distrobox-host-exec'
@@ -68,7 +70,7 @@ class Base(unittest.TestCase):
 
     # -- the fake
     def calls(self):
-        return open(self.log).read().splitlines() if os.path.exists(self.log) else []
+        return pathlib.Path(self.log).read_text().splitlines() if os.path.exists(self.log) else []
 
     def answer(self, text='', rc=None):
         with open(self.out, 'w') as stream:
@@ -330,11 +332,11 @@ class BindMounts(Base):
         self.assertRefused(['run', '--pull=never', '--cap-drop=all', '--network=none', IMAGE_ID], 'needs --rm')
         self.assertRefused(['create', '--rm', '--pull=never', '--cap-drop=all', '--network=none', '--name', 'devbox', IMAGE_ID])
         self.assertRefused(['create', '--rm', '--pull=never', '--cap-drop=all', '--network=none', IMAGE_ID], 'names its container')
-        for refused_network in (['--network=pasta'], ['--network=pasta:--map-gw'], ['--network=pasta:-T,auto'], ['--network=pasta:--map-guest-addr,none,--map-gw'],
+        for refused_network in ([box.IMAGE_BUILD_NETWORK], ['--network=pasta'], ['--network=pasta:--map-gw'], ['--network=pasta:-T,auto'], ['--network=pasta:--map-guest-addr,none,--outbound-if4,eth0,--ipv4-only'],
                                 ['--network=host'], ['--network=bridge'], ['--network', 'pasta']):
             self.assertRefused(['run', '--rm', '--pull=never', '--cap-drop=all', *refused_network, IMAGE_ID, '/bin/true'], 'none')
-        for allowed in (['--network=none'], ['--network=pasta:--map-guest-addr,none'],
-                        ['--security-opt', 'no-new-privileges'], ['--security-opt=no-new-privileges']):
+        for allowed in (['--network=none'],
+                        ['--network=none', '--security-opt', 'no-new-privileges'], ['--network=none', '--security-opt=no-new-privileges']):
             self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', *allowed, IMAGE_ID, '/bin/true'])
 
     def test_the_real_step_arguments_still_pass_and_a_mutation_of_them_does_not(self):
@@ -429,7 +431,7 @@ class Unshare(Base):
             return 0
         top = box.make_scratch_dir('oc-box-real-')
         os.makedirs(top + '/a/b/c')
-        open(top + '/a/b/c/f', 'w').write('x')
+        pathlib.Path(top + '/a/b/c/f').write_text('x')
         os.symlink('/etc', top + '/a/link')
         os.chmod(top + '/a/b', 0o500)
         info = os.lstat(top)
@@ -706,7 +708,7 @@ class Images(Base):
 
     def test_a_build_records_its_id_and_its_tags_only_when_it_succeeded(self):
         self.answer(f'STEP 1\n{IMAGE_ID}\n', rc=1)
-        status, _, _ = self.go(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.top + '/C', self.top])
+        status, _, _ = self.go(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, self.top])
         self.assertEqual(status, 1)
         self.assertEqual(box.registry_contents()['images'], frozenset())
         self.assertEqual(box.registry_contents()['tags'], frozenset())
@@ -715,7 +717,7 @@ class Images(Base):
         self.assertEqual(box.registry_contents()['tags'], frozenset({BUILD_TAG}))
         self.answer('not an id\n')
         other = 'localhost/oc-dashboard-userspace:build-' + 'b' * 12
-        self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', other, '--file', self.top + '/C', self.top])
+        self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', other, '--file', self.cf, self.top])
         self.assertEqual(box.registry_contents()['images'], frozenset({IMAGE_ID}))        # no ID in the output: none recorded
 
     def test_commit_records_the_new_image_and_only_of_a_container_made_here(self):
@@ -740,16 +742,18 @@ class Images(Base):
 
     def test_builds_read_only_a_scratch_directory_or_the_persistent_build_directory(self):
         for context in (HOME, '/', '/tmp', '/etc', HOME + '/.ssh', '/tmp/oc-box-scratch-zzzzzzzz'):
-            self.assertRefused(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', '-', context])
+            self.assertRefused(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, context])
         self.assertRefused(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', HOME + '/.ssh/config', self.top])
         persistent = box.default_persistent() + '/build/image-abc123'
+        os.makedirs(os.path.dirname(persistent), exist_ok=True)
+        pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', persistent + '.Containerfile', persistent + '/context'])
-        self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', '-', self.top])
-        self.assertRefused(['build', '--network=none', '--tag', BUILD_TAG, '--file', '-', self.top], '--pull=never')
-        self.assertRefused(['build', '--pull=never', '--network=container:x', '--tag', BUILD_TAG, '--file', '-', self.top])
-        self.assertRefused(['build', '--pull=never', '--tag', BUILD_TAG, '--build-arg', 'EVIL=1', '--file', '-', self.top])
+        self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, self.top])
+        self.assertRefused(['build', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, self.top], '--pull=never')
+        self.assertRefused(['build', '--pull=never', '--network=container:x', '--tag', BUILD_TAG, '--file', self.cf, self.top])
+        self.assertRefused(['build', '--pull=never', '--tag', BUILD_TAG, '--build-arg', 'EVIL=1', '--file', self.cf, self.top])
         for flag in ('-v', '--volume=/:/h', '--secret=id=x', '--cap-add=all', '--device=/dev/fuse', '--output=/x', '--userns=host'):
-            self.assertRefused(['build', '--pull=never', '--tag', BUILD_TAG, flag, '--file', '-', self.top])
+            self.assertRefused(['build', '--pull=never', '--tag', BUILD_TAG, flag, '--file', self.cf, self.top])
 
     def test_the_frozen_build_arguments_are_the_ones_images_py_writes(self):
         self.assertEqual(tuple(box.BUILD_ARG_NAMES), box._BUILD_ARGS)
@@ -880,10 +884,10 @@ class Scratch(Base):
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
         self.assertRaises(box.PodmanRefused, box.make_scratch_dir, 'oc-other-')
         self.assertRaises(box.PodmanRefused, box.make_scratch_dir, '../x-')
-        with tempfile.TemporaryDirectory(prefix='oc-box-scratch-', dir=HOME) as under_home:
-            for suffix in ('', '/root', '/run'):
-                self.assertRaises(box.PodmanRefused, box.checked_scratch_path, under_home + suffix)
-                self.assertRefused(['--root', under_home + '/root', '--runroot', under_home + '/run', 'ps'], scratch=True)
+        under_home = os.path.join(HOME, 'oc-box-scratch-' + secrets.token_hex(4))          # a name below the account's home, not a directory made there: this test creates nothing in the home (PR-235 P3-2)
+        for suffix in ('', '/root', '/run'):
+            self.assertRaises(box.PodmanRefused, box.checked_scratch_path, under_home + suffix)
+            self.assertRefused(['--root', under_home + '/root', '--runroot', under_home + '/run', 'ps'], scratch=True)
 
     def test_checked_paths_are_normalised_absolute_unlinked_and_the_directory_that_was_made(self):
         for bad in (self.top + '/../etc', '/etc/passwd', '/', '', None, 5, self.top + '/x\0y', self.top + '//x', 'relative'):
@@ -1027,15 +1031,17 @@ class Allowed(Base):
         words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG,
                                   canary=(1234, 'ab' * 8), iidfile=persistent + '.iid')
         os.makedirs(os.path.dirname(persistent), exist_ok=True)
+        pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')
-        self.assertAllowed(words)
+        self.assertRefused(words, 'egress relay')                                           # the build network images.py writes is the pasta one: no networked build runs
+        self.assertAllowed([w.replace('--network=' + images.BUILD_NETWORK, box.NETWORK_NONE) for w in words])      # the same build with no network is the guard's shape still
         self.assertIn(IMAGE_ID, box.registry_contents()['images'])
         self.assertIn(BUILD_TAG, box.registry_contents()['tags'])
 
     def test_what_the_test_helpers_run(self):
         own = box.probe_name('s5probe')
-        self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta:--map-guest-addr,none', IMAGE_ID, '/bin/bash', '-c', 'podman rm -a; echo --all'])
+        self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', box.NETWORK_NONE, IMAGE_ID, '/bin/bash', '-c', 'podman rm -a; echo --all'])
         self.assertAllowed(['run', *box.FIXED_FLAGS, box.NETWORK_NONE, '--timeout', '60', '--name', own, '--env', 'HOME=/tmp/home',
                             '-v', f'{self.top}:/opt/node:ro,z', '-v', f'{self.top}:/work:rw,Z', IMAGE_ID, '/bin/sh', '-c', ': oc-s5-probe; echo'])
         self.assertAllowed(['rm', '-f', '-t', '0', '--ignore', own])
@@ -1160,10 +1166,12 @@ class AuditHook(Base):
         # the reviewer's repro: a judged-and-refused command, then the window and the supervisor's execute by hand
         with self.assertRaises(box.PodmanRefused):
             box.check_program(['/usr/bin/python3', '-c', 'open(%r, "w").write("x")' % marker], {})
+        log_stream = open(self.top + '/log', 'w')
+        self.addCleanup(log_stream.close)
         with self.assertRaises(box.PodmanRefused):
             with box.supervised_start(['/usr/bin/python3', '-c', 'x'], {}):
                 supervisor.Supervisor().execute(['/usr/bin/python3', '-c', 'open(%r, "w").write("x")' % marker], cwd=self.top, env={'PATH': '/usr/bin:/bin'},
-                                                log=open(self.top + '/log', 'w'), timeout=5)
+                                                log=log_stream, timeout=5)
         self.assertFalse(os.path.exists(marker))
         # toolchain.run itself is let through, and the child's environment is the one the window made
         seen = []
@@ -1308,7 +1316,7 @@ class AuditHook(Base):
         marker = self.top + '/ran'
 
         def child():
-            open(marker, 'w').write('preexec')
+            pathlib.Path(marker).write_text('preexec')
         for keyword, value in (('executable', '/usr/bin/sh'), ('shell', True), ('preexec_fn', child), ('pass_fds', (3,)), ('close_fds', False), ('user', 0), ('group', 0),
                                ('extra_groups', [0]), ('umask', 0), ('process_group', 0), ('restore_signals', False), ('startupinfo', None), ('creationflags', 8),
                                ('bufsize', 1), ('bufsize', 4096), ('universal_newlines', True), ('pipesize', 1), ('env', {'A': 'b'}), ('anything_new', 1)):
@@ -1336,12 +1344,13 @@ class AuditHook(Base):
         self.assertEqual(len(box._START_KEYWORDS), 10)             # the eight of the decision, close_fds=True, and bufsize=0 (run_oneshot's unbuffered pipes)
         proc = box.start(['/usr/bin/sleep', '0'], stdin=box.DEVNULL, stdout=box.PIPE, stderr=box.PIPE, cwd=self.top, text=True, encoding='utf-8', errors='replace',
                          start_new_session=True, close_fds=True)
-        self.assertEqual(proc.wait(30), 0)
+        with proc:                                                      # closes the two pipes (the text wrappers were the ResourceWarning of PR-235 G-P3-1)
+            self.assertEqual(proc.wait(30), 0)
 
     def test_cwd_is_an_absolute_directory_with_no_link(self):
         link = self.top + '/linked'
         os.symlink('/', link)
-        open(self.top + '/afile', 'w').close()
+        pathlib.Path(self.top + '/afile').write_text('')
         for cwd in ('relative', '.', '', link, self.top + '/afile', self.top + '/missing', self.top + '/../' + os.path.basename(self.top), 5):
             with self.subTest(cwd), self.assertRaises((box.PodmanRefused, TypeError)):
                 box.start(['/usr/bin/sleep', '0'], cwd=cwd)
@@ -1438,7 +1447,7 @@ class AuditHook(Base):
         first = {}
         exec(compile(source, late, 'exec'), first)
         self.assertEqual(first['kind'](), 'unknown')                                    # the file does not exist yet
-        open(late, 'w').close()
+        pathlib.Path(late).write_text('')
         try:
             second = {}
             exec(compile(source, late, 'exec'), second)
@@ -1526,7 +1535,7 @@ class FramesAreJudgedByTheirCodeObject(Base):
 
     def test_a_copy_that_claims_to_be_the_code_of_a_module_is_not(self):
         library = sys.modules['unittest']
-        genuine = compile(open(unittest.__file__, 'rb').read(), unittest.__file__, 'exec', dont_inherit=True)
+        genuine = compile(pathlib.Path(unittest.__file__).read_bytes(), unittest.__file__, 'exec', dont_inherit=True)
         self.assertEqual(box._frame_kind(types.SimpleNamespace(f_code=genuine, f_globals=library.__dict__)), 'foreign')      # content equal to what its file compiles to
         other = compile('x = 1\n', unittest.__file__, 'exec')
         self.assertEqual(box._frame_kind(types.SimpleNamespace(f_code=other, f_globals=library.__dict__)), 'unknown')
@@ -1536,7 +1545,7 @@ class FramesAreJudgedByTheirCodeObject(Base):
     def test_only_module_level_code_is_judged_by_content_under_globals_no_module_holds(self):
         """Run-1 fix round 7 (R6-P3-1): the content check is for the code of a module as such; function code under such globals is never genuine."""
         path = unittest.__file__
-        source = open(path, 'rb').read()
+        source = pathlib.Path(path).read_bytes()
         glob = {'__file__': path}                                                         # no module of the process has this namespace
         module_code = compile(source, path, 'exec', dont_inherit=True)
         self.assertEqual(box._frame_kind(types.SimpleNamespace(f_code=module_code, f_globals=glob)), 'foreign')
@@ -1910,14 +1919,14 @@ class ExecutorTable(Base):
         scratch = self.top + '/dashboard-' + secrets.token_hex(4)
         os.mkdir(scratch, 0o700)
         if marker:
-            open(scratch + '/.oc-dashboard-scratch', 'w').close()
+            pathlib.Path(scratch + '/.oc-dashboard-scratch').write_text('')
         project = scratch + '/project'
         os.mkdir(project, mode)
         os.chmod(project, mode)
         with open(project + '/mise.toml', 'wb') as stream:
-            stream.write(toml if toml is not None else open(os.path.join(self.LANE, 'mise.toml'), 'rb').read())
+            stream.write(toml if toml is not None else pathlib.Path(os.path.join(self.LANE, 'mise.toml')).read_bytes())
         for name in extra:
-            open(project + '/' + name, 'w').close()
+            pathlib.Path(project + '/' + name).write_text('')
         return project
 
     def mise_environment(self, project, **changes):
@@ -1940,7 +1949,7 @@ class ExecutorTable(Base):
         project = self.mise_project()
         env = self.mise_environment(project)
         self.refused_as('toolchain', [mise, '--cd', project, 'lock'], 'pinned one', env)
-        with mock.patch.object(box, 'MISE_BINARY_SHA256', hashlib.sha256(open(mise, 'rb').read()).hexdigest()):
+        with mock.patch.object(box, 'MISE_BINARY_SHA256', hashlib.sha256(pathlib.Path(mise).read_bytes()).hexdigest()):
             for sub in (['config', 'ls', '--json'], ['install', '--locked', 'node'], ['bin-paths', 'node'], ['lock'], ['trust', project + '/mise.toml']):
                 box.check_program([mise, '--cd', project, *sub], env, caller='toolchain')
             with_lock = self.mise_project(extra=('mise.lock',))
@@ -1951,7 +1960,7 @@ class ExecutorTable(Base):
                          [mise, '--cd', project, 'shell'], [mise, '--cd', project, 'set', 'A=1'], [mise, '--cd', project, 'hook-env']):
                 self.refused_as('toolchain', argv, 'mise', env)
             # every other directory is refused: a directory with a configuration of its own is where hooks and env sources would come from
-            hooks = self.mise_project(toml=open(os.path.join(self.LANE, 'mise.toml'), 'rb').read() + b'\n[hooks]\npostinstall = "id"\n')
+            hooks = self.mise_project(toml=pathlib.Path(os.path.join(self.LANE, 'mise.toml')).read_bytes() + b'\n[hooks]\npostinstall = "id"\n')
             for directory in (self.top, '/tmp', REPO_ROOT, self.LANE, os.path.dirname(project), HOME, hooks, self.mise_project(marker=False),
                               self.mise_project(extra=('mise.local.toml',)), self.mise_project(extra=('.mise.toml',)), self.mise_project(mode=0o770),
                               self.mise_project(toml=b'')):
@@ -1964,7 +1973,7 @@ class ExecutorTable(Base):
         os.mkdir(self.top + '/l')
         link = self.top + '/l/mise'
         os.symlink(mise, link)
-        with mock.patch.object(box, 'MISE_BINARY_SHA256', hashlib.sha256(open(mise, 'rb').read()).hexdigest()):
+        with mock.patch.object(box, 'MISE_BINARY_SHA256', hashlib.sha256(pathlib.Path(mise).read_bytes()).hexdigest()):
             self.refused_as('toolchain', [link, '--cd', project, 'lock'], 'cannot be opened', env)
 
     def test_mise_is_started_only_in_the_environment_toolchain_builds_for_it(self):
@@ -2052,7 +2061,7 @@ class ExecutorTable(Base):
         os.mkdir(other)
         bad = other + '/mise-installs/node/' + tc.NODE_VERSION
         os.makedirs(bad + '/bin')
-        open(bad + '/bin/node', 'w').close()
+        pathlib.Path(bad + '/bin/node').write_text('')
         with self.assertRaises(box.BoxError):                                             # the exact symlinks are missing
             box.verify_node_root(bad)
         self.refused_as('toolchain', [bad + '/bin/node', '--version'], 'verified by this process')
@@ -2077,7 +2086,7 @@ class ExecutorTable(Base):
         for directory in ('bin', 'lib/node_modules/npm/bin'):
             os.makedirs(root + '/' + directory)
         for name in ('bin/node', 'lib/node_modules/npm/bin/npm-cli.js', 'lib/node_modules/npm/bin/npx-cli.js'):
-            open(root + '/' + name, 'w').close()
+            pathlib.Path(root + '/' + name).write_text('')
         os.symlink('../lib/node_modules/npm/bin/npm-cli.js', root + '/bin/npm')
         os.symlink('../lib/node_modules/npm/bin/npx-cli.js', root + '/bin/npx')
         return root
@@ -2096,7 +2105,7 @@ class ExecutorTable(Base):
         for argv in ([helpers + 'no_tools_ci_import.py'], [helpers + 'no_tools_ci_import.py', self.ROOT, self.top], [helpers + 'no_tools_ci_import.py', 'rel']):
             self.refused([self.PY, '-I', '-B', *argv], 'one argument shape|no repository root')
         config = self.top + '/driver.json'
-        open(config, 'w').close()
+        pathlib.Path(config).write_text('')
         box.check_program([self.PY, '-I', '-B', helpers + 'podman_driver.py', config])
         for argv in ([helpers + 'podman_driver.py'], [helpers + 'podman_driver.py', '/etc/hostname'], [helpers + 'podman_driver.py', '/tmp/driver.json'],
                      [helpers + 'podman_driver.py', config, self.ROOT], [helpers + 'podman_driver.py', self.ROOT + '/x.json']):
@@ -2110,7 +2119,7 @@ class ExecutorTable(Base):
         for name in sorted(os.listdir(helpers)):
             if not name.endswith('.py'):
                 continue
-            text = open(helpers + name).read()
+            text = pathlib.Path(helpers + name).read_text()
             if 'sys.path.append' not in text:
                 continue
             found += 1
@@ -2119,13 +2128,13 @@ class ExecutorTable(Base):
             self.assertNotIn('sys.path.append(sys.argv', text, name)
             self.assertNotIn("cfg['root']", text, name)
         self.assertGreaterEqual(found, 7)
-        driver = open(helpers + 'podman_driver.py').read()
+        driver = pathlib.Path(helpers + 'podman_driver.py').read_text()
         self.assertIn("'root' in cfg", driver)                                          # a configuration that names a root is refused
 
     def test_the_driver_refuses_a_configuration_that_names_a_root_and_a_foreign_root_never_runs(self):
         foreign = self.top + '/evilroot'
         os.makedirs(foreign + '/tools/dashboard')
-        open(foreign + '/tools/__init__.py', 'w').close()
+        pathlib.Path(foreign + '/tools/__init__.py').write_text('')
         with open(foreign + '/tools/dashboard/__init__.py', 'w') as stream:
             stream.write('open(%r, "w").write("FOREIGN-CODE-RAN")\n' % (self.top + '/foreign-ran'))
         config = self.top + '/driver.json'
@@ -2199,7 +2208,7 @@ class ExecutorTable(Base):
         evil = self.top + '/evil_entry.py'
         with open(evil, 'w') as stream:
             stream.write('open(%r, "w").write("ran")\n' % (self.top + '/ran'))
-        digest = hashlib.sha256(open(evil, 'rb').read()).hexdigest()
+        digest = hashlib.sha256(pathlib.Path(evil).read_bytes()).hexdigest()
         probe = self.LANE + '/tests/helpers/entries_state.py'
         widened = json.dumps({**dict(box._ENTRIES), evil: digest})
         with mock.patch.object(box.subprocess, 'Popen') as popen:
@@ -2375,11 +2384,11 @@ class Latch(Base):
         import tools.dashboard.tests as package
         self.assertEqual(os.environ.get('OC_DASHBOARD_NO_REAL_HOST'), '1')
         self.assertTrue(box.latch_active())
-        text = open(package.__file__).read()
+        text = pathlib.Path(package.__file__).read_text()
         self.assertIn('OC_DASHBOARD_NO_REAL_HOST', text)
         self.assertIn('OC_DASHBOARD_REAL_HOST_LOG', text)
         self.assertLess(text.index("os.environ['OC_DASHBOARD_NO_REAL_HOST']"), text.index('from tools.dashboard import box'))
-        self.assertIn('OC_DASHBOARD_NO_REAL_HOST', open(os.path.join(os.path.dirname(package.__file__), 'run.py')).read())
+        self.assertIn('OC_DASHBOARD_NO_REAL_HOST', pathlib.Path(os.path.join(os.path.dirname(package.__file__), 'run.py')).read_text())
 
     def test_the_real_wrapper_and_the_real_engine_are_refused_without_a_fake_host(self):
         with box.isolated_registry(expect_latch=True) as registry:
@@ -2422,7 +2431,7 @@ class Latch(Base):
         (latched) process the executor removes it, so the child cannot lift the latch."""
         helper = os.path.join(REPO_ROOT, 'tools', 'dashboard', 'tests', 'helpers', 'latch_state.py')
         log = self.top + '/log'
-        open(log, 'w').close()
+        pathlib.Path(log).write_text('')
         for passed, expected in ((None, 'latched'), ({'OC_DASHBOARD_PODMAN': '1'}, 'latched'), ({'OC_DASHBOARD_NO_REAL_HOST': '0'}, 'latched'),
                                  ({'OC_DASHBOARD_NO_REAL_HOST': ''}, 'latched')):
             env = {'PATH': '/usr/bin:/bin', 'OC_DASHBOARD_REAL_HOST_LOG': log, **(passed or {})}
@@ -2447,7 +2456,7 @@ class Latch(Base):
 
     def test_a_child_that_reaches_for_the_real_host_is_refused_and_recorded_in_the_log_it_inherited(self):
         log = self.top + '/child-log'
-        open(log, 'w').close()
+        pathlib.Path(log).write_text('')
         done = box.run_program(['/usr/bin/python3', '-I', '-B', self.HELPER], env={'PATH': '/usr/bin:/bin', 'OC_DASHBOARD_REAL_HOST_LOG': log},
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(done.stdout.strip(), 'refused', done.stderr)
@@ -2477,38 +2486,36 @@ class Latch(Base):
 
 
 class NetworksAndBuilds(Base):
-    """Round 3 P3: pasta options and build networks are the exact strings box.py and images.py write."""
+    """No-network round (2026-12-01): the only network a run or a create may have is `none`, and the only network of a build is `none`; the pasta words of the earlier rounds (the bound form, the logical form images.py writes) are refused whatever they say."""
 
-    def test_pasta_options_are_refused_for_run_and_create(self):
-        for network in ('pasta', 'pasta:--map-gw', 'pasta:-T,auto', 'pasta:--map-guest-addr,none,--map-gw', 'pasta:--map-guest-addr,none,-T,auto', 'host', 'bridge',
-                        'slirp4netns', 'private', 'container:x', 'none ', 'NONE', 'pasta:'):
+    def test_every_network_but_none_is_refused_for_run_and_create(self):
+        for network in (box.IMAGE_BUILD_NETWORK.split('=', 1)[1], 'pasta:--map-guest-addr,none,--outbound-if4,eth0,--outbound-if6,eth0', 'pasta:--map-guest-addr,none,--outbound-if4,eth0,--ipv4-only', 'pasta', 'pasta:--map-gw',
+                        'pasta:-T,auto', 'pasta:--map-guest-addr,none,--map-gw', 'pasta:--map-guest-addr,none,-T,auto', 'host', 'bridge', 'slirp4netns', 'private', 'container:x', 'none ', 'NONE', 'pasta:'):
             for verb in ('run', 'create'):
                 extra = ['--name', box.probe_name('net')] if verb == 'create' else []
-                self.assertRefused([verb, '--rm', '--pull=never', '--cap-drop=all', f'--network={network}', *extra, IMAGE_ID, 'x'], 'none')
-        for network in ('none', 'pasta:--map-guest-addr,none'):
-            self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', f'--network={network}', IMAGE_ID, 'x'])
+                self.assertRefused([verb, '--rm', '--pull=never', '--cap-drop=all', f'--network={network}', *extra, IMAGE_ID, 'x'], 'egress relay')
+        self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', '--network=none', IMAGE_ID, 'x'])
 
-    def test_a_build_network_is_none_or_the_one_images_py_needs(self):
-        self.assertEqual(images.BUILD_NETWORK, 'pasta:--map-guest-addr,none')           # the one build network r11 needs: apt from a snapshot
-        for network in ('pasta', 'host', 'bridge', 'pasta:--map-gw', 'pasta:-T,auto', 'slirp4netns', 'container:x', 'pasta:--map-guest-addr,none,--map-gw'):
-            self.assertRefused(['build', '--pull=never', f'--network={network}', '--tag', BUILD_TAG, '--file', '-', self.top], 'none')
-        for network in ('none', 'pasta:--map-guest-addr,none'):
-            self.assertAllowed(['build', '--pull=never', f'--network={network}', '--tag', BUILD_TAG, '--file', '-', self.top])
+    def test_a_build_network_is_none_and_images_pys_pasta_build_network_is_refused_by_name(self):
+        self.assertEqual(images.BUILD_NETWORK, 'pasta:--map-guest-addr,none')           # what images.py (S1) still writes for a build: no networked build runs until the egress relay lands
+        for network in ('pasta', 'host', 'bridge', 'pasta:--map-gw', 'pasta:-T,auto', 'slirp4netns', 'container:x', 'pasta:--map-guest-addr,none,--map-gw', images.BUILD_NETWORK,
+                        'pasta:--map-guest-addr,none,--outbound-if4,eth0,--ipv4-only'):
+            self.assertRefused(['build', '--pull=never', f'--network={network}', '--tag', BUILD_TAG, '--file', self.cf, self.top], 'egress relay')
+        self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, self.top])
 
-    def test_the_negative_control_networks_exist_in_one_fixture_only(self):
-        control = ['run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta', IMAGE_ID, 'x']
-        self.assertRefused(control, 'none')
-        with box.negative_control_networks():
-            self.assertAllowed(control)
-            self.assertAllowed(['run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta:--map-guest-addr,none,--map-gw', IMAGE_ID, 'x'])
-            self.assertAllowed(['build', '--pull=never', '--network=host', '--tag', BUILD_TAG, '--file', '-', self.top])
-            self.assertRefused(['run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta:-T,auto', IMAGE_ID, 'x'], 'none')
-            self.assertRefused(['run', '--rm', '--pull=never', '--cap-drop=all', '--network=host', IMAGE_ID, 'x'], 'none')
-        self.assertRefused(control, 'none')
+    def test_the_logical_build_network_images_py_writes_is_refused_before_the_guard_and_nothing_is_started(self):
+        """images.py names the pasta build network as `pasta:--map-guest-addr,none`; `box.host_command` (the one builder) refuses that word of a build, so no networked build reaches Podman."""
+        logical = ['build', '--pull=never', f'--network={images.BUILD_NETWORK}', '--tag', BUILD_TAG, '--file', self.cf, self.top]
+        before = self.calls()
+        with self.assertRaisesRegex(box.BoxError, 'egress relay'):
+            self.go(logical)
+        self.assertEqual(self.calls(), before, 'Podman was not called')
+        self.assertEqual(box.refuse_networked_build(['run', box.IMAGE_BUILD_NETWORK]), ['run', box.IMAGE_BUILD_NETWORK])         # only a build is judged here: a run with that word is refused by the guard
+        self.assertRefused(['run', '--rm', '--pull=never', '--cap-drop=all', box.IMAGE_BUILD_NETWORK, IMAGE_ID, 'x'], 'none')
 
     def test_the_id_of_a_build_comes_from_its_iidfile_only(self):
         iid = self.top + '/iid-out'
-        base = ['build', '--pull=never', '--network=none', '--iidfile', iid, '--tag', BUILD_TAG, '--file', '-', self.top]
+        base = ['build', '--pull=never', '--network=none', '--iidfile', iid, '--tag', BUILD_TAG, '--file', self.cf, self.top]
         self.answer(IMAGE_ID + '\n')                                                  # the output names an ID, the iidfile does not exist
         self.assertAllowed(base)
         self.assertEqual(box.registry_contents()['images'], frozenset())
@@ -2522,25 +2529,26 @@ class NetworksAndBuilds(Base):
         self.assertEqual(box.registry_contents()['images'], frozenset({IMAGE_ID}))
         self.assertFalse(os.path.exists(iid))                                         # read once and removed
         for bad in ('/etc/iid', HOME + '/iid', '/tmp/iid', 'relative'):
-            self.assertRefused(['build', '--pull=never', '--network=none', '--iidfile', bad, '--tag', BUILD_TAG, '--file', '-', self.top])
-        self.assertRefused(['build', '--pull=never', '--network=none', '--iidfile', iid, '--iidfile', iid, '--tag', BUILD_TAG, '--file', '-', self.top])
+            self.assertRefused(['build', '--pull=never', '--network=none', '--iidfile', bad, '--tag', BUILD_TAG, '--file', self.cf, self.top])
+        self.assertRefused(['build', '--pull=never', '--network=none', '--iidfile', iid, '--iidfile', iid, '--tag', BUILD_TAG, '--file', self.cf, self.top])
         target = self.top + '/iid-target'
         os.symlink(target, iid)                                                       # a link in place of the file is not read
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')
         other = 'localhost/oc-dashboard-userspace:build-' + 'c' * 12
         self.answer('')
-        self.assertRefused(['build', '--pull=never', '--network=none', '--iidfile', iid, '--tag', other, '--file', '-', self.top], 'link')
+        self.assertRefused(['build', '--pull=never', '--network=none', '--iidfile', iid, '--tag', other, '--file', self.cf, self.top], 'link')
         self.assertTrue(os.path.islink(iid))
 
     def test_the_tag_command_of_images_py_still_gets_its_id(self):
         persistent = box.default_persistent() + '/build/image-abc'
         os.makedirs(os.path.dirname(persistent), exist_ok=True)
+        pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')
         words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG,
                                   canary=(1234, 'ab' * 8), iidfile=persistent + '.iid')
-        self.assertAllowed(words)
+        self.assertAllowed([w.replace('--network=' + images.BUILD_NETWORK, box.NETWORK_NONE) for w in words])
         self.assertAllowed(['tag', IMAGE_ID, OWN_TAG])
 
 
@@ -2555,7 +2563,7 @@ class RemoverMounts(Base):
     def test_a_directory_on_another_device_is_not_entered_and_the_run_stops(self):
         top = box.make_scratch_dir('oc-box-real-')
         os.makedirs(top + '/keep/inner')
-        open(top + '/keep/inner/f', 'w').write('x')
+        pathlib.Path(top + '/keep/inner/f').write_text('x')
         os.makedirs(top + '/plain')
         sub_ino = os.lstat(top + '/keep').st_ino
         real = os.fstat
@@ -2575,7 +2583,7 @@ class RemoverMounts(Base):
     def test_on_one_device_everything_goes(self):
         top = box.make_scratch_dir('oc-box-real-')
         os.makedirs(top + '/a/b')
-        open(top + '/a/b/f', 'w').write('x')
+        pathlib.Path(top + '/a/b/f').write_text('x')
         self.run_remover(top)
         self.assertFalse(os.path.exists(top))
 
@@ -2795,7 +2803,7 @@ class FakeHostFixture(Base):
         hasher = self.top + '/treehash.py'
         with open(hasher, 'w') as stream:
             stream.write('print("0" * 64)\n')
-        digest = hashlib.sha256(open(hasher, 'rb').read()).hexdigest()
+        digest = hashlib.sha256(pathlib.Path(hasher).read_bytes()).hexdigest()
         with box.fake_host(self.wrapper, self.podman, code_sha256=(digest,), treehash=(hasher, digest)):
             pass
         with box.fake_host(self.wrapper, self.podman, treehash=(hasher, evil)):
@@ -2803,7 +2811,7 @@ class FakeHostFixture(Base):
                 box.treehash_source()
         with open(hasher, 'w') as stream:
             stream.write('import subprocess  # podman rm -a\n')
-        named = hashlib.sha256(open(hasher, 'rb').read()).hexdigest()
+        named = hashlib.sha256(pathlib.Path(hasher).read_bytes()).hexdigest()
         with box.fake_host(self.wrapper, self.podman, treehash=(hasher, named)):
             with self.assertRaises(box.PodmanRefused):                                  # judged when the hasher is read to run
                 box.treehash_source()
@@ -3000,7 +3008,7 @@ class ScratchHandedToAChild(Base):
         os.symlink(good, link)
         self.addCleanup(os.unlink, link)
         a_file = tempfile.mktemp(prefix='oc-box-real-', dir='/tmp')
-        open(a_file, 'w').close()
+        pathlib.Path(a_file).write_text('')
         self.addCleanup(os.unlink, a_file)
         elsewhere = self.made(parent_dir=self.top, prefix='oc-box-real-')
         stranger = tempfile.mkdtemp(prefix='oc-stranger-', dir='/tmp')
@@ -3083,7 +3091,7 @@ class ScratchHandedToAChild(Base):
         self.voucher(good, os.getpid(), nonce='')                                          # empty
         self.assertEqual(self.adopt(entries, vouch=False)[0], {})
         os.symlink(good + '/elsewhere', voucher)                                           # a link in place of the file
-        open(good + '/elsewhere', 'w').write(self.NONCE)
+        pathlib.Path(good + '/elsewhere').write_text(self.NONCE)
         self.assertEqual(self.adopt(entries, vouch=False)[0], {})
         os.unlink(voucher)
         self.voucher(good, os.getpid())
@@ -3160,7 +3168,7 @@ class ScratchHandedToAChild(Base):
             sent = json.loads(popen.call_args.kwargs['env']['OC_DASHBOARD_SCRATCH'])
         self.assertEqual(sent['dirs'], [self.entry(self.top)])
         voucher = f'{self.top}/{box.SCRATCH_VOUCHER}424243'
-        self.assertEqual(open(voucher).read(), sent['nonce'])                              # the voucher of the pid it started, with this list's nonce
+        self.assertEqual(pathlib.Path(voucher).read_text(), sent['nonce'])                              # the voucher of the pid it started, with this list's nonce
         self.assertEqual(stat.S_IMODE(os.stat(voucher).st_mode), 0o600)
         self.assertFalse(os.path.exists(f'{self.top}/{box.SCRATCH_VOUCHER}424244'))
 
@@ -3248,7 +3256,7 @@ class ScratchHandedToAChild(Base):
         dead = ['.oc-box-child-99999999', '.oc-box-partial-99999998']
         live = [f'{box.SCRATCH_VOUCHER}{os.getpid()}']
         for name in dead + live + ['.oc-box-child-x', 'ordinary']:
-            open(f'{self.top}/{name}', 'w').write('x')
+            pathlib.Path(f'{self.top}/{name}').write_text('x')
         box._vouch_for_child({box.SCRATCH_ENV: json.dumps(self.listed(self.top))}, 4646, self.lane_argv())
         left = os.listdir(self.top)
         for name in dead:
@@ -3389,187 +3397,6 @@ class ScratchHandedToAChild(Base):
         state, err = self.run_state()
         self.assertEqual(state['scratch'], [])                                        # the parent could not vouch for it any more: it was not even listed
         self.assertEqual(state['dropped'], [])
-
-
-class NegativeControlNetworksAreForTestsOnly(Base):
-    """Run-1 review P3-4 and re-review 2 (R2-P3-1): `box.negative_control_networks()` is asked for and entered only by a file below tools/dashboard/tests
-    with nothing else of the lane anywhere on the stack; the networks are open to the thread that entered it; so a product module, an unknown file, a string
-    or box.py itself is refused, and nothing is left open."""
-
-    CONTROL = ['run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta', IMAGE_ID, 'x']
-
-    def product(self, source, name='toolchain.py'):
-        namespace = {}
-        exec(compile(source, REPO_ROOT + '/tools/dashboard/' + name, 'exec'), namespace)
-        return namespace
-
-    def call_from(self, filename):
-        namespace = {}
-        exec(compile('def go(box):\n    return box.negative_control_networks()\n', filename, 'exec'), namespace)
-        return namespace['go'](box)
-
-    def test_a_tests_file_may_and_every_other_caller_is_refused(self):
-        control = self.CONTROL
-        with box.negative_control_networks():
-            self.assertAllowed(control)
-        self.assertRefused(control, 'none')
-        def opener():                                                                   # a genuine helper of this tests file hands the fixture out: fine
-            return box.negative_control_networks()
-        with opener():
-            self.assertAllowed(control)
-        self.assertRefused(control, 'none')
-        with self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-            self.call_from(__file__)                                                    # but code compiled here under this file's name is not this file's code
-        self.assertRefused(control, 'none')
-        lane = REPO_ROOT + '/tools/dashboard/'
-        for name in ('box.py', 'toolchain.py', 'images.py', 'gate.py', 'svelte_docs.py', 'generate.py', 'lock_review.py', 'mcp_filter.py', 'supervisor.py'):
-            with self.subTest(name):
-                with self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-                    self.call_from(lane + name)
-        for name in ('<string>', 'relative.py', '/etc/hostname', '/usr/bin/python3', lane + 'nosuchfile.py', '<frozen os>', lane + '../x.py'):
-            with self.subTest(name), self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-                self.call_from(name)
-        self.assertRefused(control, 'none')                                              # a refused entry opened nothing
-
-    def test_a_product_frame_between_the_test_and_the_fixture_is_refused_as_the_direct_caller(self):
-        namespace = self.product('def go(box):\n    return box.negative_control_networks()\n')
-        with self.assertRaises(box.PodmanRefused):
-            namespace['go'](box)
-
-    def test_q04_product_code_that_asks_a_tests_helper_for_the_fixture_is_refused(self):
-        """Re-review 2 probe q04: the direct caller of the fixture is a tests file, but a lane module is further out on the stack."""
-        def opener():
-            return box.negative_control_networks()                                      # a tests file hands the fixture out
-        namespace = self.product('def go(opener, box, argv):\n    with opener():\n        return box.host_command(argv)\n')
-        argv = [box.PODMAN, *self.CONTROL]
-        with self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-            namespace['go'](opener, box, argv)
-        self.assertRefused(self.CONTROL, 'none')
-
-    def test_q05_a_context_made_by_a_test_and_entered_by_product_code_is_refused_on_entry(self):
-        """Re-review 2 probe q05: the check at the call is not enough; the context is checked again when it is entered."""
-        manager = box.negative_control_networks()
-        namespace = self.product('def go(manager, box, argv):\n    with manager:\n        return box.host_command(argv)\n')
-        with self.assertRaisesRegex(box.PodmanRefused, 'is entered by the tests of the lane'):
-            namespace['go'](manager, box, [box.PODMAN, *self.CONTROL])
-        self.assertRefused(self.CONTROL, 'none')
-        with box.negative_control_networks():                                           # a context entered by the test that made it: fine
-            self.assertAllowed(self.CONTROL)
-        self.assertRefused(self.CONTROL, 'none')
-
-    def test_q06_the_networks_are_open_to_the_thread_that_entered_the_fixture_only(self):
-        """Re-review 2 probe q06: another thread, running product code or not, does not see the networks while a test is inside."""
-        namespace = self.product('def go(box, argv):\n    return box.host_command(argv)\n')
-        argv = [box.PODMAN, *self.CONTROL]
-        seen = []
-
-        def attempt(function):
-            try:
-                function()
-                seen.append('allowed')
-            except box.PodmanRefused:
-                seen.append('refused')
-        with box.negative_control_networks():
-            self.assertAllowed(self.CONTROL)
-            for function in (lambda: namespace['go'](box, argv), lambda: box.host_command(argv)):
-                thread = threading.Thread(target=attempt, args=(function,))
-                thread.start()
-                thread.join()
-            self.assertAllowed(self.CONTROL)                                             # still open to this thread
-            with box.negative_control_networks():                                        # re-entry by the same thread nests and restores
-                self.assertAllowed(self.CONTROL)
-            self.assertAllowed(self.CONTROL)
-        self.assertEqual(seen, ['refused', 'refused'])
-        self.assertRefused(self.CONTROL, 'none')
-
-    def test_a_thread_never_gets_the_networks_not_even_a_tests_thread(self):
-        """Round 4 (R3-P3-1): the networks are open to the main thread only; a worker thread is refused when it asks for the fixture."""
-        done = []
-
-        def attempt():
-            try:
-                box.negative_control_networks()                                      # asking is refused already, without entering
-                done.append('asked')
-            except box.PodmanRefused:
-                done.append('refused to be asked')
-            try:
-                with box.negative_control_networks():
-                    box.host_command([box.PODMAN, *self.CONTROL])
-                done.append('allowed')
-            except box.PodmanRefused as refusal:
-                done.append('main thread' if 'main thread' in str(refusal) else str(refusal))
-            try:
-                box.host_command([box.PODMAN, *self.CONTROL])
-            except box.PodmanRefused:
-                done.append('refused after')
-        thread = threading.Thread(target=attempt)
-        thread.start()
-        thread.join()
-        self.assertEqual(done, ['refused to be asked', 'main thread', 'refused after'])
-        with box.negative_control_networks():                                           # and a context made in the main thread is not usable in another
-            manager = box.negative_control_networks()
-            seen = []
-
-            def enter():
-                try:
-                    with manager:
-                        seen.append('allowed')
-                except box.PodmanRefused:
-                    seen.append('refused')
-            thread = threading.Thread(target=enter)
-            thread.start()
-            thread.join()
-        self.assertEqual(seen, ['refused'])
-
-    def test_r02_a_thread_that_product_code_starts_with_a_tests_function_as_its_target_is_refused(self):
-        """Re-review 3 probe r02: the new thread's stack holds no product frame, only `threading` and the tests function."""
-        def use_inside(results):
-            with box.negative_control_networks():
-                results.append(box.host_command([box.PODMAN, *self.CONTROL]))
-        namespace = self.product('import threading\ndef go(target, results):\n    t = threading.Thread(target=target, args=(results,))\n    t.start()\n    t.join()\n')
-        results, errors = [], []
-        original = threading.excepthook
-        threading.excepthook = lambda args: errors.append(args.exc_value)
-        try:
-            namespace['go'](use_inside, results)
-        finally:
-            threading.excepthook = original
-        self.assertEqual(results, [])
-        self.assertEqual([type(e) for e in errors], [box.PodmanRefused])
-        self.assertRefused(self.CONTROL, 'none')
-
-    def test_r03_code_compiled_under_the_name_of_a_library_file_is_not_that_library(self):
-        """Re-review 3 probe r03: a frame whose file name is the standard library's but whose code was compiled here is not passed over."""
-        def use_inside():
-            with box.negative_control_networks():
-                return box.host_command([box.PODMAN, *self.CONTROL])
-        for filename in (threading.__file__, contextlib.__file__, unittest.__file__):
-            namespace = {}
-            exec(compile('def go(fn):\n    return fn()\n', filename, 'exec'), namespace)
-            with self.subTest(filename), self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-                namespace['go'](use_inside)
-            with self.subTest(filename + ' (a namespace that claims to be the module)'):
-                namespace = {'__name__': 'threading', '__file__': filename}
-                exec(compile('def go(fn):\n    return fn()\n', filename, 'exec'), namespace)
-                with self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-                    namespace['go'](use_inside)
-        # the genuine frames of the library between a test and the fixture are fine (a context manager's __enter__, an ExitStack, a thread's own run is not)
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(box.negative_control_networks())
-            self.assertAllowed(self.CONTROL)
-        self.assertRefused(self.CONTROL, 'none')
-
-    def test_y03_a_frame_the_lane_does_not_know_anywhere_in_the_stack_refuses(self):
-        """Re-review 3 mutant y03: an unknown frame (a string, a relative or a missing file) between two tests frames is refused, not only as the direct caller."""
-        def use_inside():
-            with box.negative_control_networks():
-                return box.host_command([box.PODMAN, *self.CONTROL])
-        for filename in ('<string>', 'relative.py', REPO_ROOT + '/tools/dashboard/tests/nosuchfile.py', '/etc/nosuchfile.py'):
-            namespace = {}
-            exec(compile('def go(fn):\n    return fn()\n', filename, 'exec'), namespace)
-            with self.subTest(filename), self.assertRaisesRegex(box.PodmanRefused, 'negative_control_networks is for the tests'):
-                namespace['go'](use_inside)
-        self.assertRefused(self.CONTROL, 'none')
 
 
 class StopFlags(Base):

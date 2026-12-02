@@ -124,6 +124,7 @@ MCP_EXPECTED = {
 BOX_PREFIX = ('cd "$(git rev-parse --show-toplevel)/apps/dashboard" && '
               '/usr/bin/python3 -I -B ../../tools/dashboard/box.py')
 BOX_SUBCOMMANDS = ('list-sections', 'get-documentation', 'svelte-autofixer')
+BOX_FORM_RE = re.compile(r' mcp-cli (%s)(?=\s|\Z)' % '|'.join(BOX_SUBCOMMANDS))      # matched at a position: no copy of the rest of the text per occurrence
 
 SKILLS = ('svelte-code-writer', 'svelte-core-bestpractices')
 AGENT_FILE = 'svelte-file-editor'
@@ -447,9 +448,11 @@ class Git:
     configuration, hooks or attributes of the tree under judgment."""
 
     def __init__(self, repo):
-        self.repo = str(repo)
+        # The path is made absolute once, here: every later call hands self.repo to the executor, which refuses a relative one (the workflow
+        # passes `--repo head`). A path that is reached through a link is still refused by git_subject, and again at each call.
+        self.repo = os.path.abspath(str(repo))
         try:
-            _box().git_subject(os.path.abspath(self.repo))
+            _box().git_subject(self.repo)
         except _box().BoxError:
             pass                          # refused paths are refused again, with the reason, at the first call
 
@@ -1095,8 +1098,7 @@ def _check_boxpy(path, kind, text, rep):
             start = idx + 6
             end = idx + 6
             lead = text[max(0, end - len(BOX_PREFIX)):end]
-            rest = text[end:]
-            if lead != BOX_PREFIX or not re.match(r' mcp-cli (%s)(?=\s|\Z)' % '|'.join(BOX_SUBCOMMANDS), rest):
+            if lead != BOX_PREFIX or not BOX_FORM_RE.match(text, end):
                 rep.fail(R_BOX_FORM, path, 'box.py outside the one exact mcp-cli command form')
                 return
     elif 'box.py' in lowered:
@@ -2989,14 +2991,21 @@ class _Yaml:
             self._tail(rest, 'a quoted scalar', lineno)
             return value
         plain = re.split(r'[ \t]#', text, maxsplit=1)[0].rstrip()
-        if re.search(r':(?:[ \t]|\Z)', re.sub(r'\$\{\{.*?\}\}', 'X', plain)):
+        if re.search(r':(?:[ \t]|\Z)', mask_expressions(plain)):
             raise YamlError('mapping value not allowed here at line %d' % (lineno + 1))
         return self._scalar(plain, lineno)
 
     def _quoted(self, text, lineno):
-        q = text[0]
+        """A quoted scalar at the start of `text` and what follows it (one call per scalar: for a collection use _quoted_at)."""
+        value, end = self._quoted_at(text, 0, lineno)
+        return value, text[end:]
+
+    def _quoted_at(self, text, start, lineno):
+        """A quoted scalar that starts at text[start]: its value and the index after the closing quote. Nothing is copied: the items of a long
+        flow collection are read in one pass."""
+        q = text[start]
         out = []
-        i = 1
+        i = start + 1
         while i < len(text):
             c = text[i]
             if q == "'" and c == "'":
@@ -3004,9 +3013,9 @@ class _Yaml:
                     out.append("'")
                     i += 2
                     continue
-                return ''.join(out), text[i + 1:]
+                return ''.join(out), i + 1
             if q == '"' and c == '"':
-                return ''.join(out), text[i + 1:]
+                return ''.join(out), i + 1
             if q == '"' and c == '\\':
                 nxt = text[i + 1:i + 2]
                 table = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', '/': '/', '0': '\0', ' ': ' ', 'r': '\r'}
@@ -3024,7 +3033,12 @@ class _Yaml:
         raise YamlError('unterminated quoted scalar at line %d' % (lineno + 1))
 
     def _flow(self, text, i, lineno):
-        """One flow collection that starts at text[i] and ends on this line. Every item is followed by a comma or the closing bracket, an
+        """One flow collection at text[i] and what follows it (one call per line: the items of a collection use _flow_at)."""
+        value, end = self._flow_at(text, i, lineno)
+        return value, text[end:]
+
+    def _flow_at(self, text, i, lineno):
+        """One flow collection that starts at text[i] and ends on this line, and the index after it. Every item is followed by a comma or the closing bracket, an
         empty item is an error (a trailing comma is not), a mapping key is a quoted string or a PLAIN_KEY_RE word, and `:` is followed by a
         space. A `#` outside a quoted scalar, a `?`, a tag, an anchor or an alias is an error (see FLOW_PLAIN_RE)."""
         sequence = text[i] == '['
@@ -3036,7 +3050,7 @@ class _Yaml:
             if i >= len(text):
                 raise YamlError('unterminated flow %s at line %d' % ('sequence' if sequence else 'mapping', lineno + 1))
             if text[i] == close:
-                return out, text[i + 1:]
+                return out, i + 1
             if sequence:
                 item, i = self._flow_item(text, i, lineno)
                 out.append(item)
@@ -3065,8 +3079,7 @@ class _Yaml:
 
     def _flow_key(self, text, i, lineno):
         if text[i] in '\'"':
-            value, rest = self._quoted(text[i:], lineno)
-            return value, len(text) - len(rest)
+            return self._quoted_at(text, i, lineno)
         j = i
         while j < len(text) and text[j] not in ':,]}':
             j += 1
@@ -3079,11 +3092,9 @@ class _Yaml:
         if i >= len(text):
             raise YamlError('unterminated flow collection at line %d' % (lineno + 1))
         if text[i] in '[{':
-            value, rest = self._flow(text, i, lineno)
-            return value, len(text) - len(rest)
+            return self._flow_at(text, i, lineno)
         if text[i] in '\'"':
-            value, rest = self._quoted(text[i:], lineno)
-            return value, len(text) - len(rest)
+            return self._quoted_at(text, i, lineno)
         j = i
         while j < len(text) and text[j] not in ',]}':
             j += 1
@@ -3171,8 +3182,31 @@ def mask_workflow(text):
     return '\n'.join(out), pins
 
 
+TOKEN_RE = re.compile(r'[A-Za-z0-9_.~+/=-]{1,4096}\Z')
+TOKEN_ENVIRONMENT = ('GH_TOKEN', 'GITHUB_TOKEN')
+
+
+def check_token(token):
+    """A token goes into an Authorization header only when it is plain printable ASCII without white space (every GitHub token is). Anything
+    else is refused without being shown: an exception raised for a bad header value would carry the value."""
+    if token and not TOKEN_RE.match(token):
+        raise CannotCheck('the GitHub token has a form that is not accepted (it is not shown); unset it or use a token of the usual form')
+    return token
+
+
+def redact(text):
+    """`text` without the value of any token of the environment (and without a `Bearer` value): the last line of defence before a message is printed."""
+    text = str(text)
+    for name in TOKEN_ENVIRONMENT:
+        value = os.environ.get(name)
+        if value:
+            text = text.replace(value, '***')
+    return re.sub(r'Bearer [^\s\'"]+', 'Bearer ***', text)
+
+
 def fetch_json(url, token=None):
     """GET a GitHub API URL with a generic user agent and no environment proxies."""
+    check_token(token)
     req = urllib.request.Request(url, headers={'User-Agent': 'dashboard-gate', 'Accept': 'application/vnd.github+json'})
     if token:
         req.add_unredirected_header('Authorization', 'Bearer ' + token)
@@ -3212,7 +3246,7 @@ def check_pin_tags(pins, rep, token=None, fetch=None, where=WORKFLOW_PATH):
                     continue
                 raise CannotCheck('GitHub API error %s' % exc.code)
             except (OSError, ValueError, KeyError) as exc:
-                raise CannotCheck('GitHub tag lookup failed: %s' % str(exc)[:80])
+                raise CannotCheck('GitHub tag lookup failed: %s' % type(exc).__name__)       # the type only: the text of a call that carries a token may hold it
         if seen[key] is not None and seen[key] != sha:
             rep.fail(R_WF_TAG, where, '%s@%s does not equal the commit of tag %s' % (ascii(owner_repo), sha[:12], ascii(tag)))
 
@@ -3858,7 +3892,13 @@ TRUSTED_GIT_LINES = (
     'MERGE_TREE="$(git merge-tree --write-tree --no-messages "$MAIN_SHA" "$PR_HEAD_SHA")"',
     'MERGE_SHA="$(git commit-tree "$MERGE_TREE" -p "$MAIN_SHA" -p "$PR_HEAD_SHA" -m test-merge)"',
 )
-TRUSTED_OTHER_LINES = ()
+# The one record line: after the check of the fetched head and before the merge, the job prints the pull request head it fetched and the
+# commit of main it merges into. Both values are git's own output (rev-parse of the objects the two checks above just tied to the event),
+# never text of the pull request, in one fixed form that the merge checklist of the README reads:
+#   judged pr_head=<40 hex> base=<40 hex>
+TRUSTED_RECORD_LINE = 'printf \'judged pr_head=%s base=%s\\n\' "$(git rev-parse FETCH_HEAD)" "$(git rev-parse HEAD)"'
+TRUSTED_OTHER_LINES = (TRUSTED_RECORD_LINE,)
+TRUSTED_RUN_LINES = TRUSTED_GIT_LINES[:3] + (TRUSTED_RECORD_LINE,) + TRUSTED_GIT_LINES[3:]      # the lines before the judges, in order
 TRUSTED_JUDGES = JUDGES + ('lock-review',)
 # workflow-pin takes --no-tag-lookup here and nowhere else: the trusted job holds no token (the unauthenticated tag lookup would
 # meet the 60-an-hour limit of shared runner addresses), and the lookup only ever judged main's own constant CHECKOUT_PIN, which
@@ -3896,6 +3936,23 @@ def trusted_judge_line(name):
     return '/usr/bin/python3 -I -B tools/dashboard/gate.py %s %s' % (name, TRUSTED_JUDGE_ARGS[name])
 
 
+# A line that starts like a git command: any number of `NAME=value ` assignments, then an optional path and the word git. One non-overlapping
+# pattern applied in a loop (each application is linear and consumes input), not a repeated group: the repeated form has two ways to match the
+# same text and takes exponential time on a hostile line (`a=b=c ` many times, then `!`).
+GIT_ASSIGNMENT_RE = re.compile(r'[^\s=]+=(?:"[^"\n]*"|[^\s"]*)\s+')
+GIT_WORD_RE = re.compile(r'(?:\S*/)?git\b')
+
+
+def starts_with_git(line):
+    pos = 0
+    while True:
+        match = GIT_ASSIGNMENT_RE.match(line, pos)
+        if match is None or match.end() == pos:
+            break
+        pos = match.end()
+    return GIT_WORD_RE.match(line, pos) is not None
+
+
 def trusted_line_problems(line):
     """A run line of dashboard-trusted.yml is one of a short list of exact lines; nothing else is parsed."""
     if line in TRUSTED_GIT_LINES or line in TRUSTED_OTHER_LINES:
@@ -3904,7 +3961,7 @@ def trusted_line_problems(line):
         if line == trusted_judge_line(name):
             return [], name
     problems = [(R_WT_RUN, 'run line %s is not one of the exact lines' % ascii(line[:80]))]
-    if re.match(r'^(\S+=("[^"]*"|\S*)\s+)*(\S*/)?git\b', line) or re.match(r'^[A-Z_]+="\$\(git\b', line):
+    if starts_with_git(line) or re.match(r'^[A-Z_]+="\$\(git\b', line):
         problems.append((R_WT_GIT, 'git line outside the exact lines of the test merge'))
     if re.search(r'gate\.py|python', line):
         problems.append((R_WT_JUDGE, 'a judge line outside the exact form'))
@@ -3976,6 +4033,7 @@ def _trusted_job_body(job, rep, where):
         rep.fail(R_WT_RUN, where, 'the job is exactly two steps: the checkout of main, then one run step that holds every line')
     seen = []
     git_seen = []
+    record_seen = []
     order = []
     for step in steps:
         for key in step:
@@ -4014,9 +4072,14 @@ def _trusted_job_body(job, rep, where):
                 if line in TRUSTED_GIT_LINES:
                     git_seen.append(line)
                     order.append('git')
+                if line == TRUSTED_RECORD_LINE:
+                    record_seen.append(line)
+                    order.append('record')
                 if judge:
                     seen.append(judge)
                     order.append('judge')
+    if record_seen != [TRUSTED_RECORD_LINE] or tuple(order[:4]) != ('git',) * 3 + ('record',):
+        rep.fail(R_WT_RUN, where, 'the record line `judged pr_head=... base=...` is required once, exactly after the third git line (the check of the fetched head) and before the merge')
     first_judge = order.index('judge') if 'judge' in order else None
     if git_seen != list(TRUSTED_GIT_LINES) or (first_judge is not None and 'git' in order[first_judge:]):
         rep.fail(R_WT_GIT, where, 'the five exact git lines (the checkout is MAIN_SHA, fetch of the head, check against PR_HEAD_SHA, '
@@ -4180,6 +4243,126 @@ def sonar_analysis_problems(doc):
     return out
 
 
+R_WF_SECRETS = rule('WF-SECRETS', 'a workflow other than sonar-analysis.yml has an environment key, a secrets key, or an expression that names the secrets or '
+                                  'environment context (the Sonar environment and token belong to sonar-analysis.yml alone)')
+CONTEXT_RE = re.compile(r'(?<![A-Za-z0-9_])(secrets|environment)(?![A-Za-z0-9_])')
+
+
+def expression_spans(text):
+    """[(start, end, terminated)] of every `${{ ... }}` of `text`, in one forward pass: each character is read at most once, so the time is
+    linear in the text whatever it holds (the lazy pattern `\$\{\{.*?\}\}` rescans to the end of the text from every `${{` that has no end).
+    `start` is the index of `${{` and `end` the index after `}}` (the end of the text when there is none). Inside the expression a single
+    quote opens a string literal, in which `''` is an escaped quote and `}}` does not end anything; this is GitHub's grammar for string
+    literals. An expression that never ends takes the rest of the text, and so does a string that never closes: the ambiguous case is
+    judged as expression (fail closed)."""
+    spans = []
+    position = text.find('${{')
+    while position >= 0:
+        cursor = position + 3
+        end, terminated = len(text), False
+        close = text.find('}}', cursor)
+        while True:
+            if close >= 0 and close < cursor:              # a string ran past it: look again, from here (each `}}` is looked for once)
+                close = text.find('}}', cursor)
+            quote = text.find("'", cursor, close if close >= 0 else len(text))
+            if quote < 0:
+                if close >= 0:
+                    end, terminated = close + 2, True
+                break
+            cursor = quote + 1                     # inside a string literal: find its end, skipping `''`
+            while True:
+                close_quote = text.find("'", cursor)
+                if close_quote < 0:
+                    cursor = len(text)
+                    break
+                if text.startswith("''", close_quote):
+                    cursor = close_quote + 2
+                    continue
+                cursor = close_quote + 1
+                break
+            if cursor >= len(text):
+                break
+        spans.append((position, end, terminated))
+        position = text.find('${{', end) if terminated else -1
+    return spans
+
+
+def mask_expressions(text, mask='X'):
+    """`text` with every `${{ ... }}` (see expression_spans) replaced by `mask`."""
+    out, last = [], 0
+    for start, end, _terminated in expression_spans(text):
+        out.append(text[last:start])
+        out.append(mask)
+        last = end
+    out.append(text[last:])
+    return ''.join(out)
+
+
+def expression_bodies(text):
+    """The text between `${{` and `}}` of every expression of `text` (to the end of the text for one that never ends)."""
+    return [text[start + 3:end - 2 if terminated else end] for start, end, terminated in expression_spans(text)]
+
+
+def _context_names(expression):
+    return sorted(set(CONTEXT_RE.findall(_fold(expression))))
+
+
+def secret_problems(doc, text):
+    """Why a workflow other than sonar-analysis.yml reaches an environment or a secret: a key `environment` or `secrets` at any depth (compared
+    after NFKC and case folding), an expression `${{ ... }}` in any scalar that names the secrets or environment context, a bare expression
+    of an `if:` that does (also a folded multi-line one), and the `${{ }}` expressions of the raw text (comments included: fail closed). `vars` is not judged: a repository variable
+    is not a secret, and an environment's variables reach only a job that names that environment."""
+    problems = set()
+    stack = [doc]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                folded = _fold(key).strip()
+                if folded in ('environment', 'secrets'):
+                    problems.add('the key %s' % ascii(key))
+                if folded == 'if' and isinstance(value, str):
+                    problems.update('an if expression names %s' % n for n in _context_names(value))
+                stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, str):
+            for body in expression_bodies(node):
+                problems.update('an expression names %s' % n for n in _context_names(body))
+    for body in expression_bodies(text):
+        problems.update('an expression in the file text names %s' % n for n in _context_names(body))
+    return sorted(problems)
+
+
+def _on_triggers(doc):
+    """The trigger names of every key of the workflow that folds to `on` (case and Unicode compatibility), each folded the same way."""
+    out = []
+    for key, value in doc.items():
+        if _fold(key).strip() == 'on':
+            out.extend(_fold(t).strip() for t in _triggers(value))
+    return out
+
+
+# Job-level permissions of every editable workflow are `read` or `none`, except the (workflow, job, permission) triples listed here. main's
+# workflows have exactly one write: the CodeQL job uploads its results (checked against main on 2026-12-01). The pull request that adds a
+# write adds it here first, in a tools change.
+JOB_WRITE_ALLOWED = (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'),)
+
+
+def _job_permission_problems(path, job_id, perms):
+    """Why the job-level `permissions` of a job is not read or none, other than the listed writes."""
+    problems = list(_permission_problems(perms))
+    if isinstance(perms, dict):
+        for key, value in perms.items():
+            if value in ('read', 'none') and not (key == 'id-token' and value == 'read'):
+                continue
+            if value == 'write' and (path, job_id, key) in JOB_WRITE_ALLOWED:
+                continue
+            problems.append('permission %s: %s is not read or none (a job-level write is allowed only for a listed workflow, job and permission)'
+                            % (ascii(key), ascii(value)))
+    return problems
+
+
 def _triggers(on):
     if isinstance(on, str):
         return [on]
@@ -4240,8 +4423,17 @@ def check_pinned_files(head, rep, templates_of=None):
                 rep.fail(R_SA_PIN, tpath, 'the pinned copy must be a regular file (mode 100644), not mode %s: the gate refuses it' % ascii(he.mode))
                 continue
             if he is None:
+                if tpath == template_path and base_text is not None and head.get(path) is not None:
+                    # the current copy is what main compares the workflow with; deleting it while the workflow stays would leave every later pull request red
+                    # (the next copy may be removed: that is the promotion of `.next`)
+                    rep.fail(R_SA_PIN, tpath, 'the current pinned copy is in main and missing from head (deleted or renamed)')
                 continue
-            htext = head.read(he, MAX_BLOB).decode('utf-8', 'replace')
+            raw = head.read(he, MAX_BLOB)
+            problem = chars_problem(raw)
+            if problem is not None:
+                rep.fail(R_SA_PIN, tpath, 'the pinned copy %s (the workflow it becomes is held to printable ASCII and LF)' % problem)
+                continue
+            htext = raw.decode('utf-8', 'replace')
             if htext == base_text:
                 continue
             try:
@@ -4685,7 +4877,10 @@ def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None)
         if sonar_shape:
             for problem in sonar_analysis_problems(doc):
                 rep.fail(R_WF_SPOOF, e.path, problem)
-        for trigger in _triggers(doc.get('on')):
+        if e.path != SONAR_ANALYSIS_PATH:
+            for problem in secret_problems(doc, text):
+                rep.fail(R_WF_SECRETS, e.path, problem)
+        for trigger in _on_triggers(doc):
             if trigger == 'workflow_run' and sonar_shape and doc.get('on') == SONAR_ANALYSIS_ON:
                 continue
             if trigger in ('pull_request_target', 'workflow_run'):
@@ -4712,7 +4907,7 @@ def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None)
                 rep.fail(R_WF_SPOOF, e.path, 'job %s reports a required-check name' % ascii(job_id))
             if 'uses' in job and (e.path, job_id, job['uses']) not in ALLOWED_JOB_USES:
                 rep.fail(R_WF_SPOOF, e.path, 'job %s calls a reusable workflow' % ascii(job_id))
-            for problem in _permission_problems(job.get('permissions')):
+            for problem in _job_permission_problems(e.path, job_id, job.get('permissions')):
                 rep.fail(R_WF_SPOOF, e.path, 'job %s: %s' % (ascii(job_id), problem))
             if isinstance(job.get('strategy'), dict) and 'matrix' in job['strategy'] and 'name' not in job:
                 rep.fail(R_WF_SPOOF, e.path, 'job %s is a matrix job without an explicit name' % ascii(job_id))
@@ -4913,9 +5108,24 @@ def _append(path, text):
         os.close(fd)
 
 
+PATH_ARGUMENTS = ('repo', 'dir', 'base_dir', 'root', 'lock', 'manifest_out', 'summary', 'output', 'source', 'out',
+                  'template', 'template_next', 'trusted_template', 'trusted_template_next')
+
+
+def absolute_arguments(args):
+    """Every path argument of the command line, made absolute once against the current directory (a relative `--repo head` of the workflow
+    reaches the executor, which refuses a relative repository). A link is not followed here: the guard still refuses a path reached through one."""
+    values = vars(args)
+    for name in PATH_ARGUMENTS:
+        if isinstance(values.get(name), str) and values[name]:
+            values[name] = os.path.abspath(values[name])
+    return args
+
+
 def run(args):
     rep = Report()
     trees = []
+    absolute_arguments(args)
     try:
         guard = [REPO_ROOT, os.getcwd(), args.repo or REPO_ROOT, args.dir or REPO_ROOT, args.root or REPO_ROOT]
         refuse_under_sandbox(guard)
@@ -4987,9 +5197,9 @@ def run(args):
                 if args.output:
                     _append(args.output, '\n'.join(format_plan(result)) + '\n')
     except CannotCheck as exc:
-        rep.cannot(str(exc))
+        rep.cannot(redact(exc))
     except Exception as exc:
-        rep.cannot('internal error %s: %s' % (type(exc).__name__, str(exc)[:100]))
+        rep.cannot('internal error %s: %s' % (type(exc).__name__, redact(exc)[:100]))
     finally:
         for t in trees:
             t.close()

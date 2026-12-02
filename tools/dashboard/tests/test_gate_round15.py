@@ -26,6 +26,7 @@ COVERAGE_PATH = '.github/workflows/sonar-coverage.yml'
 ANALYSIS_PATH = gate.SONAR_ANALYSIS_PATH
 COVERAGE = (WORKFLOWS / 'sonar-coverage.yml').read_text()
 ANALYSIS = (WORKFLOWS / 'sonar-analysis.yml').read_text()
+TEMPLATE_COPY = (ROOT / 'tools' / 'dashboard' / 'sonar-analysis.yml.template').read_text()
 ON_BLOCK = '  workflow_run:\n    workflows: [oc-sandbox sonar coverage]\n    types: [completed]\n'
 JOB_PERMISSIONS = '    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n'
 SHAPE = 'the trigger must be exactly workflow_run'
@@ -46,7 +47,7 @@ def edit_nth(text, old, new, n):
 
 
 def real_files(**changes):
-    files = {COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, '.github/workflows/pr.yml': 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n'}
+    files = {COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, 'tools/dashboard/sonar-analysis.yml.template': TEMPLATE_COPY, '.github/workflows/pr.yml': 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n'}
     files.update(changes)
     return files
 

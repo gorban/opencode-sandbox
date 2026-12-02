@@ -112,6 +112,10 @@ class Env(unittest.TestCase):
         self.data = {s['url']: d for s, d in self.specs}
         self.repo = self.tmp / 'repo'
         self.repo.mkdir()
+        # the account's persistent directory is not resolved under the kill switch (PR-235 P3-2): the node of these tests is never below it, as it never was below the real one
+        default = mock.patch.object(box, 'default_persistent', lambda: str(self.tmp / 'no-persistent-directory'))
+        default.start()
+        self.addCleanup(default.stop)
 
     def ctx(self, runner, **kw):
         node = self.tmp / 'installs' / 'node' / '26.13.1'

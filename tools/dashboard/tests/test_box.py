@@ -267,7 +267,7 @@ class RunArgv(BoundedTestCase):
     def test_no_network_and_no_node_options(self):
         self.assertIn('--network=none', self.args)
         self.assertFalse([a for a in self.args if 'NODE_OPTIONS' in a or a.startswith('NODE_')])
-        self.assertNotIn('--network=pasta:--map-guest-addr,none', self.args)
+        self.assertNotIn(box.IMAGE_BUILD_NETWORK, self.args)
 
     def test_the_persistent_node_root_is_ro_z_never_Z(self):
         mounts = [self.args[i + 1] for i, a in enumerate(self.args) if a == '-v']
@@ -400,19 +400,21 @@ class RunArgv(BoundedTestCase):
 
     def test_the_docker_variant_has_no_podman_only_flags(self):
         scratch = box.new_scratch(self.session)
-        work = os.path.join(scratch, 'work')
+        work, gen = os.path.join(scratch, 'work'), os.path.join(scratch, 'gen')
         os.mkdir(work, 0o700)
-        spec = box.RunSpec('resolve', IMAGE, ('/opt/node/bin/npm', 'ci', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'),
-                           (box.Mount(work, '/work', 'rw,Z'), box.Mount(str(self.s.node), '/opt/node', 'ro,z')))
+        os.mkdir(gen, 0o700)
+        spec = box.RunSpec('generate', IMAGE, ('/opt/node/bin/node', '/opt/gen/launch.mjs'),
+                           (box.Mount(work, '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z'), box.Mount(str(self.s.node), '/opt/node', 'ro,z')))
         args = box.build_run_args(spec, repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node,
                                   session='1' * 32, engine='docker')
-        for podman_only in ('--http-proxy=false', '--no-hosts', box.STOP_SIGNAL_FLAG, box.STOP_TIMEOUT_FLAG, box.NETWORK_PASTA):
+        for podman_only in ('--http-proxy=false', '--no-hosts', box.STOP_SIGNAL_FLAG, box.STOP_TIMEOUT_FLAG, box.IMAGE_BUILD_NETWORK):
             self.assertNotIn(podman_only, args)
         self.assertIn('--pull=never', args)
-        self.assertIn('--network=bridge', args)
-        refused(self, box.check_run_args, [*args[:2], '--privileged', *args[2:]], step='resolve', repo_root=self.s.repo,
+        self.assertIn('--network=none', args)
+        self.assertNotIn('--network=bridge', args)
+        refused(self, box.check_run_args, [*args[:2], '--privileged', *args[2:]], step='generate', repo_root=self.s.repo,
                 persistent=self.s.base, node_root=self.s.node, session='1' * 32, engine='docker')
-        refused(self, box.check_run_args, args, step='resolve', repo_root=self.s.repo, persistent=self.s.base,
+        refused(self, box.check_run_args, args, step='generate', repo_root=self.s.repo, persistent=self.s.base,
                 node_root=self.s.node, session='1' * 32, engine='podman')
         refused(self, box.build_run_args, mcp_spec(self.s), repo_root=self.s.repo, persistent=self.s.base,
                 node_root=self.s.node, session='1' * 32, engine='docker')

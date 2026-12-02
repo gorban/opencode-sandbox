@@ -170,9 +170,16 @@ class TheBuildsCommitNoIntermediateImages(guard.Base):
     """Production and the probes build the same way: `images.build_argv` carries `--layers=false` (once), and the guard accepts that argv from both the
     production host runner (`box.HostRunner`, which allows only the flags images.py writes) and the probe host."""
 
+    def setUp(self):
+        super().setUp()
+        patch = support.none_network_build()          # a build on the pasta network is refused for now (test_images_nonet); the flags and the host runner are tested on `none`
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def argv(self, **options):
         persistent = box.default_persistent() + '/build/image-abc'
         os.makedirs(persistent + '/context', exist_ok=True)
+        support.write_containerfile(persistent + '.Containerfile')          # the guard reads the file the build names
         return images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=guard.BUILD_TAG,
                                  canary=(1234, 'ab' * 8), iidfile=persistent + '.iid', **options)
 

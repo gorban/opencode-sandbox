@@ -815,20 +815,21 @@ class MainDispatch(BoundedTestCase):
             calls = []
             s.images.build = lambda kind, **kw: calls.append(('build', kind, kw)) or {'id': 'x'}
             s.images.verify = lambda kind, **kw: calls.append(('verify', kind, kw)) or {'id': 'y'}
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(box.main(['image', 'build', 'userspace']), 0)
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, 'stderr', io.StringIO()) as err:
+                self.assertEqual(box.main(['image', 'build', 'userspace']), 1)               # no networked build runs until the egress relay lands: images.build is never called
                 self.assertEqual(box.main(['image', 'verify', 'browsers']), 0)
-            self.assertEqual([c[:2] for c in calls], [('build', 'userspace'), ('verify', 'browsers')])
+            self.assertIn('egress relay', err.getvalue())
+            self.assertEqual([c[:2] for c in calls], [('verify', 'browsers')])
             self.assertIsInstance(calls[0][2]['host'], box.HostRunner)
 
     def test_a_failing_image_command_exits_one_with_one_line(self):
         with Scratch() as s:
             def fail(kind, **kw):
                 raise s.images.CheckError('package set differs')
-            s.images.build = fail
+            s.images.verify = fail
             err = io.StringIO()
             with mock.patch.object(sys, 'stderr', err):
-                self.assertEqual(box.main(['image', 'build', 'userspace']), 1)
+                self.assertEqual(box.main(['image', 'verify', 'userspace']), 1)
             self.assertEqual(err.getvalue().count('\n'), 1)
 
     def test_image_commands_are_refused_under_the_sandbox(self):

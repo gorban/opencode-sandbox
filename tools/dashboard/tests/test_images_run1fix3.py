@@ -195,7 +195,7 @@ class RealClassesDryRun(guard.Base):
     def test_the_dry_run_sees_every_real_test(self):
         """The dry run covers every test method of both classes (a new real test is run too), skipped or not."""
         names = {cls: sorted(n for n in dir(getattr(test_images, cls)) if n.startswith('test_')) for cls in self.CLASSES}
-        self.assertEqual({cls: len(v) for cls, v in names.items()}, {'RealPodmanProbe': 7, 'RealPodmanBrowsersStubProbe': 1})
+        self.assertEqual({cls: len(v) for cls, v in names.items()}, {'RealPodmanProbe': 5, 'RealPodmanBrowsersStubProbe': 1})
         self.assertIn('test_two_builds_of_the_real_containerfile_give_equal_browser_trees', names['RealPodmanBrowsersStubProbe'])
 
 

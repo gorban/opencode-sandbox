@@ -13,6 +13,7 @@ from unittest import mock
 
 from tools.dashboard import box, images
 from tools.dashboard.tests.test_images import Base, FakeHost, build_image, userspace_files, userspace_lock
+from tools.dashboard.tests import images_support as support
 from tools.dashboard.tests import test_podman_guard as guard
 
 D, E = 'd' * 64, 'e' * 64
@@ -123,12 +124,16 @@ class RealGuardTests(guard.Base):
 
     def setUp(self):
         super().setUp()
+        patch = support.none_network_build()          # a build on the pasta network is refused (no-network round, test_images_nonet); what is tested here is the repeated ID
+        patch.start()
+        self.addCleanup(patch.stop)
         images.SEEN_IMAGE_IDS.clear()
         self.addCleanup(images.SEEN_IMAGE_IDS.clear)
 
     def run_build(self, iid_text, inspect_answer, name='abc'):
         persistent = box.default_persistent() + f'/build/image-{name}'
         os.makedirs(persistent + '/context', exist_ok=True)
+        support.write_containerfile(persistent + '.Containerfile')          # the guard reads the file the build names: it is written first, as images.build does
         with open(self.iid, 'w') as stream:
             stream.write(iid_text + '\n')
         self.answer(inspect_answer + '\n')

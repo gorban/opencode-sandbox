@@ -231,6 +231,11 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.directory = self.tmp / 'state'
         self.directory.mkdir(mode=0o700)
+        # No networked step runs until the egress relay lands (docs/prds/prd_l1.md): images.build refuses a build on the pasta network (`images.BUILD_NETWORK`) before it
+        # does anything, as box.py does at the `podman build` call. A stubbed test of the build model builds on `none`; test_images_nonet holds the refusal itself.
+        patch = mock.patch.object(images, 'BUILD_NETWORK', 'none')
+        patch.start()
+        self.addCleanup(patch.stop)
         if self.pin_the_host:
             # images.build asks box.check_mounts_conf(): the fake distrobox shows a scratch directory as the host's root, so no real mounts.conf is looked at
             (self.tmp / 'host-root').mkdir()
@@ -511,7 +516,7 @@ class BuildArgumentTests(Base):
                 self.assertNotRegex(word, r'(?i)npmrc|\.ssh|HOME=|/home/|token|password|auth')
             self.assertIn('--pull=never', argv)
             self.assertIn('--no-cache', argv)
-            self.assertIn('--network=pasta:--map-guest-addr,none', argv)
+            self.assertIn(f'--network={images.BUILD_NETWORK}', argv)          # (the network word images.py writes: the pasta one, pinned in test_images_nonet; `none` in a stubbed test)
             self.assertIn('--no-hosts', argv)
             self.assertIn('--http-proxy=false', argv)
             self.assertIn('NETWORK_CANARY=required', argv)
@@ -839,7 +844,7 @@ class BuildTests(Base):
         pull, build = host.calls[0], host.calls[1]
         self.assertEqual(pull[-1], images.base_reference(self.lock))
         self.assertIn('--pull=never', build)
-        self.assertIn('--network=pasta:--map-guest-addr,none', build)
+        self.assertIn(f'--network={images.BUILD_NETWORK}', build)
         self.assertEqual(host.tree_calls[0][0], '--cat')
         self.assertEqual([call[0] for call in host.tree_calls], ['--cat', '--cat', '--cat', '--entries'])
 
@@ -1426,6 +1431,7 @@ class BrowsersBuildTests(Base):
             prepare(self.tmp / 'ctx-pkg', manifest['entries'])
 
 
+@unittest.skip(support.REAL_PROBES_SKIPPED)
 @unittest.skipUnless(os.environ.get('OC_DASHBOARD_PODMAN') == '1', 'real Podman probes need OC_DASHBOARD_PODMAN=1')
 class RealPodmanProbe(RealBase):
     """Builds the real userspace image under rootless Podman with the real hasher; removes everything it makes."""
@@ -1514,27 +1520,8 @@ class RealPodmanProbe(RealBase):
         self.assertNotEqual(images.config_hash(self.host, changed), self.record['config_sha256'])
         self.assertEqual(images.config_hash(self.host, self.record['id']), self.record['config_sha256'])
 
-    def test_negative_controls_the_canary_catches_a_box_that_reaches_the_host(self):
-        for label, network in (('plain pasta (host mapped)', 'pasta'), ('pasta with --map-gw', 'pasta:--map-guest-addr,none,--map-gw'),
-                               ('host network', 'host')):
-            # the controls use networks that reach the host: the guard allows them only inside box.negative_control_networks()
-            with self.subTest(label), box.negative_control_networks(), mock.patch.object(images, 'BUILD_NETWORK', network):
-                state = Path(box.make_scratch_dir('oc-box-scratch-'))
-                state.chmod(0o700)
-                try:
-                    with self.assertRaises(CheckError) as caught:
-                        images.build('userspace', host=self.host, directory=state)
-                    message = str(caught.exception)
-                    self.assertTrue('canary' in message, message)
-                    self.assertTrue('reached the host canary listener' in message or 'answered' in message, message)
-                finally:
-                    box.remove_scratch_tree(str(state))
-
-    def test_the_canary_listener_is_reachable_from_a_plain_box_so_the_controls_are_not_blind(self):
-        with images.CanaryListener(self.host, self.state / 'build') as listener, box.negative_control_networks():          # plain pasta is a control network
-            probe = self.host.raw_podman(support.plain_pasta_reachability(images.base_reference(LOCK), listener.port), timeout=120)
-            self.assertEqual(probe.stdout.decode().strip(), listener.nonce, probe.stderr)
-            self.assertTrue(listener.finish())
+    # (The negative controls of the canary and its reachability probe built on plain pasta, `--map-gw` and the host network, which no box may have now: the guard admits
+    # `--network=none` and no other. They return with the egress relay (docs/prds/prd_l1.md), with the relay's own networks.)
 
     @unittest.skipUnless(os.environ.get('OC_DASHBOARD_NODE_ROOT'), 'needs a provisioned Node root')
     def test_node_and_npm_start_only_because_of_the_libatomic1_line(self):
@@ -1565,6 +1552,7 @@ class RealPodmanProbe(RealBase):
                 box.remove_scratch_tree(str(scratch))
 
 
+@unittest.skip(support.REAL_PROBES_SKIPPED)
 @unittest.skipUnless(os.environ.get('OC_DASHBOARD_PODMAN') == '1', 'real Podman probes need OC_DASHBOARD_PODMAN=1')
 class RealPodmanBrowsersStubProbe(RealBase):
     """The real Containerfile.browsers and the two-build rule, with a stub in place of Playwright's installer.

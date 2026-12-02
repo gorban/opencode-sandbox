@@ -2466,7 +2466,13 @@ def print_lines(lines, out=None):
 
 
 def make_runner(scratch_root):
+    """The runner of the real refresh boxes. The first of them, the install box, has a network, and no networked step runs until
+    the egress relay lands (docs/prds/prd_l1.md): this refuses with box.py's one message before the refresh asks the network
+    anything (`refresh` and `rederive` build the runner as an argument of the pipeline, ahead of its first fetch; only
+    `refresh-sync`, which has no network, is still a step of box.py)."""
     from tools.dashboard import box, toolchain
+    with box_refusals():
+        box.refuse_networked('refresh-install: the install box of the docs refresh')
     try:
         node_root = toolchain.node_dir()
         image_id = box.verified_image('userspace')

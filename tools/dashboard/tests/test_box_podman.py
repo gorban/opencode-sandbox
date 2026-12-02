@@ -46,18 +46,6 @@ def labelled(session_id):
     return out.decode().split() if status == 0 else None
 
 
-POSITIVE_CONTROL_SCRIPT = 'timeout 4 bash -c "exec 3<>/dev/tcp/169.254.1.2/9"; echo rc=$?'
-
-
-def run_positive_control(image, script=POSITIVE_CONTROL_SCRIPT):
-    """The positive control of the pasta option: a box on plain `--network=pasta` (the host mapped) reaches 169.254.1.2. Plain pasta is not a
-    network box.py writes, so the guard accepts it only inside box.negative_control_networks() (the one fixture for the negative controls):
-    supervised run 1 showed the refusal when this call stood outside it. Returns (status, stdout, stderr)."""
-    argv = [box.PODMAN, 'run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta', image, '/bin/bash', '-c', script]
-    with box.negative_control_networks():
-        return box.run_command(box.host_command(argv), timeout=60)
-
-
 def driver_config(case, name, config):
     """Write the configuration of a driver subprocess (box.py as a child) into the scratch directory of the test's own Scratch, the one the
     registry in force names. `case.root`, made before the Scratch isolated the registry, is not known to it: the executor judges the driver's
@@ -122,59 +110,24 @@ class Canaries(RealPodman):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_the_exact_flags_start_boxes_that_see_what_the_design_says(self):
+    def test_the_exact_flags_start_the_box_that_sees_what_the_design_says(self):
+        """No-network round: the one canary box is the one without a network; the pasta box, its probes of the host and the host listener went with the pasta network (a box with a network does not run)."""
         results = box.run_canary(self.image)
-        none, pasta = results['none'], results['pasta']
+        none = results['none']
+        self.assertEqual(set(results), {'none', 'app_untouched'})
         self.assertEqual(box.canary_problems(results), [])
-        for name, row in (('none', none), ('pasta', pasta)):
-            self.assertEqual(row['status'], '0', (name, row))
-            self.assertEqual(row['env_canary'], '1', 'CONTAINERS_CONF_OVERRIDE reached the host Podman')
-            self.assertEqual(row['proxy'], '0', 'the host proxy variable is invisible')
-            self.assertEqual(row['shm_entries'], '0', '/dev/shm is empty')
-            self.assertEqual(row['home'], '/tmp/home')
-            self.assertEqual(row['node_options'], 'unset')
-            self.assertRegex(row['label'], r'container_t:s0:c[0-9]+,c[0-9]+', 'SELinux separation is on')
+        self.assertEqual(none['status'], '0', none)
+        self.assertEqual(none['env_canary'], '1', 'CONTAINERS_CONF_OVERRIDE reached the host Podman')
+        self.assertEqual(none['proxy'], '0', 'the host proxy variable is invisible')
+        self.assertEqual(none['shm_entries'], '0', '/dev/shm is empty')
+        self.assertEqual(none['home'], '/tmp/home')
+        self.assertEqual(none['node_options'], 'unset')
+        self.assertRegex(none['label'], r'container_t:s0:c[0-9]+,c[0-9]+', 'SELinux separation is on')
         self.assertEqual(none['nics'].split(), ['lo'])
         self.assertEqual(none['write_node_modules'], 'ok', 'writes work inside the overlay')
         self.assertEqual(none['write_package_json'], 'ok')
-        self.assertNotIn('write_node_modules', pasta, 'the networked box mounts no app')
-        self.assertNotIn('/app', pasta['mounts'].split())
-        # run 4: no outcome is judged on its own. Each host probe answers as its control (an address of the same range that cannot be the host) does, whether this network
-        # refuses (the Podman VM) or drops (a real host); nothing connected anywhere; and the canary's own listener, running for the whole of it, saw nothing.
-        for host_key, control_key in box.CANARY_HOST_PROBES:
-            self.assertIn(pasta[host_key], box.PROBE_KINDS, pasta)
-            self.assertNotEqual(pasta[host_key], 'other', pasta)
-            self.assertEqual(pasta[host_key], pasta[control_key], (host_key, pasta))
-        for key in [k for k in pasta if k.startswith('probe_') and not k.endswith('_detail')]:
-            self.assertNotEqual(pasta[key], 'connected', (key, pasta))
-        record = results['listener']
-        self.assertEqual((record['hits'], record['lost'], record['record'], record['named']), (0, '', [], ''), record)
-        self.assertRegex(record['port'], r'^[0-9]{5}$')
         self.assertEqual(results['app_untouched']['entries'], '', 'the overlay writes vanished')
         self.assertEqual(os.listdir(self.base / 'scratch'), [], 'the canary removed its scratch root')
-
-    def test_the_positive_control_reaches_the_host_without_the_option(self):
-        """Run 4: the rule has to be able to SEE a reach. Without `--map-guest-addr,none` (plain `--network=pasta`, inside the control fixture) the canary's own script, given the
-        canary listener's port, connects to 169.254.1.2: its outcome is `connected`, the listener's record has the connection (and the nonce it sent came back from the box), and
-        `canary_problems` on that result is red. Real Podman only: it is what proves the new rule is not blind."""
-        parent = box.make_scratch_dir('oc-box-scratch-')
-        self.addCleanup(box.remove_scratch_tree, parent)
-        with box.open_canary_listener(parent) as listener:
-            script = box.CANARY_SCRIPT.replace('__PORT__', str(listener.port)).replace('__CONTROL__', box.CANARY_CONTROL_ADDRESS)
-            status, out, err = run_positive_control(self.image, script)
-            self.assertEqual(status, 0, err)
-            text = out.decode('utf-8', 'replace')
-            row = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
-            hits = listener.finish()
-            lost = listener.lost()
-        self.assertEqual(row['probe_guest_addr_listener'], 'connected', row)
-        self.assertIn(listener.nonce, text, 'the nonce the listener sent came back from the box')
-        self.assertTrue(hits, 'the listener recorded the connection')
-        self.assertIsNone(lost)
-        record = {'hits': len(hits), 'lost': lost or '', 'record': hits, 'named': 'pasta'}
-        problems = box.canary_problems({'pasta': row, 'listener': record})
-        self.assertTrue([p for p in problems if 'probe_guest_addr_listener connected' in p], problems)
-        self.assertTrue([p for p in problems if p.startswith('listener:') and 'reached the host listener' in p], problems)
 
     def test_a_timeout_stops_a_created_container_at_start(self):
         name = box.fresh_name()

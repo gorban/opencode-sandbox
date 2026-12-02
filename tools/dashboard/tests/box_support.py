@@ -389,6 +389,25 @@ def quiet_fake_host():
             shutil.rmtree(top, ignore_errors=True)
 
 
+# KEPT ONLY FOR test_svelte_docs_refresh.py (S5), which imports it (S2 -> S5 in requests.md asks for the import to go): no code of box.py reads a route table any more (no-network round), so nothing here uses it.
+def route_text(v4=('eth0',), v6=('eth0',), *, extra4=(), extra6=()):
+    """/proc/net/route and /proc/net/ipv6_route as a host with these default-route interfaces prints them (the other routes of a real table included: a subnet route, a global prefix, the reject
+    default and the host route of `lo`): `v4` and `v6` name the interfaces that carry a default route, `extra4` and `extra6` are further lines."""
+    table4 = ['Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT']
+    for name in v4:
+        table4.append(f'{name}\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0')
+    table4.append('eth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0')
+    table4 += list(extra4)
+    table6 = []
+    for name in v6:
+        table6.append(f'{"0" * 32} 00 {"0" * 32} 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 {name:>8}')
+    table6.append(f'20010db8000000000000000000000000 40 {"0" * 32} 00 {"0" * 32} 00000100 00000001 00000000 00000001     eth0')
+    table6.append(f'{"0" * 32} 00 {"0" * 32} 00 {"0" * 32} ffffffff 00000001 00000000 00200200       lo')
+    table6.append(f'{"0" * 31}1 80 {"0" * 32} 00 {"0" * 32} 00000000 00000003 00000000 80200001       lo')
+    table6 += list(extra6)
+    return '\n'.join(table4) + '\n', '\n'.join(table6) + '\n'
+
+
 class ScratchDir:
     """A directory under /tmp that the guard accepts as scratch (box.make_scratch_dir): the fake host lives in one."""
 

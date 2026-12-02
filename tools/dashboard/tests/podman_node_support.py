@@ -15,6 +15,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import unittest
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -64,6 +65,7 @@ class NodeEnv:
     def prepare(self):
         self.persistent.mkdir(mode=0o700)
         status, out, err = self.podman(['image', 'inspect', '--format', '{{.Id}}', BASE_IMAGE], timeout=60)
+        base_id = out.decode().strip()                                      # the probe builds FROM the local image's ID (a digest-pinned or ID reference is what the guard accepts)
         if status != 0 or not box.IMAGE_ID.fullmatch(out.decode().strip()):
             raise Unavailable('the local image %s is missing: %s' % (BASE_IMAGE, err[:100]))
         # Node needs libatomic.so.1, which the Fedora image lacks: one derived image that only copies this machine's copy in
@@ -74,9 +76,10 @@ class NodeEnv:
         context = self.root / 'context'
         context.mkdir()
         shutil.copyfile(source, context / 'libatomic.so.1')
-        recipe = ('FROM %s\nCOPY libatomic.so.1 /usr/lib64/libatomic.so.1\n' % BASE_IMAGE).encode()
-        status, out, err = self.podman(['build', '--pull=never', '--layers=false', '--network=none', '-t', self.image_tag, '-f', '-',
-                                        str(context)], timeout=600, stdin=recipe)
+        recipe = self.root / 'Containerfile'                       # a file, never stdin: the guard reads it (no-network round 2)
+        recipe.write_text('FROM %s\nCOPY libatomic.so.1 /usr/lib64/libatomic.so.1\n' % base_id)
+        status, out, err = self.podman(['build', '--pull=never', '--layers=false', '--network=none', '-t', self.image_tag, '-f', str(recipe),
+                                        str(context)], timeout=600)
         if status != 0:
             raise Unavailable('cannot build the probe image: %s' % err[-300:].decode('utf-8', 'replace'))
         status, out, err = self.podman(['image', 'inspect', '--format', '{{.Id}}', self.image_tag], timeout=60)
@@ -103,7 +106,9 @@ class NodeEnv:
         """The `podman run` words of a probe box: box.py's fixed flags, a closed environment, the Node root :ro,Z, an optional work
         directory :rw,Z at /work, an optional name of its own (NAME_STEM...). (box.py's step grammar has no `sh -c` and no /work
         working directory, which the canaries need.)"""
-        args = ['run', *box.FIXED_FLAGS, box.NETWORK_NONE if network == 'none' else box.NETWORK_PASTA, '--timeout', str(box.CLI_TIMEOUT)]
+        if network != 'none':
+            raise unittest.SkipTest('a box with a network does not run until the egress relay lands (docs/prds/prd_l1.md): no probe starts one')
+        args = ['run', *box.FIXED_FLAGS, box.NETWORK_NONE, '--timeout', str(box.CLI_TIMEOUT)]
         if name is not None:
             args += ['--name', name]
         for env_name, value in (*box.FIXED_ENV, *env):

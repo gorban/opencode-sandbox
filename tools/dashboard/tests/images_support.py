@@ -1,9 +1,9 @@
 """A host runner for the real-Podman probes of the image tooling (OC_DASHBOARD_PODMAN=1 only).
 
-box.HostRunner refuses the builds these probes need (the negative canary controls use other networks than none and pasta
-with no host mapping). The probe host builds through box.host_command with the build configuration, so every call is
-still judged by box.podman_guard (own tags only, --pull=never, a context below a scratch directory or <persistent>/build),
-and adds raw_podman for the containers of the tamper probes (run, create, commit and rm by exact name).
+box.HostRunner allows the build flags images.py writes and nothing else. The probe host builds through box.host_command with the build
+configuration, so every call is still judged by box.podman_guard (own tags only, --pull=never, one --network=none, one --file the guard reads, a
+context below a scratch directory or <persistent>/build), and adds raw_podman for the containers of the tamper probes (create, start, commit and rm by
+exact ID).
 
 Every argv here is built by box.host_command, whose default is box.use_wrapper(): through distrobox-host-exec inside a distrobox,
 directly on a host that has none. Nothing in this file (and no probe) names the wrapper or decides for it.
@@ -18,6 +18,8 @@ import dis
 import inspect
 import os
 import re
+from pathlib import Path
+from unittest import mock
 
 from tools.dashboard import box, images
 
@@ -70,6 +72,18 @@ def check_unpatched():
     if bool(function()) != expected:
         raise ProbeHostPatched(f'box.use_wrapper() says {bool(function())} but this machine is {expected} (the process started with {STARTED_INSIDE}; a test changed '
                                'CONTAINER_ID or the container marker files that use_wrapper reads): the host argv would not be the one this machine needs')
+
+
+# No networked step runs until the egress relay lands (docs/prds/prd_l1.md): the guard refuses every build on the pasta network, which is the one network
+# images.py gives its builds (`images.BUILD_NETWORK`). A build on `none` is still judged by the guard, which is what the stubbed tests of the iidfile, the
+# tags, the flags and the argv's shape need; they take the network word from here. The refusal itself is tested in test_images_nonet.
+REAL_PROBES_SKIPPED = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the real image build needs the pasta network, which the '
+                       'guard refuses for now; the probes come back with the relay')
+
+
+def none_network_build():
+    """images.build_argv writes `--network=none` inside this block (the build network of a stubbed test that goes through the real guard)."""
+    return mock.patch.object(images, 'BUILD_NETWORK', 'none')
 
 
 class ProbeLeftovers(AssertionError):
@@ -147,15 +161,22 @@ class ProbeHost(box.HostRunner):
         return super().tree_hash(mode, mount, *extra, timeout=timeout)
 
 
-# The words of the containers the real probes start (the guard judges each; plain `pasta` is a control network and needs
-# `with box.negative_control_networks():` around the call).
+# The words of the containers the real probes start (the guard judges each; every one carries exactly one `--network=none`).
+def write_containerfile(path):
+    """The Containerfile a build names, written before the build: the guard reads the file `--file` names (it must exist, a regular file) and refuses a
+    `RUN --network` or `--security` in it. These are the verified bytes of images.py's own userspace Containerfile, which is what a real build writes."""
+    path = Path(path)
+    path.write_bytes(images.read_containerfile('userspace'))
+    return path
+
+
 def tamper_create(name, image, command):
     """A container that can change the image: the pinned configuration makes the root read-only (`read_only = true`), which the tamper has to lift."""
     return ['create', '--read-only=false', '--name', name, '--network=none', '--pull=never', '--cap-drop=all', image, *command]
 
 
 def config_create(name, image):
-    return ['create', '--name', name, '--pull=never', '--cap-drop=all', image]
+    return ['create', '--name', name, '--network=none', '--pull=never', '--cap-drop=all', image]
 
 
 CONFIG_COMMIT_CHANGES = ('--change', 'ENTRYPOINT ["/bin/sh"]', '--change', 'ENV LD_PRELOAD=/x')
@@ -163,12 +184,6 @@ CONFIG_COMMIT_CHANGES = ('--change', 'ENTRYPOINT ["/bin/sh"]', '--change', 'ENV 
 
 def config_commit(name):
     return ['commit', *CONFIG_COMMIT_CHANGES, name]
-
-
-def plain_pasta_reachability(base_reference, port):
-    """A plain `--network=pasta` box (the host mapped at 169.254.1.2) that must read the listener's nonce: the controls are not blind."""
-    return ['run', '--rm', '--network=pasta', '--pull=never', '--cap-drop=all', base_reference, 'bash', '-c',
-            f'exec 3<>/dev/tcp/169.254.1.2/{port}; IFS= read -r -t 3 line <&3; echo "$line"']
 
 
 def libatomic_flags(node_copy):

@@ -1,4 +1,4 @@
-"""box.py fix round 2 (resumed 2026-11-30): the closed command forms of the networked steps (R1-P2-3, S6's pnpm entry point), the allowlist
+"""box.py fix round 2 (resumed 2026-11-30): the pnpm entry point (R1-P2-3, S6's; the networked steps are refused since the no-network round), the allowlist
 of `podman build` (R1-P3-1), the canary listener of the host runner (S1), and the hard bound that cleans up real resources first
 (R1-P3-6). Every test here runs on the fake host only; nothing starts real Podman."""
 
@@ -7,6 +7,7 @@ import copy
 import hashlib
 import io
 import os
+import pathlib
 import signal
 import sys
 import threading
@@ -30,140 +31,30 @@ NODE = '/opt/node/bin/node'
 NPM_CI = [NPM, 'ci', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund']
 
 
-class NetworkedNpmForms(StepCase):
-    """R1-P2-3: `resolve` is npm only, with the subcommands r11 names and --ignore-scripts wherever it applies. Nothing else runs with the
-    network on and a writable scratch that the host later publishes."""
-
-    def accepted(self, command):
-        box.check_command('resolve', tuple(command))
-
-    def rejected(self, command):
-        with self.subTest(command=command):
-            refused(self, box.check_command, 'resolve', tuple(command))
-
-    def test_the_forms_r11_names_are_accepted(self):
-        for command in (NPM_INSTALL,
-                        [*NPM_INSTALL, '--min-release-age-exclude=@sveltejs/mcp', '--min-release-age-exclude=left-pad'],
-                        [*NPM_INSTALL, '--engine-strict=false'],
-                        NPM_CI,
-                        [NPM, 'audit', 'signatures', '--workspaces=false'],
-                        [NPM, 'ls', '--all', '--package-lock-only', '--workspaces=false'],
-                        [NPM, 'ls', '--all', '--package-lock-only', '--workspaces=false', '--engine-strict=false'],
-                        [NPM, 'config', 'ls']):
-            with self.subTest(command=command):
-                self.accepted(command)
-
-    def test_a_node_script_and_every_npm_subcommand_that_runs_code_are_refused(self):
-        for command in ([NODE, '/work/w/evil.js'], [NODE], [NPM, 'exec', '--', 'some-bin'], [NPM, 'x', 'pkg'], [NPM, 'run', 'postinstall'],
-                        [NPM, 'run-script', 'build'], [NPM, 'start'], [NPM, 'test'], [NPM, 'rebuild'], [NPM, 'explore', 'x'],
-                        [NPM, 'init', 'x'], [NPM, 'publish'], [NPM, 'pack'], [NPM, 'dlx', 'x'], ['/opt/node/bin/npx', 'x'],
-                        ['/opt/node/bin/corepack', 'enable'], ['/bin/sh', '-c', 'npm install'], [NPM], [NPM, 'config', 'set', 'x', 'y'],
-                        [NPM, 'config', 'ls', '-l'], [NPM, 'audit'], [NPM, 'audit', 'fix', '--workspaces=false'],
-                        [NPM, 'audit', 'signatures', '--workspaces=false', '--audit-level=low'], [NPM, 'ci', 'x']):
-            self.rejected(command)
-
-    def test_scripts_cannot_be_turned_back_on_or_the_configuration_changed_by_a_flag(self):
-        for extra in (['--ignore-scripts=false'], ['--foreground-scripts'], ['--script-shell=/bin/sh'], ['--userconfig=/x'],
-                      ['--globalconfig=/x'], ['--registry=https://example.invalid/'], ['--prefix=/'], ['--cache=/x'], ['--ignore-scripts'],
-                      ['--workspaces=false'], ['--package-lock-only'], ['--legacy-peer-deps'], ['--force'], ['--unsafe-perm']):
-            self.rejected([*NPM_INSTALL, *extra])
-        for command in ([NPM, 'install', '--package-lock-only', '--workspaces=false', '--no-audit', '--no-fund', '--before=2026-11-25'],
-                        [NPM, 'ci', '--workspaces=false', '--no-audit', '--no-fund'],
-                        [NPM, 'ci', '--workspaces=false', '--ignore-scripts', '--no-audit'],
-                        [NPM, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
-                        [NPM, 'install', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund', '--before=2026-11-25'],
-                        [*NPM_CI, '--before=2026-11-25T00:00:00Z'], [*NPM_CI, '--min-release-age-exclude=left-pad'],
-                        [*NPM_CI, '--engine-strict=false']):
-            self.rejected(command)
-
-    def test_the_cooldown_date_and_the_exclusions_are_exact(self):
-        without_before = [w for w in NPM_INSTALL if not w.startswith('--before=')]
-        for command in (without_before, [*without_before, '--before=yesterday'], [*without_before, '--before=2026-11-25T00:00:00'],
-                        [*without_before, '--before=2026-11-25', '--before=2026-11-26'],
-                        [*NPM_INSTALL, '--min-release-age-exclude=../x'], [*NPM_INSTALL, '--min-release-age-exclude=A'],
-                        [*NPM_INSTALL, '--min-release-age-exclude=a', '--min-release-age-exclude=a'],
-                        [*NPM_INSTALL, '--min-release-age-exclude=a b'], [*NPM_INSTALL, '--min-release-age-exclude=']):
-            self.rejected(command)
-
-    def test_a_flag_given_twice_is_refused(self):
-        for word in ('--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock-only'):
-            self.rejected([*NPM_INSTALL, word])
-        self.rejected([*NPM_INSTALL, '--engine-strict=false', '--engine-strict=false'])
-
-    def test_a_caller_cannot_set_npm_config_in_the_environment(self):
-        root = self.scratch_root()
-        work = os.path.join(root, 'w')
-        os.mkdir(work, 0o700)
-        mounts = [self.node(), box.Mount(work, '/work', 'rw,Z')]
-        self.build('resolve', mounts, NPM_INSTALL)
-        for name, value in (('npm_config_ignore_scripts', 'false'), ('npm_config_ignore_scripts', 'true'), ('npm_config_registry', 'http://x/'),
-                            ('NODE_OPTIONS', '--require=/x')):
-            with self.subTest(name=name, value=value):
-                refused(self, box.build_run_args, box.RunSpec('resolve', IMAGE, tuple(NPM_INSTALL), tuple(mounts), env=((name, value),)),
-                        **self.ctx)
-
-    def test_the_form_is_judged_on_the_way_through_the_builder_too(self):
-        root = self.scratch_root()
-        work = os.path.join(root, 'w')
-        os.mkdir(work, 0o700)
-        mounts = [self.node(), box.Mount(work, '/work', 'rw,Z')]
-        for command in ([NODE, '/work/w/evil.js'], [NPM, 'exec', '--', 'some-bin'], [NPM, 'run', 'postinstall'],
-                        [NPM, 'install', '--package-lock-only', '--workspaces=false', '--no-audit', '--no-fund', '--before=2026-11-25']):
-            with self.subTest(command=command):
-                refused(self, self.build, 'resolve', mounts, command)
-
-
 class PnpmEntryPoint(StepCase):
-    """R1-P2-3, S6's request and R2-P2-1: `refresh-install` runs exactly the one pnpm command line of Appendix C.2, and its entry point is
-    exactly the package's own `/opt/pnpm/bin/pnpm.mjs`: not `pnpx`/`pnx` (`pnpm dlx`), not `dist/`, not any other shape."""
+    """R1-P2-3, S6's request and R2-P2-1: `refresh-install` ran exactly the one pnpm command line of Appendix C.2, and its entry point was exactly the package's own `/opt/pnpm/bin/pnpm.mjs`.
+    No-network round: the step has a network and is refused whatever the command says (the literal entry point stays: svelte_docs.py and its tests pin it, and the relay PR's step will use it)."""
 
-    def install(self, entry='/opt/pnpm/bin/pnpm.mjs', **changes):
+    def install(self, entry='/opt/pnpm/bin/pnpm.mjs'):
         words = list(PNPM_INSTALL)
         words[1] = entry
-        return [changes.get(w, w) for w in words] if changes else words
+        return words
 
-    def test_the_real_entry_point_is_accepted(self):
-        box.check_command('refresh-install', tuple(self.install('/opt/pnpm/bin/pnpm.mjs')))
+    def test_the_entry_point_is_still_the_literal_and_no_command_of_the_step_is_accepted(self):
         self.assertEqual(box.PNPM_ENTRY, '/opt/pnpm/bin/pnpm.mjs')
-
-    def test_no_other_entry_point_is_accepted(self):
-        for entry in ('/opt/pnpm/bin/pnpx.mjs', '/opt/pnpm/bin/pnpx.cjs', '/opt/pnpm/bin/pnx.mjs', '/opt/pnpm/bin/pn.mjs',
-                      '/opt/pnpm/dist/pnpm.mjs', '/opt/pnpm/dist/worker.js', '/opt/pnpm/node_modules/x', '/opt/pnpm/bin/pnpm.cjs',
-                      '/opt/pnpm/pnpm.cjs', '/opt/pnpm/pnpm.mjs', '/opt/pnpm/bin/pnpm-11.5.3.cjs', '/opt/pnpm/a_b/c.d',
-                      '/opt/pnpm/bin/pnpm.mjs.', '/opt/pnpm/bin/pnpm.mjs\n', '/opt/pnpm/BIN/PNPM.MJS', '/opt/pnpm/bin/pnpm.mjs/x',
-                      '/opt/pnpm/../x', '/opt/pnpm/bin/../x.mjs', '/opt/pnpm/a/b/c.mjs', '/opt/pnpm/.hidden', '/opt/pnpm/bin/.hidden',
-                      '/opt/pnpm/bin/', '/opt/pnpm/', '/opt/pnpm', '/opt/pnpm//x', '/opt/pnpm/bin//pnpm.mjs', '/opt/pnpm/-x', '/opt/pnpm/bin/-x',
-                      '/opt/pnpm/a b', '/opt/pnpm/x\n', '/opt/x/pnpm.cjs', '/opt/node/bin/npm', 'pnpm.cjs', '/work/svelte.dev/x.mjs', '/opt/pnpmx/y',
-                      '/opt/pnpm/..', '/opt/pnpm/bin/..', '/opt/pnpm/./bin/pnpm.mjs', '/opt//pnpm/bin/pnpm.mjs', '/opt/pnpm/bin/pnpm.mjs '):
+        for entry in ('/opt/pnpm/bin/pnpm.mjs', '/opt/pnpm/bin/pnpx.mjs', '/opt/pnpm/dist/pnpm.mjs', '/opt/pnpm/../x', '/opt/node/bin/npm'):
             with self.subTest(entry=entry):
-                refused(self, box.check_command, 'refresh-install', tuple(self.install(entry)))
+                message = refused(self, box.check_command, 'refresh-install', tuple(self.install(entry)))
+                self.assertIn('egress relay', message)
 
-    def test_the_rest_of_the_line_is_exact(self):
-        good = self.install('/opt/pnpm/bin/pnpm.mjs')
-        for command in ([NODE, *good[1:3]], [*good, 'extra'], [*good, '--filter', 'x'], [*good[:2], 'dlx', 'x'], [*good[:2], 'exec', 'x'],
-                        [*good[:2], 'run', 'x'], [*good[:2], 'add', 'x'], [*good[:2], 'install'],
-                        [w for w in good if w != '--ignore-scripts'], [w for w in good if w != '--ignore-pnpmfile'],
-                        [w for w in good if w != '--frozen-lockfile'], [w for w in good if w != '--pm-on-fail=ignore'],
-                        [w for w in good if not w.startswith('--store-dir')],
-                        ['--dir=/work/x' if w == '--dir' else w for w in good], ['/elsewhere' if w == '/work/svelte.dev' else w for w in good],
-                        ['--store-dir=/tmp/x' if w.startswith('--store-dir') else w for w in good],
-                        ['/opt/node/bin/npm' if w == NODE else w for w in good], ['/usr/bin/node' if w == NODE else w for w in good],
-                        [*good[:2], *reversed(good[2:])], ['--ignore-scripts=false' if w == '--ignore-scripts' else w for w in good]):
-            with self.subTest(command=command):
-                refused(self, box.check_command, 'refresh-install', tuple(command))
-
-    def test_the_builder_takes_the_entry_with_the_step_mounts(self):
+    def test_the_builder_refuses_the_step_with_the_mounts_it_had(self):
         root = self.scratch_root()
         pnpm, svelte_dev = os.path.join(root, 'pnpm'), os.path.join(root, 'svelte.dev')
         for directory in (pnpm, svelte_dev):
             os.mkdir(directory, 0o700)
         mounts = [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')]
-        args = self.build('refresh-install', mounts, self.install('/opt/pnpm/bin/pnpm.mjs'))
-        self.assertIn('/opt/pnpm/bin/pnpm.mjs', args)
-        self.assertIn(box.NETWORK_PASTA, args)
-        refused(self, self.build, 'refresh-install', mounts, self.install('/opt/pnpm/bin/../../x'))
-        refused(self, self.build, 'refresh-install', mounts, self.install('/opt/pnpm/bin/pnpx.mjs'))
-        refused(self, self.build, 'refresh-install', mounts, self.install('/opt/pnpm/pnpm.cjs'))
+        message = refused(self, self.build, 'refresh-install', mounts, self.install('/opt/pnpm/bin/pnpm.mjs'))
+        self.assertIn('egress relay', message)
 
 
 VALID_BUILD = ['build', '--pull=never', '--no-cache', '--no-hosts', '--http-proxy=false', '--network=none',
@@ -187,7 +78,7 @@ class BuildAllowlist(BoundedTestCase):
 
     def test_the_shape_images_py_writes_is_accepted(self):
         box.check_build_args(VALID_BUILD)
-        box.check_build_args([w.replace('--network=none', '--network=pasta:--map-guest-addr,none') for w in VALID_BUILD])
+        refused(self, box.check_build_args, [w.replace('--network=none', box.IMAGE_BUILD_NETWORK) for w in VALID_BUILD])          # the build network of images.py: no networked build runs
 
     def test_the_network_aliases_and_the_other_ways_to_reach_the_host_are_refused(self):
         for flags in (['--net=host'], ['--net', 'host'], ['--network=host'], ['--network', 'host'], ['--net=none'], ['--network=pasta'],
@@ -207,7 +98,7 @@ class BuildAllowlist(BoundedTestCase):
         for mutated in ([w for w in VALID_BUILD if w != '--pull=never'], [w for w in VALID_BUILD if w != '--network=none'],
                         VALID_BUILD[:8] + VALID_BUILD[10:], VALID_BUILD[:10] + VALID_BUILD[12:],             # no --tag, no --file
                         [*VALID_BUILD[:1], '--no-cache', *VALID_BUILD[1:]], [*VALID_BUILD[:1], '--pull=never', *VALID_BUILD[1:]],
-                        [*VALID_BUILD[:1], '--network=pasta:--map-guest-addr,none', *VALID_BUILD[1:]],
+                        [*VALID_BUILD[:1], box.IMAGE_BUILD_NETWORK, *VALID_BUILD[1:]],
                         [*VALID_BUILD[:1], '--tag', 'localhost/x:y', *VALID_BUILD[1:]], [*VALID_BUILD[:1], '--file', '/x', *VALID_BUILD[1:]],
                         [*VALID_BUILD[:1], '--iidfile', '/x', *VALID_BUILD[1:]], [*VALID_BUILD[:1], '--label', 'oc-dashboard-image=browsers', *VALID_BUILD[1:]],
                         [*VALID_BUILD[:1], '--build-arg', 'SNAPSHOT=1', *VALID_BUILD[1:]]):
@@ -244,6 +135,7 @@ class BuildAllowlist(BoundedTestCase):
         directory = box.make_scratch_dir('oc-box-scratch-')
         self.addCleanup(box.remove_scratch_tree, directory)
         build = [w.replace('/tmp/oc-box-scratch-x', directory) for w in VALID_BUILD]
+        pathlib.Path(directory, 'Containerfile').write_text('FROM scratch\n')
         with box.observe_spawns() as spawned:
             self.assertEqual(self.host.podman(build, timeout=10).status, 0)
             for argv in (['image', 'inspect', '--format', '{{.Id}}', IMAGE], ['inspect', IMAGE], ['images']):

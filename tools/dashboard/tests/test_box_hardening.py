@@ -285,16 +285,20 @@ class ApiSurfaces(BoundedTestCase):
         build_tag = 'localhost/oc-dashboard-userspace:build-' + 'a' * 12
         work = os.path.join(box.default_persistent(), 'build', 'image-abc')
         os.makedirs(os.path.dirname(work), exist_ok=True)         # the build writes its --iidfile here
+        pathlib.Path(work + '.Containerfile').write_text('FROM scratch\n')
         build = images.build_argv('userspace', containerfile=work + '.Containerfile', context=work + '/context', tag=build_tag, canary=None,
                                   iidfile=work + '.iid')
         # the build's own output (its last line, the image ID) is what makes the ID one this process may tag and remove
-        calls = [['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], build,
+        calls = [['pull', '--quiet', 'docker.io/library/ubuntu@sha256:' + 'a' * 64], [w.replace(images.BUILD_NETWORK, 'none') for w in build],
                  ['image', 'inspect', '--format', '{{.Id}}', build_tag], ['tag', IMAGE, tag], ['rmi', build_tag],
                  ['unshare', '/usr/bin/podman', 'image', 'mount', IMAGE], ['unshare', '/usr/bin/podman', 'image', 'unmount', IMAGE],
                  ['image', 'inspect', '--format', '{{json .Config}}', IMAGE], ['rmi', IMAGE]]
         for args in calls:
             with self.subTest(args=args[:2]):
                 self.assertEqual(host.podman(args, timeout=10).status, 0)
+        with self.subTest(refused='the build on images.py\'s build network'):
+            message = refused(self, host.podman, build, timeout=10)             # no networked build runs until the egress relay lands
+            self.assertIn('egress relay', message)
         for args in (['tag', 'e' * 64, tag], ['rmi', 'e' * 64], ['rmi', '--force', IMAGE], ['rmi', tag], ['rmi', 'localhost/devbox:latest']):
             with self.subTest(refused=args):
                 refused(self, host.podman, args, timeout=5)

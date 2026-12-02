@@ -1,4 +1,4 @@
-"""Real-Podman probes for the refresh boxes. Skipped unless OC_DASHBOARD_PODMAN=1. Every container runs with --rm and a
+"""Real-Podman probes for the refresh boxes. Skipped unless OC_DASHBOARD_PODMAN=1 (the pnpm probe, which needs the install box, is skipped always: no networked step runs until the egress relay lands, docs/prds/prd_l1.md). Every container runs with --rm and a
 unique name (the argv builder's fixed flags) and nothing is pulled or built: the images are the Fedora and node:24-alpine
 images already in local storage. The argv comes from box.py's `refresh-install` and `refresh-sync` steps; only the
 trailing command (and, for the pnpm probe, the entrypoint and the network) is swapped, because the stock images carry
@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from tools.dashboard import box, svelte_docs as sd
+from tools.dashboard.tests.box_support import Scratch as BoxScratch
 
 ENABLED = os.environ.get('OC_DASHBOARD_PODMAN') == '1'
 FEDORA = 'registry.fedoraproject.org/fedora:latest'
@@ -118,7 +119,13 @@ class SyncBoxLayout(Probe):
         self.assertEqual(out.decode().split(), [])
 
 
-@unittest.skipUnless(ENABLED and PNPM_DIR, 'set OC_DASHBOARD_PODMAN=1 and OC_DASHBOARD_PNPM_DIR for the pnpm probe')
+# The pnpm probe builds the install box's argv, the box with a network. box.py refuses that step (`refresh-install`) until the egress relay lands, so the
+# probe cannot run, and setting OC_DASHBOARD_PODMAN=1 does not change that. TheInstallProbeIsRefused (below) pins the refusal and this reason.
+PNPM_SKIP_REASON = ('the install box has a network and box.py refuses `refresh-install`: no networked step runs until the egress relay lands '
+                    '(docs/prds/prd_l1.md); rewrite this probe for the relay')
+
+
+@unittest.skip(PNPM_SKIP_REASON)
 class PnpmFlags(Probe):
     """The install form is accepted by pnpm 11.5.3 and `--pm-on-fail=ignore` is the setting that turns its version
     management off: a project whose packageManager differs from the running pnpm starts only with it. The project has no
@@ -154,6 +161,30 @@ class PnpmFlags(Probe):
     def test_without_the_setting_a_differing_package_manager_does_not_start(self):
         status, out, err = self.run_install(drop=('--pm-on-fail=ignore',))
         self.assertNotEqual(status, 0, 'pnpm ran without --pm-on-fail=ignore; the setting would be unproven')
+
+
+class TheInstallProbeIsRefused(unittest.TestCase):
+    """Runs always, on box.py's recording fake Podman (never the real one, whatever OC_DASHBOARD_PODMAN says): the argv the pnpm probe
+    needs is refused with the one message and no process starts, and the probe's skip reason names the plan and the relay."""
+
+    def test_the_skip_reason_names_the_plan_and_the_relay_and_is_the_probes(self):
+        self.assertIn('docs/prds/prd_l1.md', PNPM_SKIP_REASON)
+        self.assertIn('egress relay', PNPM_SKIP_REASON)
+        self.assertIn('refresh-install', PNPM_SKIP_REASON)
+        self.assertTrue(PnpmFlags.__unittest_skip__)
+        self.assertEqual(PnpmFlags.__unittest_skip_why__, PNPM_SKIP_REASON)
+
+    def test_the_install_argv_is_refused_with_the_one_message_and_nothing_starts(self):
+        with BoxScratch() as host:
+            session = box.Session.start(host.base)
+            scratch = pathlib.Path(box.new_scratch(session))
+            spec = sd.box_spec('install', 'ab' * 32, scratch, host.node, 'bin/pnpm.mjs')
+            with self.assertRaises(box.BoxError) as caught:
+                sd.box_argv(spec, host.node, str(host.base), session)
+            self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
+            self.assertIn('refresh-install', str(caught.exception))
+            self.assertEqual((host.calls(), host.runs(), host.starts()), ([], [], []))
+            session.finish()
 
 
 if __name__ == '__main__':

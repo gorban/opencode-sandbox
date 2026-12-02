@@ -62,6 +62,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$MAIN_SHA"
           git fetch --no-tags --no-recurse-submodules origin "pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"
+          printf 'judged pr_head=%s base=%s\n' "$(git rev-parse FETCH_HEAD)" "$(git rev-parse HEAD)"
           MERGE_TREE="$(git merge-tree --write-tree --no-messages "$MAIN_SHA" "$PR_HEAD_SHA")"
           MERGE_SHA="$(git commit-tree "$MERGE_TREE" -p "$MAIN_SHA" -p "$PR_HEAD_SHA" -m test-merge)"
           /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config --rev "$MERGE_SHA"

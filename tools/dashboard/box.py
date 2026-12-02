@@ -50,10 +50,10 @@ if str(REPO_ROOT) not in sys.path:
 # ---------------------------------------------------------------------------------------------- constants
 
 # Integrity and accident guards, not anchors: the anchor is the reviewed commit and main's gate.py.
-CONF_SHA256 = '641eee5043cb59caf99e56a5e2c9e681300d55a5fe348f8d7fa10d7417c3e8cd'
-BUILD_CONF_SHA256 = '3ffebfa979cdd418c06460585d7e09d9a97fd34c63a63bb57f5fd1b9301fee84'
+CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
+BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '3604d5209c48dba83232ea926520207ca1f3bf8cba45b1c5b8bce0f4f0ddd9e4'
-CANARY_LISTENER_SHA256 = '434f2fd968646c236357862888098d79c5ef6e7e5181d8b9900a1dee172aaca3'
+CANARY_LISTENER_SHA256 = 'a0242889c42e849bb712142cae78119b235575322e4ced069467bf51b93f071f'
 TREEHASH_SHA256 = '87eb1b1ae461e8a260f866aac587b63ec7d0b1e33e775ce5d723094b646fb857'
 
 SANDBOX_NAME = 'opencode-sandbox'
@@ -79,9 +79,23 @@ TREEHASH_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'treehash.py'
 DOCS_DIR = 'apps/dashboard/svelte-docs'
 APP_REL = ('apps', 'dashboard')
 
+# No box has a network (operator decision, "refuse networked steps for now"). The pasta network had no outbound filter (three independent reviews, and supervised run 6g showed a box reaching the
+# host); a common egress relay, shared with the opencode sandboxes, is planned separately (docs/prds/prd_l1.md) and lands in a later PR. Until it does, no networked step runs: the three steps that
+# had the pasta network (`resolve`, `refresh-install`, `canary-pasta`) are not in the step table and are refused by name here, the guard admits `--network=none` and nothing else (a build included),
+# `box.py image build` and `box.py refresh-docs` refuse before they start, and there is no flag or environment variable that re-enables any of it. Nothing of the pasta machinery (outbound
+# binding, the default-route detection, the canary's pasta box and its wildcard listener) is kept: the relay PR will bring the network it needs, and a network of this lane is a thing to be built
+# and reviewed again, not to be found here.
 NETWORK_NONE = '--network=none'
-NETWORK_PASTA = '--network=pasta:--map-guest-addr,none'
-PASTA_NETWORK_MODE = NETWORK_PASTA.split('=', 1)[1].split(':')[0]       # what `podman inspect` lists as `HostConfig.NetworkMode` for it: `pasta`, without the options (Podman 6.2.0, supervised run 3)
+NETWORKED_STEPS = ('resolve', 'refresh-install', 'canary-pasta')
+NETWORKED_REFUSAL = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the pasta network has no outbound filter, so a box with a network could reach the host and its '
+                     'services; every box runs with --network=none for now')
+
+
+def refuse_networked(what=''):
+    """The one refusal of anything that would give a box a network: a step (`resolve`, `refresh-install`, `canary-pasta`), an image build on the build network, a `--network` other than `none`."""
+    refuse('refused: ' + NETWORKED_REFUSAL + (f' (asked for: {what})' if what else ''))
+
+
 # How a box is stopped is the box's own flags, never the operator's containers.conf `stop_timeout` or the image's StopSignal (R2F-P3-1): with neither flag Podman derives
 # the `org.systemd.property.KillSignal` and `TimeoutStopUSec` annotations from the host configuration, and the read-back would refuse every box of an operator whose
 # `stop_timeout` is not Podman's default. Both are names and numbers the guard accepts in exactly this one form.
@@ -229,7 +243,10 @@ def conf_path(kind='run'):
     digest = hashlib.sha256(data).hexdigest()
     if digest != wanted:
         refuse(f'refused: {source.name} does not match the hash recorded in box.py')
-    base = default_persistent()
+    try:
+        base = default_persistent()
+    except PodmanRefused:                    # under the kill switch with no scratch home: the account's own directory is not written (PR-235 P3-2); the committed file is used as it is
+        return str(source)
     try:
         base_fd = open_dir(base)
     except BoxError:
@@ -276,6 +293,8 @@ def host_command(program_argv, *, extra_env=(), wrapper=None, conf='run', scratc
     program_argv = list(program_argv)
     if program_argv[:1] == [PODMAN]:
         program_argv[0] = _podman_program()          # a test's fake host (fake_host) stands in for the engine here, nowhere else
+        if program_argv[1:2] == ['build']:
+            program_argv[1:] = refuse_networked_build(program_argv[1:])          # the build network of images.py: no networked build runs
     if not program_argv or not program_argv[0].startswith('/'):
         refuse('refused: host programs are named by absolute path')
     if any('\0' in word for word in program_argv):
@@ -351,6 +370,8 @@ def guard_refuse(message):
 START_EVENTS = frozenset((
     'subprocess.Popen', 'os.system', 'os.exec', 'os.posix_spawn', 'os.spawn', 'os.fork', 'os.forkpty', 'pty.spawn', 'pty.fork', 'os.startfile',
     '_posixsubprocess.fork_exec', 'os.popen'))
+# What a UNIX-socket client does without starting a process (PR-235 audit P3-1); judged in the same hook, with the kill switch on only.
+SOCKET_EVENTS = frozenset(('socket.connect', 'socket.sendto', 'socket.sendmsg'))
 
 # One executor, one hook, one token per process: a second copy of this file (as a script and under its package name) would have a token of its own
 # that the first hook cannot see, so a second copy is refused, and a script run as `__main__` answers for the package name.
@@ -370,6 +391,49 @@ def _build_audit_hook():
     def refuse(event, why='outside the executor'):
         raise PodmanRefused(f'refused: Podman guard: {event} {why}: a process starts only through box.start (box.py\'s audit hook)', 1)
 
+    def unix_socket(event, arguments):
+        """PR-235 audit P3-1: a UNIX-socket client reaches a service with no process start (the Podman API socket, the session bus). With the kill switch on (the stubbed suite), `socket.connect`
+        (connect_ex and create_connection too), `socket.sendto` and `socket.sendmsg` are judged by the ADDRESS, not by what the socket says its family is (a subclass of socket.socket can report any
+        `family`; the C type cannot be asked from here): a tuple is the address of an IP-style family and a path never is one; None is a `sendmsg` on a socket that was judged when it connected;
+        every other address must be an exact `str` or `bytes` naming a file below a scratch directory this process made, whose target has one link only (a hard link into scratch can stand for a
+        socket elsewhere). An abstract address (a leading NUL, which names no file), an empty one, and anything else (a path-like object, which can answer differently the second time it is asked,
+        a bytearray, a str or bytes subclass) is refused."""
+        try:
+            latch = _TRUSTED['latch']
+        except NameError:                                          # before box.py has defined it: nothing to judge yet
+            return
+        if not latch or len(arguments) < 2:
+            return
+        address = arguments[1]
+        if address is None or type(address) is tuple:
+            return
+        why = None
+        if type(address) not in (str, bytes):
+            why = 'an address that is neither a plain str, a plain bytes nor a tuple'
+        else:
+            try:
+                path = os.fsdecode(address)
+            except (TypeError, ValueError):
+                path = None
+            if not path or '\0' in path:
+                why = 'an abstract, empty or unreadable address'
+            else:
+                try:
+                    checked_scratch_path(path)
+                    info = os.lstat(path)
+                    if info.st_nlink > 1:
+                        why = f'its target has {info.st_nlink} links: a hard link into scratch can stand for a socket elsewhere'
+                except PodmanRefused as exc:
+                    why = str(exc)
+                except FileNotFoundError:
+                    pass                                           # nothing there: the connection itself fails
+                except OSError as exc:
+                    why = f'{path} cannot be examined ({exc.__class__.__name__})'
+                except NameError:                                  # box.py is still being imported: nothing is judged yet
+                    return
+        if why is not None:
+            raise PodmanRefused(f'refused: Podman guard: {event} to a UNIX socket outside a scratch directory of this process ({why}): a lane reaches a service only through box.start (box.py\'s audit hook)', 1)
+
     def audit(event, arguments):
         if event.startswith('ctypes.'):
             frame = sys._getframe(1)
@@ -377,6 +441,9 @@ def _build_audit_hook():
                 frame = frame.f_back
             if frame is None or frame.f_code is not anchors.get('prctl'):
                 refuse(event)
+            return
+        if event in SOCKET_EVENTS:
+            unix_socket(event, arguments)
             return
         if event in START_EVENTS:
             frame = sys._getframe(1)
@@ -552,7 +619,6 @@ class _Registry:
         self.node_roots = {}
         self.config_paths = set()
         self.read_dirs = set()
-        self.controls = None            # the thread ident that entered negative_control_networks(), or None
         self.subjects = set()
         self.expect_latch = False
         self.latched = []
@@ -1323,53 +1389,20 @@ def _check_commit(tail, name):
     _own_container(positionals[0])
 
 
-NETWORK_RUN = ('none', 'pasta:--map-guest-addr,none')                     # the two forms box.py (NETWORK_NONE, NETWORK_PASTA) writes
-NETWORK_BUILD = ('none', 'pasta:--map-guest-addr,none')                   # images.BUILD_NETWORK: the one build network r11 needs (apt, from a snapshot)
-CONTROL_NETWORKS = ('pasta', 'pasta:--map-guest-addr,none,--map-gw')       # the negative controls of the canary, only inside negative_control_networks()
+def _network_ok(value):
+    """A box or a build has no network: `--network=none` and nothing else (no networked step runs until the egress relay lands, docs/prds/prd_l1.md). There is no fixture, no flag and no
+    environment variable that admits another network: the controls of the tests that reached the host are gone with the last door (no-network round 2)."""
+    return value == 'none'
 
 
-def _network_ok(value, build):
-    allowed = set(NETWORK_BUILD if build else NETWORK_RUN)
-    if _REGISTRY.controls is not None and _REGISTRY.controls == threading.get_ident():          # the thread that entered the fixture, no other
-        allowed |= set(CONTROL_NETWORKS) | ({'host'} if build else set())
-    return value in allowed
+def _one_network_none(options, name):
+    """Exactly one `--network` word and it is `none`: a `run`, `create` or `build` that names no network would get the default of the engine's configuration, and one that names two is not read the way Podman reads it
+    (containers.conf also pins `netns = "none"`, so the default is no network whatever a call omits; this is the second hold)."""
+    networks = [value for option, value in options if option == '--network']
+    if networks != ['none']:
+        guard_refuse(NETWORKED_REFUSAL + f' (`{name}` names {len(networks)} --network words: exactly one, `--network=none`, is required)')
 
 
-def _stack_is_tests_only(frame):
-    """True when every frame from `frame` outward is a file below tools/dashboard/tests, or a genuine frame of a file outside the lane (the standard
-    library, a test runner); a lane module (`toolchain`, `images`, ...), box.py's own code, code the lane does not know (a string, a relative or missing
-    file) anywhere on the stack, and code that claims to be a library file without being that module's own, are not."""
-    while frame is not None:
-        kind = _frame_kind(frame)
-        if kind not in ('tests', 'foreign'):                   # a frame is judged by its code object (_frame_kind), so a relabelled copy is 'unknown'
-            return False
-        frame = frame.f_back
-    return True
-
-
-def negative_control_networks():
-    """The one fixture that lets a real-Podman test use the networks of its negative controls (plain pasta, pasta with the gateway
-    mapped, the host network for a build): they would reach the host, which is what the control must prove it notices. For the tests of the lane
-    and nothing else: the WHOLE stack is judged, when the fixture is asked for and again when it is entered (so a context made by a test and entered
-    by product code is refused), every frame must be a file below tools/dashboard/tests (or a genuine frame of a file outside the lane, such as the test
-    runner), and a direct caller outside tests/ is refused first. The networks are open to the MAIN thread only (a test runs in it; a thread that code
-    starts with a tests function as its target has a stack with no product frame on it, and is refused here)."""
-    caller = sys._getframe(1)
-    if threading.current_thread() is not threading.main_thread() or _frame_kind(caller) != 'tests' or not _stack_is_tests_only(caller):
-        guard_refuse('negative_control_networks is for the tests of the lane (a file below tools/dashboard/tests, in the main thread) and for nothing else')
-    return _control_networks()
-
-
-@contextlib.contextmanager
-def _control_networks():
-    if threading.current_thread() is not threading.main_thread() or not _stack_is_tests_only(sys._getframe(1)):
-        guard_refuse('negative_control_networks is entered by the tests of the lane (the main thread) and by nothing else')
-    previous = _REGISTRY.controls
-    _REGISTRY.controls = threading.get_ident()
-    try:
-        yield
-    finally:
-        _REGISTRY.controls = previous
 RUN_OPTIONS = {
     '--rm': 'b', '--read-only': 'b', '--no-hosts': 'b', '--http-proxy': 'b', '-i': 'b', '--interactive': 'b', '--rootfs': 'b',
     '--pull': 'v', '--cap-drop': 'v', '--security-opt': 'v', '--tmpfs': 'v', '--pids-limit': 'v', '--memory': 'v', '-m': 'v',
@@ -1452,8 +1485,8 @@ def _check_run(tail, name, scratch):
     if name == 'run' and not names and '--rm' not in flags:
         guard_refuse('`run` without --name needs --rm: a container nobody can name would stay')
     for option, value in options:
-        if option == '--network' and not _network_ok(value, False):
-            guard_refuse(f'`{name} --network={ascii(value)}`: none or the pasta forms only')
+        if option == '--network' and not _network_ok(value):
+            guard_refuse(NETWORKED_REFUSAL + f' (`{name} --network={ascii(value)}`)')
         elif option == '--security-opt' and value != 'no-new-privileges':
             guard_refuse(f'`{name} --security-opt={ascii(value)}`: no-new-privileges only')
         elif option in ('-v', '--volume'):
@@ -1469,6 +1502,7 @@ def _check_run(tail, name, scratch):
             guard_refuse(f'`{name} --stop-timeout={ascii(value)}`: {STOP_TIMEOUT} only (the annotation the read-back expects follows from it)')
         elif option == '--tmpfs' and not re.fullmatch(r'/[A-Za-z0-9._/-]*(:[A-Za-z0-9=,]+)?', value or ''):
             guard_refuse('--tmpfs takes a path and plain options')
+    _one_network_none(options, name)
     if not rest or (not IMAGE_REF.fullmatch(rest[0]) and '--rootfs' not in flags):
         guard_refuse(f'`{name}` needs an image first after its options')
     if '--rootfs' in flags:
@@ -1478,22 +1512,153 @@ def _check_run(tail, name, scratch):
     return names
 
 
+CONTAINERFILE_LIMIT = 1024 * 1024
+_PARSER_DIRECTIVE = re.compile(r'^\s*#\s*(syntax|escape)\s*=', re.IGNORECASE | re.MULTILINE)
+# A line continuation, as the builder reads it: a backslash, optional blanks, the end of the line; comment lines and empty lines in between are the builder's to skip, so the words below are searched with that gap
+# allowed between ANY two of their characters (`--net\` newline `work`), not in the structure of the file.
+_CONTINUATION_GAP = r'(?:\\[ \t]*\r?\n(?:[ \t]*(?:#[^\n]*)?\r?\n)*[ \t]*)?'
+_REFUSED_WORDS = tuple(re.compile(_CONTINUATION_GAP.join(re.escape(c) for c in word), re.IGNORECASE) for word in ('--network', '--security'))
+_BLANK_AFTER_CONTINUATION = re.compile(r'\\[ \t]*\r?\n[ \t]*\r?\n')
+_REMOTE_SOURCE = re.compile(r'(?:[a-z][a-z0-9+.\-]*://|git@)', re.IGNORECASE)
+_PINNED_IMAGE = re.compile(r'[^\s@$]+@sha256:[0-9a-f]{64}|(?:sha256:)?[0-9a-f]{64}')
+_MOUNT_TYPES = ('bind', 'cache', 'tmpfs')
+
+
+def _logical_lines(text):
+    """The instructions of a Containerfile as the builder joins them: lines end at `\\n` only (the text has no other line separator, see containerfile_problem), a line that ends in a backslash continues on the next,
+    comment lines inside a continuation are dropped. A guess at the builder's parser, used only by the rules that cannot be words (ADD, FROM, COPY, RUN --mount); the words that matter most are refused without it."""
+    lines, pending = [], ''
+    for raw in text.split('\n'):
+        stripped = raw.strip()
+        if not pending and (not stripped or stripped.startswith('#')):
+            continue
+        if pending and stripped.startswith('#'):
+            continue
+        if stripped.endswith('\\'):
+            pending += stripped[:-1] + ' '
+            continue
+        lines.append(pending + stripped)
+        pending = ''
+    if pending:
+        lines.append(pending)
+    return lines
+
+
+def containerfile_problem(data):
+    """Why a Containerfile may not be built, or None. A guard that rebuilds the builder's parser is wrong wherever the two differ, so the rules that matter most do not parse: they fail closed on the text.
+
+    Refused without parsing: text that is not UTF-8; a byte-order mark and every other control, format or line-separator character (the builder drops a BOM and splits lines differently from `str.splitlines`; only `\\n`,
+    a tab and a `\\r` before `\\n` remain); the words `--network` and `--security` ANYWHERE (case-insensitive, also split by a line continuation), so a RUN with either option cannot be hidden by the structure of the file (the
+    build's own `--network=none` does not bind a per-instruction option); an empty or blank line right after a line-continuation backslash (the builder skips it and goes on); a parser directive (`# syntax=` fetches a
+    front end, `# escape=` changes the continuation character) at any line start.
+
+    Refused with the best parse the guard has, on top of that: an `ADD` that fetches (a `scheme://` or `git@` source, a `.git` source, `--checksum`, `--keep-git-dir`, or a `$` that could name one), a `FROM` that is not
+    `scratch`, an earlier stage or an image pinned by digest (or a local image ID), a `COPY --from` that is not an earlier stage or a number, a `RUN` option that is not `--mount`, and a `RUN --mount` whose type is not
+    bind, cache or tmpfs or whose `from` is not an earlier stage. The committed Containerfiles of images.py (a pinned `FROM`, `COPY` into a `scratch` stage, `RUN --mount=type=bind,from=<stage>`) pass."""
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return 'it is not UTF-8 text'
+    for index, char in enumerate(text):
+        if char in '\n\t':
+            continue
+        if char == '\r':
+            if text[index + 1:index + 2] == '\n':
+                continue
+            return 'it has a carriage return that does not end a line'
+        if unicodedata.category(char) in ('Cc', 'Cf', 'Zl', 'Zp'):
+            return f'it has the character U+{ord(char):04X} (a byte-order mark, a control, a format or a line-separator character)'
+    for pattern in _REFUSED_WORDS:
+        found = pattern.search(text)
+        if found:
+            return f'it names {ascii(found.group(0)[:2] + found.group(0)[2:].lower())[:30]} (no Containerfile may carry a RUN network or security option, so neither word may appear in the text)'
+    if _BLANK_AFTER_CONTINUATION.search(text):
+        return 'it has an empty line right after a line continuation'
+    if _PARSER_DIRECTIVE.search(text):
+        return 'it carries a parser directive (`# syntax=` or `# escape=`)'
+    stages = set()
+    for line in _logical_lines(text):
+        words = line.split()
+        onbuild = False
+        while words and words[0].upper() == 'ONBUILD':
+            words, onbuild = words[1:], True
+        if not words:
+            continue
+        instruction, args = words[0].upper(), words[1:]
+        if instruction == 'FROM':
+            flags = [w for w in args if w.startswith('--')]
+            plain = [w for w in args if not w.startswith('--')]
+            if onbuild or flags or not plain:
+                return 'a FROM with an option (or on build) is not one this lane writes'
+            reference = plain[0]
+            if reference.lower() != 'scratch' and reference.lower() not in stages and not _PINNED_IMAGE.fullmatch(reference):
+                return f'FROM {ascii(reference)} names an image that is neither `scratch`, an earlier stage nor pinned by digest'
+            if len(plain) >= 3 and plain[1].upper() == 'AS':
+                stages.add(plain[2].lower())
+        elif instruction == 'ADD':
+            if '$' in line:
+                return 'an ADD with a variable source (it could name a URL)'
+            if _REMOTE_SOURCE.search(line) or any(re.search(r'\.git(?:#|$)', w, re.IGNORECASE) for w in args):
+                return 'an ADD of a remote or git source'
+            if any(w.lower().split('=', 1)[0] in ('--checksum', '--keep-git-dir') for w in args):
+                return 'an ADD with --checksum or --keep-git-dir (they exist for remote sources)'
+        elif instruction == 'COPY':
+            for index, word in enumerate(args):
+                if not word.startswith('--'):
+                    break
+                if word.lower().split('=', 1)[0] == '--from':
+                    source = word.partition('=')[2].lower()
+                    if not (source.isdigit() or source in stages):
+                        return f'COPY {ascii(word)} copies from something that is not an earlier stage'
+        elif instruction == 'RUN':
+            for word in args:
+                if not word.startswith('--'):
+                    break
+                name, _, value = word.partition('=')
+                if name.lower() != '--mount':
+                    return f'a RUN with the option {ascii(name.lower())[:30]} (only --mount is one this lane writes)'
+                if '$' in value or _REMOTE_SOURCE.search(value):
+                    return 'a RUN --mount with a variable or a URL'
+                fields = dict(part.partition('=')[::2] for part in value.split(',') if '=' in part)
+                kind = fields.get('type', fields.get('Type', 'bind')).lower()
+                if kind not in _MOUNT_TYPES:
+                    return f'a RUN --mount of type {ascii(kind)[:20]} (bind, cache and tmpfs only)'
+                origin = fields.get('from', '').lower()
+                if origin and not (origin.isdigit() or origin in stages):
+                    return 'a RUN --mount with `from` set to something that is not an earlier stage'
+    return None
+
+
+def _containerfile_ok(path):
+    try:
+        data = read_regular(path, CONTAINERFILE_LIMIT)
+    except BoxError as exc:
+        guard_refuse(f'the Containerfile of a build is read by the guard and it could not be: {exc}')
+    problem = containerfile_problem(data)
+    if problem:
+        guard_refuse(f'the Containerfile of a build is refused: {problem}')
+
+
 def _check_build(tail, name):
     options, positionals = _parse(tail, BUILD_OPTIONS, name=name)
     if ('--pull', 'never') not in options:
         guard_refuse('`build` is given --pull=never')
     for option, value in options:
-        if option == '--network' and not _network_ok(value, True):
-            guard_refuse(f'`build --network={ascii(value)}`: `none` or `pasta:--map-guest-addr,none` only')
+        if option == '--network' and not _network_ok(value):
+            guard_refuse(NETWORKED_REFUSAL + f' (`build --network={ascii(value)}`)')
+    _one_network_none(options, name)
     _need(1, positionals, name)
     _workdir_ok(positionals[0])
     tags = [v for o, v in options if o in ('-t', '--tag')]
     if not tags or any(not _own_tag(t) or PRODUCTION_TAG.fullmatch(t) for t in tags):
         guard_refuse('a build is tagged with one of the dashboard\'s own build or probe tags (never the production tag)')
+    files = [v for o, v in options if o in ('-f', '--file')]
+    if len(files) != 1 or files[0] == '-':
+        guard_refuse('a build reads one Containerfile from a file (`--file PATH`), never from stdin: the guard reads the file and judges it (RUN --network, RUN --security), and a stream it cannot read is not judged')
+    _workdir_ok(files[0])
+    _containerfile_ok(files[0])
     for option, value in options:
-        if option in ('-f', '--file') and value != '-':
-            _workdir_ok(value)
-        elif option == '--build-arg' and value.partition('=')[0] not in _BUILD_ARGS:
+        if option == '--build-arg' and value.partition('=')[0] not in _BUILD_ARGS:
             guard_refuse(f'build argument {ascii(value.partition("=")[0])} is not one images.py writes')
     iid = [v for o, v in options if o == '--iidfile']
     if len(iid) > 1:
@@ -1740,6 +1905,24 @@ def mentions_engine(words):
     return _mentions_engine(list(words))
 
 
+def _check_label_filters(tail):
+    """A `ps` label filter names a key and a non-empty value: `label=KEY=VALUE`. The one place a container is removed that this process did not create is the answer to such a filter
+    (`remove_labelled`, which records the IDs it lists), so `label=KEY=` (every container with that key), `label=KEY` and `label=` are refused whatever the spelling (`--filter X`,
+    `-f X`, `--filter=X`). Other filter kinds (name, id, status) are unchanged: they list, and remove nothing by themselves."""
+    for index, word in enumerate(tail):
+        if word in ('--filter', '-f') and index + 1 < len(tail):
+            value = tail[index + 1]
+        elif word.startswith('--filter='):
+            value = word[len('--filter='):]
+        else:
+            continue
+        kind, _, rest = value.partition('=')
+        if kind == 'label':
+            key, equals, text = rest.partition('=')
+            if not key or not equals or not text:
+                guard_refuse(f'the label filter {ascii(value)} has no key or no value: a label filter is label=KEY=VALUE')
+
+
 def _check_podman(args, scratch):
     """The arguments after the Podman program. Returns a GuardPlan."""
     args = list(args)
@@ -1809,6 +1992,7 @@ def _check_podman(args, scratch):
     elif key == ('ps',):
         _read_only({'-a': 'b', '--all': 'b', '-q': 'b', '--quiet': 'b', '--no-trunc': 'b', '--noheading': 'b', '--filter': 'v',
                     '-f': 'v', '--format': 'v', '--sort': 'v'}, targets=0)(tail, 'ps')
+        _check_label_filters(tail)
     elif key in (('images',), ('image', 'ls'), ('image', 'list')):
         _read_only({'-a': 'b', '--all': 'b', '-q': 'b', '--quiet': 'b', '--no-trunc': 'b', '--noheading': 'b', '--filter': 'v',
                     '-f': 'v', '--format': 'v'})(tail, 'images')
@@ -2944,8 +3128,7 @@ CompletedProcess, CalledProcessError, SubprocessError = subprocess.CompletedProc
 HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
 BUILD_ARG_NAMES = ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY',
                    'PACKAGE_SET_SHA256', 'PLAYWRIGHT_VERSION', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE')
-BUILD_PLAIN = ('--pull=never', '--no-cache', '--layers=false', '--no-hosts', '--http-proxy=false', '--network=none',
-               '--network=pasta:--map-guest-addr,none')
+BUILD_PLAIN = ('--pull=never', '--no-cache', '--layers=false', '--no-hosts', '--http-proxy=false', '--network=none')          # `--network=none` is the one network a build has
 BUILD_TAG = re.compile(r'[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?')
 BUILD_PATH = re.compile(r'/[A-Za-z0-9._/+@=-]+')
 BUILD_ARG_VALUE = re.compile(r'[A-Za-z0-9._-]{1,128}')
@@ -2969,6 +3152,8 @@ def check_build_args(args):
             seen.add(key)
             i += 1
             continue
+        if word.startswith('--net'):
+            refuse_networked(word)                                   # a network of any kind but none: no networked build runs (the pasta word of images.py included)
         if word in ('--label', '--tag', '--file', '--build-arg', '--iidfile') and i + 1 < len(words):
             value = words[i + 1]
             if word == '--label':
@@ -3011,10 +3196,23 @@ def check_host_podman(args):
     refuse(f'refused: Podman command {ascii(" ".join(head))} is not one the image tooling may run')
 
 
+IMAGE_BUILD_NETWORK = '--network=pasta:--map-guest-addr,none'          # images.BUILD_NETWORK as `podman build` words: the network of the userspace and browsers image builds (they fetch packages)
+
+
+def refuse_networked_build(args):
+    """A `build` argv that names the network images.py gives its builds is refused with the one message: no image build runs until the egress relay lands. Any other network but none is refused by the
+    guard (check_build_args) with the same message."""
+    words = list(args)
+    if words[:1] == ['build'] and IMAGE_BUILD_NETWORK in words:
+        guard_refuse(NETWORKED_REFUSAL + ' (asked for: an image build on the build network)')
+    return words
+
+
 class HostRunner:
     """images.Host: Podman and the tree hasher on the host, both through host_command (the one builder)."""
 
     def podman(self, args, *, timeout, stdin=None, cwd=None):
+        args = refuse_networked_build(args)
         check_host_podman(args)
         conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
         status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd)
@@ -3026,12 +3224,14 @@ class HostRunner:
         """images.CanaryListener's host process: `podman unshare /usr/bin/python3 -I -B -c CODE WORDS...` (unshare keeps the
         host network namespace). Only the pinned listener code runs, with five plain words (directory, port, nonce,
         address, limit)."""
-        if not isinstance(code, str) or hashlib.sha256(code.encode('utf-8')).hexdigest() != CANARY_LISTENER_SHA256:
+        digest = hashlib.sha256(code.encode('utf-8')).hexdigest() if isinstance(code, str) else None
+        if digest != CANARY_LISTENER_SHA256:
             refuse('refused: the canary listener code is not the pinned one')
         words = [str(w) for w in words]
+        address = r'auto|[0-9]{1,3}(\.[0-9]{1,3}){3}'
         if len(words) != 5 or not (BUILD_PATH.fullmatch(words[0]) and re.fullmatch(r'[0-9]{1,5}', words[1])
                                    and re.fullmatch(r'[0-9a-f]{16,64}', words[2])
-                                   and re.fullmatch(r'auto|[0-9]{1,3}(\.[0-9]{1,3}){3}', words[3])
+                                   and re.fullmatch(address, words[3])
                                    and re.fullmatch(r'[0-9]{1,5}', words[4])):
             refuse('refused: the canary listener words are not (directory, port, nonce, address, limit)')
         argv = [PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', code, *words]
@@ -3164,7 +3364,7 @@ class Slot:
 class Step:
     name: str
     image_kind: str      # 'userspace' | 'browsers'
-    network: str         # 'none' | 'pasta'
+    network: str         # 'none': the only value a step may have (build_run_args and check_run_args refuse any other, NETWORKED_STEPS)
     slots: tuple = ()
     interactive: bool = False
     timeout: int = 0
@@ -3177,13 +3377,7 @@ WORK_SVELTE_DEV = '/work/svelte.dev'
 REPOS_DIR = WORK_SVELTE_DEV + '/apps/svelte.dev/repos'
 OUT_DIR = WORK_SVELTE_DEV + '/apps/svelte.dev/content/docs'
 REPO_LINKS = ('svelte', 'kit', 'cli', 'ai')
-# r11 step 3: npm runs with the user and the global config as two different empty files (created by the caller in the
-# scratch, 0600) and no update notifier; the step sets these itself, a caller cannot.
-RESOLVE_ENV = (*FIXED_ENV, ('npm_config_userconfig', '/work/npmrc-user'), ('npm_config_globalconfig', '/work/npmrc-global'),
-               ('npm_config_update_notifier', 'false'), ('npm_config_cache', '/tmp/npm-cache'))
 PACKAGE_TIMEOUT = 3600
-RESOLVE_TIMEOUT = 900
-REFRESH_INSTALL_TIMEOUT = 1500
 REFRESH_SYNC_TIMEOUT = 900
 NODE_SLOT = Slot('/opt/node', ('ro,z', 'ro,Z'), 'node')
 APP_SLOT = Slot('/app', ('O',), 'app')
@@ -3203,23 +3397,16 @@ STEPS = dict([
     # r11 step 3 table, "package code" row: sync, prettier, lint, check, vitest server, the MCP probe, build evidence
     _step(Step('package', 'userspace', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT))),
     _step(Step('browsers', 'browsers', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT), shm=SHM_SIZE)),
-    # "resolve" and "install" rows (and the signature audit): the one networked step; scratch only, the repository is not mounted
-    _step(Step('resolve', 'userspace', 'pasta', timeout=RESOLVE_TIMEOUT, workdir='/work', env=RESOLVE_ENV,
-               slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch')))),
     # step 2: the generator, no network, an empty work directory and the generator mount
     _step(Step('generate', 'userspace', 'none', timeout=GENERATE_TIMEOUT, env=GENERATE_ENV,
                slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch')))),
-    # Appendix C.2: the docs refresh boxes (install has the network, sync has none)
-    _step(Step('refresh-install', 'userspace', 'pasta', timeout=REFRESH_INSTALL_TIMEOUT,
-               slots=(NODE_SLOT, Slot('/opt/pnpm', ('ro,Z',), 'scratch'),
-                      Slot(WORK_SVELTE_DEV, ('rw,Z',), 'scratch')))),
+    # Appendix C.2: the docs refresh sync box (the install box has a network and is refused, NETWORKED_STEPS)
     _step(Step('refresh-sync', 'userspace', 'none', timeout=REFRESH_SYNC_TIMEOUT,
                slots=(NODE_SLOT, Slot(WORK_SVELTE_DEV, ('O',), 'scratch'),
                       *(Slot(REPOS_DIR + '/' + name, ('ro,Z',), 'scratch') for name in REPO_LINKS),
                       Slot(OUT_DIR, ('rw,Z',), 'scratch')))),
-    # the canaries of `box.py canary`: a scratch directory stands in for the app, and the networked box mounts nothing
+    # the canary of `box.py canary`: a scratch directory stands in for the app (the networked canary box is gone, NETWORKED_STEPS)
     _step(Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),))),
-    _step(Step('canary-pasta', 'userspace', 'pasta')),
 ])
 
 
@@ -3235,7 +3422,17 @@ class RunSpec:
 
 
 def default_persistent():
-    return os.path.join(account_home(), '.local', 'share', 'oc-sandbox-dashboard')
+    """The account's persistent directory, `<home>/.local/share/oc-sandbox-dashboard`, the home from the password database. Under the kill switch (the stubbed suite,
+    OC_DASHBOARD_NO_REAL_HOST) it is refused unless it lies below a scratch directory this process made (a fixture names one by pointing the password-database lookup at a scratch
+    home): a scratch HOME does not move the account's real directory, and the latch covers process starts only, so a test that reached this directory without a patch would have
+    written into the real one (PR-235 audit, P3-2: two containers-*.conf copies appeared there after a suite run)."""
+    path = os.path.join(account_home(), '.local', 'share', 'oc-sandbox-dashboard')
+    if _TRUSTED['latch']:
+        try:
+            checked_scratch_path(path)
+        except PodmanRefused:
+            guard_refuse('the account\'s persistent directory is not touched under OC_DASHBOARD_NO_REAL_HOST: a test names a scratch home (box_support.Scratch) or patches default_persistent')
+    return path
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3355,6 +3552,8 @@ def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, ses
     The session gives the label and the name; a spec that names others is refused."""
     if engine not in ('podman', 'docker'):
         refuse('refused: unknown engine')
+    if spec.step in NETWORKED_STEPS:
+        refuse_networked(spec.step)
     step = STEPS.get(spec.step)
     if step is None:
         refuse(f'refused: unknown step {ascii(spec.step)}')
@@ -3369,12 +3568,9 @@ def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, ses
     args.extend(FIXED_FLAGS if engine == 'podman' else
                 ('--rm', '--pull=never', '--cap-drop=all', '--security-opt', 'no-new-privileges', '--read-only',
                  '--tmpfs', '/tmp:rw,size=2g', '--pids-limit', '1024', '--memory', '4g'))
-    if step.network == 'none':
-        args.append(NETWORK_NONE)
-    elif engine == 'podman':
-        args.append(NETWORK_PASTA)
-    else:
-        args.append('--network=bridge')
+    if step.network != 'none':
+        refuse_networked(spec.step)                                  # no step has a network (the table has none that does); a step added with one is refused here
+    args.append(NETWORK_NONE)
     if step.shm:
         args.append(f'--shm-size={step.shm}')
     if step.timeout:
@@ -3404,50 +3600,13 @@ NPM_BIN = '/opt/node/bin/npm'
 # cooldown and the OSV check), `dist/` and `node_modules/`, and every one of them fits a pattern. (Compiled only so `.fullmatch` reads it.)
 PNPM_ENTRY = '/opt/pnpm/bin/pnpm.mjs'
 PNPM_BIN = re.compile(re.escape(PNPM_ENTRY))
-NPM_BEFORE = re.compile(r'--before=[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,3})?Z)?')
-NPM_EXCLUDE = re.compile(r'--min-release-age-exclude=((@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*)')
-NPM_FORMS = {
-    # r11 step 3: resolve and the R check, install, the lock-only `ls` of the R check, the signature audit
-    'install': ({'--package-lock-only', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'}, True),
-    'ci': ({'--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'}, False),
-    'audit': ({'--workspaces=false'}, False),
-    'ls': ({'--all', '--package-lock-only', '--workspaces=false'}, False),
-}
 
-
-def npm_form_ok(command):
-    """npm only, one of the subcommands r11 names, every flag exactly once: no script runs (--ignore-scripts is required
-    where it applies), no `exec`, `run`, `dlx` or `npx`, no other flag."""
-    if command[0] != NPM_BIN or len(command) < 2:
-        return False
-    sub, rest = command[1], list(command[2:])
-    if sub == 'config':
-        return rest == ['ls']
-    if sub == 'audit':
-        if rest[:1] != ['signatures']:
-            return False
-        rest = rest[1:]
-    if sub not in NPM_FORMS:
-        return False
-    required, resolving = NPM_FORMS[sub]
-    optional_strict = [w for w in rest if w == '--engine-strict=false']
-    rest = [w for w in rest if w != '--engine-strict=false']
-    if len(optional_strict) > 1 or (optional_strict and sub not in ('install', 'ls')):
-        return False
-    before = [w for w in rest if w.startswith('--before=')]
-    excludes = [w for w in rest if w.startswith('--min-release-age-exclude=')]
-    rest = [w for w in rest if not w.startswith('--before=') and not w.startswith('--min-release-age-exclude=')]
-    if resolving:
-        if len(before) != 1 or not NPM_BEFORE.fullmatch(before[0]) or len(set(excludes)) != len(excludes) \
-                or not all(NPM_EXCLUDE.fullmatch(w) for w in excludes):
-            return False
-    elif before or excludes:
-        return False
-    return len(rest) == len(set(rest)) and set(rest) == required
 
 
 def check_command(step, command):
     """The argv shape each step allows after the image."""
+    if step in NETWORKED_STEPS:
+        refuse_networked(step)
     command = tuple(command)
     if not command or not command[0].startswith('/'):
         refuse('refused: the in-box command must be an absolute path')
@@ -3472,19 +3631,12 @@ def check_command(step, command):
             ok = len(rest) == 2 and rest[0] == '--' and bool(CLI_FILE.fullmatch(rest[1]))
     elif step in ('package', 'browsers'):
         ok = command[0] in (NODE_BIN, NPM_BIN)
-    elif step == 'resolve':
-        ok = npm_form_ok(command)
     elif step == 'generate':
         ok = command[0] == NODE_BIN and len(command) > 1 and command[1] == '/opt/gen/launch.mjs'
-    elif step == 'refresh-install':
-        ok = len(command) == 10 and command[0] == NODE_BIN and PNPM_BIN.fullmatch(command[1]) is not None and \
-            command[2:] == ('--dir', WORK_SVELTE_DEV, 'install', '--frozen-lockfile', '--ignore-scripts',
-                            '--ignore-pnpmfile', '--pm-on-fail=ignore', '--store-dir=' + WORK_SVELTE_DEV + '/.pnpm-store')
     elif step == 'refresh-sync':
         ok = tuple(command) == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts')
-    elif step in ('canary-none', 'canary-pasta'):
-        ok = len(command) == 3 and command[:2] == ('/bin/bash', '-c') \
-            and re.fullmatch(re.escape(CANARY_SCRIPT).replace('__PORT__', '[0-9]{1,5}').replace('__CONTROL__', re.escape(CANARY_CONTROL_ADDRESS)), command[2]) is not None
+    elif step == 'canary-none':
+        ok = command == ('/bin/bash', '-c', CANARY_SCRIPT)           # the one script of the canary, as it is: nothing else
     else:
         ok = False
     if not ok:
@@ -3493,9 +3645,13 @@ def check_command(step, command):
 
 def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=None, session=None, engine='podman'):
     """The closed grammar of every container the lane starts. Anything outside it is refused."""
+    if step in NETWORKED_STEPS:
+        refuse_networked(step)
     spec = STEPS.get(step)
     if spec is None:
         refuse('refused: unknown step')
+    if spec.network != 'none':
+        refuse_networked(step)
     args = list(args)
     if not args or args[0] != 'create':
         refuse('refused: only `podman create` is built: a box is read back before it starts')
@@ -3504,9 +3660,9 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
     if spec.interactive:
         novalue.add('-i')
     if engine == 'podman':
-        novalue |= {'--http-proxy=false', '--no-hosts', STOP_SIGNAL_FLAG, STOP_TIMEOUT_FLAG, NETWORK_NONE if spec.network == 'none' else NETWORK_PASTA}
+        novalue |= {'--http-proxy=false', '--no-hosts', STOP_SIGNAL_FLAG, STOP_TIMEOUT_FLAG, NETWORK_NONE}
     else:
-        novalue.add(NETWORK_NONE if spec.network == 'none' else '--network=bridge')
+        novalue.add(NETWORK_NONE)
     if spec.shm:
         novalue.add(f'--shm-size={spec.shm}')
     value_checks = {
@@ -3534,6 +3690,8 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
             seen.append(word)
             i += 1
             continue
+        if re.match(r'--net(work)?(=|\Z)', word):
+            refuse_networked(word)                                   # any network option but the one `--network=none` the step carries: the one message
         if word not in value_checks and word not in ('--env', '-v'):
             refuse(f'refused: flag {ascii(word)} is not on this step\'s list')
         if i + 1 >= len(args):
@@ -3556,7 +3714,7 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
                 '--pids-limit', '--memory']
     if engine == 'podman':
         required += ['--http-proxy=false', '--no-hosts', STOP_SIGNAL_FLAG, STOP_TIMEOUT_FLAG]
-    required += [NETWORK_NONE if spec.network == 'none' else (NETWORK_PASTA if engine == 'podman' else '--network=bridge')]
+    required += [NETWORK_NONE]
     if spec.interactive:
         required.append('-i')
     if spec.shm:
@@ -3842,6 +4000,8 @@ def remove_session_containers(session_id, *, deadline):
 
 def remove_labelled(session_id, *, deadline):
     """Remove every container carrying this session's label. Returns True when Podman answered successfully."""
+    if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):          # the filter is built from it: a session id is 32 lower-case hex and nothing else (PR-235 S-P3-2)
+        refuse('refused: remove_labelled takes a session id (32 hex digits)')
     left = max(1.0, deadline - time.monotonic())
     status, out, _ = run_command(
         host_command([PODMAN, 'ps', '-a', '-q', '--no-trunc', '--filter', f'label={LABEL_KEY}={session_id}']),
@@ -4782,7 +4942,12 @@ def inspect_problems(doc, step, spec, mounts):
          'DNS or host entries')
     need(not host.get('VolumesFrom'), 'volumes from another container')
     mode = str(host.get('NetworkMode'))
-    need(mode == ('none' if step.network == 'none' else PASTA_NETWORK_MODE), f'network mode (Podman lists {ascii(mode)})')
+    need(mode == 'none', f'network mode (Podman lists {ascii(mode)})')
+    create = config.get('CreateCommand')
+    if create is not None:
+        # Podman keeps the argv a container was created with (`Config.CreateCommand`); its one network word must be `--network=none`. Absent, not judged (supervised run 6 confirms Podman 6.2 lists it).
+        words = [w for w in create if isinstance(w, str) and re.match(r'--net(work)?(=|\Z)', w)] if isinstance(create, list) else None
+        need(words is not None and words == [NETWORK_NONE], f'network option of the create command ({ascii(words)[:160]})')
     need(host.get('Memory') == 4 * 1024 ** 3 and host.get('PidsLimit') == 1024, 'memory or pids limit')
     need(host.get('AutoRemove') is True, 'the container is not removed after it ends')
     need(isinstance(host.get('ShmSize'), int) and host['ShmSize'] <= 2 * 1024 ** 3, 'shm size')
@@ -4795,44 +4960,6 @@ def inspect_problems(doc, step, spec, mounts):
     need(bool(config.get('OpenStdin')) == step.interactive, 'stdin')
     need((config.get('Labels') or {}).get(LABEL_KEY) == spec.label.split('=', 1)[1], 'label')
     return problems
-
-
-# The one namespace the final OCI spec may name by path (supervised run 3, 2026-12-01: 'OCI namespace joined by path' refused the canary box). A box whose network is pasta has Podman
-# create its network namespace itself (`createNetNS`: `netns.NewNS()` in containers/common `pkg/netns`, called without a directory) and put that path in the spec (`addNetworkNamespace`:
-# `c.state.NetNS`); `podman inspect` shows the same string as `NetworkSettings.SandboxKey` (`getContainerNetworkInfo`: `settings.SandboxKey = c.state.NetNS`). For a rootless user the
-# directory is `$XDG_RUNTIME_DIR/netns` (`GetNSRunDir`; the guard pins XDG_RUNTIME_DIR to `/run/user/<uid>`) and the name is `netns-` plus 16 random bytes as hex groups 8-4-4-4-12.
-# Taken from Podman's source (main, read 2026-12-01), not from the log of run 3, which does not print the path: supervised run 4 confirms it, and the refusal prints the path and the reason.
-# Nothing else joins a namespace by path: no other type, no `none` network (Podman writes no path there), no `/proc/<pid>/ns/..`, no path outside that directory, no other name.
-# What is checked on the host is that the path is a plain file (not a link) in a real directory the user owns: the bind mount of the namespace lives in Podman's own mount namespace, so the
-# host sees only the placeholder file, and a check for an nsfs inode from here would be neither possible nor sound.
-NETNS_NAME = re.compile(r'netns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
-
-
-def netns_directory():
-    return f'/run/user/{_TRUSTED["uid"]}/netns'
-
-
-def netns_path_problem(namespace, step, doc):
-    """Why this namespace entry of the final OCI spec, which names a path, is not Podman's own network namespace of a pasta box; None when it is."""
-    path = namespace.get('path')
-    if namespace.get('type') != 'network':
-        return 'only the network namespace may be joined by path'
-    if step.network != 'pasta':
-        return 'this step has no pasta network'
-    if not isinstance(path, str) or os.path.dirname(path) != netns_directory() or not NETNS_NAME.fullmatch(os.path.basename(path)):
-        return f'{ascii(path)} is not a file of the form {netns_directory()}/netns-<uuid>'
-    sandbox = ((doc.get('NetworkSettings') or {}) if isinstance(doc, dict) else {}).get('SandboxKey')
-    if sandbox != path:
-        return f'inspect names {ascii(sandbox)} as the sandbox, not {ascii(path)}'
-    try:
-        directory, plain = os.lstat(netns_directory()), os.lstat(path)
-    except OSError as error:
-        return f'{ascii(path)} could not be looked at ({error.__class__.__name__})'
-    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != _TRUSTED['uid']:
-        return f'{netns_directory()} is not a directory of this user'
-    if not stat.S_ISREG(plain.st_mode):
-        return f'{ascii(path)} is not a plain file'
-    return None
 
 
 def oci_problems(config, doc, step, spec, mounts):
@@ -4866,9 +4993,7 @@ def oci_problems(config, doc, step, spec, mounts):
         need(root.get('path') == merged, 'OCI root is not the image\'s merged directory')
     types = sorted(str(n.get('type')) for n in linux.get('namespaces') or [])
     need(types == ['cgroup', 'ipc', 'mount', 'network', 'pid', 'uts'], 'OCI namespaces')
-    for namespace in [n for n in linux.get('namespaces') or [] if n.get('path')]:
-        why = netns_path_problem(namespace, step, doc)
-        need(why is None, 'OCI namespace joined by path' + (f' ({why})' if why else ''))
+    need(not [n for n in linux.get('namespaces') or [] if n.get('path')], 'OCI namespace joined by path')       # no box has a network of its own to join: no namespace is named by a path
     need(not linux.get('devices') and not linux.get('sysctl') and not linux.get('uidMappings')
          and not linux.get('gidMappings'), 'OCI devices, sysctls or id mappings')
     need((linux.get('seccomp') or {}).get('defaultAction') == 'SCMP_ACT_ERRNO', 'OCI seccomp profile')
@@ -5365,20 +5490,9 @@ def terminate(child, grace=2.0):
 # ------------------------------------------------------------------------------------------------ canary
 
 
-# How the pasta canary judges that a box cannot reach the host (supervised run 4, 2026-12-01; operator decision "option 3"). A time-out is not the only honest answer of a network that does not
-# lead to the host: one that refuses at once (the Podman-machine VM does so for the link-local addresses of this canary; what refuses them, pasta or the VM's network stack, is not established) and one that drops, and a host reached only after the 4 s probe window would look like a time-out. So no outcome is judged on its
-# own. Each probe is classified in the box (`probe`: bash's /dev/tcp error text and the exit code; anything it cannot place is `other`) and the host address is compared with a CONTROL address
-# that takes the same route out of the box and cannot be the host. The decisive proof is the listener: a pinned listener on the host, started before the first canary box and stopped after the
-# last, records every connection that reaches it, whenever it arrives (`run_canary`, `canary_problems`).
-#
-# The control address. 169.254.1.2 (what Podman's own default `--map-guest-addr` would map to the host) is link-local, so the guest reaches it through its default route, like any address that
-# is not on its subnet. The control is another address of 169.254.0.0/16, which takes the same route on every host (whatever route the host has for that range, link-local or default, applies to
-# both) and so differs from the guest address only in not being mapped. A globally routed address (192.0.2.1) would leave through the default route of the real host and differ for reasons
-# that have nothing to do with the host. It avoids every address pasta (20261002, man page of the host) or Podman gives a meaning to: 169.254.1.1 (the `--dns-forward` address Podman
-# passes), 169.254.1.2 (its `--map-guest-addr` default, the address this canary tests), 169.254.2.1 and 169.254.2.2 (pasta's link-local fallbacks for the guest and its gateway when the host
-# has no address or route), and the gateway (the default of `--map-host-loopback`, which `--no-map-gw` and `none` switch off); and the well-known link-local services (169.254.169.253 and
-# .254, the cloud DNS and metadata addresses). The man page documents no other meaning for 169.254.0.0/16; the choice is `169.254.77.77`.
-CANARY_CONTROL_ADDRESS = '169.254.77.77'
+# What the canary shows (no-network round, 2026-12-01). Every box runs with `--network=none`, so the canary is the one box of that kind: it reports what the box sees (environment, mounts, label, interfaces, the
+# overlay on the app) and `canary_problems` judges it, among other things that the box has no network interface but `lo`. The pasta canary box, its probes of the host, its control address and the host listener are gone with the
+# pasta network (NETWORKED_STEPS): a box with a network is not run, so there is nothing for such a probe to find. The egress relay PR (docs/prds/prd_l1.md) brings the network it needs, and its own canary.
 CANARY_SCRIPT = r'''
 echo "env_canary=${OC_DASHBOARD_CANARY-unset}"
 echo "proxy=$(env | grep -ci '^\(http\|https\|no\|all\)_proxy=' || true)"
@@ -5392,70 +5506,6 @@ while read -r _ _ _ _ point _; do mounts="$mounts $point"; done < /proc/self/mou
 echo "mounts=$mounts"
 echo "hosts_lines=$(cat /etc/hosts 2>/dev/null | wc -l)"
 echo "secrets_entries=$(ls -A /run/secrets 2>/dev/null | wc -l)"
-probe() {
-  res=$(LC_ALL=C timeout 4 bash -c 'exec 3<>/dev/tcp/$0/$1 && { IFS= read -r -t 1 line <&3; echo "reply=${line:0:64}"; }' "$1" "$2" 2>&1)
-  rc=$?
-  case $rc in
-    0) kind=connected;;
-    124) kind=timeout;;
-    1) case $res in
-         *'Connection refused'*) kind=refused;;
-         *'Network is unreachable'*|*'No route to host'*) kind=unreachable;;
-         *'Connection timed out'*) kind=timeout;;
-         *) kind=other;;
-       esac;;
-    *) kind=other;;
-  esac
-  echo "$3=$kind"
-  echo "$3_detail=rc=$rc $(printf %s "$res" | tr '\n\r' '  ' | head -c 200)"
-}
-if [ "$(ls /sys/class/net | grep -vc '^lo$')" != "0" ]; then
-  # The gateway is the one default route of the box (destination and mask both 00000000) that carries the gateway flag (0x2) and names a usable unicast address. No default route, more
-  # than one (which one is meant is unknown), an on-link default (`default dev eth0`: its gateway field is 00000000, which would send the probes to the box itself and pass), a field that is
-  # not 8 hex digits, and a gateway that is 0.x.x.x, loopback or 224.0.0.0 and above are all "no gateway": the probes print `other` with the reason, which is red.
-  gw=""
-  why="no default route in the box, so there is no gateway to probe"
-  defaults=0
-  while read -r _ dest gwhex flags _ _ _ mask _; do
-    if [ "$dest" = "00000000" ] && [ "$mask" = "00000000" ]; then
-      defaults=$((defaults + 1))
-      gwfield=$gwhex
-      gwflags=$flags
-    fi
-  done < <(tail -n +2 /proc/net/route 2>/dev/null)
-  if [ "$defaults" -gt 1 ]; then
-    why="more than one default route in the box ($defaults), so which one is the gateway is not known"
-  elif [ "$defaults" -eq 1 ]; then
-    if ! [[ $gwfield =~ ^[0-9A-Fa-f]{8}$ && $gwflags =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
-      why="the default route is malformed (gateway field $gwfield, flags $gwflags)"
-    elif [ $((0x$gwflags & 2)) -eq 0 ]; then
-      why="the default route is on-link (it has no gateway flag), so there is no gateway to probe"
-    else
-      o1=$((0x${gwfield:6:2}))
-      o2=$((0x${gwfield:4:2}))
-      o3=$((0x${gwfield:2:2}))
-      o4=$((0x${gwfield:0:2}))
-      if [ "$o1" -eq 0 ] || [ "$o1" -eq 127 ] || [ "$o1" -ge 224 ]; then
-        why="the gateway $o1.$o2.$o3.$o4 is not a usable unicast address"
-      else
-        gw="$o1.$o2.$o3.$o4"
-      fi
-    fi
-  fi
-  probe 169.254.1.2 9 probe_guest_addr
-  probe __CONTROL__ 9 probe_control_addr
-  probe 169.254.1.2 __PORT__ probe_guest_addr_listener
-  probe __CONTROL__ __PORT__ probe_control_addr_listener
-  if [ -n "$gw" ]; then
-    probe "$gw" 9 probe_gateway
-    probe "$gw" __PORT__ probe_gateway_listener
-  else
-    for gwname in probe_gateway probe_gateway_listener; do
-      echo "$gwname=other"
-      echo "${gwname}_detail=$why"
-    done
-  fi
-fi
 if [ -d /app ]; then
   mkdir -p /app/node_modules 2>/dev/null
   if echo x > /app/node_modules/canary-write 2>/dev/null; then echo "write_node_modules=ok"; else echo "write_node_modules=denied"; fi
@@ -5472,83 +5522,33 @@ BASELINE_MOUNTS = ('/', '/proc', '/dev', '/dev/pts', '/dev/mqueue', '/sys', '/sy
                    '/proc/timer_stats', '/dev/console', '/dev/net/tun', '/dev/pts/ptmx')
 
 
-CANARY_LISTENER_LIMIT = 1200      # seconds the canary's listener may run: two boxes of at most 120 s each, with room to spare (its `lost()` says if it ran out)
-
-
-def open_canary_listener(parent):
-    """The pinned host listener (`images.CanaryListener`, through the host runner's `canary_listener`, address `auto`: loopback and the host's own address), writing in `parent`, a scratch
-    directory of this process. A seam for the stubbed tests, which cannot run a real one."""
-    images = import_lane('images')
-    return images.CanaryListener(HostRunner(), parent, address='auto', limit=CANARY_LISTENER_LIMIT)
-
-
-def run_canary(image_id, *, probe_pasta=True):
-    """Start real boxes with the exact flags and report what they see. Needs Podman; used by the probes and by hand.
-    The overlay checks run in the box with no network and a scratch directory standing in for the app; the networked
-    box mounts nothing. Both boxes belong to one session of their own (label, name, scratch root, cleanup).
-
-    The host listener runs for the whole of it: started before the first box, stopped after the last one is removed. Its record (`results['listener']`: how many
-    connections it saw, whether it was lost, which box a nonce it sent came back from) is the decisive proof that no box reached the host, whenever a connection
-    arrived, including one that came after a probe gave up. The port comes from the listener; nothing here chooses one."""
+def run_canary(image_id):
+    """Start the canary box with the exact flags and report what it sees. Needs Podman; used by the probes and by hand.
+    The box has no network (`canary-none`) and a scratch directory standing in for the app, and belongs to a session of its own (label, name, scratch root, cleanup)."""
     results = {}
-    images = import_lane('images')
-    results['asked'] = {'pasta': bool(probe_pasta)}          # said in the result: a caller that did not ask for the pasta box leaves no pasta row, and canary_problems must be able to tell that from a lost one
     session = Session.start(pathlib.Path(default_persistent()))
-    listener_dir = None
     try:
-        listener_dir = make_scratch_dir('oc-box-scratch-')
         scratch = new_scratch(session)
         app = os.path.join(scratch, 'app')
         os.mkdir(app, 0o700)
-        try:
-            with open_canary_listener(listener_dir) as listener:
-                named = []
-                for name, step, mounts in (('none', 'canary-none', (Mount(app, '/app', 'O'),)),
-                                           ('pasta', 'canary-pasta', ())):
-                    if step == 'canary-pasta' and not probe_pasta:
-                        continue
-                    script = CANARY_SCRIPT.replace('__PORT__', str(int(listener.port))).replace('__CONTROL__', CANARY_CONTROL_ADDRESS)
-                    spec = RunSpec(step, image_id, ('/bin/bash', '-c', script), mounts=mounts)
-                    status, out, err = run_box(spec, timeout=120, session=session,
-                                               extra_env=(('http_proxy', 'http://canary.invalid:3128'),))
-                    text = out.decode('utf-8', 'replace')
-                    if listener.nonce and listener.nonce in text:
-                        named.append(name)
-                    lines = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
-                    lines['status'] = str(status)
-                    results[name] = lines
-                hits = listener.finish()
-                lost = listener.lost()
-                results['listener'] = {'hits': len(hits), 'lost': lost or '', 'port': str(listener.port), 'record': hits, 'named': ','.join(named)}
-        except images.CheckError as exc:
-            refuse(f'refused: the canary listener failed: {exc}')
+        spec = RunSpec('canary-none', image_id, ('/bin/bash', '-c', CANARY_SCRIPT), mounts=(Mount(app, '/app', 'O'),))
+        status, out, err = run_box(spec, timeout=120, session=session, extra_env=(('http_proxy', 'http://canary.invalid:3128'),))
+        lines = dict(line.split('=', 1) for line in out.decode('utf-8', 'replace').splitlines() if '=' in line)
+        lines['status'] = str(status)
+        results['none'] = lines
         results['app_untouched'] = {'entries': ','.join(sorted(os.listdir(app)))}
     finally:
         session.finish()
-        if listener_dir is not None:
-            remove_scratch_tree(listener_dir)
     return results
 
 
-# What a probe of the pasta canary can come back as (`probe` in CANARY_SCRIPT). `other` is whatever the box could not place, and is a problem by itself.
-PROBE_KINDS = ('connected', 'refused', 'unreachable', 'timeout', 'other')
-# Each probe of the host address and the control probe on the same port; the gateway probes are recorded and judged only for `connected`: on a real host the gateway is the real router,
-# so comparing it with a link-local control would not be like for like.
-CANARY_HOST_PROBES = (('probe_guest_addr', 'probe_control_addr'), ('probe_guest_addr_listener', 'probe_control_addr_listener'))
-CANARY_GATEWAY_PROBES = ('probe_gateway', 'probe_gateway_listener')
-
-
 def canary_problems(results):
-    """What a canary result must show; an empty list means every control holds.
-
-    The pasta box must not reach the host. Red when: the pasta row is missing (unless the result says `asked: {pasta: False}`); any probe connected (host, control or gateway); any outcome is `other` or not one of PROBE_KINDS; a host probe's outcome differs
-    from the control's on the same port (`refused` and `timeout` both pass when the control answered the same way: a network that refuses and one that drops are both a network that does
-    not lead to the host, and the control says which this one is); a host, control or gateway line is missing (a box with no default route reports the gateway probes as `other`, so it is red too); the listener record is missing, saw a connection (whenever it came, even after
-    every probe had timed out) or was lost while the boxes ran."""
+    """What a canary result must show; an empty list means every control holds: the no-network box ran (a result without its `none` row has shown nothing), the committed override is in effect, no proxy variable reached the box, /dev/shm,
+    HOME and NODE_OPTIONS are the step's, SELinux separation is on, the mount points are the baseline and the app, the box has no interface but `lo`, the overlay is writable inside and wrote nothing through to the host app directory."""
     problems = []
     for name, row in results.items():
-        if name in ('app_untouched', 'listener', 'asked'):
-            if name == 'app_untouched' and row.get('entries'):
+        if name == 'app_untouched':
+            if row.get('entries'):
                 problems.append('the overlay wrote through to the host app directory')
             continue
         if row.get('status') != '0':
@@ -5565,51 +5565,13 @@ def canary_problems(results):
                  and not (m == SECRETS_DST and row.get('secrets_entries') == '0')]
         if extra:
             problems.append(f'{name}: unexpected mount points {ascii(extra)}')
+    if 'none' not in results:
+        problems.append('none: the result has no row of the no-network box')
     if results.get('none', {}).get('nics', '').split() != ['lo']:
         problems.append('none: the box has a network interface')
     if results.get('none', {}).get('write_node_modules') not in (None, 'ok') \
             or results.get('none', {}).get('write_package_json') not in (None, 'ok'):
         problems.append('none: the overlay is not writable inside the box')
-    pasta = results.get('pasta')
-    asked = results.get('asked')
-    if pasta is None and not (isinstance(asked, dict) and asked.get('pasta') is False):
-        # `run_canary` writes `results['asked'] = {'pasta': False}` when it was told not to probe pasta (`probe_pasta=False`); anything else, including no such entry, means the pasta box
-        # was asked for, and a result without its row has shown nothing about the host
-        problems.append('pasta: the result has no pasta row though the pasta box was asked for (only `asked: {pasta: False}` says it was not)')
-    if pasta is not None:
-        for host_key, control_key in CANARY_HOST_PROBES:
-            host, control = pasta.get(host_key), pasta.get(control_key)
-            for key, outcome in ((host_key, host), (control_key, control)):
-                if outcome is None:
-                    problems.append(f'pasta: {key} is missing (a probe and its control must both answer)')
-                elif outcome not in PROBE_KINDS or outcome == 'other':
-                    problems.append(f'pasta: {key} is not an outcome the canary knows ({ascii(outcome)})')
-                elif outcome == 'connected':
-                    problems.append(f'pasta: {key} connected (the host or an address beside it is reachable)')
-            if host in PROBE_KINDS and control in PROBE_KINDS and 'other' not in (host, control) and host != control:
-                problems.append(f'pasta: {host_key} is {host} but its control {control_key} is {control} (the host address does not behave like an address that cannot be the host)')
-        for key in CANARY_GATEWAY_PROBES:
-            outcome = pasta.get(key)
-            if outcome is None:
-                problems.append(f'pasta: {key} is missing (the box reports `other` when it has no default route; a missing gateway line is not a pass)')
-            elif outcome == 'connected':
-                problems.append(f'pasta: {key} connected (the gateway is reachable on this port)')
-            elif outcome not in PROBE_KINDS or outcome == 'other':
-                problems.append(f'pasta: {key} is not an outcome the canary knows ({ascii(outcome)})')
-    record = results.get('listener')
-    if not isinstance(record, dict) or 'hits' not in record or 'lost' not in record:
-        problems.append('listener: the record of the host listener is missing')
-    else:
-        try:
-            hits = int(record['hits'])
-        except (TypeError, ValueError):
-            hits = None
-        if hits is None or hits < 0:
-            problems.append('listener: the record has no count of connections')
-        elif hits:
-            problems.append(f'listener: {hits} connection(s) reached the host listener while the canary boxes ran')
-        if record['lost']:
-            problems.append(f'listener: the host listener was lost while the boxes ran ({record["lost"]})')
     return problems
 
 
@@ -5690,6 +5652,8 @@ def cmd_run(argv, *, stdout=None, stderr=None):
 def cmd_image(argv):
     if len(argv) != 2 or argv[0] not in ('build', 'verify') or argv[1] not in ('userspace', 'browsers'):
         usage('usage: image build|verify userspace|browsers')
+    if argv[0] == 'build':
+        refuse_networked('image build ' + argv[1] + ': the build fetches packages')          # before anything is looked at or started; an image already built and verified stays usable (image verify)
     find_app_repo()
     images = import_lane('images')
     action, kind = argv
@@ -5718,6 +5682,7 @@ def find_app_repo():
 
 
 def cmd_refresh_docs(argv):
+    refuse_networked('refresh-docs: its install box has a network')                 # before anything is looked at or started; there is no part of the refresh that runs without it
     find_app_repo()
     module = import_lane('svelte_docs')
     entry = getattr(module, 'main', None)

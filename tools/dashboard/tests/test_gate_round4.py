@@ -100,7 +100,7 @@ BODY = '${{ github.event.pull_request.body }}'
 LAST_GIT = IND + gate.TRUSTED_GIT_LINES[-1] + '\n'
 FIRST_GIT = IND + gate.TRUSTED_GIT_LINES[0] + '\n'
 RUN_HEAD = '        run: |\n'
-RUN_BLOCK = RUN_HEAD + ''.join(IND + l + '\n' for l in list(gate.TRUSTED_GIT_LINES) + [gate.trusted_judge_line(n) for n in gate.TRUSTED_JUDGES])
+RUN_BLOCK = RUN_HEAD + ''.join(IND + l + '\n' for l in list(gate.TRUSTED_RUN_LINES) + [gate.trusted_judge_line(n) for n in gate.TRUSTED_JUDGES])
 
 
 class TrustedExpressions(unittest.TestCase):

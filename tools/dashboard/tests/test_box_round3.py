@@ -68,88 +68,41 @@ class NetworkedBoxesFetchAndRunNothing(StepCase):
                         'approve-builds', 'ignored-builds', 'sbom', 'init', 'cache', 'completion', 'server', 'recursive', 'multi', 'pnpx', 'pnx',
                         'dlx-install', 'install ', 'INSTALL', 'ci', 'clean', 'purge', 'catalogs', 'with', 'login', 'logout', 'whoami', 'view', 'info')
 
-    def test_another_program_of_the_node_root_never_takes_an_npm_form(self):
-        """The command line is judged by its first word too: `npx` or `node` followed by the words of a valid npm form is not that form."""
-        for form in (NPM_INSTALL, NPM_CI, NPM_AUDIT, NPM_LS):
-            for program in ('/opt/node/bin/npx', NODE, '/opt/node/bin/corepack', '/opt/node/bin/npm.cjs', '/opt/node/bin/npm ', '/opt/node/bin/npm\n',
-                            '/opt/node/lib/node_modules/npm/bin/npm-cli.js', '/opt/node/lib/node_modules/npm/bin/npx-cli.js', '/usr/bin/npm', 'npm',
-                            '/opt/node/bin/../bin/npm', '/opt/node/bin//npm', '/opt/node/bin/'):
-                with self.subTest(program=program, form=form[1]):
-                    refused(self, box.check_command, 'resolve', (program, *form[1:]))
-
     def pnpm_forms(self):
         good = list(PNPM_INSTALL)
         forms = []
         for sub in self.PNPM_SUBCOMMANDS:
             forms.append([*good[:4], sub, *good[5:]])                      # in the place of `install`
-            forms.append([*good[:4], sub, *good[4:]])                      # before it
-            forms.append([*good, sub])                                     # after it
-            forms.append([*good[:2], sub, *good[2:]])                      # right after the entry point (`pnpm dlx --dir ...`)
             forms.append([*good[:2], sub, 'pkg'])
-            forms.append([*good[:2], sub])
-        for entry in ('/opt/pnpm/bin/pnpx.mjs', '/opt/pnpm/bin/pnpx.cjs', '/opt/pnpm/bin/pnx.mjs', '/opt/pnpm/dist/pnpm.mjs', '/opt/pnpm/dist/worker.js',
-                      '/opt/pnpm/pnpm.cjs', '/opt/pnpm/bin/pnpm.cjs'):
+        for entry in ('/opt/pnpm/bin/pnpx.mjs', '/opt/pnpm/bin/pnx.mjs', '/opt/pnpm/dist/pnpm.mjs', '/opt/pnpm/pnpm.cjs'):
             forms.append([good[0], entry, *good[2:]])                      # `pnpm dlx --dir /work/svelte.dev install ...` by another name
-        for flag in ('-C', '--filter=x', '-r', '--recursive', '--workspace-root', '-w', '--global', '--allow-build=x', '--config.x=y',
-                     '--shell-emulator', '--use-node-version=1.0.0', '--prefix=/work', '--reporter=x', '--registry=https://evil.example/',
-                     '--ignore-scripts=false', '--no-frozen-lockfile', '--frozen-lockfile=false', '--lockfile-only', '--offline', '--prod'):
-            forms.append([*good, flag])
-            forms.append([*good[:2], flag, *good[2:]])
         return forms
 
-    def test_the_controls_are_accepted(self):
-        for step, command in (('resolve', NPM_INSTALL), ('resolve', NPM_CI), ('resolve', NPM_AUDIT), ('resolve', NPM_LS),
-                              ('refresh-install', PNPM_INSTALL)):
-            with self.subTest(step=step, command=command):
-                box.check_command(step, tuple(command))
-
-    def test_exactly_three_steps_have_a_network_and_each_has_a_closed_command(self):
-        networked = sorted(name for name, step in box.STEPS.items() if step.network != 'none')
-        self.assertEqual(networked, ['canary-pasta', 'refresh-install', 'resolve'])
+    def test_exactly_no_step_has_a_network_and_the_three_that_had_one_are_not_in_the_table(self):
+        self.assertEqual(sorted(name for name, step in box.STEPS.items() if step.network != 'none'), [])
+        self.assertEqual(sorted(box.NETWORKED_STEPS), ['canary-pasta', 'refresh-install', 'resolve'])
         for name in ('mcp', 'mcp-cli', 'package', 'browsers', 'generate', 'refresh-sync', 'canary-none'):
             self.assertEqual(box.STEPS[name].network, 'none', name)
 
-    def test_no_networked_step_runs_a_node_script_npx_or_a_package_fetching_subcommand(self):
-        for step in ('resolve', 'refresh-install', 'canary-pasta'):
-            for command in (*self.NODE_FORMS, *self.NPX_FORMS, *self.NPM_FORMS):
+    def test_no_networked_step_runs_a_command_at_all_not_even_the_closed_forms_it_had(self):
+        controls = ((NPM_INSTALL, NPM_CI, NPM_AUDIT, NPM_LS, PNPM_INSTALL))
+        for step in box.NETWORKED_STEPS:
+            for command in (*controls, *self.NODE_FORMS, *self.NPX_FORMS, *self.NPM_FORMS, *self.pnpm_forms()):
                 with self.subTest(step=step, command=command):
-                    refused(self, box.check_command, step, tuple(command))
+                    message = refused(self, box.check_command, step, tuple(command))
+                    self.assertIn('egress relay', message)
 
-    def test_resolve_takes_only_the_closed_npm_forms_and_no_extra_flag_or_word(self):
-        for form in (NPM_INSTALL, NPM_CI, NPM_AUDIT, NPM_LS):
-            box.check_command('resolve', tuple(form))
-            for flag in self.NPM_FLAGS:
-                for place in (len(form), 2):
-                    command = [*form[:place], flag, *form[place:]]
-                    with self.subTest(command=command):
-                        refused(self, box.check_command, 'resolve', tuple(command))
-
-    def test_the_resolve_step_refuses_pnpm_and_the_refresh_step_refuses_npm(self):
-        for command in (PNPM_INSTALL, [PNPM, 'install'], [NODE, PNPM, 'install'], [NODE, PNPM, *NPM_INSTALL[1:]]):
-            refused(self, box.check_command, 'resolve', tuple(command))
-        for command in (NPM_INSTALL, NPM_CI, [NPM, 'exec', 'x'], [PNPM, *PNPM_INSTALL[2:]], ['/opt/node/bin/npx', *PNPM_INSTALL[2:]]):
-            refused(self, box.check_command, 'refresh-install', tuple(command))
-
-    def test_the_refresh_install_line_is_one_closed_form_for_every_pnpm_subcommand(self):
-        box.check_command('refresh-install', tuple(PNPM_INSTALL))
-        for command in self.pnpm_forms():
-            with self.subTest(command=command):
-                refused(self, box.check_command, 'refresh-install', tuple(command))
-
-    def test_the_builder_judges_the_same_forms(self):
+    def test_the_builder_refuses_every_networked_step_with_the_mounts_it_had(self):
         root = self.scratch_root()
         pnpm, svelte_dev, work = (os.path.join(root, n) for n in ('pnpm', 'svelte.dev', 'work'))
         for directory in (pnpm, svelte_dev, work):
             os.mkdir(directory, 0o700)
         refresh = [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')]
         resolve = [self.node(), box.Mount(work, '/work', 'rw,Z')]
-        self.build('refresh-install', refresh, PNPM_INSTALL)
-        self.build('resolve', resolve, NPM_INSTALL)
-        for command in ([NODE, '/opt/pnpm/bin/pnpx.mjs', *PNPM_INSTALL[2:]], [*PNPM_INSTALL[:4], 'dlx', *PNPM_INSTALL[5:]],
-                        [*PNPM_INSTALL[:4], 'exec', 'sh']):
-            refused(self, self.build, 'refresh-install', refresh, command)
-        for command in ([NPM, 'exec', 'pkg'], ['/opt/node/bin/npx', 'pkg'], [NPM, 'init', 'pkg']):
-            refused(self, self.build, 'resolve', resolve, command)
+        for step, mounts, command in (('refresh-install', refresh, PNPM_INSTALL), ('resolve', resolve, NPM_INSTALL), ('canary-pasta', [], ['/bin/bash', '-c', 'true'])):
+            message = refused(self, self.build, step, mounts, command)
+            self.assertIn('egress relay', message)
+            self.assertIn(step, message)
 
 
 class StandardMountNames(StepCase):
@@ -759,7 +712,9 @@ class FiveRulesOfTheFinalSpec(StepCase):
         root = self.scratch_root()
         work = os.path.join(root, 'w')
         os.mkdir(work, 0o700)
-        cases = (('resolve', [self.node(), box.Mount(work, '/work', 'rw,Z')], NPM_INSTALL),
+        gen = os.path.join(root, 'g')
+        os.mkdir(gen, 0o700)
+        cases = (('generate', [self.node(), box.Mount(work, '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z')], ['/opt/node/bin/node', '/opt/gen/launch.mjs']),
                  ('package', [self.node(), self.app()], ['/opt/node/bin/node', '--version']))
         for step, mounts, command in cases:
             args = self.build(step, mounts, command)
@@ -781,8 +736,11 @@ class FiveRulesOfTheFinalSpec(StepCase):
     def test_a_mount_source_under_the_sandbox_root_is_refused_by_check_source_itself(self):
         work = os.path.join(self.scratch_root(), 'w')
         os.mkdir(work, 0o700)
-        mounts = [self.node(), box.Mount(work, '/work', 'rw,Z')]
-        self.build('resolve', mounts, NPM_INSTALL)                               # control: accepted
+        gen = os.path.join(self.scratch_root(), 'g')
+        os.mkdir(gen, 0o700)
+        mounts = [self.node(), box.Mount(work, '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z')]
+        command = ['/opt/node/bin/node', '/opt/gen/launch.mjs']
+        self.build('generate', mounts, command)                               # control: accepted
         with mock.patch.object(box, 'SANDBOX_NAME', '.local'):                    # the whole persistent directory is now below the sandbox root
-            message = refused(self, self.build, 'resolve', mounts, NPM_INSTALL)
+            message = refused(self, self.build, 'generate', mounts, command)
         self.assertIn('nothing under the sandbox directory is ever mounted', message)

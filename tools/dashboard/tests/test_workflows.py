@@ -287,6 +287,7 @@ TRUSTED_RUN_LINES = (
     'test "$(git rev-parse HEAD)" = "$MAIN_SHA"',
     'git fetch --no-tags --no-recurse-submodules origin "pull/$PR_NUMBER/head"',
     'test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"',
+    'printf \'judged pr_head=%s base=%s\\n\' "$(git rev-parse FETCH_HEAD)" "$(git rev-parse HEAD)"',
     'MERGE_TREE="$(git merge-tree --write-tree --no-messages "$MAIN_SHA" "$PR_HEAD_SHA")"',
     'MERGE_SHA="$(git commit-tree "$MERGE_TREE" -p "$MAIN_SHA" -p "$PR_HEAD_SHA" -m test-merge)"',
     '/usr/bin/python3 -I -B tools/dashboard/gate.py agent-config --rev "$MERGE_SHA"',
@@ -346,7 +347,7 @@ def trusted_semantic_problems(text):
              and same_value(steps[0].get('with'), {'ref': '${{ github.sha }}', 'persist-credentials': False, 'fetch-depth': 0}) and set(steps[0]) == {'name', 'uses', 'with'},
              'main is checked out at github.sha, without credentials, with its history (the keys name, uses and with only)')
         run = [l.strip() for l in str(steps[1].get('run', '')).split('\n') if l.strip()]
-        need(tuple(run) == TRUSTED_RUN_LINES, 'the run lines are exactly the reviewed ones, in order (SHA test, fetch, FETCH_HEAD test, merge-tree, commit-tree, seven judges over the merge)')
+        need(tuple(run) == TRUSTED_RUN_LINES, 'the run lines are exactly the reviewed ones, in order (SHA test, fetch, FETCH_HEAD test, the record line, merge-tree, commit-tree, seven judges over the merge)')
         need(set(steps[1]) == {'name', 'run'}, 'the run step has the keys name and run only: no env, no token, no shell, no if, no working-directory')
     need('pull_request.base.sha' not in text and 'BASE_SHA' not in text, 'the base SHA of the payload is not used (the judge is main as it is now)')
     need(not re.search(r'github\.event\.pull_request\.(title|body|head\.ref|head\.label|head\.repo|user)|github\.head_ref', text), 'no pull request text is read')
@@ -906,7 +907,7 @@ class Trusted(unittest.TestCase):
 
     def test_the_merge_is_built_as_objects_and_the_head_fetch_is_checked(self):
         run = [l.strip() for l in str(gate.parse_yaml(TRUSTED)['jobs']['required']['steps'][1]['run']).split('\n') if l.strip()]
-        self.assertEqual(run[:5], list(TRUSTED_RUN_LINES[:5]))
+        self.assertEqual(run[:6], list(TRUSTED_RUN_LINES[:6]))
         self.assertEqual([l for l in run if l.startswith('git ')], ['git fetch --no-tags --no-recurse-submodules origin "pull/$PR_NUMBER/head"'])
 
     def test_every_script_is_valid_bash(self):
@@ -1285,13 +1286,24 @@ class Readme(unittest.TestCase):
         return blocks[0]
 
     PROVENANCE_ITEM = (
-        '- **Provenance of the green trusted check.** The green trusted check must have come from the trusted workflow on the current `main`. Run the '
-        'command below beside the precondition-1 command and paste its output; the last line must start with `PASS` and show `moved=no`. Anything else, '
-        'or no output, is red: a cancelled, failed, queued or running trusted run, a check run that no Actions job stands behind, a same-named commit '
-        'status, a run of another workflow or event, or a run that is not listed under this pull request with base `main`. The command trusts everyone '
-        'with write access to the repository (see the "required workflow" item): it does not hold against such a principal. Untested until the Gate 2 '
-        'probes.')
-    PROVENANCE_BLOCK_SHA256 = 'c788cb4e72c166b614ef593a132f5d12e7df05ebe71b2def9f4d191c307111c8'
+        '- **Provenance of the green trusted check.** `dashboard-trusted.yml` runs on `pull_request_target`, so its run belongs to the base branch, not to the '
+        'head of the pull request: GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha` (see the `pull_request_target` '
+        'entry of GitHub\'s "Events that trigger workflows", '
+        'https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target). Run the command below beside '
+        'the precondition-1 command and paste its output; it checks three things apart, and the last line must start with `PASS` and show `moved=no`: (1) the '
+        'check run is the trusted workflow\'s, on the base commit, and that commit is the current tip of `main` (a run on an older tip is red, and the merger '
+        'starts a new run); (2) the run is this pull request\'s: it is chosen by the head its job judged, not by the run\'s `pull_requests` list, which GitHub '
+        'fills by matching a head or branch and which a run against the base branch probably does not fill; the job prints one line, `judged pr_head=<40 hex> '
+        'base=<40 hex>`, right after it tests its fetch against the head of the event (`test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"`), and the command '
+        'reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it; a run that '
+        'judged another head is another pull request\'s, or an older head\'s, and is ignored; (3) the newest run chosen that way judged the current head of the '
+        'pull request (`judged=` equals `pr_head=`) and merged it into the tip of `main`. Anything else, or no output, is red. Of the runs that judged the '
+        'current head, the newest decides: if it was cancelled, failed, queued or running, the command is red. A run that stopped before its judged line judged '
+        'nothing and is not counted, so an older run that judged the same head on the current tip then decides. Also red: a check run that no Actions job '
+        'stands behind, a same-named commit status, a run of another workflow or event, no run that judged the current head, a run on another base commit than '
+        'the tip of `main`, or a judged base that is not the tip. The command trusts everyone with write access to the repository (see the "required workflow" '
+        'item): it does not hold against such a principal. Untested until the Gate 2 probes.')
+    PROVENANCE_BLOCK_SHA256 = 'd154df5b726d17d8c7dc1871d95f8781b8e878becc85cb163b149ddc65ba5122'
     FORK_ITEM = (
         '- **Fork pull request workflows: "Require approval for all outside collaborators".** The operator sets it in Settings > Actions > General > '
         '"Fork pull request workflows from outside collaborators". With it set, a workflow run from a fork waits for a maintainer\'s approval before it '
@@ -1301,7 +1313,7 @@ class Readme(unittest.TestCase):
     def test_the_provenance_command_is_the_one_the_harness_passed_and_has_no_exclamation_mark(self):
         """Round 9: the README holds the provenance command byte for byte as the scratch harness passed it. The harness is not in the repository; it
         is kept with the review record. It ran the block below (wrapper included, as `bash -c` over the whole block, with a stub `gh` that refuses
-        any call whose stdin is not /dev/null) over 59 scenarios, each with its expected verdict, and over 36 mutants of the block that each turn at
+        any call whose stdin is not /dev/null) over 69 scenarios, each with its expected verdict, and over 35 mutants of the block that each turn at
         least one scenario wrong. The sha256 of the block is pinned here, so any edit of the command needs a new run and a new pin. This test starts
         no process.
 
@@ -1313,7 +1325,7 @@ class Readme(unittest.TestCase):
         self.assertTrue(block.startswith("bash <<'EOF'\n"))
         self.assertTrue(block.endswith('\nEOF\n'))
         body = block[len("bash <<'EOF'\n"):-len('EOF\n')]
-        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), '13f4bddbbb963e729f81e86a24e0a6ff8ab514840c339fa9c9ae5da5440eec5c')
+        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), '5b2a7a45ebf440acc6c56c12cf1797b8ef89adac3025f6f1eb0d115570445391')
         self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), self.PROVENANCE_BLOCK_SHA256)
         # the placeholders stay placeholders; nothing real is named
         self.assertIn('n=<pr number>; r=<owner>/<repo>\n', body)
@@ -1322,8 +1334,16 @@ class Readme(unittest.TestCase):
         self.assertNotIn('!', block)
         # the properties the fixes rest on (the hash pins the whole text; these name what each line is for)
         self.assertIn('NF == 12', block)
-        self.assertIn('$10 == "match=yes"', block)
-        self.assertIn('any(.pull_requests[]?; .number == \'"$n"\' and .base.ref == "main")', block)
+        self.assertIn('awk \'$10 == "match=yes"\' sorted.txt > ours.txt\n', block)
+        self.assertIn('commits/$main_sha/check-runs?filter=all&per_page=100', block)
+        self.assertNotIn('commits/$sha1/check-runs', block)
+        self.assertIn('commits/$sha1/statuses?per_page=100', block)
+        self.assertIn('awk -F\'\\t\' \'$2 == "Test-merge the head into main as objects and judge the merge"\' log.txt > step.txt\nline=$(grep -m 1 -o \'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$\' step.txt)\n', block)
+        self.assertIn('test "$judged" = "$sha1"\ntest "$judged_base" = "$main_sha"\n', block)
+        self.assertNotIn('PR_HEAD_SHA: [0-9a-f]', block)
+        self.assertNotIn('pull_requests', block)
+        self.assertNotIn('.number == ', block)
+        self.assertIn("  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' jstep.txt || true)\n  pr_match=match=no\n  test \"$(echo \"$jline\" | cut -d' ' -f2)\" = \"pr_head=$sha1\" && pr_match=match=yes\n", block)
         self.assertNotIn('index(', block)
         self.assertNotIn('-v sha', block)
         self.assertIn('test "$n" -gt 0\n', block)
@@ -1335,10 +1355,10 @@ class Readme(unittest.TestCase):
         self.assertIn('  test "$(wc -l < job.txt)" -eq 1\n', block)
         self.assertIn('  test "$(wc -l < run.txt)" -eq 1\n', block)
         self.assertIn("  grep -Eqx '[0-9]+ [0-9]+ [0-9]+ [0-9]+ ok=(yes|no)' job.txt\n", block)
-        self.assertIn("  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no) match=(yes|no)' run.txt\n", block)
+        self.assertIn("  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no)' run.txt\n", block)
         for token in ('\\(.path as $p | if any([".github/workflows/dashboard-trusted.yml", ".github/workflows/dashboard-trusted.yml@main", '
                       '".github/workflows/dashboard-trusted.yml@refs/heads/main"][]; . == $p) then "yes" else "no" end)',
-                      'if .event == "pull_request_target" then', 'if .head_sha == "\'"$sha1"\'" then', 'if .app.slug == "github-actions" then',
+                      'if .event == "pull_request_target" then', 'if .head_sha == "\'"$main_sha"\'" then', 'if .app.slug == "github-actions" then',
                       'if .status == "completed" and .conclusion == "success" then'):
             self.assertEqual(block.count(token), 1, token)
         for text in ('test "${#sha1}" -eq 40\n', "printf '%s\\n' \"$sha1\" | grep -Eqx '[0-9a-f]{40}'\n",
@@ -1350,6 +1370,59 @@ class Readme(unittest.TestCase):
         self.assertNotIn('\\(.status)', block)
         self.assertNotIn('\\(.conclusion)', block)
         self.assertNotIn('\\(.app.slug)', block)
+
+    def test_the_provenance_command_parses_and_separates_the_base_commit_from_the_pull_request_head(self):
+        """Round 37 (Codex's General P2 on #235): the command parses (`bash -n`, the one shell form the guard admits without a pinned text), and its text keeps
+        the two commits apart: the check runs and the run's `head_sha` are the BASE commit (`$main_sha`, the tip of main), the pull request head (`$sha1`) is only
+        compared with the head the job judged and used for the commit statuses. A valid `pull_request_target` run has a base that differs from the pull request
+        head, so the command never compares the run's `head_sha` with `$sha1`. The harness that runs the command over fixtures (69 scenarios and 35 mutants,
+        among them a valid run whose base and pull request head differ, a stale judged head, a missing judged line, a judged base that is not the tip, a matching line of another step, an empty pull_requests list, another pull request's run that judged another head and a run on an older base) is not part of
+        the repository: the guard refuses `bash -c` with a text that is not pinned, so the command cannot run in this suite."""
+        block = self.provenance_block()
+        body = block[len("bash <<'EOF'\n"):-len('EOF\n')]
+        parsable = body.replace('n=<pr number>; r=<owner>/<repo>', 'n=7; r=o/r')
+        result = box.run_program(['/usr/bin/bash', '-n', '-c', parsable], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('.head_sha == "\'"$sha1"\'"', body)
+        self.assertNotIn('commits/$sha1/check-runs', body)
+        self.assertEqual(body.count('"\'"$main_sha"\'"'), 1)
+        self.assertEqual(body.count('test "$judged" = "$sha1"'), 1)
+
+    def test_the_provenance_bullet_cites_the_pull_request_target_event_docs(self):
+        """Round 37: the bullet says the trusted run belongs to the base branch and cites GitHub's documentation of the `pull_request_target` event; it names the
+        three checks (the base commit is the tip of main, the run is listed under this pull request, the judged head is the current head) and says the job
+        prints no line of its own for the head it judged."""
+        section = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
+        flat = ' '.join(section.split())
+        self.assertIn('https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target', flat)
+        for gone in ('The job does not print the head it judged on a line of its own', 'in the `env:` listing of the step log', 'that listing'):
+            self.assertNotIn(gone, flat, gone)
+        for text in ('runs on `pull_request_target`, so its run belongs to the base branch, not to the head of the pull request',
+                     'GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha`',
+                     '(1) the check run is the trusted workflow\'s, on the base commit, and that commit is the current tip of `main`',
+                     '(2) the run is this pull request\'s: it is chosen by the head its job judged, not by the run\'s `pull_requests` list',
+                     'which GitHub fills by matching a head or branch and which a run against the base branch probably does not fill',
+                     'the job prints one line, `judged pr_head=<40 hex> base=<40 hex>`, right after it tests its fetch against the head of the event',
+                     'the command reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it',
+                     'a run that judged another head is another pull request\'s, or an older head\'s, and is ignored',
+                     '(3) the newest run chosen that way judged the current head of the pull request (`judged=` equals `pr_head=`) and merged it into the tip of `main`',
+                     'no run that judged the current head',
+                     'Of the runs that judged the current head, the newest decides: if it was cancelled, failed, queued or running, the command is red.',
+                     'A run that stopped before its judged line judged nothing and is not counted, so an older run that judged the same head on the current tip then decides.'):
+            self.assertIn(text, flat, text)
+        self.assertNotIn('Anything else, or no output, is red: a cancelled, failed, queued or running trusted run', flat)
+
+    def test_the_gate_2_probe_item_names_the_two_questions_before_the_check_is_made_required(self):
+        """Round 40 (Re-review 17 notes): the operator item on the Gate 2 probes says two questions have to be settled before the trusted check is made required:
+        whether a required-check ruleset sees the trusted check run (which may be attached to the tip of main, the run being against the base branch) and whether
+        `gh run view --log` maps log lines to step names (the provenance command reads the judged line from one named step and is red if it cannot)."""
+        items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
+        flat = ' '.join(items.split())
+        item = flat.split('- **Gate 2 probes**', 1)[1].split('- **Allowed merge methods', 1)[0]
+        for text in ('Two questions have to be settled before the trusted check is made required:',
+                     'whether a required-check ruleset sees the trusted check run, which may be attached to the tip of `main` (the run is against the base branch) and not to the head of the pull request;',
+                     'and whether `gh run view --log` maps log lines to step names (the provenance command reads the judged line from the lines of one named step, and is red if it cannot).'):
+            self.assertIn(text, item, text)
 
     def test_the_provenance_item_is_the_first_of_the_other_items_for_the_merger_and_is_pinned_whole(self):
         """Round 9 (RR5-P3-2): the whole item, from its bullet through the closing fence of the command up to the next item, is pinned: the bullet text
@@ -1437,39 +1510,55 @@ class Readme(unittest.TestCase):
             "and any other value, is refused in `podman inspect` and in the final OCI spec alike, and a refusal prints every key with its value. The "
             "two stop annotations are accepted in exactly the form Podman 6.2.0 was seen to write: `KillSignal` `15` and `TimeoutStopUSec` `uint64 10000000` (the "
             "number the flags imply, in that form, with no other type word and no bare number). The `Mode` of a labelled bind mount is the empty string or "
-            "exactly the argv's own letter and nothing else (no `ro`/`rw`, no list). `HostConfig.NetworkMode` is `pasta` exactly for a pasta box (no prefix "
-            "match) and `none` for a box without a network. A box states how it is stopped itself (`--stop-signal=SIGTERM --stop-timeout=10`), so the stop annotations Podman writes are the "
+            "exactly the argv's own letter and nothing else (no `ro`/`rw`, no list). `HostConfig.NetworkMode` is `none` exactly (no prefix match). A box states how it is stopped itself (`--stop-signal=SIGTERM --stop-timeout=10`), so the stop annotations Podman writes are the "
             "argv's own and do not depend on the operator's containers.conf `stop_timeout`; a different value is a refusal.",
-        'the final spec, the pasta namespace and the vendor secrets mount (S2 run-3 fix round)':
-            "- The final spec names no namespace by path, with one exception: the network namespace of a box whose network is pasta, which Podman creates itself "
-            "and names at `<runtime dir>/netns/netns-<uuid>` (the same path `podman inspect` gives as the sandbox key); any other namespace, a box "
-            "without a pasta network, another directory, name or link is refused. A `/run/secrets` mount in the final spec is accepted only as the container's "
+        'the final spec and the vendor secrets mount (S2 run-3 fix round, as amended in the no-network round)':
+            "- The final spec names no namespace by path: a box has no network of its own to join, so any `path` on a namespace is refused. A `/run/secrets` mount in the final spec is accepted only as the container's "
             "own empty `userdata/run/secrets` (the vendor `mounts.conf` line, accepted while its source copies nothing), and `create_box` lists it and requires "
             "it empty.",
-        'the pasta canary (S2 run-4 fix round)':
-            "- **The pasta canary judges what the box saw against a control, and the host listener's record is the proof.** `box.py canary` (and the real-Podman "
-            "test) starts the pinned host listener (the same code the image build uses, on the host's loopback and its own address, in a scratch directory of "
-            "this process) before the first canary box and stops it after the last one is removed, so it records every connection that reaches it, whenever it "
-            "arrives, even after a probe has given up. In the pasta box each probe is classified as connected, refused, unreachable (no route), timed out, or "
-            "other; the host address (169.254.1.2, ports 9 and the listener's) is probed beside a control address of the same link-local range that cannot be "
-            "the host (169.254.77.77, which pasta and Podman give no meaning), and the gateway is probed too; a pasta box with no usable gateway reports its two gateway probes as `other`, with the reason: no default route, more than one default route, "
-            "an on-link default route (one without the gateway flag), a malformed route field, or a gateway that is not a usable unicast address (0.x.x.x, "
-            "loopback, multicast or above), which is red like any other unplaced outcome; only a single default route with the gateway flag and a usable address "
-            "is probed; and a gateway line that is missing from the pasta box's output is red too: the gateway probes cannot be skipped. The result is red when any probe connected (host, control or gateway); an outcome is `other` or unknown; a host probe's outcome differs from "
-            "its control's on the same port; a host, control or gateway probe line is missing; the result has no pasta row though the pasta box was asked for (it is always asked for by `box.py canary`; a caller that passes `probe_pasta=False` says so in the result, `asked: {pasta: False}`, and only then is a missing pasta row not red); the listener's record is missing, shows a connection, or says the listener was lost while the boxes ran. A refusal and a time-out are "
-            "both accepted when the control answered the same way (a network that refuses, as the Podman-machine VM does for these link-local addresses, and one that drops are both a "
-            "network that does not lead to the host; what refuses them is not established, and the gateway itself timed out in run 5); the gateway is judged only for a connection, because on a real host it is the real router and a "
-            "link-local control is not like for like. The control is not a security boundary of its own: the listener's record is. Residual: a probe set that "
-            "all time out says nothing alone; only the listener's silence over the whole span proves no box reached the host.",
-        'networks (S2 run-1 fix round 1)':
-            "`box.negative_control_networks()`. A real-Podman test that needs plain `pasta` or `host` runs the call inside `box.negative_control_networks()`. A "
-            "build's image ID is read from `--iidfile` only.",
-        'the fixture and its callers (S2 run-1 fix rounds 3 and 4)':
-            "- `box.negative_control_networks()` is for the tests of the lane only: when it is asked for and again when its context is entered, every frame on "
-            "the stack must be a file below `tools/dashboard/tests` (or a genuine frame of a file outside the lane such as the test runner: code compiled at "
-            "run time under a library file's name is refused), so product code that enters a context a test made is refused; the fixture is for the main "
-            "thread only and the networks are open to the entering thread only; no file outside `tests/` names it or imports anything from `tests/`, reads an "
-            "attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, `mock` or `unittest` (scan tests).",
+        'the canary (S2 no-network round, part 6)':
+            "- **The canary runs one box, the one without a network.** `box.py canary` starts the `canary-none` box on the verified userspace image and judges what it "
+            "saw: the committed override is in effect, no proxy variable reached it, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation "
+            "is on, its mount points are the baseline and the app, it has no network interface but `lo`, the overlay is writable inside it and nothing was written "
+            "through to the host app directory. It probes no address and starts no listener. The pasta canary (probes of the host's addresses, the control address, "
+            "the wildcard listener) went with the pasta network; the egress relay PR brings the canary its network needs.",
+        'the persistent directory (S2 PR-235 round, part 3)':
+            "- Under the kill switch `default_persistent()` is refused unless the password-database home is a scratch directory of this process, `conf_path` then "
+            "leaves the committed file where it is, and the suite's last tests (`test_zzz_home_sentinel`) prove that nothing in a fake account home, and no write "
+            "below the real persistent directory or directly in the real home, happened during the run. Residual: gate.py, toolchain.py, svelte_docs.py and "
+            "lock_review.py resolve the account's home by their own lookups; the suite's sentinel points all of them at the fake home through the one "
+            "password-database lookup, but a module that looked the home up at its own import keeps the real one (the audit hook of the sentinel is what catches "
+            "a write there).",
+        'remove_labelled (S2 PR-235 round, part 4)':
+            "- `remove_labelled` validates its session id (32 lower-case hex digits) and the guard refuses a `ps` label filter that has no key or no value: the "
+            "answer to such a filter is what `remove_labelled` removes.",
+        'R-12 (S2 PR-235 round, part 2)':
+            "- **R-12 The audit hook's socket refusal.** With the kill switch on the hook refuses a UNIX-socket client (connect, sendto, sendmsg; abstract "
+            "addresses included) outside a scratch directory of this process. It does not judge other socket families (a TCP service on the loopback), and a "
+            "socket that was connected before the hook could judge it (a descriptor inherited from the process that started this one, one received over a UNIX "
+            "socket with SCM_RIGHTS, `socket.socket(fileno=...)`) is not seen. The hook judges the address, not what the socket says its family is: a tuple passes, every other address must be an exact `str` or `bytes` path below a scratch directory with one link only (a hard link into scratch is refused); a subclass of `socket.socket` that lies about its `family`, a path-like object, a bytearray and an abstract address are refused. Deliberate code, like R-1 to R-11.",
+        'R-13 (S2 no-network round, part 7)':
+            "- **R-13 withdrawn (no-network round), the bound outbound interface:** no box has a network, so there is no bound interface; it returns with the egress "
+            "relay if the relay needs it.",
+        'R-14 (S2 no-network round, part 7)':
+            "- **R-14 withdrawn (no-network round), an address that the bound interface owns:** no box has a network, so there is no bound interface; it returns "
+            "with the egress relay if the relay needs it.",
+        'R-15 (S2 no-network round, part 7)':
+            "- **R-15 withdrawn (no-network round), a VPN with a routing table of its own:** no box has a network, so there is no bound interface; it returns with "
+            "the egress relay if the relay needs it.",
+        'the tests-import rule (S2 no-network round 2, part 2)':
+            "- No file outside `tests/` imports anything from `tests/`, reads an attribute `tests`, names `tools.dashboard.tests` in a string, or imports `pydoc`, "
+            "`mock` or `unittest` (scan tests).",
+        'the Containerfile bullet (S2 no-network round 3)':
+            "- A build reads its Containerfile from one file (`--file PATH`), never from stdin, and the guard reads that file before the build starts and refuses it "
+            "fail-closed, in the text and not in a copy of the builder's parser: a file that is not UTF-8 or has a byte-order mark or another control, format or "
+            "line-separator character; the words `--network` and `--security` anywhere (any case, also split by a line continuation: a RUN option of either is "
+            "not bound by the build's own `--network=none`); an empty line right after a line-continuation backslash; a parser directive (`# syntax=`, "
+            "`# escape=`); a link or a file over 1 MiB. On top of that, with the guard's best parse: an `ADD` of a URL or git source (`scheme://`, `git@`, `.git`, "
+            "`--checksum`, `--keep-git-dir`, or a variable), a `FROM` that is not `scratch`, an earlier stage or an image pinned by digest (or a local image ID), "
+            "a `COPY --from` that is not an earlier stage, and a `RUN` option other than `--mount` (bind, cache or tmpfs, `from` an earlier stage). images.py's "
+            "Containerfiles pass. The file is read once by the guard and once by Podman: a process of the same user that swaps it in between is outside what the "
+            "guard can see.",
         'the path bullet (S2 run-1 fix round 1)':
             "- A path is judged against the scratch directories recorded by the process that starts the command (or reads the path): a test that isolates the "
             "registry (`box_support.Scratch`) puts what its children read into its own scratch directory, not into one made before the isolation.",
@@ -1527,11 +1616,50 @@ class Readme(unittest.TestCase):
                      '(or a file outside the lane such as the test runner)', 'types.FunctionType(', 'code.replace(co_filename',
                      'A code object is never relabelled', 'only the guard\'s own tests may do either', 'no product file does', 'relabelled to another file',
                      'it needs `exec` or a relabelled code object', 'Code objects and their file names', 'Relabelling a code object stays under R-3.',
-                     'A function exec\'d into another module\'s own dictionary', 'the product-file scan refuses the code-object names',
+                     'A function exec\'d into another module\'s own dictionary', 'after `ONBUILD`, over continued lines', 'is why the text is judged', 'the product-file scan refuses the code-object names',
                      'no `co_` keywords, no code-object types', 'two cases stay under R-3', '(a) a namespace that is no module of the process', 'genuine code in a copy of its own module', 'is not made genuine by being there',
                      'which no product file makes'):
             self.assertNotIn(gone, flat, gone)
         self.assertEqual(flat.count(self.SCRATCH_VARIABLE), 1)
+
+    def test_the_box_rules_network_bullet_is_the_no_network_text_s2_sent_in_the_no_network_round(self):
+        """Round 36: S2's text (requests.md, `S2 -> S7 (no-network round, 2026-12-01)`, part 2), word for word (line breaks are free), in `## The box rules`: the
+        network is `none` for every box with no exception, and the networked steps, image builds and every other `--network` word are refused until the egress
+        relay. The pasta text of rounds 33 to 35 (the bound outbound interface, the probes of the host's addresses) is gone from the README, and so are the
+        grammar words `none` or `pasta` networks."""
+        section = README.split('## The box rules', 1)[1].split('## Podman safety', 1)[0]
+        flat = ' '.join(section.split())
+        text = ("- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build "
+                "(images.py names its build network `pasta:--map-guest-addr,none`) and any other `--network` word are refused with one message until the egress "
+                "relay (docs/prds/prd_l1.md) lands and can control which destinations a box reaches. "
+                "`box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`, `run package|browsers`, "
+                "`canary` and the `generate` and `refresh-sync` steps need no network and work. Images already built and verified stay usable; a machine without "
+                "one cannot get one until the relay lands. No flag and no environment variable re-enables a network.")
+        self.assertEqual(flat.count(text), 1)
+        self.assertIn('`image`, `run`, `canary`, `refresh-docs`. `image build` and `refresh-docs` refuse until the egress relay lands. |', ' '.join(README.split()))
+        self.assertIn('`--security-opt no-new-privileges`, and the `none` network only.', ' '.join(README.split()))
+        for gone in ('the pasta network has no outbound filter', 'could reach the host and its services', 'so the host is not reachable through the gateway address', 'so those addresses refuse or time out', '`none` or `pasta` networks only',
+                     '--outbound-if4', 'probe_pasta', '169.254.77.77', 'wildcard addresses', 'The pasta canary judges', 'R-13 The bound outbound interface',
+                     'the rebuilt rule is described in "Podman safety"'):
+            self.assertNotIn(gone, ' '.join(README.split()), gone)
+
+    def test_the_networks_bullet_is_the_one_s2_sent_in_no_network_round_2_and_no_fixture_is_described(self):
+        """Round 38: S2's Networks bullet (requests.md, `S2 -> S7 (no-network round 2, ... R-NONET-P2-1)`, edit 1), pinned by the sha256 of its whitespace-normalised
+        text (it names the removed fixture, and the scan lets no file but the guard's own tests name that; a hash needs no copy of the name). The bullet says a call
+        must NAME `--network=none` exactly once, that both committed conf files pin `netns = "none"`, and that no fixture, flag or variable admits another network.
+        The old bullet on the fixture's callers and the round 1 wording are gone."""
+        section = README.split('## Podman safety', 1)[1].split('## Commands', 1)[0]
+        flat = ' '.join(section.split())
+        bullet = '- Networks: `none` only' + flat.split('- Networks: `none` only', 1)[1].split(' - A build reads its Containerfile', 1)[0]
+        self.assertEqual(hashlib.sha256(bullet.encode()).hexdigest(), 'd10b991861ef091949572d51ad6576861157ea6d4aa2b267f9bbe5586c1e9154')
+        for text in ('and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build`',
+                     'both pin `netns = "none"`',
+                     'There is no fixture, flag or environment variable that admits another network:',
+                     'and the relay PR brings its own controls. A build\'s image ID is read from `--iidfile` only.'):
+            self.assertIn(text, bullet, text)
+        for gone in ('is for the tests of the lane only: when it is asked for', 'which no real-Podman test needs any more', 'a file below tools/dashboard/tests, the main thread',
+                     'the fixture is for the main thread only', 'create and build. Every other network word'):
+            self.assertNotIn(gone, flat, gone)
 
     def test_the_box_rules_flag_list_carries_the_stop_flags(self):
         """Round 15 (S2 run-2 fix round 2): the one argv builder's closed flag list in `## The box rules` ends with `--stop-signal=SIGTERM --stop-timeout=10`, so the
@@ -1569,17 +1697,20 @@ class Readme(unittest.TestCase):
                      'enforcing, on its own system outside any container, 3 CPUs and 5 GB). The store was identical before and after, with nothing left behind, and '
                      'nothing that existed before it was removed or untagged. Every dashboard module passed except the pasta canary, whose time-out rule reported '
                      'the host as reachable: the connections the canary tried were refused, the source of the refusals is not established, and a time-out rule '
-                     'cannot tell a refusal by the network from one by the host. Run 4 did not establish whether its box reached the host listener; the rebuilt rule is '
-                     'described in "Podman safety" ("The pasta canary judges what the box saw against a control").',
+                     'cannot tell a refusal by the network from one by the host. Run 4 did not establish whether its box reached the host listener.',
                      '- **Supervised run 5 happened on 2026-12-01**, on the same virtual machine. `test_box_podman` ran 20 tests, all OK with no skips, including '
-                     'the pasta canary and its positive control. The canary\'s verdict: each host probe was refused exactly as its control was, the gateway probes '
+                     'the pasta canary and its positive control. The canary that ran was the earlier one, before the wildcard listener, the probes of every host '
+                     'address and the bound pasta network. The canary\'s verdict: each host probe was refused exactly as its control was, the gateway probes '
                      'timed out, and the host listener recorded 0 hits over the boxes\' whole life; the positive control (a plain pasta network) was red, as '
                      'designed. The store was identical before and after, with nothing left behind, and nothing that existed before it was removed or untagged. '
-                     '**The canary has now passed on the Podman-machine virtual machine; a Linux host has not run it yet.** Until it has, the real-Podman classes, '
-                     'the `--iidfile` build parsing, `rmi` without `--force`, the `image mount` recording and the read paths recorded from `inspect` are not '
-                     'trusted on a Linux host. Their failure mode is a refusal, not damage.',
+                     '**The earlier canary has now passed on the Podman-machine virtual machine.** Until a supervised run of the current no-network code has passed on a '
+                     'Linux host, the real-Podman classes, `rmi` without `--force`, the `image mount` recording and the read paths recorded from `inspect` are not '
+                     'trusted there; the `--iidfile` build parsing waits for the egress relay, as image builds do. Their failure mode is a refusal, not damage.',
                      'A supervised run is done this way: the store backed up; only the real-Podman modules, because `OC_DASHBOARD_PODMAN=1` lifts the latch for the '
                      'whole process; watched, with no other lane on the store; and a before/after diff of `podman ps -a`, `podman images` and `podman volume ls`.',
+                     '- Supervised runs 6 to 6g were made against the code since removed. Everything in these records about the pasta canary, the pasta network and the '
+                     'outbound binding describes code that was removed in the no-network round (no networked step runs until the egress relay lands); the supervised '
+                     'runs have to be repeated for the relay\'s network.',
                      "- The `:O` overlay on the repository's own file system (`<repo>/apps/dashboard`, which PR 1 does not have) is first tested by PR 2's "
                      "first `box.py canary` on the operator's host.",
                      '- The read-back of what Podman lists for an `:O` mount (`Mounts`, `Binds`) and of its annotations (keys and values) is the best reading '
@@ -1587,13 +1718,32 @@ class Readme(unittest.TestCase):
                      'observed in supervised run 3; a refusal prints every key with its value and the listed `Mode`.'):
             self.assertEqual(flat.count(text), 1, text)
         for gone in ('have never run against a real Podman', 'never run against', 'Do one supervised run first', 'directly on the host',
-                     'Supervised run 2 is pending', 'Run 3 is done this way', 'Supervised run 3 is pending', 'Two refusals remained', 'never reached the host listener', 'reachability rule is being rebuilt', 'must time out', 'such as the Podman VM\'s gateway', 'Run 5\'s listener record shows the box did not reach the host', 'the virtual machine\'s gateway refused', 'Until the canary has passed on a real run', 'and has run only with Podman stubbed. **Until', 'finds no default gateway', '(with a detail saying so)', 'a probe line is missing', 'instead of dropping them', 'unconfirmed until run 4', 'Podman\'s own netns directory for this user', 'Run 4 is done this way', '(run 4) is pending', 'are unconfirmed: a refusal prints', 'or not listed at all, with', 'were checked by supervised run 3', 'which were removed afterwards by exact ID;', 'Its refusals were Podman', 'Run 2 is done this way', 'supervised run 2 confirms it', 'Mac mini'):
+                     'Supervised run 2 is pending', 'a Linux host has not run it yet', 'Until it has, the real-Podman classes', '**The canary has now passed', 'Run 3 is done this way', 'Supervised run 3 is pending', 'Two refusals remained', 'never reached the host listener', 'reachability rule is being rebuilt', 'must time out', 'such as the Podman VM\'s gateway', 'Run 5\'s listener record shows the box did not reach the host', 'the virtual machine\'s gateway refused', 'Until the canary has passed on a real run', 'and has run only with Podman stubbed. **Until', 'finds no default gateway', '(with a detail saying so)', 'a probe line is missing', 'instead of dropping them', 'unconfirmed until run 4', 'Podman\'s own netns directory for this user', 'Run 4 is done this way', '(run 4) is pending', 'are unconfirmed: a refusal prints', 'or not listed at all, with', 'were checked by supervised run 3', 'which were removed afterwards by exact ID;', 'Its refusals were Podman', 'Run 2 is done this way', 'supervised run 2 confirms it', 'Mac mini'):
             self.assertNotIn(gone, flat, gone)
         # no machine, address or user: no home prefix (the private-path test), no IPv4 address, no `/var/home` path
         self.assertIsNone(re.search(r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', flat))
         self.assertNotIn('/var/' + 'home', flat)
         # round 16: no runtime directory with a real user ID, in this section or anywhere in the README
         self.assertIsNone(re.search(r'/run/user/\d', README))
+
+    PINNED_COPY_SENTENCE = ('The current pinned copy `tools/dashboard/sonar-analysis.yml.template` cannot be deleted, and both pinned copies are held to printable ASCII and '
+                            'line feeds, like the workflow they become.')
+    WORKFLOW_RULES = ('No workflow other than `sonar-analysis.yml` may name an environment or a secret: a key `environment` or `secrets` at any depth, or an '
+                      'expression that names the `secrets` or `environment` context, in any spelling, is red. The trigger names and the `on` key are compared after '
+                      'case folding, so `On:`, `Pull_Request_Target:` and `WORKFLOW_RUN:` are the reserved triggers. A job-level permission of every editable workflow '
+                      'is `read` or `none`; the only write is the CodeQL job\'s `security-events: write` in `ci-baselines.yml`, listed in `tools/dashboard/gate.py`, and '
+                      'a new write is added to that list in a tools change first.')
+
+    def test_the_workflow_rules_and_the_pinned_copy_sentence_are_the_ones_s4_sent_in_rounds_24_and_25(self):
+        """Round 32: S4's sentences (requests.md, `S4 -> S7 (round 24 ...)` and `S4 -> S7 (round 25 ...)`), word for word (line breaks are free): `environment` and
+        `secrets` are refused outside the Sonar consumer, trigger names and the `on` key are compared after case folding, a job-level permission is `read` or
+        `none` except the one CodeQL write listed in `gate.py`, and the pinned copy cannot be deleted and both copies are held to printable ASCII. The round 17
+        and 21 tests anchor on the text around them."""
+        flat = ' '.join(README.split())
+        self.assertEqual(flat.count(self.PINNED_COPY_SENTENCE), 1)
+        self.assertEqual(flat.count(self.WORKFLOW_RULES), 1)
+        self.assertIn('as to any other workflow. ' + self.PINNED_COPY_SENTENCE + ' ' + self.WORKFLOW_RULES + ' The code that', flat)
+        self.assertEqual(flat.count('security-events: write'), 1)
 
     def test_the_sonar_analysis_paragraph_of_the_readme_is_the_one_s4_sent_in_round_17(self):
         """Round 26: S4's paragraph (requests.md, `S4 -> S7 (round 17, 2026-12-01; SUPERSEDES the round 15 README line ...)`), word for word (line breaks are
@@ -1610,7 +1760,7 @@ class Readme(unittest.TestCase):
                      "file must carry exactly it. A `workflow_run` trigger in any other workflow is red, and the control-name, `checks` and `statuses` rules apply "
                      "to both files as to any other workflow.")
         self.assertEqual(flat.count(paragraph), 1)
-        self.assertIn('(on `pull_request_target`, option D). ' + paragraph + " The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way", flat)
+        self.assertIn('(on `pull_request_target`, option D). ' + paragraph + ' ' + self.PINNED_COPY_SENTENCE + ' ' + self.WORKFLOW_RULES + " The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way", flat)
         for gone in ('exact shape', 'in the shape of main\'s file', 'this file in any other shape', 'The gate\'s closed list of workflow files also holds'):
             self.assertNotIn(gone, flat, gone)
         self.assertIn('| `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. | '
@@ -1660,7 +1810,7 @@ class Readme(unittest.TestCase):
                    "listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `gate.py sonar-pins --dir .` prints both tables, the "
                    "hashes and the listing, for the tree.")
         self.assertEqual(flat.count(paragraph + ' ' + listing), 1)
-        self.assertIn('as to any other workflow. ' + paragraph + ' ' + listing + ' ## Running the tests', flat)
+        self.assertIn(self.WORKFLOW_RULES + ' ' + paragraph + ' ' + listing + ' ## Running the tests', flat)
         self.assertNotIn('prints the table of pinned code files for the tree', flat)
         self.assertTrue(hasattr(gate, 'SONAR_CI_LISTING'))
         named = {'tools/ci/sonar_ci.py'} | {'tools/ci/' + name for name in re.findall(r'`([a-z_.-]+\.(?:py|properties))`', paragraph.split('(today', 1)[1].split(' under ', 1)[0])}
@@ -2368,6 +2518,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$MAIN_SHA"
           git fetch --no-tags --no-recurse-submodules origin "pull/$PR_NUMBER/head"
           test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"
+          printf 'judged pr_head=%s base=%s\n' "$(git rev-parse FETCH_HEAD)" "$(git rev-parse HEAD)"
           MERGE_TREE="$(git merge-tree --write-tree --no-messages "$MAIN_SHA" "$PR_HEAD_SHA")"
           MERGE_SHA="$(git commit-tree "$MERGE_TREE" -p "$MAIN_SHA" -p "$PR_HEAD_SHA" -m test-merge)"
           /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config --rev "$MERGE_SHA"

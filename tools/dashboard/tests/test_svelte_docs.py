@@ -4,11 +4,13 @@ import copy
 import json
 import os
 import pathlib
+import sys
 import unittest
 from unittest import mock
 
 from tools.dashboard import box, gate, svelte_docs as sd
 from tools.dashboard.tests import svelte_docs_support as support
+from tools.dashboard.tests.box_support import Scratch as BoxScratch
 from tools.dashboard.tests.svelte_docs_support import add_cases, check, tree_files, with_lock
 
 DOCS = sd.DOCS_REL + '/'
@@ -771,12 +773,26 @@ class GateWiring(unittest.TestCase):
             # no --today: gate.py reads the UTC date from the system clock (exit 0 or 1 by the fixture's date, never 2)
             self.assertIn(self.run_gate(repo)[0], (0, 1))
 
-    def test_box_refresh_docs_hands_over_to_main(self):
-        from tools.dashboard import box
+    def test_box_refresh_docs_is_refused_with_the_one_message_and_never_reaches_main(self):
+        """`box.py refresh-docs` used to hand over to svelte_docs.main; its install box has a network, and no networked step runs until the
+        egress relay lands (docs/prds/prd_l1.md), so it refuses before it looks at the checkout, reaches svelte_docs or starts anything."""
         import contextlib
         import io
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(box.cmd_refresh_docs([]), 2)
+        expected = 'refused: %s (asked for: refresh-docs: its install box has a network)' % box.NETWORKED_REFUSAL
+        with BoxScratch() as host:
+            for argv in ([], ['--help'], ['--inputs', '/x', '--app-lock', '/y']):
+                with mock.patch.object(box, 'import_lane', side_effect=AssertionError('svelte_docs was reached')), \
+                        mock.patch.object(box, 'find_app_repo', side_effect=AssertionError('the checkout was looked at first')), \
+                        mock.patch.object(sd, 'main', side_effect=AssertionError('main was reached')):
+                    with self.assertRaises(box.BoxError) as caught:
+                        box.cmd_refresh_docs(argv)
+                    self.assertEqual((str(caught.exception), caught.exception.code), (expected, 1))
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), mock.patch.object(sys, 'stderr', err):
+                        self.assertEqual(box.main(['refresh-docs', *argv]), 1)
+                    self.assertEqual(out.getvalue(), '')
+                    self.assertIn(expected, err.getvalue())
+            self.assertEqual(host.calls(), [])
 
 
 class WindowFromGit(unittest.TestCase):

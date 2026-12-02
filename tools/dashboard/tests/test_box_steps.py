@@ -23,7 +23,6 @@ from tools.dashboard.tests import box_support as support
 from tools.dashboard.tests.box_support import BoundedTestCase
 from tools.dashboard.tests.box_support import IMAGE, Scratch, mcp_spec
 from tools.dashboard.tests.test_box import refused
-from tools.dashboard.tests.test_box_run4fix import FakeListener
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 SID = '1' * 32
@@ -69,7 +68,7 @@ class MountSources(StepCase):
         self.build('package', [self.node(), self.app()], ['/opt/node/bin/node', '--version'])
         work = os.path.join(self.scratch_root(), 'work')
         os.mkdir(work, 0o700)
-        self.build('resolve', [self.node(), box.Mount(work, '/work', 'rw,Z')], NPM_INSTALL)
+        self.build('generate', [self.node(), box.Mount(work, '/work', 'rw,Z'), box.Mount(self.fresh_gen(), '/opt/gen', 'ro,Z')], ['/opt/node/bin/node', '/opt/gen/launch.mjs'])
 
     def test_parents_children_and_siblings_of_the_granted_paths_are_refused(self):
         s = self.s
@@ -239,8 +238,9 @@ class MountSources(StepCase):
         refused(self, self.build, 'generate', [self.node(), box.Mount(regular, '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z')], command)
         refused(self, self.build, 'generate', [self.node(), box.Mount('relative/dir', '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z')], command)
         real_uid = os.getuid()
+        context = box.Context.make(**{k: self.ctx[k] for k in ('repo_root', 'persistent', 'node_root')})          # before the patch: the persistent directory is judged as a scratch one of this uid
         with mock.patch.object(box.os, 'getuid', lambda: real_uid + 1):
-            refused(self, box.check_source, box.STEPS['generate'].slots[1], 'rw,Z', gen, box.Context.make(**{k: self.ctx[k] for k in ('repo_root', 'persistent', 'node_root')}))
+            refused(self, box.check_source, box.STEPS['generate'].slots[1], 'rw,Z', gen, context)
 
     def test_options_are_the_slots_own_strings(self):
         root = self.scratch_root()
@@ -269,36 +269,23 @@ class StepTable(StepCase):
 
     def test_every_step_in_the_table_and_its_network(self):
         self.assertEqual({n: s.network for n, s in box.STEPS.items()},
-                         {'mcp': 'none', 'mcp-cli': 'none', 'package': 'none', 'browsers': 'none', 'resolve': 'pasta',
-                          'generate': 'none', 'refresh-install': 'pasta', 'refresh-sync': 'none', 'canary-none': 'none',
-                          'canary-pasta': 'pasta'})
+                         {'mcp': 'none', 'mcp-cli': 'none', 'package': 'none', 'browsers': 'none', 'generate': 'none', 'refresh-sync': 'none', 'canary-none': 'none'})
         self.assertEqual(box.STEPS['browsers'].image_kind, 'browsers')
         self.assertEqual({n for n, s in box.STEPS.items() if s.shm}, {'browsers'})
-        self.assertEqual([n for n, s in box.STEPS.items() if s.network == 'pasta' and any(sl.source in ('app', 'session', 'session-input') for sl in s.slots)], [])
+        self.assertEqual([n for n, s in box.STEPS.items() if s.network != 'none'], [])                # no step has a network (no-network round)
+        self.assertEqual(box.NETWORKED_STEPS, ('resolve', 'refresh-install', 'canary-pasta'))
+        self.assertFalse(set(box.NETWORKED_STEPS) & set(box.STEPS))
 
-    def test_a_networked_step_can_never_mount_the_app(self):
+    def test_a_networked_step_is_refused_whatever_it_mounts(self):
         root = self.scratch_root()
         work = os.path.join(root, 'w')
         os.mkdir(work, 0o700)
-        for step in ('resolve', 'refresh-install', 'canary-pasta'):
-            args = self.build_step(step, work)
-            self.assertIn(box.NETWORK_PASTA, args)
-            refused(self, box.build_run_args, box.RunSpec(step, IMAGE, ('/opt/node/bin/npm',), (self.node(), self.app())),
-                    **self.ctx)
-            for opts in ('O', 'ro,Z', 'rw,Z'):
-                refused(self, box.build_run_args, box.RunSpec(step, IMAGE, ('/opt/node/bin/npm',),
-                                                              (self.node(), box.Mount(str(self.s.app), '/work', opts))), **self.ctx)
-
-    def build_step(self, step, work):
-        if step == 'resolve':
-            return self.build(step, [self.node(), box.Mount(work, '/work', 'rw,Z')], NPM_INSTALL)
-        if step == 'refresh-install':
-            pnpm = os.path.join(os.path.dirname(work), 'pnpm')
-            os.mkdir(pnpm, 0o700)
-            return self.build(step, [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'),
-                                     box.Mount(work, box.WORK_SVELTE_DEV, 'rw,Z')],
-                              PNPM_INSTALL)
-        return self.build(step, [], ['/bin/bash', '-c', box.CANARY_SCRIPT.replace('__PORT__', '9').replace('__CONTROL__', box.CANARY_CONTROL_ADDRESS)])
+        for step in box.NETWORKED_STEPS:
+            for mounts in ((), (self.node(), box.Mount(work, '/work', 'rw,Z')), (self.node(), self.app()),
+                           (self.node(), box.Mount(str(self.s.app), '/work', 'O'))):
+                message = refused(self, box.build_run_args, box.RunSpec(step, IMAGE, ('/opt/node/bin/npm',), mounts), **self.ctx)
+                self.assertIn('egress relay', message)
+                self.assertIn('prd_l1', message)
 
     def test_the_run_spec_has_no_network_or_flag_fields(self):
         for field in ('network', 'interactive', 'timeout', 'workdir', 'shm_size'):
@@ -342,7 +329,7 @@ class StepTable(StepCase):
         refused(self, box.build_run_args, box.RunSpec('nosuch', IMAGE, ('/x',)), **self.ctx)
         refused(self, self.build, 'package', [self.node()], ['/opt/node/bin/node'])
         refused(self, self.build, 'package', [self.app()], ['/opt/node/bin/node'])
-        refused(self, self.build, 'resolve', [self.node()], ['/opt/node/bin/npm'])
+        refused(self, self.build, 'resolve', [self.node()], ['/opt/node/bin/npm'])                       # a networked step: refused by name
 
     def generate_args(self, **kwargs):
         root = self.scratch_root()
@@ -374,12 +361,8 @@ class StepTable(StepCase):
         with self.assertRaises(box.BoxError):
             self.generate_args(env=(('PATH', '/x'),))
         for step in box.STEPS:
-            if step not in ('generate', 'resolve'):
+            if step != 'generate':
                 self.assertEqual(box.STEPS[step].env, box.FIXED_ENV)
-        self.assertEqual(dict(box.STEPS['resolve'].env), {
-            'HOME': '/tmp/home', 'PATH': '/opt/node/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8',
-            'npm_config_userconfig': '/work/npmrc-user', 'npm_config_globalconfig': '/work/npmrc-global',
-            'npm_config_update_notifier': 'false', 'npm_config_cache': '/tmp/npm-cache'})
 
     def test_the_read_back_expects_the_steps_own_environment(self):
         spec = box.with_session(box.RunSpec('generate', IMAGE, ('/opt/node/bin/node', '/opt/gen/launch.mjs')), SID)
@@ -408,11 +391,7 @@ class StepTable(StepCase):
         args = self.build('refresh-sync', mounts, ['/opt/node/bin/node', box.WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts'])
         self.assertIn('--network=none', args)
         refused(self, self.build, 'refresh-sync', mounts, ['/opt/node/bin/node', '/etc/x'])
-        args = self.build('refresh-install', [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')],
-                          PNPM_INSTALL)
-        self.assertIn(box.NETWORK_PASTA, args)
-        refused(self, self.build, 'refresh-install', [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'O')],
-                PNPM_INSTALL)
+        refused(self, self.build, 'refresh-install', [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')], PNPM_INSTALL)          # the install box has a network: refused by name
 
 
 class ScratchRoots(StepCase):
@@ -470,7 +449,7 @@ class PinnedConfiguration(StepCase):
                        'default_capabilities': [], 'default_sysctls': [], 'default_ulimits': [], 'devices': [],
                        'dns_options': [], 'dns_searches': [], 'dns_servers': [], 'env': ['OC_DASHBOARD_CANARY=1'],
                        'env_host': False, 'http_proxy': False, 'init': False, 'ipcns': 'private', 'keyring': True,
-                       'label': True, 'label_users': False, 'mounts': [], 'netns': 'private', 'no_hosts': True,
+                       'label': True, 'label_users': False, 'mounts': [], 'netns': 'none', 'no_hosts': True,
                        'pidns': 'private', 'privileged': False, 'read_only': True, 'seccomp_profile': '',
                        'userns': 'host', 'utsns': 'private', 'volumes': []},
         'network': {'pasta_options': []},
@@ -645,46 +624,39 @@ class PinnedConfiguration(StepCase):
         good = {'status': '0', 'env_canary': '1', 'proxy': '0', 'shm_entries': '0', 'home': '/tmp/home', 'node_options': 'unset',
                 'label': 'system_u:system_r:container_t:s0:c1,c2', 'mounts': ' / /proc /app /tmp', 'nics': 'lo ',
                 'write_node_modules': 'ok', 'write_package_json': 'ok'}
-        probes = {key: 'timeout' for key in ('probe_guest_addr', 'probe_control_addr', 'probe_guest_addr_listener', 'probe_control_addr_listener',
-                                              'probe_gateway', 'probe_gateway_listener')}
-        results = {'none': dict(good), 'pasta': {**good, 'nics': 'eth0 lo ', **probes}, 'app_untouched': {'entries': ''},
-                   'listener': {'hits': 0, 'lost': '', 'port': '31337', 'record': [], 'named': ''}}
+        results = {'none': dict(good), 'app_untouched': {'entries': ''}}
         self.assertEqual(box.canary_problems(results), [])
         for name, change, needle in (
                 ('none', {'label': ''}, 'SELinux'), ('none', {'label': 'system_u:system_r:spc_t:s0'}, 'SELinux'),
                 ('none', {'mounts': ' / /proc /leak'}, 'unexpected mount points'),
                 ('none', {'env_canary': 'unset'}, 'override'), ('none', {'proxy': '1'}, 'proxy'),
-                ('none', {'nics': 'lo eth0'}, 'network interface'), ('none', {'status': '1'}, 'failed'),
-                ('none', {'shm_entries': '3'}, '/dev/shm'), ('pasta', {'probe_guest_addr': 'connected'}, 'connected'),
-                ('pasta', {'probe_guest_addr_listener': 'connected'}, 'connected'), ('pasta', {'probe_guest_addr': 'refused'}, 'its control')):
+                ('none', {'nics': 'lo eth0'}, 'network interface'), ('none', {'nics': 'eth0 lo '}, 'network interface'), ('none', {'nics': ''}, 'network interface'),
+                ('none', {'status': '1'}, 'failed'), ('none', {'shm_entries': '3'}, '/dev/shm'), ('none', {'write_node_modules': 'denied'}, 'overlay is not writable')):
             with self.subTest(change=change):
                 broken = {k: dict(v) for k, v in results.items()}
                 broken[name].update(change)
                 self.assertTrue([p for p in box.canary_problems(broken) if needle in p], box.canary_problems(broken))
         results['app_untouched'] = {'entries': 'package.json'}
         self.assertTrue(box.canary_problems(results))
+        self.assertTrue([p for p in box.canary_problems({'app_untouched': {'entries': ''}}) if 'no row' in p], 'a result without the no-network box has shown nothing')
 
-    def test_the_canary_command_uses_the_verified_image_and_no_app_in_the_networked_box(self):
+    def test_the_canary_command_uses_the_verified_image_and_has_the_one_box_without_a_network(self):
         self.s.ready(repo=False)
         self.s.image_error = 'run the build'
         refused(self, box.cmd_canary, [])
         self.assertEqual(self.s.calls(), [])
         refused(self, box.cmd_canary, ['IMAGE'], code=2)
-        step = box.STEPS['canary-pasta']
-        self.assertEqual(step.slots, ())
+        self.assertNotIn('canary-pasta', box.STEPS)
         self.assertEqual([s.source for s in box.STEPS['canary-none'].slots], ['scratch'])
 
-    def test_run_canary_runs_the_two_steps_and_removes_its_scratch(self):
+    def test_run_canary_runs_the_one_step_and_removes_its_scratch(self):
         self.s.ready(repo=False)
         self.s.set_conf({'stdout': 'env_canary=1\nproxy=0\n'})
-        with mock.patch.object(box, 'open_canary_listener', lambda parent: FakeListener(self)):
-            results = box.run_canary(IMAGE)
-        self.assertEqual(set(results), {'none', 'pasta', 'listener', 'asked', 'app_untouched'})
-        self.assertEqual(results['asked'], {'pasta': True})
+        results = box.run_canary(IMAGE)
+        self.assertEqual(set(results), {'none', 'app_untouched'})
         creates = self.s.runs()
-        self.assertEqual([r['parsed']['network'] for r in creates], [['--network=none'], [box.NETWORK_PASTA]])
+        self.assertEqual([r['parsed']['network'] for r in creates], [['--network=none']])
         self.assertEqual(sorted(creates[0]['mounts']), ['/app'])
-        self.assertEqual(creates[1]['mounts'], {})
         self.assertEqual(os.listdir(self.s.base / 'scratch'), [])
         self.assertEqual(self.s.containers(), {})
         self.assertTrue(self.only_the_fixture_session())

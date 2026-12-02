@@ -24,7 +24,6 @@ from tools.dashboard.tests.test_box import refused
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 DRIVER = ROOT / 'tools' / 'dashboard' / 'tests' / 'helpers' / 'podman_driver.py'
-REAL_NETNS_DIRECTORY = getattr(box, 'netns_directory', None)      # the unpatched function (tests patch box.netns_directory)
 SID = '1' * 32
 IDENT = 'c' * 64
 STATIC = '/home/u/.local/share/containers/storage/overlay-containers/' + IDENT + '/userdata'
@@ -543,11 +542,9 @@ class StopFlagsAreTheBoxesOwn(BoundedTestCase):
             with self.subTest(label):
                 refused(self, self.accepted, change(self.argv))
 
-class Run3CanaryNetworkNamespaceJoinedByPath(BoundedTestCase):
-    """Supervised run 3 (2026-12-01): `Canaries.test_the_exact_flags_start_boxes_that_see_what_the_design_says` failed in `create_box` with
-    "refused: the box Podman built differs from the step ('OCI namespace joined by path')". A pasta box's network namespace is one Podman created itself, and the final OCI spec names it by path.
-    The log does not print the path; its form comes from Podman's source (`box.netns_path_problem`): `$XDG_RUNTIME_DIR/netns/netns-<uuid>`, and `NetworkSettings.SandboxKey` of `podman inspect` is the same string.
-    The one path accepted is that, for the network namespace of a pasta box, and nothing else."""
+class NoNamespaceIsJoinedByPath(BoundedTestCase):
+    """Supervised run 3 (2026-12-01): a pasta box's network namespace was one Podman created itself, and the final OCI spec named it by path; the read-back accepted that one path (`netns_path_problem`).
+    No-network round: no box has a network of its own, so no namespace of the final OCI spec is joined by path, whatever the path says: the one accepted form is gone with the pasta box."""
 
     NAME = 'netns-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'
     JOINED = 'OCI namespace joined by path'
@@ -560,99 +557,37 @@ class Run3CanaryNetworkNamespaceJoinedByPath(BoundedTestCase):
         self.ctx = dict(repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
         self.directory = str(self.s.base / 'netns')
         os.mkdir(self.directory, 0o700)
-        patch = unittest.mock.patch.object(box, 'netns_directory', lambda: self.directory, create=True)
-        patch.start()
-        self.addCleanup(patch.stop)
         self.path = f'{self.directory}/{self.NAME}'
         pathlib.Path(self.path).write_bytes(b'')
-
-    def pasta_spec(self):
-        return box.RunSpec('canary-pasta', IMAGE, ('/bin/bash', '-c', box.CANARY_SCRIPT.replace('__PORT__', '9').replace('__CONTROL__', box.CANARY_CONTROL_ADDRESS)))
 
     def namespaces(self, **paths):
         return [{'type': t, **({'path': paths[t]} if t in paths else {})} for t in ('pid', 'network', 'ipc', 'uts', 'mount', 'cgroup')]
 
-    def conf(self, *, sandbox=True, **paths):
-        conf = {'oci_patch': {'linux.namespaces': self.namespaces(**paths)}}
-        if sandbox:
-            conf['inspect_patch'] = {'NetworkSettings': {'SandboxKey': paths.get('network', self.path) if sandbox is True else sandbox}}
-        return conf
-
-    def create(self, spec, conf):
-        self.s.set_conf(conf)
-        return box.create_box(spec, **self.ctx)
-
-    def refused(self, spec, conf):
-        self.s.set_conf(conf)
-        message = refused(self, box.create_box, spec, **self.ctx)
-        self.assertIn(self.JOINED, message)
-        self.assertEqual(self.s.containers(), {}, 'the refused box was removed')
-        return message
-
-    def test_the_network_namespace_of_a_pasta_box_at_podmans_netns_path_is_accepted(self):
-        self.create(self.pasta_spec(), self.conf(network=self.path))
+    def test_the_namespaces_without_a_path_are_the_box(self):
+        self.s.set_conf({'oci_patch': {'linux.namespaces': self.namespaces()}})
+        box.create_box(mcp_spec(self.s), **self.ctx)
         self.assertEqual(len(self.s.containers()), 1)
 
-    def test_the_same_path_for_a_box_without_a_network_is_refused(self):
-        self.refused(mcp_spec(self.s), self.conf(network=self.path))
-
-    def test_no_other_path_namespace_or_form_is_accepted(self):
+    def test_a_namespace_at_podmans_old_netns_path_or_at_any_other_is_refused_and_the_box_removed(self):
         uid = os.getuid()
         for label, paths in (
+                ('the netns path of a pasta box (the one form accepted before this round)', {'network': self.path}),
                 ('the namespace of a process', {'network': '/proc/1/ns/net'}), ('the namespace of the caller', {'network': '/proc/self/ns/net'}),
-                ('a host path', {'network': '/home/user/.ssh/netns-0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0'}),
-                ('the root netns directory', {'network': f'/run/netns/{self.NAME}'}),
+                ('a host path', {'network': '/home/user/.ssh/' + self.NAME}), ('the root netns directory', {'network': f'/run/netns/{self.NAME}'}),
                 ('another user\'s directory', {'network': f'/run/user/{uid + 1}/netns/{self.NAME}'}),
-                ('a name that is not Podman\'s', {'network': f'{self.directory}/netns-x'}),
-                ('upper-case hex', {'network': f'{self.directory}/{self.NAME.upper()}'}),
-                ('a name with a suffix', {'network': f'{self.path}.x'}),
-                ('a trailing newline', {'network': self.path + '\n'}),
-                ('a `..` in the path', {'network': f'{self.directory}/../netns/{self.NAME}'}),
-                ('a subdirectory', {'network': f'{self.directory}/sub/{self.NAME}'}),
-                ('the directory itself', {'network': self.directory}),
-                ('an empty-looking name', {'network': f'{self.directory}/netns-'}),
-                ('the pid namespace at the netns path', {'pid': self.path, 'network': self.path}),
-                ('the ipc namespace at the netns path', {'ipc': self.path}), ('the mount namespace at the netns path', {'mount': self.path}),
-                ('the uts namespace at the netns path', {'uts': self.path}), ('the cgroup namespace at the netns path', {'cgroup': self.path}),
-                ('the network and one more', {'network': self.path, 'uts': '/proc/1/ns/uts'})):
+                ('the pid namespace at the netns path', {'pid': self.path}), ('the ipc namespace at the netns path', {'ipc': self.path}),
+                ('the mount namespace at the netns path', {'mount': self.path}), ('the uts namespace at the netns path', {'uts': self.path}),
+                ('the cgroup namespace at the netns path', {'cgroup': self.path}), ('the network and one more', {'network': self.path, 'uts': '/proc/1/ns/uts'})):
             with self.subTest(label):
-                planted = paths.get('network', '')           # the file is there in every case that can have one: only the form refuses
-                if os.path.dirname(planted) == self.directory and not os.path.lexists(planted):
-                    pathlib.Path(planted).write_bytes(b'')
-                self.refused(self.pasta_spec(), self.conf(sandbox=paths.get('network', self.path), **paths))
+                self.s.set_conf({'oci_patch': {'linux.namespaces': self.namespaces(**paths)},
+                                 'inspect_patch': {'NetworkSettings': {'SandboxKey': paths.get('network', self.path)}}})
+                message = refused(self, box.create_box, mcp_spec(self.s), **self.ctx)
+                self.assertIn(self.JOINED, message)
+                self.assertEqual(self.s.containers(), {}, 'the refused box was removed')
 
-    def test_the_path_must_be_the_one_inspect_names_as_the_sandbox(self):
-        for label, sandbox in (('inspect names nothing', False), ('inspect names a process namespace', '/proc/1/ns/net'), ('inspect names another file of the directory', f'{self.directory}/netns-ffffffff-ffff-ffff-ffff-ffffffffffff'),
-                               ('inspect names an empty string', '')):
-            with self.subTest(label):
-                conf = self.conf(sandbox=sandbox, network=self.path)
-                if sandbox is False:
-                    conf.pop('inspect_patch', None)
-                message = self.refused(self.pasta_spec(), conf)
-                self.assertIn('sandbox', message)
-
-    def test_the_path_must_be_a_plain_file_in_a_real_directory_of_this_user(self):
-        link = f'{self.directory}/netns-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
-        os.symlink('/proc/1/ns/net', link)
-        os.mkdir(f'{self.directory}/netns-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb')
-        for label, path in (('a link to a process namespace', link), ('a directory', f'{self.directory}/netns-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'),
-                            ('a file that is not there', f'{self.directory}/netns-cccccccc-cccc-cccc-cccc-cccccccccccc')):
-            with self.subTest(label):
-                self.refused(self.pasta_spec(), self.conf(network=path))
-        with self.subTest('the directory is a link'):
-            real = self.directory + '-real'
-            os.rename(self.directory, real)
-            os.symlink(real, self.directory)
-            self.refused(self.pasta_spec(), self.conf(network=self.path))
-
-    def test_the_refusal_names_the_path_and_the_reason(self):
-        message = self.refused(self.pasta_spec(), self.conf(sandbox='/x', network=self.path))
-        self.assertIn(f"inspect names '/x' as the sandbox, not '{self.path}'", message)
-        message = self.refused(mcp_spec(self.s), self.conf(network=self.path))
-        self.assertIn('this step has no pasta network', message)
-
-    def test_the_real_directory_is_the_users_own_runtime_directory(self):
-        self.assertEqual(REAL_NETNS_DIRECTORY(), f"/run/user/{os.getuid()}/netns")
+    def test_the_helpers_of_the_one_accepted_path_are_gone(self):
+        for name in ('netns_directory', 'netns_path_problem', 'NETNS_NAME', 'PASTA_NETWORK_MODE'):
+            self.assertFalse(hasattr(box, name), name)
 
 
 class Run3VendorSecretsMountOfTheHostIsTheAcceptedLine(BoundedTestCase):
@@ -709,9 +644,9 @@ class Run3VendorSecretsMountOfTheHostIsTheAcceptedLine(BoundedTestCase):
 
 
 class Run3ObservedFormsAreTheOnlyOnes(BoundedTestCase):
-    """R3F-P3-1: Podman 6.2.0 was seen to list (supervised run 3, `podman-6.2-netns-probe.txt`, `podman-6.2-annotation-probe.txt`): `HostConfig.NetworkMode` exactly `pasta` for the box's own
-    `--network=pasta:--map-guest-addr,none` (the options are not included); the mount `Mode` `Z` right after `create` and empty after `init`; `KillSignal` `15`, `TimeoutStopUSec` `uint64 10000000`
-    and `pids-limit` `1024` after `init`. The read-back accepts those and no near-form (the near-forms of the annotations and the mode are in the tests above)."""
+    """R3F-P3-1: Podman 6.2.0 was seen to list (supervised run 3, `podman-6.2-netns-probe.txt`, `podman-6.2-annotation-probe.txt`): the mount `Mode` `Z` right after `create` and empty after `init`; `KillSignal` `15`, `TimeoutStopUSec`
+    `uint64 10000000` and `pids-limit` `1024` after `init`. The read-back accepts those and no near-form (the near-forms of the annotations and the mode are in the tests above). The network mode is `none`, and no pasta mode
+    is accepted for any step (no-network round: no box has a network, so `pasta` listed for a box is a box Podman built differently from the step)."""
 
     def setUp(self):
         self.s = Scratch().__enter__()
@@ -719,7 +654,6 @@ class Run3ObservedFormsAreTheOnlyOnes(BoundedTestCase):
         self.s.make_repo()
         box.Session.start(self.s.base, session_id=SID)
         self.ctx = dict(repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
-        self.spec = box.with_session(box.RunSpec('canary-pasta', IMAGE, ('/bin/bash', '-c', box.CANARY_SCRIPT.replace('__PORT__', '9').replace('__CONTROL__', box.CANARY_CONTROL_ADDRESS))), SID)
         self.mcp = box.with_session(mcp_spec(self.s), SID)
 
     def mode_problems(self, spec, mode, step):
@@ -727,33 +661,22 @@ class Run3ObservedFormsAreTheOnlyOnes(BoundedTestCase):
         document['HostConfig']['NetworkMode'] = mode
         return [p for p in box.inspect_problems(document, box.STEPS[step], spec, list(spec.mounts)) if p.startswith('network mode')]
 
-    def test_the_constant_is_the_name_podman_lists_for_the_pasta_argv(self):
-        self.assertEqual(box.PASTA_NETWORK_MODE, 'pasta')
-        self.assertEqual(box.NETWORK_PASTA, '--network=pasta:--map-guest-addr,none')
-
-    def test_a_pasta_box_lists_exactly_pasta(self):
-        self.assertEqual(self.mode_problems(self.spec, 'pasta', 'canary-pasta'), [])
-        for mode in ('pasta:--map-guest-addr,none', 'pasta:', 'pasta ', ' pasta', 'pasta\n', 'pastax', 'pasta2', 'Pasta', 'PASTA', 'pasta,none', 'bridge', 'slirp4netns', 'host', 'none', '', None,
-                     'ns:/proc/1/ns/net', 'container:x', 'private', 'default'):
+    def test_a_box_without_a_network_lists_exactly_none(self):
+        self.assertEqual(self.mode_problems(self.mcp, 'none', 'mcp'), [])
+        for mode in ('pasta', 'pasta:--map-guest-addr,none', 'pasta:', 'None', 'none ', 'nonex', 'bridge', 'slirp4netns', 'host', 'ns:/proc/1/ns/net', 'container:x', 'private', 'default', '', None):
             with self.subTest(mode=mode):
-                problems = self.mode_problems(self.spec, mode, 'canary-pasta')
+                problems = self.mode_problems(self.mcp, mode, 'mcp')
                 self.assertEqual(len(problems), 1, mode)
                 self.assertIn(f'(Podman lists {ascii(str(mode))})', problems[0])
 
-    def test_a_box_without_a_network_lists_exactly_none(self):
-        self.assertEqual(self.mode_problems(self.mcp, 'none', 'mcp'), [])
-        for mode in ('pasta', 'None', 'none ', 'nonex', 'bridge', 'host', '', None):
-            with self.subTest(mode=mode):
-                self.assertEqual(len(self.mode_problems(self.mcp, mode, 'mcp')), 1, mode)
-
-    def test_the_whole_pasta_box_through_create_box(self):
+    def test_the_whole_box_through_create_box_and_a_pasta_mode_is_refused_and_the_box_removed(self):
         self.s.set_conf({})
-        box.create_box(self.spec, **self.ctx)
+        box.create_box(self.mcp, **self.ctx)
         self.assertEqual(len(self.s.containers()), 1)
-        box.remove_named(self.spec.name, deadline=time.monotonic() + 10)
-        self.s.set_conf({'inspect_patch': {'HostConfig.NetworkMode': 'pasta:--map-guest-addr,none'}})
-        message = refused(self, box.create_box, self.spec, **self.ctx)
-        self.assertIn("network mode (Podman lists 'pasta:--map-guest-addr,none')", message)
+        box.remove_named(self.mcp.name, deadline=time.monotonic() + 10)
+        self.s.set_conf({'inspect_patch': {'HostConfig.NetworkMode': 'pasta'}})
+        message = refused(self, box.create_box, self.mcp, **self.ctx)
+        self.assertIn("network mode (Podman lists 'pasta')", message)
         self.assertEqual(self.s.containers(), {}, 'the refused box was removed')
 
 
@@ -893,37 +816,24 @@ class TheOciConfigIsReadOnlyThroughWhatInspectNamed(BoundedTestCase):
             self.cat(self.document['OCIConfigPath'])
 
 
-class ThePositiveControlRunsInsideTheControlFixture(BoundedTestCase):
-    """Run 1, `Canaries.test_the_positive_control_reaches_the_host_without_the_option`: 'run --network=pasta: none or the pasta forms only'.
-    Plain pasta is the negative control: it is a network box.py never writes, so only `box.negative_control_networks()` allows it."""
+class OnlyNoneIsAcceptedAsANetwork(BoundedTestCase):
+    """Run 1 had a positive control (a box on plain `--network=pasta` that reaches the host) that only a test fixture let through. No-network round 2 removed that fixture, the last deliberate
+    network door: no real-Podman test starts a box with a network, and the relay PR brings its own controls."""
 
     def setUp(self):
         self.s = Scratch().__enter__()
         self.addCleanup(self.s.__exit__, None, None, None)
 
-    def test_the_probe_helper_reaches_the_fake_engine_with_plain_pasta_and_only_inside_the_fixture(self):
-        status, out, err = probes.run_positive_control(IMAGE)
-        self.assertEqual(status, 0, err)
-        runs = [call['args'] for call in self.s.calls() if call['args'][:1] == ['run']]
-        self.assertEqual(len(runs), 1)
-        self.assertIn('--network=pasta', runs[0])
-        self.assertNotIn(box.NETWORK_PASTA, runs[0])
-        argv = [box.PODMAN, 'run', '--rm', '--pull=never', '--cap-drop=all', '--network=pasta', IMAGE, '/bin/true']
-        with self.assertRaises(box.PodmanRefused):
-            box.host_command(argv)                                                      # the same call outside the fixture is the run-1 refusal
-        with box.negative_control_networks():
-            box.host_command(argv)
-
-    def test_the_networks_the_builder_writes_are_the_networks_the_guard_accepts(self):
-        """Builder and guard agree exactly: `box.NETWORK_NONE` and `box.NETWORK_PASTA` pass, and no other pasta form does without the fixture."""
-        for flag in (box.NETWORK_NONE, box.NETWORK_PASTA):
-            box.host_command([box.PODMAN, 'run', '--rm', '--pull=never', '--cap-drop=all', flag, IMAGE, '/bin/true'])
-        for flag in ('--network=pasta', '--network=pasta:--map-gw', '--network=pasta:--map-guest-addr,none,--map-gw', '--network=pasta:-T,auto',
-                     '--network=pasta:--map-guest-addr,169.254.1.2', '--network=host', '--network=slirp4netns', '--network=bridge'):
+    def test_the_only_network_the_builder_writes_and_the_guard_accepts_is_none(self):
+        """Builder and guard agree exactly: `box.NETWORK_NONE` passes, and no other form does without the fixture (the pasta forms of the earlier rounds included)."""
+        box.host_command([box.PODMAN, 'run', '--rm', '--pull=never', '--cap-drop=all', box.NETWORK_NONE, IMAGE, '/bin/true'])
+        for flag in (box.IMAGE_BUILD_NETWORK, '--network=pasta', '--network=pasta:--map-gw', '--network=pasta:--map-guest-addr,none,--map-gw', '--network=pasta:-T,auto',
+                     '--network=pasta:--map-guest-addr,169.254.1.2', '--network=pasta:--map-guest-addr,none,--outbound-if4,eth0,--outbound-if6,eth0',
+                     '--network=host', '--network=slirp4netns', '--network=bridge'):
             with self.assertRaises(box.PodmanRefused, msg=flag):
                 box.host_command([box.PODMAN, 'run', '--rm', '--pull=never', '--cap-drop=all', flag, IMAGE, '/bin/true'])
-        self.assertEqual(box.NETWORK_PASTA, '--network=' + box.NETWORK_RUN[1])
-        self.assertEqual(box.NETWORK_NONE, '--network=' + box.NETWORK_RUN[0])
+        self.assertEqual(box.NETWORK_NONE, '--network=none')
+        self.assertFalse(hasattr(box, 'pasta_network'), 'no builder of a pasta network is left')
 
 
 class TheDriversConfigurationIsInTheScratchTheRegistryNames(BoundedTestCase):
@@ -1033,7 +943,6 @@ class ProductionBuildTakesLayersFalseOnceAndNothingBroader(BoundedTestCase):
         for at in (1, 2, 3, 4, 5, 6, 12):
             with self.subTest(at=at):
                 box.check_build_args(self.with_layers('--layers=false', at=at))
-        box.check_build_args([w.replace('--network=none', '--network=pasta:--map-guest-addr,none') for w in self.with_layers('--layers=false')])
 
     def test_every_other_spelling_and_a_repeat_are_refused(self):
         for words in (['--layers'], ['--layers=true'], ['--layers='], ['--layers=False'], ['--layers=0'], ['--layers=no'], ['--layers', 'false'],
