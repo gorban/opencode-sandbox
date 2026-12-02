@@ -69,21 +69,28 @@ reservation explicitly in this index.
     `decisions:local-rules-v1` + final-payload `OverlapCanaryScanner`, coalesced throttler + audit
     fairness, `ObserveOnlySupervisor` runtime + `restart.py` supervision reconciliation, and
     `builtin/firstmate-supervisor.toml`.
-  - [*] **Wave 2B (production `oc_controller.py` supervision lease wiring, Tier-A Approval Inbox
-    display binding & supervision runtime hardening):** extend `oc_controller.py`
-    `workflow_run_lease` and `workflow_resume_batch` covered bodies to admit
-    `semantics_version = "wave2-supervision-v1"` with full supervision digest/parameter/display
-    pinning (100% line & branch coverage in `tests/test_controller_core.py`), wire all three
-    `ControllerWorkflowLeasePort` admission entry points + reconciliation + batched Tier-A resume
-    in `oc_workflow/controller_adapter.py` / `ports.py` / `restart.py`, wire Tier-A display
-    verification for System-1 parameters ([prd_n2](prd_n2.md#wave-2-gate-1-follow-ups)), and land
-    supervision runtime hardening (`oc_workflow/supervision_schema.py`,
-    `oc_workflow/supervisor.py`, `oc_workflow/supervision_policy.py`) — **PRD N workflows &
-    supervision** (Gate 1 design in
-    [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md)). Untouched seams:
-    `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`, and
-    `oc_orchestrator/` remain untouched; live HTTP broker transport waits for `oc_broker_http.py`
-    promotion under `prd_l`/`prd_m1`.
+  - [x] **Wave 2B (production `oc_controller.py` supervision lease wiring, Tier-A display binding
+    & supervision runtime hardening):** merged on `main` in PR `#263` (`44c60666`, Gate 1 design in
+    [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md)). Shipped 26-key
+    supervision `workflow_run_lease` and 18-key `workflow_resume_batch` covered bodies in
+    `oc_controller.py`, full `ControllerWorkflowLeasePort` supervision admission/reconcile/resume
+    wiring, anti-forgery host-first `display_summary` binding, 1-token-per-byte worst-case spend
+    reserves + overage audit, `budget_exhausted` vs. `ledger_unavailable` lifecycle,
+    `ObserveOnlySupervisor.for_production(...)`, and out-of-scope / headroom / upsert hardening.
+  - [*] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
+    `parallel_lanes`, coupled stage/subagent route pools & workflow queue with concurrency limits
+    and blocker annotations):** extend `oc_workflow/` and `oc_controller.py` for
+    `semantics_version = "wave2-statechart-v1"` (22-key covered run-lease body + 18-key resume
+    entry), typed stage input/output contracts with default-deny provenance bindings and
+    `workflow_stage_contract_changed` delta trigger, host-generated tables + Mermaid diagram
+    (`oc_workflow/diagram.py`), read-only `scout_lane`, bounded `parallel_lanes`, coupled
+    per-stage/subagent `(route_id, reasoning_effort)` pools (`orchestrator_pick_from_pool`),
+    `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with workstation/remote
+    concurrency caps and fail-closed blocker annotations (`oc_workflow/queue.py`) — **PRD N
+    workflows & supervision** (Gate 1 design in
+    [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Untouched seams:
+    `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`,
+    `oc_orchestrator/`, and `apps/dashboard/` remain untouched.
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.

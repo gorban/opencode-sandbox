@@ -417,16 +417,15 @@ graph. These ideas carry over without its Python node functions or its graph run
 - [ ] Generate the workflow diagram on the host from the compiled plan. An agent never supplies
       diagram markup. Labels taken from authored fields stay inert, provenance-labelled text
       ([prd_n3](prd_n3.md#4-workflow-views-and-change-review)).
-- [ ] (decision needed) **Authoring surface.** Time estimates are rough.
-  - **Keep TOML as the one stored form, and generate the tables and diagram as a view
-    (recommended).** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
+- [x] **Authoring surface — Decided by the operator on 2026-12-01: Option A (TOML as the single stored form).**
+  - **Option A (Chosen): Keep TOML as the one stored form, and generate the tables and diagram as a view.** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
     store, journal and approval path. The readable form is always derived from what runs, so
     the two cannot disagree. Agents author TOML rather than tables. ~2–3 days for the generated
     view.
-  - **Markdown tables as the stored form, compiled to the same plan.** The format agents and
+  - **Option B (Not chosen): Markdown tables as the stored form, compiled to the same plan.** The format agents and
     people read is the format that is stored. Needs a second parser with its own hostile-input
     review, and differs from the other config kinds. ~1–2 weeks, and a Gate 1 return.
-  - **Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
+  - **Option C (Not chosen): Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
     to one canonical form anyway. ~2 weeks, and a Gate 1 return.
 
 ### Where deterministic work runs
@@ -605,3 +604,35 @@ for the crew pipeline.
     - *Cons:* Weakens restart-invalidates-grants unless bounded by short TTL and immutable plan
       digest verification on boot.
     - *Effort:* ~1 day (requires signed durable lease verification & extra Gate 1 review).
+
+### Wave 2C open items
+
+Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)
+(`semantics_version = "wave2-statechart-v1"`):
+
+- [ ] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/schema.py`,
+      `plan.py`, `engine.py`):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
+      `ref_id`), non-upgradeable provenance tags (`host_verified`, `worker_derived`,
+      `authored_inert`), default-deny recipient matrix, `stage_contracts_digest`, and
+      `workflow_stage_contract_changed` / `workflow_route_pool_changed` security delta triggers.
+- [ ] **Host-generated workflow tables & anti-injection Mermaid diagram (`oc_workflow/diagram.py`):**
+      pure `render_workflow_view(plan)` from compiled TOML plan with `[authored_inert]` labels
+      and strict escaping against Mermaid/HTML/bidi injection.
+- [ ] **Read-only `scout_lane`, bounded `parallel_lanes`, coupled stage/subagent route pools &
+      `builtin/prd-delivery-pipeline-v2` (`oc_workflow/schema.py`, `plan.py`, `engine.py`,
+      `builtin_pipeline.py`):** `scout_lane` (`allow_workspace_write = false`), `parallel_lanes`
+      (`2..4` branches, `all_succeeded` / `fail_fast`, aggregate cap enforcement), coupled
+      `(route_id, reasoning_effort, max_reasoning_effort)` pools with
+      `orchestrator_pick_from_pool` + host effort clamping + `QuotaLedger` checks, and full v2
+      delivery pipeline asset.
+- [ ] **Workflow queue, per-worker concurrency limits & fail-closed blocker annotations
+      (`oc_workflow/store.py`, `queue.py`):** additive STRICT tables (`workflow_run_queue`,
+      `workflow_worker_concurrency_limits`, `workflow_worker_reservations`), workstation/remote
+      active run & lane ceilings, structured `WorkflowBlocker` (with future Jira/GitHub/Linear
+      `external_system`/`external_key` placeholders) enforcing `can_approve_and_start = False` and
+      `WORKFLOW_QUEUE_ENTRY_BLOCKED`.
+- [ ] **`oc_controller.py` & `ControllerWorkflowLeasePort` `wave2-statechart-v1` wiring:**
+      `_WAVE2_STATECHART_ALLOWED_EFFECTS`, closed 22-key run-lease covered body, 18-key resume
+      entry, `stage_contracts_digest` + `route_pools_digest` display/admit parity, and 100%
+      statement + branch coverage across all `oc_workflow/` files and all new/modified lines in
+      `oc_controller.py`.
