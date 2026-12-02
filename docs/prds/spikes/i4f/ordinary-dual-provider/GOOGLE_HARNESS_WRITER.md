@@ -68,7 +68,7 @@ which parts exist only when the switch is on.
 - Estimate, on top of the shared baseline writers (the host service, monotonic store, policy API and
   retirement work that WRITER_GATE1 estimates separately, assumed built): about 8 to 11 weeks if
   feasible for the text-only qualification. That covers 1 to 2 weeks of measurement against a fake
-  upstream before any design commitment, the five per-slot principals, SELinux module and units, the keyring
+  upstream before any design commitment, the six per-slot principals, SELinux module and units, the keyring
   unit and mediator, `llm-egress`, the supervisor, the OpenCode plugin and the test areas in section 16.
   The tools step adds about 4 to 6 weeks (shim, mediated counts, per-round settlement, mid-turn cases).
   Decision (h)'s custom-agent capture adds 1 to 2 weeks outside both figures. All exclude review and
@@ -224,6 +224,7 @@ trust domain, with no secret.
 | Secret Service and its bus mediator | Workstation, separate mount namespace | Keyring principal (distinct) | The credential at rest |
 | In-namespace forwarder | Workstation, the holder's network namespace | Forwarder principal | No credential; carries TCP to `llm-egress` |
 | Log and scratch sink | Workstation, no network, no pod channel | Sink principal (distinct) | No credential; scans and discards the holder's log bytes, scans scratch read-only under a frozen holder cgroup, and reports counts, flags and schema verdicts |
+| ACP framing tap | Workstation, its own unprivileged unit | Tap principal (distinct from holder, parser, sink and controller) | Reads only holder ACP stdout, forwards exact bounded bytes to the parser, and reports authenticated typed frame counts and loss verdicts |
 | `llm-egress` proxy | Workstation | Egress service principal | Allowlist, counters, per-turn windows |
 | Launcher | Workstation | Operator | No Google credential; starts and retires the above |
 
@@ -553,13 +554,13 @@ service with SELinux enforcing, or the VM. The rootless placement of I4c is for 
 work, and it is not a fallback for this route. Concretely, on the Fedora target:
 
 - **Principals and slots.** A one-time root install creates a pool of N slots (default 4). Each slot has
-  five fixed system users, `oc-holder-<slot>` (the harness), `oc-keyring-<slot>` (Secret Service and bus
-  mediator), `oc-fwd-<slot>` (forwarder), `oc-sink-<slot>` (log and scratch sink) and `oc-parse-<slot>`
-  (frame parser, unprivileged), with their units and labels. The controller is the harness authority
+  six fixed system users, `oc-holder-<slot>` (the harness), `oc-keyring-<slot>` (Secret Service and bus
+  mediator), `oc-fwd-<slot>` (forwarder), `oc-sink-<slot>` (log and scratch sink), `oc-tap-<slot>`
+  (ACP framing tap) and `oc-parse-<slot>` (frame parser), with their units and labels. The controller is the harness authority
   service and serves every slot. An instance leases a slot, and the approval binds the slot to one Google
   account. Creating a new `-i NAME` needs no root. Exhausting the pool does. A fixed UID range, not
   `DynamicUser`, keeps file and socket ownership stable. SELinux domain types are proposed as
-  `oc_holder_t`, `oc_keyring_t`, `oc_fwd_t`, `oc_sink_t` and `oc_parse_t`, plus `oc_shim_t` for the
+  `oc_holder_t`, `oc_keyring_t`, `oc_fwd_t`, `oc_sink_t`, `oc_tap_t` and `oc_parse_t`, plus `oc_shim_t` for the
   switch-on shim, in a policy module that the deployment installs. The type names are not yet reviewed.
 - **Holder unit options.** `TemporaryFileSystem=/` with explicit `BindReadOnlyPaths=` and
   `BindPaths=` entries, `PrivateNetwork=yes`, `PrivateIPC=yes`, `PrivateUsers=yes` where the build
@@ -794,6 +795,23 @@ Timing and refusal rules follow from the build's behavior, and they matter more 
     and separately accounts for them. Within one holder generation the harness can still read back what
     it wrote to scratch earlier. That adds nothing to what it already holds, and the scan at each round or prompt
     boundary retires the holder on a hit before any reply is delivered.
+- **Independent ACP tap.** Before the holder starts, the separate `oc-tap-<slot>` unit receives the only
+  read end of the holder-to-host ACP stdout pipe and the only write end of a one-way pipe whose read end
+  belongs to `oc-parse-<slot>`. Unneeded ends are closed in every process. The tap has no log or scratch
+  descriptors or mounts, and no pod, network or keyring channel. Apart from the assigned one-way pipe
+  ends and typed report channels, SELinux and process-namespace controls deny tap, sink and parser
+  cross-process FD access, `/proc` inspection, ptrace and signals. The tap counts
+  bounded ACP frames from the actual pipe, copies every byte unchanged to the parser, and sends only
+  typed slot, generation, sequence, frame and byte counts and loss flags over its own authenticated
+  channel. The controller accepts tap records only from the pinned tap UID/domain and this channel;
+  sink records cannot stand in for them. The parser separately reports its received counts and policy
+  verdicts. At each round or turn settlement, the controller freezes the holder as for the scratch scan;
+  tap and parser stay runnable and drain their one-way pipes to a bounded, complete-frame watermark.
+  The controller requires matching tap/parser frame, byte, sequence and generation reports through that
+  watermark before delivering a reply or tool call. A short write, cap violation, partial frame at the
+  watermark, missing report, mismatch, timeout or tap retirement fails closed. EOF is required at actual
+  stream retirement, not at a normal round or turn boundary; unexpected EOF fails the active run. The
+  parser classifies methods and updates, and both its policy verdict and the tap's accounting must pass.
 - **Verifier and lineage source:** a helper in the keyring unit returns only two values: the item
   generation, a counter of writes to the selected item, and the account lineage. Lineage is a keyed digest,
   with a key only the keyring unit holds, of the one identity field in the stored item (recorded privately,
@@ -987,7 +1005,7 @@ Residuals and mitigations:
 | Write | The per-generation scratch tmpfs, the single small status file (3.1, 3.2), and the log sink, which it can write and cannot read | Everything else, including its own settings, hooks, plugins, rules, every credential-storage location other than the keyring, and the working directory |
 | Execute | Only the initial entry of the pinned `antigravity`. No exec after start in text-only mode. Switch on: one exec of the shim into its own domain. | Any shell, interpreter or workstation binary, and a second copy of the pinned binary |
 | Network | Loopback listener of the forwarder | Any other address, DNS, the pod, other holders, host services |
-| IPC | Its ACP stdio to `oc-parse-<slot>`, the shim pipe, the mediated bus socket. Only the shim, and not the holder, reaches the parser-owned shim channel socket | Any other bus, socket or shared memory |
+| IPC | Its ACP stdout through the independent `oc-tap-<slot>` unit to `oc-parse-<slot>`, its ACP stdin from the parser, the shim pipe, and the mediated bus socket. Only the shim, and not the holder, reaches the parser-owned shim channel socket | Any other bus, socket or shared memory |
 
 ### 3.5 Sandbox-influenced inputs
 
@@ -1087,12 +1105,14 @@ slot-to-account binding.
 - **Supervisor principals.** The supervisor is split into a parser and a controller.
   - The parser, `oc-parse-<slot>`, runs unprivileged in its own user and domain with no network and no
     credential. It owns the pod broker endpoint and the shim channel socket, receives the holder's
-    ACP stdio, parses all three hostile raw frame streams, runs the frame credential scan (it sees only
+    ACP stdout through the independent `oc-tap-<slot>` unit, parses all three hostile raw frame streams, runs the frame credential scan (it sees only
     decoys), and turns them into typed records.
   - The controller, the harness authority service, holds the privilege to kill the slot's units and to
     publish deny, and it owns the ledger, the reservations and the settlement. It accepts only typed
     records from the parser, and typed violation and verdict records from the keyring unit and the
-    sink, never raw frames. Its kill authority is limited to that slot's five units.
+    sink, and separately authenticated typed frame accounting from the tap, never raw frames. It joins
+    the tap and parser watermarks under the slot and generation before settlement and refuses loss or
+    disagreement. Its kill authority is limited to that slot's six units.
   The checks that decide a run (policy, accounting, settlement, counters) stay in the controller.
   The parser only reads and classifies untrusted bytes.
 
@@ -1416,7 +1436,7 @@ effect-based counts as the primary gates.
 
 | Baseline count | Count | Measured where | Fails the run when |
 |---|---|---|---|
-| ACP callbacks | H1 | Independent unprivileged framing tap on the holder pipe, separate from the parser and privileged controller, counting actual frames and not parsed methods | Any `fs/*`, `terminal/*`, unlisted method, unknown update kind or permission request that is not for a declared `opencode/*` tool (any permission request when the switch is off) |
+| ACP callbacks | H1 | The separate unprivileged tap counts actual holder ACP stdout frames and exact forwarded bytes; the parser classifies methods and reports its received count. The controller authenticates each principal separately and joins their bounded per-round or per-turn watermarks before settlement | Any loss, count or generation mismatch; any `fs/*`, `terminal/*`, unlisted method, unknown update kind or permission request that is not for a declared `opencode/*` tool (any permission request when the switch is off) |
 | Native tool attempts, including denied | H2 | ACP `tool_call` and update events, the harness log when it records denials, and the build-level measurement below | Any tool event whose tool is not a declared `opencode/*` tool (any tool event when the switch is off) |
 | Native executions | H3 | Confinement audit scoped to the holder cgroup (every exec after start, and open, write and connect outside the allowlist), independent of ACP | Any exec after start in text-only mode, including the pinned binary; with the switch on, any exec other than exactly one exec of the shim per MCP session; any write outside the non-secret profile state; any connect except the forwarder loopback. A blocked direct connect to a destination in the approved expected-blocked set is counted as E and is not a failure of this count |
 | Upstream tool declarations or invocations | H4 | Offline, against a fake upstream, for the exact binary digest, settings hash and MCP set. Live, only indirectly | The measured declaration set differs from the approved set, or any input to that measurement changed since it was taken |
@@ -2035,8 +2055,14 @@ security tests and parallel tests for placement changes.
     domain cannot use the scratch, the log sink, the mediator socket or the proxy port. The transition
     is a secure exec without `noatsecure`; the shim ignores hostile environment values, refuses extra
     arguments, and the holder cannot ptrace, signal or inspect it through `/proc`. Raw pod broker,
-    holder ACP and shim MCP frames reach only the parser; the controller rejects raw frames and
-    accepts only authenticated typed parser, keyring and sink records. A
+    holder ACP and shim MCP frames reach only the parser, with holder ACP stdout first copied byte for
+    byte by the separate `oc-tap-<slot>` unit. The tap's typed counts arrive through its own
+    authenticated channel and reconcile with the parser's report at each bounded round/turn watermark;
+    short writes, partial frames, missing reports, or any loss or mismatch fail before settlement.
+    Normal round/turn settlement does not wait for EOF; retirement requires it, and unexpected EOF
+    fails. A forged tap report from the sink or parser, or attempted cross-process FD, `/proc`, ptrace
+    or signal access is refused. The controller rejects raw frames and accepts only authenticated typed
+    parser, keyring, sink and tap records. A
     changed pin, allowlist, ceiling, cap or slot binding in operator-writable files has no effect, and
     only the attended installation changes them. A pod, orchestrator or worker cannot lease, enroll or
     disconnect.
