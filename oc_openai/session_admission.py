@@ -654,6 +654,10 @@ def _run_admission_session(channel, terminal, *, prepare_route=None, ordinary_ow
     channel.watch_owner()
     if ordinary_owner is not None:
         return _run_ordinary_admission(intent, ordinary_owner, channel, terminal, deadline)
+    return _run_legacy_admission(intent, channel, terminal, deadline, prepare_route)
+
+
+def _run_legacy_admission(intent, channel, terminal, deadline, prepare_route):
     sandbox = Path(intent["sandbox"]).resolve()
     expected = _expected_workspace(intent, sandbox)
     admission_terminal = AdmissionTerminal(terminal, channel, deadline)
