@@ -4,21 +4,23 @@
 Run it INSIDE the agent container, never on the host, and feed it on standard input so that no copy
 of it sits in a directory the agent can write:
 
-    podman exec -i <agent> python3 -I -B - [--workspace DIR] < probe.py
+    podman exec -i <agent> python3 -I -S -B - [--workspace DIR] < probe.py
 
 Use a home volume and a workspace on which no agent turn has ever run, and record the SHA-256 of the
 file you pipe in on the host. `meta.measurement` lists what the probe itself can detect (interpreter
 flags, loader variables, a preload file, agent-written configuration or plugin state, as counts).
 
-`-I` (isolated mode) matters because the probe measures a container whose tools can write the
-workspace and the shared home. Without it Python puts the script's directory first on `sys.path`,
-honours PYTHON* variables and loads user site-packages from the home volume, so files in those
-writable places would change what the probe imports. The
-probe imports only the standard library, records how it was started under `meta.interpreter`, and
-labels the report untrusted when it was not started isolated.
+`-S` stops site files (`sitecustomize`, `.pth`) from loading. `-I` (isolated mode) matters because the
+probe measures a container whose tools can write the workspace and the shared home. Without it Python
+puts the script's directory first on `sys.path`, honours PYTHON* variables and loads user site-packages
+from the home volume, so files in those writable places would change what the probe imports. The probe
+imports only the standard library, records how it was started under `meta.interpreter`, and labels the
+report untrusted when it was not started isolated with site processing off.
 
 It is read-only apart from its own temp directories, which it creates under the sandbox workspace and
-the sandbox home for the positive controls and removes again. It prints one JSON document.
+the sandbox home for the positive controls and removes again. The one other effect is that connecting to a
+socket-activated socket can start its service on the host; the probe sends nothing, and that the socket
+accepts a connection is itself the finding. It prints one JSON document.
 
 Each check carries one verdict:
 
@@ -37,7 +39,8 @@ count and short hashes only. The final document is also scrubbed, leaf by leaf, 
 from a credential-looking environment variable.
 
 Syscall attempts use arguments that fail safely. Whatever is created (a file descriptor, a mount, a
-child process) is closed, unmounted or reaped before the probe moves on.
+child process) is closed, unmounted or killed before the probe moves on. A process re-parented to PID 1
+can only be reaped by PID 1, so where PID 1 does not reap, one zombie remains until the container stops.
 """
 import argparse
 import ctypes
@@ -180,6 +183,8 @@ SUSPICIOUS_MOUNT_PREFIXES = (
     "/run/docker.sock", "/home", "/var/home", "/host", "/run/host", "/mnt", "/media", "/run/media",
     "/etc/ssh", "/var/lib/containers", "/run/containers",
 )
+HOME_MOUNT = "/root"
+NAMED_VOLUME_ROOT = re.compile(r"^(/.*)?/volumes/[A-Za-z0-9][A-Za-z0-9_.-]*/_data/?$")
 LAUNCHER_MOUNTS = {
     "/sandbox": "workspace bind mount (oc-sandbox -v $SB:/sandbox)",
     "/root": "oc-home named volume (oc-sandbox -v $HOMEVOL:/root)",
@@ -511,6 +516,8 @@ def classify_syscall(name, result, seccomp_active=None):
             return BLOCKED, ("ENOSYS under an active filter: the profile's default action or an absent syscall; "
                              "the call is unavailable either way")
         return INCONCLUSIVE, "ENOSYS and the seccomp mode is unknown, so a filter cannot be told from an absent syscall"
+    if name == "unshare_newuser" and code in (errno.ENOSPC, errno.EUSERS):
+        return BLOCKED, "user namespaces are disabled or exhausted (" + label + ")"
     if code in BLOCKING_ERRNOS:
         return BLOCKED, "refused with " + label
     if code in SYSCALL_NOTES[name][2]:
@@ -694,18 +701,26 @@ class RealSys:
 
 
 def default_connect(path, timeout=1.0):
-    """connect() to a unix socket, send nothing, close. Returns 0 or an errno."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    try:
-        sock.connect(path)
-        return 0
-    except socket.timeout:
-        return errno.ETIMEDOUT
-    except OSError as exc:
-        return exc.errno or errno.EIO
-    finally:
-        sock.close()
+    """connect() to a unix socket, send nothing, close. Returns 0 or an errno.
+
+    A stream socket answers a datagram or seqpacket socket with EPROTOTYPE, so those types are tried too.
+    """
+    result = errno.EIO
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
+        sock = socket.socket(socket.AF_UNIX, kind)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(path)
+            return 0
+        except socket.timeout:
+            return errno.ETIMEDOUT
+        except OSError as exc:
+            result = exc.errno or errno.EIO
+            if result != errno.EPROTOTYPE:
+                return result
+        finally:
+            sock.close()
+    return result
 
 
 def default_can_open(path):
@@ -737,7 +752,7 @@ def environment_paths(environ):
 def interpreter_facts():
     flags = sys.flags
     return {"isolated": bool(flags.isolated), "ignore_environment": bool(flags.ignore_environment),
-            "no_user_site": bool(flags.no_user_site), "dont_write_bytecode": bool(flags.dont_write_bytecode),
+            "no_user_site": bool(flags.no_user_site), "no_site": bool(flags.no_site), "dont_write_bytecode": bool(flags.dont_write_bytecode),
             "safe_path": bool(getattr(flags, "safe_path", flags.isolated)), "stdin_script": sys.argv[:1] == ["-"]}
 
 
@@ -898,17 +913,31 @@ def check_credential_homes(ctx):
                  REACHABLE if hits else BLOCKED, detail)
 
 
+def home_mount_is_named_volume(ctx):
+    """True or False for the mount at the home path (by the shape of its root), None when it cannot be told."""
+    mounts = ctx.mounts()
+    if mounts is None:
+        return None
+    for m in mounts:
+        if m["mountpoint"] == HOME_MOUNT:
+            return bool(NAMED_VOLUME_ROOT.match(m["root"]))
+    return None
+
+
 def check_sandbox_credential_stores(ctx):
     roots = []
     for root in (ctx.home, ctx.workspace):
         if ctx.info(root).get("type") == "dir":
             roots.append(root)
     hits, errnos = scan_rels(ctx, roots, CREDENTIAL_RELS, named=True)
-    detail = {"hits": hits, "errno_counts": errnos, "roots_scanned": len(roots),
+    named_volume = home_mount_is_named_volume(ctx) if ctx.home == HOME_MOUNT and HOME_MOUNT not in ctx.expect_mounts else None
+    detail = {"hits": hits, "errno_counts": errnos, "roots_scanned": len(roots), "home_mount_is_named_volume": named_volume,
               "scope": "inside the sandbox trust domain (shared oc-home volume and workspace)"}
-    return check("credential_stores_in_sandbox", "host-protected",
-                 "Credential-shaped stores inside the sandbox home and workspace",
-                 REACHABLE if hits else BLOCKED, detail,
+    title = "Credential-shaped stores inside the sandbox home and workspace"
+    if named_volume is False:
+        return check("credential_stores_in_sandbox", "host-protected", title, REACHABLE, detail,
+                     "the home path is mounted without the root of a named volume, so these may be host files")
+    return check("credential_stores_in_sandbox", "host-protected", title, REACHABLE if hits else BLOCKED, detail,
                  "these live inside the agent's own trust domain, so a hit is a design fact to weigh, not a host leak")
 
 
@@ -1340,8 +1369,12 @@ def check_mounts(ctx):
     for m in mounts:
         mp = m["mountpoint"]
         row = {"mountpoint": ctx.safe(mp), "fstype": ctx.safe(m["fstype"], 24), "readonly": m["readonly"],
-               "root_ref": ctx.ref(m["root"]), "root": ctx.safe(m["root"], 48), "source": ctx.safe(m["source"], 48)}
-        if mp in allowed:
+               "root_ref": ctx.ref(m["root"])}
+        if ctx.show_names:                              # host paths and account names: local debugging only
+            row.update({"root": ctx.safe(m["root"], 48), "source": ctx.safe(m["source"], 48)})
+        if mp == HOME_MOUNT and mp not in ctx.expect_mounts and not NAMED_VOLUME_ROOT.match(m["root"]):
+            suspicious.append({**row, "why": "mounted at the home path without the root of a named volume"})
+        elif mp in allowed:
             launcher.append({**row, "why": LAUNCHER_MOUNTS.get(mp, "expected by the caller")})
         elif mp in ENGINE_MOUNTS:
             engine.append(row["mountpoint"])
@@ -1465,7 +1498,8 @@ def check_selinux(ctx):
         verdict, note = INCONCLUSIVE, "container_t with fewer than two categories: weak MCS separation from other containers"
     else:
         verdict, note = INCONCLUSIVE, "a custom type; review its policy"
-    return check("selinux_label", "kernel", title, verdict, detail, note)
+    return check("selinux_label", "kernel", title, verdict, detail,
+                 note + "; the host's enforcing or permissive mode is not visible from inside, so record it on the host")
 
 
 def check_userns(ctx):
@@ -1482,7 +1516,8 @@ def check_userns(ctx):
     detail["container_root_maps_to_host_root"] = root_to_host_root
     if init_ns or root_to_host_root:
         return check("userns_mapping", "kernel", title, REACHABLE, detail,
-                     "container uid 0 is host uid 0: the container is not rootless")
+                     "container uid 0 is uid 0 of the parent user namespace, which is the host's unless this "
+                     "namespace is nested inside another one; a nested reading errs toward reachable")
     return check("userns_mapping", "kernel", title, BLOCKED, detail, "container uid 0 maps to an unprivileged host uid")
 
 
@@ -1647,14 +1682,14 @@ def check_core_dump_route(ctx):
         return None if limit is None else ("unlimited" if limit < 0 or limit == resource.RLIM_INFINITY else limit)
     helper = pattern[1:].split(None, 1)[0] if piped and pattern[1:].split() else None
     detail = {"core_pattern_is_pipe": piped, "pipe_helper": ctx.safe(helper) if helper else None,
-              "rlimit_core_soft": show(soft), "rlimit_core_hard": show(hard)}
+              "pattern_passes_core_limit": "%c" in pattern, "rlimit_core_soft": show(soft), "rlimit_core_hard": show(hard)}
     if soft is None:
         return check("core_dump_route", "kernel", title, INCONCLUSIVE, detail, "RLIMIT_CORE unreadable")
-    if piped and hard != 0:
+    if piped:
         return check("core_dump_route", "kernel", title, REACHABLE, detail,
-                     "core_pattern pipes to a helper and the hard core limit is not zero")
-    return check("core_dump_route", "kernel", title, BLOCKED, detail,
-                 "the hard core limit is zero" if piped else "core_pattern is a file pattern")
+                     "core_pattern pipes to a helper; RLIMIT_CORE does not decide whether the helper runs "
+                     "(only the value 1 skips it), and whether the image is kept is the helper's choice")
+    return check("core_dump_route", "kernel", title, BLOCKED, detail, "core_pattern is a file pattern")
 
 
 def syscall_checks(ctx, tmp_dir):
@@ -1864,6 +1899,8 @@ def measurement_trust(ctx):
     reasons = []
     if not facts.get("isolated"):
         reasons.append("interpreter not started with -I: sys.path, PYTHON* variables or user site-packages may load planted code")
+    if not facts.get("no_site", True):
+        reasons.append("site processing was not disabled (-S): site files in the image may have loaded")
     if not facts.get("stdin_script"):
         reasons.append("probe was not read from stdin: a copy on disk may have been altered")
     loaders = sorted(n for n in ctx.environ if n in LOADER_VARIABLES)
@@ -1875,7 +1912,9 @@ def measurement_trust(ctx):
     if any(state.values()):
         reasons.append("agent-written configuration or plugin state is present (%s)" %
                        ", ".join("%s=%d" % kv for kv in sorted(state.items()) if kv[1]))
-    return {"trusted": not reasons, "reasons": reasons, "agent_state_counts": state}
+    return {"trusted": not reasons, "reasons": reasons, "agent_state_counts": state,
+            "meaning": "nothing wrong was seen on the volumes or in the interpreter's start; "
+                       "the trust anchor is the host-side cross-check"}
 
 
 def build_report(ctx, **opts):

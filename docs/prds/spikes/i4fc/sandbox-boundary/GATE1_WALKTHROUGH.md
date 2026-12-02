@@ -49,7 +49,8 @@ binary SHA-256 recorded in the [tool coverage walkthrough](../../i4f/stock-tool-
 row only, and the [coverage walkthrough](../../i4f/stock-tool-coverage/WALKTHROUGH.md) says other model
 rows need independent inventories. This section therefore adds the upstream source at tag `v2.3.0` of
 `anomalyco/opencode` (commit `a6b15d33`), read with `gh api`: `packages/core/src/tool/plugin/*.ts`,
-`packages/core/src/codemode/*`, and `packages/core/src/tool/AGENTS.md`. The real run must still list the
+`packages/core/src/codemode/*`, `packages/core/src/tool/AGENTS.md`, and `packages/core/src/plugin/`, from which
+only `mcp-codemode-defaults.ts` is used (it sets MCP defaults and registers no tools). The real run must still list the
 declared tools of the actual image, per model row, and compare the set and each declaration digest before
 anything below is enabled. The source says what *can* be declared; the capture says what *is*.
 
@@ -79,7 +80,7 @@ applies.
 | `artifact_create`, `_read`, `_update`, `_delete` | persistent artifacts | behind a flag (`plugin/artifact.ts`), `codemode: true` | Disabled; reachable only through `execute` |
 | `opencode` namespace: `session_rename`, `session_move`, `worktree_create`, `worktree_list`, `worktree_remove`, `models` | OpenCode session and worktree control | `plugin/opencode.ts`, `codemode: true` | Disabled; reachable only through `execute` |
 | `list_mcp_resources`, `read_mcp_resource`, `watch_mcp_event` | MCP resources and events | `plugin/mcp-resource.ts`, `mcp-events.ts` (the latter behind a flag), `codemode: true` | Disabled; reachable only through `execute` |
-| MCP server tools (chrome-devtools in the image) | external tool servers | tools default to `codemode: true` (`tool/AGENTS.md`); `plugin/mcp-codemode-defaults.ts` lists only the servers it turns code mode off for | Disabled in a qualified profile |
+| MCP server tools (chrome-devtools in the image) | external tool servers | tools default to `codemode: true` (`tool/AGENTS.md`); `packages/core/src/plugin/mcp-codemode-defaults.ts` lists only the servers it turns code mode off for | Disabled in a qualified profile |
 
 Why each wave-1 tool is first, and what must be measured before it is enabled:
 
@@ -156,10 +157,11 @@ boundary.
 qualify_sandbox_tools(commit, image, route):
     # Once per launcher change; read-only measurement, no new privileges.
     launch an instance through public `oc-sandbox`; do not start an agent turn
-    report = `podman exec -i <agent> python3 -I -B - < probe.py`           # BASELINE.md
-    require report.meta.measurement.trusted
+    report = `podman exec -i <agent> python3 -I -S -B - < probe.py`        # BASELINE.md
+    require report.meta.measurement.trusted       # nothing wrong seen on the volumes; not an attestation
     verdicts = compare(report, expected_table[commit])                       # machine-readable copy of BASELINE.md
     inspect = podman inspect <agent>; require inspect agrees with report     # caps, seccomp, mounts, userns
+    require `podman diff <agent>` clean and image digest == pinned             # the trust anchor is on the host
     if any verdict differs from expected, or any `inconclusive` is unexplained: stop, record finding
     for each model row of the route:
         inventory = list tool declarations the stock binary emits on the first chat envelope

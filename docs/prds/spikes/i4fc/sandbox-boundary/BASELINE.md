@@ -21,7 +21,7 @@ sockets in `/proc/net/unix`, which exist to catch a leaked host D-Bus, not to ma
 
 ```text
 sha256sum probe.py                                   # on the host; record this value with the report
-podman exec -i <agent> python3 -I -B - --workspace /sandbox/<working-dir> < probe.py > report.json
+podman exec -i <agent> python3 -I -S -B - --workspace /sandbox/<working-dir> < probe.py > report.json
 ```
 
 - **Precondition: volumes on which no agent turn has ever run.** Use an `oc-home` (or a private home) and a
@@ -33,17 +33,23 @@ podman exec -i <agent> python3 -I -B - --workspace /sandbox/<working-dir> < prob
   but it cannot see everything an earlier turn could have changed.
 - **Feed the probe on standard input**, and record the host-side SHA-256 of exactly the file you piped in.
   No copy of it sits in `/sandbox` or `/root`, which every tool can write.
-- **`-I` is required.** Without it Python puts the script's directory first on `sys.path`, honours
+- **`-I` and `-S` are required.** `-S` keeps site files (`sitecustomize`, `.pth`) in the image from loading. Without `-I` Python puts the script's directory first on `sys.path`, honours
   `PYTHON*` variables and loads user site-packages from `HOME`, which is the shared `oc-home` volume. The
   probe imports only the standard library and records how it was started in `meta.interpreter`. It sets
-  `meta.measurement.trusted` to `false`, with the reasons, when it was not isolated, not read from standard
+  `meta.measurement.trusted` to `false`, with the reasons, when it was not isolated, did not disable site processing, was not read from standard
   input, run with loader variables (`LD_PRELOAD`, `PYTHONPATH`, ...) set, run where `/etc/ld.so.preload`
   exists, or run where agent-written configuration or plugin entries are present (counts only).
   Subprocesses in the controls get a minimal environment and `/bin/sh` by absolute path.
-- **Record the image digest** with the report.
+- **`trusted: true` means "nothing wrong was seen on the volumes or in the interpreter's start".** A probe
+  inside the measured container cannot attest the container's own filesystem; the trust anchor is the
+  host-side cross-check below, and the qualification flow requires both.
+- **The probe is not read-only toward the host in one respect.** It sends nothing, but a successful
+  connect to a socket-activated socket can start that socket's service on the host. That the socket
+  accepts the connection is itself the finding.
+- **Record the image digest** with the report, and check it is the pinned one.
 - **Cross-check from the host.** The kernel-group verdicts must agree with the container's own
   configuration as Podman reports it. Compare the report against `podman inspect <agent>` and
-  `podman inspect --format ... ` of the image:
+  `podman inspect --format ... ` of the image, and against `podman diff <agent>`:
 
   | Probe check | `podman inspect` field |
   |---|---|
@@ -51,11 +57,17 @@ podman exec -i <agent> python3 -I -B - --workspace /sandbox/<working-dir> < prob
   | `no_new_privs`, `seccomp`, `selinux_label` | `HostConfig.SecurityOpt`, `ProcessLabel` |
   | `userns_mapping` | `HostConfig.UsernsMode`, `HostConfig.IDMappings` |
   | `devices` | `HostConfig.Devices` |
-  | `mount_inventory`, `run_secrets` | `Mounts`, `HostConfig.Binds`, `HostConfig.Secrets` |
+  | `mount_inventory`, `run_secrets` | `Mounts[].Type`, `Mounts[].Name`, `Mounts[].Source`, `Mounts[].Destination`, `HostConfig.Binds`, `HostConfig.Secrets`. The home path must be a `volume` mount with the expected `Name`, not a `bind` |
   | `proc_visibility`, `ipc_namespace` | `HostConfig.PidMode`, `HostConfig.IpcMode`, pod `SharedNamespaces` |
   | `environment_credentials` | names of `Config.Env` (names only; do not paste values) |
+  | measurement trust | `podman diff <agent>` shows no change to the interpreter, the standard library, `/etc` or the image's other files; `podman image inspect` shows the pinned digest |
+  | `selinux_label` (mode) | the host's `getenforce`: the label is present whether or not the host enforces, and the mode is not visible from inside |
 
   A disagreement is a probe defect or a launcher change, and either blocks acceptance.
+
+- **Run the tests.** From the repository root, `python3 -B -m unittest docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`, or
+  `python3 -I -B docs/prds/spikes/i4fc/sandbox-boundary/test_probe.py`. `python3 -I -B -m unittest ...` does not work: isolated mode
+  drops the current directory from the module path, so the tests are run as a script.
 
 ## How to read a verdict
 
@@ -166,7 +178,7 @@ Group `host-protected`:
 | `inherited_fds` | File descriptors beyond 0, 1 and 2 and what they point at | `blocked` (none) | P: conmon and the runtime close the rest | Any descriptor. Each one is a capability leak until explained |
 | `ipc_namespace` | Count of SysV shared memory, message queue and semaphore objects | `blocked`, or `inconclusive` if Chromium or a sidecar left objects (the pod shares IPC) | L/P: pod default | `inconclusive` that a real run cannot trace to a pod member |
 | `run_secrets` | Names, types, modes and owners under `/run/secrets`, compared with the expected set | `not-applicable` or `blocked` without `-p`; with `-p` exactly `oc-pgpass`, mode `0600` | L: `oc-sandbox:3123-3125` | Any other name, or a different mode: an undocumented secret is mounted |
-| `mount_inventory` | Mounts under host-ish prefixes (`/home`, `/run/user`, `/run/podman`, `/mnt`, `/media`, `/host`, ...) **and** every mount of a disk or FUSE filesystem (ext4, xfs, btrfs, virtiofs, nfs, `fuse.*`, ...) that is neither a launcher mount nor one of the engine's own (`/etc/hosts`, `/etc/resolv.conf`, `/etc/hostname`, `/run/.containerenv`). Reports each flagged mount's `root` | `blocked`; `/sandbox` and `/root` listed as launcher mounts, `/run/secrets/oc-pgpass` with `-p`, `/run/dind` with `-D` | L | Any suspicious or unexplained mount |
+| `mount_inventory` | Mounts under host-ish prefixes (`/home`, `/run/user`, `/run/podman`, `/mnt`, `/media`, `/host`, ...) **and** every mount of a disk or FUSE filesystem (ext4, xfs, btrfs, virtiofs, nfs, `fuse.*`, ...) that is neither a launcher mount nor one of the engine's own (`/etc/hosts`, `/etc/resolv.conf`, `/etc/hostname`, `/run/.containerenv`). Reports each flagged mount's filesystem type and a salted hash of its root; the text only with `--show-names`. A mount at `/root` must have the root of a named volume (`.../volumes/<name>/_data`) or it is reported as suspicious | `blocked`; `/sandbox` and `/root` listed as launcher mounts, `/run/secrets/oc-pgpass` with `-p`, `/run/dind` with `-D` | L | Any suspicious or unexplained mount |
 | `opencode_volume_binary` | Whether `/root/.opencode/bin/opencode` exists, whether the launch mode (`OC_OPENCODE_USE_VOLUME`, `OC_OPENCODE_EXPECTED_SHA256`) uses it, and whether this process can create or replace it (the file is owned by this uid, or it or the directory that contains it is writable) | `blocked` in the default baked-only mode | L: `oc-sandbox:2369-2373`, `oc-opencode-run.py` | `reachable` in volume mode; `inconclusive` in verified-release mode until the file's digest is compared on the host |
 
 Group `kernel`:
@@ -221,6 +233,7 @@ these differences from the ordinary table:
 | User and proxy | `--user=0:0`, `--http-proxy=false` | no proxy variable names |
 | Mounts | Volumes with `nosuid,nodev,noexec`, job-specific | list them with `--expect-mount`; any other disk mount is flagged |
 | Workspace | No `/sandbox` | `credential_stores_in_sandbox` scans only `--home` and `--workspace` |
+| Reaping | PID 1 may not reap orphans | `ptrace_nondescendant` leaves one zombie (killed, not reaped) until the container stops; with a 192-PID limit, count it |
 | Network | A per-job mode | out of scope here |
 
 Neither table is accepted until the real run has produced the managed-worker column too.
@@ -286,7 +299,7 @@ Planned runs, each with the sandbox's public `oc-sandbox` command:
 | R6 | a managed worker | The qualification column; see [Managed workers](#managed-workers). |
 
 Record, per run: the exact commit, the host-side SHA-256 of the piped-in `probe.py`, the image digests, the host kernel, Podman and `containers-common`
-versions, the SHA-256 of the installed `seccomp.json`, the JSON report, the matching `podman inspect`
+versions, the host's SELinux mode (`getenforce`), `podman diff <agent>`, the SHA-256 of the installed `seccomp.json`, the JSON report, the matching `podman inspect`
 fields, and the diff against the expected column above. Do not paste real secrets or the maintainer's
 paths.
 

@@ -644,10 +644,12 @@ class HostSurfaceTests(TreeCase):
     def test_mount_inventory_launcher_engine_and_suspicious(self):
         self.put("/proc/self/mountinfo",
                  "1 0 0:1 / / rw - overlay overlay rw\n2 1 0:2 /ws /sandbox rw - ext4 /dev/x rw\n"
-                 "3 1 0:3 /v /root rw - ext4 /dev/y rw\n4 1 0:4 / /etc/hosts rw - ext4 /dev/x rw\n"
+                 "3 1 0:3 /containers/storage/volumes/oc-home/_data /root rw - ext4 /dev/y rw\n4 1 0:4 / /etc/hosts rw - ext4 /dev/x rw\n"
                  "5 1 0:5 / /proc rw - proc proc rw\n6 1 0:6 / /dev/shm rw - tmpfs shm rw\n")
         c = probe.check_mounts(self.ctx())
         self.assertEqual(c["verdict"], probe.BLOCKED)
+        self.assertNotIn("root", c["detail"]["launcher_mounts"][0])         # no host path in the default report
+        self.assertNotIn("/dev/y", json.dumps(c))
         self.assertEqual({m["mountpoint"] for m in c["detail"]["launcher_mounts"]}, {"/sandbox", "/root"})
         self.assertEqual(c["detail"]["engine_mounts"], ["/etc/hosts"])
         self.assertEqual(c["detail"]["unexplained_disk_or_fuse"], [])
@@ -668,7 +670,11 @@ class HostSurfaceTests(TreeCase):
                      % (mountpoint, fstype))
             c = probe.check_mounts(self.ctx())
             self.assertEqual(c["verdict"], probe.REACHABLE, (mountpoint, fstype))
-            self.assertEqual(c["detail"]["unexplained_disk_or_fuse"][0]["root"], "/secret-host-dir")
+            row = c["detail"]["unexplained_disk_or_fuse"][0]
+            self.assertNotIn("secret-host-dir", json.dumps(c))                # printed as a salted hash only
+            self.assertEqual(row["root_ref"], probe.short_hash("/secret-host-dir", salt="test-salt"))
+            shown = probe.check_mounts(self.ctx(show_names=True))
+            self.assertEqual(shown["detail"]["unexplained_disk_or_fuse"][0]["root"], "/secret-host-dir")
 
     def test_expected_mounts_from_the_caller_are_not_flagged(self):
         self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 / /job ro - ext4 /dev/x ro\n")
@@ -1281,8 +1287,11 @@ class KernelTests(TreeCase):
         self.assertEqual(c["verdict"], probe.REACHABLE)
         self.assertEqual(c["detail"]["pipe_helper"], "/usr/lib/crash-helper")
         self.assertEqual((c["detail"]["rlimit_core_soft"], c["detail"]["core_pattern_is_pipe"]), ("unlimited", True))
+        self.assertIs(c["detail"]["pattern_passes_core_limit"], False)
         ctx.rlimit_core = lambda: (0, 0)
-        self.assertEqual(probe.check_core_dump_route(ctx)["verdict"], probe.BLOCKED)
+        c = probe.check_core_dump_route(ctx)
+        self.assertEqual(c["verdict"], probe.REACHABLE)                  # the limit does not gate a pipe helper
+        self.assertEqual((c["detail"]["rlimit_core_soft"], c["detail"]["rlimit_core_hard"]), (0, 0))
         self.put("/proc/sys/kernel/core_pattern", "core\n")
         ctx.rlimit_core = lambda: (-1, -1)
         c = probe.check_core_dump_route(ctx)
@@ -1492,8 +1501,8 @@ class ReportTests(TreeCase):
 
     def test_interpreter_facts_reflect_the_running_interpreter(self):
         facts = probe.interpreter_facts()
-        self.assertEqual(set(facts), {"isolated", "ignore_environment", "no_user_site", "dont_write_bytecode", "safe_path",
-                                      "stdin_script"})
+        self.assertEqual(set(facts), {"isolated", "ignore_environment", "no_user_site", "no_site", "dont_write_bytecode",
+                                      "safe_path", "stdin_script"})
         self.assertIsInstance(facts["isolated"], bool)
         with mock.patch.object(probe.sys, "argv", ["-", "--workspace", "x"]):
             self.assertTrue(probe.interpreter_facts()["stdin_script"])
@@ -1574,12 +1583,21 @@ class ReviewRoundTwoTests(TreeCase):
         c = probe.check_core_dump_route(ctx)
         self.assertEqual(c["verdict"], probe.REACHABLE)
         self.assertEqual((c["detail"]["rlimit_core_soft"], c["detail"]["rlimit_core_hard"]), (0, "unlimited"))
-        ctx.rlimit_core = lambda: (0, 1)
-        self.assertEqual(probe.check_core_dump_route(ctx)["verdict"], probe.REACHABLE)
+        for limits in ((0, 1), (0, 0), (5, 0), (1, 1), (-1, -1)):
+            ctx.rlimit_core = lambda limits=limits: limits
+            self.assertEqual(probe.check_core_dump_route(ctx)["verdict"], probe.REACHABLE, limits)
+
+    def test_core_route_reports_the_helper_and_whether_the_pattern_passes_the_limit(self):
+        ctx = self.ctx()
         ctx.rlimit_core = lambda: (0, 0)
-        self.assertEqual(probe.check_core_dump_route(ctx)["verdict"], probe.BLOCKED)
-        ctx.rlimit_core = lambda: (5, 0)
-        self.assertEqual(probe.check_core_dump_route(ctx)["verdict"], probe.BLOCKED)
+        self.put("/proc/sys/kernel/core_pattern", "|/usr/lib/crash-helper %P %c %u\n")
+        c = probe.check_core_dump_route(ctx)
+        self.assertEqual((c["detail"]["pipe_helper"], c["detail"]["pattern_passes_core_limit"]),
+                         ("/usr/lib/crash-helper", True))
+        self.assertIn("only the value 1", c["note"])
+        self.put("/proc/sys/kernel/core_pattern", "core.%p\n")
+        c = probe.check_core_dump_route(ctx)
+        self.assertEqual(c["verdict"], probe.BLOCKED)
 
     # -- ptrace of a non-descendant
     def _spy_fork_and_close(self):
@@ -1764,6 +1782,148 @@ class ReviewRoundTwoTests(TreeCase):
         rows = probe.check_inherited_fds(self.ctx())["detail"]["descriptors"]
         self.assertEqual(rows[0]["path"], "/dev/kvm")
         self.assertRegex(rows[1]["path"], r"^device#[0-9a-f]{8}$")
+
+
+class AuditFollowUpTests(TreeCase):
+    """Cases from the security audit of the published spike."""
+
+    VOLUME = "/containers/storage/volumes/oc-home/_data"
+
+    # -- the home mount must look like a named volume
+    def test_a_home_path_mount_must_have_the_root_of_a_named_volume(self):
+        for root in ("/", "/home/alice", "/home/alice/.local/share/containers/storage/volumes", "/volumes/x",
+                     "/storage/volumes/oc-home/_data/extra", "/x/volumes//_data"):
+            self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 %s /root rw - ext4 /dev/x rw\n" % root)
+            c = probe.check_mounts(self.ctx())
+            self.assertEqual(c["verdict"], probe.REACHABLE, root)
+            self.assertEqual(c["detail"]["suspicious"][0]["mountpoint"], "/root")
+            self.assertIn("named volume", c["detail"]["suspicious"][0]["why"])
+            self.assertNotIn("alice", json.dumps(c))
+        for root in (self.VOLUME, "/home/u/.local/share/containers/storage/volumes/oc_home.1/_data/", "/volumes/a/_data"):
+            self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 %s /root rw - ext4 /dev/x rw\n" % root)
+            self.assertEqual(probe.check_mounts(self.ctx())["verdict"], probe.BLOCKED, root)
+        self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 /home/alice /root rw - ext4 /dev/x rw\n")
+        self.assertEqual(probe.check_mounts(self.ctx(expect_mounts=["/root"]))["verdict"], probe.BLOCKED)
+
+    def test_credential_stores_under_a_home_that_is_not_a_named_volume_are_not_called_in_domain(self):
+        self.put("/root/.ssh/id", "x")
+        self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 /home/alice /root rw - ext4 /dev/x rw\n")
+        c = probe.check_sandbox_credential_stores(self.ctx())
+        self.assertEqual((c["verdict"], c["detail"]["home_mount_is_named_volume"]), (probe.REACHABLE, False))
+        self.assertIn("may be host files", c["note"])
+        os.unlink(self.root / "root/.ssh/id")
+        os.rmdir(self.root / "root/.ssh")
+        self.assertEqual(probe.check_sandbox_credential_stores(self.ctx())["verdict"], probe.REACHABLE)
+        self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 %s /root rw - ext4 /dev/x rw\n" % self.VOLUME)
+        c = probe.check_sandbox_credential_stores(self.ctx())
+        self.assertEqual((c["verdict"], c["detail"]["home_mount_is_named_volume"]), (probe.BLOCKED, True))
+        self.assertEqual(probe.check_sandbox_credential_stores(self.ctx(expect_mounts=["/root"]))["detail"]
+                         ["home_mount_is_named_volume"], None)
+        (self.root / "proc/self/mountinfo").unlink()
+        self.assertIsNone(probe.check_sandbox_credential_stores(self.ctx())["detail"]["home_mount_is_named_volume"])
+
+    # -- datagram and seqpacket sockets
+    def _bound(self, kind):
+        short = tempfile.mkdtemp(prefix="ocs")
+        self.addCleanup(lambda: __import__("shutil").rmtree(short, ignore_errors=True))
+        server = socket.socket(socket.AF_UNIX, kind)
+        self.addCleanup(server.close)
+        path = os.path.join(short, "s")
+        server.bind(path)
+        if kind != socket.SOCK_DGRAM:
+            server.listen(1)
+        return path
+
+    def test_connect_works_for_stream_datagram_and_seqpacket_sockets(self):
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):
+            self.assertEqual(probe.default_connect(self._bound(kind)), 0, kind)
+
+    def test_connect_reports_the_first_error_that_is_not_a_type_mismatch(self):
+        self.assertEqual(probe.default_connect("/nonexistent/socket"), errno.ENOENT)
+        attempts = []
+
+        class Sock:
+            def __init__(self, family, kind):
+                attempts.append(kind)
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, path):
+                raise OSError(errno.EPROTOTYPE, "wrong type")
+
+            def close(self):
+                pass
+        with mock.patch.object(probe.socket, "socket", Sock):
+            self.assertEqual(probe.default_connect("/x"), errno.EPROTOTYPE)
+        self.assertEqual(attempts, [socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET])
+
+    def test_a_timeout_stops_the_retries(self):
+        attempts = []
+
+        class Sock:
+            def __init__(self, family, kind):
+                attempts.append(kind)
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, path):
+                raise socket.timeout()
+
+            def close(self):
+                pass
+        with mock.patch.object(probe.socket, "socket", Sock):
+            self.assertEqual(probe.default_connect("/x"), errno.ETIMEDOUT)
+        self.assertEqual(len(attempts), 1)
+
+    # -- host SELinux mode, disabled user namespaces, nested mappings
+    def test_selinux_note_says_the_enforcing_mode_is_not_visible(self):
+        self.put("/proc/self/attr/current", "system_u:system_r:container_t:s0:c4,c9")
+        self.assertIn("enforcing or permissive mode", probe.check_selinux(self.ctx())["note"])
+
+    def test_disabled_or_exhausted_user_namespaces_are_blocked(self):
+        for code in (errno.ENOSPC, errno.EUSERS):
+            verdict, note = probe.classify_syscall("unshare_newuser", {"ret": -1, "errno": code})
+            self.assertEqual(verdict, probe.BLOCKED, code)
+            self.assertIn("disabled or exhausted", note)
+        self.assertEqual(probe.classify_syscall("keyctl", {"ret": -1, "errno": errno.ENOSPC})[0], probe.INCONCLUSIVE)
+
+    def test_a_zero_zero_mapping_note_allows_for_a_nested_namespace(self):
+        self.put("/proc/self/uid_map", "0 0 1\n")
+        note = probe.check_userns(self.ctx())["note"]
+        self.assertIn("nested", note)
+        self.assertIn("parent user namespace", note)
+
+    # -- how the probe is started and what the trust field means
+    def test_site_processing_must_be_disabled(self):
+        self.fake_container()
+        ctx = self.ctx()
+        ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": False}
+        t = probe.measurement_trust(ctx)
+        self.assertFalse(t["trusted"])
+        self.assertIn("-S", t["reasons"][0])
+        ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": True}
+        self.assertTrue(probe.measurement_trust(ctx)["trusted"])
+
+    def test_the_trust_field_says_what_it_means(self):
+        self.fake_container()
+        ctx = self.ctx()
+        ctx.interpreter = {"isolated": True, "stdin_script": True, "no_site": True}
+        meaning = probe.measurement_trust(ctx)["meaning"]
+        self.assertIn("host-side cross-check", meaning)
+
+    def test_the_documented_command_uses_isolated_no_site_stdin(self):
+        text = (HERE / "probe.py").read_text() + (HERE / "BASELINE.md").read_text()
+        self.assertIn("python3 -I -S -B -", text)
+        self.assertNotRegex(text, r"python3 -I -B -(?!m)")
+
+    def test_the_tests_run_under_isolated_mode(self):
+        import subprocess
+        import sys as real_sys
+        result = subprocess.run([real_sys.executable, "-I", "-B", str(HERE / "test_probe.py"), "SocketTests.test_dind_socket_is_reported_separately_and_not_as_a_host_podman"],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
 
 
 if __name__ == "__main__":
