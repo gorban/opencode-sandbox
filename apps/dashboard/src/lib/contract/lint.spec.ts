@@ -2294,7 +2294,11 @@ describe('round 7: the command-only classes, depth, the cursor and the limits', 
 });
 
 describe('B1: the live schema is held to the frozen baseline, keyword by keyword, and may only tighten', () => {
-  const at = (findings: readonly Finding[], check: string): string[] => hits(findings, 'B1', check).map((f) => f.where);
+  /** The positions of the findings of a check of B1, or of another rule when it is written `RULE.check`. */
+  const at = (findings: readonly Finding[], check: string): string[] => {
+    const [rule, name] = check.includes('.') ? (check.split('.') as [RuleId, string]) : (['B1', check] as [RuleId, string]);
+    return hits(findings, rule, name).map((f) => f.where);
+  };
   const sorted = (xs: readonly string[]): string[] => [...xs].sort(byCodeUnit);
   const baseCopy = (): Mut => structuredClone({ files: SCHEMA_BASELINE.files, index: SCHEMA_BASELINE.index, policy: SCHEMA_BASELINE.policy }) as Mut;
   const asBaseline = (s: Mut): SchemaSet => s as unknown as SchemaSet;
@@ -2638,6 +2642,10 @@ describe('B1: the live schema is held to the frozen baseline, keyword by keyword
     expect(at(lintWith((s) => { s.files[COMMON]!.$id = 'x'; }), 'keyword')).toEqual([`${COMMON}#`]);
     expect(at(lintWith((s) => { s.files[COMMON]!.extra = 1; }), 'keyword')).toEqual([`${COMMON}#`]);
     expect(at(lintWith((s) => { s.files[COMMON]!.title = 'a new title'; s.files[COMMON]!.$comment = 'a new comment'; }), 'keyword')).toEqual([]);
+    // the message of a required member lost says is for one and are for more
+    const dropped = (n: number) => (s: Mut): void => { def(s, COMMANDS, 'approval_decide_binding').required = def(s, COMMANDS, 'approval_decide_binding').required.slice(n); };
+    expect(hits(lintWith(dropped(1)), 'B1', 'required-lost')[0]!.message).toMatch(/ is required in the baseline/);
+    expect(hits(lintWith(dropped(2)), 'B1', 'required-lost')[0]!.message).toMatch(/ are required in the baseline/);
     // the same objects with their keys written in another order are the same
     const reorder = (o: Json): Json => Object.fromEntries(Object.entries(o).reverse());
     tightens((n) => Array.isArray(n['x-oc-covered-not-shown']) && n['x-oc-covered-not-shown'].length > 0, (n) => { n['x-oc-covered-not-shown'] = n['x-oc-covered-not-shown'].map(reorder); }, 'omissions with their keys reordered');
@@ -2648,8 +2656,16 @@ describe('B1: the live schema is held to the frozen baseline, keyword by keyword
     expect(at(lintWith((s) => { s.index.files[0].path = 'zz.schema.json'; }), 'index')).toEqual(['index.json#/files']);
     expect(at(lintWith((s) => { s.index.files[0].id = 'x'; }), 'index')).toEqual(['index.json#/files']);
     expect(at(lintWith((s) => { s.index.files.pop(); }), 'index')).toEqual(['index.json#/files']);
-    expect(at(lintWith((s) => { s.index.files.push(5); }), 'index')).toEqual(['index.json#/files']);
-    expect(at(lintWith((s) => { delete s.index.files[0].path; }), 'index')).toEqual(['index.json#/files']);
+    const files = (mutate: (s: Mut) => void): string[] => [...new Set(at(lintWith(mutate), 'index'))];
+    expect(files((s) => { s.index.files.push(5); })).toEqual(['index.json#/files']);
+    expect(files((s) => { delete s.index.files[0].path; })).toEqual(['index.json#/files']);
+    // each entry is exactly {path, id, sha256}, the digest 64 hex digits; whether it is the file's digest is write-schema-index's
+    expect(files((s) => { delete s.index.files[0].sha256; })).toEqual(['index.json#/files']);
+    expect(files((s) => { s.index.files[0].extra = 1; })).toEqual(['index.json#/files']);
+    expect(files((s) => { s.index.files.push(null); })).toEqual(['index.json#/files']);
+    expect(files((s) => { s.index.files.push('x'); })).toEqual(['index.json#/files']);
+    for (const bad of ['xyz', 'A'.repeat(64), '0'.repeat(63), '0'.repeat(65), 5, null]) expect(files((s) => { s.index.files[0].sha256 = bad; }), String(bad)).toEqual(['index.json#/files']);
+    expect(files((s) => { s.index.files[0].sha256 = 'f'.repeat(64); })).toEqual([]);
     for (const key of ['contract', 'minor', 'dialect', 'files', 'path_notation', 'annotations'])
       expect(at(lintWith((s) => { s.index[key] = key === 'files' ? [] : 'x'; }), 'index'), key).toEqual([`index.json#/${key}`]);
     expect(at(lintWith((s) => { s.index.zz = 1; }), 'index')).toEqual(['index.json#/zz']);
@@ -2747,7 +2763,121 @@ describe('B1: the live schema is held to the frozen baseline, keyword by keyword
     expect(parseSchemaFiles([...FILES.filter((f) => f.path !== 'unicode-policy.json'), { path: 'unicode-policy.json', bytes: bytes('{') }]).findings.map((f) => f.check)).toEqual(['parse.syntax']);
     expect(parseSchemaFiles(FILES).set!.policy).toEqual(REAL.policy);
     expect(parseSchemaFiles(FILES.filter((f) => f.path !== 'unicode-policy.json')).set!.policy).toBeUndefined();
+    // a file that is no schema, no index and no policy is none of this lint's, whatever it holds
+    const stray = parseSchemaFiles([...FILES, { path: 'DIGEST', bytes: bytes('0'.repeat(64)) }, { path: 'notes.txt', bytes: bytes('{') }]);
+    expect(stray.findings).toEqual([]);
+    expect(stray.set!.files).toEqual(REAL.files);
   }, 120_000);
+
+  it('14: a keyword that is only added is well formed and sits where it applies; every annotation is a value its registry entry allows', () => {
+    const lacks = (key: string, type: string) => (n: Json): boolean => n[key] === undefined && n.type === type;
+    // a length or an item count is a non-negative integer, on a string or a list; a maximum or a minimum is an integer on an integer
+    for (const bad of [-5, 'bogus', 1.5, null, true]) {
+      sweep(lacks('minLength', 'string'), (n) => { n.minLength = bad; }, 'keyword-malformed', `minLength ${String(bad)}`);
+      sweep(lacks('minItems', 'array'), (n) => { n.minItems = bad; }, 'keyword-malformed', `minItems ${String(bad)}`);
+      sweep(num('maxLength'), (n) => { n.maxLength = bad; }, 'keyword-malformed', `maxLength ${String(bad)} in place`);
+      sweep(num('maxItems'), (n) => { n.maxItems = bad; }, 'keyword-malformed', `maxItems ${String(bad)} in place`);
+    }
+    for (const bad of ['bogus', 1.5, null]) {
+      sweep(num('minimum'), (n) => { n.minimum = bad; }, 'keyword-malformed', `minimum ${String(bad)}`);
+      sweep(num('maximum'), (n) => { n.maximum = bad; }, 'keyword-malformed', `maximum ${String(bad)}`);
+    }
+    for (const bad of [-10, 0, 'bogus', 1.5]) sweep(lacks('x-oc-max-bytes', 'string'), (n) => { n['x-oc-max-bytes'] = bad; }, 'keyword-malformed', `x-oc-max-bytes ${String(bad)}`);
+    expect(at(lintWith((s) => { def(s, COMMON, 'HostId')['x-oc-max-bytes'] = -10; }), 'keyword-malformed')).toEqual([`${COMMON}#/$defs/HostId`]);
+    // at every position that lacks a bound, in any type of node, a malformed one is a finding; a well-formed one on a node it applies to is not
+    const lacking = (key: string) => (n: Json): boolean => n[key] === undefined;
+    for (const [key, type, bad, good] of [
+      ['maxLength', 'string', ['9', -1, 1.5, null, {}, [], false], 9], ['minLength', 'string', ['9', -1, 1.5, null, {}, [], false], 1],
+      ['maxItems', 'array', ['9', -1, 1.5, null, {}, [], false], 9], ['minItems', 'array', ['9', -1, 1.5, null, {}, [], false], 1],
+      ['maximum', 'integer', ['9', 1.5, null, {}, [], false], 9], ['minimum', 'integer', ['9', 1.5, null, {}, [], false], -9]
+    ] as const) {
+      for (const value of bad) sweep(lacking(key), (n) => { n[key] = value; }, 'keyword-malformed', `${key} ${JSON.stringify(value)} added anywhere`);
+      // the well-formed bound added at every position that applies: the baseline lacks it there and the schema holds it, as it does today
+      const lackingBase = baseCopy();
+      const stripped = allNodes(lackingBase).filter(({ node }) => node.type === type && node[key] !== undefined);
+      expect(stripped.length, `${key} is held somewhere`).toBeGreaterThan(0);
+      for (const { node } of stripped) delete node[key];
+      expect(hits(lintSet(REAL, { baseline: asBaseline(lackingBase) }).findings, 'B1'), `${key} added where it applies`).toEqual([]);
+      sweep((n) => n[key] === undefined && n.type !== type, (n) => { n[key] = good; }, 'keyword-misplaced', `${key} ${good} added where it does not apply`);
+    }
+    // a bound that is removed, or an enum that is, is no malformed one: it is the loosening, and only that
+    for (const key of ['maxLength', 'maxItems', 'maximum', 'x-oc-max-bytes', 'minLength', 'minItems', 'minimum', 'enum']) {
+      const removed = lintWith((s) => { for (const { node } of allNodes(s)) delete node[key]; });
+      expect(at(removed, 'keyword-malformed'), key).toEqual([]);
+      expect(at(removed, 'keyword-misplaced'), key).toEqual([]);
+    }
+    // each only on the type of node it bounds
+    sweep((n) => n.type === 'boolean', (n) => { n.minimum = 0; }, 'keyword-misplaced', 'minimum on a boolean');
+    sweep((n) => n.type === 'boolean', (n) => { n.maxItems = 5; }, 'keyword-misplaced', 'maxItems on a boolean');
+    sweep((n) => n.type === 'array' && n.minLength === undefined, (n) => { n.minLength = 1; }, 'keyword-misplaced', 'minLength on a list');
+    sweep((n) => n.type === 'integer' && n.minLength === undefined, (n) => { n.minLength = 1; }, 'keyword-misplaced', 'minLength on an integer');
+    sweep((n) => n.type === 'string' && n.minItems === undefined, (n) => { n.minItems = 1; }, 'keyword-misplaced', 'minItems on a string');
+    sweep((n) => n.type === 'integer' && n['x-oc-max-bytes'] === undefined, (n) => { n['x-oc-max-bytes'] = 5; }, 'keyword-misplaced', 'a byte cap on an integer');
+    sweep((n) => n.type === 'string' && n.maximum === undefined, (n) => { n.maximum = 5; }, 'keyword-misplaced', 'maximum on a string');
+    sweep((n) => typeof n.$ref === 'string', (n) => { n.minLength = 1; }, 'keyword-misplaced', 'a bound beside a $ref');
+    // an enum that is added is a list of scalars that is not empty
+    for (const bad of ['not-an-array', [], [{ a: 1 }], [[1]], 7, null])
+      sweep((n) => n.type === 'boolean' && n.enum === undefined, (n) => { n.enum = bad; }, 'keyword-malformed', `enum ${JSON.stringify(bad)}`);
+    for (const good of [[true], [true, null], [1, 'a', false], [2], ['a']])
+      expect(hits(lintWith((s) => { for (const { node } of allNodes(s)) if (node.type === 'boolean' && node.enum === undefined) node.enum = good; }), 'B1'), JSON.stringify(good)).toEqual([]);
+    // the annotations are the registry's: a topic that is a number or no topic, too many, a deprecation of another shape
+    const topical = (n: Json): boolean => Array.isArray(n['x-oc-topics']) && n['x-oc-topics'].length > 0;
+    for (const bad of [123, 'zz_topic', null, ['x']]) sweep(topical, (n) => { n['x-oc-topics'].push(bad); }, 'S1.annotation-value', `a topic ${JSON.stringify(bad)}`);
+    sweep(topical, (n) => { n['x-oc-topics'] = [...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics'], ...n['x-oc-topics']]; }, 'S1.annotation-value', 'more than nine topics');
+    sweep(topical, (n) => { n['x-oc-topics'] = 'header'; }, 'S1.annotation-value', 'topics that are no list');
+    for (const bad of [null, { evil: true }, { since_minor: 1 }, { removal: 3 }, { since_minor: 1, removal: 1 }, { since_minor: 100, removal: 3 }, { since_minor: -1, removal: 3 }, { since_minor: 1, removal: 3, evil: 1 }, { since_minor: '1', removal: 3 }, true, 'x', []])
+      expect(at(lintWith((s) => { def(s, COMMON, 'HostNum')['x-oc-deprecated'] = bad; }), 'S1.annotation-value'), JSON.stringify(bad)).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // the boundaries of the registry are in: 0 and 99 for since_minor, 2 and 99 for removal, 1 and 262144 for a byte cap
+    for (const ok of [{ since_minor: 1, removal: 3 }, { since_minor: 0, removal: 2 }, { since_minor: 99, removal: 99 }])
+      expect(hits(lintWith((s) => { def(s, COMMON, 'HostNum')['x-oc-deprecated'] = ok; }), 'S1'), JSON.stringify(ok)).toEqual([]);
+    for (const bytes of [1, 262144]) expect(hits(lintWith((s) => { def(s, COMMON, 'HostId')['x-oc-max-bytes'] = bytes; }), 'S1'), String(bytes)).toEqual([]);
+    expect(at(lintWith((s) => { def(s, COMMON, 'HostId')['x-oc-max-bytes'] = 262145; }), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostId`]);
+    expect(at(lintWith((s) => { def(s, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 100, removal: 99 }; }), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    expect(at(lintWith((s) => { def(s, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 0, removal: 100 }; }), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // and the other annotations: a byte cap of nothing, a format that is no format, an authority that is no flag, a view list of numbers, an omission of another shape
+    expect(at(lintWith((s) => { def(s, COMMON, 'HostId')['x-oc-max-bytes'] = 0; }), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostId`]);
+    expect(at(lintWith((s) => { def(s, COMMON, 'authored_summary_r_md').properties.text['x-oc-format'] = 'html'; }), 'S1.annotation-value')).toHaveLength(1);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'] = [7]; }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push('a b'); }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-covered-not-shown'] = [{ path: '/x', reason: 'zz' }]; }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-covered-not-shown'] = [{ path: '/x' }]; }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-digest-covers'] = { '/a': ['/x'], '/b': ['/x'], '/c': ['/x'] }; }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-digest-covers'] = { '/a': 'x' }; }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    // a path is 2 to 160 characters of its class, and a registry whose pattern is no class of characters allows no string at all
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push('/'); }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push(`/${'a'.repeat(160)}`); }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(hits(lintWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push(`/${'a'.repeat(159)}`, '/a'); }), 'S1')).toEqual([]);
+    const strange = (s: Mut): void => { s.index.annotations['x-oc-must-display'].value.items.pattern = '^(a|b)$'; };
+    expect(at(lintWith(strange), 'S1.annotation-value').length).toBeGreaterThan(0);
+    // an entry of the registry that is no schema allows nothing, so the annotation that names it is refused
+    expect(at(lintWith((s) => { s.index.annotations['x-oc-format'] = 5; }), 'S1.annotation-value').length).toBeGreaterThan(0);
+    // a registry schema that uses a keyword the validator does not implement, or a list of types, allows nothing: it fails closed, wherever it is
+    const registry = (mutate: (value: Json) => void) => (s: Mut): void => mutate(s.index.annotations['x-oc-topics'].value);
+    for (const [label, mutate] of [
+      ['minItems', (v: Json) => { v.minItems = 1; }], ['uniqueItems', (v: Json) => { v.uniqueItems = true; }], ['oneOf', (v: Json) => { v.oneOf = [{ type: 'array' }]; }],
+      ['a list of types', (v: Json) => { v.type = ['array', 'null']; }], ['a keyword of the items', (v: Json) => { v.items.oneOf = [{ type: 'string' }]; }], ['a type of the items that is a list', (v: Json) => { v.items.type = ['string']; }],
+      ['a format', (v: Json) => { v.items.format = 'date'; }]
+    ] as const)
+      expect(at(lintWith(registry(mutate)), 'S1.annotation-value').length, label).toBeGreaterThan(0);
+    // a registry schema with no type names an enum or a const alone, and holds the value to that
+    expect(at(lintWith(registry((v) => { delete v.items.type; })), 'S1.annotation-value')).toEqual([]);
+    expect(at(lintWith(registry((v) => { delete v.items.type; v.items.enum = ['header']; })), 'S1.annotation-value').length).toBeGreaterThan(0);
+    // the words of a registry schema, and a type that is one name, are as they were
+    expect(at(lintWith(registry((v) => { v.description = 'words'; v.$comment = 'words'; v.title = 'words'; })), 'S1.annotation-value')).toEqual([]);
+    // the registry that holds them is the baseline's, so a looser one is its own finding
+    const looser = (s: Mut): void => { s.index.annotations['x-oc-deprecated'].value.properties.removal.minimum = 0; };
+    expect(at(lintWith(looser), 'index')).toEqual(['index.json#/annotations']);
+    // the policy: no code point above U+10FFFF, and exactly {name, from, to}
+    const edit = (mutate: (p: Json) => void): string[] => at(lintWith((s) => mutate(s.policy)), 'policy-shape');
+    for (const to of ['U+110000', 'U+FFFFFF', 'U+7FFFFFFF']) expect(edit((p) => { p.blank.push({ name: 'zz', from: to, to }); }), to).toEqual(['unicode-policy.json#/blank']);
+    expect(edit((p) => { p.blank.push({ name: 'zz', from: 'U+10FFFF', to: 'U+10FFFF' }); })).toEqual([]);
+    expect(edit((p) => { p.blank.push({ from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
+    expect(edit((p) => { p.blank.push({ name: 'zz', from: 'U+2800', to: 'U+2800', extra: 1 }); })).toEqual(['unicode-policy.json#/blank']);
+    expect(edit((p) => { p.blank.push({ name: 'Zz', from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
+    expect(edit((p) => { p.blank.push({ name: 'a'.repeat(65), from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
+    expect(edit((p) => { p.blank.push({ name: 5, from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
+    expect(hits(BASELINE, 'S1')).toEqual([]);
+  }, 180_000);
 
   // ---- the guard flow ------------------------------------------------------------------------------------------------------
 

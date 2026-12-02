@@ -1721,7 +1721,10 @@ const asStrings = (v: JsonValue | undefined): string[] => asList(v).filter((x): 
 /** The value with its object keys in code-unit order, so that two documents are the same whatever the order their keys were written in. */
 function canon(v: JsonValue | undefined): string {
   if (Array.isArray(v)) return `[${v.map(canon).join(',')}]`;
-  if (isObject(v)) return `{${Object.keys(v).sort(byCodeUnit).map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`;
+  if (isObject(v)) {
+    const members = Object.keys(v).sort(byCodeUnit).map((k) => [JSON.stringify(k), canon(v[k])].join(':'));
+    return `{${members.join(',')}}`;
+  }
   return JSON.stringify(v) ?? 'absent';
 }
 const same = (a: JsonValue | undefined, b: JsonValue | undefined): boolean => canon(a) === canon(b);
@@ -1731,13 +1734,36 @@ function lost(retiring: ReadonlySet<string>, check: string, where: string, what:
   return retiring.has(where) ? [] : delta(check, where, `${what} is gone from the schema: removing it is a decision for the guard first`);
 }
 
-/** A bound that may only decrease: `maxLength`, `maxItems`, `maximum`, `x-oc-max-bytes`. A bound the baseline lacks may be added at any value. */
-const atMost = (name: string): Compare => (_retiring, live, base, at) =>
-  base === undefined || (typeof live === 'number' && typeof base === 'number' && live <= base) ? [] : delta('bound-loosened', at.live, `${name} is ${canon(live)} and the baseline holds ${canon(base)}: it may only decrease`);
+const isCount = (v: JsonValue): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const isInteger = (v: JsonValue): boolean => typeof v === 'number' && Number.isSafeInteger(v);
+
+/** What a bound is, and the type of node it belongs on: a length or an item count is a non-negative integer, a minimum or a maximum an integer, a byte cap at least 1. */
+const BOUND_SHAPES: ReadonlyMap<string, { readonly on: string; readonly valid: (v: JsonValue) => boolean; readonly what: string }> = new Map([
+  ['maxLength', { on: 'string', valid: isCount, what: 'a non-negative integer' }], ['minLength', { on: 'string', valid: isCount, what: 'a non-negative integer' }],
+  ['maxItems', { on: 'array', valid: isCount, what: 'a non-negative integer' }], ['minItems', { on: 'array', valid: isCount, what: 'a non-negative integer' }],
+  ['maximum', { on: 'integer', valid: isInteger, what: 'an integer' }], ['minimum', { on: 'integer', valid: isInteger, what: 'an integer' }],
+  ['x-oc-max-bytes', { on: 'string', valid: (v) => isInteger(v) && (v as number) >= 1, what: 'an integer of at least 1' }]
+]);
+
+/** A bound that is there is well formed and sits on a node of the type it bounds, whether or not the baseline has it: a keyword that is only added is held too. */
+function malformedBound(key: string, live: JsonValue | undefined, node: JsonObject, at: At): Delta[] {
+  const shape = BOUND_SHAPES.get(key);
+  if (live === undefined || shape === undefined) return [];
+  if (!shape.valid(live)) return delta('keyword-malformed', at.live, `${key} is ${canon(live)}: it must be ${shape.what}`);
+  return hasType(node, shape.on) ? [] : delta('keyword-misplaced', at.live, `${key} bounds a ${shape.on}, and this node is of type ${canon(node['type'])}`);
+}
+
+/** A bound that may only decrease: `maxLength`, `maxItems`, `maximum`, `x-oc-max-bytes`. A bound the baseline lacks may be added, well formed, at any value. */
+const atMost = (name: string): Compare => (_retiring, live, base, at, node) => [
+  ...malformedBound(name, live, node, at),
+  ...(base === undefined || (typeof live === 'number' && typeof base === 'number' && live <= base) ? [] : delta('bound-loosened', at.live, `${name} is ${canon(live)} and the baseline holds ${canon(base)}: it may only decrease`))
+];
 
 /** A bound that may only increase: `minLength`, `minItems`, `minimum`. */
-const atLeast = (name: string): Compare => (_retiring, live, base, at) =>
-  base === undefined || (typeof live === 'number' && typeof base === 'number' && live >= base) ? [] : delta('bound-loosened', at.live, `${name} is ${canon(live)} and the baseline holds ${canon(base)}: it may only increase`);
+const atLeast = (name: string): Compare => (_retiring, live, base, at, node) => [
+  ...malformedBound(name, live, node, at),
+  ...(base === undefined || (typeof live === 'number' && typeof base === 'number' && live >= base) ? [] : delta('bound-loosened', at.live, `${name} is ${canon(live)} and the baseline holds ${canon(base)}: it may only increase`))
+];
 
 /** A keyword that may not move at all, absent or present. */
 const unchanged = (name: string, check: string): Compare => (_retiring, live, base, at) =>
@@ -1752,10 +1778,16 @@ const compareType: Compare = (_retiring, live, base, at) => {
   return base === undefined || (held.length > 0 && held.every((t) => allowed.includes(t))) ? [] : delta('type-widened', at.live, `type is ${canon(live)} and the baseline holds ${canon(base)}: a type may only narrow`);
 };
 
-/** The live values are some of the baseline's. */
+const isScalar = (v: JsonValue): boolean => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+
+/** The live values are some of the baseline's, and an enum that is there is a list of scalars that is not empty, whether or not the baseline has it. */
 const compareEnum: Compare = (_retiring, live, base, at) => {
   const allowed = asList(base);
-  return base === undefined || (Array.isArray(live) && live.every((v) => allowed.some((a) => same(v, a)))) ? [] : delta('enum-widened', at.live, `enum is ${canon(live)} and the baseline holds ${canon(base)}: a vocabulary may only narrow`);
+  const malformed = live !== undefined && !(Array.isArray(live) && live.length > 0 && live.every(isScalar));
+  return [
+    ...(malformed ? delta('keyword-malformed', at.live, `enum is ${canon(live)}: it must be a list of scalars that is not empty`) : []),
+    ...(base === undefined || (Array.isArray(live) && live.every((v) => allowed.some((a) => same(v, a)))) ? [] : delta('enum-widened', at.live, `enum is ${canon(live)} and the baseline holds ${canon(base)}: a vocabulary may only narrow`))
+  ];
 };
 
 /** The characters a single-class pattern's members stand for (`A-Z`, `a-z`, `0-9`, `a-f` ranges and single characters). */
@@ -1786,7 +1818,8 @@ const compareRequired: Compare = (retiring, live, base, at, node) => {
   const held = asList(live);
   const members = isObject(node['properties']) ? node['properties'] : {};
   const missing = asStrings(base).filter((r) => !held.includes(r) && (Object.hasOwn(members, r) || !retiring.has(`${at.base}/properties/${r}`)));
-  return missing.length === 0 ? [] : delta('required-lost', at.live, `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required in the baseline and no longer in required: a member may only become required`);
+  if (missing.length === 0) return [];
+  return delta('required-lost', at.live, `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required in the baseline and no longer in required: a member may only become required`);
 };
 
 const compareClosed: Compare = (_retiring, live, base, at) =>
@@ -1949,25 +1982,36 @@ function diffLimits(live: JsonValue | undefined, base: JsonValue | undefined): D
 /** The file list of index.json by path and id: the digest of each file is computed from the file, which B1 compares itself, so it moves with every schema change. */
 const fileList = (v: JsonValue | undefined): JsonValue[] => asList(v).map((e) => (isObject(e) ? { path: e['path'] ?? null, id: e['id'] ?? null } : e));
 
+/** Each entry of the file list is exactly `{path, id, sha256}`, the digest a 64-digit hex string. Whether it is the digest of the file is `write-schema-index --check`'s. */
+function filesShape(live: JsonValue | undefined): Delta[] {
+  const bad = asList(live).filter((e) => !(isObject(e) && Object.keys(e).sort(byCodeUnit).join(',') === 'id,path,sha256' && typeof e['sha256'] === 'string' && /^[0-9a-f]{64}$/.test(e['sha256'])));
+  return bad.length === 0 ? [] : delta('index', 'index.json#/files', `index.json files holds ${bad.length} entries that are not exactly {path, id, sha256} with a 64-digit hex sha256`);
+}
+
 /** index.json: the dispatch rows and the limits as above, the file list by path and id, and everything else (dialect, notation, the registry of annotations) as it was. */
 function diffIndex(retiring: ReadonlySet<string>, live: JsonObject, base: JsonObject): Delta[] {
   return [...new Set([...Object.keys(base), ...Object.keys(live)])].flatMap((key) => {
     if (key === 'dispatch') return diffDispatch(retiring, live[key], base[key]);
     if (key === 'limits') return diffLimits(live[key], base[key]);
-    if (key === 'files') return same(fileList(live[key]), fileList(base[key])) ? [] : delta('index', `index.json#/${key}`, 'index.json files is not the baseline\'s: the paths and ids of the schema files are the baseline\'s');
+    if (key === 'files') return [...filesShape(live[key]), ...(same(fileList(live[key]), fileList(base[key])) ? [] : delta('index', `index.json#/${key}`, 'index.json files is not the baseline\'s: the paths and ids of the schema files are the baseline\'s'))];
     return same(live[key], base[key]) ? [] : delta('index', `index.json#/${key}`, `index.json ${key} is not the baseline's`);
   });
 }
 
 /** `U+XXXX` as a code point, or null when it is not that. */
-const policyPoint = (v: JsonValue | undefined): number | null => (typeof v === 'string' && /^U\+[0-9A-F]{4,6}$/.test(v) ? Number.parseInt(v.slice(2), 16) : null);
+const policyPoint = (v: JsonValue | undefined): number | null => {
+  const point = typeof v === 'string' && /^U\+[0-9A-F]{4,6}$/.test(v) ? Number.parseInt(v.slice(2), 16) : null;
+  return point !== null && point <= 0x10ffff ? point : null;
+};
+const POLICY_ENTRY_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 
-/** The ranges of a policy section as `[from, to]`, or null when any entry is not `{from, to}` of two code points in order. */
+/** The ranges of a policy section as `[from, to]`, or null when any entry is not exactly `{name, from, to}`: a name, and two code points in order. */
 function policyRanges(v: JsonValue | undefined): [number, number][] | null {
   if (!Array.isArray(v)) return null;
   const out: [number, number][] = [];
   for (const entry of v) {
-    const [from, to] = isObject(entry) ? [policyPoint(entry['from']), policyPoint(entry['to'])] : [null, null];
+    const exact = isObject(entry) && Object.keys(entry).sort(byCodeUnit).join(',') === 'from,name,to' && POLICY_ENTRY_NAME.test(String(entry['name']));
+    const [from, to] = exact ? [policyPoint(entry['from']), policyPoint(entry['to'])] : [null, null];
     if (from === null || to === null || from > to) return null;
     out.push([from, to]);
   }
@@ -2027,6 +2071,78 @@ function diffPolicy(live: JsonObject | undefined, base: JsonObject | undefined):
     if (compare !== undefined) return compare(live[key], base[key]);
     return key === 'description' || same(live[key], base[key]) ? [] : delta('policy-changed', `${POLICY_FILE}#/${key}`, `${key} is not the baseline's, and has no direction that is safe by itself`);
   });
+}
+
+/** The JSON type of a value, as a registry schema names it. */
+function jsonType(v: JsonValue | undefined): string {
+  if (Array.isArray(v)) return 'array';
+  if (v === null) return 'null';
+  if (typeof v === 'number') return Number.isSafeInteger(v) ? 'integer' : 'number';
+  return typeof v;
+}
+
+const withinBounds = (n: number, lo: JsonValue | undefined, hi: JsonValue | undefined): boolean => (typeof lo !== 'number' || n >= lo) && (typeof hi !== 'number' || n <= hi);
+
+/** The one pattern the registry uses: `^[members]{m,n}$` of any members (the class of the portable subset is narrower: it has no `*`). */
+const REGISTRY_CLASS = /^\^\[([^\]\\]+)\]\{\d+(?:,\d+)?\}\$$/;
+
+/** A string within the length bounds of a registry schema, and made of the characters of its single-class pattern when it has one. */
+function stringFits(v: string, schema: JsonObject): boolean {
+  const p = schema['pattern'];
+  const m = typeof p === 'string' ? REGISTRY_CLASS.exec(p) : null;
+  const chars = m === null ? null : classChars(m[1]!);
+  return withinBounds(v.length, schema['minLength'], schema['maxLength']) && (p === undefined || (chars !== null && [...v].every((c) => chars.has(c))));
+}
+
+/** A list within its `maxItems` whose items each fit the registry's `items` schema. */
+function listFits(v: JsonValue[], schema: JsonObject): boolean {
+  const items = schema['items'];
+  return withinBounds(v.length, undefined, schema['maxItems']) && (!isObject(items) || v.every((x) => fits(x, items)));
+}
+
+/** An object that has what the registry requires, nothing it does not name unless it allows more, and a fitting value under each name. */
+function objectFits(v: JsonObject, schema: JsonObject): boolean {
+  const props = isObject(schema['properties']) ? schema['properties'] : {};
+  const extra = schema['additionalProperties'];
+  if (!asStrings(schema['required']).every((k) => Object.hasOwn(v, k))) return false;
+  if (!withinBounds(Object.keys(v).length, undefined, schema['maxProperties'])) return false;
+  return Object.entries(v).every(([k, x]) => {
+    const own = Object.hasOwn(props, k) ? props[k] : extra;
+    return isObject(own) && fits(x, own);
+  });
+}
+
+/** The keywords of a registry `value` schema that `fits` implements. Any other keyword, or a `type` that is not one name, allows nothing: it fails closed. */
+const REGISTRY_KEYWORDS: ReadonlySet<string> = new Set([
+  'type', 'enum', 'const', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'items', 'maxItems', 'required', 'properties', 'additionalProperties', 'maxProperties'
+]);
+
+/** True when a value is one that a registry `value` schema allows: the subset of 2.2 that the registry itself is written in. */
+function fits(v: JsonValue | undefined, schema: JsonObject): boolean {
+  if (Object.keys(schema).some((k) => !REGISTRY_KEYWORDS.has(k) && !DOCUMENTATION_KEYWORDS.has(k))) return false;
+  const type = schema['type'];
+  if (type !== undefined && typeof type !== 'string') return false;
+  if (typeof type === 'string' && jsonType(v) !== type) return false;
+  if (Array.isArray(schema['enum']) && !schema['enum'].some((e) => same(e, v))) return false;
+  if ('const' in schema && !same(schema['const'], v)) return false;
+  if (typeof v === 'number') return withinBounds(v, schema['minimum'], schema['maximum']);
+  if (typeof v === 'string') return stringFits(v, schema);
+  if (Array.isArray(v)) return listFits(v, schema);
+  return !isObject(v) || objectFits(v, schema);
+}
+
+/**
+ * Every annotation on a node is a value its entry in the registry of index.json allows (the registry is the baseline's: any change of it is
+ * a finding). A topic that is no topic, a deprecation of another shape, a byte cap of nothing: new content is held to the shape it is
+ * declared to have, and not only to the direction it may move in.
+ */
+function ruleAnnotationValues(ctx: Ctx): void {
+  const registry = isObject(ctx.set.index['annotations']) ? ctx.set.index['annotations'] : {};
+  for (const v of ctx.visits)
+    for (const [key, entry] of Object.entries(registry)) {
+      const schema = isObject(entry) ? entry['value'] : undefined;
+      if (key in v.node && !(isObject(schema) && fits(v.node[key], schema))) ctx.add('S1', 'annotation-value', v.path, `${key} is not a value that the registry of index.json allows: ${canon(v.node[key]).slice(0, 80)}`);
+    }
 }
 
 function ruleBaseline(ctx: Ctx): void {
@@ -2171,6 +2287,7 @@ export function lintSet(set: SchemaSet, options: LintOptions = {}): LintReport {
   const boundViewCount = ruleL10(ctx);
   const actionLists = ruleL11(ctx);
   const unions = ruleL12(ctx);
+  ruleAnnotationValues(ctx);
   ruleBaseline(ctx);
   ruleRetiring(ctx);
   const applied = applyExceptions(raw, options.exceptions ?? EXCEPTIONS);
@@ -2190,22 +2307,32 @@ export function lintSet(set: SchemaSet, options: LintOptions = {}): LintReport {
   };
 }
 
+/** What the parse of the schema directory has found so far. */
+interface Loaded {
+  readonly files: Record<string, JsonObject>;
+  index: JsonObject | null;
+  policy: JsonObject | undefined;
+}
+
+/** One file of the directory under the strict profile: the schema files, index.json and unicode-policy.json are read, any other is not this lint's. */
+function loadFile(f: SchemaFile, into: Loaded, findings: Finding[]): void {
+  if (f.path !== 'index.json' && f.path !== POLICY_FILE && !f.path.endsWith('.schema.json')) return;
+  const r = parseFrame(f.bytes, MAX_FILE_BYTES);
+  if (!r.ok) findings.push({ rule: r.reason === 'parse.number' ? 'L8' : 'load', check: r.reason, where: f.path, message: `${f.path} is refused by the strict parsing profile (${r.reason})` });
+  else if (f.path === 'index.json') into.index = r.value;
+  else if (f.path === POLICY_FILE) into.policy = r.value;
+  else into.files[f.path] = r.value;
+}
+
 /** Parses the schema files under the strict profile (2.5): a float or any other refusal is a finding, not a crash. */
 export function parseSchemaFiles(files: readonly SchemaFile[]): { set: SchemaSet | null; findings: Finding[] } {
   const findings: Finding[] = [];
-  const parsed: Record<string, JsonObject> = {};
-  let index: JsonObject | null = null;
-  let policy: JsonObject | undefined;
-  for (const f of files) {
-    if (f.path !== 'index.json' && f.path !== POLICY_FILE && !f.path.endsWith('.schema.json')) continue;
-    const r = parseFrame(f.bytes, MAX_FILE_BYTES);
-    if (!r.ok) findings.push({ rule: r.reason === 'parse.number' ? 'L8' : 'load', check: r.reason, where: f.path, message: `${f.path} is refused by the strict parsing profile (${r.reason})` });
-    else if (f.path === 'index.json') index = r.value;
-    else if (f.path === POLICY_FILE) policy = r.value;
-    else parsed[f.path] = r.value;
-  }
+  const loaded: Loaded = { files: {}, index: null, policy: undefined };
+  for (const f of files) loadFile(f, loaded, findings);
+  const { index, policy } = loaded;
   if (index === null) findings.push({ rule: 'load', check: 'index', where: 'index.json', message: 'index.json is missing or unreadable' });
-  return { set: findings.length > 0 || index === null ? null : { files: parsed, index, ...(policy === undefined ? {} : { policy }) }, findings };
+  if (findings.length > 0 || index === null) return { set: null, findings };
+  return { set: { files: loaded.files, index, ...(policy === undefined ? {} : { policy }) }, findings };
 }
 
 const EMPTY_STATS: LintStats = { defs: 0, boundViews: 0, unions: 0, authoredDefs: 0, hostCodes: 0, actionLists: 0, commandProperties: 0, pricedFrames: 0, exceptionsUsed: 0 };
