@@ -24,6 +24,13 @@ the container is what SonarQube Cloud imports. Subprocesses and separately launc
 are outside this measurement, so a measured package needs in-process tests for code that only a
 subprocess runs. Lines marked `pragma: no cover` are not allowed in measured files.
 Compare counts from the same Python version because the set of traced statements can vary.
+The pinned wheel is pure Python, so the container traces with Coverage.py's Python tracer. On
+Python 3.12 that tracer can drop the last arc of a function that raises when it is called from a
+generator expression. Cover such refusals with a direct call too. The container's `TMPDIR` is the
+sticky `/tmp`, as on the runner. The suites run from a write-protected copy of the tree that the
+measuring user owns, so code that pins its own checkout sees a user-owned parent, as on the runner.
+Code that only a namespace or another process can reach, such as a Bubblewrap fixture, needs an
+in-process test too, because the container provides neither.
 
 SonarQube Cloud automatic analysis continues to report the required zero-new-issues gate.
 It cannot import [coverage reports](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/test-coverage/overview).

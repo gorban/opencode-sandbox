@@ -262,7 +262,10 @@ class CoverageTests(unittest.TestCase):
                 self.assertIn(f'tests/{suite}', {item.path for item in ci.SUITES})
         self.assertIn('oc_claude/*', core_coverage.INCLUDE)
         self.assertTrue(core_coverage.within('oc_claude/text_turn.py'))
-        self.assertFalse(core_coverage.within('oc_google/registration.py'))
+        self.assertIn('oc_providers/*', core_coverage.INCLUDE)
+        self.assertTrue(core_coverage.within('oc_providers/standing_policy.py'))
+        self.assertTrue(core_coverage.within('oc_google/registration.py'))
+        self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):
         json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'
@@ -744,6 +747,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_service.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_native_transport.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_oauth_exchange.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_registration.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_adapter.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_relay.py'),

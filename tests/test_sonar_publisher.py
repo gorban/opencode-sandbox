@@ -7,6 +7,7 @@ from io import BytesIO, StringIO
 import shutil
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -608,6 +609,36 @@ class SandboxTest(unittest.TestCase):
         store.require.assert_any_call('rm', '--force', '--ignore', 'sonar-publisher', timeout=45)
         store.require.assert_any_call('ps', '--all', '--quiet')
 
+    def test_a_failed_copy_of_the_tree_stops_the_measurement(self):
+        store = Mock()
+        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        sandbox.measure(store, Path('/source'), Path('/inputs'), Mock(SUITES=('test core.py',)))
+        entry = store.run.call_args.args[2]
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            tools, scratch_root = root / 'bin', root / 'measure'
+            tools.mkdir()
+            scratch_root.mkdir()
+            # Reading the tree fails; anything else, including a pipe's extracting end, succeeds.
+            (tools / 'tar').write_text('#!/bin/sh\ncase "$*" in *-cf*) exit 2;; esac\nexit 0\n')
+            (tools / 'python').write_text(f'#!/bin/sh\ntouch {root}/suites-ran\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            # The container's script ends by killing every process of its user. `kill` is a shell
+            # builtin that no PATH stub replaces, so the line goes before the script runs here.
+            signal_all = 'kill -KILL -1 2>/dev/null || :'
+            self.assertEqual(script.count(signal_all), 1)
+            script = script.replace(signal_all, ':')
+            self.assertNotIn('kill', script)
+            try:
+                status = capture(['/bin/sh', '-ec', script, *entry[2:]], cwd=root,
+                                 env={'PATH': f'{tools}:/usr/bin:/bin'}, limit=65536)[0]
+            finally:
+                capture(['/bin/chmod', '-R', 'u+w', str(root)], cwd=root, env={}, limit=4096)
+            self.assertNotEqual(status, 0)
+            self.assertFalse((root / 'suites-ran').exists())
+
     def test_coverage_has_no_writable_host_mount_or_token(self):
         store = Mock()
         store.run.return_value = (0, coverage.REPORT_HEADER, b'')
@@ -617,7 +648,9 @@ class SandboxTest(unittest.TestCase):
         args, options = store.run.call_args
         self.assertIn('--network=none', args[1])
         self.assertIn('--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777', args[1])
-        self.assertIn('--env=TMPDIR=/measure', args[1])
+        # Temporary files use the sticky /tmp, as on the runner, not the world-writable /measure.
+        self.assertIn('--env=TMPDIR=/tmp', args[1])
+        self.assertNotIn('--env=TMPDIR=/measure', args[1])
         # The suites run unprivileged, as on the hosted runner, with private scratch only.
         self.assertIn('--userns=keep-id:uid=1000,gid=1000', args[1])
         self.assertEqual(options['user'], '1000:1000')
@@ -705,7 +738,7 @@ class BaselineTest(unittest.TestCase):
         for name, measures, accepted in (
             ('cores and a package file', {**cores, 'oc_claude/text_turn.py': COUNTS}, True),
             ('a core missing', {'oc_controller.py': COUNTS, 'oc_claude/text_turn.py': COUNTS}, False),
-            ('an unmeasured path', {**cores, 'oc_google/registration.py': COUNTS}, False),
+            ('an unmeasured path', {**cores, 'oc_openai/session_broker.py': COUNTS}, False),
         ):
             old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                    'result': {'analysis': ANALYSIS, 'measures': measures}}

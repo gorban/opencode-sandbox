@@ -1,0 +1,171 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "hostile-frames",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.contract.describe": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dktwibwjsydrf2w3fn7ag3fhknr",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 30,
+      "data": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "schema_sha256": "000000000000000000df86184554f34499404669a6797686113e4bebe8efa690",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "host": "fixture",
+        "enabled_ops": [
+          "command.approval.decide",
+          "command.inbox.resolve",
+          "command.workflow.start"
+        ],
+        "limits": {
+          "request_bytes": 20480,
+          "response_bytes": 262144,
+          "event_bytes": 65536,
+          "cursor_bytes": 512
+        }
+      }
+    },
+    "query.workspace.tree": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dktwibwjsydrf2w3fn7ag3fhknr",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 30,
+      "data": {
+        "projects": [
+          {
+            "id": "hp-1",
+            "label": {
+              "text": "an-extremely-long-sandbox-name-that-keeps-going-to-test-truncation-and-wrapping",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "sb-long-name-row",
+                "addr": "long-name-row",
+                "worker_ref": "local",
+                "incarnation_id": "inc-long-name-row",
+                "status": "offline",
+                "attention": 0,
+                "grants": [],
+                "branch": {
+                  "text": "an-extremely-long-sandbox-name-that-keeps-going-to-test-truncation-and-wrapping",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "last_meaningful_change": 1795629600000,
+                "health": {
+                  "code": "offline"
+                },
+                "threads": [
+                  {
+                    "thread_id": "th-long-name-row",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "an-extremely-long-sandbox-name-that-keeps-going-to-test-truncation-and-wrapping",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "sb-spoof-row",
+                "addr": "spoof-row",
+                "worker_ref": "local",
+                "incarnation_id": "inc-spoof-row",
+                "status": "offline",
+                "attention": 0,
+                "grants": [],
+                "branch": {
+                  "text": "[Workflow: builtin/prd-delivery-pipeline]",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "last_meaningful_change": 1795629600000,
+                "health": {
+                  "code": "offline"
+                },
+                "threads": [
+                  {
+                    "thread_id": "th-spoof-row",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "Tier A \ud83d\udd12",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "hp-2",
+            "label": {
+              "text": "\u0645\u062e\u062a\u0628\u0631-\u062a\u062c\u0631\u064a\u0628\u064a",
+              "source": "operator",
+              "truncated": false
+            },
+            "sandboxes": [
+              {
+                "id": "sb-arabic-name-row",
+                "addr": "arabic-name-row",
+                "worker_ref": "local",
+                "incarnation_id": "inc-arabic-name-row",
+                "status": "offline",
+                "attention": 0,
+                "grants": [],
+                "branch": {
+                  "text": "\u0645\u062e\u062a\u0628\u0631-\u062a\u062c\u0631\u064a\u0628\u064a",
+                  "source": "sandbox",
+                  "truncated": false
+                },
+                "last_meaningful_change": 1795629600000,
+                "health": {
+                  "code": "offline"
+                },
+                "threads": [
+                  {
+                    "thread_id": "th-arabic-name-row",
+                    "kind": "side",
+                    "unread": 0,
+                    "title": {
+                      "text": "\u0645\u062e\u062a\u0628\u0631-\u062a\u062c\u0631\u064a\u0628\u064a",
+                      "source": "sandbox",
+                      "truncated": false
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.contract.describe/data/schema_sha256",
+      "label": "contract.describe/schema_sha256"
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "hostile-frames",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.workflows.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dh7ifvwya4uasiehyhiiqphmc7i",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 30,
+      "data": {
+        "workflows": [
+          {
+            "workflow_id": "user/approve",
+            "origin": "operator",
+            "workflow_rev": 1,
+            "spec_digest": "00000000000000001610eadc654b20906b47021dfa0ce192487fa5949233a72f",
+            "workflow_plan_digest": "0000000000000000ecfa2dd801ff4459a51e7b7269d4969464a5e8e4650a1074",
+            "mode": "statechart",
+            "autonomy": "observe_only",
+            "name": {
+              "text": "Approve",
+              "source": "operator",
+              "truncated": false
+            }
+          }
+        ],
+        "runs": [
+          {
+            "run_id": "run-hostile",
+            "workflow_id": "user/approve",
+            "instance_name": "approved-by-operator",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "running",
+            "lease_state": "active"
+          },
+          {
+            "run_id": "run-hostile-2",
+            "workflow_id": "user/approve",
+            "instance_name": "resume-1-paused-workflow",
+            "started_by_role": "operator",
+            "owner_role": "operator",
+            "mode": "statechart",
+            "autonomy": "nudge_bounded",
+            "status": "running",
+            "lease_state": "active"
+          }
+        ]
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/spec_digest",
+      "label": "crew/spec/user/approve"
+    },
+    {
+      "path": "/frames/query.workflows.list/data/workflows/0/workflow_plan_digest",
+      "label": "crew/plan/user/approve"
+    }
+  ]
+}

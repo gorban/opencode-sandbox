@@ -1,0 +1,10 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "event-scripts",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "t0": 1795642200000,
+  "canary": "fx6c1dmrsvsb3xoi5eb5bhmlgt73z54k",
+  "script": []
+}
