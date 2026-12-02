@@ -28,7 +28,9 @@ _FINISHED = object()
 
 
 def _intent_pairs(value: object) -> bool:
-    return type(value) is tuple and all(
+    if not isinstance(value, tuple) or type(value) is not tuple:
+        return False
+    return all(
         type(pair) is tuple and len(pair) == 2 and all(type(part) is str for part in pair)
         for pair in value
     )
@@ -93,8 +95,10 @@ class HeldOrdinaryReservation:
                 if acquired is False:
                     busy = True
                 elif acquired is True:
-                    yield
-                    self._mutex.release()
+                    try:
+                        yield
+                    finally:
+                        self._mutex.release()
                 else:
                     raise _ordinary_owner_refusal()
             self._entry.active = False
