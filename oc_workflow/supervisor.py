@@ -645,7 +645,7 @@ class ObserveOnlySupervisor:
         subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None,
         orchestrator_target: OrchestratorTarget | None = None,
         enable_drift_alerts: bool = False,
-    ) -> ObserveOnlySupervisor:
+    ) -> "ObserveOnlySupervisor":
         """Bind Wave 3A live nudge/wake ports, subtree authorizer, local-first revoke hook, and drift alerts."""
         self._nudge_port = nudge_port
         self._signal_port = signal_port
