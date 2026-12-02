@@ -30,6 +30,8 @@ OLD = 'c' * 40
 FORK = 'fork/opencode-sandbox'
 PR_REVISION = checkout.Revision(HEAD, MAIN, 7, 'fix/core', FORK)
 MAIN_REVISION = checkout.Revision(MAIN, MAIN)
+REPO = Path(__file__).resolve().parents[1]
+MEASURED = wheel.measured_files(REPO)[0]
 CORE_COUNTS = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 0, 'uncovered_conditions': 0}
 
 
@@ -394,7 +396,7 @@ class BaselineTest(unittest.TestCase):
     def record(self, **changes):
         value = {'schema': 1, 'main': MAIN, 'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
                  'task': 'T' * 12, 'analysis': 'A' * 12, 'date': '2026-11-30T00:00:00+00:00',
-                 'measures': {core: CORE_COUNTS for core in wheel.CORES}}
+                 'measures': {name: CORE_COUNTS for name in MEASURED}}
         value.update(changes)
         return value
 
@@ -411,14 +413,16 @@ class BaselineTest(unittest.TestCase):
             metrics = Mock()
             with patch.object(cloud, 'latest_main', return_value=(*latest, None)), \
                     patch.object(cloud, 'verify_metrics', metrics):
-                ci.baseline(SimpleNamespace(input=directory, work=work, baseline=root / 'baseline'))
+                ci.baseline(SimpleNamespace(trusted=REPO, input=directory, work=work,
+                                            baseline=root / 'baseline'))
             return json.loads((work / 'state.json').read_text()), metrics
 
     def test_verified_baseline_is_recorded(self):
         state, metrics = self.verify(self.record())
         self.assertEqual(state['baseline'], 'A' * 12)
         revision, expected, required = metrics.call_args.args
-        self.assertEqual((revision, set(required)), (MAIN_REVISION, set(wheel.CORES)))
+        self.assertEqual((revision, set(required)), (MAIN_REVISION, MEASURED))
+        self.assertIn('oc_claude/text_turn.py', required)
 
     def test_same_sha_analysis_without_matching_receipt_is_rejected(self):
         cases = {
@@ -427,6 +431,11 @@ class BaselineTest(unittest.TestCase):
             'other trusted code': (self.record(identity={'trusted': OLD}), ('A' * 12, MAIN)),
             'other policy': (self.record(policy={'gate': 2}), ('A' * 12, MAIN)),
             'missing core': (self.record(measures={'oc_controller.py': CORE_COUNTS}), ('A' * 12, MAIN)),
+            'missing package file': (self.record(measures={name: CORE_COUNTS for name in MEASURED
+                                                           if name != 'oc_claude/fixture.py'}),
+                                     ('A' * 12, MAIN)),
+            'cores only, from before the package was measured': (
+                self.record(measures={name: CORE_COUNTS for name in wheel.CORES}), ('A' * 12, MAIN)),
         }
         for name, (record, latest) in cases.items():
             with self.subTest(name), self.assertRaises(PublishError):
@@ -520,11 +529,30 @@ class LateBindingTest(unittest.TestCase):
                 'measures': {core: CORE_COUNTS for core in wheel.CORES}, **record})
             latest, compare, tip = self.published(*latest_reads)
             with latest, compare, tip, patch.object(cloud, 'verify_metrics'):
-                ci.baseline(SimpleNamespace(input=directory, work=work, baseline=root / 'baseline'))
+                ci.baseline(SimpleNamespace(trusted=REPO, input=directory, work=work, baseline=root / 'baseline'))
             return json.loads((work / 'state.json').read_text())
 
     def test_late_bound_baseline_is_verified_like_any_other(self):
         self.assertEqual(self.verify({})['baseline'], 'A' * 12)
+
+    def test_a_newer_main_may_add_or_remove_measured_files(self):
+        # The trusted checkout is the older bound main, so its own file list cannot be required of
+        # the newer main's baseline: a package file added or removed there is not an error.
+        for name, measures in (
+            ('package file added', {name: CORE_COUNTS for name in {*MEASURED, 'oc_claude/added.py'}}),
+            ('package file removed', {name: CORE_COUNTS for name in MEASURED if name != 'oc_claude/fixture.py'}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.verify({'measures': measures})['baseline'], 'A' * 12)
+
+    def test_a_late_bound_baseline_still_measures_only_this_harness(self):
+        for name, measures in (
+            ('outside the include list', {name: CORE_COUNTS for name in {*MEASURED, 'oc_google/client.py'}}),
+            ('missing core', {name: CORE_COUNTS for name in MEASURED if name != 'oc_controller.py'}),
+            ('not a mapping', sorted(MEASURED)),
+        ):
+            with self.subTest(name), self.assertRaises(PublishError):
+                self.verify({'measures': measures})
 
     def test_a_newer_harness_or_a_proven_newer_main_asks_for_a_retry(self):
         for name, record, reads in (
@@ -750,7 +778,7 @@ class TrustedMeasurementTest(unittest.TestCase):
     """The PR supplies code and suites; the coverage numbers come only from main's harness."""
 
     @contextmanager
-    def validating(self, files):
+    def validating(self, files, report=None):
         with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main')) as root, \
                 TemporaryDirectory() as tree:
             repo = Path(tree)
@@ -768,6 +796,8 @@ class TrustedMeasurementTest(unittest.TestCase):
             def measured(store, source, tooling, module):
                 seen.update(source=source, entry=(tooling / 'measure.py').read_text(),
                             ini=(tooling / 'coverage.ini').read_text(), module=module)
+                if report is not None:
+                    return coverage.REPORT_HEADER + report
                 return coverage.REPORT_HEADER + (
                     b'<coverage><packages><package><classes>'
                     + b''.join(f'<class filename="{core}"><lines><line number="1" hits="0" branch="true" '
@@ -792,7 +822,7 @@ class TrustedMeasurementTest(unittest.TestCase):
     @staticmethod
     def inputs(tooling, module, _data):
         (tooling / 'measure.py').write_text(module.COVERAGE_ENTRY)
-        config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(module.CORES)
+        config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(module.INCLUDE)
         (tooling / 'coverage.ini').write_text(config + '\n')
 
     def test_forged_all_covered_report_in_the_artifact_is_rejected(self):
@@ -816,6 +846,42 @@ class TrustedMeasurementTest(unittest.TestCase):
         self.assertEqual(sorted(receipt['counts']), sorted(wheel.CORES))
         for counts in receipt['counts'].values():
             self.assertEqual((counts['lines_to_cover'], counts['uncovered_lines']), (1, 1))
+
+    def test_a_core_without_branch_data_is_refused_even_when_a_module_has_some(self):
+        # PR #229 review: the per-core branch requirement survives the package rollout.
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        package = next(iter(wheel.PACKAGES))
+        first, second = sorted(wheel.CORES)
+        branch = b'<line number="1" hits="1" branch="true" condition-coverage="50% (1/2)"/>'
+        flat = b'<line number="1" hits="1"/>'
+        report = (b'<coverage><packages><package><classes>'
+                  + b''.join(f'<class filename="{name}"><lines>'.encode() + lines + b'</lines></class>'
+                             for name, lines in ((first, flat), (second, branch), (f'{package}/m.py', branch)))
+                  + b'</classes></package></packages></coverage>')
+        with self.validating({'meta.json': meta}, report) as (opts, _seen, repo):
+            (repo / package).mkdir()
+            (repo / package / 'm.py').write_text('if a:\n    b()\n')
+            with self.assertRaisesRegex(PublishError, 'core has no branch coverage data'):
+                ci.validate(opts)
+            self.assertFalse((opts.output / 'receipt.json').exists())
+
+    def test_a_package_module_missing_from_the_report_fails_closed(self):
+        # A PR that adds a module no suite imports: Coverage.py leaves it out of the report, so
+        # the run fails instead of publishing coverage without it.
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        for name, source, error in (
+            ('untested module', 'def new():\n    return 1\n', 'exactly the measured files'),
+            ('unparsable module', 'def (:\n', 'Could not list the measured files'),
+            ('nested past the parser limit', 'x = ' + '(' * 100_000 + ')' * 100_000 + '\n',
+             'Could not list the measured files'),
+        ):
+            with self.subTest(name), self.validating({'meta.json': meta}) as (opts, seen, repo):
+                package = next(iter(wheel.PACKAGES))
+                (repo / package).mkdir()
+                (repo / package / 'new.py').write_text(source)
+                with self.assertRaisesRegex(PublishError, error):
+                    ci.validate(opts)
+                self.assertFalse((opts.output / 'receipt.json').exists())
 
     def test_measurement_container_has_no_network_and_a_read_only_tree(self):
         store = Mock()

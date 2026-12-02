@@ -146,6 +146,11 @@ configuration and policy. One provider can reach this milestone while the others
     stage reads once, retains each scoped model and redacted suggestion, and carries no
     launch or dispatch authority. Full and Mini stock rendering, verified isolation and
     foreground ownership remain open.
+  - [x] Exercise the [managed admission handoff](../../oc_openai/session_admission.py) with
+    an injected foreground owner on `codex/ordinary-foreground-admission`. Synthetic
+    OpenAI, Google and Claude profiles go through the protected reader and keyless
+    builder. Tests preserve the original request and deadline and refuse stale evidence
+    before delivery. Public owner deployment, stock execution and provider turns remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
@@ -284,6 +289,12 @@ canonical exposure lock. Its private anchor binds the exact journal bytes, and c
 reserves space for maximum supported terminal usage, including overage. Scratch tests cover
 contention, interruption, stale and partial publications, and exact settlement.
 
+- [x] Project one attested ordinary pool window into a shared
+  [exposure observation](../../oc_providers/exposure_accounting.py)
+  (`codex/ordinary-exposure-accounting`). Synthetic checks cover retained attempt and usage
+  debits, cross-window holds, and the same bounded headroom across aliases in the protected
+  reader. The protected ledger source, continuity, and shared enforcement for named-set and
+  ordinary sends remain open.
 - [ ] Qualify independent deployment evidence for writer compatibility and scope continuity across
   rollback or loss of both files before wiring any public dispatch path. Require separate review
   of shared enforcement across existing and named sends.
