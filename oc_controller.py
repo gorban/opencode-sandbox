@@ -772,6 +772,15 @@ class Controller:
             return
         raise Denied()
 
+    def _reconciler(self, actor, subject):
+        if not _valid_principal(actor):
+            raise Denied()
+        if actor.role is Role.OPERATOR and actor == self._operators[subject.worker_enrollment]:
+            return
+        if actor.role is Role.JOB and actor.identifier == subject.channel:
+            return
+        raise Denied()
+
     def _request(self, request_id):
         if not _matches(request_id, _REQUEST_ID, 64):
             raise Denied()
@@ -1093,10 +1102,10 @@ class Controller:
             )
 
     def reconcile(self, actor: Principal, request_id: str) -> Status:
-        """Settle an UNCERTAIN request from the fixture adapter for an authorized reader."""
+        """Settle an UNCERTAIN request from the fixture adapter for the owning operator or job."""
         with self._lock:
             request = self._request(request_id)
-            self._reader(actor, request.payload.subject)
+            self._reconciler(actor, request.payload.subject)
             return self._reconcile_locked(request, request_id)
 
     def _reconcile(self, request_id: str) -> Status:

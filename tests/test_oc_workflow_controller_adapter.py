@@ -3080,6 +3080,96 @@ class TestReciprocalGate2Regressions(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_sp2_1_reconcile_proposal_denies_wrong_operator_and_orchestrator_on_host_internal(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, ctrl, _, _ = _build_env(Path(td))
+            try:
+                req, _ = _make_lease_request(plan, run_id="run_rec_auth", instance_name="lane-recauth")
+                rec = port.propose_run_lease(
+                    _OP_DASH, req, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                view = ctrl.view(_CTRL_OP, rec.request_id)
+
+                def _fail_once(**_kwargs: object) -> object:
+                    raise RuntimeError("transient busy")
+
+                st, _ = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=_fail_once,
+                )
+                self.assertEqual(st.state, oc_controller.State.UNCERTAIN)
+
+                wrong_op_host = Principal(Role.OPERATOR, "wrong_operator", channel="host_internal")
+                orch_host = Principal(Role.ORCHESTRATOR, "orch_1", channel="host_internal")
+                with self.assertRaises(WorkflowAuthError):
+                    port.reconcile_proposal(wrong_op_host, rec.request_id)
+                with self.assertRaises(WorkflowAuthError):
+                    port.reconcile_proposal(orch_host, rec.request_id)
+                self.assertEqual(
+                    ctrl.status(port._proposer_job, rec.request_id).state,
+                    oc_controller.State.UNCERTAIN,
+                )
+
+                host_job = Principal(Role.JOB, "host_reconciler", channel="host_internal")
+                settled = port.reconcile_proposal(host_job, rec.request_id)
+                self.assertEqual(settled.state, oc_controller.State.FAILED)
+            finally:
+                store.close()
+
+    def test_sp2_2_control_char_expansion_revocation_reason_rejected_before_tombstone_write(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, _, _, _ = _build_env(Path(td))
+            try:
+                orch = Principal(Role.ORCHESTRATOR, "orch_1", channel="orchestrator_mcp")
+                req = WorkflowRunLeaseRequest(
+                    run_id="run_ctrl_exp",
+                    workflow_id="builtin/health-observer",
+                    spec_digest="a" * 64,
+                    workflow_plan_digest="b" * 64,
+                    route_kind="synthetic",
+                    semantics_version="wave1-statechart-v1",
+                    instance_name="lane-ctrlexp",
+                    run_parameters_digest="c" * 64,
+                    autonomy="observe_only",
+                    requested_target_scope=EffectiveTargetScope(
+                        target_selector="bound_targets",
+                        bound_targets=("lane-ctrlexp",),
+                        allow_remote_workers=False,
+                    ),
+                    reachable_effects=OBSERVE_ONLY_ALLOWED_EFFECTS,
+                    lane_caps=LaneCaps(max_turns=0, max_review_rounds=0, max_spawns=0),
+                    max_decisions_spend_microusd=0,
+                    max_blind_check_spend_microusd=0,
+                    requested_ttl_us=3_600_000_000,
+                    owner_principal=orch.identifier,
+                    owner_role="orchestrator",
+                    limits_digest="d" * 64,
+                )
+                with store.write_tx() as conn:
+                    grant = port.mint_auto_observer_lease(
+                        conn,
+                        orch,
+                        req,
+                        clk.wall_us(),
+                        boottime_us=clk.boottime_us(),
+                        boot_id=clk.boot_id(),
+                    )
+                with self.assertRaises(WorkflowSchemaError) as cm:
+                    port.revoke_lease(orch, grant.run_id, "\x01" * 2731)
+                self.assertEqual(cm.exception.code, "INVALID_REASON")
+                self.assertFalse(port.unproved_revocation_latched)
+                self.assertFalse((store.state_dir / ".coord_degraded").exists())
+                self.assertTrue(port.shutdown_cleanly())
+                _ = plan
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

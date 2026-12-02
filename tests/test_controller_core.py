@@ -996,7 +996,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         with self.assertRaises(InvalidRequest):
             compute_controller_body_digest(TYPED_KIND_RUN_LEASE, {"deep": nested})
 
-        # G-P3-1: public Controller.reconcile settles UNCERTAIN for authorized operator/job and rejects unauthorized
+        # G-P3-1 / S-P2-1: public Controller.reconcile allows ONLY owning operator or job, denying ORCHESTRATOR & WORKER_HOST
         st = core.propose_typed(
             JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=base_run, ttl_ms=1_000
         )
@@ -1005,12 +1005,28 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         adapter.outcomes.append(Fault.LOST_APPLIED_REPLY)
         inv = core.invoke(JOB, st.request_id)
         self.assertEqual(inv.state, State.UNCERTAIN)
-        with self.assertRaises(Denied):
-            core.reconcile(Principal(Role.OPERATOR, "other-op"), st.request_id)
+        for bad_actor in (
+            "not-a-principal",
+            ORCHESTRATOR,
+            Principal(Role.WORKER_HOST, "worker-one"),
+            Principal(Role.OPERATOR, "other-op"),
+        ):
+            with self.assertRaises(Denied):
+                core.reconcile(bad_actor, st.request_id)
         rec = core.reconcile(OPERATOR, st.request_id)
         self.assertEqual(rec.state, State.SUCCEEDED)
         with self.assertRaises(Conflict):
             core.reconcile(JOB, st.request_id)
+
+        # Verify owning JOB can also reconcile an UNCERTAIN request
+        st2 = core.propose_typed(
+            JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body={**base_run, "run_id": "run_core_2"}, ttl_ms=1_000
+        )
+        view2 = core.view(OPERATOR, st2.request_id)
+        core.decide(OPERATOR, st2.request_id, view2.payload.revision, view2.digest, Decision.APPROVE)
+        adapter.outcomes.append(Fault.LOST_APPLIED_REPLY)
+        self.assertEqual(core.invoke(JOB, st2.request_id).state, State.UNCERTAIN)
+        self.assertEqual(core.reconcile(JOB, st2.request_id).state, State.SUCCEEDED)
 
 
 if __name__ == "__main__":

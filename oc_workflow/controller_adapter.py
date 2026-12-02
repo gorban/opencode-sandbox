@@ -15,7 +15,9 @@ from typing import Any, Callable, Mapping, Sequence
 import oc_controller
 from oc_workflow.canonical import (
     INSTANCE_NAME_RE,
+    canonical_json_bytes,
     canonical_json_str,
+    check_no_control_or_bidi,
     compute_run_parameters_digest,
     require_strict_int,
     validate_daemon_incarnation,
@@ -60,6 +62,7 @@ from oc_workflow.ports import (
     read_clock_bracket,
 )
 from oc_workflow.staging import (
+    MAX_TOMBSTONE_BYTES,
     degraded_marker_present_or_unsafe,
     has_revocation_tombstone,
     mark_store_degraded_best_effort,
@@ -562,19 +565,47 @@ class _PendingLeaseProposal:
     admit_fn: Callable[..., WorkflowRunLeaseGrant] | None = None
 
 
-def _validate_revocation_reason(reason: object) -> str:
+def _validate_revocation_reason(
+    reason: object,
+    *,
+    actor_identifier: str = "",
+    run_id: str | None = None,
+) -> str:
     if type(reason) is not str or not reason.strip():
         raise WorkflowSchemaError("INVALID_REASON", "revocation reason must be a non-empty str")
     try:
         encoded = reason.encode("utf-8")
+        actor_bytes = actor_identifier.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise WorkflowSchemaError(
-            "INVALID_REASON", "revocation reason must be valid UTF-8"
+            "INVALID_REASON", "revocation reason and actor must be valid UTF-8"
         ) from exc
     if len(encoded) > MAX_REVOCATION_REASON_BYTES:
         raise WorkflowSchemaError(
             "INVALID_REASON",
             f"revocation reason exceeds {MAX_REVOCATION_REASON_BYTES} UTF-8 bytes",
+        )
+    if len(actor_bytes) > 256:
+        raise WorkflowSchemaError(
+            "INVALID_REASON",
+            "revocation actor identifier exceeds 256 UTF-8 bytes",
+        )
+    try:
+        check_no_control_or_bidi(reason, label="reason", allow_newlines=True)
+    except WorkflowSchemaError as exc:
+        raise WorkflowSchemaError("INVALID_REASON", str(exc)) from exc
+    sample_payload = canonical_json_bytes(
+        {
+            "reason": reason,
+            "revoked_at_us": (1 << 63) - 1,
+            "revoked_by": actor_identifier,
+            "run_id": run_id if run_id is not None else ("x" * 128),
+        }
+    )
+    if len(sample_payload) > MAX_TOMBSTONE_BYTES:
+        raise WorkflowSchemaError(
+            "INVALID_REASON",
+            f"serialized revocation tombstone ({len(sample_payload)} bytes) exceeds {MAX_TOMBSTONE_BYTES} bytes",
         )
     return reason
 
@@ -680,6 +711,8 @@ def _grant_matches_pending_request(
     *,
     request_id: str,
     req: WorkflowRunLeaseRequest,
+    daemon_incarnation: str,
+    invoke_wall: int,
     grant_exp_us: int,
     grant_boot_exp_us: int,
     current_boot_id: str,
@@ -700,6 +733,10 @@ def _grant_matches_pending_request(
         and grant.instance_name == req.instance_name
         and _safe_str_equal(grant.run_parameters_digest, req.run_parameters_digest)
         and grant.lease_request_id == request_id
+        and grant.grant_generation >= 1
+        and grant.daemon_incarnation == daemon_incarnation
+        and grant.issued_at_us == invoke_wall
+        and grant.revoked is False
         and grant.owner_principal == req.owner_principal
         and grant.owner_role == req.owner_role
         and grant.autonomy == req.autonomy
@@ -712,6 +749,25 @@ def _grant_matches_pending_request(
         and grant.expires_at_us == grant_exp_us
         and grant.boottime_expires_at_us == grant_boot_exp_us
         and grant.boot_id == current_boot_id
+    )
+
+
+def _reconciled_grant_matches_pending_request(
+    grant: WorkflowRunLeaseGrant,
+    req: WorkflowRunLeaseRequest,
+) -> bool:
+    return (
+        grant.run_id == req.run_id
+        and grant.workflow_id == req.workflow_id
+        and _safe_str_equal(grant.spec_digest, req.spec_digest)
+        and _safe_str_equal(grant.workflow_plan_digest, req.workflow_plan_digest)
+        and grant.route_kind == req.route_kind
+        and grant.semantics_version == req.semantics_version
+        and grant.instance_name == req.instance_name
+        and _safe_str_equal(grant.run_parameters_digest, req.run_parameters_digest)
+        and grant.owner_principal == req.owner_principal
+        and grant.owner_role == req.owner_role
+        and grant.autonomy == req.autonomy
     )
 
 
@@ -1003,7 +1059,11 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         revocation_persist_deadline_ms: int = REVOCATION_PERSIST_DEADLINE_MS,
         human_input_lease_checker: Callable[[str], bool] | None = None,
     ) -> tuple["ControllerWorkflowLeasePort", oc_controller.Controller]:
-        """Construct a wired (ControllerWorkflowLeasePort, oc_controller.Controller) pair."""
+        """Construct a wired (ControllerWorkflowLeasePort, oc_controller.Controller) pair.
+
+        Note: omitting human_input_lease_checker (None) fails closed (has_active_human_input_lease
+        returns True); production callers driving live targeted lanes must supply a checker.
+        """
         valid_op = validate_controller_principal_id(operator_id, label="operator_id")
         valid_inc = validate_daemon_incarnation(daemon_incarnation)
         ctrl_inc = (
@@ -1235,8 +1295,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         actor: Principal,
         request_id: str,
     ) -> oc_controller.Status:
-        """Reconcile an UNCERTAIN controller request for an operator or host-internal caller."""
-        if actor.channel == "host_internal":
+        """Reconcile an UNCERTAIN controller request for the owning operator or host-internal job."""
+        if actor.channel == "host_internal" and actor.role == Role.JOB:
             ctrl_actor = self._proposer_job
         else:
             ctrl_actor = _translate_operator_principal(actor)
@@ -1572,7 +1632,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 if self._dispatch_contexts.get(request_id) is ctx:
                     del self._dispatch_contexts[request_id]
 
-        if invoke_status.revoked or invoke_status.state in _TERMINAL_CONTROLLER_STATES:
+        if _is_settled_controller_status(invoke_status):
             self.settle_proposal(request_id)
         receipt = self.get_dispatch_receipt(request_id)
         return invoke_status, (receipt.resumed_runs if receipt is not None else ())
@@ -1749,10 +1809,17 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             grant,
             request_id=request_id,
             req=pending.req,
+            daemon_incarnation=self.daemon_incarnation,
+            invoke_wall=invoke_wall,
             grant_exp_us=grant_exp_us,
             grant_boot_exp_us=grant_boot_exp_us,
             current_boot_id=current_boot_id,
         ):
+            try:
+                validate_opaque_id(grant.run_id, label="run_id")
+                self._enforce_post_commit_revocation(grant.run_id, request_id)
+            except Exception:
+                pass
             return self._record_definite_failure(
                 request_id,
                 error_code="APPROVED_BODY_MISMATCH",
@@ -1942,6 +2009,16 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             return oc_controller.Outcome.UNKNOWN
 
         with self._lock:
+            pending_lease = self._pending_by_req_id.get(request_id)
+        body_mismatch = (
+            pending_lease is not None
+            and not _reconciled_grant_matches_pending_request(grant, pending_lease.req)
+        )
+        if body_mismatch and not is_revoked:
+            is_revoked = True
+            grant = replace(grant, revoked=True)
+
+        with self._lock:
             if is_revoked:
                 self._revoked_run_ids.add(grant.run_id)
             self._grants[grant.run_id] = grant
@@ -1951,6 +2028,8 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 grant=grant,
             )
             self._settle_proposal_locked(request_id)
+        if body_mismatch:
+            self._enforce_post_commit_revocation(grant.run_id, request_id)
         return oc_controller.Outcome.SUCCEEDED
 
     def _reconcile_resume_batch(
@@ -2351,7 +2430,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         reason: str,
     ) -> WorkflowLeaseRevocation:
         validate_opaque_id(run_id, label="run_id")
-        _validate_revocation_reason(reason)
+        _validate_revocation_reason(reason, actor_identifier=actor.identifier, run_id=run_id)
 
         with self._lock:
             if self._shutdown_state != "running":
@@ -2436,7 +2515,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         *,
         reason: str,
     ) -> oc_controller.Status:
-        _validate_revocation_reason(reason)
+        _validate_revocation_reason(reason, actor_identifier=actor.identifier)
         ctrl_operator = _translate_operator_principal(actor)
 
         with self._lock:
