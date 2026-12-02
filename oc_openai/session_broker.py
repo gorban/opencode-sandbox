@@ -2608,21 +2608,17 @@ class _SessionSlotCoordinator:
 
     def _claim_retire_ownership(self, state: _SlotState) -> tuple[bool, bool, str | None]:
         """Return (already_done, claimed, fallback_relay_id_to_remove)."""
-        timed_out = False
-        fallback_rid: str | None = None
         with self._lock:
             if state.exited and state.lease_confirmed_released and not state.retire_timed_out:
                 return True, False, None
-            if state.retire_owner_active or state.retire_timed_out:
-                state.retire_timed_out = True
-                timed_out = True
-                rid = state.relay_id
-                fallback_rid = rid if (rid is not None and rid not in self._removed_containers) else None
-            else:
+            if not (state.retire_owner_active or state.retire_timed_out):
                 state.retire_owner_active = True
                 return False, True, None
-        if timed_out:
-            self._deny_slot_release(state)
+            # Another owner is still retiring this slot, or already timed out: never release it here.
+            state.retire_timed_out = True
+            rid = state.relay_id
+            fallback_rid = rid if (rid is not None and rid not in self._removed_containers) else None
+        self._deny_slot_release(state)
         return False, False, fallback_rid
 
     def _run_slot_shutdown_step(self, state: _SlotState, action: Callable[[], None], flag_attr: str) -> None:
@@ -3326,10 +3322,10 @@ def _open_single_admitted_slot(
     except BaseException:
         slot_cm.__exit__(None, None, None)
         raise
-    grant_dir = ""
     if handle.relay_paths is not None:
         grant_dir = str(handle.relay_paths.grant_dir)
-    elif _is_legacy_openai_handle(handle, allow_legacy=allow_legacy):
+    else:
+        # _validate_slot_handle above admits a handle without relay_paths only as a legacy OpenAI handle.
         grant_dir = str(getattr(handle.job, "grant", ""))
     _notify_slot_begin(
         proof_options, slot_key, container_name=cname,
