@@ -80,14 +80,16 @@ reservation explicitly in this index.
   - [*] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
     `parallel_lanes`, coupled stage/subagent route pools & workflow queue with concurrency limits
     and blocker annotations):** extend `oc_workflow/` and `oc_controller.py` for
-    `semantics_version = "wave2-statechart-v1"` (22-key covered run-lease body + 18-key resume
-    entry), typed stage input/output contracts with default-deny provenance bindings and
-    `workflow_stage_contract_changed` delta trigger, host-generated tables + Mermaid diagram
-    (`oc_workflow/diagram.py`), read-only `scout_lane`, bounded `parallel_lanes`, coupled
-    per-stage/subagent `(route_id, reasoning_effort)` pools (`orchestrator_pick_from_pool`),
-    `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with workstation/remote
-    concurrency caps and fail-closed blocker annotations (`oc_workflow/queue.py`) — **PRD N
-    workflows & supervision** (Gate 1 design in
+    `semantics_version = "wave2-statechart-v1"` (25-key covered run-lease body with anti-forgery
+    `display_summary` and `worker_target` binding + 18-key `semantics_version`-dispatched resume
+    entry), typed stage input/output contracts with origin-and-chooser provenance bindings and
+    `workflow_stage_contract_changed` delta trigger, host-generated tables + allowlisted Mermaid
+    diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`
+    with deterministic merge, coupled per-stage/subagent `(route_id, reasoning_effort)` pools
+    (`host_auto_fallback` / `orchestrator_pick_from_pool` with mandatory `QuotaLedger`
+    reservation), `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed
+    worker registry, workstation/remote concurrency caps and fail-closed blocker annotations
+    (`oc_workflow/queue.py`) — **PRD N workflows & supervision** (Gate 1 design in
     [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Untouched seams:
     `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`,
     `oc_orchestrator/`, and `apps/dashboard/` remain untouched.
