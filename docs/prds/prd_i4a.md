@@ -25,6 +25,14 @@ Parent: [I4 model gateway](prd_i4.md) · related: [I3a worker isolation](prd_i3a
   workstation helper owns consent and provider credentials. Expose only the
   trigger for an already-approved request and its redacted result.
 
+- [x] Retain a bounded [historical model-catalog receipt](../../oc_openai/historical_catalog.py)
+  from the existing explicit workstation `openai verify` model lookup
+  (`codex/openai-historical-catalog-receipt`, Gate 1 R3 `1383640d`).
+  Bind publication to the exact state inode used at dispatch and keep the receipt
+  separate from the current and archived credential writers. The provider-local
+  named readback exposes only observation time and allowlisted model IDs. Current
+  readiness, billing, exposure, protected continuity and public launch remain open.
+
 ## Gate 1 walkthrough
 
 After foreground consent with `[y/N]`, display a single-use browser-start

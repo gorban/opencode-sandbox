@@ -1,6 +1,6 @@
 """Portable coverage for the private managed launch handoff. No Podman or provider traffic."""
 
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from dataclasses import replace
 import fcntl
 from functools import partial
@@ -25,7 +25,8 @@ from oc_openai.cli import StreamTerminal
 from oc_openai.managed import runtime
 from oc_openai.session_adapter import OpenAISessionAdapter
 from oc_providers.catalog import (
-    LaunchRefusedError, ResolvedLaunchPlan, plan_interactive_launch, revalidate_interactive_launch,
+    DiscoveryReadiness, DiscoverySuggestionStatus, DiscoveryUiMode, LaunchRefusedError, ResolvedLaunchPlan,
+    plan_interactive_launch, revalidate_interactive_launch,
 )
 from oc_providers import config as provider_config
 from oc_providers.config import LaunchDefaults, ProviderConfig
@@ -39,7 +40,9 @@ from oc_providers.contracts import (
     RelayMountPaths,
     SlotHandle,
 )
+from oc_providers.ordinary_discovery_reader import ProfileReadback
 from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
+from tests import test_ordinary_discovery_reader as discovery_fixture
 
 
 def _test_slot_handle(
@@ -1211,3 +1214,405 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(worker.call_count, int(replacement_phase == "worker"))
                 attach.assert_not_called()
                 cleanup.assert_called_once()
+
+
+class RecordingOrdinaryOwner:
+    def __init__(self, binding):
+        self.binding = binding
+        self.bind = Mock(return_value=binding)
+        self.require_current = Mock()
+        self.require_current.return_value = None
+        self.accept_discovery = Mock(side_effect=self.accept)
+        self.before_accept = None
+        self.deliveries = []
+        self.reserved = binding
+
+    def accept(self, binding, result, deadline, window_check):
+        if self.before_accept is not None:
+            self.before_accept(window_check)
+        if self.reserved is not binding:
+            raise RuntimeError("stale owner forbidden marker")
+        window_check()
+        self.reserved = None
+        self.deliveries.append((binding, result, deadline))
+
+
+class OrdinaryAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = self._protected_fixture()
+        self.intent = {
+            "instance": "default", "cwd": "construct", "provider_filter": "",
+            "cli_ui_mode": "full", "workspace_mode": "automatic", "caller_cwd": "/home/example",
+            "lifecycle_dir": str(self.fixture.root / "unused-state"), "sandbox": str(self.fixture.sandbox),
+            "worktree_repo": "", "worktree_branch": "",
+        }
+        self.terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+
+    def _protected_fixture(self, *, placement=discovery_fixture.PLACEMENT, config=None):
+        fixture = discovery_fixture.OrdinaryDiscoveryReaderTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        if config is not None:
+            fixture.configure(config)
+        route = f"sandbox/{placement.ui_mode.value}/{placement.topology}"
+        fixture.approve(
+            fixture.make_rule(discovery_fixture.PERSONAL, route=route, models=("Model-common", discovery_fixture.MODEL)),
+            fixture.make_rule(discovery_fixture.GOOGLE, route=route),
+            fixture.make_rule(discovery_fixture.CLAUDE, route=route),
+        )
+        fixture.local.profiles[discovery_fixture.WORK] = ProfileReadback(
+            discovery_fixture.WORK, placement, DiscoveryReadiness.UNQUALIFIED, None, (),
+        )
+        if placement != discovery_fixture.PLACEMENT:
+            for target, profile in fixture.local.profiles.items():
+                fixture.local.profiles[target] = replace(profile, placement=placement)
+            for target, mapping in fixture.local.mappings.items():
+                fixture.local.mappings[target] = replace(mapping, placement=placement)
+        return fixture
+
+    def _binding(self, *, fixture=None, placement=discovery_fixture.PLACEMENT):
+        fixture = self.fixture if fixture is None else fixture
+        return admission.OrdinaryAdmissionBinding(
+            tuple(sorted(self.intent.items())), placement, fixture.local.expected_epoch,
+            fixture.config, fixture.store, fixture.local,
+            replace(discovery_fixture.CLAUDE, model=discovery_fixture.MODEL),
+        )
+
+    def _run(self, owner, *, alter=None, watcher=True, prepare_route=None, expected_reads=1):
+        with make_channel() as (channel, send, receive), ExitStack() as stack:
+            send_frame(send, self.intent)
+            stack.enter_context(patch.object(self.terminal, "attended", return_value=True))
+            if not watcher:
+                stack.enter_context(patch.object(channel, "watch_owner"))
+            read = stack.enter_context(patch.object(channel, "read_frame", wraps=channel.read_frame))
+            forbidden = (
+                (channel, "acknowledge"),
+                (admission, "_expected_workspace"),
+                (admission, "_plan_admitted_launch"),
+                (admission, "load_managed_provider_config_with_digest"),
+                (broker, "_qualify_session"),
+                (broker, "_resolve_adapters_and_lock_dir"),
+                (broker, "_run_admitted_session"),
+                (broker, "_open_single_admitted_slot"),
+                (broker, "_start_and_verify_slot_relay"),
+                (broker, "_start_session_agent"),
+                (broker, "_attach_session_worker"),
+                (OpenAISessionAdapter, "preflight_for_admission"),
+                (OpenAISessionAdapter, "open_slot"),
+                (subprocess, "Popen"),
+            )
+            sentinels = [
+                stack.enter_context(patch.object(owner_module, method, side_effect=AssertionError(method)))
+                for owner_module, method in forbidden
+            ]
+            if alter is not None:
+                alter(channel, send)
+            try:
+                return admission.run_admission_session(
+                    channel, self.terminal, prepare_route=prepare_route, ordinary_owner=owner,
+                )
+            finally:
+                for sentinel in sentinels:
+                    sentinel.assert_not_called()
+                self.assertEqual(read.call_count, expected_reads)
+                if owner.bind.called:
+                    self.assertEqual(owner.bind.call_args.args[1], read.call_args.args[0])
+                self.assertEqual(select.select([receive], [], [], 0)[0], [])
+                self.assertIsNone(channel._watcher)
+
+    def _assert_delivered(self, owner, local):
+        self.assertEqual(len(owner.deliveries), 1)
+        binding, result, deadline = owner.deliveries[0]
+        self.assertIs(binding, owner.binding)
+        self.assertGreater(deadline, time.monotonic())
+        owner.bind.assert_called_once_with(tuple(sorted(self.intent.items())), deadline)
+        self.assertEqual(owner.require_current.call_count, 2)
+        for readback in owner.require_current.call_args_list:
+            self.assertIs(readback.args[0], binding)
+            self.assertEqual(readback.args[1], deadline)
+        owner.accept_discovery.assert_called_once()
+        self.assertEqual(local.values("open"), [binding.placement])
+        self.assertEqual(local.calls[-2:], [("verify", None), ("exit", None)])
+        self.assertEqual(local.values("epoch"), [None, None])
+        return result
+
+    def test_foreground_admission_delivers_one_keyless_three_kind_config(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        with patch.object(self.fixture.local, "open_read", wraps=self.fixture.local.open_read) as read:
+            self.assertEqual(self._run(owner), 0)
+        result = self._assert_delivered(owner, self.fixture.local)
+        read.assert_called_once_with(owner.binding.placement, owner.deliveries[0][2])
+        stock = json.loads(result.config_bytes)
+        self.assertEqual(
+            {scope: tuple(provider["models"]) for scope, provider in stock["providers"].items()},
+            {
+                "openai--personal": ("Model-common", "model-common"),
+                "google--personal": ("model-common",),
+                "claude--work": ("model-common",),
+            },
+        )
+        self.assertEqual(stock["model"], "claude--work/model-common")
+        self.assertIs(result.catalog.suggestion_status, DiscoverySuggestionStatus.SELECTED)
+        self.assertEqual(result.catalog.suggestion, owner.binding.saved_row)
+        self.assertNotIn(b"apiKey", result.config_bytes)
+        self.assertNotIn(b"private-", result.config_bytes)
+
+    def test_explicit_mini_and_config_bound_default_keep_the_narrowed_scope(self):
+        placement = replace(discovery_fixture.PLACEMENT, ui_mode=DiscoveryUiMode.MINI)
+        config = discovery_fixture.CONFIG + b"\n[launch]\nmini = true\n"
+        for mode in ("mini", "default"):
+            with self.subTest(mode=mode):
+                self.intent.update(cli_ui_mode=mode, provider_filter="claude/work")
+                fixture = self._protected_fixture(placement=placement, config=config)
+                owner = RecordingOrdinaryOwner(self._binding(fixture=fixture, placement=placement))
+                self.assertEqual(self._run(owner), 0)
+                result = self._assert_delivered(owner, fixture.local)
+                self.assertEqual(fixture.local.values("profile"), [discovery_fixture.CLAUDE])
+                self.assertEqual(tuple(json.loads(result.config_bytes)["providers"]), ("claude--work",))
+
+    def test_binding_refuses_changed_request_explicit_mode_or_invalid_evidence(self):
+        binding = self._binding()
+        epoch = binding.config_observation
+        inconsistent = {
+            "intent": replace(binding, intent=binding.intent[:-1]),
+            "placement": replace(binding, placement=replace(binding.placement, ui_mode=DiscoveryUiMode.MINI)),
+            "missing evidence": replace(binding, config_observation=replace(epoch, evidence=None)),
+            "invalid ancestry": replace(
+                binding, config_observation=replace(epoch, evidence=replace(epoch.evidence, ancestry="invalid")),
+            ),
+        }
+        for field, candidate in inconsistent.items():
+            with self.subTest(field=field):
+                owner = RecordingOrdinaryOwner(candidate)
+                self.assertEqual(self._run(owner), 1)
+                self.assertFalse(owner.deliveries)
+                owner.accept_discovery.assert_not_called()
+        self.assertFalse(self.fixture.local.calls)
+
+    def test_coherent_other_source_cannot_replace_the_bound_config(self):
+        expected = self._binding()
+        other = self._protected_fixture(config=discovery_fixture.CONFIG + b"\n# other epoch and digest\n")
+        other_epoch = other.local.expected_epoch
+        self.assertNotEqual(expected.config_observation.epoch, other_epoch.epoch)
+        self.assertNotEqual(expected.config_observation.evidence.digest, other_epoch.evidence.digest)
+        self.assertNotEqual(expected.config_observation.evidence.ancestry, other_epoch.evidence.ancestry)
+        self.assertEqual(len(other.build_stock_config().catalog.rows), 4)
+        other.local.calls.clear()
+        owner = RecordingOrdinaryOwner(replace(expected, config=other.config, policy=other.store, authority=other.local))
+        self.assertEqual(self._run(owner), 1)
+        self.assertEqual(other.local.calls, [("open", expected.placement), ("epoch", None), ("exit", None)])
+        owner.accept_discovery.assert_not_called()
+
+    def test_epoch_change_with_identical_config_bytes_refuses_at_final_readback(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        local = self.fixture.local
+
+        def change_epoch(operation, _value):
+            if operation == "epoch" and len(local.values("epoch")) == 2:
+                local.expected_epoch = replace(local.expected_epoch, epoch=local.expected_epoch.epoch + 1)
+
+        local.hook = change_epoch
+        self.assertEqual(self._run(owner), 1)
+        self.assertEqual(local.values("epoch"), [None, None])
+        self.assertEqual(local.calls[-1], ("exit", None))
+        self.assertEqual(local.expected_epoch.evidence, owner.binding.config_observation.evidence)
+        owner.accept_discovery.assert_not_called()
+
+    def test_other_profile_placement_refuses_before_delivery(self):
+        local = self.fixture.local
+        target = discovery_fixture.GOOGLE
+        profile = local.profiles[target]
+        other = replace(profile.placement, topology="other-worker")
+        local.profiles[target] = replace(profile, placement=other)
+        owner = RecordingOrdinaryOwner(self._binding())
+        self.assertEqual(self._run(owner), 1)
+        self.assertIn(target, local.values("profile"))
+        self.assertEqual(local.calls[-1], ("exit", None))
+        owner.accept_discovery.assert_not_called()
+
+    def test_lost_config_evidence_refuses_at_final_readback(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        local = self.fixture.local
+
+        def lose_evidence(operation, _value):
+            if operation == "epoch" and len(local.values("epoch")) == 2:
+                local.expected_epoch = replace(local.expected_epoch, evidence=None)
+
+        local.hook = lose_evidence
+        self.assertEqual(self._run(owner), 1)
+        self.assertEqual(local.values("epoch"), [None, None])
+        self.assertEqual(local.calls[-1], ("exit", None))
+        owner.accept_discovery.assert_not_called()
+
+    def test_pre_and_post_read_cancellation_leave_no_delivery(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        self.assertEqual(self._run(owner, alter=lambda channel, _: channel.cancelled.set()), 1)
+        owner.bind.assert_not_called()
+        self.assertFalse(self.fixture.local.calls)
+
+        def cancel_at_exit(channel, _send):
+            def cancel(operation, _value):
+                if operation == "exit":
+                    channel.cancelled.set()
+
+            self.fixture.local.hook = cancel
+
+        self.assertEqual(self._run(owner, alter=cancel_at_exit), 1)
+        self.assertEqual(self.fixture.local.calls[-1], ("exit", None))
+        owner.accept_discovery.assert_not_called()
+
+    def test_in_point_extra_input_or_foreground_loss_refuses_with_idle_watcher(self):
+        for event in ("input", "foreground", "cancel"):
+            with self.subTest(event=event):
+                owner = RecordingOrdinaryOwner(self._binding())
+
+                def arrange(channel, send):
+                    def before_accept(_window_check):
+                        if event == "input":
+                            os.write(send, b"unexpected extra control input\n")
+                        if event == "foreground":
+                            self.terminal.attended.return_value = False
+                        if event == "cancel":
+                            channel.cancelled.set()
+
+                    owner.before_accept = before_accept
+
+                self.assertEqual(self._run(owner, alter=arrange, watcher=False), 1)
+                owner.accept_discovery.assert_called_once()
+                self.assertFalse(owner.deliveries)
+
+    def test_owner_cannot_report_success_after_swallowing_failed_window_check(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        failures = []
+
+        def swallow(_binding, _result, _deadline, window_check):
+            for attended in (False, True):
+                self.terminal.attended.return_value = attended
+                try:
+                    window_check()
+                except LaunchRefusedError:
+                    failures.append(attended)
+
+        owner.accept_discovery.side_effect = swallow
+        self.assertEqual(self._run(owner, watcher=False), 1)
+        self.assertEqual(failures, [False, True])
+        self.assertFalse(owner.deliveries)
+
+    def test_receiver_must_check_window_and_return_none(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        owner.accept_discovery.side_effect = None
+        owner.accept_discovery.return_value = None
+        self.assertEqual(self._run(owner), 1)
+        self.assertFalse(owner.deliveries)
+
+        def checked_without_accepting(_binding, _result, _deadline, window_check):
+            window_check()
+            return False
+
+        owner.accept_discovery.side_effect = checked_without_accepting
+        self.assertEqual(self._run(owner), 1)
+        self.assertFalse(owner.deliveries)
+
+    def test_no_final_window_recheck_after_receiver_commits(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+
+        def cancel_after_commit(channel, _send):
+            def commit_then_cancel(*args):
+                owner.accept(*args)
+                channel.cancelled.set()
+
+            owner.accept_discovery.side_effect = commit_then_cancel
+
+        self.assertEqual(self._run(owner, alter=cancel_after_commit, watcher=False), 0)
+        self._assert_delivered(owner, self.fixture.local)
+
+    def test_stale_owner_at_delivery_and_non_none_current_status_refuse(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+
+        def retire_reservation(_window_check):
+            owner.reserved = None
+
+        owner.before_accept = retire_reservation
+        self.assertEqual(self._run(owner), 1)
+        owner.accept_discovery.assert_called_once()
+        self.assertFalse(owner.deliveries)
+        self.assertNotIn("forbidden marker", self.terminal.errors.getvalue())
+
+        owner = RecordingOrdinaryOwner(self._binding())
+        owner.require_current.return_value = False
+        self.assertEqual(self._run(owner), 1)
+        owner.accept_discovery.assert_not_called()
+
+    def test_deadline_expiring_during_acceptance_refuses_commit(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        admission_clock = Mock(wraps=time)
+
+        def expire(_window_check):
+            admission_clock.monotonic.return_value = owner.bind.call_args.args[1] + 1
+
+        owner.before_accept = expire
+        with patch.object(admission, "time", admission_clock):
+            self.assertEqual(self._run(owner, watcher=False), 1)
+        owner.accept_discovery.assert_called_once()
+        self.assertFalse(owner.deliveries)
+
+    def test_owner_callback_errors_are_redacted_and_control_exceptions_propagate(self):
+        marker = "private callback exception marker"
+        for name in ("bind", "require_current", "accept_discovery"):
+            for error in (LaunchRefusedError("test_error", marker), ProviderIntegrityError("test_error", marker)):
+                with self.subTest(callback=name, type=type(error)):
+                    owner = RecordingOrdinaryOwner(self._binding())
+                    getattr(owner, name).side_effect = error
+                    self.assertEqual(self._run(owner), 1)
+                    self.assertFalse(owner.deliveries)
+                    self.assertNotIn(marker, self.terminal.errors.getvalue())
+
+        for error in (KeyboardInterrupt(), SystemExit(42)):
+            with self.subTest(type=type(error)):
+                owner = RecordingOrdinaryOwner(self._binding())
+                owner.accept_discovery.side_effect = error
+                with self.assertRaises(type(error)) as caught:
+                    self._run(owner)
+                self.assertIs(caught.exception, error)
+                self.assertFalse(owner.deliveries)
+                self.assertEqual(self.fixture.local.calls[-1], ("exit", None))
+
+    def test_authority_cleanup_refusal_remains_a_safe_reader_error(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        local = self.fixture.local
+        local.fail_exit = RuntimeError("private authority cleanup marker")
+        self.assertEqual(self._run(owner), 1)
+        self.assertEqual(local.calls[-1], ("exit", None))
+        owner.accept_discovery.assert_not_called()
+        diagnostics = self.terminal.errors.getvalue()
+        self.assertIn("Ordinary provider discovery", diagnostics)
+        self.assertNotIn("private authority cleanup marker", diagnostics)
+
+    def test_authority_cannot_suppress_interruption_from_a_protected_read(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        local = self.fixture.local
+        interruption = KeyboardInterrupt()
+        local.suppress = True
+
+        def interrupt(operation, _value):
+            if operation == "profile":
+                raise interruption
+
+        local.hook = interrupt
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self._run(owner)
+        self.assertIs(caught.exception, interruption)
+        self.assertEqual(local.calls[-1], ("exit", None))
+        owner.accept_discovery.assert_not_called()
+
+    def test_timeout_malformed_frame_and_competing_factory_refuse_before_bind(self):
+        owner = RecordingOrdinaryOwner(self._binding())
+        with patch.object(admission, "ADMISSION_SECONDS", -1):
+            self.assertEqual(self._run(owner), 1)
+        self.intent["unexpected"] = "anything"
+        self.assertEqual(self._run(owner), 1)
+        factory = Mock()
+        self.assertEqual(self._run(owner, prepare_route=factory, expected_reads=0), 1)
+        factory.assert_not_called()
+        owner.bind.assert_not_called()
+        self.assertFalse(self.fixture.local.calls)

@@ -142,6 +142,12 @@ whereas a lost reply after a completed write can be reconciled from the durable 
 locks from earlier synthetic runs are not a legacy ready state: inspect and regenerate those
 fixtures rather than reopening or silently migrating them.
 
+- [x] Retain the [allowlisted historical catalog](../../oc_google/registration.py) in the exact
+  native cold-retirement publication (`codex/google-historical-catalog-receipt`). The metadata-only
+  readback samples the pinned journal without opening credentials. Existing v1 registrations still
+  report status, and only a verified v2 record provides catalog evidence. Synthetic tests cover
+  retirement, interrupted publication, and the historical receipt that can remain after a later
+  runtime cleanup failure. Current account and live launch qualification remain open.
 - [x] Record the guest-side catalog fixture from source tree
   `b29cb18440b3481338262133ebaaabde18d23968`. Verify three named catalogs, two Flash candidates,
   zero prompts, six native retirements, and an empty scoped native inventory. A separate root
