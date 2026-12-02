@@ -1,6 +1,7 @@
 """Exercise registry and connection publication through the workstation facade."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import fcntl
 from io import BytesIO
 import json
@@ -833,3 +834,303 @@ class HistoricalCatalogTests(unittest.TestCase):
         self.receipt.chmod(0o600)
         self.assertEqual(refresh_intent(), original)
         self.assertEqual(self.receipt.stat().st_size, MAX_STATE)
+
+
+class ScriptedConnection:
+    """A connection whose answers the test sets per registration directory; nothing reaches a provider."""
+
+    def __init__(self, directory, script):
+        self.directory = directory
+        self.script = script
+
+    def _answer(self, name, default=None):
+        value = self.script.get((self.directory.name, name), self.script.get(name, default))
+        if isinstance(value, BaseException):
+            raise value
+        return value() if callable(value) else value
+
+    def revocation_unconfirmed(self):
+        return self._answer("revocation_unconfirmed", False)
+
+    def reclaimable_registration(self, **_options):
+        return self._answer("reclaimable_registration", False)
+
+    def status(self):
+        return self._answer("status", "connected")
+
+    def require_switchable(self, **_options):
+        self._answer("require_switchable")
+
+    def binding(self, **_options):
+        return self._answer("binding", "binding")
+
+    def has_active_leases(self, **_options):
+        return self._answer("has_active_leases", False)
+
+    def physical_host_for_retirement(self):
+        return self._answer("physical_host_for_retirement")
+
+    def begin_disconnect(self, **_options):
+        return self._answer("begin_disconnect", "retirement")
+
+    def finish_disconnect(self, _retirement):
+        return self._answer("finish_disconnect", True)
+
+    def fenced_write(self, binding, fence, action):
+        self._answer("fenced_write")
+        with fence():
+            return action()
+
+    @contextmanager
+    def session_lease(self, binding, job, **_options):
+        self._answer("lease_enter")
+        try:
+            yield "lease"
+        finally:
+            self._answer("lease_exit")
+
+
+class ProfileBackendEdgeTests(unittest.TestCase):
+    def setUp(self):
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oc-i4a-profile-", dir=home)))
+        self.script = {}
+
+    def backend(self, *, reviewed=True):
+        return ProfileBackend(self.state, connection=lambda path: ScriptedConnection(path, self.script),
+                              reviewed=reviewed)
+
+    def save(self, backend, label, client):
+        candidate = backend.profiles.begin(label)
+        with backend.profiles.publish(candidate, client):
+            pass
+        return backend.profiles.selected()
+
+    def assertReason(self, reason, operation, *args, **kwargs):
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            operation(*args, **kwargs)
+        self.assertIs(caught.exception.reason, reason)
+
+    def test_an_unreviewed_backend_refuses_every_entry_point(self):
+        backend = self.backend(reviewed=False)
+        operations = (
+            backend.verify, backend.active_connection, lambda: backend.profile_connection("personal"),
+            lambda: backend.connect("personal"), lambda: backend.require_acceptance(None),
+            lambda: backend.session_lease("personal", "epoch", None, None).__enter__(),
+            lambda: backend.recovery_proof(None, "a" * 64).__enter__(),
+        )
+        for operation in operations:
+            with self.subTest(operation=operation):
+                self.assertReason(cli.Reason.QUALIFICATION, operation)
+        with self.assertRaisesRegex(ConnectionError, "historical_catalog_unavailable"):
+            backend.read_historical_catalog("personal")
+        self.assertFalse((self.state / "profiles").exists())
+
+    def test_no_active_registration_refuses_the_billed_operations(self):
+        backend = self.backend()
+        for operation in (backend.verify, backend.active_connection, lambda: backend.require_acceptance(None),
+                          lambda: backend.require_acceptance(None, recovery=object()),
+                          lambda: backend.propose(None), lambda: backend.prove(None),
+                          lambda: backend.recovery_proof(None, "a" * 64).__enter__()):
+            with self.subTest(operation=operation):
+                self.assertReason(cli.Reason.CONNECTION_CHANGED, operation)
+        self.assertReason(cli.Reason.PROFILE_NOT_FOUND, backend.profile_connection, "personal")
+        for label in ("missing", 7):
+            with self.subTest(label=label), self.assertRaisesRegex(ConnectionError, "historical_catalog_unavailable"):
+                backend.read_historical_catalog(label)
+
+    def test_connection_failures_are_mapped_on_status_selection_and_binding(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        self.save(backend, "work", "client-two")
+        self.script["status"] = ConnectionError("managed_retirement_incomplete")
+        self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.status)
+        del self.script["status"]
+        self.script[(personal.directory.name, "binding")] = ConnectionError("openai_reconnect_required")
+        self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.select, "personal")
+        self.assertEqual(backend.active_label(), "work")
+        self.script["require_switchable"] = ConnectionError("managed_retirement_incomplete")
+        self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.select, "personal")
+        del self.script["require_switchable"]
+        work = backend.profiles.selected()
+        self.script[(work.directory.name, "binding")] = ConnectionError("openai_model_unavailable")
+        self.assertReason(cli.Reason.MODEL_UNAVAILABLE, backend.active_connection)
+        self.assertReason(cli.Reason.MODEL_UNAVAILABLE, backend.profile_connection, "work")
+
+    def test_a_previous_registration_must_be_idle_before_switching(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        self.save(backend, "work", "client-two")
+        with patch.object(backend.ledger, "require_quiescent", side_effect=historical_catalog.ConnectionError("x")):
+            self.assertReason(cli.Reason.PROOF_FAILED, backend.select, "personal")
+        from oc_openai.exposure import ExposureError
+
+        with patch.object(backend.ledger, "require_quiescent", side_effect=ExposureError("unsettled_exposure")):
+            self.assertReason(cli.Reason.EXPOSURE, backend.select, "personal")
+        self.assertEqual(backend.active_label(), "work")
+        backend.select("personal")
+        self.assertEqual(backend.profiles.selected().directory, personal.directory)
+
+    def test_a_registry_change_after_lookup_is_a_changed_connection(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        with patch.object(backend.profiles, "profile_fence", side_effect=ProfileError("profile_stale")):
+            self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.profile_connection, "personal")
+            self.assertFalse(backend.profile_valid("personal", personal.epoch, directory=personal.directory,
+                                                   client_id="client-one"))
+            self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.profile_fence(
+                "personal", personal.epoch, directory=personal.directory, client_id="client-one").__enter__)
+            with self.assertRaisesRegex(ConnectionError, "historical_catalog_unavailable"):
+                backend.read_historical_catalog("personal")
+        with patch.object(backend.profiles, "selected_fence", side_effect=ProfileError("profile_stale")):
+            self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.active_connection)
+        # The fence admits a profile that differs from the snapshot it was asked about.
+        with patch.object(backend.profiles, "profile_fence") as fence:
+            fence.return_value.__enter__.return_value = replace(personal, epoch="x" * 43)
+            with self.assertRaisesRegex(ConnectionError, "historical_catalog_unavailable"):
+                backend.read_historical_catalog("personal")
+        self.assertTrue(backend.profile_valid("personal", personal.epoch, directory=personal.directory,
+                                              client_id="client-one"))
+
+    def test_session_lease_and_fenced_write_failures_are_mapped(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        options = dict(directory=personal.directory, client_id="client-one")
+        with backend.profile_session_lease("personal", personal.epoch, "binding", "job", **options) as lease:
+            self.assertEqual(lease, "lease")
+        self.script["lease_enter"] = ConnectionError("connection_retired")
+        self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.session_lease(
+            "personal", personal.epoch, "binding", "job").__enter__)
+        del self.script["lease_enter"]
+        self.script["lease_exit"] = ConnectionError("managed_retirement_incomplete")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            with backend.session_lease("personal", personal.epoch, "binding", "job"):
+                pass
+        self.assertIs(caught.exception.reason, cli.Reason.MANAGED_RETIREMENT)
+        self.assertIsNone(caught.exception.__cause__)
+        self.script["fenced_write"] = ConnectionError("connection_retired")
+        action = Mock()
+        conn = ScriptedConnection(personal.directory, self.script)
+        self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.canary_fenced_write,
+                          "personal", personal.epoch, conn, "binding", action)
+        action.assert_not_called()
+
+    def test_disconnect_retires_each_registration_once_and_maps_failures(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        self.save(backend, "work", "client-two")
+        self.script[(personal.directory.name, "has_active_leases")] = ConnectionError("managed_retirement_incomplete")
+        self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.disconnect)
+        del self.script[(personal.directory.name, "has_active_leases")]
+        retired = []
+        self.script["begin_disconnect"] = lambda: retired.append(1) or "retirement"
+        self.script["finish_disconnect"] = ConnectionError("managed_retirement_incomplete")
+        self.assertReason(cli.Reason.MANAGED_RETIREMENT, backend.disconnect)
+        self.assertTrue(retired)
+        # A retried pass treats each directory retired in the first pass as already handled.
+        backend = self.backend()
+        passes = []
+        real = backend._begin_disconnect_pass
+
+        def flaky(hosts, retired_dirs, retirements, **options):
+            passes.append(set(retired_dirs))
+            if len(passes) == 1:
+                retired_dirs.add(personal.directory)
+                raise cli.RouteUnavailable(cli.Reason.MANAGED_RETIREMENT)
+            return real(hosts, retired_dirs, retirements, **options)
+
+        self.script.pop("finish_disconnect")
+        with patch.object(backend, "_begin_disconnect_pass", side_effect=flaky):
+            self.assertTrue(backend.disconnect())
+        self.assertEqual(passes, [set(), {personal.directory}])
+
+    def test_an_active_registration_delegates_each_billed_operation_under_the_foreground_lock(self):
+        from oc_openai.live import WorkstationBackend
+
+        backend = self.backend()
+        self.save(backend, "personal", "client-one")
+        ledger = Mock()
+        with patch.object(WorkstationBackend, "require_acceptance", return_value="ticket") as accept, \
+                patch.object(WorkstationBackend, "propose", return_value="marker"), \
+                patch.object(WorkstationBackend, "prove", return_value="evidence"), \
+                patch.object(WorkstationBackend, "recovery_proof", return_value=Mock(ledger=ledger)):
+            self.assertEqual(backend.require_acceptance("proposal"), "ticket")
+            self.assertEqual(backend.require_acceptance("proposal", recovery="first"), "ticket")
+            self.assertEqual(accept.call_args_list[-1].kwargs, {"recovery": "first"})
+            self.assertEqual(backend.propose("approval"), "marker")
+            self.assertEqual(backend.prove("approval"), "evidence")
+            with backend.recovery_proof("approval", "a" * 64) as proof:
+                ledger.close.assert_not_called()
+            self.assertIs(proof.ledger, ledger)
+            ledger.close.assert_called_once_with()
+
+    def test_a_retiring_or_unclaimed_registration_is_not_listed_or_selected(self):
+        backend = self.backend()
+        self.save(backend, "personal", "client-one")
+        backend.profiles.begin("draft")
+        self.script["reclaimable_registration"] = True
+        self.assertEqual([entry.label for entry in backend.status().saved], ["personal"])
+        self.script["reclaimable_registration"] = False
+        self.assertEqual([entry.label for entry in backend.status().saved], ["draft", "personal"])
+        self.assertIsNotNone(backend.active_selection())
+        backend.profiles.begin_disconnect(lambda profile: True)
+        self.assertIsNone(backend.active_selection())
+
+    def test_historical_evidence_is_kept_only_for_the_same_settled_registration(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        conn = Mock()
+        with patch.object(backend.profiles, "selected_fence") as fence:
+            fence.return_value.__enter__.return_value = replace(personal, epoch="x" * 43)
+            backend._retain_historical_catalog(personal, conn, "capture")
+        conn.publish_historical_catalog.assert_not_called()
+        backend._retain_historical_catalog(personal, conn, "capture")
+        conn.publish_historical_catalog.assert_called_once_with(personal, "capture")
+
+    def test_a_lease_for_a_changed_selection_or_failing_on_release_is_mapped(self):
+        backend = self.backend()
+        personal = self.save(backend, "personal", "client-one")
+        self.assertReason(cli.Reason.CONNECTION_CHANGED, backend.session_lease(
+            "personal", "stale", "binding", "job").__enter__)
+        self.script["lease_exit"] = ConnectionError("managed_retirement_incomplete")
+        with self.assertRaises(cli.RouteUnavailable) as caught:
+            with backend.session_lease("personal", personal.epoch, "binding", "job"):
+                raise ValueError("body failed")
+        self.assertIs(caught.exception.reason, cli.Reason.MANAGED_RETIREMENT)
+        self.assertIs(type(caught.exception.__cause__), ValueError)
+
+    def test_an_unreadable_host_proof_still_retires_without_one(self):
+        backend = self.backend()
+        self.save(backend, "personal", "client-one")
+        hosts = []
+        self.script["physical_host_for_retirement"] = OSError("no host")
+        real = backend._begin_disconnect_pass
+
+        def record(physical_hosts, *args, **options):
+            hosts.append(dict(physical_hosts))
+            return real(physical_hosts, *args, **options)
+
+        with patch.object(backend, "_begin_disconnect_pass", side_effect=record):
+            self.assertTrue(backend.disconnect())
+        self.assertEqual(hosts, [{}])
+
+    def test_disconnect_retries_once_and_only_after_an_incomplete_managed_retirement(self):
+        backend = self.backend()
+        self.save(backend, "personal", "client-one")
+        for reasons, expected in (
+            ((cli.Reason.MANAGED_RETIREMENT, cli.Reason.MANAGED_RETIREMENT), (cli.Reason.MANAGED_RETIREMENT, 2)),
+            ((cli.Reason.CONNECTION_CHANGED,), (cli.Reason.CONNECTION_CHANGED, 1)),
+        ):
+            with self.subTest(reasons=reasons):
+                passes = []
+
+                def failing(*args, **options):
+                    passes.append(1)
+                    raise cli.RouteUnavailable(reasons[min(len(passes), len(reasons)) - 1])
+
+                with patch.object(backend, "_begin_disconnect_pass", side_effect=failing), \
+                        patch.object(backend, "_collect_retirement_hosts", return_value={}) as hosts:
+                    with self.assertRaises(cli.RouteUnavailable) as caught:
+                        backend.disconnect()
+                self.assertEqual((caught.exception.reason, len(passes)), expected)
+                self.assertEqual(hosts.call_count, len(passes))

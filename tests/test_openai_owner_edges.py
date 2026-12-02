@@ -149,6 +149,12 @@ class NativeTurnTests(unittest.TestCase):
             ([_event('session.tool.input.started', name='write', **tool),
               _event('session.tool.called', executed=True, input=expected, **tool)], 'unexpected tool call'),
             ([_event('session.tool.input.started', name='write', **tool),
+              _event('session.tool.called', executed=False, input={**expected, 'content': 'other'}, **tool)],
+             'unexpected tool call'),
+            ([_event('session.tool.input.started', name='write', **tool),
+              _event('session.tool.called', executed=False, input={**expected, 'path': '/workspace/other'}, **tool)],
+             'unexpected tool call'),
+            ([_event('session.tool.input.started', name='write', **tool),
               _event('session.tool.success', executed=False, **tool)], 'unexpected tool result'),
         )
         for events, message in cases:
@@ -323,6 +329,130 @@ class AtomicWriteTests(unittest.TestCase):
         with patch.object(owner.os, 'replace', side_effect=OSError('rename')), self.assertRaises(OSError):
             owner._atomic_fsync_write_dir_fd(dir_fd, 'state', b'x')
         self.assertEqual(list(root.iterdir()), [])
+
+
+@contextmanager
+def _foreign(*paths, nlink=None):
+    """Report another owner (or another link count) for exactly these inodes, wherever they are stat'ed."""
+    targets = {_ident(path) for path in paths}
+    real = (os.fstat, os.stat, os.lstat)
+
+    def answer(info):
+        if (info.st_dev, info.st_ino) not in targets:
+            return info
+        fields = list(info)
+        if nlink is None:
+            fields[4] = os.geteuid() + 1
+        else:
+            fields[3] = nlink
+        return os.stat_result(fields)
+
+    with patch.object(owner.os, 'fstat', lambda fd: answer(real[0](fd))), \
+            patch.object(owner.os, 'stat', lambda *a, **k: answer(real[1](*a, **k))), \
+            patch.object(owner.os, 'lstat', lambda *a, **k: answer(real[2](*a, **k))):
+        yield
+
+
+class OwnerCheckTests(unittest.TestCase):
+    """Every owner and link-count check refuses on its own, with all other identities intact."""
+
+    def setUp(self):
+        self.parent = _owned(self)
+        self.root = self.parent / 'slot'
+        (self.root / 'grant').mkdir(parents=True, mode=0o700)
+        self.lock = self.root / 'grant' / 'lock'
+        self.lock.write_bytes(b'')
+        self.lock.chmod(0o600)
+        self.entry = dict(zip(('slot_root_dev', 'slot_root_ino'), _ident(self.root)))
+        self.entry.update(zip(('grant_dev', 'grant_ino'), _ident(self.root / 'grant')))
+        self.entry.update(zip(('lock_dev', 'lock_ino'), _ident(self.lock)))
+
+    def test_a_trusted_parent_is_owned_or_the_sticky_system_temp(self):
+        shared = owner._SHARED_TMP
+        self.assertTrue(owner._is_trusted_parent_dir(_stat(stat.S_IFDIR | 0o755), self.parent))
+        self.assertFalse(owner._is_trusted_parent_dir(_stat(stat.S_IFDIR | 0o755, uid=os.geteuid() + 1),
+                                                      self.parent))
+        self.assertTrue(owner._is_trusted_parent_dir(_stat(stat.S_IFDIR | 0o1777, uid=0), shared))
+        for info, parent in ((_stat(stat.S_IFDIR | 0o777, uid=0), shared),
+                             (_stat(stat.S_IFDIR | 0o1777, uid=os.geteuid() + 1), shared),
+                             (_stat(stat.S_IFDIR | 0o1777, uid=0), self.parent)):
+            with self.subTest(mode=oct(info.st_mode), uid=info.st_uid, parent=parent):
+                self.assertFalse(owner._is_trusted_parent_dir(info, parent))
+
+    def test_a_pinned_directory_must_be_owned_and_its_entry_must_match(self):
+        with _foreign(self.root):
+            self.assertIsNone(owner._open_owned_dir_pin(str(self.root)))
+        real_stat = os.stat
+
+        def other_entry(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            if kwargs.get('dir_fd') is None:
+                return info
+            fields = list(info)
+            fields[1] += 1
+            return os.stat_result(fields)
+
+        with patch.object(owner.os, 'stat', other_entry):
+            self.assertIsNone(owner._open_owned_dir_pin(str(self.root)))
+        pinned = owner._open_owned_dir_pin(str(self.root))
+        self.assertIsNotNone(pinned)
+        for fd in pinned[:2]:
+            os.close(fd)
+
+    def test_grant_files_are_pinned_only_when_owned_and_singly_linked(self):
+        root_fd = _fd(self, self.root)
+
+        def pinned():
+            grant_fd, grant_id, lock_fd, lock_id = owner._open_pinned_grant_files(root_fd)
+            for fd in (grant_fd, lock_fd):
+                if fd is not None:
+                    os.close(fd)
+            return grant_id, lock_id
+
+        self.assertEqual(pinned(), ((self.entry['grant_dev'], self.entry['grant_ino']),
+                                    (self.entry['lock_dev'], self.entry['lock_ino'])))
+        with _foreign(self.root / 'grant'):
+            self.assertEqual(pinned(), (None, None))
+        for options in ({}, {'nlink': 2}):
+            with self.subTest(**options), _foreign(self.lock, **options):
+                self.assertEqual(pinned(), ((self.entry['grant_dev'], self.entry['grant_ino']), None))
+
+    def test_leaves_and_pins_of_another_owner_are_replacements(self):
+        parent_fd = _fd(self, self.parent)
+        dev, ino = _ident(self.root)
+        with _foreign(self.root):
+            self.assertEqual(owner._open_pinned_leaf_dir(parent_fd, 'slot', dev, ino), (None, 'replaced'))
+            pin = _fd(self, self.root)
+            self.assertEqual(owner._check_preexisting_pin(parent_fd, self.root, dev, ino, pin), 'replaced')
+        self.assertIsNone(owner._check_preexisting_pin(parent_fd, self.root, dev, ino, pin))
+
+    def test_the_revocation_lock_must_be_owned_singly_linked_and_recorded(self):
+        grant_fd = _fd(self, self.root / 'grant')
+        dev, ino = self.entry['lock_dev'], self.entry['lock_ino']
+        status, lock_fd = owner._acquire_pinned_grant_lock(grant_fd, dev, ino, timeout=0.5)
+        self.assertEqual(status, 'locked')
+        os.close(lock_fd)
+        for options in ({}, {'nlink': 2}):
+            with self.subTest(**options), _foreign(self.lock, **options):
+                self.assertEqual(owner._acquire_pinned_grant_lock(grant_fd, dev, ino, timeout=0.5),
+                                 ('mismatch', None))
+        self.assertEqual(owner._acquire_pinned_grant_lock(grant_fd, None, None, timeout=0.5), ('mismatch', None))
+
+    def test_revocation_skips_a_root_or_grant_of_another_owner(self):
+        root_fd = _fd(self, self.root)
+        for path in (self.root, self.root / 'grant'):
+            with self.subTest(path=path.name), _foreign(path):
+                self.assertEqual(owner._revoke_pinned_grant_dir(root_fd, self.entry), 'skipped')
+        self.assertFalse((self.root / 'grant' / 'state').exists())
+        self.assertEqual(owner._revoke_pinned_grant_dir(root_fd, self.entry), 'revoked')
+
+    def test_the_lock_helper_must_belong_to_root_or_this_user(self):
+        helper = self.parent / 'oc-setup-lock.py'
+        helper.write_text('print("locked")\n')
+        helper.chmod(0o644)
+        self.assertEqual(owner._read_lock_helper_source(helper), 'print("locked")\n')
+        with _foreign(helper), self.assertRaisesRegex(owner.CleanupOwnerError, 'untrusted lock helper'):
+            owner._read_lock_helper_source(helper)
 
 
 class OwnedPinTests(unittest.TestCase):

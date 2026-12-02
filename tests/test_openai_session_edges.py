@@ -694,6 +694,22 @@ class UsageLogTests(unittest.TestCase):
 
 
 class BrokerListenerTests(_BrokerCase):
+    def test_closing_waits_for_client_threads_but_not_its_own(self):
+        broker = self.broker()
+        self.listen(broker)
+        release = threading.Event()
+        client = threading.Thread(target=release.wait, args=(5,), daemon=True)
+        client.start()
+        self.addCleanup(client.join, 5)
+        threading.Timer(0.05, release.set).start()
+        first, _ = _pair(self)
+        second, _ = _pair(self)
+        with broker._lock:
+            broker._clients[first] = client
+            broker._clients[second] = threading.current_thread()
+        broker.close()
+        self.assertFalse(client.is_alive())
+
     def test_reads_have_a_deadline(self):
         left, _ = _pair(self)
         with self.assertRaisesRegex(TimeoutError, 'timed out'):

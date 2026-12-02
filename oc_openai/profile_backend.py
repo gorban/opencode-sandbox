@@ -407,15 +407,13 @@ class ProfileBackend:
         errors = []
         confirmed = True
         try:
-            for attempt in range(2):
-                physical_hosts = self._collect_retirement_hosts()
-                try:
-                    self._begin_disconnect_pass(physical_hosts, retired_dirs, retirements, label=label)
-                    break
-                except RouteUnavailable as error:
-                    if error.reason is Reason.MANAGED_RETIREMENT and attempt == 0:
-                        continue
+            try:
+                self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
+            except RouteUnavailable as error:
+                if error.reason is not Reason.MANAGED_RETIREMENT:
                     raise
+                # One retry with fresh host proofs. Directories retired by the first pass stay retired.
+                self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
         finally:
             for connection, retirement in retirements:
                 try:
