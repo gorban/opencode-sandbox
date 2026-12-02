@@ -198,7 +198,7 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertTrue(REQUIRED_STORE_TABLES.issubset(tables))
-                self.assertEqual(len(WORKFLOW_STRICT_TABLES), 28)
+                self.assertEqual(len(WORKFLOW_STRICT_TABLES), 33)
                 self.assertIn("workflow_lease_revocations", WORKFLOW_STRICT_TABLES)
                 self.assertIn("workflow_daemon_sessions", WORKFLOW_STRICT_TABLES)
                 for w2a_tbl in (
@@ -208,6 +208,11 @@ class TestWorkflowStoreDDLAndPragmas(unittest.TestCase):
                     "supervision_throttler_state",
                     "supervision_incident_deferrals",
                     "supervision_lane_progress_state",
+                    "supervision_nudge_events",
+                    "supervision_orchestrator_wakes",
+                    "calibration_replay_candidates",
+                    "calibration_replay_grants",
+                    "calibration_replay_calls",
                 ):
                     self.assertIn(w2a_tbl, WORKFLOW_STRICT_TABLES)
 
@@ -2123,6 +2128,88 @@ class TestWorkflowQueue(unittest.TestCase):
             target_scope=self.local_scope,
         )
         self.assertEqual(ok_snap.status, "queued")
+
+    def test_wave3a_calibration_excerpt_check_constraint_and_revoke_replay_grants(self) -> None:
+        now_us = _NOW_US
+        with self.store.write_tx() as conn:
+            _seed_snapshot_and_run(
+                conn, run_id="wfrun_w3_rev", instance_name="inst-w3", autonomy="nudge_bounded"
+            )
+            conn.execute(
+                """
+                INSERT INTO calibration_replay_candidates (
+                    candidate_spec_digest, candidate_rubric_digest, workflow_id,
+                    compiled_candidate_json, created_by, created_at_us
+                ) VALUES (?, ?, 'user/w3-sup', '{}', 'operator:alice', ?)
+                """,
+                ("a" * 64, "b" * 64, now_us),
+            )
+            conn.execute(
+                """
+                INSERT INTO calibration_replay_grants (
+                    grant_id, controller_request_id, grant_generation, daemon_incarnation,
+                    requesting_principal, owner_role, run_id, workflow_id,
+                    active_spec_digest, active_rubric_digest,
+                    candidate_spec_digest, candidate_rubric_digest,
+                    sample_set_digest, approved_sample_ids_json,
+                    approved_decisions_route, approved_model_effort, route_kind,
+                    excerpt_disclosure_json, max_replay_samples, max_replay_calls,
+                    max_replay_spend_microusd, expires_at_ms, expires_at_boot_us,
+                    status, created_at_us
+                ) VALUES (
+                    'crg_rev_target_1', 'req_crg_1', 1, ?,
+                    'operator:alice', 'operator', 'wfrun_w3_rev', 'user/w3-sup',
+                    ?, ?, ?, ?,
+                    ?, '["s1"]',
+                    'decisions:local-rules-v1', 'none', 'synthetic',
+                    '{}', 1, 1,
+                    0, ?, ?, 'active', ?
+                )
+                """,
+                ("d" * 64, "a" * 64, "b" * 64, "a" * 64, "b" * 64, "e" * 64, 9_999_999_999_999, 9_999_999_999, now_us),
+            )
+            # CHECK constraint forbids mismatched replay_excerpt_json / replay_excerpt_sha256
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO supervision_calibration_log (
+                        sample_id, run_id, workflow_id, lane_key, sandbox_addr, incarnation_id,
+                        snapshot_id, snapshot_sha256, run_origin, audit_stratum,
+                        nominal_inclusion_rate, realized_inclusion_rate, widened_slot_completion_rate,
+                        system1_route_id, system1_reasoning_effort, system1_verdict_kind,
+                        system1_label, system1_class, canary_tripped,
+                        blind_route_id, blind_reasoning_effort, blind_verdict_kind,
+                        blind_tool, blind_class, confusion_outcome,
+                        freshness_suppressed, freshness_reason,
+                        snapshot_payload_json, replay_excerpt_json, replay_excerpt_sha256,
+                        created_at_us
+                    ) VALUES (
+                        'supcal_bad_chk', 'wfrun_w3_rev', 'user/w3-sup', 'lane-a', 'lane-a', 'inc_1',
+                        'snap_1', ?, 'system1_triggered', 'triggered_leading',
+                        1.0, 1.0, 1.0,
+                        'decisions:local-rules-v1', 'none', 'evaluated',
+                        'healthy', 'none', 0,
+                        'synthetic:blind-verifier-v1', 'none', 'evaluated',
+                        'health_record_ok', 'none', 'TN',
+                        0, NULL,
+                        '{}', '{"source":"broker_error_body","text":"x"}', NULL,
+                        ?
+                    )
+                    """,
+                    ("f" * 64, now_us),
+                )
+            revoke_run_in_tx(
+                conn,
+                run_id="wfrun_w3_rev",
+                actor_id="operator:alice",
+                reason="test_revoke",
+                now_us=now_us + 10,
+            )
+        with self.store.read_conn() as conn:
+            st = conn.execute(
+                "SELECT status FROM calibration_replay_grants WHERE grant_id = 'crg_rev_target_1'"
+            ).fetchone()["status"]
+        self.assertEqual(st, "revoked")
 
 if __name__ == "__main__":
     unittest.main()

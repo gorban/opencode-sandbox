@@ -38,8 +38,10 @@ from oc_workflow.ports import (
     EffectiveTargetScope,
     LaneCaps,
     OBSERVE_ONLY_ALLOWED_EFFECTS,
+    OrchestratorTarget,
     OwnerRoleLiteral,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SEMANTICS_VERSION_WAVE3_SUPERVISION,
     WorkflowRunLeaseRequest,
 )
 
@@ -53,7 +55,8 @@ CatalogCapability = Literal["decisions", "tool_calling"]
 EgressKind = Literal["local_offline", "live_upstream"]
 ExcerptMode = Literal["none", "error_excerpt"]
 ExcerptSource = Literal["broker_error_body", "safe_run_stderr"]
-ExcerptUse = Literal["live", "replay"]
+ExcerptUse = Literal["live", "replay", "orchestrator_wake"]
+SupervisionAutonomy = Literal["observe_only", "nudge_bounded", "orchestrator_signal"]
 RoutePoolRole = Literal[
     "health_watch_system1",
     "health_verifier",
@@ -66,8 +69,21 @@ RouteSelectionPolicy = Literal["host_auto_fallback", "orchestrator_pick_from_poo
 VALID_ACTION_CLASSES = frozenset({"none", "check", "escalate"})
 VALID_EXCERPT_MODES = frozenset({"none", "error_excerpt"})
 VALID_EXCERPT_SOURCES = frozenset({"broker_error_body", "safe_run_stderr"})
-VALID_EXCERPT_USES = frozenset({"live", "replay"})
+VALID_EXCERPT_USES = frozenset({"live", "replay", "orchestrator_wake"})
+VALID_SUPERVISION_AUTONOMIES = frozenset({"observe_only", "nudge_bounded", "orchestrator_signal"})
+VALID_ORCHESTRATOR_SIGNALS = frozenset(
+    {
+        "wake_lane_stalled",
+        "wake_broker_fault",
+        "wake_workspace_churn",
+        "wake_canary_security",
+        "wake_classifier_drift",
+    }
+)
 VALID_DECISION_TYPES = frozenset({"choice", "noul", "score"})
+TEMPLATE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$", re.ASCII)
+_FORBIDDEN_TEMPLATE_SUBSTR_RE = re.compile(r"</?oc-", re.IGNORECASE)
+_ORCH_ADDR_RE = re.compile(r"^[a-z][a-z0-9._:@/-]{1,127}$", re.ASCII)
 VALID_FRAMING_TEMPLATES = frozenset(
     {
         "system1_lane_health_v1",
@@ -86,6 +102,7 @@ RUBRIC_DIGEST_DOMAIN = "oc-workflow:supervision-rubric:v1:"
 ROUTE_POOLS_DIGEST_DOMAIN = "oc-workflow:supervision-route-pools:v1:"
 SUPERVISION_POLICY_DIGEST_DOMAIN = "oc-workflow:supervision-policy:v1:"
 SUPERVISION_PARAMS_DIGEST_DOMAIN = "oc-workflow:supervision-run-params:v1:"
+TEMPLATES_DIGEST_DOMAIN = "oc-workflow:supervision-templates:v1:"
 
 METERED_AUTO_RESUME_WARNING = (
     "WARNING: Auto-resume on same-boot daemon restart is enabled for this metered "
@@ -106,9 +123,10 @@ _TOP_LEVEL_KEYS = frozenset(
         "limits",
         "restart",
         "supervision",
+        "templates",
     }
 )
-_DEPRECATED_TOP_LEVEL_KEYS = frozenset({"survives_restart"})
+_DEPRECATED_TOP_LEVEL_KEYS = frozenset({"survives_restart", "durable_auto_resume"})
 _SCOPE_KEYS = frozenset({"target_selector", "bound_targets", "allow_remote_workers"})
 _RESTART_KEYS = frozenset({"auto_resume_metered_observe_only"})
 _LIMITS_KEYS = frozenset(
@@ -123,9 +141,39 @@ _LIMITS_KEYS = frozenset(
         "fleet_max_checks_per_hour",
         "fleet_audit_checks_per_hour",
         "max_blind_check_spend_microusd",
+        "max_nudges_per_target_per_hour",
+        "min_nudge_interval_s",
+        "max_total_nudges_per_run",
+        "max_nudges_per_incident",
+        "defer_nudge_during_human_lease",
+        "human_lease_release_grace_s",
+        "max_human_lease_suspend_s",
+        "max_orchestrator_wakes_per_hour",
+        "max_total_orchestrator_wakes_per_run",
+        "min_orchestrator_wake_interval_s",
     }
 )
-_SUPERVISION_KEYS = frozenset({"excerpt_disclosure", "tier0", "system1", "blind_check"})
+_SUPERVISION_KEYS = frozenset(
+    {
+        "excerpt_disclosure",
+        "tier0",
+        "system1",
+        "blind_check",
+        "orchestrator_signals",
+        "calibration",
+    }
+)
+_ORCHESTRATOR_SIGNALS_KEYS = frozenset({"allowed_orchestrator_signals"})
+_CALIBRATION_KEYS = frozenset(
+    {
+        "min_calibration_samples",
+        "fp_drift_warn_threshold",
+        "fn_drift_warn_count_24h",
+        "fn_hat_rate_warn_threshold",
+        "fn_hat_warn_count_24h",
+        "drift_alert_cooldown_s",
+    }
+)
 _DISCLOSURE_KEYS = frozenset({"mode", "sources", "allowed_routes", "permitted_uses", "max_bytes"})
 _TIER0_KEYS = frozenset(
     {
@@ -411,6 +459,26 @@ class BlindCheckSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class CalibrationDriftConfig:
+    min_calibration_samples: int = 10
+    fp_drift_warn_threshold: float = 0.25
+    fn_drift_warn_count_24h: int = 2
+    fn_hat_rate_warn_threshold: float = 0.20
+    fn_hat_warn_count_24h: float = 4.0
+    drift_alert_cooldown_s: int = 3600
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "drift_alert_cooldown_s": self.drift_alert_cooldown_s,
+            "fn_drift_warn_count_24h": self.fn_drift_warn_count_24h,
+            "fn_hat_rate_warn_threshold": self.fn_hat_rate_warn_threshold,
+            "fn_hat_warn_count_24h": self.fn_hat_warn_count_24h,
+            "fp_drift_warn_threshold": self.fp_drift_warn_threshold,
+            "min_calibration_samples": self.min_calibration_samples,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SupervisionLimits:
     tick_interval_s: int = 30
     throttle_period_s: int = 300
@@ -422,9 +490,19 @@ class SupervisionLimits:
     fleet_max_checks_per_hour: int = 24
     fleet_audit_checks_per_hour: int = 8
     max_blind_check_spend_microusd: int = 0
+    max_nudges_per_target_per_hour: int = 0
+    min_nudge_interval_s: int = 0
+    max_total_nudges_per_run: int = 0
+    max_nudges_per_incident: int = 0
+    defer_nudge_during_human_lease: bool = False
+    human_lease_release_grace_s: int = 0
+    max_human_lease_suspend_s: int = 3600
+    max_orchestrator_wakes_per_hour: int = 0
+    max_total_orchestrator_wakes_per_run: int = 0
+    min_orchestrator_wake_interval_s: int = 0
 
-    def to_canonical_dict(self) -> dict[str, int]:
-        return {
+    def to_canonical_dict(self, *, include_wave3: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "fleet_audit_checks_per_hour": self.fleet_audit_checks_per_hour,
             "fleet_max_checks_per_hour": self.fleet_max_checks_per_hour,
             "fleet_max_concurrent_checks": self.fleet_max_concurrent_checks,
@@ -435,6 +513,39 @@ class SupervisionLimits:
             "throttle_period_s": self.throttle_period_s,
             "tick_interval_s": self.tick_interval_s,
             "wake_grace_after_host_sleep_s": self.wake_grace_after_host_sleep_s,
+        }
+        if include_wave3:
+            out.update(
+                {
+                    "defer_nudge_during_human_lease": self.defer_nudge_during_human_lease,
+                    "human_lease_release_grace_s": self.human_lease_release_grace_s,
+                    "max_human_lease_suspend_s": self.max_human_lease_suspend_s,
+                    "max_nudges_per_incident": self.max_nudges_per_incident,
+                    "max_nudges_per_target_per_hour": self.max_nudges_per_target_per_hour,
+                    "max_orchestrator_wakes_per_hour": self.max_orchestrator_wakes_per_hour,
+                    "max_total_nudges_per_run": self.max_total_nudges_per_run,
+                    "max_total_orchestrator_wakes_per_run": self.max_total_orchestrator_wakes_per_run,
+                    "min_nudge_interval_s": self.min_nudge_interval_s,
+                    "min_orchestrator_wake_interval_s": self.min_orchestrator_wake_interval_s,
+                }
+            )
+        return out
+
+    def to_nudge_caps_dict(self) -> dict[str, Any]:
+        return {
+            "defer_during_human_lease": self.defer_nudge_during_human_lease,
+            "human_lease_release_grace_s": self.human_lease_release_grace_s,
+            "max_per_incident": self.max_nudges_per_incident,
+            "max_per_target_per_hour": self.max_nudges_per_target_per_hour,
+            "max_total": self.max_total_nudges_per_run,
+            "min_interval_s": self.min_nudge_interval_s,
+        }
+
+    def to_orchestrator_wake_caps_dict(self) -> dict[str, int]:
+        return {
+            "max_per_hour": self.max_orchestrator_wakes_per_hour,
+            "max_total": self.max_total_orchestrator_wakes_per_run,
+            "min_interval_s": self.min_orchestrator_wake_interval_s,
         }
 
 
@@ -450,7 +561,7 @@ class SupervisionRestartPolicy:
 class ParsedSupervisionSpec:
     workflow_id: str
     description: str
-    autonomy: Literal["observe_only"]
+    autonomy: SupervisionAutonomy
     orchestrator_skill: str
     scope: EffectiveTargetScope
     limits: SupervisionLimits
@@ -460,6 +571,9 @@ class ParsedSupervisionSpec:
     system1: System1Spec
     blind_check: BlindCheckSpec
     spec_digest: str
+    templates: Mapping[str, str] = ()  # type: ignore[assignment]
+    allowed_orchestrator_signals: tuple[str, ...] = ()
+    calibration: CalibrationDriftConfig = CalibrationDriftConfig()
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,26 +594,34 @@ class CompiledSupervisionPlan:
     display_summary: str
     min_decisions_unit_cost_microusd: int = 0
     min_blind_check_unit_cost_microusd: int = 0
+    templates_digest: str = ""
 
     @property
     def display_summary_sha256(self) -> str:
         return hashlib.sha256(self.display_summary.encode("utf-8")).hexdigest()
 
-    def render_display_summary(self) -> str:
+    def render_display_summary(
+        self, *, orchestrator_target: OrchestratorTarget | None = None
+    ) -> str:
         """Deterministically re-render the host Tier-A display summary from self.spec."""
         return _render_supervision_display_summary(
-            self.spec, is_metered=self.is_metered, route_kind=self.route_kind
+            self.spec,
+            is_metered=self.is_metered,
+            route_kind=self.route_kind,
+            templates_digest=self.templates_digest,
+            orchestrator_target=orchestrator_target,
         )
 
     def to_plan_body(self) -> dict[str, Any]:
-        return {
+        is_wave3 = self.semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION
+        body: dict[str, Any] = {
             "autonomy": self.spec.autonomy,
             "auto_resume_metered_observe_only": (
                 self.spec.restart_policy.auto_resume_metered_observe_only
             ),
             "excerpt_disclosure": self.spec.excerpt_disclosure.mode,
             "is_metered": self.is_metered,
-            "limits": self.spec.limits.to_canonical_dict(),
+            "limits": self.spec.limits.to_canonical_dict(include_wave3=is_wave3),
             "limits_digest": self.limits_digest,
             "min_blind_check_unit_cost_microusd": self.min_blind_check_unit_cost_microusd,
             "min_decisions_unit_cost_microusd": self.min_decisions_unit_cost_microusd,
@@ -512,9 +634,14 @@ class CompiledSupervisionPlan:
             "supervision_policy_digest": self.supervision_policy_digest,
             "workflow_id": self.workflow_id,
         }
+        if is_wave3:
+            body["allowed_orchestrator_signals"] = list(self.spec.allowed_orchestrator_signals)
+            body["calibration"] = self.spec.calibration.to_canonical_dict()
+            body["templates_digest"] = self.templates_digest
+        return body
 
     def to_lock_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "autonomy": self.spec.autonomy,
             "candidate_rubric_digest": self.candidate_rubric_digest,
             "excerpt_disclosure": self.spec.excerpt_disclosure.mode,
@@ -530,6 +657,9 @@ class CompiledSupervisionPlan:
             "workflow_id": self.workflow_id,
             "workflow_plan_digest": self.workflow_plan_digest,
         }
+        if self.semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION:
+            out["templates_digest"] = self.templates_digest
+        return out
 
     def build_lease_request(
         self,
@@ -540,6 +670,7 @@ class CompiledSupervisionPlan:
         owner_role: OwnerRoleLiteral,
         requested_ttl_us: int,
         target_scope: EffectiveTargetScope | None = None,
+        orchestrator_target: OrchestratorTarget | None = None,
     ) -> WorkflowRunLeaseRequest:
         validate_opaque_id(run_id, label="run_id")
         scope = (
@@ -547,16 +678,36 @@ class CompiledSupervisionPlan:
             if target_scope is None
             else _validate_target_scope_override(self.spec.scope, target_scope)
         )
-        params = validate_supervision_run_parameters(
-            {
-                "schema": SUPERVISION_RUN_PARAMS_SCHEMA,
-                "target_selector": scope.target_selector,
-                "bound_targets": list(scope.bound_targets),
-                "allow_remote_workers": scope.allow_remote_workers,
-                "auto_resume_metered_observe_only": (
-                    self.spec.restart_policy.auto_resume_metered_observe_only
-                ),
-            }
+        validated_orch = _validate_orchestrator_target_for_autonomy(
+            self.spec.autonomy, orchestrator_target
+        )
+        raw_params: dict[str, Any] = {
+            "schema": SUPERVISION_RUN_PARAMS_SCHEMA,
+            "target_selector": scope.target_selector,
+            "bound_targets": list(scope.bound_targets),
+            "allow_remote_workers": scope.allow_remote_workers,
+            "auto_resume_metered_observe_only": (
+                self.spec.restart_policy.auto_resume_metered_observe_only
+            ),
+        }
+        if validated_orch is not None:
+            raw_params["orchestrator_target"] = validated_orch.to_canonical_dict()
+        params = validate_supervision_run_parameters(raw_params)
+        is_wave3 = self.semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION
+        nudge_caps_json = (
+            canonical_json_str(self.spec.limits.to_nudge_caps_dict())
+            if is_wave3
+            else '{"max_total":0}'
+        )
+        wake_caps_json = (
+            canonical_json_str(self.spec.limits.to_orchestrator_wake_caps_dict())
+            if is_wave3
+            else '{"max_per_hour":0,"max_total":0,"min_interval_s":0}'
+        )
+        summary = (
+            self.render_display_summary(orchestrator_target=validated_orch)
+            if is_wave3
+            else self.display_summary
         )
         return WorkflowRunLeaseRequest(
             run_id=run_id,
@@ -577,6 +728,8 @@ class CompiledSupervisionPlan:
             max_blind_check_spend_microusd=self.spec.limits.max_blind_check_spend_microusd,
             requested_ttl_us=requested_ttl_us,
             limits_digest=self.limits_digest,
+            allowed_orchestrator_signals=frozenset(self.spec.allowed_orchestrator_signals),
+            nudge_caps_json=nudge_caps_json,
             max_decisions_calls_per_hour=self.spec.limits.max_decisions_calls_per_hour,
             supervision_params=params,
             candidate_rubric_digest=self.candidate_rubric_digest,
@@ -587,7 +740,10 @@ class CompiledSupervisionPlan:
                 self.spec.restart_policy.auto_resume_metered_observe_only
             ),
             is_metered=self.is_metered,
-            display_summary=self.display_summary,
+            display_summary=summary,
+            templates_digest=self.templates_digest if is_wave3 else None,
+            orchestrator_wake_caps_json=wake_caps_json,
+            orchestrator_target=validated_orch,
         )
 
 
@@ -667,9 +823,57 @@ def validate_route_id(route_id: object, *, label: str = "route_id") -> str:
     return route_id
 
 
+def _validate_orchestrator_target_dict(raw: object) -> dict[str, str]:
+    if not isinstance(raw, Mapping) or set(raw.keys()) != {
+        "orchestrator_addr",
+        "orchestrator_incarnation_id",
+    }:
+        raise WorkflowSchemaError(
+            "INVALID_ORCHESTRATOR_TARGET",
+            "orchestrator_target must have exact keys orchestrator_addr and orchestrator_incarnation_id",
+        )
+    addr = raw["orchestrator_addr"]
+    if type(addr) is not str or _ORCH_ADDR_RE.fullmatch(addr) is None:
+        raise WorkflowSchemaError(
+            "INVALID_ORCHESTRATOR_TARGET", f"Invalid orchestrator_addr: {addr!r}"
+        )
+    inc = validate_opaque_id(
+        raw["orchestrator_incarnation_id"], label="orchestrator_incarnation_id"
+    )
+    return {"orchestrator_addr": addr, "orchestrator_incarnation_id": inc}
+
+
+def _validate_orchestrator_target_for_autonomy(
+    autonomy: SupervisionAutonomy, target: OrchestratorTarget | None
+) -> OrchestratorTarget | None:
+    if autonomy != "orchestrator_signal":
+        if target is not None:
+            raise WorkflowPolicyError(
+                "UNEXPECTED_ORCHESTRATOR_TARGET",
+                f"orchestrator_target is forbidden when autonomy={autonomy!r}",
+            )
+        return None
+    if target is None:
+        raise WorkflowPolicyError(
+            "MISSING_ORCHESTRATOR_TARGET",
+            "autonomy='orchestrator_signal' requires a pinned orchestrator_target",
+        )
+    d = _validate_orchestrator_target_dict(target.to_canonical_dict())
+    return OrchestratorTarget(
+        orchestrator_addr=d["orchestrator_addr"],
+        orchestrator_incarnation_id=d["orchestrator_incarnation_id"],
+    )
+
+
 def validate_supervision_run_parameters(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate closed supervision_run_parameters@1 schema."""
-    if not isinstance(raw, Mapping) or set(raw.keys()) != _RUN_PARAM_KEYS:
+    """Validate closed supervision_run_parameters@1 schema (optional Wave 3A orchestrator_target)."""
+    if not isinstance(raw, Mapping):
+        raise WorkflowSchemaError(
+            "INVALID_RUN_PARAMETERS",
+            "Supervision run parameters must match closed supervision_run_parameters@1 keys",
+        )
+    keys = set(raw.keys())
+    if keys != _RUN_PARAM_KEYS and keys != (_RUN_PARAM_KEYS | {"orchestrator_target"}):
         raise WorkflowSchemaError(
             "INVALID_RUN_PARAMETERS",
             "Supervision run parameters must match closed supervision_run_parameters@1 keys",
@@ -693,13 +897,16 @@ def validate_supervision_run_parameters(raw: Mapping[str, Any]) -> dict[str, Any
     auto_resume = require_strict_bool(
         raw["auto_resume_metered_observe_only"], label="auto_resume_metered_observe_only"
     )
-    return {
+    out: dict[str, Any] = {
         "allow_remote_workers": allow_remote,
         "auto_resume_metered_observe_only": auto_resume,
         "bound_targets": bound_list,
         "schema": SUPERVISION_RUN_PARAMS_SCHEMA,
         "target_selector": selector,
     }
+    if "orchestrator_target" in raw:
+        out["orchestrator_target"] = _validate_orchestrator_target_dict(raw["orchestrator_target"])
+    return out
 
 
 def compute_supervision_run_parameters_digest(params: Mapping[str, Any]) -> str:
@@ -840,6 +1047,7 @@ def _parse_error_excerpt_disclosure(
     uses_raw: list[Any],
     max_bytes: int,
     configured_routes: frozenset[str],
+    autonomy: SupervisionAutonomy,
 ) -> ExcerptDisclosurePolicy:
     if not sources_raw or not routes_raw or not uses_raw or max_bytes < 1:
         raise WorkflowSchemaError(
@@ -851,6 +1059,11 @@ def _parse_error_excerpt_disclosure(
     if any(type(u) is not str or u not in VALID_EXCERPT_USES for u in uses_raw):
         raise WorkflowSchemaError(
             ERR_EXCERPT_DISCLOSURE_FORBIDDEN, "Invalid excerpt_disclosure.permitted_uses"
+        )
+    if "orchestrator_wake" in uses_raw and autonomy != "orchestrator_signal":
+        raise WorkflowPolicyError(
+            ERR_EXCERPT_DISCLOSURE_FORBIDDEN,
+            "excerpt_disclosure permitted_uses='orchestrator_wake' is only allowed with autonomy='orchestrator_signal'",
         )
     validated_routes = tuple(sorted({validate_route_id(r, label="allowed_routes") for r in routes_raw}))
     unknown_routes = sorted(set(validated_routes) - configured_routes)
@@ -869,7 +1082,10 @@ def _parse_error_excerpt_disclosure(
 
 
 def _parse_excerpt_disclosure(
-    raw: object, *, configured_routes: frozenset[str]
+    raw: object,
+    *,
+    configured_routes: frozenset[str],
+    autonomy: SupervisionAutonomy = "observe_only",
 ) -> ExcerptDisclosurePolicy:
     if raw is None:
         return ExcerptDisclosurePolicy(
@@ -904,6 +1120,7 @@ def _parse_excerpt_disclosure(
         uses_raw=uses_raw,
         max_bytes=max_bytes,
         configured_routes=configured_routes,
+        autonomy=autonomy,
     )
 
 
@@ -1102,20 +1319,162 @@ def _parse_blind_check(raw: object) -> BlindCheckSpec:
     )
 
 
-def _parse_limits(raw: object) -> SupervisionLimits:
-    if raw is None:
+def _parse_wave3_nudge_limits(
+    raw: Mapping[str, Any], *, autonomy: SupervisionAutonomy
+) -> tuple[int, int, int, int, bool, int, int]:
+    max_total = require_strict_int(
+        raw.get("max_total_nudges_per_run", 0), label="limits.max_total_nudges_per_run", min_value=0, max_value=200
+    )
+    max_per_hour = require_strict_int(
+        raw.get("max_nudges_per_target_per_hour", 0),
+        label="limits.max_nudges_per_target_per_hour",
+        min_value=0,
+        max_value=12,
+    )
+    min_interval = require_strict_int(
+        raw.get("min_nudge_interval_s", 0), label="limits.min_nudge_interval_s", min_value=0, max_value=3600
+    )
+    max_per_incident = require_strict_int(
+        raw.get("max_nudges_per_incident", 3 if max_total > 0 else 0),
+        label="limits.max_nudges_per_incident",
+        min_value=0,
+        max_value=6,
+    )
+    defer_human = require_strict_bool(
+        raw.get("defer_nudge_during_human_lease", max_total > 0),
+        label="limits.defer_nudge_during_human_lease",
+    )
+    default_grace = 0 if autonomy == "observe_only" else 60
+    release_grace = require_strict_int(
+        raw.get("human_lease_release_grace_s", default_grace),
+        label="limits.human_lease_release_grace_s",
+        min_value=0,
+        max_value=600,
+    )
+    max_suspend = require_strict_int(
+        raw.get("max_human_lease_suspend_s", 3600),
+        label="limits.max_human_lease_suspend_s",
+        min_value=300,
+        max_value=14400,
+    )
+    _validate_wave3_nudge_limit_invariants(
+        autonomy=autonomy,
+        max_total=max_total,
+        max_per_hour=max_per_hour,
+        min_interval=min_interval,
+        max_per_incident=max_per_incident,
+        defer_human=defer_human,
+        release_grace=release_grace,
+    )
+    return (
+        max_per_hour,
+        min_interval,
+        max_total,
+        max_per_incident,
+        defer_human,
+        release_grace,
+        max_suspend,
+    )
+
+
+def _validate_wave3_nudge_limit_invariants(
+    *,
+    autonomy: SupervisionAutonomy,
+    max_total: int,
+    max_per_hour: int,
+    min_interval: int,
+    max_per_incident: int,
+    defer_human: bool,
+    release_grace: int,
+) -> None:
+    if autonomy == "observe_only":
+        if any((max_total, max_per_hour, min_interval, max_per_incident, release_grace)) or defer_human:
+            raise WorkflowSchemaError(
+                "INVALID_LIMITS", "observe_only supervision forbids non-zero nudge/grace limits"
+            )
+        return
+    if release_grace < 30:
+        raise WorkflowSchemaError(
+            "INVALID_LIMITS", "human_lease_release_grace_s must be in 30..600 for Wave 3A supervision"
+        )
+    if autonomy == "nudge_bounded" and max_total < 1:
+        raise WorkflowSchemaError(
+            "INVALID_LIMITS", "nudge_bounded requires max_total_nudges_per_run >= 1"
+        )
+    if max_total == 0:
+        if any((max_per_hour, min_interval, max_per_incident)) or defer_human:
+            raise WorkflowSchemaError(
+                "INVALID_LIMITS", "Disabled nudging requires all nudge limits to be 0/false"
+            )
+        return
+    if not (1 <= max_per_hour <= 12 and 60 <= min_interval <= 3600 and 1 <= max_per_incident <= 6):
+        raise WorkflowSchemaError(
+            "INVALID_LIMITS",
+            "Enabled nudging requires max_nudges_per_target_per_hour in 1..12, min_nudge_interval_s in 60..3600, max_nudges_per_incident in 1..6",
+        )
+    if not defer_human:
+        raise WorkflowPolicyError(
+            "HUMAN_LEASE_DEFERRAL_REQUIRED",
+            "defer_nudge_during_human_lease must be true when nudging is enabled",
+        )
+
+
+def _parse_wave3_wake_limits(
+    raw: Mapping[str, Any], *, autonomy: SupervisionAutonomy
+) -> tuple[int, int, int]:
+    max_per_hour = require_strict_int(
+        raw.get("max_orchestrator_wakes_per_hour", 0),
+        label="limits.max_orchestrator_wakes_per_hour",
+        min_value=0,
+        max_value=30,
+    )
+    max_total = require_strict_int(
+        raw.get("max_total_orchestrator_wakes_per_run", 0),
+        label="limits.max_total_orchestrator_wakes_per_run",
+        min_value=0,
+        max_value=100,
+    )
+    min_interval = require_strict_int(
+        raw.get("min_orchestrator_wake_interval_s", 0),
+        label="limits.min_orchestrator_wake_interval_s",
+        min_value=0,
+        max_value=3600,
+    )
+    if autonomy != "orchestrator_signal":
+        if any((max_per_hour, max_total, min_interval)):
+            raise WorkflowSchemaError(
+                "INVALID_LIMITS",
+                "orchestrator wake limits are allowed only when autonomy='orchestrator_signal'",
+            )
+        return 0, 0, 0
+    if not (1 <= max_per_hour <= 30 and 1 <= max_total <= 100 and 60 <= min_interval <= 3600):
+        raise WorkflowSchemaError(
+            "INVALID_LIMITS",
+            "orchestrator_signal requires max_orchestrator_wakes_per_hour in 1..30, max_total_orchestrator_wakes_per_run in 1..100, min_orchestrator_wake_interval_s in 60..3600",
+        )
+    return max_per_hour, max_total, min_interval
+
+
+def _parse_limits(
+    raw: object, *, autonomy: SupervisionAutonomy = "observe_only"
+) -> SupervisionLimits:
+    if raw is None and autonomy == "observe_only":
         return SupervisionLimits()
-    if not isinstance(raw, Mapping):
+    if raw is None:
+        raw_map: Mapping[str, Any] = {}
+    elif isinstance(raw, Mapping):
+        raw_map = raw
+    else:
         raise WorkflowSchemaError("INVALID_SCHEMA", "[limits] must be a table")
-    _check_closed_keys(raw, allowed=_LIMITS_KEYS, section="limits")
+    _check_closed_keys(raw_map, allowed=_LIMITS_KEYS, section="limits")
     fleet_max = require_strict_int(
-        raw.get("fleet_max_checks_per_hour", 24),
+        raw_map.get("fleet_max_checks_per_hour", 24),
         label="limits.fleet_max_checks_per_hour",
         min_value=4,
         max_value=10000,
     )
     audit_checks = require_strict_int(
-        raw.get("fleet_audit_checks_per_hour", max(1, math.ceil(0.25 * fleet_max))),
+        raw_map.get("fleet_audit_checks_per_hour", max(1, math.ceil(0.25 * fleet_max))),
         label="limits.fleet_audit_checks_per_hour",
         min_value=1,
         max_value=10000,
@@ -1127,38 +1486,53 @@ def _parse_limits(raw: object) -> SupervisionLimits:
             "INVALID_AUDIT_BUDGET",
             f"fleet_audit_checks_per_hour ({audit_checks}) must be in [{min_audit}, {max_audit}] for fleet_max_checks_per_hour={fleet_max}",
         )
+    (
+        nudge_per_hr,
+        nudge_interval,
+        nudge_total,
+        nudge_incident,
+        defer_human,
+        release_grace,
+        max_suspend,
+    ) = _parse_wave3_nudge_limits(raw_map, autonomy=autonomy)
+    wake_per_hr, wake_total, wake_interval = _parse_wave3_wake_limits(
+        raw_map, autonomy=autonomy
+    )
     return SupervisionLimits(
         tick_interval_s=require_strict_int(
-            raw.get("tick_interval_s", 30), label="limits.tick_interval_s", min_value=5, max_value=3600
+            raw_map.get("tick_interval_s", 30), label="limits.tick_interval_s", min_value=5, max_value=3600
         ),
         throttle_period_s=require_strict_int(
-            raw.get("throttle_period_s", 300), label="limits.throttle_period_s", min_value=30, max_value=86400
+            raw_map.get("throttle_period_s", 300),
+            label="limits.throttle_period_s",
+            min_value=30,
+            max_value=86400,
         ),
         wake_grace_after_host_sleep_s=require_strict_int(
-            raw.get("wake_grace_after_host_sleep_s", 120),
+            raw_map.get("wake_grace_after_host_sleep_s", 120),
             label="limits.wake_grace_after_host_sleep_s",
             min_value=0,
             max_value=3600,
         ),
         max_open_inbox_items=require_strict_int(
-            raw.get("max_open_inbox_items", 16),
+            raw_map.get("max_open_inbox_items", 16),
             label="limits.max_open_inbox_items",
             min_value=1,
             max_value=256,
         ),
         max_decisions_calls_per_hour=require_strict_int(
-            raw.get("max_decisions_calls_per_hour", 120),
+            raw_map.get("max_decisions_calls_per_hour", 120),
             label="limits.max_decisions_calls_per_hour",
             min_value=1,
             max_value=100000,
         ),
         max_decisions_spend_microusd=require_strict_int(
-            raw.get("max_decisions_spend_microusd", 0),
+            raw_map.get("max_decisions_spend_microusd", 0),
             label="limits.max_decisions_spend_microusd",
             min_value=0,
         ),
         fleet_max_concurrent_checks=require_strict_int(
-            raw.get("fleet_max_concurrent_checks", 4),
+            raw_map.get("fleet_max_concurrent_checks", 4),
             label="limits.fleet_max_concurrent_checks",
             min_value=1,
             max_value=64,
@@ -1166,9 +1540,154 @@ def _parse_limits(raw: object) -> SupervisionLimits:
         fleet_max_checks_per_hour=fleet_max,
         fleet_audit_checks_per_hour=audit_checks,
         max_blind_check_spend_microusd=require_strict_int(
-            raw.get("max_blind_check_spend_microusd", 0),
+            raw_map.get("max_blind_check_spend_microusd", 0),
             label="limits.max_blind_check_spend_microusd",
             min_value=0,
+        ),
+        max_nudges_per_target_per_hour=nudge_per_hr,
+        min_nudge_interval_s=nudge_interval,
+        max_total_nudges_per_run=nudge_total,
+        max_nudges_per_incident=nudge_incident,
+        defer_nudge_during_human_lease=defer_human,
+        human_lease_release_grace_s=release_grace,
+        max_human_lease_suspend_s=max_suspend,
+        max_orchestrator_wakes_per_hour=wake_per_hr,
+        max_total_orchestrator_wakes_per_run=wake_total,
+        min_orchestrator_wake_interval_s=wake_interval,
+    )
+
+
+def _validate_template_text(key: str, val: object) -> str:
+    if type(val) is not str or not (1 <= len(val.encode("utf-8")) <= 1024):
+        raise WorkflowSchemaError(
+            "INVALID_TEMPLATE", f"templates.{key} must be a non-empty str <= 1024 bytes"
+        )
+    if val != val.strip() or any(not (0x20 <= ord(ch) <= 0x7E) for ch in val):
+        raise WorkflowSchemaError(
+            "INVALID_TEMPLATE",
+            f"templates.{key} must be printable ASCII (0x20..0x7E) without leading/trailing whitespace",
+        )
+    if "{" in val or "}" in val or val.startswith("[") or _FORBIDDEN_TEMPLATE_SUBSTR_RE.search(val):
+        raise WorkflowSchemaError(
+            "INVALID_TEMPLATE",
+            f"templates.{key} must not contain braces, leading '[', or '<oc-'/'</oc-' substrings",
+        )
+    return val
+
+
+def _parse_templates(
+    raw: object,
+    *,
+    autonomy: SupervisionAutonomy,
+    max_total_nudges_per_run: int,
+    allowed_template_ids: tuple[str, ...],
+) -> dict[str, str]:
+    if raw is None:
+        templates_raw: Mapping[str, Any] = {}
+    elif isinstance(raw, Mapping):
+        templates_raw = raw
+    else:
+        raise WorkflowSchemaError("INVALID_TEMPLATE", "[templates] must be a table")
+    if len(templates_raw) > 16:
+        raise WorkflowSchemaError("INVALID_TEMPLATE", "[templates] exceeds max 16 entries")
+    cleaned: dict[str, str] = {}
+    for k, v in templates_raw.items():
+        if type(k) is not str or TEMPLATE_KEY_RE.fullmatch(k) is None:
+            raise WorkflowSchemaError("INVALID_TEMPLATE", f"Invalid template key: {k!r}")
+        cleaned[k] = _validate_template_text(k, v)
+    if autonomy == "observe_only" or max_total_nudges_per_run == 0:
+        if cleaned:
+            raise WorkflowSchemaError(
+                "INVALID_TEMPLATE", "[templates] must be empty when nudging is disabled"
+            )
+        return {}
+    if not allowed_template_ids or set(cleaned.keys()) != set(allowed_template_ids):
+        raise WorkflowSchemaError(
+            "INVALID_TEMPLATE",
+            "[templates] keys must exactly match non-empty blind_check.allowed_template_ids",
+        )
+    return {k: cleaned[k] for k in sorted(cleaned)}
+
+
+def _parse_orchestrator_signals(
+    raw: object,
+    *,
+    autonomy: SupervisionAutonomy,
+    allowed_reason_codes: tuple[str, ...],
+) -> tuple[str, ...]:
+    if raw is None:
+        signals_raw: list[Any] = []
+    elif isinstance(raw, Mapping):
+        _check_closed_keys(raw, allowed=_ORCHESTRATOR_SIGNALS_KEYS, section="supervision.orchestrator_signals")
+        val = raw.get("allowed_orchestrator_signals", [])
+        if type(val) is not list:
+            raise WorkflowSchemaError("INVALID_SCHEMA", "allowed_orchestrator_signals must be a list")
+        signals_raw = val
+    else:
+        raise WorkflowSchemaError("INVALID_SCHEMA", "[supervision.orchestrator_signals] must be a table")
+    if autonomy != "orchestrator_signal":
+        if signals_raw:
+            raise WorkflowSchemaError(
+                "INVALID_SCHEMA",
+                "allowed_orchestrator_signals is only allowed when autonomy='orchestrator_signal'",
+            )
+        return ()
+    if not signals_raw or any(type(s) is not str or s not in VALID_ORCHESTRATOR_SIGNALS for s in signals_raw):
+        raise WorkflowSchemaError(
+            "INVALID_SCHEMA",
+            "orchestrator_signal requires non-empty allowed_orchestrator_signals from closed vocabulary",
+        )
+    signals = tuple(sorted(set(signals_raw)))
+    if not set(allowed_reason_codes).issubset(signals):
+        raise WorkflowSchemaError(
+            "INVALID_SCHEMA",
+            "blind_check.allowed_reason_codes must be a subset of allowed_orchestrator_signals",
+        )
+    return signals
+
+
+def _parse_calibration_config(raw: object) -> CalibrationDriftConfig:
+    if raw is None:
+        return CalibrationDriftConfig()
+    if not isinstance(raw, Mapping):
+        raise WorkflowSchemaError("INVALID_SCHEMA", "[supervision.calibration] must be a table")
+    _check_closed_keys(raw, allowed=_CALIBRATION_KEYS, section="supervision.calibration")
+    return CalibrationDriftConfig(
+        min_calibration_samples=require_strict_int(
+            raw.get("min_calibration_samples", 10),
+            label="calibration.min_calibration_samples",
+            min_value=5,
+            max_value=500,
+        ),
+        fp_drift_warn_threshold=_require_strict_float(
+            raw.get("fp_drift_warn_threshold", 0.25),
+            label="calibration.fp_drift_warn_threshold",
+            min_value=0.05,
+            max_value=0.95,
+        ),
+        fn_drift_warn_count_24h=require_strict_int(
+            raw.get("fn_drift_warn_count_24h", 2),
+            label="calibration.fn_drift_warn_count_24h",
+            min_value=1,
+            max_value=50,
+        ),
+        fn_hat_rate_warn_threshold=_require_strict_float(
+            raw.get("fn_hat_rate_warn_threshold", 0.20),
+            label="calibration.fn_hat_rate_warn_threshold",
+            min_value=0.05,
+            max_value=0.95,
+        ),
+        fn_hat_warn_count_24h=_require_strict_float(
+            raw.get("fn_hat_warn_count_24h", 4.0),
+            label="calibration.fn_hat_warn_count_24h",
+            min_value=1.0,
+            max_value=100.0,
+        ),
+        drift_alert_cooldown_s=require_strict_int(
+            raw.get("drift_alert_cooldown_s", 3600),
+            label="calibration.drift_alert_cooldown_s",
+            min_value=300,
+            max_value=86400,
         ),
     )
 
@@ -1193,6 +1712,40 @@ def _parse_scope(raw: object) -> EffectiveTargetScope:
         bound_targets=tuple(bound_list),
         allow_remote_workers=allow_remote,
     )
+
+
+def _parse_restart_policy(raw_restart: Any, *, autonomy: SupervisionAutonomy) -> SupervisionRestartPolicy:
+    if not isinstance(raw_restart, Mapping):
+        raise WorkflowSchemaError("INVALID_SCHEMA", "[restart] must be a table")
+    _check_closed_keys(raw_restart, allowed=_RESTART_KEYS, section="restart")
+    policy = SupervisionRestartPolicy(
+        auto_resume_metered_observe_only=require_strict_bool(
+            raw_restart.get("auto_resume_metered_observe_only", False),
+            label="restart.auto_resume_metered_observe_only",
+        )
+    )
+    if autonomy != "observe_only" and policy.auto_resume_metered_observe_only:
+        raise WorkflowPolicyError(
+            "AUTO_RESUME_FORBIDDEN",
+            f"autonomy={autonomy!r} must set restart.auto_resume_metered_observe_only=false",
+        )
+    return policy
+
+
+def _validate_canary_disclosure_parity(
+    disclosure: ExcerptDisclosurePolicy,
+    system1: System1Spec,
+) -> None:
+    if disclosure.mode == "none" and system1.canary_enabled:
+        raise WorkflowSchemaError(
+            ERR_CANARY_POLICY_MISMATCH,
+            "system1.canary_enabled must be false when excerpt_disclosure.mode == 'none'",
+        )
+    if disclosure.mode != "none" and not system1.canary_enabled:
+        raise WorkflowSchemaError(
+            ERR_CANARY_POLICY_MISMATCH,
+            "system1.canary_enabled must be true when excerpt_disclosure.mode != 'none'",
+        )
 
 
 def parse_and_validate_supervision_toml(
@@ -1221,27 +1774,19 @@ def parse_and_validate_supervision_toml(
     if raw.get("mode") != "supervision":
         raise WorkflowSchemaError("INVALID_MODE", f"Expected mode='supervision', got {raw.get('mode')!r}")
     autonomy = raw.get("autonomy")
-    if autonomy != "observe_only":
+    if autonomy not in VALID_SUPERVISION_AUTONOMIES:
         raise WorkflowPolicyError(
-            "WAVE2A_OBSERVE_ONLY_REQUIRED",
-            f"Wave 2A supervision permits autonomy='observe_only' only; got {autonomy!r}",
+            "INVALID_AUTONOMY",
+            f"Unsupported supervision autonomy: {autonomy!r}",
         )
+    autonomy_lit: SupervisionAutonomy = autonomy  # type: ignore[assignment]
     description = _require_str(raw.get("description"), label="description", max_bytes=1024)
     skill = _validate_skill_relpath(
         _require_str(raw.get("orchestrator_skill"), label="orchestrator_skill", max_bytes=256)
     )
     scope = _parse_scope(raw.get("scope"))
-    limits = _parse_limits(raw.get("limits"))
-    raw_restart = raw.get("restart", {})
-    if not isinstance(raw_restart, Mapping):
-        raise WorkflowSchemaError("INVALID_SCHEMA", "[restart] must be a table")
-    _check_closed_keys(raw_restart, allowed=_RESTART_KEYS, section="restart")
-    restart_policy = SupervisionRestartPolicy(
-        auto_resume_metered_observe_only=require_strict_bool(
-            raw_restart.get("auto_resume_metered_observe_only", False),
-            label="restart.auto_resume_metered_observe_only",
-        )
-    )
+    limits = _parse_limits(raw.get("limits"), autonomy=autonomy_lit)
+    restart_policy = _parse_restart_policy(raw.get("restart", {}), autonomy=autonomy_lit)
     raw_sup = raw.get("supervision")
     if not isinstance(raw_sup, Mapping):
         raise WorkflowSchemaError("INVALID_SCHEMA", "[supervision] table is required")
@@ -1253,26 +1798,32 @@ def parse_and_validate_supervision_toml(
         + [e.route_id for e in blind_check.route_pool.entries]
     )
     disclosure = _parse_excerpt_disclosure(
-        raw_sup.get("excerpt_disclosure"), configured_routes=configured_routes
+        raw_sup.get("excerpt_disclosure"),
+        configured_routes=configured_routes,
+        autonomy=autonomy_lit,
     )
-    if disclosure.mode == "none" and system1.canary_enabled:
-        raise WorkflowSchemaError(
-            ERR_CANARY_POLICY_MISMATCH,
-            "system1.canary_enabled must be false when excerpt_disclosure.mode == 'none'",
-        )
-    if disclosure.mode != "none" and not system1.canary_enabled:
-        raise WorkflowSchemaError(
-            ERR_CANARY_POLICY_MISMATCH,
-            "system1.canary_enabled must be true when excerpt_disclosure.mode != 'none'",
-        )
+    _validate_canary_disclosure_parity(disclosure, system1)
     tier0 = _parse_tier0(raw_sup.get("tier0"))
-    canonical_spec = {
-        "autonomy": autonomy,
+    templates = _parse_templates(
+        raw.get("templates"),
+        autonomy=autonomy_lit,
+        max_total_nudges_per_run=limits.max_total_nudges_per_run,
+        allowed_template_ids=blind_check.allowed_template_ids,
+    )
+    orch_signals = _parse_orchestrator_signals(
+        raw_sup.get("orchestrator_signals"),
+        autonomy=autonomy_lit,
+        allowed_reason_codes=blind_check.allowed_reason_codes,
+    )
+    calibration = _parse_calibration_config(raw_sup.get("calibration"))
+    is_wave3 = autonomy_lit != "observe_only"
+    canonical_spec: dict[str, Any] = {
+        "autonomy": autonomy_lit,
         "blind_check": blind_check.to_canonical_dict(),
         "blind_check_pool": blind_check.route_pool.to_canonical_dict(),
         "description": description,
         "excerpt_disclosure": disclosure.to_canonical_dict(),
-        "limits": limits.to_canonical_dict(),
+        "limits": limits.to_canonical_dict(include_wave3=is_wave3),
         "mode": "supervision",
         "orchestrator_skill": skill,
         "restart": restart_policy.to_canonical_dict(),
@@ -1282,10 +1833,16 @@ def parse_and_validate_supervision_toml(
         "tier0": tier0.to_canonical_dict(),
         "workflow_id": workflow_id,
     }
+    if is_wave3:
+        canonical_spec["allowed_orchestrator_signals"] = list(orch_signals)
+        canonical_spec["calibration"] = calibration.to_canonical_dict()
+        canonical_spec["templates"] = templates
+    elif "calibration" in raw_sup:
+        canonical_spec["calibration"] = calibration.to_canonical_dict()
     return ParsedSupervisionSpec(
         workflow_id=workflow_id,
         description=description,
-        autonomy="observe_only",
+        autonomy=autonomy_lit,
         orchestrator_skill=skill,
         scope=scope,
         limits=limits,
@@ -1295,6 +1852,9 @@ def parse_and_validate_supervision_toml(
         system1=system1,
         blind_check=blind_check,
         spec_digest=domain_sha256(SPEC_DIGEST_DOMAIN, canonical_spec),
+        templates=templates,
+        allowed_orchestrator_signals=orch_signals,
+        calibration=calibration,
     )
 
 
@@ -1454,6 +2014,8 @@ def _render_supervision_display_summary(
     *,
     route_kind: Literal["synthetic", "live"],
     is_metered: bool,
+    templates_digest: str = "",
+    orchestrator_target: OrchestratorTarget | None = None,
 ) -> str:
     s1_routes = ", ".join(
         f"{e.route_id}:{e.reasoning_effort}(max={e.max_reasoning_effort})"
@@ -1496,7 +2058,14 @@ def _render_supervision_display_summary(
             f"{canonical_json_str({k: spec.system1.choice_class[k] for k in sorted(spec.system1.choice_class)})}"
         ),
     ]
-    if is_metered and spec.restart_policy.auto_resume_metered_observe_only:
+    if spec.autonomy != "observe_only":
+        _append_wave3_display_lines(
+            lines,
+            spec,
+            templates_digest=templates_digest,
+            orchestrator_target=orchestrator_target,
+        )
+    elif is_metered and spec.restart_policy.auto_resume_metered_observe_only:
         lines.append(METERED_AUTO_RESUME_WARNING)
     lines.append(f"rubric_json={json.dumps(spec.system1.rubric, ensure_ascii=False)}")
     summary = "\n".join(lines)
@@ -1507,6 +2076,45 @@ def _render_supervision_display_summary(
         )
     check_no_control_or_bidi(summary, label="display_summary", allow_newlines=True)
     return summary
+
+
+def _append_wave3_display_lines(
+    lines: list[str],
+    spec: ParsedSupervisionSpec,
+    *,
+    templates_digest: str,
+    orchestrator_target: OrchestratorTarget | None,
+) -> None:
+    lim = spec.limits
+    orch_wake_disclosed = "orchestrator_wake" in spec.excerpt_disclosure.permitted_uses
+    lines.append(
+        (
+            f"nudge_caps: max_total={lim.max_total_nudges_per_run} "
+            f"max_per_target_per_hour={lim.max_nudges_per_target_per_hour} "
+            f"min_interval_s={lim.min_nudge_interval_s} "
+            f"max_per_incident={lim.max_nudges_per_incident} "
+            f"defer_during_human_lease={'true' if lim.defer_nudge_during_human_lease else 'false'} "
+            f"human_lease_release_grace_s={lim.human_lease_release_grace_s}"
+        )
+    )
+    lines.append(
+        (
+            f"orchestrator_wake: max_total={lim.max_total_orchestrator_wakes_per_run} "
+            f"max_per_hour={lim.max_orchestrator_wakes_per_hour} "
+            f"min_interval_s={lim.min_orchestrator_wake_interval_s} "
+            f"signals={canonical_json_str(list(spec.allowed_orchestrator_signals))} "
+            f"excerpt_disclosure={'true' if orch_wake_disclosed else 'false'}"
+        )
+    )
+    target_str = (
+        f"{orchestrator_target.orchestrator_addr}@{orchestrator_target.orchestrator_incarnation_id}"
+        if orchestrator_target is not None
+        else "none"
+    )
+    lines.append(
+        f"wave3_pins: orchestrator_target={target_str} templates_digest={templates_digest} "
+        "auto_resume=false"
+    )
 
 
 def _min_live_route_unit_cost(
@@ -1529,6 +2137,26 @@ def _min_live_route_unit_cost(
         if c.egress_kind != "local_offline"
     ]
     return min(costs) if costs else 0
+
+
+def _compute_compiled_effects(
+    spec: ParsedSupervisionSpec,
+    *,
+    has_live_s1: bool,
+    has_live_bc: bool,
+) -> tuple[set[str], str]:
+    effects: set[str] = set(OBSERVE_ONLY_ALLOWED_EFFECTS)
+    effects.add("call_decisions_model" if has_live_s1 else "call_local_decisions_offline")
+    effects.add("call_blind_check_model" if has_live_bc else "call_local_synthetic_verifier")
+    is_wave3 = spec.autonomy != "observe_only"
+    if is_wave3 and spec.limits.max_total_nudges_per_run > 0:
+        effects.add("nudge_lane")
+    if spec.autonomy == "orchestrator_signal":
+        effects.add("wake_orchestrator")
+    semantics_version = (
+        SEMANTICS_VERSION_WAVE3_SUPERVISION if is_wave3 else SEMANTICS_VERSION_WAVE2_SUPERVISION
+    )
+    return effects, semantics_version
 
 
 def compile_supervision_plan(
@@ -1572,13 +2200,15 @@ def compile_supervision_plan(
         or has_live_s1
         or has_live_bc
     )
-    effects: set[str] = set(OBSERVE_ONLY_ALLOWED_EFFECTS)
-    effects.add("call_decisions_model" if has_live_s1 else "call_local_decisions_offline")
-    effects.add("call_blind_check_model" if has_live_bc else "call_local_synthetic_verifier")
-    # An unmetered plan has no live route, so its effects are exactly OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS.
+    is_wave3 = spec.autonomy != "observe_only"
+    effects, semantics_version = _compute_compiled_effects(
+        spec, has_live_s1=has_live_s1, has_live_bc=has_live_bc
+    )
 
     skill_sha256 = hashlib.sha256(skill_bytes).hexdigest()
     candidate_rubric_digest = domain_sha256(RUBRIC_DIGEST_DOMAIN, spec.system1.to_rubric_dict())
+    templates_dict = dict(sorted(spec.templates.items())) if spec.templates else {}
+    templates_digest = domain_sha256(TEMPLATES_DIGEST_DOMAIN, templates_dict)
     route_pools_digest = domain_sha256(
         ROUTE_POOLS_DIGEST_DOMAIN,
         {
@@ -1586,49 +2216,59 @@ def compile_supervision_plan(
             "health_watch_system1": spec.system1.route_pool.to_canonical_dict(model_catalog),
         },
     )
-    supervision_policy_digest = domain_sha256(
-        SUPERVISION_POLICY_DIGEST_DOMAIN,
-        {
-            "blind_check": spec.blind_check.to_canonical_dict(),
-            "candidate_rubric_digest": candidate_rubric_digest,
-            "excerpt_disclosure": spec.excerpt_disclosure.to_canonical_dict(),
-            "restart_policy": spec.restart_policy.to_canonical_dict(),
-            "route_pools_digest": route_pools_digest,
-            "tier0": spec.tier0.to_canonical_dict(),
-        },
-    )
+    policy_payload: dict[str, Any] = {
+        "blind_check": spec.blind_check.to_canonical_dict(),
+        "candidate_rubric_digest": candidate_rubric_digest,
+        "excerpt_disclosure": spec.excerpt_disclosure.to_canonical_dict(),
+        "restart_policy": spec.restart_policy.to_canonical_dict(),
+        "route_pools_digest": route_pools_digest,
+        "tier0": spec.tier0.to_canonical_dict(),
+    }
+    if is_wave3:
+        policy_payload["allowed_orchestrator_signals"] = list(spec.allowed_orchestrator_signals)
+        policy_payload["calibration"] = spec.calibration.to_canonical_dict()
+        policy_payload["templates_digest"] = templates_digest
+    supervision_policy_digest = domain_sha256(SUPERVISION_POLICY_DIGEST_DOMAIN, policy_payload)
     limits_digest = domain_sha256(
-        "oc-workflow:supervision-limits:v1:", spec.limits.to_canonical_dict()
+        "oc-workflow:supervision-limits:v1:",
+        spec.limits.to_canonical_dict(include_wave3=is_wave3),
     )
     route_kind: Literal["synthetic", "live"] = "live" if (has_live_s1 or has_live_bc) else "synthetic"
-    plan_body = {
+    plan_body: dict[str, Any] = {
         "autonomy": spec.autonomy,
         "auto_resume_metered_observe_only": (
             spec.restart_policy.auto_resume_metered_observe_only
         ),
         "excerpt_disclosure": spec.excerpt_disclosure.mode,
         "is_metered": is_metered,
-        "limits": spec.limits.to_canonical_dict(),
+        "limits": spec.limits.to_canonical_dict(include_wave3=is_wave3),
         "limits_digest": limits_digest,
         "min_blind_check_unit_cost_microusd": min_blind_check_unit_cost,
         "min_decisions_unit_cost_microusd": min_decisions_unit_cost,
         "reachable_effects": sorted(effects),
         "route_kind": route_kind,
         "scope": spec.scope.to_canonical_dict(),
-        "semantics_version": SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        "semantics_version": semantics_version,
         "skill_sha256": skill_sha256,
         "spec_digest": spec.spec_digest,
         "supervision_policy_digest": supervision_policy_digest,
         "workflow_id": spec.workflow_id,
     }
+    if is_wave3:
+        plan_body["allowed_orchestrator_signals"] = list(spec.allowed_orchestrator_signals)
+        plan_body["calibration"] = spec.calibration.to_canonical_dict()
+        plan_body["templates_digest"] = templates_digest
     plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
     display_summary = _render_supervision_display_summary(
-        spec, route_kind=route_kind, is_metered=is_metered
+        spec,
+        route_kind=route_kind,
+        is_metered=is_metered,
+        templates_digest=templates_digest,
     )
     return CompiledSupervisionPlan(
         spec=spec,
         workflow_id=spec.workflow_id,
-        semantics_version=SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        semantics_version=semantics_version,
         spec_digest=spec.spec_digest,
         candidate_rubric_digest=candidate_rubric_digest,
         route_pools_digest=route_pools_digest,
@@ -1642,7 +2282,47 @@ def compile_supervision_plan(
         display_summary=display_summary,
         min_decisions_unit_cost_microusd=min_decisions_unit_cost,
         min_blind_check_unit_cost_microusd=min_blind_check_unit_cost,
+        templates_digest=templates_digest,
     )
+
+
+def get_templates_read_model(plan: CompiledSupervisionPlan) -> dict[str, Any]:
+    """Host-trusted read model exposing complete static template text verified against templates_digest."""
+    templates = dict(sorted(plan.spec.templates.items())) if plan.spec.templates else {}
+    computed = domain_sha256(TEMPLATES_DIGEST_DOMAIN, templates)
+    return {
+        "workflow_id": plan.workflow_id,
+        "templates": templates,
+        "templates_digest": computed,
+    }
+
+
+def extract_outbound_rubric_params(plan_or_spec: CompiledSupervisionPlan | ParsedSupervisionSpec) -> dict[str, Any]:
+    """Return the closed 8-key outbound System-1 rubric parameters covered by candidate_rubric_digest."""
+    spec = plan_or_spec.spec if isinstance(plan_or_spec, CompiledSupervisionPlan) else plan_or_spec
+    return spec.system1.to_rubric_dict()
+
+
+def compute_rubric_digest_from_outbound_params(params: Mapping[str, Any]) -> str:
+    """Compute candidate_rubric_digest from exact closed 8-key outbound System-1 rubric parameters."""
+    return domain_sha256(RUBRIC_DIGEST_DOMAIN, dict(params))
+
+
+def compute_supervision_security_delta(
+    old_plan: CompiledSupervisionPlan, new_plan: CompiledSupervisionPlan
+) -> tuple[str, ...]:
+    """Compute sorted Tier-A security_delta trigger names between two compiled supervision plans."""
+    deltas: list[str] = []
+    if not hmac.compare_digest(old_plan.templates_digest, new_plan.templates_digest):
+        deltas.append("workflow_template_changed")
+    if not hmac.compare_digest(old_plan.candidate_rubric_digest, new_plan.candidate_rubric_digest):
+        deltas.append("workflow_rubric_or_predicate_changed")
+    if (
+        old_plan.spec.excerpt_disclosure.to_canonical_dict()
+        != new_plan.spec.excerpt_disclosure.to_canonical_dict()
+    ):
+        deltas.append("workflow_excerpt_disclosure_changed")
+    return tuple(sorted(deltas))
 
 
 _SUPERVISION_LOCK_KEYS = frozenset(
@@ -1763,10 +2443,18 @@ def verify_supervision_snapshot_integrity(
         validate_hex_sha256(expected_spec_digest, label="expected_spec_digest")
     except WorkflowSchemaError:
         return False
-    if expected_semantics_version != SEMANTICS_VERSION_WAVE2_SUPERVISION:
+    if expected_semantics_version not in (
+        SEMANTICS_VERSION_WAVE2_SUPERVISION,
+        SEMANTICS_VERSION_WAVE3_SUPERVISION,
+    ):
         return False
+    expected_keys = (
+        _SUPERVISION_LOCK_KEYS | {"templates_digest"}
+        if expected_semantics_version == SEMANTICS_VERSION_WAVE3_SUPERVISION
+        else _SUPERVISION_LOCK_KEYS
+    )
     lock = _parse_supervision_lock_dict(plan_json_or_dict)
-    if lock is None or set(lock.keys()) != _SUPERVISION_LOCK_KEYS:
+    if lock is None or set(lock.keys()) != expected_keys:
         return False
     plan_body = lock.get("plan_body")
     if not isinstance(plan_body, dict):

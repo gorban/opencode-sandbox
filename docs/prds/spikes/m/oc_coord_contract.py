@@ -43,6 +43,7 @@ MAX_BRIEF_BYTES = 4_096
 
 _SHA256_HEX_RE = re.compile(r"^[\da-f]{64}$", re.ASCII)
 _ID_TOKEN_RE = re.compile(r"^[a-zA-Z\d][a-zA-Z\d._:-]{0,95}$", re.ASCII)
+_WORKFLOW_ID_RE = re.compile(r"^(?:builtin|user)/[a-z\d][a-z\d-]{0,63}$", re.ASCII)
 _MEDIA_TYPE_RE = re.compile(r"^[a-z\d][a-z\d.+_-]{0,31}/[a-z\d][a-z\d.+_-]{0,63}$", re.ASCII)
 _CLOSING_PEER_TAG_RE = re.compile(r"</\s*oc-peer-message", re.IGNORECASE)
 _OPENING_PEER_TAG_RE = re.compile(r"<\s*oc-peer-message", re.IGNORECASE)
@@ -85,6 +86,7 @@ class CoordRole(str, Enum):
     ORCHESTRATOR = "orchestrator"
     JOB = "job"
     EXTERNAL_PEER = "external_peer"
+    WORKFLOW = "workflow"
 
 
 class TrustClass(str, Enum):
@@ -100,6 +102,7 @@ class ProvenanceBadge(str, Enum):
     PEER = "Peer"
     TUI_INPUT = "TUI Input · In-Sandbox"
     SANDBOX_LOCAL_UNVERIFIED = "Sandbox-Local / Unverified"
+    WORKFLOW = "Workflow"
 
 
 ROLE_TO_TRUST_CLASS: dict[CoordRole, TrustClass] = {
@@ -107,7 +110,10 @@ ROLE_TO_TRUST_CLASS: dict[CoordRole, TrustClass] = {
     CoordRole.ORCHESTRATOR: TrustClass.PARENT_TASK,
     CoordRole.JOB: TrustClass.UNTRUSTED_PEER_DATA,
     CoordRole.EXTERNAL_PEER: TrustClass.UNTRUSTED_PEER_DATA,
+    CoordRole.WORKFLOW: TrustClass.SYSTEM_ALERT,
 }
+
+WORKFLOW_MSG_KINDS: frozenset[str] = frozenset({"nudge", "incident_dossier"})
 
 STREAM_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -149,6 +155,31 @@ _SECURITY_PROFILE_RANK: dict[str, int] = {
     "desktop-wayland": 1,
     "elevated-nested": 2,
 }
+
+
+def validate_role_msg_kind(src_role: CoordRole, msg_kind: str) -> str:
+    """Enforce bidirectional role/msg_kind gating for workflow coordination messages."""
+    if not isinstance(src_role, CoordRole):
+        raise CoordValidationError("src_role must be CoordRole")
+    kind = validate_msg_kind(msg_kind)
+    if src_role is CoordRole.WORKFLOW:
+        if kind not in WORKFLOW_MSG_KINDS:
+            raise CoordPolicyError(
+                f"WORKFLOW role may send only workflow msg_kinds, not {kind!r}"
+            )
+    elif kind in WORKFLOW_MSG_KINDS:
+        raise CoordPolicyError(
+            f"Role {src_role.value!r} may not send workflow msg_kind {kind!r}"
+        )
+    return kind
+
+
+def format_workflow_provenance_badge(workflow_id: object) -> str:
+    """Format a display-only host workflow provenance badge '[Workflow: <id>]'."""
+    text = check_no_control_or_bidi(workflow_id, "workflow_id")
+    if _WORKFLOW_ID_RE.fullmatch(text) is None:
+        raise CoordValidationError(f"Invalid workflow_id: {text!r}")
+    return f"[Workflow: {text}]"
 
 
 def validate_reason_text(reason: object, label: str = "reason") -> str:
@@ -278,6 +309,12 @@ class PrincipalCtx:
             raise CoordValidationError("JOB principal requires sandbox_addr and incarnation_id")
         if self.role is CoordRole.ORCHESTRATOR and self.sandbox_addr is not None and self.incarnation_id is None:
             raise CoordValidationError("Sandbox-bound ORCHESTRATOR requires incarnation_id")
+        if self.role is CoordRole.WORKFLOW and (
+            self.sandbox_addr is not None or self.incarnation_id is not None
+        ):
+            raise CoordValidationError(
+                "WORKFLOW principal must not carry sandbox_addr or incarnation_id"
+            )
 
     @property
     def trust_class(self) -> TrustClass:
@@ -290,6 +327,8 @@ class PrincipalCtx:
         if self.role is CoordRole.ORCHESTRATOR:
             target = self.sandbox_addr if self.sandbox_addr is not None else self.actor_id
             return f"orchestrator:{target}"
+        if self.role is CoordRole.WORKFLOW:
+            return f"workflow:{self.actor_id}"
         if self.sandbox_addr is not None:
             return self.sandbox_addr
         return self.actor_id

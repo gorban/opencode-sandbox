@@ -32,6 +32,8 @@ from oc_workflow.errors import (
 SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
 SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
 SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
+SEMANTICS_VERSION_WAVE3_SUPERVISION = "wave3-supervision-v1"
+SEMANTICS_VERSION_WAVE3_CALIBRATION_REPLAY = "wave3-calibration-replay-v1"
 MAX_ACTIVE_WORKFLOW_RUNS = 16
 MAX_BATCH_CARD_ACTIVE_RUNS = 16
 MAX_STEPS_PER_RUN = 64
@@ -196,6 +198,102 @@ class LaneCaps:
 
 
 @dataclass(frozen=True, slots=True)
+class OrchestratorTarget:
+    """Pinned orchestrator recipient bound into a wave3-supervision-v1 lease."""
+
+    orchestrator_addr: str
+    orchestrator_incarnation_id: str
+
+    def to_canonical_dict(self) -> dict[str, str]:
+        return {
+            "orchestrator_addr": self.orchestrator_addr,
+            "orchestrator_incarnation_id": self.orchestrator_incarnation_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HumanLeaseCheckResult:
+    """Three-state human InputLease check result with durable monotonic release info."""
+
+    state: Literal["active", "inactive", "unavailable"]
+    last_released_boot_us: int | None = None
+    last_released_boot_id: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowNudgeRequest:
+    """Host-built bounded nudge request (role/trust/badge derived by adapter, never caller)."""
+
+    nudge_id: str
+    run_id: str
+    workflow_id: str
+    target_addr: str
+    target_incarnation_id: str
+    thread_id: str
+    template_id: str
+    body: str
+    grant_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestratorWakeRequest:
+    """Host-built incident-dossier wake request (role/trust/badge derived by adapter)."""
+
+    wake_id: str
+    run_id: str
+    workflow_id: str
+    recipient_orchestrator_addr: str
+    recipient_orchestrator_incarnation_id: str
+    thread_id: str
+    reason_code: str
+    dossier_json: str
+    dossier_sha256: str
+    grant_generation: int
+
+
+class DefiniteNudgeDeliveryFailure(RuntimeError):
+    """Definite non-delivery of a workflow nudge (target dead, rotated, or edge revoked)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+class DefiniteWakeDeliveryFailure(RuntimeError):
+    """Definite non-delivery of an orchestrator incident-dossier wake."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+class WorkflowNudgePort(Protocol):
+    def send_nudge(self, request: WorkflowNudgeRequest) -> str: ...
+
+    def revoke_run_edges(self, run_id: str, reason: str = "workflow_lease_revoked") -> list[str]: ...
+
+
+class OrchestratorSignalPort(Protocol):
+    def deliver_incident_dossier(self, request: OrchestratorWakeRequest) -> str: ...
+
+    def revoke_run_signals(
+        self, run_id: str, reason: str = "workflow_lease_revoked"
+    ) -> list[str]: ...
+
+
+class OrchestratorSubtreeAuthorizerPort(Protocol):
+    def verify_recipient_and_subtree(
+        self,
+        *,
+        orchestrator_addr: str,
+        orchestrator_incarnation_id: str,
+        sandbox_addr: str,
+        incarnation_id: str,
+    ) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowRunLeaseRequest:
     workflow_id: str
     spec_digest: str
@@ -232,6 +330,9 @@ class WorkflowRunLeaseRequest:
     stage_contracts_digest: str | None = None
     worker_target: str = "workstation"
     task_inputs_provenance: Literal["operator_input", "worker_derived"] = "worker_derived"
+    templates_digest: str | None = None
+    orchestrator_wake_caps_json: str = '{"max_per_hour":0,"max_total":0,"min_interval_s":0}'
+    orchestrator_target: OrchestratorTarget | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +388,9 @@ class WorkflowRunLeaseGrant:
     revoked: bool = False
     boottime_expires_at_us: int | None = None
     boot_id: str | None = None
+    orchestrator_wake_caps_json: str = '{"max_per_hour":0,"max_total":0,"min_interval_s":0}'
+    orchestrator_target: OrchestratorTarget | None = None
+    templates_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -673,6 +777,7 @@ class InMemoryWorkflowLeasePort:
         self._grants: dict[str, WorkflowRunLeaseGrant] = {}
         self._revocations: list[WorkflowLeaseRevocation] = []
         self._human_input_leases: set[tuple[str, str]] = set()
+        self._human_lease_releases: dict[tuple[str, str], tuple[int, str]] = {}
         self.human_input_lease_unavailable: bool = False
 
     @property
@@ -887,7 +992,10 @@ class InMemoryWorkflowLeasePort:
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
                 "OperatorDisplayConfirmation does not match WorkflowRunLeaseRequest",
             )
-        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        if req.semantics_version in (
+            SEMANTICS_VERSION_WAVE2_SUPERVISION,
+            SEMANTICS_VERSION_WAVE3_SUPERVISION,
+        ):
             expected_summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
             sup_pairs = (
                 (conf.candidate_rubric_digest, req.candidate_rubric_digest),
@@ -926,7 +1034,8 @@ class InMemoryWorkflowLeasePort:
                 "max_calls_per_hour": req.max_decisions_calls_per_hour,
                 "max_spend_microusd": req.max_decisions_spend_microusd,
             }
-            if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            if req.semantics_version
+            in (SEMANTICS_VERSION_WAVE2_SUPERVISION, SEMANTICS_VERSION_WAVE3_SUPERVISION)
             else {"max_spend_microusd": req.max_decisions_spend_microusd}
         )
         grant = WorkflowRunLeaseGrant(
@@ -947,7 +1056,7 @@ class InMemoryWorkflowLeasePort:
             effective_target_scope=req.requested_target_scope,
             allowed_orchestrator_signals=req.allowed_orchestrator_signals,
             lane_caps=req.lane_caps,
-            nudge_caps_json=canonical_json_str({"max_total": 0}),
+            nudge_caps_json=req.nudge_caps_json,
             decisions_caps_json=canonical_json_str(decisions_caps),
             blind_check_caps_json=canonical_json_str(
                 {"max_spend_microusd": req.max_blind_check_spend_microusd}
@@ -957,6 +1066,9 @@ class InMemoryWorkflowLeasePort:
             revoked=False,
             boottime_expires_at_us=boottime_expires,
             boot_id=boot_id,
+            orchestrator_wake_caps_json=req.orchestrator_wake_caps_json,
+            orchestrator_target=req.orchestrator_target,
+            templates_digest=req.templates_digest,
         )
         self._grants[run_id] = grant
         return grant
@@ -1077,3 +1189,32 @@ class InMemoryWorkflowLeasePort:
                 "INPUT_LEASE_CHECK_UNAVAILABLE", "Human input lease store unavailable"
             )
         return (sandbox_addr, incarnation_id) in self._human_input_leases
+
+    def record_human_input_lease_release(
+        self,
+        sandbox_addr: str,
+        incarnation_id: str,
+        *,
+        released_boot_us: int,
+        boot_id: str,
+    ) -> None:
+        self._human_input_leases.discard((sandbox_addr, incarnation_id))
+        self._human_lease_releases[(sandbox_addr, incarnation_id)] = (released_boot_us, boot_id)
+
+    def check_human_input_lease(
+        self, sandbox_addr: str, incarnation_id: str
+    ) -> HumanLeaseCheckResult:
+        if self.human_input_lease_unavailable:
+            return HumanLeaseCheckResult(
+                state="unavailable", reason="human_input_lease_store_unavailable"
+            )
+        if (sandbox_addr, incarnation_id) in self._human_input_leases:
+            return HumanLeaseCheckResult(state="active")
+        rel = self._human_lease_releases.get((sandbox_addr, incarnation_id))
+        if rel is not None:
+            return HumanLeaseCheckResult(
+                state="inactive",
+                last_released_boot_us=rel[0],
+                last_released_boot_id=rel[1],
+            )
+        return HumanLeaseCheckResult(state="inactive")

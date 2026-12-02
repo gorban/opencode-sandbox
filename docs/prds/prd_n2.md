@@ -391,13 +391,15 @@ Wave 2 (observe-only supervisor first):
 
 Wave 3 (live nudging, calibration and replay; Gate 1 design in [WAVE3A_GATE1_WALKTHROUGH.md](spikes/n/WAVE3A_GATE1_WALKTHROUGH.md)):
 
-- [ ] **(Wave 3)** Bounded nudging on live routes through the `health_nudge_lane` tool (and
+- [x] **(Wave 3)** Bounded nudging on live routes through the `health_nudge_lane` tool (and
       `orchestrator_signal` incident-dossier wakes through `health_wake_orchestrator`).
-- [ ] **(Wave 3)** Calibration drift alerts (`FP`, `FN`, and uniform-stratum `FN_hat`),
+      *(Implemented on branch `prd-n-wave3a`.)*
+- [x] **(Wave 3)** Calibration drift alerts (`FP`, `FN`, and uniform-stratum `FN_hat`),
       per-record `calibration_examples_query`, the System-1 Type I / Type II error-rate and
       rubric/signal/trigger inspection read model (UI view + `/btw` orchestrator fork stay with
       the dashboard lane), and the rubric-digest-bound `CalibrationReplayGrant`-gated
       `workflow_calibration_replay` with per-record authorization.
+      *(Implemented on branch `prd-n-wave3a`.)*
 - [x] **Decided by the operator on 2026-12-01: Option A + explicit role-named coupled `(route_id, reasoning_effort)` route pools** (dedicated model tier for the blind real-model health check, Trap T2). `workflow@1` uses explicit role-named `route_pool` slots (`health_watch_system1`, `health_verifier`, and Wave 2B per-stage / subagent pools) where every candidate entry couples `(route_id, reasoning_effort, max_reasoning_effort)` (for example `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`), validated against `ModelCatalog`, pinned in `workflow_plan_digest`, displayed on the single Tier-A `WorkflowRunLease` card, and host-clamped on every call. Supervision pools (`health_watch_system1` and `health_verifier`) are strictly host-selected (`host_auto_fallback` via `QuotaLedger` headroom, never `-o`-chosen); `orchestrator_pick_from_pool` is reserved for Wave 2B stages and subagent presets. See [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md).
   - **Option A (Chosen):** Allow `workflow@1` (`[supervision.blind_check].route_pool`) to
     pin a dedicated lightweight reasoning model/profile pool in `ModelCatalog` (separate from

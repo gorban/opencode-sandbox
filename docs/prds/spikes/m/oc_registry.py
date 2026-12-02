@@ -70,6 +70,7 @@ from oc_coord_contract import (  # noqa: E402
     sha256_canonical_body,
     validate_opaque_token,
     validate_reason_text,
+    validate_role_msg_kind,
     validate_sandbox_rel_path,
     validate_stream_text,
     validate_task_brief,
@@ -146,8 +147,17 @@ _TRUST_CLASS_TO_BADGE: dict[TrustClass, ProvenanceBadge] = {
     TrustClass.OPERATOR_DIRECTIVE: ProvenanceBadge.OPERATOR,
     TrustClass.PARENT_TASK: ProvenanceBadge.ORCHESTRATOR,
     TrustClass.UNTRUSTED_PEER_DATA: ProvenanceBadge.PEER,
-    TrustClass.SYSTEM_ALERT: ProvenanceBadge.SANDBOX_LOCAL_UNVERIFIED,
+    TrustClass.SYSTEM_ALERT: ProvenanceBadge.WORKFLOW,
 }
+
+
+def _resolve_dispatch_badge(trust_class: TrustClass, src_role: CoordRole) -> ProvenanceBadge:
+    """Derive the host-verified provenance badge strictly from (trust_class, src_role)."""
+    if ROLE_TO_TRUST_CLASS.get(src_role) is not trust_class:
+        raise CoordPolicyError("trust_class_mismatch_for_role")
+    if trust_class is TrustClass.SYSTEM_ALERT and src_role is CoordRole.WORKFLOW:
+        return ProvenanceBadge.WORKFLOW
+    return _TRUST_CLASS_TO_BADGE[trust_class]
 
 _TRUST_RANK: dict[TrustClass, int] = {
     TrustClass.UNTRUSTED_PEER_DATA: 0,
@@ -281,6 +291,8 @@ _SCHEMA_SQL: tuple[str, ...] = (
         badge TEXT NOT NULL,
         src_actor TEXT NOT NULL,
         trust_class TEXT NOT NULL,
+        src_role TEXT,
+        workflow_id TEXT,
         consumed_at REAL,
         UNIQUE(sandbox_addr, incarnation_id, session_id, message_id, body_sha256)
     )
@@ -825,6 +837,14 @@ class CoordRegistry:
                         }
                         if "dispatch_msg_id" not in st_cols:
                             conn.execute("ALTER TABLE stream_events ADD COLUMN dispatch_msg_id TEXT")
+                        rcpt_cols = {
+                            r["name"]
+                            for r in conn.execute("PRAGMA table_info(dispatch_receipts)").fetchall()
+                        }
+                        if "src_role" not in rcpt_cols:
+                            conn.execute("ALTER TABLE dispatch_receipts ADD COLUMN src_role TEXT")
+                        if "workflow_id" not in rcpt_cols:
+                            conn.execute("ALTER TABLE dispatch_receipts ADD COLUMN workflow_id TEXT")
                         conn.execute("COMMIT")
                     except BaseException:
                         conn.execute("ROLLBACK")
@@ -1411,6 +1431,7 @@ class CoordRegistry:
         updated_env: Envelope,
         priority: int,
         body_bytes: int,
+        workflow_id: str | None = None,
     ) -> None:
         arts_json = canonical_json(
             [
@@ -1451,13 +1472,13 @@ class CoordRegistry:
                 updated_env.created_at,
             ),
         )
-        badge = _TRUST_CLASS_TO_BADGE[updated_env.trust_class]
+        badge = _resolve_dispatch_badge(updated_env.trust_class, updated_env.src_role)
         conn.execute(
             """
             INSERT INTO dispatch_receipts (
                 sandbox_addr, incarnation_id, session_id, message_id,
-                body_sha256, badge, src_actor, trust_class, consumed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                body_sha256, badge, src_actor, trust_class, src_role, workflow_id, consumed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             """,
             (
                 updated_env.dst_addr,
@@ -1468,6 +1489,8 @@ class CoordRegistry:
                 badge.value,
                 updated_env.src_actor,
                 updated_env.trust_class.value,
+                updated_env.src_role.value,
+                workflow_id,
             ),
         )
         conn.execute(
@@ -1536,12 +1559,12 @@ class CoordRegistry:
     ) -> tuple[str, str, int]:
         if not isinstance(envelope.src_role, CoordRole) or not isinstance(envelope.trust_class, TrustClass):
             raise CoordValidationError("Invalid src_role or trust_class")
-        max_trust = ROLE_TO_TRUST_CLASS[envelope.src_role]
-        if _TRUST_RANK[envelope.trust_class] > _TRUST_RANK[max_trust]:
-            raise CoordPolicyError("trust_class_exceeds_role")
+        expected_trust = ROLE_TO_TRUST_CLASS[envelope.src_role]
+        if envelope.trust_class is not expected_trust:
+            raise CoordPolicyError("trust_class_mismatch_for_role")
         parse_local_target(envelope.dst_addr)
         validate_thread_id(envelope.dst_thread_id)
-        validate_msg_kind(envelope.msg_kind)
+        validate_role_msg_kind(envelope.src_role, envelope.msg_kind)
         validate_opaque_token(envelope.msg_id, "msg_id")
         if envelope.in_reply_to is not None:
             validate_opaque_token(envelope.in_reply_to, "in_reply_to")
@@ -1572,6 +1595,7 @@ class CoordRegistry:
         max_queued_msgs: int,
         max_queued_bytes: int,
         check_in_reply_to: tuple[str, str, str] | None = None,
+        workflow_id: str | None = None,
     ) -> tuple[int, Envelope]:
         canon_body, canon_sha, body_bytes = self._validate_envelope_for_send(
             envelope, expected_src_incarnation
@@ -1628,7 +1652,14 @@ class CoordRegistry:
                 artifact_refs=envelope.artifact_refs,
                 created_at=now,
             )
-            self._persist_admitted_send(conn, edge_row, updated_env, priority, body_bytes)
+            self._persist_admitted_send(
+                conn,
+                edge_row,
+                updated_env,
+                priority,
+                body_bytes,
+                workflow_id=workflow_id,
+            )
             return seq, updated_env
 
     # ------------------------------------------------------------------

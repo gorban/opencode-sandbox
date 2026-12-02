@@ -82,6 +82,7 @@ from oc_coord_contract import (  # noqa: E402
     sha256_canonical_body,
     validate_opaque_token,
     validate_reason_text,
+    validate_role_msg_kind,
     validate_sandbox_rel_path,
     validate_stream_text,
     validate_task_brief,
@@ -142,6 +143,7 @@ _STATE_LOCK_NAME = ".coord_hub.lock"
 _EPHEMERAL_LEASE_PREFIX = "ephemeral-lease:"
 _ORCH_ACTOR_PREFIX = "orchestrator:"
 _OP_ACTOR_PREFIX = "operator:"
+_WORKFLOW_ACTOR_PREFIX = "workflow:"
 _PATCH_SUFFIX = ".patch"
 
 
@@ -250,6 +252,7 @@ class RegistryStore(Protocol):
         max_queued_msgs: int,
         max_queued_bytes: int,
         check_in_reply_to: tuple[str, str, str] | None = None,
+        workflow_id: str | None = None,
     ) -> tuple[int, Envelope]: ...
 
     def list_outbox(
@@ -3168,6 +3171,8 @@ class CoordHub:
             return clean_src_inc
         if src_actor.startswith(_OP_ACTOR_PREFIX):
             raise CoordAuthError("orchestrator_cannot_grant_operator_edge")
+        if src_actor.startswith(_WORKFLOW_ACTOR_PREFIX):
+            raise CoordAuthError("orchestrator_cannot_grant_workflow_edge")
         if caller.sandbox_addr is None:
             return clean_src_inc
         subtree = self._subtree_addrs(caller.sandbox_addr)
@@ -3467,6 +3472,7 @@ class CoordHub:
         dst_incarnation: str,
         in_reply_to: str | None,
         all_refs: tuple[ArtifactRef, ...],
+        workflow_id: str | None = None,
     ) -> tuple[int, Envelope]:
         sender_id = caller.canonical_sender
         wire_body = clean_body
@@ -3494,6 +3500,9 @@ class CoordHub:
             created_at=time.time(),
         )
         reply_check = (in_reply_to, sender_id, thread_id) if in_reply_to is not None else None
+        extra_kwargs: dict[str, Any] = {}
+        if workflow_id is not None:
+            extra_kwargs["workflow_id"] = workflow_id
         return self._registry.admit_and_enqueue_send(
             edge_id=edge.edge_id,
             expected_grant_generation=edge.grant_generation,
@@ -3504,6 +3513,7 @@ class CoordHub:
             max_queued_msgs=EDGE_MAX_QUEUED_MSGS,
             max_queued_bytes=EDGE_MAX_QUEUED_BYTES,
             check_in_reply_to=reply_check,
+            **extra_kwargs,
         )
 
     def _check_external_row_eligible(
@@ -3594,6 +3604,7 @@ class CoordHub:
         in_reply_to: str | None = None,
         artifact_blobs: Sequence[bytes] = (),
         artifact_refs: Sequence[ArtifactRef] = (),
+        workflow_id: str | None = None,
     ) -> dict[str, Any]:
         self._enter_fg_op()
         try:
@@ -3606,6 +3617,7 @@ class CoordHub:
                 in_reply_to=in_reply_to,
                 artifact_blobs=artifact_blobs,
                 artifact_refs=artifact_refs,
+                workflow_id=workflow_id,
             )
         finally:
             self._exit_fg_op()
@@ -3621,6 +3633,7 @@ class CoordHub:
         in_reply_to: str | None = None,
         artifact_blobs: Sequence[bytes] = (),
         artifact_refs: Sequence[ArtifactRef] = (),
+        workflow_id: str | None = None,
     ) -> dict[str, Any]:
         with self._meta_lock:
             start_rec_gen = self._recovery_generation
@@ -3628,7 +3641,7 @@ class CoordHub:
         self._verify_caller_live(caller)
         addr = parse_local_target(target)
         clean_thread = validate_thread_id(thread_id)
-        clean_kind = validate_msg_kind(msg_kind)
+        clean_kind = validate_role_msg_kind(caller.role, msg_kind)
         if self._is_externally_fenced():
             if caller.role is not CoordRole.OPERATOR or caller.incarnation_id is not None:
                 raise CoordPolicyError(_ERR_EXTERNAL_OP_ONLY)
@@ -3689,6 +3702,7 @@ class CoordHub:
                     dst_incarnation=dst_incarnation,
                     in_reply_to=in_reply_to,
                     all_refs=all_refs,
+                    workflow_id=workflow_id,
                 )
                 if reservation is not None:
                     self._publish_or_rollback_outbox(reservation, dst_incarnation, persisted.msg_id)
@@ -5088,6 +5102,34 @@ class CoordHub:
                 if self._is_closed():
                     raise CoordPolicyError(_ERR_HUB_CLOSED)
                 return self._revoke_unlocked(caller, target=target, reason=reason)
+        finally:
+            self._exit_fg_op()
+
+    def revoke_workflow_edges(
+        self,
+        caller: PrincipalCtx,
+        *,
+        run_id: str,
+        reason: str = "workflow_lease_revoked",
+    ) -> list[str]:
+        """Revoke all active workflow:<run_id> edges and cancel pending outbox rows."""
+        if caller.role is not CoordRole.OPERATOR:
+            raise CoordAuthError("only_operator_may_revoke_workflow_edges")
+        clean_run = validate_opaque_token(run_id, "run_id")
+        clean_reason = validate_reason_text(reason, "reason")
+        src_actor = f"{_WORKFLOW_ACTOR_PREFIX}{clean_run}"
+        self._enter_fg_op()
+        try:
+            edges = self._registry.list_edges(src_actor=src_actor, active_only=True)
+            revoked: list[str] = []
+            for edge in edges:
+                revoked.extend(
+                    self._registry.revoke_grant_and_cancel_outbox(
+                        edge_id=edge.edge_id,
+                        reason=clean_reason,
+                    )
+                )
+            return revoked
         finally:
             self._exit_fg_op()
 

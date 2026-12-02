@@ -62,6 +62,7 @@ from oc_workflow.ports import (
     ResumedGrantSpec,
     Role,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SEMANTICS_VERSION_WAVE3_SUPERVISION,
     SUPERVISION_METERED_EFFECTS,
     WorkflowLeasePort,
     WorkflowResumeBatchCard,
@@ -139,6 +140,7 @@ _ZERO_SPEND_USD_KEYS: tuple[str, ...] = (
 _MAX_SQLITE_INT64 = (1 << 63) - 1
 _CAP_USAGE_PAIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("max_total_nudges_per_run", ("nudges_used",)),
+    ("max_total_orchestrator_wakes_per_run", ("orchestrator_wakes_used",)),
     (
         "max_decisions_spend_microusd",
         ("decisions_spend_microusd", "decisions_reserved_microusd"),
@@ -461,7 +463,7 @@ def _verify_run_snapshot_in_tx(
         return None
     plan_json = str(snap["plan_json"])
     sem = str(run["semantics_version"])
-    if sem == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+    if sem in (SEMANTICS_VERSION_WAVE2_SUPERVISION, SEMANTICS_VERSION_WAVE3_SUPERVISION):
         verifier = verify_supervision_snapshot_integrity
     elif sem == "wave2-statechart-v1":
         from oc_workflow.statechart_v2 import verify_wave2_statechart_snapshot_integrity
@@ -1537,6 +1539,12 @@ class WorkflowRestartController:
                 ),
             )
 
+        with self.store.write_tx() as conn:
+            reconcile_interrupted_replay_grants_in_tx(
+                conn,
+                current_daemon_incarnation=new_incarnation,
+                now_wall_us=self.clock.wall_us(),
+            )
         self._live_cards.clear()
         self._card_cache_index.clear()
         self.daemon_incarnation = new_incarnation
@@ -2509,7 +2517,11 @@ class WorkflowRestartController:
         body = (
             plan_doc["plan_body"]
             if str(run.get("semantics_version", ""))
-            in (SEMANTICS_VERSION_WAVE2_SUPERVISION, "wave2-statechart-v1")
+            in (
+                SEMANTICS_VERSION_WAVE2_SUPERVISION,
+                SEMANTICS_VERSION_WAVE3_SUPERVISION,
+                "wave2-statechart-v1",
+            )
             and isinstance(plan_doc.get("plan_body"), Mapping)
             else plan_doc
         )
@@ -3549,3 +3561,96 @@ class WorkflowRestartController:
                 boot_id=decision_boot_id,
                 require_boottime=self.require_clean_shutdown_guard,
             )
+
+
+def reconcile_interrupted_replay_grants_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    current_daemon_incarnation: str,
+    now_wall_us: int,
+) -> dict[str, list[str]]:
+    """Expire prior-incarnation/expired active replay grants and fence interrupted executing grants."""
+    now_ms = now_wall_us // 1_000
+    expired_ids = [
+        str(r["grant_id"])
+        for r in conn.execute(
+            """
+            SELECT grant_id FROM calibration_replay_grants
+             WHERE status = 'active'
+               AND (daemon_incarnation != ? OR expires_at_ms <= ?)
+            """,
+            (current_daemon_incarnation, now_ms),
+        ).fetchall()
+    ]
+    if expired_ids:
+        placeholders = ",".join("?" for _ in expired_ids)
+        conn.execute(
+            f"""
+            UPDATE calibration_replay_grants
+               SET status = 'expired', completed_at_us = COALESCE(completed_at_us, ?)
+             WHERE grant_id IN ({placeholders})
+            """,
+            (now_wall_us, *expired_ids),
+        )
+    revoked_exec_ids = [
+        str(r["grant_id"])
+        for r in conn.execute(
+            """
+            SELECT grant_id FROM calibration_replay_grants
+             WHERE status = 'executing'
+               AND daemon_incarnation != ?
+            """,
+            (current_daemon_incarnation,),
+        ).fetchall()
+    ]
+    uncertain_call_ids: list[str] = []
+    if revoked_exec_ids:
+        placeholders = ",".join("?" for _ in revoked_exec_ids)
+        conn.execute(
+            f"""
+            UPDATE calibration_replay_grants
+               SET status = 'revoked', completed_at_us = COALESCE(completed_at_us, ?)
+             WHERE grant_id IN ({placeholders})
+            """,
+            (now_wall_us, *revoked_exec_ids),
+        )
+        uncertain_call_ids = [
+            str(r["call_id"])
+            for r in conn.execute(
+                f"""
+                SELECT call_id FROM calibration_replay_calls
+                 WHERE grant_id IN ({placeholders}) AND status = 'in_flight'
+                """,
+                tuple(revoked_exec_ids),
+            ).fetchall()
+        ]
+        if uncertain_call_ids:
+            call_ph = ",".join("?" for _ in uncertain_call_ids)
+            conn.execute(
+                f"""
+                UPDATE calibration_replay_calls
+                   SET status = 'uncertain'
+                 WHERE call_id IN ({call_ph})
+                """,
+                tuple(uncertain_call_ids),
+            )
+    return {
+        "expired_grant_ids": expired_ids,
+        "revoked_executing_grant_ids": revoked_exec_ids,
+        "uncertain_call_ids": uncertain_call_ids,
+    }
+
+
+def reconcile_interrupted_replay_grants(
+    store: WorkflowStore,
+    *,
+    current_daemon_incarnation: str,
+    now_wall_us: int,
+) -> dict[str, list[str]]:
+    """Transactional startup/recovery reconciliation for interrupted calibration replay grants."""
+    with store.write_tx() as conn:
+        return reconcile_interrupted_replay_grants_in_tx(
+            conn,
+            current_daemon_incarnation=current_daemon_incarnation,
+            now_wall_us=now_wall_us,
+        )

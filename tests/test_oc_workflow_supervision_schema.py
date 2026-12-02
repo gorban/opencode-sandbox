@@ -20,8 +20,10 @@ from oc_workflow import (
     LaneCaps,
     METERED_AUTO_RESUME_WARNING,
     OperatorDisplayConfirmation,
+    OrchestratorTarget,
     Principal,
     Role,
+    SEMANTICS_VERSION_WAVE3_SUPERVISION,
     SupervisionModelCatalogEntry,
     WorkflowPolicyError,
     WorkflowRunLeaseRequest,
@@ -29,8 +31,13 @@ from oc_workflow import (
     build_wave2a_offline_catalog,
     compile_builtin_firstmate_supervisor,
     compile_supervision_plan,
+    compute_rubric_digest_from_outbound_params,
+    compute_supervision_security_delta,
+    extract_outbound_rubric_params,
+    get_templates_read_model,
     open_workflow_store,
     parse_and_validate_supervision_toml,
+    validate_supervision_run_parameters,
     verify_supervision_snapshot_integrity,
 )
 from oc_workflow import supervision_schema as schema_mod
@@ -1041,8 +1048,8 @@ class TestSupervisionSchemaRefusals(unittest.TestCase):
                            (good.replace('kind = "workflow"', 'kind = "job"'), "INVALID_SCHEMA"),
                            (good.replace('id = "user/metered-supervisor"', 'id = "user/other"'), "INVALID_WORKFLOW_ID"),
                            (good.replace('mode = "supervision"', 'mode = "pipeline"'), "INVALID_MODE"),
-                           (good.replace('autonomy = "observe_only"', 'autonomy = "nudge_bounded"'),
-                            "WAVE2A_OBSERVE_ONLY_REQUIRED"),
+                           (good.replace('autonomy = "observe_only"', 'autonomy = "full_auto"'),
+                            "INVALID_AUTONOMY"),
                            ("restart = 5\n" + good.replace(restart, ""), "INVALID_SCHEMA"),
                            (head + "\nsupervision = 5\n", "INVALID_SCHEMA"),
                            (good.replace("canary_enabled = false", "canary_enabled = true"),
@@ -1096,6 +1103,339 @@ class TestSupervisionSchemaRefusals(unittest.TestCase):
                 self.assertFalse(verify(candidate, **{**pins, **changes}))
         drifted = {**lock, "is_metered": True}
         self.assertFalse(verify(drifted, **pins))
+
+    def test_wave3a_nudge_bounded_orchestrator_signal_templates_deltas_and_refusals(self) -> None:
+        nudge_toml = """
+schema_version = "workflow@1"
+id = "user/w3-nudge"
+kind = "workflow"
+mode = "supervision"
+autonomy = "nudge_bounded"
+description = "Wave 3A nudge-bounded supervisor"
+orchestrator_skill = "skills/w3.md"
+
+[scope]
+target_selector = "bound_targets"
+bound_targets = ["lane-a", "lane-b"]
+allow_remote_workers = false
+
+[limits]
+tick_interval_s = 30
+throttle_period_s = 300
+wake_grace_after_host_sleep_s = 120
+max_open_inbox_items = 16
+max_decisions_calls_per_hour = 60
+max_decisions_spend_microusd = 0
+fleet_max_concurrent_checks = 4
+fleet_max_checks_per_hour = 24
+fleet_audit_checks_per_hour = 6
+max_blind_check_spend_microusd = 0
+max_nudges_per_target_per_hour = 2
+min_nudge_interval_s = 300
+max_total_nudges_per_run = 10
+max_nudges_per_incident = 2
+defer_nudge_during_human_lease = true
+human_lease_release_grace_s = 120
+max_human_lease_suspend_s = 1800
+
+[restart]
+auto_resume_metered_observe_only = false
+
+[templates]
+nudge_recheck = "Please verify failing tests before continuing."
+
+[supervision.system1]
+decision_type = "choice"
+rubric = "Evaluate lane health metrics."
+choices = ["healthy", "stalled"]
+healthy_choice = "healthy"
+framing_template_id = "system1_lane_health_v1"
+max_output_tokens = 16
+canary_enabled = false
+
+[supervision.system1.choice_class]
+healthy = "none"
+stalled = "check"
+
+[[supervision.system1.route_pool.entries]]
+route_id = "decisions:local-rules-v1"
+reasoning_effort = "none"
+
+[supervision.blind_check]
+framing_template_id = "blind_lane_health_v1"
+allowed_template_ids = ["nudge_recheck"]
+allowed_reason_codes = ["wake_lane_stalled"]
+allowed_categories = ["lane_stalled"]
+max_output_tokens = 128
+
+[[supervision.blind_check.route_pool.entries]]
+route_id = "synthetic:blind-verifier-v1"
+reasoning_effort = "none"
+
+[supervision.excerpt_disclosure]
+mode = "none"
+
+[supervision.tier0]
+
+[supervision.calibration]
+min_calibration_samples = 10
+fp_drift_warn_threshold = 0.25
+fn_drift_warn_count_24h = 2
+fn_hat_rate_warn_threshold = 0.20
+fn_hat_warn_count_24h = 4.0
+drift_alert_cooldown_s = 3600
+"""
+        offline_cat = build_wave2a_offline_catalog()
+        spec_nudge = parse_and_validate_supervision_toml(nudge_toml, workflow_id="user/w3-nudge")
+        plan_nudge = compile_supervision_plan(spec_nudge, model_catalog=offline_cat, skill_bytes=b"# w3")
+        self.assertEqual(plan_nudge.semantics_version, SEMANTICS_VERSION_WAVE3_SUPERVISION)
+        self.assertIn("nudge_lane", plan_nudge.reachable_effects)
+        self.assertNotIn("wake_orchestrator", plan_nudge.reachable_effects)
+
+        # Read model + outbound rubric extraction + digest parity
+        rm = get_templates_read_model(plan_nudge)
+        self.assertEqual(rm["templates_digest"], plan_nudge.templates_digest)
+        self.assertEqual(rm["templates"], {"nudge_recheck": "Please verify failing tests before continuing."})
+        ob_from_plan = extract_outbound_rubric_params(plan_nudge)
+        ob_from_spec = extract_outbound_rubric_params(spec_nudge)
+        self.assertEqual(ob_from_plan, ob_from_spec)
+        self.assertEqual(
+            compute_rubric_digest_from_outbound_params(ob_from_plan),
+            plan_nudge.candidate_rubric_digest,
+        )
+
+        # Lock dict & snapshot integrity verification for wave3-supervision-v1
+        lock_nudge = plan_nudge.to_lock_dict()
+        self.assertEqual(lock_nudge["templates_digest"], plan_nudge.templates_digest)
+        self.assertTrue(
+            verify_supervision_snapshot_integrity(
+                lock_nudge,
+                expected_plan_digest=plan_nudge.workflow_plan_digest,
+                expected_spec_digest=plan_nudge.spec_digest,
+                expected_workflow_id=plan_nudge.workflow_id,
+                expected_route_kind=plan_nudge.route_kind,
+                expected_semantics_version=SEMANTICS_VERSION_WAVE3_SUPERVISION,
+                expected_autonomy="nudge_bounded",
+            )
+        )
+        # Subset scope override without widening succeeds; orchestrator_target rejected on nudge_bounded
+        req_nudge = plan_nudge.build_lease_request(
+            run_id="w3_run_1",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=60_000_000,
+            target_scope=EffectiveTargetScope(target_selector="bound_targets", bound_targets=("lane-a",)),
+        )
+        self.assertIn("nudge_caps:", req_nudge.display_summary)
+        self.refused(
+            "UNEXPECTED_ORCHESTRATOR_TARGET",
+            plan_nudge.build_lease_request,
+            run_id="w3_run_bad_ot",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=60_000_000,
+            orchestrator_target=OrchestratorTarget("orch:main", "inc_1"),
+        )
+
+        # orchestrator_signal spec (with nudging disabled & orchestrator_wake excerpt disclosure)
+        wake_toml = nudge_toml.replace('id = "user/w3-nudge"', 'id = "user/w3-wake"')
+        wake_toml = wake_toml.replace('autonomy = "nudge_bounded"', 'autonomy = "orchestrator_signal"')
+        wake_toml = wake_toml.replace("max_nudges_per_target_per_hour = 2", "max_nudges_per_target_per_hour = 0")
+        wake_toml = wake_toml.replace("min_nudge_interval_s = 300", "min_nudge_interval_s = 0")
+        wake_toml = wake_toml.replace("max_total_nudges_per_run = 10", "max_total_nudges_per_run = 0")
+        wake_toml = wake_toml.replace("max_nudges_per_incident = 2", "max_nudges_per_incident = 0")
+        wake_toml = wake_toml.replace(
+            "defer_nudge_during_human_lease = true",
+            "defer_nudge_during_human_lease = false\nmax_orchestrator_wakes_per_hour = 4\nmax_total_orchestrator_wakes_per_run = 12\nmin_orchestrator_wake_interval_s = 300",
+        )
+        wake_toml = wake_toml.replace(
+            '[templates]\nnudge_recheck = "Please verify failing tests before continuing."\n',
+            "",
+        )
+        wake_toml = wake_toml.replace("canary_enabled = false", "canary_enabled = true")
+        wake_toml = wake_toml.replace(
+            '[supervision.excerpt_disclosure]\nmode = "none"',
+            '[supervision.excerpt_disclosure]\nmode = "error_excerpt"\nsources = ["broker_error_body"]\nallowed_routes = ["decisions:local-rules-v1"]\npermitted_uses = ["live", "replay", "orchestrator_wake"]\nmax_bytes = 256\n\n[supervision.orchestrator_signals]\nallowed_orchestrator_signals = ["wake_lane_stalled", "wake_broker_fault"]',
+        )
+        spec_wake = parse_and_validate_supervision_toml(wake_toml, workflow_id="user/w3-wake")
+        plan_wake = compile_supervision_plan(spec_wake, model_catalog=offline_cat, skill_bytes=b"# w3")
+        self.assertIn("wake_orchestrator", plan_wake.reachable_effects)
+        self.assertNotIn("nudge_lane", plan_wake.reachable_effects)
+        self.refused(
+            "MISSING_ORCHESTRATOR_TARGET",
+            plan_wake.build_lease_request,
+            run_id="w3_wake_missing",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=60_000_000,
+        )
+        req_wake = plan_wake.build_lease_request(
+            run_id="w3_wake_1",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=60_000_000,
+            orchestrator_target=OrchestratorTarget("orch:main", "inc_orch_1"),
+        )
+        self.assertIn("orch:main@inc_orch_1", req_wake.display_summary)
+
+        # Security delta triggers (template, rubric, excerpt_disclosure)
+        self.assertEqual(compute_supervision_security_delta(plan_nudge, plan_nudge), ())
+        plan_nudge_changed_tpl = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                nudge_toml.replace("Please verify failing tests", "Please re-run tests"),
+                workflow_id="user/w3-nudge",
+            ),
+            model_catalog=offline_cat,
+            skill_bytes=b"# w3",
+        )
+        self.assertEqual(
+            compute_supervision_security_delta(plan_nudge, plan_nudge_changed_tpl),
+            ("workflow_template_changed",),
+        )
+        plan_nudge_changed_rubric = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                nudge_toml.replace("Evaluate lane health metrics.", "Evaluate lane stall risk."),
+                workflow_id="user/w3-nudge",
+            ),
+            model_catalog=offline_cat,
+            skill_bytes=b"# w3",
+        )
+        self.assertEqual(
+            compute_supervision_security_delta(plan_nudge, plan_nudge_changed_rubric),
+            ("workflow_rubric_or_predicate_changed",),
+        )
+        self.assertIn(
+            "workflow_excerpt_disclosure_changed",
+            compute_supervision_security_delta(plan_nudge, plan_wake),
+        )
+        # observe_only with explicit [supervision.calibration] changes spec_digest
+        obs_base = parse_and_validate_supervision_toml(_metered_toml(), workflow_id="user/metered-supervisor")
+        obs_cal = parse_and_validate_supervision_toml(
+            _metered_toml() + "\n[supervision.calibration]\nmin_calibration_samples = 15\n",
+            workflow_id="user/metered-supervisor",
+        )
+        self.assertNotEqual(obs_base.spec_digest, obs_cal.spec_digest)
+
+        # Direct helper refusals: orchestrator_target dict & run_parameters validation
+        self.refused("INVALID_RUN_PARAMETERS", validate_supervision_run_parameters, "not-a-dict")
+        self.refused(
+            "INVALID_ORCHESTRATOR_TARGET",
+            validate_supervision_run_parameters,
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "launched_targets",
+                "bound_targets": [],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+                "orchestrator_target": "not-dict",
+            },
+        )
+        self.refused(
+            "INVALID_ORCHESTRATOR_TARGET",
+            validate_supervision_run_parameters,
+            {
+                "schema": "supervision_run_parameters@1",
+                "target_selector": "launched_targets",
+                "bound_targets": [],
+                "allow_remote_workers": False,
+                "auto_resume_metered_observe_only": False,
+                "orchestrator_target": {"orchestrator_addr": "bad addr!", "orchestrator_incarnation_id": "inc_1"},
+            },
+        )
+
+        # Comprehensive Wave 3A TOML validation refusals (limits, templates, signals, disclosure, calibration, restart)
+        too_many_tpls = "\n".join(f't{i} = "Template {i}."' for i in range(17))
+        bad_tomls = [
+            # observe_only with non-zero nudge/wake limits or templates or signals
+            (
+                _metered_toml().replace("[limits]\n", "[limits]\nmax_total_nudges_per_run = 1\n"),
+                "user/metered-supervisor",
+                "INVALID_LIMITS",
+            ),
+            (
+                _metered_toml().replace("[limits]\n", "[limits]\nmax_total_orchestrator_wakes_per_run = 1\n"),
+                "user/metered-supervisor",
+                "INVALID_LIMITS",
+            ),
+            (
+                _metered_toml() + '\n[templates]\na = "hello"\n',
+                "user/metered-supervisor",
+                "INVALID_TEMPLATE",
+            ),
+            (
+                _metered_toml() + '\n[supervision.orchestrator_signals]\nallowed_orchestrator_signals = ["wake_lane_stalled"]\n',
+                "user/metered-supervisor",
+                "INVALID_SCHEMA",
+            ),
+            # Wave 3A restart auto_resume forbidden
+            (
+                nudge_toml.replace("auto_resume_metered_observe_only = false", "auto_resume_metered_observe_only = true"),
+                "user/w3-nudge",
+                "AUTO_RESUME_FORBIDDEN",
+            ),
+            # Wave 3A missing [limits] table defaults to 0 -> fails release_grace < 30
+            (
+                nudge_toml[: nudge_toml.index("[limits]")] + nudge_toml[nudge_toml.index("[restart]") :],
+                "user/w3-nudge",
+                "INVALID_LIMITS",
+            ),
+            # Nudge limit invariants
+            (nudge_toml.replace("human_lease_release_grace_s = 120", "human_lease_release_grace_s = 10"), "user/w3-nudge", "INVALID_LIMITS"),
+            (nudge_toml.replace("max_total_nudges_per_run = 10", "max_total_nudges_per_run = 0"), "user/w3-nudge", "INVALID_LIMITS"),
+            (nudge_toml.replace("max_nudges_per_target_per_hour = 2", "max_nudges_per_target_per_hour = 0"), "user/w3-nudge", "INVALID_LIMITS"),
+            (nudge_toml.replace("defer_nudge_during_human_lease = true", "defer_nudge_during_human_lease = false"), "user/w3-nudge", "HUMAN_LEASE_DEFERRAL_REQUIRED"),
+            (wake_toml.replace("max_nudges_per_target_per_hour = 0", "max_nudges_per_target_per_hour = 1"), "user/w3-wake", "INVALID_LIMITS"),
+            (wake_toml.replace("max_total_orchestrator_wakes_per_run = 12", "max_total_orchestrator_wakes_per_run = 0"), "user/w3-wake", "INVALID_LIMITS"),
+            # Template validations
+            (
+                "templates = 5\n"
+                + nudge_toml.replace('[templates]\nnudge_recheck = "Please verify failing tests before continuing."\n', ""),
+                "user/w3-nudge",
+                "INVALID_TEMPLATE",
+            ),
+            (nudge_toml.replace('nudge_recheck = "Please verify failing tests before continuing."', too_many_tpls), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('nudge_recheck = "Please verify failing tests before continuing."', '"Bad Key!" = "Hello"'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('"Please verify failing tests before continuing."', '""'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('"Please verify failing tests before continuing."', '" leading space"'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('"Please verify failing tests before continuing."', '"Has {placeholder}"'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('"Please verify failing tests before continuing."', '"[Bracketed]"'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('"Please verify failing tests before continuing."', '"Inject <oc-tag>"'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            (nudge_toml.replace('allowed_template_ids = ["nudge_recheck"]', 'allowed_template_ids = ["other_id"]'), "user/w3-nudge", "INVALID_TEMPLATE"),
+            # orchestrator_signals validations
+            (
+                wake_toml.replace(
+                    '[supervision.orchestrator_signals]\nallowed_orchestrator_signals = ["wake_lane_stalled", "wake_broker_fault"]',
+                    "[supervision]\norchestrator_signals = 5",
+                ),
+                "user/w3-wake",
+                "INVALID_SCHEMA",
+            ),
+            (wake_toml.replace('allowed_orchestrator_signals = ["wake_lane_stalled", "wake_broker_fault"]', 'allowed_orchestrator_signals = "not-list"'), "user/w3-wake", "INVALID_SCHEMA"),
+            (wake_toml.replace('allowed_orchestrator_signals = ["wake_lane_stalled", "wake_broker_fault"]', 'allowed_orchestrator_signals = []'), "user/w3-wake", "INVALID_SCHEMA"),
+            (wake_toml.replace('allowed_orchestrator_signals = ["wake_lane_stalled", "wake_broker_fault"]', 'allowed_orchestrator_signals = ["wake_broker_fault"]'), "user/w3-wake", "INVALID_SCHEMA"),
+            # orchestrator_wake excerpt use forbidden outside orchestrator_signal
+            (
+                nudge_toml.replace("canary_enabled = false", "canary_enabled = true").replace(
+                    '[supervision.excerpt_disclosure]\nmode = "none"',
+                    '[supervision.excerpt_disclosure]\nmode = "error_excerpt"\nsources = ["broker_error_body"]\nallowed_routes = ["decisions:local-rules-v1"]\npermitted_uses = ["orchestrator_wake"]\nmax_bytes = 64',
+                ),
+                "user/w3-nudge",
+                ERR_EXCERPT_DISCLOSURE_FORBIDDEN,
+            ),
+            # calibration table invalid type
+            (
+                nudge_toml[: nudge_toml.index("[supervision.calibration]")] + "[supervision]\ncalibration = 5\n",
+                "user/w3-nudge",
+                "INVALID_SCHEMA",
+            ),
+        ]
+        for idx, (text, wf_id, code) in enumerate(bad_tomls):
+            with self.subTest(case=idx, code=code):
+                self.refused(code, parse_and_validate_supervision_toml, text, workflow_id=wf_id)
 
 
 if __name__ == "__main__":

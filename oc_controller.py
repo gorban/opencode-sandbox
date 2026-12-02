@@ -307,15 +307,46 @@ _REVOCABLE = (State.PENDING, *_DISPATCHABLE, State.UNCERTAIN)
 
 TYPED_KIND_RUN_LEASE = "workflow_run_lease"
 TYPED_KIND_RESUME_BATCH = "workflow_resume_batch"
-_TYPED_KINDS = frozenset({TYPED_KIND_RUN_LEASE, TYPED_KIND_RESUME_BATCH})
+TYPED_KIND_CALIBRATION_REPLAY_GRANT = "calibration_replay_grant"
+_TYPED_KINDS = frozenset(
+    {TYPED_KIND_RUN_LEASE, TYPED_KIND_RESUME_BATCH, TYPED_KIND_CALIBRATION_REPLAY_GRANT}
+)
 _BODY_DIGEST_DOMAIN = b"oc-ctrl-body-v1:"
+_RUBRIC_DIGEST_DOMAIN = b"oc-workflow:supervision-rubric:v1:"
+_REPLAY_SAMPLES_DIGEST_DOMAIN = b"oc-workflow:replay-samples:v1:"
 _SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
 _SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
 _SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
+_SEMANTICS_VERSION_WAVE3_SUPERVISION = "wave3-supervision-v1"
+_SEMANTICS_VERSION_WAVE3_CALIBRATION_REPLAY = "wave3-calibration-replay-v1"
 _SUPERVISION_PARAMS_SCHEMA = "supervision_run_parameters@1"
 _VALID_ROUTE_KINDS = frozenset({"synthetic", "live"})
 _VALID_OWNER_ROLES = frozenset({"operator", "orchestrator"})
 _VALID_AUTONOMY = frozenset({"observe_only", "nudge_bounded", "orchestrator_signal"})
+_VALID_WAVE3_AUTONOMY = frozenset({"nudge_bounded", "orchestrator_signal"})
+_VALID_ORCHESTRATOR_SIGNALS = frozenset(
+    {
+        "wake_lane_stalled",
+        "wake_broker_fault",
+        "wake_workspace_churn",
+        "wake_canary_security",
+        "wake_classifier_drift",
+    }
+)
+_VALID_DECISION_TYPES = frozenset({"choice", "noul", "score"})
+_VALID_ACTION_CLASSES = frozenset({"none", "check", "escalate"})
+_VALID_FRAMING_TEMPLATES = frozenset({"system1_lane_health_v1", "blind_lane_health_v1"})
+_VALID_REASONING_EFFORTS = frozenset({"none", "low", "medium", "high", "max"})
+_VALID_EXCERPT_SOURCES = frozenset({"broker_error_body", "safe_run_stderr"})
+_VALID_EXCERPT_USES = frozenset({"live", "replay", "orchestrator_wake"})
+_REPLAY_GRANT_ID = re.compile(r"crg_[a-zA-Z0-9_-]{8,96}", re.ASCII)
+_DECISIONS_ROUTE_ID = re.compile(r"decisions:[a-z0-9][a-z0-9._-]{0,63}", re.ASCII)
+_ROUTE_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}:[a-z0-9][a-z0-9._-]{0,63}", re.ASCII)
+_CHOICE_LABEL_RE = re.compile(r"[a-z][a-z0-9_]{1,47}", re.ASCII)
+_ORCH_ADDR_RE = re.compile(r"[a-z][a-z0-9._:@/-]{1,127}", re.ASCII)
+_MAX_REPLAY_TTL_MS = 3_600_000
+_MAX_REPLAY_SAMPLES = 200
+_MAX_REPLAY_SPEND_MICROUSD = 5_000_000
 _VALID_TARGET_SELECTORS = frozenset({"launched_targets", "bound_targets"})
 _VALID_EXCERPT_DISCLOSURE_MODES = frozenset({"none", "error_excerpt"})
 _VALID_TASK_INPUTS_PROVENANCE = frozenset({"operator_input", "worker_derived"})
@@ -344,6 +375,9 @@ _SUPERVISION_METERED_EFFECTS = frozenset({
     "call_decisions_model", "call_blind_check_model",
 })
 _SUPERVISION_ALLOWED_EFFECTS = _SUPERVISION_OFFLINE_EFFECTS | _SUPERVISION_METERED_EFFECTS
+_WAVE3_SUPERVISION_ALLOWED_EFFECTS = _SUPERVISION_ALLOWED_EFFECTS | frozenset(
+    {"nudge_lane", "wake_orchestrator"}
+)
 _MAX_REACHABLE_EFFECTS = 16
 _MAX_BATCH_ENTRIES = 16
 _MAX_BOUND_TARGETS = 64
@@ -444,6 +478,37 @@ _SUPERVISION_DIGESTS_KEYS = frozenset({
     "candidate_rubric_digest", "limits_digest",
     "route_pools_digest", "supervision_policy_digest",
 })
+_WAVE3_SUPERVISION_RUN_LEASE_KEYS = _SUPERVISION_RUN_LEASE_KEYS | frozenset({
+    "orchestrator_wake_caps", "orchestrator_target",
+})
+_WAVE3_SUPERVISION_DIGESTS_KEYS = _SUPERVISION_DIGESTS_KEYS | frozenset({"templates_digest"})
+_WAVE3_NUDGE_CAPS_KEYS = frozenset({
+    "max_total", "max_per_target_per_hour", "min_interval_s",
+    "max_per_incident", "defer_during_human_lease", "human_lease_release_grace_s",
+})
+_WAVE3_WAKE_CAPS_KEYS = frozenset({"max_total", "max_per_hour", "min_interval_s"})
+_ORCHESTRATOR_TARGET_KEYS = frozenset({"orchestrator_addr", "orchestrator_incarnation_id"})
+_CALIBRATION_REPLAY_GRANT_KEYS = frozenset({
+    "semantics_version", "grant_id", "requesting_principal", "owner_role",
+    "run_id", "workflow_id", "active_spec_digest", "active_rubric_digest",
+    "candidate_spec_digest", "candidate_rubric_digest", "outbound_rubric_params",
+    "diff_flags", "authorized_sample_scope", "approved_decisions_route",
+    "approved_model_effort", "route_kind", "excerpt_disclosure",
+    "max_replay_samples", "max_replay_calls", "max_replay_spend_microusd",
+    "expires_at_ms", "display_summary", "display_summary_sha256",
+})
+_OUTBOUND_RUBRIC_KEYS = frozenset({
+    "decision_type", "rubric", "choices", "healthy_choice",
+    "choice_class", "framing_template_id", "max_output_tokens", "canary_enabled",
+})
+_REPLAY_DIFF_FLAG_KEYS = frozenset({
+    "rubric_changed", "choices_changed", "choice_class_changed",
+    "healthy_choice_changed", "canary_changed", "excerpt_disclosure_changed",
+})
+_REPLAY_DISCLOSURE_KEYS = frozenset({
+    "mode", "sources", "allowed_routes", "permitted_uses", "max_bytes",
+})
+_REPLAY_SAMPLE_SCOPE_KEYS = frozenset({"sample_ids", "sample_set_digest"})
 _SUPERVISION_DECISIONS_CAPS_KEYS = frozenset({"max_spend_microusd", "max_calls_per_hour"})
 _RUN_INPUTS_KEYS = frozenset({
     "instance_name", "repo_id", "base_commit_sha", "task_title", "task_brief_md",
@@ -784,6 +849,419 @@ def _validate_supervision_run_lease_body(body: dict[str, Any]) -> str:
     return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
 
 
+def _validate_orchestrator_target_obj(target: Any) -> dict[str, str]:
+    if type(target) is not dict or set(target.keys()) != _ORCHESTRATOR_TARGET_KEYS:
+        raise InvalidRequest()
+    if (
+        not _matches(target["orchestrator_addr"], _ORCH_ADDR_RE, 128)
+        or not _matches(target["orchestrator_incarnation_id"], _OPAQUE_ID, 128)
+    ):
+        raise InvalidRequest()
+    return target
+
+
+def _validate_wave3_supervision_params_and_digests(body: dict[str, Any]) -> None:
+    params = body["supervision_params"]
+    expected_keys = (
+        _SUPERVISION_PARAMS_KEYS | {"orchestrator_target"}
+        if body["autonomy"] == "orchestrator_signal"
+        else _SUPERVISION_PARAMS_KEYS
+    )
+    if (
+        type(params) is not dict
+        or set(params.keys()) != expected_keys
+        or params["schema"] != _SUPERVISION_PARAMS_SCHEMA
+        or params["auto_resume_metered_observe_only"] is not False
+    ):
+        raise InvalidRequest()
+    scope = body["target_scope"]
+    if (
+        params["target_selector"] != scope["target_selector"]
+        or params["bound_targets"] != scope["bound_targets"]
+        or params["allow_remote_workers"] is not scope["allow_remote_workers"]
+    ):
+        raise InvalidRequest()
+    orch_target = body["orchestrator_target"]
+    if body["autonomy"] == "orchestrator_signal":
+        _validate_orchestrator_target_obj(orch_target)
+        if params["orchestrator_target"] != orch_target:
+            raise InvalidRequest()
+    elif orch_target is not None:
+        raise InvalidRequest()
+    digests = body["supervision_digests"]
+    if type(digests) is not dict or set(digests.keys()) != _WAVE3_SUPERVISION_DIGESTS_KEYS:
+        raise InvalidRequest()
+    if not all(_matches(digests[k], _DIGEST, 64) for k in _WAVE3_SUPERVISION_DIGESTS_KEYS):
+        raise InvalidRequest()
+
+
+def _validate_wave3_nudge_caps(nc: Any, autonomy: str, nudge_on: bool) -> None:
+    if type(nc) is not dict or set(nc.keys()) != _WAVE3_NUDGE_CAPS_KEYS:
+        raise InvalidRequest()
+    if (
+        type(nc["defer_during_human_lease"]) is not bool
+        or not _valid_tick(nc["human_lease_release_grace_s"])
+        or not (30 <= nc["human_lease_release_grace_s"] <= 600)
+        or any(
+            not _valid_tick(nc[k])
+            for k in ("max_total", "max_per_target_per_hour", "min_interval_s", "max_per_incident")
+        )
+    ):
+        raise InvalidRequest()
+    if autonomy == "nudge_bounded" and not nudge_on:
+        raise InvalidRequest()
+    if nudge_on:
+        if (
+            not (1 <= nc["max_total"] <= 200)
+            or not (1 <= nc["max_per_target_per_hour"] <= 12)
+            or not (60 <= nc["min_interval_s"] <= 3600)
+            or not (1 <= nc["max_per_incident"] <= 6)
+            or nc["defer_during_human_lease"] is not True
+        ):
+            raise InvalidRequest()
+        return
+    if any(
+        nc[k] != 0
+        for k in ("max_total", "max_per_target_per_hour", "min_interval_s", "max_per_incident")
+    ) or nc["defer_during_human_lease"] is not False:
+        raise InvalidRequest()
+
+
+def _validate_wave3_wake_caps(wc: Any, autonomy: str, wake_on: bool) -> None:
+    if type(wc) is not dict or set(wc.keys()) != _WAVE3_WAKE_CAPS_KEYS:
+        raise InvalidRequest()
+    if any(not _valid_tick(wc[k]) for k in _WAVE3_WAKE_CAPS_KEYS):
+        raise InvalidRequest()
+    if wake_on != (autonomy == "orchestrator_signal"):
+        raise InvalidRequest()
+    if wake_on:
+        if (
+            not (1 <= wc["max_total"] <= 100)
+            or not (1 <= wc["max_per_hour"] <= 30)
+            or not (60 <= wc["min_interval_s"] <= 3600)
+        ):
+            raise InvalidRequest()
+        return
+    if any(wc[k] != 0 for k in _WAVE3_WAKE_CAPS_KEYS):
+        raise InvalidRequest()
+
+
+def _validate_wave3_nudge_and_wake_caps(body: dict[str, Any], effects: set[str]) -> None:
+    _validate_wave3_nudge_caps(body["nudge_caps"], body["autonomy"], "nudge_lane" in effects)
+    _validate_wave3_wake_caps(
+        body["orchestrator_wake_caps"], body["autonomy"], "wake_orchestrator" in effects
+    )
+
+
+def _validate_wave3_supervision_display_summary(body: dict[str, Any]) -> None:
+    summary = _extract_verified_display_summary(body)
+    lines = summary.split("\n")
+    if len(lines) != 11:
+        raise InvalidRequest()
+    expected_header = (
+        f"workflow={body['workflow_id']} mode=supervision autonomy={body['autonomy']} "
+        f"route_kind={body['route_kind']} is_metered={'true' if body['is_metered'] else 'false'}"
+    )
+    if lines[0] != expected_header:
+        raise InvalidRequest()
+    _validate_supervision_display_lines(lines, body, auto_resume=False)
+    nc = body["nudge_caps"]
+    wc = body["orchestrator_wake_caps"]
+    expected_nudge = (
+        f"nudge_caps: max_total={nc['max_total']} "
+        f"max_per_target_per_hour={nc['max_per_target_per_hour']} "
+        f"min_interval_s={nc['min_interval_s']} "
+        f"max_per_incident={nc['max_per_incident']} "
+        f"defer_during_human_lease={'true' if nc['defer_during_human_lease'] else 'false'} "
+        f"human_lease_release_grace_s={nc['human_lease_release_grace_s']}"
+    )
+    sigs_json = json.dumps(body["allowed_orchestrator_signals"], separators=(",", ":"))
+    wake_prefix = (
+        f"orchestrator_wake: max_total={wc['max_total']} "
+        f"max_per_hour={wc['max_per_hour']} min_interval_s={wc['min_interval_s']} "
+        f"signals={sigs_json} excerpt_disclosure="
+    )
+    ot = body["orchestrator_target"]
+    target_str = f"{ot['orchestrator_addr']}@{ot['orchestrator_incarnation_id']}" if ot else "none"
+    expected_pins = (
+        f"wave3_pins: orchestrator_target={target_str} "
+        f"templates_digest={body['supervision_digests']['templates_digest']} auto_resume=false"
+    )
+    if (
+        lines[7] != expected_nudge
+        or lines[8] not in (f"{wake_prefix}true", f"{wake_prefix}false")
+        or lines[9] != expected_pins
+    ):
+        raise InvalidRequest()
+
+
+def _validate_wave3_supervision_run_lease_body(body: dict[str, Any]) -> str:
+    if set(body.keys()) != _WAVE3_SUPERVISION_RUN_LEASE_KEYS:
+        raise InvalidRequest()
+    if (
+        body["is_resume_batch"] is not False
+        or body["resume_from_run_id"] is not None
+        or body["owner_role"] != "operator"
+        or not _valid_enum(body["autonomy"], _VALID_WAVE3_AUTONOMY)
+        or type(body["is_metered"]) is not bool
+        or not _matches(body["requested_by"], _ID, 64)
+        or not _matches(body["run_id"], _OPAQUE_ID, 128)
+        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(body["instance_name"], _INSTANCE_NAME, 63)
+        or not _matches(body["spec_digest"], _DIGEST, 64)
+        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
+        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_enum(body["excerpt_disclosure_mode"], _VALID_EXCERPT_DISCLOSURE_MODES)
+        or not _valid_pos_int(body["expires_at_ms"])
+        or not _valid_sorted_str_list(body["allowed_orchestrator_signals"])
+        or not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
+    ):
+        raise InvalidRequest()
+    sigs = body["allowed_orchestrator_signals"]
+    if body["autonomy"] == "orchestrator_signal":
+        if not sigs or not set(sigs) <= _VALID_ORCHESTRATOR_SIGNALS:
+            raise InvalidRequest()
+    elif sigs:
+        raise InvalidRequest()
+    _validate_supervision_target_scope(body["target_scope"])
+    _validate_wave3_supervision_params_and_digests(body)
+    lane_caps = body["lane_caps"]
+    if (
+        type(lane_caps) is not dict
+        or set(lane_caps.keys()) != _LANE_CAPS_KEYS
+        or any(type(lane_caps[k]) is not int or lane_caps[k] != 0 for k in _LANE_CAPS_KEYS)
+    ):
+        raise InvalidRequest()
+    dec = body["decisions_caps"]
+    bc = body["blind_check_caps"]
+    if (
+        type(dec) is not dict
+        or set(dec.keys()) != _SUPERVISION_DECISIONS_CAPS_KEYS
+        or not _valid_tick(dec["max_spend_microusd"])
+        or not _valid_tick(dec["max_calls_per_hour"])
+        or type(bc) is not dict
+        or set(bc.keys()) != _SPEND_CAP_KEYS
+        or not _valid_tick(bc["max_spend_microusd"])
+    ):
+        raise InvalidRequest()
+    effects = set(body["reachable_effects"])
+    if not effects <= _WAVE3_SUPERVISION_ALLOWED_EFFECTS:
+        raise InvalidRequest()
+    _validate_wave3_nudge_and_wake_caps(body, effects)
+    _validate_supervision_metered_symmetry(
+        body, effects - {"nudge_lane", "wake_orchestrator"}, dec, bc
+    )
+    _validate_wave3_supervision_display_summary(body)
+    return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
+
+
+def _validate_wave3_supervision_remaining_limits(raw_json: str) -> None:
+    parsed = _parse_remaining_limits_dict(raw_json)
+    rem = parsed.get("remaining")
+    if type(rem) is not dict:
+        raise InvalidRequest()
+    for key in _SUPERVISION_RESUME_ZERO_KEYS:
+        if type(rem.get(key)) is not int or rem[key] != 0:
+            raise InvalidRequest()
+    for key in (
+        "max_total_nudges_per_run",
+        "max_total_orchestrator_wakes_per_run",
+        "max_decisions_spend_microusd",
+        "max_blind_check_spend_microusd",
+    ):
+        if key in rem and not _valid_tick(rem[key]):
+            raise InvalidRequest()
+
+
+def _validate_outbound_rubric_params(params: Any, expected_digest: str) -> None:
+    if type(params) is not dict or set(params.keys()) != _OUTBOUND_RUBRIC_KEYS:
+        raise InvalidRequest()
+    rubric = params["rubric"]
+    choices = params["choices"]
+    choice_class = params["choice_class"]
+    if (
+        not _valid_enum(params["decision_type"], _VALID_DECISION_TYPES)
+        or type(rubric) is not str
+        or not rubric.strip()
+        or len(rubric.encode("utf-8")) > 4096
+        or _has_forbidden_display_char(rubric)
+        or type(choices) is not list
+        or not (2 <= len(choices) <= 12)
+        or len(set(choices)) != len(choices)
+        or any(not _matches(c, _CHOICE_LABEL_RE, 48) for c in choices)
+        or params["healthy_choice"] not in choices
+        or type(choice_class) is not dict
+        or set(choice_class.keys()) != set(choices)
+        or not _valid_enum(params["framing_template_id"], _VALID_FRAMING_TEMPLATES)
+        or not _valid_tick(params["max_output_tokens"])
+        or params["max_output_tokens"] > 64
+        or type(params["canary_enabled"]) is not bool
+    ):
+        raise InvalidRequest()
+    for label, cls_val in choice_class.items():
+        if not _valid_enum(cls_val, _VALID_ACTION_CLASSES):
+            raise InvalidRequest()
+        if (label == params["healthy_choice"]) != (cls_val == "none"):
+            raise InvalidRequest()
+    recomputed = sha256(_RUBRIC_DIGEST_DOMAIN + _canonical_json_bytes(params)).hexdigest()
+    if not hmac.compare_digest(recomputed, expected_digest):
+        raise InvalidRequest()
+
+
+def _validate_replay_excerpt_disclosure(disc: Any, approved_route: str) -> None:
+    if type(disc) is not dict or set(disc.keys()) != _REPLAY_DISCLOSURE_KEYS:
+        raise InvalidRequest()
+    mode = disc["mode"]
+    if (
+        not _valid_enum(mode, _VALID_EXCERPT_DISCLOSURE_MODES)
+        or not _valid_sorted_str_list(disc["sources"])
+        or not _valid_sorted_str_list(disc["allowed_routes"])
+        or not _valid_sorted_str_list(disc["permitted_uses"])
+        or not _valid_tick(disc["max_bytes"])
+        or disc["max_bytes"] > 512
+    ):
+        raise InvalidRequest()
+    if mode == "none":
+        if (
+            disc["sources"]
+            or disc["allowed_routes"]
+            or disc["permitted_uses"]
+            or disc["max_bytes"] != 0
+        ):
+            raise InvalidRequest()
+        return
+    if (
+        not disc["sources"]
+        or not set(disc["sources"]) <= _VALID_EXCERPT_SOURCES
+        or not disc["allowed_routes"]
+        or any(not _matches(r, _ROUTE_ID_RE, 96) for r in disc["allowed_routes"])
+        or not set(disc["permitted_uses"]) <= _VALID_EXCERPT_USES
+        or "replay" not in disc["permitted_uses"]
+        or approved_route not in disc["allowed_routes"]
+        or disc["max_bytes"] < 1
+    ):
+        raise InvalidRequest()
+
+
+def _validate_replay_disclosure_and_scope(body: dict[str, Any]) -> None:
+    scope = body["authorized_sample_scope"]
+    if type(scope) is not dict or set(scope.keys()) != _REPLAY_SAMPLE_SCOPE_KEYS:
+        raise InvalidRequest()
+    sample_ids = scope["sample_ids"]
+    if (
+        type(sample_ids) is not list
+        or not (1 <= len(sample_ids) <= _MAX_REPLAY_SAMPLES)
+        or sample_ids != sorted(set(sample_ids))
+        or any(not _matches(sid, _OPAQUE_ID, 128) for sid in sample_ids)
+        or not _matches(scope["sample_set_digest"], _DIGEST, 64)
+    ):
+        raise InvalidRequest()
+    recomputed_samples = sha256(
+        _REPLAY_SAMPLES_DIGEST_DOMAIN + _canonical_json_bytes(sample_ids)
+    ).hexdigest()
+    if not hmac.compare_digest(recomputed_samples, scope["sample_set_digest"]):
+        raise InvalidRequest()
+    _validate_replay_excerpt_disclosure(body["excerpt_disclosure"], body["approved_decisions_route"])
+
+
+def _validate_calibration_replay_display_summary(body: dict[str, Any]) -> None:
+    summary = _extract_verified_display_summary(body)
+    if not _is_printable_ascii_lines(summary):
+        raise InvalidRequest()
+    lines = summary.splitlines()
+    disc = body["excerpt_disclosure"]
+    scope = body["authorized_sample_scope"]
+    flags = body["diff_flags"]
+    ob = body["outbound_rubric_params"]
+    expected = [
+        (
+            f"grant_id={body['grant_id']} run_id={body['run_id']} workflow={body['workflow_id']} "
+            f"requester={body['requesting_principal']} owner_role={body['owner_role']}"
+        ),
+        (
+            f"digests: active_rubric={body['active_rubric_digest']} "
+            f"candidate_spec={body['candidate_spec_digest']} "
+            f"candidate_rubric={body['candidate_rubric_digest']}"
+        ),
+        (
+            f"route: decisions={body['approved_decisions_route']} "
+            f"effort={body['approved_model_effort']} route_kind={body['route_kind']}"
+        ),
+        (
+            f"samples: count={body['max_replay_samples']} "
+            f"max_calls={body['max_replay_calls']} "
+            f"max_spend_microusd={body['max_replay_spend_microusd']} "
+            f"sample_set_digest={scope['sample_set_digest']} expires_at_ms={body['expires_at_ms']}"
+        ),
+        (
+            f"excerpt_disclosure: mode={disc['mode']} "
+            f"sources={json.dumps(disc['sources'], separators=(',', ':'))} "
+            f"routes={json.dumps(disc['allowed_routes'], separators=(',', ':'))} "
+            f"uses={json.dumps(disc['permitted_uses'], separators=(',', ':'))} "
+            f"max_bytes={disc['max_bytes']}"
+        ),
+        f"diff_flags: {json.dumps(flags, sort_keys=True, separators=(',', ':'))}",
+        (
+            f"outbound_policy: decision_type={ob['decision_type']} "
+            f"healthy_choice={ob['healthy_choice']} "
+            f"canary={'true' if ob['canary_enabled'] else 'false'} "
+            f"framing={ob['framing_template_id']} max_output_tokens={ob['max_output_tokens']}"
+        ),
+        f"outbound_choices: {json.dumps(ob['choice_class'], sort_keys=True, separators=(',', ':'))}",
+        f"outbound_rubric_json={json.dumps(ob['rubric'], ensure_ascii=True)}",
+    ]
+    if lines != expected:
+        raise InvalidRequest()
+
+
+def _validate_calibration_replay_grant_body(body: dict[str, Any]) -> str:
+    if set(body.keys()) != _CALIBRATION_REPLAY_GRANT_KEYS:
+        raise InvalidRequest()
+    if (
+        body["semantics_version"] != _SEMANTICS_VERSION_WAVE3_CALIBRATION_REPLAY
+        or not _matches(body["grant_id"], _REPLAY_GRANT_ID, 100)
+        or not _matches(body["requesting_principal"], _ID, 64)
+        or not _valid_enum(body["owner_role"], _VALID_OWNER_ROLES)
+        or not _matches(body["run_id"], _OPAQUE_ID, 128)
+        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(body["active_spec_digest"], _DIGEST, 64)
+        or not _matches(body["active_rubric_digest"], _DIGEST, 64)
+        or not _matches(body["candidate_spec_digest"], _DIGEST, 64)
+        or not _matches(body["candidate_rubric_digest"], _DIGEST, 64)
+        or not _matches(body["approved_decisions_route"], _DECISIONS_ROUTE_ID, 96)
+        or not _valid_enum(body["approved_model_effort"], _VALID_REASONING_EFFORTS)
+        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_pos_int(body["expires_at_ms"])
+    ):
+        raise InvalidRequest()
+    flags = body["diff_flags"]
+    if (
+        type(flags) is not dict
+        or set(flags.keys()) != _REPLAY_DIFF_FLAG_KEYS
+        or any(type(flags[k]) is not bool for k in _REPLAY_DIFF_FLAG_KEYS)
+    ):
+        raise InvalidRequest()
+    _validate_outbound_rubric_params(body["outbound_rubric_params"], body["candidate_rubric_digest"])
+    _validate_replay_disclosure_and_scope(body)
+    sample_count = len(body["authorized_sample_scope"]["sample_ids"])
+    expected_calls = (
+        2 * sample_count if body["excerpt_disclosure"]["mode"] == "error_excerpt" else sample_count
+    )
+    spend = body["max_replay_spend_microusd"]
+    if (
+        type(body["max_replay_samples"]) is not int
+        or body["max_replay_samples"] != sample_count
+        or type(body["max_replay_calls"]) is not int
+        or body["max_replay_calls"] != expected_calls
+        or not _valid_tick(spend)
+        or (body["route_kind"] == "synthetic" and spend != 0)
+        or (body["route_kind"] == "live" and not (1 <= spend <= _MAX_REPLAY_SPEND_MICROUSD))
+    ):
+        raise InvalidRequest()
+    _validate_calibration_replay_display_summary(body)
+    return f"{TYPED_KIND_CALIBRATION_REPLAY_GRANT}:{body['grant_id']}"
+
+
 def _validate_supervision_remaining_limits(raw_json: str) -> None:
     parsed = _parse_remaining_limits_dict(raw_json)
     if type(parsed.get("remaining")) is not dict:
@@ -1000,6 +1478,8 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
     sem = body.get("semantics_version")
     if sem == _SEMANTICS_VERSION_WAVE2_SUPERVISION:
         return _validate_supervision_run_lease_body(body)
+    if sem == _SEMANTICS_VERSION_WAVE3_SUPERVISION:
+        return _validate_wave3_supervision_run_lease_body(body)
     if sem == _SEMANTICS_VERSION_WAVE2_STATECHART:
         return _validate_wave2_statechart_run_lease_body(body)
     if set(body.keys()) != _RUN_LEASE_KEYS:
@@ -1035,6 +1515,34 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
     return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
 
 
+def _validate_wave3_resume_entry(entry: dict[str, Any]) -> None:
+    if (
+        entry["autonomy"] not in _VALID_WAVE3_AUTONOMY
+        or entry["started_by_role"] != "operator"
+    ):
+        raise InvalidRequest()
+    sigs = entry["allowed_orchestrator_signals"]
+    if entry["autonomy"] == "orchestrator_signal":
+        if not sigs or not set(sigs) <= _VALID_ORCHESTRATOR_SIGNALS:
+            raise InvalidRequest()
+    elif sigs:
+        raise InvalidRequest()
+    _validate_supervision_target_scope(entry["target_scope"])
+    effects = set(entry["reachable_effects"])
+    if not effects <= _WAVE3_SUPERVISION_ALLOWED_EFFECTS:
+        raise InvalidRequest()
+    if ("wake_orchestrator" in effects) != (entry["autonomy"] == "orchestrator_signal"):
+        raise InvalidRequest()
+    if entry["autonomy"] == "nudge_bounded" and "nudge_lane" not in effects:
+        raise InvalidRequest()
+    if entry["route_kind"] == "synthetic":
+        if not (effects - {"nudge_lane", "wake_orchestrator"}) <= _SUPERVISION_OFFLINE_EFFECTS:
+            raise InvalidRequest()
+    elif not (effects & _SUPERVISION_METERED_EFFECTS):
+        raise InvalidRequest()
+    _validate_wave3_supervision_remaining_limits(entry["remaining_limits_json"])
+
+
 def _validate_wave2_resume_entry(entry: dict[str, Any]) -> None:
     sem = entry["semantics_version"]
     if sem == _SEMANTICS_VERSION_WAVE2_STATECHART:
@@ -1048,6 +1556,9 @@ def _validate_wave2_resume_entry(entry: dict[str, Any]) -> None:
         ):
             raise InvalidRequest()
         _validate_wave2_statechart_remaining_limits(entry["remaining_limits_json"])
+        return
+    if sem == _SEMANTICS_VERSION_WAVE3_SUPERVISION:
+        _validate_wave3_resume_entry(entry)
         return
     if (
         sem != _SEMANTICS_VERSION_WAVE2_SUPERVISION
@@ -1141,6 +1652,8 @@ def _validate_and_copy_typed_body(kind: str, body: object) -> tuple[dict[str, An
     _validate_json_value(body)
     if kind == TYPED_KIND_RUN_LEASE:
         scope = _validate_run_lease_body(body)
+    elif kind == TYPED_KIND_CALIBRATION_REPLAY_GRANT:
+        scope = _validate_calibration_replay_grant_body(body)
     else:
         scope = _validate_resume_batch_body(body)
     return copy.deepcopy(body), scope
@@ -1507,6 +2020,7 @@ class Controller:
         kind: str,
         body: dict[str, Any],
         ttl_ms: int,
+        requester: Principal | None = None,
     ) -> Status:
         with self._lock:
             job, reference, binding, operation, _, pin = self._admit_proposal_common(
@@ -1528,8 +2042,19 @@ class Controller:
                 and canonical_body.get("semantics_version") == _SEMANTICS_VERSION_WAVE2_STATECHART
             ):
                 _validate_statechart_ttl_against_clock(canonical_body, wall_ms)
+            if kind == TYPED_KIND_CALIBRATION_REPLAY_GRANT:
+                if (
+                    requester is None
+                    or requester.role not in (Role.OPERATOR, Role.ORCHESTRATOR)
+                    or canonical_body["requesting_principal"] != requester.identifier
+                    or canonical_body["owner_role"] != requester.role.value
+                    or not (1 <= canonical_body["expires_at_ms"] - wall_ms <= _MAX_REPLAY_TTL_MS)
+                ):
+                    raise InvalidRequest()
             expires_at = boot_before_ms + ttl_ms
             expires_at_ms = wall_ms + ttl_ms
+            if kind == TYPED_KIND_CALIBRATION_REPLAY_GRANT:
+                expires_at_ms = min(expires_at_ms, canonical_body["expires_at_ms"])
             if expires_at > _MAX_TICKS or expires_at_ms > _MAX_TICKS:
                 raise Unavailable()
             request_id = self._mint_request_id(job)
