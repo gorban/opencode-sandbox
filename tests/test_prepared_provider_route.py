@@ -9,8 +9,13 @@ import socket
 from threading import Event, Lock
 import time
 import unittest
+from unittest.mock import patch
 
-from oc_providers.catalog import ResolvedLaunchPlan
+from oc_providers.catalog import (
+    APPROVED_OPENCODE_PACKAGES_BY_KIND,
+    ResolvedLaunchPlan,
+    expected_provider_display_name,
+)
 from oc_providers.contracts import (
     ActiveBinding,
     ExposureHoldSummary,
@@ -21,10 +26,12 @@ from oc_providers.contracts import (
 )
 from oc_providers.prepared_route import (
     PreparedRouteBinding,
+    build_prepared_worker_config,
     PreparedRouteGrant,
     PreparedRouteGrantRef,
     project_prepared_route,
 )
+from oc_providers import worker_handoff
 from oc_providers.worker_handoff import (
     WorkerHandoffError,
     WorkerHandoffBinding,
@@ -43,7 +50,7 @@ def ready(kind, label, models, exposure_hold=None):
     )
 
 
-class PreparedRouteTests(unittest.TestCase):
+class _GrantFixture:
     def setUp(self):
         self.binding = PreparedRouteBinding(
             registration=ActiveBinding("google", "lineage", "generation", "home", "epoch"),
@@ -59,10 +66,12 @@ class PreparedRouteTests(unittest.TestCase):
         self.request_digest = sha256(b"synthetic request").hexdigest()
 
     def current_binding(self):
-        if isinstance(self.current, Exception):
+        if isinstance(self.current, BaseException):
             raise self.current
         return self.current
 
+
+class PreparedRouteTests(_GrantFixture, unittest.TestCase):
     def test_exact_selected_model_only_in_worker_plan(self):
         hold = ExposureHoldSummary("sibling-hold", 1, 1, "c" * 64)
         catalog = (
@@ -204,7 +213,93 @@ class PreparedRouteTests(unittest.TestCase):
                     self.grant.for_open_slot(preflight)
 
 
-class WorkerHandoffTests(unittest.TestCase):
+class _ConfigAdapter:
+    def provider_config_entry(self, item, *, port, worker_token, display_label):
+        return {
+            "name": expected_provider_display_name(item, display_label),
+            "package": sorted(APPROVED_OPENCODE_PACKAGES_BY_KIND[item.spec.kind])[0],
+            "settings": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": worker_token},
+            "models": {slug: {"name": slug, "limit": {"context": 1000, "output": 100},
+                              "capabilities": {"tools": True, "input": ["text", "image"], "output": ["text"]}}
+                       for slug in item.models},
+        }
+
+
+class PreparedRouteRefusalTests(_GrantFixture, unittest.TestCase):
+    """Each refusal of a prepared grant, and the worker config it allows."""
+
+    hold = ExposureHoldSummary("own-hold", 1, 0, "c" * 64)
+
+    def plan(self, *admitted, acknowledged=None, model="shared"):
+        return ResolvedLaunchPlan(admitted, (), acknowledged or {}, "google--home", model, "full", "cli")
+
+    def test_worker_config_keeps_one_model_with_tools_and_snapshots_off(self):
+        projection = project_prepared_route(self.plan(ready("google", "home", ("shared", "extra"))), self.binding)
+        payload = build_prepared_worker_config(
+            projection, {"google": _ConfigAdapter()}, {"google--home": 8401}, {"google--home": "tok"})
+        self.assertEqual(payload["model"], "google--home/shared")
+        self.assertEqual(list(payload["providers"]["google--home"]["models"]), ["shared"])
+        self.assertEqual(payload["providers"]["google--home"]["models"]["shared"]["capabilities"],
+                         {"tools": False, "input": ["text"], "output": ["text"]})
+        self.assertEqual((payload["snapshots"], payload["plugins"], "mcp" in payload),
+                         (False, ["-opencode.tool.*"], False))
+
+    def test_own_exposure_hold_must_be_the_one_acknowledged_and_bound(self):
+        held = ready("google", "home", ("shared",), exposure_hold=self.hold)
+        bound = replace(self.binding, exposure_digest=self.hold.digest)
+        projection = project_prepared_route(self.plan(held, acknowledged={"own-hold": self.hold.digest}), bound)
+        self.assertEqual(projection.worker_plan.acknowledged_digests, {"own-hold": self.hold.digest})
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_exposure_mismatch"):
+            project_prepared_route(self.plan(held), bound)
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_exposure_mismatch"):
+            project_prepared_route(self.plan(ready("google", "home", ("shared",))), bound)
+
+    def test_projection_refuses_another_initial_model(self):
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_selection_mismatch"):
+            project_prepared_route(self.plan(ready("google", "home", ("shared", "extra")), model="extra"),
+                                   self.binding)
+
+    def test_slot_reference_needs_the_one_bound_model(self):
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_selection_mismatch"):
+            self.grant.for_open_slot(ready("google", "home", ("shared", "extra")))
+
+    def test_grant_needs_a_binding_and_a_finite_future_deadline(self):
+        for binding, deadline in ((self.binding, time.monotonic() - 1), (self.binding, float("nan")),
+                                  (object(), time.monotonic() + 5)):
+            with self.subTest(deadline=deadline), \
+                    self.assertRaisesRegex(ProviderIntegrityError, "invalid_prepared_route_grant"):
+                PreparedRouteGrant(binding, fence=Lock(), pending_stop=self.stop,
+                                   current_binding=self.current_binding, deadline=deadline)
+
+    def test_config_digest_must_match_and_a_mismatch_retires_the_grant(self):
+        self.grant.require_config_digest("a" * 64)
+        for digest in (None, "d" * 64):
+            with self.subTest(digest=digest), \
+                    self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_config_mismatch"):
+                self.grant.require_config_digest(digest)
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            self.grant.require_prepared(self.grant.reference, self.binding)
+
+    def test_interrupted_verification_retires_the_grant_and_propagates(self):
+        self.current = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.grant.require_prepared(self.grant.reference, self.binding)
+        self.current = self.binding
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            self.grant.require_prepared(self.grant.reference, self.binding)
+
+    def test_dispatch_refuses_a_malformed_request_digest_and_retire_seals(self):
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_request_digest"):
+            self.grant.dispatch_once(self.grant.reference, self.binding, "not-a-digest",
+                                     record_possibly_sent=lambda *_: self.fail("claimed"),
+                                     write=lambda: self.fail("sent"))
+        self.grant.require_prepared(self.grant.reference, self.binding)
+        self.grant.retire()
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            self.grant.require_prepared(self.grant.reference, self.binding)
+
+
+class _HandoffFixture:
     def setUp(self):
         self.receiver, self.relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.addCleanup(self.receiver.close)
@@ -228,6 +323,8 @@ class WorkerHandoffTests(unittest.TestCase):
             self.receiver, self.binding, self.key, relay_credentials=self.peer, deadline=self.deadline,
         )
 
+
+class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
     def test_transferred_descriptor_is_the_original_worker_stream(self):
         request = b"synthetic request bytes"
         response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
@@ -271,6 +368,118 @@ class WorkerHandoffTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             relayed = pool.submit(relay_extra_descriptors)
             with self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_ancillary"):
+                self.receive()
+            relayed.result()
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+
+
+class _ShortSocket(socket.socket):
+    """A real control socket whose writes report fewer bytes than asked."""
+
+    short = frozenset()
+
+    def send(self, data, *args):
+        return 0 if "send" in self.short else super().send(data, *args)
+
+    def sendmsg(self, buffers, *args):
+        return 0 if "sendmsg" in self.short else super().sendmsg(buffers, *args)
+
+
+def _short(sock, *operations):
+    wrapped = _ShortSocket(fileno=os.dup(sock.fileno()))
+    wrapped.short = frozenset(operations)
+    return wrapped
+
+
+class WorkerHandoffRefusalTests(_HandoffFixture, unittest.TestCase):
+    """Each way a transfer can fail closes what it holds and names the step."""
+
+    def relay_by_hand(self, receipt):
+        challenge = self.relay.recv(32)
+        proof = worker_handoff._frame(self.key, challenge, self.binding, self.accepted.getpeername())
+        rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [self.accepted.fileno()]))
+        self.relay.sendmsg([proof], [rights])
+        self.relay.send(receipt)
+
+    def test_control_must_be_a_seqpacket_socket_with_a_full_key(self):
+        stream_a, stream_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(stream_a.close)
+        self.addCleanup(stream_b.close)
+        for control, key in ((self.receiver, b"short"), (self.receiver, "f" * 32), (stream_a, self.key)):
+            with self.subTest(key=key), self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_control"):
+                receive_original_worker(control, self.binding, key, relay_credentials=self.peer, deadline=self.deadline)
+
+    def test_an_expired_deadline_stops_before_any_write(self):
+        self.deadline = time.monotonic() - 1
+        with self.assertRaisesRegex(TimeoutError, "expired"):
+            self.receive()
+
+    def connection(self, source="127.0.0.1"):
+        """A fresh accepted worker stream and a fresh control pair with the challenge queued."""
+        worker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(worker.close)
+        worker.bind((source, 0))
+        worker.connect(self.listener.getsockname())
+        accepted, _ = self.listener.accept()
+        self.addCleanup(accepted.close)
+        receiver, relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(receiver.close)
+        self.addCleanup(relay.close)
+        receiver.send(b"c" * 32)
+        return accepted, relay
+
+    def test_a_worker_on_another_port_or_address_is_refused_by_the_relay(self):
+        accepted, relay = self.connection()
+        moved = replace(self.binding, listening_port=self.binding.listening_port + 1)
+        with self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_socket"):
+            send_original_worker(relay, accepted, moved, self.key, deadline=self.deadline)
+        accepted, relay = self.connection("127.0.0.2")
+        with self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_peer"):
+            send_original_worker(relay, accepted, self.binding, self.key, deadline=self.deadline)
+
+    def test_short_writes_are_refused_on_both_sides(self):
+        receiver = _short(self.receiver, "send")
+        self.addCleanup(receiver.close)
+        with self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_incomplete"):
+            receive_original_worker(receiver, self.binding, self.key,
+                                    relay_credentials=self.peer, deadline=self.deadline)
+        for operation in ("sendmsg", "send"):
+            accepted, relay = self.connection()
+            relay = _short(relay, operation)
+            self.addCleanup(relay.close)
+            with self.subTest(operation=operation), \
+                    self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_incomplete"):
+                send_original_worker(relay, accepted, self.binding, self.key, deadline=self.deadline)
+
+    def test_credentials_instead_of_a_descriptor_are_refused(self):
+        self.receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+
+        def relay_without_rights():
+            self.relay.recv(32)
+            self.relay.send(b"x" * 32)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            relayed = pool.submit(relay_without_rights)
+            with self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_ancillary"):
+                self.receive()
+            relayed.result()
+
+    def test_a_receipt_other_than_the_close_marker_is_refused(self):
+        before = len(os.listdir("/proc/self/fd"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            relayed = pool.submit(self.relay_by_hand, b"X")
+            with self.assertRaisesRegex(WorkerHandoffError, "worker_handoff_unclean_transfer"):
+                self.receive()
+            relayed.result()
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_a_descriptor_that_cannot_become_a_socket_is_closed(self):
+        before = len(os.listdir("/proc/self/fd"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            relayed = pool.submit(self.relay_by_hand, b"C")
+            with patch.object(worker_handoff.socket, "socket", side_effect=OSError("no socket")), \
+                    self.assertRaisesRegex(OSError, "no socket"):
                 self.receive()
             relayed.result()
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)

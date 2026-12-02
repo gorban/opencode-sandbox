@@ -296,15 +296,12 @@ def _parse_provider_kind(
 ) -> list[ProviderInstanceSpec]:
     if kind not in PROVIDER_DESCRIPTORS or type(kind_table) is not dict:
         raise ProviderConfigError(_ERR_INVALID, f"unsupported provider table '{kind}'")
-    seen_normalized: set[str] = set()
     parsed: list[ProviderInstanceSpec] = []
     for label, entry in sorted(kind_table.items()):
+        # Canonical labels are lowercase with single hyphens, and TOML keys are unique, so two
+        # accepted labels can never name the same instance.
         if not is_valid_instance_label(label):
             raise ProviderConfigError(_ERR_INVALID, f"invalid instance label '{label}'")
-        normalized = label.lower().replace("_", "-")
-        if normalized in seen_normalized:
-            raise ProviderConfigError(_ERR_INVALID, f"colliding instance label '{label}'")
-        seen_normalized.add(normalized)
         parsed.append(_parse_single_instance(kind, label, entry, sandbox=sandbox))  # type: ignore[arg-type]
     return parsed
 
