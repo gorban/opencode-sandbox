@@ -33,6 +33,11 @@ FORK = 'fork/opencode-sandbox'
 PR_REVISION = checkout.Revision(HEAD, MAIN, 7, 'fix/core', FORK)
 MAIN_REVISION = checkout.Revision(MAIN, MAIN)
 REPO = Path(__file__).resolve().parents[1]
+
+
+# The coverage measurement sets exactly this, and runs on a copy of the tree without .git. Only
+# there may a test that needs the Git checkout skip; anywhere else a missing .git fails it.
+MEASUREMENT_COPY = os.environ.get('COVERAGE_RCFILE') == '/inputs/coverage.ini'
 MEASURED = wheel.measured_files(REPO)[0]
 CORE_COUNTS = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 0, 'uncovered_conditions': 0}
 
@@ -761,7 +766,7 @@ class CoverageRuleTest(unittest.TestCase):
 
 
 class RepositoryTreeTest(unittest.TestCase):
-    @unittest.skipUnless((REPO / '.git').exists(), 'needs the Git checkout; the coverage measurement runs on a copy of the tree without .git')
+    @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
     def test_this_repository_passes_the_consumers_tree_checks(self):
         # The consumer refuses a tree with an unsupported path or over its limits. Running its check
         # here makes the PR that would break it fail its own tests, not the next Sonar analysis.

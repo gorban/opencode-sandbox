@@ -21,6 +21,11 @@ from tools.ci import supervisor as lifecycle
 from tools.ci.supervisor import Supervisor
 
 
+# The coverage measurement sets exactly this, and runs on a copy of the tree without .git. Only
+# there may a test that needs the Git checkout skip; anywhere else a missing .git fails it.
+MEASUREMENT_COPY = os.environ.get('COVERAGE_RCFILE') == '/inputs/coverage.ini'
+
+
 class CoverageTests(unittest.TestCase):
     def test_checkout_cannot_shadow_coverage_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -689,7 +694,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
-    @unittest.skipUnless((ci.ROOT / '.git').exists(), 'needs the Git checkout; the coverage measurement runs on a copy of the tree without .git')
+    @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
     def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
         settings = {}
         for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():

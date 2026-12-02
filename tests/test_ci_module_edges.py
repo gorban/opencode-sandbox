@@ -125,6 +125,81 @@ class SandboxEdgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(PublishError, message):
                     store.cleanup()
 
+    def destructive_calls(self):
+        return [call[0] for call in self.podman.calls if call[0] in ('rm', 'rmi', 'unshare')]
+
+    def test_cleanup_refuses_a_stand_in_with_the_pinned_inode_number(self):
+        # samestat compares only (device, inode). A link or other non-directory that carries the
+        # pinned number must still be refused before Podman removes anything.
+        store = self.fresh()
+        graph = self.root / 'graph'
+        pinned = graph.stat()
+        stand_in = os.stat_result((0o120777, *tuple(pinned)[1:]))
+        real_lstat = Path.lstat
+        with patch.object(Path, 'lstat', autospec=True,
+                          side_effect=lambda path: stand_in if path == graph else real_lstat(path)), \
+                self.assertRaisesRegex(PublishError, 'store identity changed'):
+            store.cleanup()
+        self.assertEqual(self.destructive_calls(), [])
+        self.assertEqual(store.pins, {})
+
+    def test_cleanup_refuses_swapped_directories_before_any_podman_call(self):
+        for case in ('recreated graph', 'symlinked graph', 'recreated runtime'):
+            with self.subTest(case=case):
+                store = self.fresh()
+                graph = self.root / 'graph'
+                if case == 'recreated graph':
+                    shutil.rmtree(graph)
+                    graph.mkdir()
+                elif case == 'symlinked graph':
+                    os.rename(graph, self.root / 'old-graph')
+                    graph.symlink_to(self.root / 'old-graph')
+                else:
+                    shutil.rmtree(self.runtime)
+                    self.runtime.mkdir()
+                with self.assertRaisesRegex(PublishError, 'identity changed'):
+                    store.cleanup()
+                self.assertEqual(self.destructive_calls(), [])
+                self.assertEqual(store.pins, {})
+
+    def test_pins_are_released_after_cleanup(self):
+        store = self.fresh()
+        held = list(store.pins.values())
+        store.cleanup()
+        self.assertEqual(store.pins, {})
+        for fd in held:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_a_failed_construction_releases_the_pins_it_took(self):
+        real_open = os.open
+        opened = []
+
+        def fail_on_runtime(path, flags, *args, **kwargs):
+            if Path(path) == self.runtime:
+                raise PermissionError('runtime refused')
+            opened.append(real_open(path, flags, *args, **kwargs))
+            return opened[-1]
+
+        with patch.object(sandbox.os, 'open', side_effect=fail_on_runtime), \
+                self.assertRaisesRegex(PermissionError, 'runtime refused'):
+            sandbox.Store(self.root, self.runtime)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
+    def test_a_failed_verification_releases_the_pins(self):
+        released = []
+        root = self.base / 'verify-root'
+        self.podman.store_root = root
+        self.podman.answers['info'] = (0, b'/elsewhere|/run|overlay|false\n', b'')
+        with patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
+                patch.object(sandbox.Store, 'release', autospec=True, side_effect=released.append), \
+                self.assertRaisesRegex(PublishError, 'expected private rootless store'):
+            with sandbox.private_store(root):
+                self.fail('unverified store admitted')
+        self.assertEqual(len(released), 1)
+
     def test_a_run_with_a_payload_is_interactive_and_must_leave_no_container(self):
         store = self.store()
         self.assertEqual(store.run('image', ['--network=none'], ['-ec', 'true'], limit=8, timeout=1,
@@ -547,12 +622,15 @@ class SupervisorEdgeTests(unittest.TestCase):
     def test_an_undrained_supervisor_keeps_its_latches_and_subreaper(self):
         handlers = {number: signal.getsignal(number) for number in
                     (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)}
+        previous = supervisor.ctypes.c_int()
+        supervisor.prctl(supervisor.PR_GET_CHILD_SUBREAPER, supervisor.ctypes.byref(previous))
         try:
             with supervisor.supervise() as owner:
                 owner.drained = False
             self.assertIs(signal.getsignal(signal.SIGTERM).__func__, supervisor.Supervisor.latch)
         finally:
-            supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, 0)
+            # Restore what this process had, which a parent may have set.
+            supervisor.prctl(supervisor.PR_SET_CHILD_SUBREAPER, previous.value)
             for number, handler in handlers.items():
                 signal.signal(number, handler)
 
