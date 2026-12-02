@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
 import runpy
 import select
 import socket
@@ -459,6 +460,15 @@ class RelayTests(unittest.TestCase):
             client, client_peer = _pair(self)
             client_peer.close()
             relay.control_reply(worker, client, lease)
+        with self.subTest('client half-closed'):
+            worker, worker_peer = _pair(self)
+            client, client_peer = _pair(self)
+            worker_peer.sendall(b'reply')
+            client_peer.shutdown(socket.SHUT_WR)
+            relay.control_reply(worker, client, lease)
+            client_peer.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                client_peer.recv(10)
         with self.subTest('refused then busy'):
             worker, worker_peer = _pair(self)
             client, client_peer = _pair(self)
@@ -575,10 +585,19 @@ class ServeTests(unittest.TestCase):
         scratch = TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.control = str(Path(scratch.name) / 'c.sock')
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', 0))
-            self.provider = probe.getsockname()
-        for name, value in (('CONTROL_SOCKET', self.control), ('PROVIDER', self.provider),
+        bound = self.bound = queue.Queue()
+
+        class Recording(socket.socket):
+            # Serve binds port 0 itself and reports the port, so no other process can take it in between.
+            def bind(self, address):
+                super().bind(address)
+                if self.family == socket.AF_INET:
+                    bound.put(self.getsockname())
+
+        module = types.SimpleNamespace(**{name: getattr(socket, name) for name in dir(socket)
+                                          if not name.startswith('__')})
+        module.socket = Recording
+        for name, value in (('CONTROL_SOCKET', self.control), ('PROVIDER', ('127.0.0.1', 0)), ('socket', module),
                             ('PROVIDER_SOCKET', str(Path(scratch.name) / 'absent.sock'))):
             patcher = patch.object(relay, name, value)
             patcher.start()
@@ -603,7 +622,7 @@ class ServeTests(unittest.TestCase):
         self.wait_for(self.control)
         with socket.socket(socket.AF_UNIX) as closed:
             closed.connect(self.control)
-        with socket.create_connection(self.provider) as model:
+        with socket.create_connection(self.bound.get(timeout=5)) as model:
             self.assertEqual(model.recv(10), b'')
         held = socket.socket(socket.AF_UNIX)
         self.addCleanup(held.close)
@@ -1448,16 +1467,20 @@ class DevboxTests(unittest.TestCase):
         self.host = _Host(self)
         self.boot.write_bytes(self.host.boot)
         self.bus = f'/run/host/run/user/{os.getuid()}/bus'
-        self.bus_mode = stat.S_IFSOCK | 0o600
+        self.bus_mode, self.bus_owner = stat.S_IFSOCK | 0o600, os.getuid()
+        self.bridge = '/fake/usr/bin/host-spawn'
+        self.bridge_mode, self.bridge_owner = stat.S_IFREG | 0o755, 0
         real_stat = Path.stat
 
         def fake_stat(path, *args, **kwargs):
             if str(path) == self.bus:
-                return os.stat_result((self.bus_mode, 0, 0, 0, os.getuid(), 0, 0, 0, 0, 0))
+                return os.stat_result((self.bus_mode, 0, 0, 0, self.bus_owner, 0, 0, 0, 0, 0))
+            if str(path) == self.bridge:
+                return os.stat_result((self.bridge_mode, 0, 0, 0, self.bridge_owner, 0, 0, 0, 0, 0))
             return real_stat(path, *args, **kwargs)
 
         for target, name, value in ((runtime, 'SELINUX_PROCESS', self.context), (runtime, 'BOOT_ID', self.boot),
-                                    (runtime, 'SHARED_TMP', self.shared), (runtime, 'HOST_SPAWN', '/usr/bin/env'),
+                                    (runtime, 'SHARED_TMP', self.shared), (runtime, 'HOST_SPAWN', self.bridge),
                                     (Path, 'stat', fake_stat)):
             patcher = patch.object(target, name, value)
             patcher.start()
@@ -1471,9 +1494,15 @@ class DevboxTests(unittest.TestCase):
         runtime.check_devbox()
 
     def test_a_devbox_without_its_bridge_or_context_is_refused(self):
-        self.bus_mode = stat.S_IFREG | 0o600
-        self.refused('Unexpected devbox host bridge')
-        self.bus_mode = stat.S_IFSOCK | 0o600
+        for field, value in (('bus_mode', stat.S_IFREG | 0o600), ('bus_owner', os.getuid() + 1),
+                             ('bridge_mode', stat.S_IFDIR | 0o755), ('bridge_mode', stat.S_IFREG | 0o775),
+                             ('bridge_mode', stat.S_IFREG | 0o757), ('bridge_owner', os.getuid() + 1)):
+            original = getattr(self, field)
+            setattr(self, field, value)
+            with self.subTest(field=field, value=value):
+                self.refused('Unexpected devbox host bridge')
+            setattr(self, field, original)
+        runtime.check_devbox()
         self.context.write_bytes(b'system_u:system_r:container_t:s0\0')
         self.refused('Unexpected devbox host bridge')
         self.boot.unlink()
@@ -1584,11 +1613,41 @@ class BrokerEdgeTests(unittest.TestCase):
     def test_the_binding_matches_only_this_job_socket_and_lease(self):
         managed, job = self.broker()
         managed.start()
-        self.assertTrue(managed.matches_managed_binding(job.provider_socket, job.lease, job.relay_proof))
-        # An equal proof is not the job's own proof object.
-        self.assertFalse(managed.matches_managed_binding(job.provider_socket, job.lease, bytes(bytearray(32))))
+        path, lease, proof = job.provider_socket, job.lease, job.relay_proof
+        matches = managed.matches_managed_binding
+        self.assertTrue(matches(path, lease, proof))
+        # Equal values are not the job's own objects.
+        equal_proof = bytes(bytearray(proof))
+        self.assertEqual(equal_proof, proof)
+        self.assertIsNot(equal_proof, proof)
+        self.assertFalse(matches(path, lease, equal_proof))
+        self.assertFalse(matches(path, relay.Lease(lease.directory, lease.active_record, lease.deadline_ns), proof))
+        # A second name for the same socket inode is not the job's path.
+        alias = path.with_name('alias.sock')
+        os.link(path, alias)
+        self.addCleanup(alias.unlink, missing_ok=True)
+        self.assertFalse(matches(alias, lease, proof))
+        path.chmod(0o660)
+        self.assertFalse(matches(path, lease, proof))
+        path.chmod(0o600)
+        with patch.object(broker.os, 'getuid', return_value=os.getuid() + 1):
+            self.assertFalse(matches(path, lease, proof))
+        self.assertTrue(matches(path, lease, proof))
+        managed._stopped.set()
+        self.assertFalse(matches(path, lease, proof))
         managed.close()
         self.assertFalse(job.provider_socket.exists())
+
+    def test_a_replaced_socket_is_not_the_bound_one(self):
+        managed, job = self.broker()
+        managed.start()
+        self.addCleanup(managed.close)
+        job.provider_socket.unlink()
+        replacement = socket.socket(socket.AF_UNIX)
+        self.addCleanup(replacement.close)
+        replacement.bind(str(job.provider_socket))
+        job.provider_socket.chmod(0o600)
+        self.assertFalse(managed.matches_managed_binding(job.provider_socket, job.lease, job.relay_proof))
 
     def test_close_keeps_a_socket_it_does_not_own(self):
         managed, job = self.broker()
