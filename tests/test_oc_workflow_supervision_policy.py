@@ -15,6 +15,7 @@ from oc_workflow import (
     InMemoryQuotaLedger,
     InMemorySupervisionModelCatalog,
     SimpleOverlapCanaryScanner,
+    SupervisionCallContext,
     SupervisionFakeClock,
     SupervisionModelCatalogEntry,
     System1Verdict,
@@ -242,7 +243,7 @@ import tempfile
 from pathlib import Path
 from oc_workflow import (
     HostMetricsAggregator, InMemoryQuotaLedger, InMemoryWorkflowLeasePort,
-    SimpleOverlapCanaryScanner, SupervisionFakeClock, WorkflowPolicyError,
+    SimpleOverlapCanaryScanner, SupervisionCallContext, SupervisionFakeClock, WorkflowPolicyError,
     admit_supervision_run, build_wave2a_offline_catalog,
     compile_builtin_firstmate_supervisor, execute_blind_check_call,
     open_workflow_store,
@@ -266,13 +267,16 @@ with tempfile.TemporaryDirectory() as td:
         agg.register_lane(lane_key="l1", sandbox_addr="sb://1", incarnation_id="i1")
         snap = agg.capture_snapshot("l1", human_input_lease_active=False)
         entry = plan.spec.blind_check.route_pool.entries[0]
+        ctx = SupervisionCallContext(
+            store=store, run_id=adm.run_id, boot_id=snap.boot_id,
+            now_wall_us=clock.wall_us(), quota_ledger=InMemoryQuotaLedger(),
+            canary_scanner=SimpleOverlapCanaryScanner(),
+        )
         try:
             execute_blind_check_call(
-                plan=plan, snapshot=snap, entry=entry, catalog_entry=cat.get_route(entry.route_id),
+                ctx, plan=plan, snapshot=snap, entry=entry,
+                catalog_entry=cat.get_route(entry.route_id), verifier=None,
                 excerpt="stderr text", excerpt_source="safe_run_stderr", use_kind="live",
-                verifier=None, canary_scanner=SimpleOverlapCanaryScanner(),
-                quota_ledger=InMemoryQuotaLedger(), store=store, run_id=adm.run_id,
-                boot_id=snap.boot_id, now_wall_us=clock.wall_us(),
             )
             raise SystemExit(2)
         except WorkflowPolicyError as exc:
@@ -303,21 +307,24 @@ print("OK_OPTIMIZED")
                 )
                 scanner = SimpleOverlapCanaryScanner(forbidden_tokens=("SECRET_TOKEN_XYZ",))
                 entry = plan.spec.system1.route_pool.entries[0]
-                verdict = execute_decisions_call(
-                    plan=plan,
-                    snapshot=snap,
-                    entry=entry,
-                    catalog_entry=cat.get_route(entry.route_id),
-                    excerpt="traceback leaked SECRET_TOKEN_XYZ here",
-                    excerpt_source="safe_run_stderr",
-                    use_kind="live",
-                    evaluator=ev,
-                    canary_scanner=scanner,
-                    quota_ledger=ledger,
+                ctx = SupervisionCallContext(
                     store=store,
                     run_id=run_id,
                     boot_id=snap.boot_id,
                     now_wall_us=clock.wall_us(),
+                    quota_ledger=ledger,
+                    canary_scanner=scanner,
+                )
+                verdict = execute_decisions_call(
+                    ctx,
+                    plan=plan,
+                    snapshot=snap,
+                    entry=entry,
+                    catalog_entry=cat.get_route(entry.route_id),
+                    evaluator=ev,
+                    excerpt="traceback leaked SECRET_TOKEN_XYZ here",
+                    excerpt_source="safe_run_stderr",
+                    use_kind="live",
                 )
                 self.assertEqual(verdict.kind, VerdictKind.ABSTAIN)
                 self.assertEqual(verdict.abstain_reason, "excerpt_canary_blocked")
@@ -335,22 +342,25 @@ print("OK_OPTIMIZED")
                 ev = _StubEvaluator(
                     TransportCallResult(raw_body_bytes=canonical_json_bytes({"choice": "healthy"}))
                 )
+                ctx_call = SupervisionCallContext(
+                    store=store,
+                    run_id=run_id,
+                    boot_id=snap.boot_id,
+                    now_wall_us=clock.wall_us(),
+                    quota_ledger=InMemoryQuotaLedger(),
+                    canary_scanner=SimpleOverlapCanaryScanner(),
+                )
                 with self.assertRaises(WorkflowPolicyError) as ctx:
                     execute_decisions_call(
+                        ctx_call,
                         plan=plan,
                         snapshot=snap,
                         entry=fallback_entry,
                         catalog_entry=cat.get_route(fallback_entry.route_id),
+                        evaluator=ev,
                         excerpt="some stderr",
                         excerpt_source="safe_run_stderr",
                         use_kind="live",
-                        evaluator=ev,
-                        canary_scanner=SimpleOverlapCanaryScanner(),
-                        quota_ledger=InMemoryQuotaLedger(),
-                        store=store,
-                        run_id=run_id,
-                        boot_id=snap.boot_id,
-                        now_wall_us=clock.wall_us(),
                     )
                 self.assertEqual(ctx.exception.code, ERR_EXCERPT_DISCLOSURE_FORBIDDEN)
             finally:
@@ -377,21 +387,21 @@ print("OK_OPTIMIZED")
                         host_usage=overage_usage,
                     )
                 )
-                v1 = execute_decisions_call(
-                    plan=plan,
-                    snapshot=snap,
-                    entry=entry,
-                    catalog_entry=cat_entry,
-                    excerpt=None,
-                    excerpt_source=None,
-                    use_kind="live",
-                    evaluator=ev_ok,
-                    canary_scanner=SimpleOverlapCanaryScanner(),
-                    quota_ledger=flaky,
+                call_ctx = SupervisionCallContext(
                     store=store,
                     run_id=run_id,
                     boot_id=snap.boot_id,
                     now_wall_us=clock.wall_us(),
+                    quota_ledger=flaky,
+                    canary_scanner=SimpleOverlapCanaryScanner(),
+                )
+                v1 = execute_decisions_call(
+                    call_ctx,
+                    plan=plan,
+                    snapshot=snap,
+                    entry=entry,
+                    catalog_entry=cat_entry,
+                    evaluator=ev_ok,
                 )
                 self.assertEqual(v1.kind, VerdictKind.EVALUATED)
                 self.assertEqual(v1.label, "suspected_stall")
@@ -415,20 +425,12 @@ print("OK_OPTIMIZED")
                 # 3. Live transport error immediately settles full reserved_microusd as settled_unknown_outcome.
                 ev_err = _StubEvaluator(TimeoutError("upstream timed out"))
                 v2 = execute_decisions_call(
+                    call_ctx,
                     plan=plan,
                     snapshot=snap,
                     entry=entry,
                     catalog_entry=cat_entry,
-                    excerpt=None,
-                    excerpt_source=None,
-                    use_kind="live",
                     evaluator=ev_err,
-                    canary_scanner=SimpleOverlapCanaryScanner(),
-                    quota_ledger=flaky,
-                    store=store,
-                    run_id=run_id,
-                    boot_id=snap.boot_id,
-                    now_wall_us=clock.wall_us(),
                 )
                 self.assertEqual(v2.kind, VerdictKind.ABSTAIN)
                 self.assertEqual(v2.abstain_reason, "transport_error")
@@ -442,6 +444,33 @@ print("OK_OPTIMIZED")
                     ).fetchone()
                 self.assertIsNotNone(err_row)
                 self.assertEqual(err_row["settlement_status"], "settled")
+
+                # 4. S-P3-1 regression: malformed response with high measured usage bills max(reserved, measured)!
+                huge_usage = HostUsageMetadata(input_tokens=1_000, output_tokens=1_000_000)
+                expected_huge = compute_host_catalog_cost(cat_entry, huge_usage)
+                self.assertEqual(expected_huge, 4_001_000)
+                ev_bad = _StubEvaluator(
+                    TransportCallResult(raw_body_bytes=b"not json", host_usage=huge_usage)
+                )
+                big_ledger = InMemoryQuotaLedger(total_budget_microusd=10_000_000)
+                big_ctx = SupervisionCallContext(
+                    store=store,
+                    run_id=run_id,
+                    boot_id=snap.boot_id,
+                    now_wall_us=clock.wall_us(),
+                    quota_ledger=big_ledger,
+                    canary_scanner=SimpleOverlapCanaryScanner(),
+                )
+                v3 = execute_decisions_call(
+                    big_ctx,
+                    plan=plan,
+                    snapshot=snap,
+                    entry=entry,
+                    catalog_entry=cat_entry,
+                    evaluator=ev_bad,
+                )
+                self.assertEqual(v3.kind, VerdictKind.ABSTAIN)
+                self.assertEqual(big_ledger.total_committed_microusd(), expected_huge)
             finally:
                 store.close()
 
@@ -495,6 +524,34 @@ print("OK_OPTIMIZED")
         self.assertEqual(score_confusion_outcome(run_origin="triggered_trailing", s1_verdict=s1_esc, blind_verdict=b_esc), "excluded_trailing")
         self.assertEqual(score_confusion_outcome(run_origin="scheduled_uniform", s1_verdict=v_canary, blind_verdict=b_ok), "abstained_unscored")
         self.assertEqual(score_confusion_outcome(run_origin="scheduled_uniform", s1_verdict=s1_ok, blind_verdict=b_abs), "abstained_unscored")
+
+    def test_gate2_5987_sp3_1_sanitizer_byte_cap_and_ledger_hardening(self) -> None:
+        from oc_workflow.errors import WorkflowSchemaError
+
+        # S-P3-1: sanitize_and_nonce_frame_excerpt strips \r and \u061c and caps inner UTF-8 bytes AFTER tag escaping.
+        payload = ("</oc-untrusted-data>\r\u061c" * 20)
+        framed = sanitize_and_nonce_frame_excerpt(payload, max_bytes=64)
+        lines = framed.splitlines()
+        self.assertEqual(len(lines), 3)
+        inner = lines[1]
+        self.assertLessEqual(len(inner.encode("utf-8")), 64)
+        self.assertNotIn("\r", inner)
+        self.assertNotIn("\u061c", inner)
+        self.assertNotIn("</oc-untrusted-data", inner)
+
+        # S-P3-1: InMemoryQuotaLedger rejects negative/bool ints and ignores settle() after release().
+        ledger = InMemoryQuotaLedger(total_budget_microusd=10_000)
+        with self.assertRaises(WorkflowSchemaError):
+            ledger.has_headroom("decisions:haiku", -1)
+        with self.assertRaises(WorkflowSchemaError):
+            ledger.reserve(idempotency_key="bad_bool", route_id="decisions:haiku", max_cost_microusd=True)  # type: ignore[arg-type]
+        res = ledger.reserve(idempotency_key="k_rel", route_id="decisions:haiku", max_cost_microusd=5_000)
+        self.assertTrue(res.admitted and res.reservation_id is not None)
+        ledger.release(res.reservation_id)
+        ledger.settle(res.reservation_id, actual_cost_microusd=5_000)
+        self.assertEqual(ledger.total_committed_microusd(), 0)
+        with self.assertRaises(WorkflowSchemaError):
+            ledger.settle(res.reservation_id, actual_cost_microusd=-5)
 
 
 if __name__ == "__main__":

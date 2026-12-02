@@ -1630,12 +1630,11 @@ def _initialize_schema(
         if init_supervisor_meta:
             _ensure_supervisor_meta_tx(conn, now_us=now_us)
         return
-    statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
+    base_statements = _DDL_WAVE1B_STATEMENTS if schema_mode == "wave1b" else _DDL_STATEMENTS
+    statements = (*base_statements, *_WAVE2A_NEW_TABLES)
     conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
         for stmt in statements:
-            conn.execute(stmt)
-        for stmt in _WAVE2A_NEW_TABLES:
             conn.execute(stmt)
         if init_supervisor_meta:
             ensure_supervisor_meta_in_tx(conn, now_us=now_us)

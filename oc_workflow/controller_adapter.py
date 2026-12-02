@@ -45,6 +45,7 @@ from oc_workflow.ports import (
     OBSERVE_ONLY_ALLOWED_EFFECTS,
     SEMANTICS_VERSION_WAVE1,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    WAVE1_ALLOWED_EFFECTS,
     ClockPort,
     EffectiveTargetScope,
     LaneCaps,
@@ -160,7 +161,13 @@ def _boottime_now_ns() -> int:
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
-def validate_controller_principal_id(identifier: str, *, label: str = "actor.identifier") -> str:
+_LABEL_ACTOR_IDENTIFIER = "actor.identifier"
+_MSG_WAVE2B_CONTROLLER_REQUIRED = (
+    "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B"
+)
+
+
+def validate_controller_principal_id(identifier: str, *, label: str = _LABEL_ACTOR_IDENTIFIER) -> str:
     """Validate identifier against oc_controller._ID grammar without lossy rewriting."""
     if (
         type(identifier) is not str
@@ -234,11 +241,16 @@ def build_workflow_run_lease_body(
     nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
     signals = sorted(set(req.allowed_orchestrator_signals))
     effects = sorted(set(req.reachable_effects))
-    unknown_effects = sorted(set(effects) - ALL_ALLOWED_EFFECTS)
+    allowed_set = (
+        WAVE1_ALLOWED_EFFECTS
+        if req.semantics_version == SEMANTICS_VERSION_WAVE1
+        else ALL_ALLOWED_EFFECTS
+    )
+    unknown_effects = sorted(set(effects) - allowed_set)
     if unknown_effects:
         raise WorkflowPolicyError(
             "DISALLOWED_REACHABLE_EFFECT",
-            f"Unknown reachable_effects outside ALL_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
+            f"Unknown reachable_effects for {req.semantics_version}: {', '.join(unknown_effects)}",
         )
     return {
         "allowed_orchestrator_signals": signals,
@@ -265,11 +277,11 @@ def build_workflow_run_lease_body(
 
 
 def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any]:
-    unknown_effects = sorted(set(entry.reachable_effects) - ALL_ALLOWED_EFFECTS)
+    unknown_effects = sorted(set(entry.reachable_effects) - WAVE1_ALLOWED_EFFECTS)
     if unknown_effects:
         raise WorkflowPolicyError(
             "DISALLOWED_REACHABLE_EFFECT",
-            f"Unknown resume reachable_effects outside ALL_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
+            f"Unknown resume reachable_effects outside WAVE1_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
         )
     return {
         "allowed_orchestrator_signals": list(entry.allowed_orchestrator_signals),
@@ -788,6 +800,7 @@ def _reconciled_grant_matches_pending_request(
         and grant.owner_role == req.owner_role
         and grant.autonomy == req.autonomy
         and grant.effective_target_scope == req.requested_target_scope
+        and grant.allowed_orchestrator_signals == req.allowed_orchestrator_signals
         and grant.lane_caps == req.lane_caps
         and grant.nudge_caps_json == expected_nudge
         and grant.decisions_caps_json == expected_decisions
@@ -1301,7 +1314,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
             raise WorkflowPolicyError(
                 ERR_WAVE2B_CONTROLLER_REQUIRED,
-                "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B",
+                _MSG_WAVE2B_CONTROLLER_REQUIRED,
             )
         if req.semantics_version != SEMANTICS_VERSION_WAVE1:
             raise WorkflowSchemaError(
@@ -2243,7 +2256,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
             raise WorkflowPolicyError(
                 ERR_WAVE2B_CONTROLLER_REQUIRED,
-                "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B",
+                _MSG_WAVE2B_CONTROLLER_REQUIRED,
             )
         if actor.role != Role.OPERATOR:
             raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "mint_operator_lease requires OPERATOR")
@@ -2284,7 +2297,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
             raise WorkflowPolicyError(
                 ERR_WAVE2B_CONTROLLER_REQUIRED,
-                "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B",
+                _MSG_WAVE2B_CONTROLLER_REQUIRED,
             )
         if actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
             raise WorkflowAuthError(
@@ -2470,7 +2483,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
     ) -> WorkflowLeaseRevocation:
         validate_opaque_id(run_id, label="run_id")
         if actor.role == Role.OPERATOR:
-            validate_controller_principal_id(actor.identifier, label="actor.identifier")
+            validate_controller_principal_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         else:
             validate_opaque_id(actor.identifier, label="actor.identifier")
         _validate_revocation_reason(reason, actor_identifier=actor.identifier, run_id=run_id)

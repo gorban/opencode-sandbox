@@ -62,6 +62,7 @@ from oc_workflow.ports import (
     ResumedGrantSpec,
     Role,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
+    SUPERVISION_METERED_EFFECTS,
     WorkflowLeasePort,
     WorkflowResumeBatchCard,
     WorkflowResumeBatchEntry,
@@ -90,7 +91,10 @@ from oc_workflow.store import (
     verify_sqlite_schema_hygiene,
     verify_workflow_event_chain,
 )
-from oc_workflow.supervision_policy import QuotaLedgerPort, retry_pending_settlements
+from oc_workflow.supervision_policy import (
+    QuotaLedgerPort,
+    release_reserving_dispatch_in_tx,
+)
 from oc_workflow.supervision_schema import verify_supervision_snapshot_integrity
 
 _REASON_LEASE_RECONFIRM = "lease_reconfirm_required"
@@ -596,6 +600,29 @@ def _satisfies_zero_dollar_observe_only_in_tx(
     return _lease_caps_are_zero_dollar(caps) and _plan_limits_are_zero_dollar(plan_limits)
 
 
+def _metered_supervision_budget_ok(
+    raw_effects: Sequence[str],
+    caps: Mapping[str, Any],
+    usage: Mapping[str, Any],
+) -> bool:
+    """Verify positive caps for reachable live model effects and remaining headroom."""
+    max_dec = _strict_nonneg_int(caps, "max_decisions_spend_microusd")
+    max_bc = _strict_nonneg_int(caps, "max_blind_check_spend_microusd")
+    if "call_decisions_model" in raw_effects and max_dec == 0:
+        return False
+    if "call_blind_check_model" in raw_effects and max_bc == 0:
+        return False
+    dec_used = _strict_nonneg_int(usage, "decisions_spend_microusd") + _strict_nonneg_int(
+        usage, "decisions_reserved_microusd"
+    )
+    bc_used = _strict_nonneg_int(usage, "blind_check_spend_microusd") + _strict_nonneg_int(
+        usage, "blind_check_reserved_microusd"
+    )
+    if (max_dec > 0 and dec_used >= max_dec) or (max_bc > 0 and bc_used >= max_bc):
+        return False
+    return True
+
+
 def _satisfies_auto_resume_metered_supervision_in_tx(
     conn: sqlite3.Connection,
     run: Mapping[str, Any],
@@ -612,7 +639,21 @@ def _satisfies_auto_resume_metered_supervision_in_tx(
     if _has_exclusive_lane_lease_in_tx(conn, run_id) or _has_uncertain_steps_in_tx(conn, run_id):
         return False
     plan_body = lock_dict.get("plan_body")
-    if not isinstance(plan_body, Mapping) or plan_body.get("auto_resume_metered_observe_only") is not True:
+    if (
+        not isinstance(plan_body, Mapping)
+        or lock_dict.get("autonomy") != _AUTONOMY_OBSERVE_ONLY
+        or plan_body.get("autonomy") != _AUTONOMY_OBSERVE_ONLY
+        or plan_body.get("auto_resume_metered_observe_only") is not True
+    ):
+        return False
+    raw_effects = plan_body.get("reachable_effects")
+    if (
+        not isinstance(raw_effects, list)
+        or any(type(e) is not str for e in raw_effects)
+        or not set(raw_effects).issubset(
+            OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS | SUPERVISION_METERED_EFFECTS
+        )
+    ):
         return False
     lease_boot = run.get("lease_boot_id")
     if boot_id is None or lease_boot is None or not _ascii_digest_equal(lease_boot, boot_id):
@@ -624,17 +665,7 @@ def _satisfies_auto_resume_metered_supervision_in_tx(
         usage = _parse_json_object(str(run["cumulative_usage_json"]), "cumulative_usage_json")
     except WorkflowStoreError:
         return False
-    max_dec = _strict_nonneg_int(caps, "max_decisions_spend_microusd")
-    max_bc = _strict_nonneg_int(caps, "max_blind_check_spend_microusd")
-    dec_used = _strict_nonneg_int(usage, "decisions_spend_microusd") + _strict_nonneg_int(
-        usage, "decisions_reserved_microusd"
-    )
-    bc_used = _strict_nonneg_int(usage, "blind_check_spend_microusd") + _strict_nonneg_int(
-        usage, "blind_check_reserved_microusd"
-    )
-    if (max_dec > 0 and dec_used >= max_dec) or (max_bc > 0 and bc_used >= max_bc):
-        return False
-    return True
+    return _metered_supervision_budget_ok(raw_effects, caps, usage)
 
 
 def _suspend_and_coalesce_timers_in_tx(
@@ -1219,24 +1250,95 @@ def verify_callback_fence_in_tx(
     )
 
 
+def _settle_verified_pending_dispatches_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    boot_now_us: int,
+    quota_ledger: QuotaLedgerPort,
+) -> None:
+    pending_rows = conn.execute(
+        """
+        SELECT dispatch_id, reservation_id, reserved_microusd, actual_cost_microusd
+          FROM supervision_dispatch_log
+         WHERE status IN ('settled', 'settled_unknown_outcome')
+           AND settlement_status = 'pending'
+        """
+    ).fetchall()
+    for row in pending_rows:
+        res_id = row["reservation_id"]
+        billed = (
+            int(row["actual_cost_microusd"])
+            if row["actual_cost_microusd"] is not None
+            else int(row["reserved_microusd"])
+        )
+        try:
+            if res_id is not None:
+                quota_ledger.settle(str(res_id), actual_cost_microusd=billed)
+        except Exception:
+            continue
+        conn.execute(
+            """
+            UPDATE supervision_dispatch_log
+               SET settlement_status = 'settled',
+                   actual_cost_microusd = ?,
+                   updated_at_us = ?
+             WHERE dispatch_id = ?
+            """,
+            (billed, boot_now_us, str(row["dispatch_id"])),
+        )
+
+
+def _release_reserving_ledger_best_effort(
+    quota_ledger: QuotaLedgerPort,
+    *,
+    dispatch_id: str,
+    reservation_id: object,
+) -> None:
+    try:
+        if reservation_id is not None:
+            quota_ledger.release(str(reservation_id))
+            return
+        release_by_key = getattr(quota_ledger, "release_by_idempotency_key", None)
+        if callable(release_by_key):
+            release_by_key(dispatch_id)
+    except Exception:
+        return
+
+
 def _reconcile_supervision_dispatches_at_boot_in_tx(
     conn: sqlite3.Connection,
     *,
     boot_now_us: int,
+    quota_ledger: QuotaLedgerPort | None = None,
 ) -> set[str]:
-    """Release reserving rows and fence crash-abandoned in_flight supervision dispatches to uncertain."""
-    conn.execute(
+    """Release reserving rows, settle verified pending rows, and fence crash-abandoned in_flight dispatches."""
+    reserving_rows = conn.execute(
         """
-        UPDATE supervision_dispatch_log
-           SET status = 'rejected_quota',
-               reserved_microusd = 0,
-               actual_cost_microusd = 0,
-               settlement_status = 'released',
-               updated_at_us = ?
+        SELECT dispatch_id, run_id, call_kind, reservation_id, reserved_microusd
+          FROM supervision_dispatch_log
          WHERE status = 'reserving'
-        """,
-        (boot_now_us,),
-    )
+        """
+    ).fetchall()
+    for row in reserving_rows:
+        dispatch_id = str(row["dispatch_id"])
+        if quota_ledger is not None:
+            _release_reserving_ledger_best_effort(
+                quota_ledger,
+                dispatch_id=dispatch_id,
+                reservation_id=row["reservation_id"],
+            )
+        release_reserving_dispatch_in_tx(
+            conn,
+            dispatch_id=dispatch_id,
+            run_id=str(row["run_id"]),
+            call_kind="system1" if str(row["call_kind"]) == "system1" else "blind_check",
+            reserved_microusd=int(row["reserved_microusd"]),
+            now_wall_us=boot_now_us,
+        )
+    if quota_ledger is not None:
+        _settle_verified_pending_dispatches_in_tx(
+            conn, boot_now_us=boot_now_us, quota_ledger=quota_ledger
+        )
     in_flight_rows = conn.execute(
         """
         SELECT dispatch_id, run_id
@@ -1489,27 +1591,6 @@ class WorkflowRestartController:
                 revoked_run_ids.append(rid)
         return revoked_run_ids
 
-    def _repair_pending_supervision_settlements_before_boot(self) -> None:
-        if self.quota_ledger is None:
-            return
-        now_us = self.clock.wall_us()
-        with self.store.read_conn() as conn:
-            run_rows = conn.execute(
-                """
-                SELECT DISTINCT run_id
-                  FROM supervision_dispatch_log
-                 WHERE status IN ('settled', 'settled_unknown_outcome')
-                   AND settlement_status = 'pending'
-                """
-            ).fetchall()
-        for row in run_rows:
-            retry_pending_settlements(
-                self.store,
-                run_id=str(row["run_id"]),
-                quota_ledger=self.quota_ledger,
-                now_wall_us=now_us,
-            )
-
     def _run_boot_transaction(self, *, new_incarnation: str | None = None) -> _BootTxSummary:
         try:
             tombstones = scan_revocation_tombstones(self.store.state_dir)
@@ -1524,9 +1605,6 @@ class WorkflowRestartController:
                 ERR_DEGRADED_HALT_RECOVERY_REQUIRED,
                 f"Durable revocation state unproved at boot: {exc}",
             ) from exc
-
-        if self.quota_ledger is not None:
-            self._repair_pending_supervision_settlements_before_boot()
 
         with self.store.write_tx() as conn:
             _, boot_now_us, boot_after_us, current_boot_id = read_clock_bracket(self.clock)
@@ -1594,7 +1672,7 @@ class WorkflowRestartController:
                 conn, boot_now_us=boot_now_us
             )
             supervision_uncertain_ids = _reconcile_supervision_dispatches_at_boot_in_tx(
-                conn, boot_now_us=boot_now_us
+                conn, boot_now_us=boot_now_us, quota_ledger=self.quota_ledger
             )
             failed_staging_run_ids, failed_digests = self._fail_staging_runs_in_tx(
                 conn, boot_now_us=boot_now_us

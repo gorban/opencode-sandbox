@@ -10,7 +10,7 @@ import secrets
 import threading
 from typing import Any, Literal, Protocol
 
-from oc_workflow.canonical import canonical_json_bytes, canonical_json_str
+from oc_workflow.canonical import canonical_json_bytes, canonical_json_str, require_strict_int
 from oc_workflow.errors import ERR_EXCERPT_DISCLOSURE_FORBIDDEN, WorkflowPolicyError
 from oc_workflow.metrics import TrustedLaneMetrics
 from oc_workflow.store import WorkflowStore, append_audit_log_in_tx
@@ -27,7 +27,7 @@ from oc_workflow.supervision_schema import (
 CANARY_LABEL = "classifier_injection_suspected"
 _CLOSING_TAG_RE = re.compile(r"</?\s*oc-untrusted-data\b", re.IGNORECASE)
 _BIDI_AND_CONTROL_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]"
+    r"[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f\u061c\u202a-\u202e\u2066-\u2069\u200e\u200f]"
 )
 _DISPATCH_PRUNE_AGE_US = 30 * 24 * 3600 * 1_000_000
 _DISPATCH_MAX_ROWS_PER_RUN = 50_000
@@ -119,50 +119,53 @@ class InMemoryQuotaLedger:
         return self._total_committed + open_res
 
     def has_headroom(self, route_id: str, needed_microusd: int) -> bool:
+        needed = require_strict_int(needed_microusd, label="needed_microusd", min_value=0)
         with self._lock:
             if route_id in self._route_budgets:
-                if self._route_used_locked(route_id) + needed_microusd > self._route_budgets[route_id]:
+                if self._route_used_locked(route_id) + needed > self._route_budgets[route_id]:
                     return False
             if self._total_budget is not None:
-                if self._total_used_locked() + needed_microusd > self._total_budget:
+                if self._total_used_locked() + needed > self._total_budget:
                     return False
             return True
 
     def reserve(
         self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
     ) -> QuotaReservation:
+        max_cost = require_strict_int(max_cost_microusd, label="max_cost_microusd", min_value=0)
         with self._lock:
             if idempotency_key in self._by_idempotency:
                 return self._by_idempotency[idempotency_key]
             if route_id in self._route_budgets:
-                if self._route_used_locked(route_id) + max_cost_microusd > self._route_budgets[route_id]:
+                if self._route_used_locked(route_id) + max_cost > self._route_budgets[route_id]:
                     res = QuotaReservation(admitted=False, reason="route_budget_exhausted")
                     self._by_idempotency[idempotency_key] = res
                     return res
             if self._total_budget is not None:
-                if self._total_used_locked() + max_cost_microusd > self._total_budget:
+                if self._total_used_locked() + max_cost > self._total_budget:
                     res = QuotaReservation(admitted=False, reason="total_budget_exhausted")
                     self._by_idempotency[idempotency_key] = res
                     return res
             res_id = f"res_{secrets.token_hex(12)}"
-            self._reservations[res_id] = (route_id, max_cost_microusd, "open")
+            self._reservations[res_id] = (route_id, max_cost, "open")
             res = QuotaReservation(
-                admitted=True, reservation_id=res_id, reserved_microusd=max_cost_microusd
+                admitted=True, reservation_id=res_id, reserved_microusd=max_cost
             )
             self._by_idempotency[idempotency_key] = res
             return res
 
     def settle(self, reservation_id: str, *, actual_cost_microusd: int) -> None:
+        actual = require_strict_int(actual_cost_microusd, label="actual_cost_microusd", min_value=0)
         with self._lock:
             entry = self._reservations.get(reservation_id)
             if entry is None:
                 return
             route_id, _, state = entry
-            if state == "settled":
+            if state != "open":
                 return
-            self._reservations[reservation_id] = (route_id, actual_cost_microusd, "settled")
-            self._route_committed[route_id] = self._route_committed.get(route_id, 0) + actual_cost_microusd
-            self._total_committed += actual_cost_microusd
+            self._reservations[reservation_id] = (route_id, actual, "settled")
+            self._route_committed[route_id] = self._route_committed.get(route_id, 0) + actual
+            self._total_committed += actual
 
     def release(self, reservation_id: str) -> None:
         with self._lock:
@@ -173,6 +176,20 @@ class InMemoryQuotaLedger:
             if state != "open":
                 return
             self._reservations[reservation_id] = (route_id, 0, "released")
+
+    def release_by_idempotency_key(self, idempotency_key: str) -> None:
+        """Release any open reservation associated with idempotency_key (crash/error cleanup)."""
+        with self._lock:
+            res = self._by_idempotency.get(idempotency_key)
+            if res is None or not res.admitted or res.reservation_id is None:
+                return
+            entry = self._reservations.get(res.reservation_id)
+            if entry is None:
+                return
+            route_id, _, state = entry
+            if state != "open":
+                return
+            self._reservations[res.reservation_id] = (route_id, 0, "released")
 
     def open_reservation_count(self) -> int:
         with self._lock:
@@ -217,12 +234,12 @@ class BlindVerifierPort(Protocol):
 
 
 def sanitize_and_nonce_frame_excerpt(excerpt: str, *, max_bytes: int) -> str:
-    """Strip control/bidi chars, bound UTF-8 byte length, escape closing tags, and frame with 128-bit nonce."""
+    """Strip control/bidi chars, escape framing tags, enforce UTF-8 byte cap, and frame with 128-bit nonce."""
     cleaned = _BIDI_AND_CONTROL_RE.sub("", excerpt)
-    encoded = cleaned.encode("utf-8")
-    if len(encoded) > max_bytes:
-        cleaned = encoded[:max_bytes].decode("utf-8", errors="ignore")
     escaped = _CLOSING_TAG_RE.sub("[escaped-oc-untrusted-data", cleaned)
+    encoded = escaped.encode("utf-8")
+    if len(encoded) > max_bytes:
+        escaped = encoded[:max_bytes].decode("utf-8", errors="ignore")
     nonce = secrets.token_hex(16)
     return f'<oc-untrusted-data nonce="{nonce}">\n{escaped}\n</oc-untrusted-data nonce="{nonce}">'
 
@@ -574,61 +591,221 @@ def _prune_settled_dispatches_in_tx(conn: Any, *, run_id: str, now_wall_us: int)
     )
 
 
-def _record_dispatch_row(
+@dataclass(frozen=True, slots=True)
+class SupervisionCallContext:
+    """Bundled host execution context for supervision model calls."""
+
+    store: WorkflowStore
+    run_id: str
+    boot_id: str
+    now_wall_us: int
+    quota_ledger: QuotaLedgerPort
+    canary_scanner: OverlapCanaryScannerPort
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchRow:
+    dispatch_id: str
+    run_id: str
+    lane_key: str
+    call_kind: Literal["system1", "blind_check"]
+    route_id: str
+    reasoning_effort: str
+    status: str
+    reservation_id: str | None
+    reserved_microusd: int
+    actual_cost_microusd: int | None
+    settlement_status: str
+    boot_id: str
+    now_wall_us: int
+
+
+def _usage_keys_for_call_kind(
+    call_kind: Literal["system1", "blind_check"],
+) -> tuple[str, str, str, str]:
+    if call_kind == "system1":
+        return (
+            "decisions_caps",
+            "max_decisions_spend_microusd",
+            "decisions_spend_microusd",
+            "decisions_reserved_microusd",
+        )
+    return (
+        "blind_check_caps",
+        "max_blind_check_spend_microusd",
+        "blind_check_spend_microusd",
+        "blind_check_reserved_microusd",
+    )
+
+
+def _extract_cap_microusd(caps_obj: Mapping[str, Any], section_key: str, flat_key: str) -> int:
+    sec = caps_obj.get(section_key)
+    if isinstance(sec, Mapping) and type(sec.get("max_spend_microusd")) is int:
+        return max(0, int(sec["max_spend_microusd"]))
+    val = caps_obj.get(flat_key, 0)
+    return max(0, int(val)) if type(val) is int else 0
+
+
+def _read_run_budget_in_tx(
+    conn: Any,
+    *,
+    run_id: str,
+    call_kind: Literal["system1", "blind_check"],
+) -> tuple[int, dict[str, Any], str, str] | None:
+    row = conn.execute(
+        "SELECT lease_caps_json, cumulative_usage_json FROM workflow_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    caps = json.loads(str(row["lease_caps_json"]))
+    usage = json.loads(str(row["cumulative_usage_json"]))
+    sec_key, flat_key, spend_key, res_key = _usage_keys_for_call_kind(call_kind)
+    cap_amt = _extract_cap_microusd(caps, sec_key, flat_key)
+    return cap_amt, dict(usage), spend_key, res_key
+
+
+def run_has_lease_spend_headroom(
     store: WorkflowStore,
+    *,
+    run_id: str,
+    call_kind: Literal["system1", "blind_check"],
+    needed_microusd: int,
+) -> bool:
+    """Check persisted lease_caps_json minus cumulative_usage_json headroom for run_id."""
+    if needed_microusd <= 0:
+        return True
+    with store.read_conn() as conn:
+        budget = _read_run_budget_in_tx(conn, run_id=run_id, call_kind=call_kind)
+    if budget is None:
+        return False
+    cap_amt, usage, spend_key, res_key = budget
+    spent = int(usage.get(spend_key, 0))
+    reserved = int(usage.get(res_key, 0))
+    return (spent + reserved + needed_microusd) <= cap_amt
+
+
+def _upsert_dispatch_row_in_tx(conn: Any, row: _DispatchRow) -> None:
+    conn.execute(
+        """
+        INSERT INTO supervision_dispatch_log (
+            dispatch_id, run_id, lane_key, call_kind, route_id, reasoning_effort,
+            status, reservation_id, reserved_microusd, actual_cost_microusd,
+            settlement_status, boot_id, created_at_us, updated_at_us
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(dispatch_id) DO UPDATE SET
+            status = excluded.status,
+            reservation_id = COALESCE(excluded.reservation_id, supervision_dispatch_log.reservation_id),
+            reserved_microusd = excluded.reserved_microusd,
+            actual_cost_microusd = excluded.actual_cost_microusd,
+            settlement_status = excluded.settlement_status,
+            updated_at_us = excluded.updated_at_us
+        """,
+        (
+            row.dispatch_id,
+            row.run_id,
+            row.lane_key,
+            row.call_kind,
+            row.route_id,
+            row.reasoning_effort,
+            row.status,
+            row.reservation_id,
+            row.reserved_microusd,
+            row.actual_cost_microusd,
+            row.settlement_status,
+            row.boot_id,
+            row.now_wall_us,
+            row.now_wall_us,
+        ),
+    )
+    if row.status in ("settled", "settled_unknown_outcome", "rejected_quota") and row.settlement_status in (
+        "settled",
+        "released",
+    ):
+        _prune_settled_dispatches_in_tx(conn, run_id=row.run_id, now_wall_us=row.now_wall_us)
+
+
+def _record_dispatch_row(store: WorkflowStore, row: _DispatchRow) -> None:
+    with store.write_tx() as conn:
+        _upsert_dispatch_row_in_tx(conn, row)
+
+
+def release_reserving_dispatch_in_tx(
+    conn: Any,
     *,
     dispatch_id: str,
     run_id: str,
-    lane_key: str,
     call_kind: Literal["system1", "blind_check"],
-    route_id: str,
-    reasoning_effort: str,
-    status: str,
-    reservation_id: str | None,
     reserved_microusd: int,
-    actual_cost_microusd: int | None,
-    settlement_status: str,
-    boot_id: str,
     now_wall_us: int,
-) -> None:
-    with store.write_tx() as conn:
+) -> bool:
+    """Atomically release a reserving dispatch row and decrement *_reserved_microusd once."""
+    cur = conn.execute(
+        """
+        UPDATE supervision_dispatch_log
+           SET status = 'rejected_quota',
+               reserved_microusd = 0,
+               actual_cost_microusd = 0,
+               settlement_status = 'released',
+               updated_at_us = ?
+         WHERE dispatch_id = ?
+           AND status = 'reserving'
+        """,
+        (now_wall_us, dispatch_id),
+    )
+    if cur.rowcount != 1:
+        return False
+    budget = _read_run_budget_in_tx(conn, run_id=run_id, call_kind=call_kind)
+    if budget is not None and reserved_microusd > 0:
+        _, usage, _, res_key = budget
+        usage[res_key] = max(0, int(usage.get(res_key, 0)) - reserved_microusd)
         conn.execute(
-            """
-            INSERT INTO supervision_dispatch_log (
-                dispatch_id, run_id, lane_key, call_kind, route_id, reasoning_effort,
-                status, reservation_id, reserved_microusd, actual_cost_microusd,
-                settlement_status, boot_id, created_at_us, updated_at_us
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(dispatch_id) DO UPDATE SET
-                status = excluded.status,
-                reservation_id = COALESCE(excluded.reservation_id, supervision_dispatch_log.reservation_id),
-                reserved_microusd = excluded.reserved_microusd,
-                actual_cost_microusd = excluded.actual_cost_microusd,
-                settlement_status = excluded.settlement_status,
-                updated_at_us = excluded.updated_at_us
-            """,
-            (
-                dispatch_id,
-                run_id,
-                lane_key,
-                call_kind,
-                route_id,
-                reasoning_effort,
-                status,
-                reservation_id,
-                reserved_microusd,
-                actual_cost_microusd,
-                settlement_status,
-                boot_id,
-                now_wall_us,
-                now_wall_us,
-            ),
+            "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?",
+            (canonical_json_str(usage), now_wall_us, run_id),
         )
-        if status in ("settled", "settled_unknown_outcome", "rejected_quota") and settlement_status in (
-            "settled",
-            "released",
-        ):
-            _prune_settled_dispatches_in_tx(conn, run_id=run_id, now_wall_us=now_wall_us)
+    _prune_settled_dispatches_in_tx(conn, run_id=run_id, now_wall_us=now_wall_us)
+    return True
+
+
+def commit_supervision_dispatch_settlement_in_tx(
+    conn: Any,
+    *,
+    dispatch_id: str,
+    run_id: str,
+    call_kind: Literal["system1", "blind_check"],
+    final_status: str,
+    reserved_microusd: int,
+    billed_cost: int,
+    settlement_status: Literal["pending", "settled"],
+    now_wall_us: int,
+) -> bool:
+    """Atomically settle an in_flight/uncertain dispatch row and update cumulative_usage_json once."""
+    cur = conn.execute(
+        """
+        UPDATE supervision_dispatch_log
+           SET status = ?,
+               actual_cost_microusd = ?,
+               settlement_status = ?,
+               updated_at_us = ?
+         WHERE dispatch_id = ?
+           AND status IN ('in_flight', 'uncertain')
+        """,
+        (final_status, billed_cost, settlement_status, now_wall_us, dispatch_id),
+    )
+    if cur.rowcount != 1:
+        return False
+    budget = _read_run_budget_in_tx(conn, run_id=run_id, call_kind=call_kind)
+    if budget is not None:
+        _, usage, spend_key, res_key = budget
+        usage[res_key] = max(0, int(usage.get(res_key, 0)) - reserved_microusd)
+        usage[spend_key] = int(usage.get(spend_key, 0)) + billed_cost
+        conn.execute(
+            "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?",
+            (canonical_json_str(usage), now_wall_us, run_id),
+        )
+    if settlement_status == "settled":
+        _prune_settled_dispatches_in_tx(conn, run_id=run_id, now_wall_us=now_wall_us)
+    return True
 
 
 def retry_pending_settlements(
@@ -680,149 +857,208 @@ def retry_pending_settlements(
 
 
 def _settle_dispatch_pending_then_commit(
+    ctx: SupervisionCallContext,
     *,
-    store: WorkflowStore,
-    quota_ledger: QuotaLedgerPort,
     dispatch_id: str,
-    run_id: str,
-    lane_key: str,
     call_kind: Literal["system1", "blind_check"],
-    entry: RoutePoolEntry,
     reservation: QuotaReservation,
     final_status: str,
     billed_cost: int,
-    boot_id: str,
-    now_wall_us: int,
 ) -> None:
-    _record_dispatch_row(
-        store,
-        dispatch_id=dispatch_id,
-        run_id=run_id,
-        lane_key=lane_key,
-        call_kind=call_kind,
-        route_id=entry.route_id,
-        reasoning_effort=entry.reasoning_effort,
-        status=final_status,
-        reservation_id=reservation.reservation_id,
-        reserved_microusd=reservation.reserved_microusd,
-        actual_cost_microusd=billed_cost,
-        settlement_status="pending",
-        boot_id=boot_id,
-        now_wall_us=now_wall_us,
-    )
+    with ctx.store.write_tx() as conn:
+        commit_supervision_dispatch_settlement_in_tx(
+            conn,
+            dispatch_id=dispatch_id,
+            run_id=ctx.run_id,
+            call_kind=call_kind,
+            final_status=final_status,
+            reserved_microusd=reservation.reserved_microusd,
+            billed_cost=billed_cost,
+            settlement_status="pending",
+            now_wall_us=ctx.now_wall_us,
+        )
     try:
         if reservation.reservation_id is not None:
-            quota_ledger.settle(reservation.reservation_id, actual_cost_microusd=billed_cost)
+            ctx.quota_ledger.settle(reservation.reservation_id, actual_cost_microusd=billed_cost)
     except Exception:
         return
-    _record_dispatch_row(
-        store,
-        dispatch_id=dispatch_id,
-        run_id=run_id,
-        lane_key=lane_key,
-        call_kind=call_kind,
-        route_id=entry.route_id,
-        reasoning_effort=entry.reasoning_effort,
-        status=final_status,
-        reservation_id=reservation.reservation_id,
-        reserved_microusd=reservation.reserved_microusd,
-        actual_cost_microusd=billed_cost,
-        settlement_status="settled",
-        boot_id=boot_id,
-        now_wall_us=now_wall_us,
+    with ctx.store.write_tx() as conn:
+        conn.execute(
+            """
+            UPDATE supervision_dispatch_log
+               SET settlement_status = 'settled',
+                   updated_at_us = ?
+             WHERE dispatch_id = ?
+            """,
+            (ctx.now_wall_us, dispatch_id),
+        )
+        _prune_settled_dispatches_in_tx(conn, run_id=ctx.run_id, now_wall_us=ctx.now_wall_us)
+
+
+def _compute_billed_cost(
+    *,
+    catalog_entry: ModelCatalogEntry,
+    reserved_microusd: int,
+    verdict_kind: VerdictKind,
+    host_usage: HostUsageMetadata | None,
+) -> int:
+    """Bill measured cost verbatim, and on abstain bill max(reserved, measured) so overages are never hidden."""
+    measured = (
+        compute_host_catalog_cost(catalog_entry, host_usage) if host_usage is not None else None
     )
+    if verdict_kind is VerdictKind.ABSTAIN:
+        return max(reserved_microusd, measured or 0)
+    return measured if measured is not None else reserved_microusd
 
 
 def _begin_metered_dispatch(
+    ctx: SupervisionCallContext,
     *,
-    store: WorkflowStore,
-    quota_ledger: QuotaLedgerPort,
     catalog_entry: ModelCatalogEntry,
     entry: RoutePoolEntry,
-    run_id: str,
     lane_key: str,
     call_kind: Literal["system1", "blind_check"],
-    boot_id: str,
-    now_wall_us: int,
-) -> tuple[str, QuotaReservation | None, bool]:
+) -> tuple[str, QuotaReservation | None, bool, str | None]:
     dispatch_id = f"supdisp_{secrets.token_hex(12)}"
     if catalog_entry.egress_kind == "local_offline":
-        return dispatch_id, None, True
-    reserved_amt = max(1, catalog_entry.estimated_unit_cost_microusd)
-    _record_dispatch_row(
-        store,
-        dispatch_id=dispatch_id,
-        run_id=run_id,
-        lane_key=lane_key,
-        call_kind=call_kind,
-        route_id=entry.route_id,
-        reasoning_effort=entry.reasoning_effort,
-        status="reserving",
-        reservation_id=None,
-        reserved_microusd=reserved_amt,
-        actual_cost_microusd=None,
-        settlement_status="pending",
-        boot_id=boot_id,
-        now_wall_us=now_wall_us,
-    )
-    reservation = quota_ledger.reserve(
-        idempotency_key=dispatch_id,
-        route_id=entry.route_id,
-        max_cost_microusd=reserved_amt,
-    )
-    if not reservation.admitted:
         _record_dispatch_row(
-            store,
+            ctx.store,
+            _DispatchRow(
+                dispatch_id=dispatch_id,
+                run_id=ctx.run_id,
+                lane_key=lane_key,
+                call_kind=call_kind,
+                route_id=entry.route_id,
+                reasoning_effort=entry.reasoning_effort,
+                status="settled",
+                reservation_id=None,
+                reserved_microusd=0,
+                actual_cost_microusd=0,
+                settlement_status="settled",
+                boot_id=ctx.boot_id,
+                now_wall_us=ctx.now_wall_us,
+            ),
+        )
+        return dispatch_id, None, True, None
+
+    reserved_amt = max(1, catalog_entry.estimated_unit_cost_microusd)
+    with ctx.store.write_tx() as conn:
+        budget = _read_run_budget_in_tx(conn, run_id=ctx.run_id, call_kind=call_kind)
+        if budget is None:
+            return dispatch_id, None, False, "unknown_run"
+        cap_amt, usage, spend_key, res_key = budget
+        if int(usage.get(spend_key, 0)) + int(usage.get(res_key, 0)) + reserved_amt > cap_amt:
+            _upsert_dispatch_row_in_tx(
+                conn,
+                _DispatchRow(
+                    dispatch_id=dispatch_id,
+                    run_id=ctx.run_id,
+                    lane_key=lane_key,
+                    call_kind=call_kind,
+                    route_id=entry.route_id,
+                    reasoning_effort=entry.reasoning_effort,
+                    status="rejected_quota",
+                    reservation_id=None,
+                    reserved_microusd=0,
+                    actual_cost_microusd=0,
+                    settlement_status="released",
+                    boot_id=ctx.boot_id,
+                    now_wall_us=ctx.now_wall_us,
+                ),
+            )
+            return dispatch_id, None, False, "quota_exhausted"
+        usage[res_key] = int(usage.get(res_key, 0)) + reserved_amt
+        conn.execute(
+            "UPDATE workflow_runs SET cumulative_usage_json = ?, updated_at_us = ? WHERE run_id = ?",
+            (canonical_json_str(usage), ctx.now_wall_us, ctx.run_id),
+        )
+        _upsert_dispatch_row_in_tx(
+            conn,
+            _DispatchRow(
+                dispatch_id=dispatch_id,
+                run_id=ctx.run_id,
+                lane_key=lane_key,
+                call_kind=call_kind,
+                route_id=entry.route_id,
+                reasoning_effort=entry.reasoning_effort,
+                status="reserving",
+                reservation_id=None,
+                reserved_microusd=reserved_amt,
+                actual_cost_microusd=None,
+                settlement_status="pending",
+                boot_id=ctx.boot_id,
+                now_wall_us=ctx.now_wall_us,
+            ),
+        )
+
+    try:
+        reservation = ctx.quota_ledger.reserve(
+            idempotency_key=dispatch_id,
+            route_id=entry.route_id,
+            max_cost_microusd=reserved_amt,
+        )
+    except Exception:
+        release_by_key = getattr(ctx.quota_ledger, "release_by_idempotency_key", None)
+        if callable(release_by_key):
+            try:
+                release_by_key(dispatch_id)
+            except Exception:
+                pass
+        with ctx.store.write_tx() as conn:
+            release_reserving_dispatch_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                run_id=ctx.run_id,
+                call_kind=call_kind,
+                reserved_microusd=reserved_amt,
+                now_wall_us=ctx.now_wall_us,
+            )
+        return dispatch_id, None, False, "quota_ledger_error"
+
+    if not reservation.admitted:
+        with ctx.store.write_tx() as conn:
+            release_reserving_dispatch_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                run_id=ctx.run_id,
+                call_kind=call_kind,
+                reserved_microusd=reserved_amt,
+                now_wall_us=ctx.now_wall_us,
+            )
+        return dispatch_id, None, False, "quota_exhausted"
+
+    _record_dispatch_row(
+        ctx.store,
+        _DispatchRow(
             dispatch_id=dispatch_id,
-            run_id=run_id,
+            run_id=ctx.run_id,
             lane_key=lane_key,
             call_kind=call_kind,
             route_id=entry.route_id,
             reasoning_effort=entry.reasoning_effort,
-            status="rejected_quota",
-            reservation_id=None,
-            reserved_microusd=0,
-            actual_cost_microusd=0,
-            settlement_status="released",
-            boot_id=boot_id,
-            now_wall_us=now_wall_us,
-        )
-        return dispatch_id, None, False
-    _record_dispatch_row(
-        store,
-        dispatch_id=dispatch_id,
-        run_id=run_id,
-        lane_key=lane_key,
-        call_kind=call_kind,
-        route_id=entry.route_id,
-        reasoning_effort=entry.reasoning_effort,
-        status="in_flight",
-        reservation_id=reservation.reservation_id,
-        reserved_microusd=reservation.reserved_microusd,
-        actual_cost_microusd=None,
-        settlement_status="pending",
-        boot_id=boot_id,
-        now_wall_us=now_wall_us,
+            status="in_flight",
+            reservation_id=reservation.reservation_id,
+            reserved_microusd=reservation.reserved_microusd,
+            actual_cost_microusd=None,
+            settlement_status="pending",
+            boot_id=ctx.boot_id,
+            now_wall_us=ctx.now_wall_us,
+        ),
     )
-    return dispatch_id, reservation, True
+    return dispatch_id, reservation, True, None
 
 
 def execute_decisions_call(
+    ctx: SupervisionCallContext,
     *,
     plan: CompiledSupervisionPlan,
     snapshot: TrustedLaneMetrics,
     entry: RoutePoolEntry,
     catalog_entry: ModelCatalogEntry,
-    excerpt: str | None,
-    excerpt_source: ExcerptSource | None,
-    use_kind: ExcerptUse,
     evaluator: DecisionsEvaluatorPort,
-    canary_scanner: OverlapCanaryScannerPort,
-    quota_ledger: QuotaLedgerPort,
-    store: WorkflowStore,
-    run_id: str,
-    boot_id: str,
-    now_wall_us: int,
+    excerpt: str | None = None,
+    excerpt_source: ExcerptSource | None = None,
+    use_kind: ExcerptUse = "live",
 ) -> System1Verdict:
     framed_excerpt = _prepare_framed_excerpt(
         plan=plan,
@@ -841,17 +1077,17 @@ def execute_decisions_call(
         include_canary=include_canary,
     )
     serialized = canonical_json_bytes(payload)
-    scan = canary_scanner.scan_bytes(serialized)
+    scan = ctx.canary_scanner.scan_bytes(serialized)
     if scan.blocked:
-        with store.write_tx() as conn:
+        with ctx.store.write_tx() as conn:
             append_audit_log_in_tx(
                 conn,
                 actor="host:supervisor",
                 action="supervision_excerpt_canary_blocked",
-                target=f"{run_id}:{snapshot.lane_key}",
+                target=f"{ctx.run_id}:{snapshot.lane_key}",
                 outcome="blocked",
                 detail={"route_id": entry.route_id, "rule": scan.matched_rule},
-                now_us=now_wall_us,
+                now_us=ctx.now_wall_us,
             )
         return System1Verdict(
             kind=VerdictKind.ABSTAIN,
@@ -859,23 +1095,19 @@ def execute_decisions_call(
             reasoning_effort=entry.reasoning_effort,
             abstain_reason="excerpt_canary_blocked",
         )
-    dispatch_id, reservation, admitted = _begin_metered_dispatch(
-        store=store,
-        quota_ledger=quota_ledger,
+    dispatch_id, reservation, admitted, reject_reason = _begin_metered_dispatch(
+        ctx,
         catalog_entry=catalog_entry,
         entry=entry,
-        run_id=run_id,
         lane_key=snapshot.lane_key,
         call_kind="system1",
-        boot_id=boot_id,
-        now_wall_us=now_wall_us,
     )
     if not admitted:
         return System1Verdict(
             kind=VerdictKind.ABSTAIN,
             route_id=entry.route_id,
             reasoning_effort=entry.reasoning_effort,
-            abstain_reason="quota_exhausted",
+            abstain_reason=reject_reason or "quota_exhausted",
         )
     try:
         transport_res = evaluator.evaluate(entry.route_id, serialized)
@@ -889,18 +1121,12 @@ def execute_decisions_call(
     except Exception:
         if reservation is not None:
             _settle_dispatch_pending_then_commit(
-                store=store,
-                quota_ledger=quota_ledger,
+                ctx,
                 dispatch_id=dispatch_id,
-                run_id=run_id,
-                lane_key=snapshot.lane_key,
                 call_kind="system1",
-                entry=entry,
                 reservation=reservation,
                 final_status="settled_unknown_outcome",
                 billed_cost=reservation.reserved_microusd,
-                boot_id=boot_id,
-                now_wall_us=now_wall_us,
             )
         return System1Verdict(
             kind=VerdictKind.ABSTAIN,
@@ -909,43 +1135,34 @@ def execute_decisions_call(
             abstain_reason="transport_error",
         )
     if reservation is not None:
-        if verdict.kind is VerdictKind.ABSTAIN or transport_res.host_usage is None:
-            billed = reservation.reserved_microusd
-        else:
-            billed = compute_host_catalog_cost(catalog_entry, transport_res.host_usage)
+        billed = _compute_billed_cost(
+            catalog_entry=catalog_entry,
+            reserved_microusd=reservation.reserved_microusd,
+            verdict_kind=verdict.kind,
+            host_usage=transport_res.host_usage,
+        )
         _settle_dispatch_pending_then_commit(
-            store=store,
-            quota_ledger=quota_ledger,
+            ctx,
             dispatch_id=dispatch_id,
-            run_id=run_id,
-            lane_key=snapshot.lane_key,
             call_kind="system1",
-            entry=entry,
             reservation=reservation,
             final_status="settled",
             billed_cost=billed,
-            boot_id=boot_id,
-            now_wall_us=now_wall_us,
         )
     return verdict
 
 
 def execute_blind_check_call(
+    ctx: SupervisionCallContext,
     *,
     plan: CompiledSupervisionPlan,
     snapshot: TrustedLaneMetrics,
     entry: RoutePoolEntry,
     catalog_entry: ModelCatalogEntry,
-    excerpt: str | None,
-    excerpt_source: ExcerptSource | None,
-    use_kind: ExcerptUse,
     verifier: BlindVerifierPort,
-    canary_scanner: OverlapCanaryScannerPort,
-    quota_ledger: QuotaLedgerPort,
-    store: WorkflowStore,
-    run_id: str,
-    boot_id: str,
-    now_wall_us: int,
+    excerpt: str | None = None,
+    excerpt_source: ExcerptSource | None = None,
+    use_kind: ExcerptUse = "live",
 ) -> BlindCheckVerdict:
     # Wave 2A blind checks are strictly metrics-only; runtime gate raises WorkflowPolicyError on any excerpt.
     _prepare_framed_excerpt(
@@ -958,17 +1175,17 @@ def execute_blind_check_call(
     )
     payload = build_blind_check_typed_request(plan=plan, snapshot=snapshot, entry=entry)
     serialized = canonical_json_bytes(payload)
-    scan = canary_scanner.scan_bytes(serialized)
+    scan = ctx.canary_scanner.scan_bytes(serialized)
     if scan.blocked:
-        with store.write_tx() as conn:
+        with ctx.store.write_tx() as conn:
             append_audit_log_in_tx(
                 conn,
                 actor="host:supervisor",
                 action="supervision_blind_canary_blocked",
-                target=f"{run_id}:{snapshot.lane_key}",
+                target=f"{ctx.run_id}:{snapshot.lane_key}",
                 outcome="blocked",
                 detail={"route_id": entry.route_id, "rule": scan.matched_rule},
-                now_us=now_wall_us,
+                now_us=ctx.now_wall_us,
             )
         return BlindCheckVerdict(
             kind=VerdictKind.ABSTAIN,
@@ -976,23 +1193,19 @@ def execute_blind_check_call(
             reasoning_effort=entry.reasoning_effort,
             abstain_reason="excerpt_canary_blocked",
         )
-    dispatch_id, reservation, admitted = _begin_metered_dispatch(
-        store=store,
-        quota_ledger=quota_ledger,
+    dispatch_id, reservation, admitted, reject_reason = _begin_metered_dispatch(
+        ctx,
         catalog_entry=catalog_entry,
         entry=entry,
-        run_id=run_id,
         lane_key=snapshot.lane_key,
         call_kind="blind_check",
-        boot_id=boot_id,
-        now_wall_us=now_wall_us,
     )
     if not admitted:
         return BlindCheckVerdict(
             kind=VerdictKind.ABSTAIN,
             route_id=entry.route_id,
             reasoning_effort=entry.reasoning_effort,
-            abstain_reason="quota_exhausted",
+            abstain_reason=reject_reason or "quota_exhausted",
         )
     try:
         transport_res = verifier.verify(entry.route_id, serialized)
@@ -1005,18 +1218,12 @@ def execute_blind_check_call(
     except Exception:
         if reservation is not None:
             _settle_dispatch_pending_then_commit(
-                store=store,
-                quota_ledger=quota_ledger,
+                ctx,
                 dispatch_id=dispatch_id,
-                run_id=run_id,
-                lane_key=snapshot.lane_key,
                 call_kind="blind_check",
-                entry=entry,
                 reservation=reservation,
                 final_status="settled_unknown_outcome",
                 billed_cost=reservation.reserved_microusd,
-                boot_id=boot_id,
-                now_wall_us=now_wall_us,
             )
         return BlindCheckVerdict(
             kind=VerdictKind.ABSTAIN,
@@ -1025,23 +1232,19 @@ def execute_blind_check_call(
             abstain_reason="transport_error",
         )
     if reservation is not None:
-        if verdict.kind is VerdictKind.ABSTAIN or transport_res.host_usage is None:
-            billed = reservation.reserved_microusd
-        else:
-            billed = compute_host_catalog_cost(catalog_entry, transport_res.host_usage)
+        billed = _compute_billed_cost(
+            catalog_entry=catalog_entry,
+            reserved_microusd=reservation.reserved_microusd,
+            verdict_kind=verdict.kind,
+            host_usage=transport_res.host_usage,
+        )
         _settle_dispatch_pending_then_commit(
-            store=store,
-            quota_ledger=quota_ledger,
+            ctx,
             dispatch_id=dispatch_id,
-            run_id=run_id,
-            lane_key=snapshot.lane_key,
             call_kind="blind_check",
-            entry=entry,
             reservation=reservation,
             final_status="settled",
             billed_cost=billed,
-            boot_id=boot_id,
-            now_wall_us=now_wall_us,
         )
     return verdict
 

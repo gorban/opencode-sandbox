@@ -141,6 +141,8 @@ class CoalescedThrottler:
         store: WorkflowStore,
         run_id: str,
         boot_id: str,
+        now_wall_us: int | None = None,
+        now_boottime_us: int | None = None,
     ) -> None:
         self._plan = plan
         self._store = store
@@ -177,14 +179,45 @@ class CoalescedThrottler:
         self._prev_mono_us: int | None = None
         self._wake_grace_until_boot_us = 0
         self.audit_cap_dropped_count = 0
-        self._restore_state()
+        self._restore_state(now_wall_us=now_wall_us, now_boottime_us=now_boottime_us)
 
-    def _restore_state(self) -> None:
+    def _restore_hourly_windows(
+        self, conn: object, *, now_wall_us: int, now_boottime_us: int
+    ) -> None:
+        cal_rows = conn.execute(  # type: ignore[attr-defined]
+            """
+            SELECT lane_key, audit_stratum, created_at_us
+              FROM supervision_calibration_log
+             WHERE run_id = ? AND created_at_us > ?
+             ORDER BY created_at_us ASC
+            """,
+            (self._run_id, now_wall_us - _HOUR_US),
+        ).fetchall()
+        for row in cal_rows:
+            age_us = max(0, now_wall_us - int(row["created_at_us"]))
+            ts_boot = max(0, now_boottime_us - age_us)
+            stratum = str(row["audit_stratum"])
+            if stratum in ("triggered_leading", "triggered_trailing"):
+                self._triggered_timestamps.append(ts_boot)
+            elif stratum == "uniform_scheduled":
+                self._uniform_audit_timestamps.append(ts_boot)
+                self._widened_due_timestamps.append(ts_boot)
+            elif stratum == "near_threshold":
+                self._near_threshold_timestamps.append(ts_boot)
+                self._lane_last_near_threshold_us[str(row["lane_key"])] = ts_boot
+
+    def _restore_state(
+        self, *, now_wall_us: int | None = None, now_boottime_us: int | None = None
+    ) -> None:
         with self._store.read_conn() as conn:
             rows = conn.execute(
                 "SELECT * FROM supervision_throttler_state WHERE run_id = ? AND boot_id = ?",
                 (self._run_id, self._boot_id),
             ).fetchall()
+            if now_wall_us is not None and now_boottime_us is not None:
+                self._restore_hourly_windows(
+                    conn, now_wall_us=now_wall_us, now_boottime_us=now_boottime_us
+                )
         for row in rows:
             self._lanes[str(row["lane_key"])] = _LaneThrottleRec(
                 state="throttled" if str(row["state"]) == "throttled" else "idle",

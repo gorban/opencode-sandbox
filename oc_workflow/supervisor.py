@@ -57,12 +57,15 @@ from oc_workflow.supervision_policy import (
     OverlapCanaryScannerPort,
     QuotaLedgerPort,
     SimpleOverlapCanaryScanner,
+    SupervisionCallContext,
     SyntheticBlindVerifier,
     System1Verdict,
     VerdictKind,
+    commit_supervision_dispatch_settlement_in_tx,
     execute_blind_check_call,
     execute_decisions_call,
     retry_pending_settlements,
+    run_has_lease_spend_headroom,
     score_confusion_outcome,
 )
 from oc_workflow.supervision_schema import (
@@ -90,6 +93,10 @@ _CALIBRATION_MAX_ROWS_PER_RUN = 20_000
 _HOUR_US = 3600 * 1_000_000
 _ACTION_RANK: Mapping[ActionClass, int] = {"none": 0, "check": 1, "escalate": 2}
 _REASON_SUPERVISION_DISPATCH_RECONCILE = "supervision_dispatch_reconcile"
+_DEGRADED_MARKER = ".coord_degraded"
+_MSG_STORE_DEGRADED = "Store is degraded"
+_ERR_DEGRADED_HALT = "DEGRADED_HALT_RECOVERY_REQUIRED"
+_ERR_INVALID_SCOPE = "INVALID_SCOPE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +147,39 @@ def compute_incident_id(
 
 def _clock_monotonic_us(clock: ClockPort) -> int:
     return read_monotonic_us(clock)
+
+
+def _parse_run_target_scope(run_row: Mapping[str, Any]) -> EffectiveTargetScope:
+    try:
+        parsed = json.loads(str(run_row["effective_target_scope_json"]))
+    except (TypeError, ValueError) as exc:
+        raise WorkflowPolicyError(
+            _ERR_INVALID_SCOPE, f"Corrupt effective_target_scope_json: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise WorkflowPolicyError(_ERR_INVALID_SCOPE, "effective_target_scope_json must be an object")
+    selector = parsed.get("target_selector")
+    if selector not in ("launched_targets", "bound_targets"):
+        raise WorkflowPolicyError(_ERR_INVALID_SCOPE, f"Invalid target_selector: {selector!r}")
+    bound_raw = parsed.get("bound_targets", [])
+    if not isinstance(bound_raw, list) or any(type(x) is not str for x in bound_raw):
+        raise WorkflowPolicyError(_ERR_INVALID_SCOPE, "bound_targets must be list[str]")
+    allow_remote = parsed.get("allow_remote_workers", False)
+    if type(allow_remote) is not bool:
+        raise WorkflowPolicyError(_ERR_INVALID_SCOPE, "allow_remote_workers must be bool")
+    return EffectiveTargetScope(
+        target_selector=selector,
+        bound_targets=tuple(bound_raw),
+        allow_remote_workers=allow_remote,
+    )
+
+
+def _lane_in_target_scope(snap: TrustedLaneMetrics, scope: EffectiveTargetScope) -> bool:
+    if not scope.allow_remote_workers and snap.remote_worker != "local":
+        return False
+    if scope.target_selector == "bound_targets" and snap.lane_key not in scope.bound_targets:
+        return False
+    return True
 
 
 def _persist_supervision_run_in_tx(
@@ -264,8 +304,8 @@ def admit_supervision_run(
     display_confirmation: OperatorDisplayConfirmation | None = None,
 ) -> AdmittedSupervisionRun:
     """Admit a Wave 2A mode='supervision' run with strict $0 auto vs metered Tier-A lease enforcement."""
-    if degraded_marker_present_or_unsafe(store.state_dir, ".coord_degraded"):
-        raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
+    if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
+        raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
     validate_opaque_id(run_id, label="run_id")
     validate_opaque_id(instance_name, label="instance_name")
     validate_opaque_id(owner_principal, label="owner_principal")
@@ -353,7 +393,7 @@ def ensure_builtin_supervisor_running(
     if not isinstance(actor, Principal) or actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
         raise WorkflowAuthError("UNSUPPORTED_ROLE", "ensure_builtin_supervisor_running requires operator/orchestrator")
     validate_opaque_id(actor.identifier, label="actor.identifier")
-    if degraded_marker_present_or_unsafe(store.state_dir, ".coord_degraded"):
+    if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
         return None
     _, now_wall_us, now_boot_us, current_boot_id = read_clock_bracket(clock)
     plan = compile_builtin_firstmate_supervisor(model_catalog)
@@ -398,65 +438,84 @@ def reconcile_supervision_dispatch(
     quota_ledger: QuotaLedgerPort,
     clock: ClockPort,
 ) -> SupervisionReconcileResult:
-    """Operator reconciliation for crash-abandoned uncertain supervision dispatches."""
+    """Operator reconciliation for crash-abandoned uncertain dispatches and pending settlements."""
     operator_session.require_operator()
-    if degraded_marker_present_or_unsafe(store.state_dir, ".coord_degraded"):
-        raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
+    if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
+        raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
     validate_opaque_id(run_id, label="run_id")
     now_wall_us = clock.wall_us()
+
+    # Repair any settled/settled_unknown_outcome rows whose ledger settlement is still pending (G-P3-2).
+    retry_pending_settlements(
+        store, run_id=run_id, quota_ledger=quota_ledger, now_wall_us=now_wall_us
+    )
 
     with store.read_conn() as conn:
         uncertain_rows = conn.execute(
             """
-            SELECT dispatch_id, reservation_id, reserved_microusd
+            SELECT dispatch_id, call_kind, reservation_id, reserved_microusd
               FROM supervision_dispatch_log
              WHERE run_id = ? AND status = 'uncertain'
              ORDER BY created_at_us ASC
             """,
             (run_id,),
         ).fetchall()
-    settled_ids: list[tuple[str, int]] = []
+    settled_ids: list[tuple[str, Literal["system1", "blind_check"], int]] = []
     for row in uncertain_rows:
         res_id = row["reservation_id"]
         amt = int(row["reserved_microusd"])
         if res_id is not None:
             quota_ledger.settle(str(res_id), actual_cost_microusd=amt)
-        settled_ids.append((str(row["dispatch_id"]), amt))
+        ck: Literal["system1", "blind_check"] = (
+            "system1" if str(row["call_kind"]) == "system1" else "blind_check"
+        )
+        settled_ids.append((str(row["dispatch_id"]), ck, amt))
 
     with store.write_tx() as conn:
         run = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
         if run is None:
             raise WorkflowSchemaError("UNKNOWN_RUN", f"Unknown run_id {run_id!r}")
-        for dispatch_id, amt in settled_ids:
-            conn.execute(
-                """
-                UPDATE supervision_dispatch_log
-                   SET status = 'settled_unknown_outcome',
-                       actual_cost_microusd = ?,
-                       settlement_status = 'settled',
-                       updated_at_us = ?
-                 WHERE dispatch_id = ?
-                """,
-                (amt, now_wall_us, dispatch_id),
+        for dispatch_id, ck, amt in settled_ids:
+            commit_supervision_dispatch_settlement_in_tx(
+                conn,
+                dispatch_id=dispatch_id,
+                run_id=run_id,
+                call_kind=ck,
+                final_status="settled_unknown_outcome",
+                reserved_microusd=amt,
+                billed_cost=amt,
+                settlement_status="settled",
+                now_wall_us=now_wall_us,
             )
+        still_pending = conn.execute(
+            """
+            SELECT 1 FROM supervision_dispatch_log
+             WHERE run_id = ?
+               AND (status IN ('in_flight', 'uncertain') OR settlement_status = 'pending')
+             LIMIT 1
+            """,
+            (run_id,),
+        ).fetchone()
         reasons = json.loads(str(run["pause_reasons_json"]))
-        remaining = sorted(r for r in reasons if r != _REASON_SUPERVISION_DISPATCH_RECONCILE)
-        new_status = str(run["status"])
-        if new_status == "paused" and not remaining:
-            new_status = "running"
+        run_status = str(run["status"])
+        if still_pending is None:
+            remaining = sorted(r for r in reasons if r != _REASON_SUPERVISION_DISPATCH_RECONCILE)
+            if run_status == "paused" and not remaining:
+                remaining = ["lease_reconfirm_required"]
+        else:
+            remaining = sorted(set(reasons))
+        # Never bypass Option A resume path: keep paused runs paused until explicit batch/operator resume (S-P3-5).
         conn.execute(
             """
             UPDATE workflow_runs
-               SET status = ?,
-                   pause_reasons_json = ?,
-                   paused_at_us = CASE WHEN ? = 'running' THEN NULL ELSE paused_at_us END,
+               SET pause_reasons_json = ?,
                    state_version = state_version + 1,
                    updated_at_us = ?
              WHERE run_id = ?
             """,
-            (new_status, canonical_json_str(remaining), new_status, now_wall_us, run_id),
+            (canonical_json_str(remaining), now_wall_us, run_id),
         )
-        total_settled = sum(amt for _, amt in settled_ids)
+        total_settled = sum(amt for _, _, amt in settled_ids)
         append_workflow_event_in_tx(
             conn,
             run_id=run_id,
@@ -474,7 +533,7 @@ def reconcile_supervision_dispatch(
             actor=operator_session.principal_id,
             action="supervision_dispatch_reconciled",
             target=run_id,
-            outcome=new_status,
+            outcome=run_status,
             detail={
                 "remaining_pause_reasons": remaining,
                 "settled_dispatch_count": len(settled_ids),
@@ -485,9 +544,9 @@ def reconcile_supervision_dispatch(
     return SupervisionReconcileResult(
         run_id=run_id,
         settled_dispatch_count=len(settled_ids),
-        total_settled_microusd=sum(amt for _, amt in settled_ids),
+        total_settled_microusd=sum(amt for _, _, amt in settled_ids),
         remaining_pause_reasons=tuple(remaining),
-        status=new_status,
+        status=run_status,
     )
 
 
@@ -526,13 +585,43 @@ class ObserveOnlySupervisor:
             (lambda _lane: False) if human_input_lease_checker is None else human_input_lease_checker
         )
         self._excerpt_provider = lane_excerpt_provider
+        _, init_wall_us, init_boot_us, init_boot_id = read_clock_bracket(clock)
         self._throttler = CoalescedThrottler(
-            plan=plan, store=store, run_id=run_id, boot_id=clock.boot_id()
+            plan=plan,
+            store=store,
+            run_id=run_id,
+            boot_id=init_boot_id,
+            now_wall_us=init_wall_us,
+            now_boottime_us=init_boot_us,
         )
         self._fault_coalescer = CorrelatedFaultCoalescer()
         self._s1_call_timestamps: deque[int] = deque()
+        self._restore_s1_hourly_window(
+            boot_id=init_boot_id, now_wall_us=init_wall_us, now_boot_us=init_boot_us
+        )
         self._canary_hit_timestamps: dict[str, deque[int]] = {}
+        self._canary_suppressed_incarnations: set[tuple[str, str]] = set()
         self._last_s1_alert_scores: dict[str, float] = {}
+
+    def _restore_s1_hourly_window(
+        self, *, boot_id: str, now_wall_us: int, now_boot_us: int
+    ) -> None:
+        with self._store.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT created_at_us FROM supervision_dispatch_log
+                 WHERE run_id = ?
+                   AND boot_id = ?
+                   AND call_kind = 'system1'
+                   AND status != 'rejected_quota'
+                   AND created_at_us > ?
+                 ORDER BY created_at_us ASC
+                """,
+                (self._run_id, boot_id, now_wall_us - _HOUR_US),
+            ).fetchall()
+        for row in rows:
+            age_us = max(0, now_wall_us - int(row["created_at_us"]))
+            self._s1_call_timestamps.append(max(0, now_boot_us - age_us))
 
     @property
     def throttler(self) -> CoalescedThrottler:
@@ -543,8 +632,8 @@ class ObserveOnlySupervisor:
         return self._fault_coalescer
 
     def _verify_active_run_lease(self) -> dict[str, Any]:
-        if degraded_marker_present_or_unsafe(self._store.state_dir, ".coord_degraded"):
-            raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
+        if degraded_marker_present_or_unsafe(self._store.state_dir, _DEGRADED_MARKER):
+            raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
         _, now_wall_us, now_boot_us, current_boot_id = read_clock_bracket(self._clock)
         with self._store.read_conn() as conn:
             run = conn.execute(
@@ -575,7 +664,7 @@ class ObserveOnlySupervisor:
             return dict(run)
 
     def _select_pool_route(
-        self, pool: RoleRoutePool
+        self, pool: RoleRoutePool, *, call_kind: Literal["system1", "blind_check"]
     ) -> tuple[RoutePoolEntry, ModelCatalogEntry] | None:
         """Host-selected coupled (route_id, reasoning_effort) failover across pool."""
         for entry in pool.entries:
@@ -585,9 +674,42 @@ class ObserveOnlySupervisor:
             if cat.egress_kind == "local_offline":
                 return entry, cat
             needed = max(1, cat.estimated_unit_cost_microusd)
-            if self._quota_ledger.has_headroom(entry.route_id, needed):
-                return entry, cat
+            if not run_has_lease_spend_headroom(
+                self._store, run_id=self._run_id, call_kind=call_kind, needed_microusd=needed
+            ):
+                continue
+            try:
+                if self._quota_ledger.has_headroom(entry.route_id, needed):
+                    return entry, cat
+            except Exception:
+                continue
         return None
+
+    def _displace_lower_severity_inbox_item_in_tx(
+        self, conn: Any, *, now_wall_us: int
+    ) -> bool:
+        victim = conn.execute(
+            """
+            SELECT item_id FROM human_inbox_items
+             WHERE workflow_run_id = ?
+               AND status = 'open'
+               AND kind = 'advisory'
+             ORDER BY created_at_us ASC
+             LIMIT 1
+            """,
+            (self._run_id,),
+        ).fetchone()
+        if victim is None:
+            return False
+        conn.execute(
+            """
+            UPDATE human_inbox_items
+               SET status = 'superseded', updated_at_us = ?
+             WHERE item_id = ?
+            """,
+            (now_wall_us, str(victim["item_id"])),
+        )
+        return True
 
     def _upsert_tier_b_item(
         self,
@@ -602,6 +724,7 @@ class ObserveOnlySupervisor:
         summary_md: str,
         evidence: Mapping[str, Any],
         now_wall_us: int,
+        allow_displace_lower_severity: bool = False,
     ) -> str | None:
         evidence_json = canonical_json_str(dict(evidence))
         actions_json = canonical_json_str(["acknowledge", "dismiss"])
@@ -655,7 +778,20 @@ class ObserveOnlySupervisor:
             ).fetchone()
             open_cnt = int(open_cnt_row["cnt"]) if open_cnt_row is not None else 0
             if open_cnt >= self._plan.spec.limits.max_open_inbox_items:
-                return None
+                if not (
+                    allow_displace_lower_severity
+                    and self._displace_lower_severity_inbox_item_in_tx(conn, now_wall_us=now_wall_us)
+                ):
+                    append_audit_log_in_tx(
+                        conn,
+                        actor="host:supervisor",
+                        action="supervision_inbox_cap_dropped",
+                        target=f"{self._run_id}:{lane_key or 'fleet'}",
+                        outcome="dropped",
+                        detail={"dedupe_key": dedupe_key, "kind": kind, "open_count": open_cnt},
+                        now_us=now_wall_us,
+                    )
+                    return None
             item_id = f"sup_inbox_{secrets.token_hex(12)}"
             conn.execute(
                 """
@@ -743,25 +879,34 @@ class ObserveOnlySupervisor:
             return True
         return False
 
-    def _can_call_system1(self, now_boot_us: int) -> bool:
+    def _can_call_system1(self, now_boot_us: int, *, needed_calls: int = 1) -> bool:
         cutoff = now_boot_us - _HOUR_US
         while self._s1_call_timestamps and self._s1_call_timestamps[0] <= cutoff:
             self._s1_call_timestamps.popleft()
-        return len(self._s1_call_timestamps) < self._plan.spec.limits.max_decisions_calls_per_hour
+        return (
+            len(self._s1_call_timestamps) + needed_calls
+            <= self._plan.spec.limits.max_decisions_calls_per_hour
+        )
 
     def _resolve_system1_excerpt(
-        self, lane_key: str, *, route_id: str, use_kind: ExcerptUse, allow_excerpt: bool
+        self,
+        snapshot: TrustedLaneMetrics,
+        *,
+        route_id: str,
+        use_kind: ExcerptUse,
+        allow_excerpt: bool,
     ) -> tuple[str | None, ExcerptSource | None]:
         disc = self._plan.spec.excerpt_disclosure
         if (
             not allow_excerpt
+            or (snapshot.lane_key, snapshot.incarnation_id) in self._canary_suppressed_incarnations
             or disc.mode != "error_excerpt"
             or route_id not in disc.allowed_routes
             or use_kind not in disc.permitted_uses
             or self._excerpt_provider is None
         ):
             return None, None
-        provided = self._excerpt_provider(lane_key)
+        provided = self._excerpt_provider(snapshot.lane_key)
         if provided is None or provided[1] not in disc.sources:
             return None, None
         return provided
@@ -782,29 +927,39 @@ class ObserveOnlySupervisor:
             had_excerpt
             and verdict.kind is VerdictKind.EVALUATED
             and verdict.action_class == "none"
-            and self._can_call_system1(now_boot_us)
         ):
             return verdict
+        if not self._can_call_system1(now_boot_us):
+            return System1Verdict(
+                kind=VerdictKind.ABSTAIN,
+                route_id=entry.route_id,
+                reasoning_effort=entry.reasoning_effort,
+                abstain_reason="anti_suppression_recheck_unavailable",
+            )
         self._s1_call_timestamps.append(now_boot_us)
-        recheck = execute_decisions_call(
-            plan=self._plan,
-            snapshot=snapshot,
-            entry=entry,
-            catalog_entry=cat,
-            excerpt=None,
-            excerpt_source=None,
-            use_kind=use_kind,
-            evaluator=self._evaluator,
-            canary_scanner=self._canary_scanner,
-            quota_ledger=self._quota_ledger,
+        call_ctx = SupervisionCallContext(
             store=self._store,
             run_id=self._run_id,
             boot_id=snapshot.boot_id,
             now_wall_us=now_wall_us,
+            quota_ledger=self._quota_ledger,
+            canary_scanner=self._canary_scanner,
         )
+        recheck = execute_decisions_call(
+            call_ctx,
+            plan=self._plan,
+            snapshot=snapshot,
+            entry=entry,
+            catalog_entry=cat,
+            evaluator=self._evaluator,
+            excerpt=None,
+            excerpt_source=None,
+            use_kind=use_kind,
+        )
+        if recheck.kind is not VerdictKind.EVALUATED:
+            return recheck
         if (
-            recheck.kind is VerdictKind.EVALUATED
-            and recheck.action_class is not None
+            recheck.action_class is not None
             and _ACTION_RANK[recheck.action_class] > _ACTION_RANK["none"]
         ):
             return recheck
@@ -821,29 +976,36 @@ class ObserveOnlySupervisor:
     ) -> System1Verdict:
         if not self._can_call_system1(now_boot_us):
             return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="decisions_hourly_cap")
-        selected = self._select_pool_route(self._plan.spec.system1.route_pool)
+        selected = self._select_pool_route(self._plan.spec.system1.route_pool, call_kind="system1")
         if selected is None:
-            return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="no_route_headroom")
+            return System1Verdict(kind=VerdictKind.ABSTAIN, abstain_reason="quota_exhausted")
         entry, cat = selected
+        can_recheck = self._can_call_system1(now_boot_us, needed_calls=2)
         excerpt, excerpt_source = self._resolve_system1_excerpt(
-            snapshot.lane_key, route_id=entry.route_id, use_kind=use_kind, allow_excerpt=allow_excerpt
+            snapshot,
+            route_id=entry.route_id,
+            use_kind=use_kind,
+            allow_excerpt=allow_excerpt and can_recheck,
         )
         self._s1_call_timestamps.append(now_boot_us)
-        verdict = execute_decisions_call(
-            plan=self._plan,
-            snapshot=snapshot,
-            entry=entry,
-            catalog_entry=cat,
-            excerpt=excerpt,
-            excerpt_source=excerpt_source,
-            use_kind=use_kind,
-            evaluator=self._evaluator,
-            canary_scanner=self._canary_scanner,
-            quota_ledger=self._quota_ledger,
+        call_ctx = SupervisionCallContext(
             store=self._store,
             run_id=self._run_id,
             boot_id=snapshot.boot_id,
             now_wall_us=now_wall_us,
+            quota_ledger=self._quota_ledger,
+            canary_scanner=self._canary_scanner,
+        )
+        verdict = execute_decisions_call(
+            call_ctx,
+            plan=self._plan,
+            snapshot=snapshot,
+            entry=entry,
+            catalog_entry=cat,
+            evaluator=self._evaluator,
+            excerpt=excerpt,
+            excerpt_source=excerpt_source,
+            use_kind=use_kind,
         )
         verdict = self._maybe_recheck_metrics_only(
             verdict=verdict,
@@ -880,11 +1042,13 @@ class ObserveOnlySupervisor:
             )
         self._metrics.increment_rollup(snapshot.lane_key, "canary_tripped_count")
         q = self._canary_hit_timestamps.setdefault(snapshot.lane_key, deque())
-        q.append(now_boot_us)
+        if not (q and q[-1] == now_boot_us):
+            q.append(now_boot_us)
         cutoff = now_boot_us - _HOUR_US
         while q and q[0] <= cutoff:
             q.popleft()
         if len(q) >= 2:
+            self._canary_suppressed_incarnations.add((snapshot.lane_key, snapshot.incarnation_id))
             self._upsert_tier_b_item(
                 kind="advisory",
                 severity="high",
@@ -1167,28 +1331,33 @@ class ObserveOnlySupervisor:
             )
             return abstain, "concurrency_capped", None, False
         try:
-            selected = self._select_pool_route(self._plan.spec.blind_check.route_pool)
+            selected = self._select_pool_route(
+                self._plan.spec.blind_check.route_pool, call_kind="blind_check"
+            )
             if selected is None:
                 blind_verdict = BlindCheckVerdict(
-                    kind=VerdictKind.ABSTAIN, abstain_reason="no_route_headroom"
+                    kind=VerdictKind.ABSTAIN, abstain_reason="quota_exhausted"
                 )
             else:
                 entry, cat = selected
-                blind_verdict = execute_blind_check_call(
-                    plan=self._plan,
-                    snapshot=snapshot,
-                    entry=entry,
-                    catalog_entry=cat,
-                    excerpt=None,
-                    excerpt_source=None,
-                    use_kind="live",
-                    verifier=self._verifier,
-                    canary_scanner=self._canary_scanner,
-                    quota_ledger=self._quota_ledger,
+                call_ctx = SupervisionCallContext(
                     store=self._store,
                     run_id=self._run_id,
                     boot_id=snapshot.boot_id,
                     now_wall_us=now_wall_us,
+                    quota_ledger=self._quota_ledger,
+                    canary_scanner=self._canary_scanner,
+                )
+                blind_verdict = execute_blind_check_call(
+                    call_ctx,
+                    plan=self._plan,
+                    snapshot=snapshot,
+                    entry=entry,
+                    catalog_entry=cat,
+                    verifier=self._verifier,
+                    excerpt=None,
+                    excerpt_source=None,
+                    use_kind="live",
                 )
         finally:
             self._throttler.release_check_slot()
@@ -1255,7 +1424,7 @@ class ObserveOnlySupervisor:
             return LaneTickOutcome(
                 lane_key=snapshot.lane_key,
                 stage="tier0_hard",
-                action="coalesced_fleet_advisory",
+                action="coalesced_fleet_advisory" if item_id is not None else "tier0_inbox_cap_dropped",
                 tier0_reason=reason,
                 inbox_item_id=item_id,
             )
@@ -1276,11 +1445,12 @@ class ObserveOnlySupervisor:
                 "stall_seconds": snapshot.stall_seconds,
             },
             now_wall_us=now_wall_us,
+            allow_displace_lower_severity=True,
         )
         return LaneTickOutcome(
             lane_key=snapshot.lane_key,
             stage="tier0_hard",
-            action="tier0_escalated",
+            action="tier0_escalated" if item_id is not None else "tier0_inbox_cap_dropped",
             tier0_reason=reason,
             inbox_item_id=item_id,
         )
@@ -1328,14 +1498,19 @@ class ObserveOnlySupervisor:
         now_boot_us: int,
         now_wall_us: int,
     ) -> list[LaneTickOutcome]:
+        audit_active_lanes = tuple(
+            lk for lk in active_lanes if not snapshots[lk].human_input_lease_active
+        )
+        if not audit_active_lanes:
+            return []
         outcomes: list[LaneTickOutcome] = []
-        due_lanes = self._throttler.due_uniform_audit_lanes(active_lanes, now_boottime_us=now_boot_us)
+        due_lanes = self._throttler.due_uniform_audit_lanes(
+            audit_active_lanes, now_boottime_us=now_boot_us
+        )
         for lane_key in due_lanes:
             snap = snapshots[lane_key]
-            if snap.human_input_lease_active:
-                continue
             inclusion = self._throttler.claim_uniform_audit(
-                lane_key, active_lanes=active_lanes, now_boottime_us=now_boot_us
+                lane_key, active_lanes=audit_active_lanes, now_boottime_us=now_boot_us
             )
             if inclusion is not None:
                 outcomes.append(
@@ -1355,17 +1530,16 @@ class ObserveOnlySupervisor:
         stall_floor = math.floor(0.75 * self._plan.spec.tier0.ambiguous_stall_s)
         eligible = tuple(
             lk
-            for lk in active_lanes
+            for lk in audit_active_lanes
             if lk not in skip_near_threshold_lanes
             and self._throttler.lane_state(lk) != "throttled"
-            and not snapshots[lk].human_input_lease_active
             and (
                 snapshots[lk].stall_seconds >= stall_floor
                 or self._last_s1_alert_scores.get(lk, 0.0) >= bc.near_threshold_score_min
             )
         )
         claimed = self._throttler.claim_near_threshold_audit(
-            eligible, active_lanes=active_lanes, now_boottime_us=now_boot_us
+            eligible, active_lanes=audit_active_lanes, now_boottime_us=now_boot_us
         )
         if claimed is not None:
             lane_key, inclusion = claimed
@@ -1382,11 +1556,10 @@ class ObserveOnlySupervisor:
             )
         return outcomes
 
-    def _tick_single_lane(
+    def _tick_non_hard_lane(
         self,
         snap: TrustedLaneMetrics,
         *,
-        now_mono_us: int,
         now_boot_us: int,
         now_wall_us: int,
     ) -> LaneTickOutcome:
@@ -1413,13 +1586,6 @@ class ObserveOnlySupervisor:
                 inbox_item_id=item_id,
                 freshness_suppressed=suppressed,
             )
-        # Stage 0A: Hard Tier-0 deterministic backstop.
-        hard_hit = self._evaluate_hard_tier0(snap, now_mono_us=now_mono_us)
-        if hard_hit is not None:
-            reason, coalesced = hard_hit
-            return self._handle_tier0_hard_hit(
-                snap, reason=reason, coalesced=coalesced, now_wall_us=now_wall_us
-            )
         # Stage 0B: Ambiguous Tier-0 gate -> System-1.
         if not self._is_ambiguous_tier0(snap):
             return LaneTickOutcome(lane_key=snap.lane_key, stage="tier0_healthy", action="noop")
@@ -1437,6 +1603,16 @@ class ObserveOnlySupervisor:
                 allow_excerpt=False,
             )
             if hits >= 2:
+                decision = self._throttler.submit_system1_alert(
+                    snap.lane_key, now_boottime_us=now_boot_us, now_wall_us=now_wall_us
+                )
+                if decision != "dispatch_leading":
+                    return LaneTickOutcome(
+                        lane_key=snap.lane_key,
+                        stage="throttler",
+                        action=decision,
+                        system1_verdict=s1_verdict,
+                    )
                 blind, action, item_id, suppressed = self._run_blind_check_and_score(
                     snap,
                     run_origin="triggered_leading",
@@ -1490,8 +1666,9 @@ class ObserveOnlySupervisor:
         )
 
     def run_tick(self) -> list[LaneTickOutcome]:
-        """Execute one supervision tick across all active lanes + scheduled audits + rollup flush."""
-        self._verify_active_run_lease()
+        """Execute one supervision tick: Pass 1 Tier-0 hard across all lanes, Pass 2 metered/audits."""
+        run_row = self._verify_active_run_lease()
+        scope = _parse_run_target_scope(run_row)
         _, now_wall_us, now_boot_us, _ = read_clock_bracket(self._clock)
         now_mono_us = _clock_monotonic_us(self._clock)
         retry_pending_settlements(
@@ -1503,23 +1680,37 @@ class ObserveOnlySupervisor:
         if self._throttler.observe_clock(now_boottime_us=now_boot_us, now_monotonic_us=now_mono_us):
             self._metrics.flush_rollups()
             return []
-        active_lanes = self._metrics.active_lane_keys()
-        snapshots = {
+        all_lanes = self._metrics.active_lane_keys()
+        all_snapshots = {
             lk: self._metrics.capture_snapshot(
                 lk, human_input_lease_active=self._human_lease_checker(lk)
             )
-            for lk in active_lanes
+            for lk in all_lanes
         }
+        active_lanes = tuple(lk for lk in all_lanes if _lane_in_target_scope(all_snapshots[lk], scope))
+        snapshots = {lk: all_snapshots[lk] for lk in active_lanes}
+        # Pass 1: Stage 0A Hard Tier-0 backstops across ALL lanes first (zero model/ledger dependency, S-P3-3).
         outcomes: list[LaneTickOutcome] = []
-        skip_nt: set[str] = set()
+        hard_tripped: set[str] = set()
         for lk in active_lanes:
-            out = self._tick_single_lane(
-                snapshots[lk],
-                now_mono_us=now_mono_us,
-                now_boot_us=now_boot_us,
-                now_wall_us=now_wall_us,
+            hard_hit = self._evaluate_hard_tier0(snapshots[lk], now_mono_us=now_mono_us)
+            if hard_hit is not None:
+                reason, coalesced = hard_hit
+                hard_tripped.add(lk)
+                outcomes.append(
+                    self._handle_tier0_hard_hit(
+                        snapshots[lk], reason=reason, coalesced=coalesced, now_wall_us=now_wall_us
+                    )
+                )
+        # Pass 2: trailing / Stage 0B System-1 / blind checks on remaining lanes.
+        skip_nt: set[str] = set(hard_tripped)
+        for lk in active_lanes:
+            if lk in hard_tripped:
+                continue
+            out = self._tick_non_hard_lane(
+                snapshots[lk], now_boot_us=now_boot_us, now_wall_us=now_wall_us
             )
-            if out.stage in ("tier0_hard", "triggered_leading", "triggered_trailing", "canary_escalated_blind_check"):
+            if out.stage in ("triggered_leading", "triggered_trailing", "canary_escalated_blind_check"):
                 skip_nt.add(lk)
             outcomes.append(out)
         outcomes.extend(

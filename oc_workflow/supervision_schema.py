@@ -82,6 +82,7 @@ BLIND_TOOL_TO_ACTION_CLASS: Mapping[str, ActionClass] = {
     "health_wake_orchestrator": "escalate",
 }
 
+SUPERVISION_RUN_PARAMS_SCHEMA = "supervision_run_parameters@1"
 RUBRIC_DIGEST_DOMAIN = "oc-workflow:supervision-rubric:v1:"
 ROUTE_POOLS_DIGEST_DOMAIN = "oc-workflow:supervision-route-pools:v1:"
 SUPERVISION_POLICY_DIGEST_DOMAIN = "oc-workflow:supervision-policy:v1:"
@@ -174,8 +175,15 @@ _BLIND_CHECK_KEYS = frozenset(
 _ROUTE_POOL_KEYS = frozenset({"selection_policy", "entries"})
 _ROUTE_ENTRY_KEYS = frozenset({"route_id", "reasoning_effort", "max_reasoning_effort"})
 _RUN_PARAM_KEYS = frozenset(
-    {"schema", "target_selector", "bound_targets", "auto_resume_metered_observe_only"}
+    {
+        "schema",
+        "target_selector",
+        "bound_targets",
+        "allow_remote_workers",
+        "auto_resume_metered_observe_only",
+    }
 )
+_SKILL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,12 +529,17 @@ class CompiledSupervisionPlan:
         target_scope: EffectiveTargetScope | None = None,
     ) -> WorkflowRunLeaseRequest:
         validate_opaque_id(run_id, label="run_id")
-        scope = self.spec.scope if target_scope is None else target_scope
+        scope = (
+            self.spec.scope
+            if target_scope is None
+            else _validate_target_scope_override(self.spec.scope, target_scope)
+        )
         params = validate_supervision_run_parameters(
             {
-                "schema": "supervision_run_parameters@1",
+                "schema": SUPERVISION_RUN_PARAMS_SCHEMA,
                 "target_selector": scope.target_selector,
                 "bound_targets": list(scope.bound_targets),
+                "allow_remote_workers": scope.allow_remote_workers,
                 "auto_resume_metered_observe_only": (
                     self.spec.restart_policy.auto_resume_metered_observe_only
                 ),
@@ -563,6 +576,50 @@ class CompiledSupervisionPlan:
         )
 
 
+_ERR_SCOPE_ELEVATION_FORBIDDEN = "SCOPE_ELEVATION_FORBIDDEN"
+
+
+def _validate_target_scope_override(
+    plan_scope: EffectiveTargetScope, override: EffectiveTargetScope
+) -> EffectiveTargetScope:
+    if not override.is_non_vacuous():
+        raise WorkflowSchemaError("INVALID_SCOPE", "target_scope cannot be vacuous")
+    for target in override.bound_targets:
+        validate_opaque_id(target, label="bound_target")
+    if override.allow_remote_workers and not plan_scope.allow_remote_workers:
+        raise WorkflowPolicyError(
+            _ERR_SCOPE_ELEVATION_FORBIDDEN,
+            "target_scope cannot enable allow_remote_workers when plan forbids remote workers",
+        )
+    if plan_scope.target_selector == "bound_targets":
+        if override.target_selector != "bound_targets":
+            raise WorkflowPolicyError(
+                _ERR_SCOPE_ELEVATION_FORBIDDEN,
+                "target_scope cannot widen bound_targets to launched_targets",
+            )
+        extra = sorted(set(override.bound_targets) - set(plan_scope.bound_targets))
+        if extra:
+            raise WorkflowPolicyError(
+                _ERR_SCOPE_ELEVATION_FORBIDDEN,
+                f"target_scope widens bound_targets outside compiled plan: {', '.join(extra)}",
+            )
+    return override
+
+
+def _validate_skill_relpath(skill: str) -> str:
+    if "\\" in skill or skill.startswith("/") or skill.endswith("/"):
+        raise WorkflowSchemaError("INVALID_SCHEMA", f"Invalid orchestrator_skill path: {skill!r}")
+    segments = skill.split("/")
+    if not (1 <= len(segments) <= 8):
+        raise WorkflowSchemaError("INVALID_SCHEMA", f"Invalid orchestrator_skill depth: {skill!r}")
+    for seg in segments:
+        if seg in ("", ".", "..") or _SKILL_SEGMENT_RE.fullmatch(seg) is None:
+            raise WorkflowSchemaError(
+                "INVALID_SCHEMA", f"Invalid orchestrator_skill segment {seg!r} in {skill!r}"
+            )
+    return skill
+
+
 def validate_route_id(route_id: object, *, label: str = "route_id") -> str:
     if type(route_id) is not str or ROUTE_ID_RE.fullmatch(route_id) is None:
         raise WorkflowSchemaError(
@@ -579,7 +636,7 @@ def validate_supervision_run_parameters(raw: Mapping[str, Any]) -> dict[str, Any
             "INVALID_RUN_PARAMETERS",
             "Supervision run parameters must match closed supervision_run_parameters@1 keys",
         )
-    if raw["schema"] != "supervision_run_parameters@1":
+    if raw["schema"] != SUPERVISION_RUN_PARAMS_SCHEMA:
         raise WorkflowSchemaError(
             "INVALID_RUN_PARAMETERS",
             f"Unsupported supervision run parameter schema: {raw['schema']!r}",
@@ -590,19 +647,25 @@ def validate_supervision_run_parameters(raw: Mapping[str, Any]) -> dict[str, Any
             "INVALID_RUN_PARAMETERS", f"Invalid target_selector: {selector!r}"
         )
     bound_raw = raw["bound_targets"]
-    if type(bound_raw) is not list or any(type(x) is not str or not x for x in bound_raw):
+    if not isinstance(bound_raw, list) or any(type(x) is not str or not x for x in bound_raw):
         raise WorkflowSchemaError("INVALID_RUN_PARAMETERS", "bound_targets must be list[str]")
+    for target in bound_raw:
+        validate_opaque_id(target, label="bound_target")
     if selector == "bound_targets" and not bound_raw:
         raise WorkflowSchemaError(
             "INVALID_RUN_PARAMETERS", "bound_targets must be non-empty when selector=bound_targets"
         )
+    allow_remote = require_strict_bool(
+        raw["allow_remote_workers"], label="allow_remote_workers"
+    )
     auto_resume = require_strict_bool(
         raw["auto_resume_metered_observe_only"], label="auto_resume_metered_observe_only"
     )
     return {
+        "allow_remote_workers": allow_remote,
         "auto_resume_metered_observe_only": auto_resume,
         "bound_targets": list(bound_raw),
-        "schema": "supervision_run_parameters@1",
+        "schema": SUPERVISION_RUN_PARAMS_SCHEMA,
         "target_selector": selector,
     }
 
@@ -646,7 +709,7 @@ def _require_str(value: object, *, label: str, max_bytes: int = 2048, allow_newl
 def _require_ident_tuple(
     raw: object, *, label: str, min_items: int = 0, max_items: int = 32
 ) -> tuple[str, ...]:
-    if type(raw) is not list:
+    if not isinstance(raw, list):
         raise WorkflowSchemaError("INVALID_LIST", f"{label} must be a list of identifiers")
     if not (min_items <= len(raw) <= max_items):
         raise WorkflowSchemaError(
@@ -1135,9 +1198,9 @@ def parse_and_validate_supervision_toml(
             f"Wave 2A supervision permits autonomy='observe_only' only; got {autonomy!r}",
         )
     description = _require_str(raw.get("description"), label="description", max_bytes=1024)
-    skill = _require_str(raw.get("orchestrator_skill"), label="orchestrator_skill", max_bytes=256)
-    if SAFE_IDENT_RE.fullmatch(skill.replace("/", "_").replace(".", "_")) is None:
-        raise WorkflowSchemaError("INVALID_SCHEMA", f"Invalid orchestrator_skill path: {skill!r}")
+    skill = _validate_skill_relpath(
+        _require_str(raw.get("orchestrator_skill"), label="orchestrator_skill", max_bytes=256)
+    )
     scope = _parse_scope(raw.get("scope"))
     limits = _parse_limits(raw.get("limits"))
     raw_restart = raw.get("restart", {})
@@ -1292,6 +1355,16 @@ def compile_supervision_plan(
     )
     has_live_s1 = any(c.egress_kind != "local_offline" for c in s1_catalog)
     has_live_bc = any(c.egress_kind != "local_offline" for c in bc_catalog)
+    if has_live_s1 and spec.limits.max_decisions_spend_microusd == 0:
+        raise WorkflowPolicyError(
+            "INVALID_SPEND_CAP",
+            "Live decisions route requires max_decisions_spend_microusd > 0",
+        )
+    if has_live_bc and spec.limits.max_blind_check_spend_microusd == 0:
+        raise WorkflowPolicyError(
+            "INVALID_SPEND_CAP",
+            "Live blind_check route requires max_blind_check_spend_microusd > 0",
+        )
     is_metered = (
         spec.limits.max_decisions_spend_microusd > 0
         or spec.limits.max_blind_check_spend_microusd > 0

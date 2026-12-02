@@ -376,19 +376,17 @@ minimal crew pipeline come first.
 - [ ] **(later PRD pass)** Collapsible/expandable workflow inspector panes, external issue-tracker
       `blocked by` ingestion (e.g., Jira) driving the `Blocked` queue state automatically, and
       orchestrator-of-orchestrators coordination.
-- [x] **Decided by the operator on 2026-12-01: Option A** — allow both workflow-bound overlays (max 8
-      per active workflow run) and a small bounded set (max 4) of overlays outside an active
-      workflow run owned by the single top-level Orchestrator (`-o`), optionally tagged to a
-      project (for Fleet Overview / left-nav project filtering) or untagged at top-level, under the
-      exact same closed `oc-ui@1` catalog and `[Orchestrator Overlay]` provenance badge.
-  - **Option A (Chosen):** Allow both workflow-bound overlays and a small bounded set (max 4)
-    of project-scoped / top-level `-o` overlays under the exact same closed `oc-ui@1` catalog and
+- [ ] **(decision needed)** Should `-o` be allowed to register `[Orchestrator Overlay]` dashboard
+      surfaces *outside* an active workflow run (e.g., an ad-hoc project status card), or only bound
+      to a `workflow_run_id`?
+  - **Option A (Recommended):** Allow both workflow-bound overlays and a small bounded set (max 4)
+    of project-scoped `-o` overlays under the exact same closed `oc-ui@1` catalog and
     `[Orchestrator Overlay]` provenance badge.
     - *Pros:* Lets `-o` surface ad-hoc fleet/project trackers even when no formal `workflow@1` run
       is active.
     - *Cons:* Requires a project-level cleanup rule when all sandboxes in a project stop.
     - *Effort:* ~0.5 days extra.
-  - **Option B (Not chosen):** Restrict `dashboard_surface_upsert` strictly to active `workflow_run_id`s.
+  - **Option B:** Restrict `dashboard_surface_upsert` strictly to active `workflow_run_id`s.
     - *Pros:* Tighter lifecycle coupling (surfaces clean up automatically when workflow completes).
     - *Cons:* Less flexible for ad-hoc orchestrator sessions.
     - *Effort:* ~0 days extra.

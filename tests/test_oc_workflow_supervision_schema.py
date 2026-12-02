@@ -30,10 +30,11 @@ from oc_workflow import (
     parse_and_validate_supervision_toml,
     verify_supervision_snapshot_integrity,
 )
-from oc_workflow.canonical import canonical_json_str
+from oc_workflow.canonical import canonical_json_str, compute_run_parameters_digest
 from oc_workflow.controller_adapter import (
     _PendingLeaseProposal,
     _reconciled_grant_matches_pending_request,
+    build_workflow_run_lease_body,
 )
 from oc_workflow.errors import (
     ERR_CANARY_POLICY_MISMATCH,
@@ -565,6 +566,183 @@ class TestSupervisionSchemaAndCompiler(unittest.TestCase):
             receipt=receipt,
         )
         self.assertFalse(_reconciled_grant_matches_pending_request(grant, tighter))
+        # S-P3-7 regressions: allowed_orchestrator_signals, wall expiry, boot_id, nudge_caps, blind_check_caps.
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, allowed_orchestrator_signals=frozenset({"extra_sig"})), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, expires_at_us=2_000_001), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, boot_id="boot-other"), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, nudge_caps_json='{"max_total":99}'), pending
+            )
+        )
+        self.assertFalse(
+            _reconciled_grant_matches_pending_request(
+                replace(grant, blind_check_caps_json='{"max_spend_microusd":999}'), pending
+            )
+        )
+
+        # S-P3-6 regression: Wave 1 request naming Wave 2 supervision effects is rejected.
+        w1_inputs = {
+            "base_commit_sha": "a" * 40,
+            "instance_name": "default",
+            "repo_id": "oc-sandbox",
+            "task_brief_md": "brief",
+            "task_title": "title",
+        }
+        bad_wave1_req = replace(
+            req,
+            reachable_effects=frozenset({"call_decisions_model"}),
+            inputs=w1_inputs,
+            run_parameters_digest=compute_run_parameters_digest(w1_inputs),
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_w1:
+            build_workflow_run_lease_body(
+                p_actor, bad_wave1_req, covered_lease_expires_at_ms=2_000
+            )
+        self.assertEqual(e_w1.exception.code, "DISALLOWED_REACHABLE_EFFECT")
+
+    def test_gate2_5987_schema_live_zero_cap_scope_elevation_and_skill_traversal(self) -> None:
+        from oc_workflow.ports import EffectiveTargetScope
+
+        # S-P1-2: Live metered plan with 0 spend cap on live role is rejected at compile time.
+        zero_dec_toml = _metered_toml().replace(
+            "max_decisions_spend_microusd = 500000", "max_decisions_spend_microusd = 0"
+        )
+        spec_zero_dec = parse_and_validate_supervision_toml(
+            zero_dec_toml, workflow_id="user/metered-supervisor"
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_zd:
+            compile_supervision_plan(spec_zero_dec, model_catalog=_live_catalog(), skill_bytes=b"# s")
+        self.assertEqual(e_zd.exception.code, "INVALID_SPEND_CAP")
+
+        zero_bc_toml = _metered_toml().replace(
+            "max_blind_check_spend_microusd = 1000000", "max_blind_check_spend_microusd = 0"
+        )
+        spec_zero_bc = parse_and_validate_supervision_toml(
+            zero_bc_toml, workflow_id="user/metered-supervisor"
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_zb:
+            compile_supervision_plan(spec_zero_bc, model_catalog=_live_catalog(), skill_bytes=b"# s")
+        self.assertEqual(e_zb.exception.code, "INVALID_SPEND_CAP")
+
+        # S-P1-3: target_scope override cannot widen allow_remote_workers or bound_targets,
+        # and allow_remote_workers is pinned in run_parameters_digest.
+        bound_toml = _metered_toml().replace(
+            "[restart]",
+            '[scope]\ntarget_selector = "bound_targets"\nbound_targets = ["lane_a"]\nallow_remote_workers = false\n\n[restart]',
+        )
+        plan_bound = compile_supervision_plan(
+            parse_and_validate_supervision_toml(bound_toml, workflow_id="user/metered-supervisor"),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        with self.assertRaises(WorkflowPolicyError) as e_rem:
+            plan_bound.build_lease_request(
+                run_id="r_rem",
+                instance_name="default",
+                owner_principal="op1",
+                owner_role="operator",
+                requested_ttl_us=3_600_000_000,
+                target_scope=EffectiveTargetScope(
+                    target_selector="bound_targets",
+                    bound_targets=("lane_a",),
+                    allow_remote_workers=True,
+                ),
+            )
+        self.assertEqual(e_rem.exception.code, "SCOPE_ELEVATION_FORBIDDEN")
+
+        with self.assertRaises(WorkflowPolicyError) as e_wide:
+            plan_bound.build_lease_request(
+                run_id="r_wide",
+                instance_name="default",
+                owner_principal="op1",
+                owner_role="operator",
+                requested_ttl_us=3_600_000_000,
+                target_scope=EffectiveTargetScope(
+                    target_selector="bound_targets",
+                    bound_targets=("lane_a", "lane_b"),
+                    allow_remote_workers=False,
+                ),
+            )
+        self.assertEqual(e_wide.exception.code, "SCOPE_ELEVATION_FORBIDDEN")
+
+        with self.assertRaises(WorkflowPolicyError) as e_sel:
+            plan_bound.build_lease_request(
+                run_id="r_sel",
+                instance_name="default",
+                owner_principal="op1",
+                owner_role="operator",
+                requested_ttl_us=3_600_000_000,
+                target_scope=EffectiveTargetScope(
+                    target_selector="launched_targets",
+                    bound_targets=(),
+                    allow_remote_workers=False,
+                ),
+            )
+        self.assertEqual(e_sel.exception.code, "SCOPE_ELEVATION_FORBIDDEN")
+
+        # allow_remote_workers changes run_parameters_digest.
+        rem_plan = compile_supervision_plan(
+            parse_and_validate_supervision_toml(
+                _metered_toml().replace(
+                    "[restart]",
+                    '[scope]\ntarget_selector = "launched_targets"\nallow_remote_workers = true\n\n[restart]',
+                ),
+                workflow_id="user/metered-supervisor",
+            ),
+            model_catalog=_live_catalog(),
+            skill_bytes=b"# s",
+        )
+        req_rem_true = rem_plan.build_lease_request(
+            run_id="r_d1",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+            target_scope=EffectiveTargetScope(
+                target_selector="launched_targets", bound_targets=(), allow_remote_workers=True
+            ),
+        )
+        req_rem_false = rem_plan.build_lease_request(
+            run_id="r_d2",
+            instance_name="default",
+            owner_principal="op1",
+            owner_role="operator",
+            requested_ttl_us=3_600_000_000,
+            target_scope=EffectiveTargetScope(
+                target_selector="launched_targets", bound_targets=(), allow_remote_workers=False
+            ),
+        )
+        self.assertNotEqual(req_rem_true.run_parameters_digest, req_rem_false.run_parameters_digest)
+
+        # S-P2-4: orchestrator_skill rejects traversal / absolute / backslash paths.
+        for bad_skill in (
+            "../escape/SKILL.md",
+            "/etc/passwd",
+            "user/foo\\bar/SKILL.md",
+            "./SKILL.md",
+            "user/../SKILL.md",
+        ):
+            bad_toml = _metered_toml().replace(
+                'orchestrator_skill = "user/metered-supervisor/SKILL.md"',
+                f'orchestrator_skill = "{bad_skill}"',
+            )
+            with self.assertRaises(WorkflowSchemaError, msg=bad_skill):
+                parse_and_validate_supervision_toml(
+                    bad_toml, workflow_id="user/metered-supervisor"
+                )
 
 
 if __name__ == "__main__":

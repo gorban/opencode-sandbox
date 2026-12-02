@@ -1,5 +1,6 @@
 """Host-authoritative metrics plane, narrowed Class A progress tracker, lazy WorkspaceProbe, and metrics_rollups."""
 
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
@@ -24,6 +25,14 @@ ClassAEventKind = Literal[
 _RETENTION_1M_US = 24 * 3600 * 1_000_000
 _RETENTION_LONG_US = 30 * 24 * 3600 * 1_000_000
 _ROLLUP_RESOLUTIONS: tuple[int, ...] = (60, 300, 3600)
+_BROKER_ERROR_WINDOW_US = 300 * 1_000_000
+_MAX_FAILING_TOOL_KEYS_PER_LANE = 128
+
+
+def _prune_error_window(timestamps: deque[int], now_mono_us: int) -> None:
+    cutoff = now_mono_us - _BROKER_ERROR_WINDOW_US
+    while timestamps and timestamps[0] <= cutoff:
+        timestamps.popleft()
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,8 +145,8 @@ class _LaneRuntimeRecord:
     last_transport_frame_monotonic_us: int | None = None
     consecutive_broker_errors: int = 0
     last_broker_error_class: BrokerErrorClass | None = None
-    broker_status_429_5m: int = 0
-    broker_status_5xx_5m: int = 0
+    broker_429_timestamps: deque[int] = field(default_factory=deque)
+    broker_5xx_timestamps: deque[int] = field(default_factory=deque)
     ttft_p95_ms: int | None = None
     sse_bytes_per_s: float = 0.0
     quota_5h_pct: float | None = None
@@ -359,8 +368,15 @@ class HostMetricsAggregator:
                 rec.last_transport_frame_monotonic_us = now_mono
 
     def _apply_broker_status_locked(
-        self, rec: _LaneRuntimeRecord, *, status_code: int, error_class: BrokerErrorClass | None
+        self,
+        rec: _LaneRuntimeRecord,
+        *,
+        status_code: int,
+        error_class: BrokerErrorClass | None,
+        now_mono_us: int,
     ) -> None:
+        _prune_error_window(rec.broker_429_timestamps, now_mono_us)
+        _prune_error_window(rec.broker_5xx_timestamps, now_mono_us)
         if status_code == 200 and error_class is None:
             rec.consecutive_broker_errors = 0
             rec.last_broker_error_class = None
@@ -371,9 +387,9 @@ class HostMetricsAggregator:
         )
         rec.last_broker_error_class = resolved_cls
         if status_code == 429 or resolved_cls == "rate_limit_429":
-            rec.broker_status_429_5m += 1
+            rec.broker_429_timestamps.append(now_mono_us)
         elif status_code >= 500 or resolved_cls == "upstream_5xx":
-            rec.broker_status_5xx_5m += 1
+            rec.broker_5xx_timestamps.append(now_mono_us)
 
     def record_broker_result(
         self,
@@ -386,11 +402,14 @@ class HostMetricsAggregator:
         quota_5h_pct: float | None = None,
         quota_7d_pct: float | None = None,
     ) -> None:
+        now_mono_us = _clock_monotonic_us(self._clock)
         with self._lock:
             rec = self._lanes.get(lane_key)
             if rec is None:
                 return
-            self._apply_broker_status_locked(rec, status_code=status_code, error_class=error_class)
+            self._apply_broker_status_locked(
+                rec, status_code=status_code, error_class=error_class, now_mono_us=now_mono_us
+            )
             if ttft_ms is not None:
                 rec.ttft_p95_ms = ttft_ms
             if sse_bytes_per_s is not None:
@@ -411,6 +430,12 @@ class HostMetricsAggregator:
             if succeeded:
                 rec.failing_tool_counts.pop(key, None)
             else:
+                if (
+                    key not in rec.failing_tool_counts
+                    and len(rec.failing_tool_counts) >= _MAX_FAILING_TOOL_KEYS_PER_LANE
+                ):
+                    victim = min(rec.failing_tool_counts, key=rec.failing_tool_counts.__getitem__)
+                    rec.failing_tool_counts.pop(victim, None)
                 rec.failing_tool_counts[key] = rec.failing_tool_counts.get(key, 0) + 1
 
     def record_ping_pong_round(self, lane_key: str, *, count: int = 1) -> None:
@@ -531,6 +556,8 @@ class HostMetricsAggregator:
         boot_id = self._clock.boot_id()
         with self._lock:
             rec = self._lanes[lane_key]
+            _prune_error_window(rec.broker_429_timestamps, now_mono)
+            _prune_error_window(rec.broker_5xx_timestamps, now_mono)
             stall_s = max(0, (now_mono - rec.last_progress_monotonic_us) // 1_000_000)
             stage_s = max(0, (now_mono - rec.stage_started_monotonic_us) // 1_000_000)
             frame_age = (
@@ -554,8 +581,8 @@ class HostMetricsAggregator:
                 last_transport_frame_age_s=frame_age,
                 consecutive_broker_errors=rec.consecutive_broker_errors,
                 last_broker_error_class=rec.last_broker_error_class,
-                broker_status_429_5m=rec.broker_status_429_5m,
-                broker_status_5xx_5m=rec.broker_status_5xx_5m,
+                broker_status_429_5m=len(rec.broker_429_timestamps),
+                broker_status_5xx_5m=len(rec.broker_5xx_timestamps),
                 ttft_p95_ms=rec.ttft_p95_ms,
                 sse_bytes_per_s=rec.sse_bytes_per_s,
                 quota_5h_pct=rec.quota_5h_pct,
