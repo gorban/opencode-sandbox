@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -1616,3 +1617,123 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         factory.assert_not_called()
         owner.bind.assert_not_called()
         self.assertFalse(self.fixture.local.calls)
+
+
+def _interrupt_handler(_signum, _frame):
+    pass
+
+
+def _terminate_handler(_signum, _frame):
+    pass
+
+
+def _hangup_handler(_signum, _frame):
+    pass
+
+
+ADMISSION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+DISTINCT_HANDLERS = dict(zip(ADMISSION_SIGNALS, (_interrupt_handler, _terminate_handler, _hangup_handler)))
+
+
+class AdmissionSignalRestorationTests(unittest.TestCase):
+    """The entry puts every caller handler back, whatever its cleanup does."""
+
+    def setUp(self):
+        originals = {signum: signal.getsignal(signum) for signum in ADMISSION_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in originals.items()])
+        for signum, handler in DISTINCT_HANDLERS.items():
+            signal.signal(signum, handler)
+        self.terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+
+    def assert_caller_handlers(self):
+        for signum, handler in DISTINCT_HANDLERS.items():
+            self.assertIs(signal.getsignal(signum), handler, signal.Signals(signum).name)
+
+    def _channel(self, finish_error=None):
+        return SimpleNamespace(cancelled=threading.Event(), finish=Mock(side_effect=finish_error))
+
+    def test_failed_cleanup_after_success_restores_handlers_and_propagates(self):
+        for error in (RuntimeError("cleanup failed"), KeyboardInterrupt()):
+            with self.subTest(type(error).__name__):
+                channel = self._channel(error)
+                with (
+                    patch.object(admission, "_run_admission_session", return_value=0),
+                    self.assertRaises(type(error)) as raised,
+                ):
+                    admission.run_admission_session(channel, self.terminal)
+                self.assertIs(raised.exception, error)
+                channel.finish.assert_called_once_with()
+                self.assert_caller_handlers()
+
+    def test_failed_cleanup_wins_over_failed_admission_and_restores_handlers(self):
+        error = RuntimeError("cleanup failed")
+        channel = self._channel(error)
+        with (
+            patch.object(admission, "_run_admission_session", side_effect=ValueError("placement")),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        self.assertIs(raised.exception, error)
+        self.assert_caller_handlers()
+
+    def test_failed_admission_with_clean_cleanup_keeps_error_mapping(self):
+        channel = self._channel()
+        with patch.object(admission, "_run_admission_session", side_effect=ValueError("placement")):
+            self.assertEqual(admission.run_admission_session(channel, self.terminal), 1)
+        self.assertIn("could not verify its approved placement", self.terminal.errors.getvalue())
+        channel.finish.assert_called_once_with()
+        self.assert_caller_handlers()
+
+    def test_unstarted_owner_watcher_cleanup_restores_handlers(self):
+        def admit(channel, *_args, **_kwargs):
+            # The watcher thread cannot start, so the admission body fails and the real cleanup
+            # then fails to join a thread that never ran.
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                channel.watch_owner()
+
+        with (
+            make_channel() as (channel, _send, _receive),
+            patch.object(admission, "_run_admission_session", side_effect=admit),
+        ):
+            try:
+                with self.assertRaisesRegex(RuntimeError, "cannot join thread before it is started"):
+                    admission.run_admission_session(channel, self.terminal)
+                self.assert_caller_handlers()
+            finally:
+                channel._watcher = None  # Let the fixture's own cleanup finish.
+
+    def test_unrestorable_caller_handler_refuses_before_admission(self):
+        real_getsignal = signal.getsignal
+        channel = self._channel()
+        with (
+            patch.object(admission.signal, "getsignal",
+                         side_effect=lambda signum: None if signum == signal.SIGTERM else real_getsignal(signum)),
+            patch.object(admission, "_run_admission_session") as admit,
+            self.assertRaisesRegex(ValueError, "cannot restore an existing signal handler"),
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        admit.assert_not_called()
+        channel.finish.assert_not_called()
+        self.assert_caller_handlers()
+
+    def test_one_failed_restore_still_restores_the_others(self):
+        real_signal = signal.signal
+        restoring = []
+
+        def flaky_signal(signum, handler):
+            if handler is DISTINCT_HANDLERS.get(signum):
+                restoring.append(signum)
+                if signum == signal.SIGINT:
+                    raise TypeError("restore refused")
+            return real_signal(signum, handler)
+
+        channel = self._channel()
+        with (
+            patch.object(admission.signal, "signal", side_effect=flaky_signal),
+            patch.object(admission, "_run_admission_session", return_value=0),
+            self.assertRaisesRegex(TypeError, "restore refused"),
+        ):
+            admission.run_admission_session(channel, self.terminal)
+        self.assertEqual(restoring, list(ADMISSION_SIGNALS))
+        for signum in ADMISSION_SIGNALS[1:]:
+            self.assertIs(signal.getsignal(signum), DISTINCT_HANDLERS[signum])

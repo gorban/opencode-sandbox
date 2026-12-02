@@ -438,8 +438,7 @@ def run_admission_session(
     def cancel(_signal, _frame):
         channel.cancelled.set()
 
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    original_signals = [signal.signal(signum, cancel) for signum in signals]
+    replaced = _install_signal_handlers((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), cancel)
     try:
         return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
     except (ValueError, OSError):
@@ -448,9 +447,39 @@ def run_admission_session(
     except Exception as error:
         return broker._report_session_error(terminal, error)
     finally:
-        channel.finish()
-        for signum, handler in zip(signals, original_signals):
+        # A failed cleanup still ends the call with its own error, but must not leave the process
+        # with handlers that only set an event nobody reads any more.
+        try:
+            channel.finish()
+        finally:
+            _restore_signal_handlers(replaced)
+
+
+def _install_signal_handlers(signals, handler):
+    """Install one handler for each signal and return what to restore, or install none."""
+    replaced = []
+    try:
+        for signum in signals:
+            if signal.getsignal(signum) is None:
+                # Python cannot put back a handler that was not installed from Python.
+                raise ValueError("Managed launch cannot restore an existing signal handler")
+            replaced.append((signum, signal.signal(signum, handler)))
+    except BaseException:
+        _restore_signal_handlers(replaced)
+        raise
+    return replaced
+
+
+def _restore_signal_handlers(replaced):
+    """Restore every replaced handler in order, then report the first restore that failed."""
+    failure = None
+    for signum, handler in replaced:
+        try:
             signal.signal(signum, handler)
+        except (OSError, TypeError, ValueError) as error:
+            failure = failure or error
+    if failure is not None:
+        raise failure
 
 
 def _plan_admitted_launch(intent, channel, terminal, deadline, prepare_route):
