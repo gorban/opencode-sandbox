@@ -411,12 +411,14 @@ Wave 3 (live nudging, calibration and replay; Gate 1 design in [WAVE3A_GATE1_WAL
     - *Cons:* Higher token/quota burn on scheduled unalerted audits, forcing sparser audit intervals
       and slower `FN` detection.
     - *Effort:* ~0 days extra.
-- [x] **Decided by the operator on 2026-12-01: Option A** (scheduled unalerted audit sampling strategy, Trap T11; detailed in [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)).
-  - **Option A (Chosen):** Periodic active-lane audit (`scheduled_audit_interval_s = 900`,
-    uniform across active lanes with dynamic interval widening under `fleet_audit_checks_per_hour`
-    and actual inclusion-rate, cap-drop, and abstention accounting) plus optional tagged
-    `near_threshold` audits (capped at `<= 25%` of audit budget and kept in a separate
-    `audit_stratum` so they do not mix with the uniform-stratum miss-rate metric).
+- [x] **Decided by the operator on 2026-12-02: Option A (Choice 4: uniform active-lane audits every 900 s by default, plus a separate `near_threshold` stratum capped at 25% of the audit budget; detailed in [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)).** Operator's words: *"Yes on Choice 4, but it should be a configurable, same with the distance for 'near_threshold' should be configurable, defaults are fine for now."*
+  - [ ] Implementation requirement: make `scheduled_audit_interval_s` (default `900`) and the `near_threshold` alert-threshold distance configurable in the workflow/supervision config with validated ranges.
+  - **Option A (Chosen):** Periodic active-lane audit (`scheduled_audit_interval_s` configurable,
+    default `900`, uniform across active lanes with dynamic interval widening under
+    `fleet_audit_checks_per_hour` and actual inclusion-rate, cap-drop, and abstention accounting)
+    plus tagged `near_threshold` audits (configurable alert-threshold distance, capped at `<= 25%`
+    of audit budget and kept in a separate `audit_stratum` so they do not mix with the
+    uniform-stratum miss-rate metric).
     - *Pros:* Clean uniform-stratum reference-verdict miss-rate estimate AND faster discovery of
       borderline FNs.
     - *Cons:* Slightly more SQLite schema fields (`audit_stratum`, inclusion-rate columns).
