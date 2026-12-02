@@ -659,7 +659,7 @@ const SIGNATURE = /^function validate\d+\(data, \{instancePath= 0 , parentData, 
  * shorthand `key`, a key being a name or a number (a string key is a number once its literal is stripped); so a computed `[` key, a `*`, a key followed by `(` (a
  * method), a getter, a setter and an async or generator method are refused. A `:` is a ternary's (after a `?`) or an object entry's; any other is a label or a `case`.
  */
-const STRUCT_TOKEN = new RegExp(`${SIGNATURE.source}|[A-Za-z_$][\\w$]*|\\d[\\w.]*|\\?\\?=?|\\|\\||&&|\\?\\.|=>|\\.\\.\\.|\\S`, 'gm');
+const STRUCT_TOKEN = new RegExp(String.raw`${SIGNATURE.source}|[A-Za-z_$][\w$]*|\d[\w.]*|\?\?=?|\|\||&&|\?\.|=>|\.\.\.|\S`, 'gm');
 const OBJECT_PREV = new Set(['=', '[', ',', ':', '||']);
 const NAME_TOKEN = /^[A-Za-z_$][\w$]*$/;
 
