@@ -534,10 +534,11 @@ class ClaudeProofEdgeTests(unittest.TestCase):
                                     is_alive=lambda: False)
         with self.assertRaisesRegex(Failure, "could not start"):
             self.stage(unstarted)
-        broken = SimpleNamespace(start=lambda: None, ident=1, is_alive=lambda: False,
-                                 join=lambda timeout: (_ for _ in ()).throw(RuntimeError("join failed")))
-        with self.assertRaises(RetirementUnverified):
-            self.stage(broken)
+        for error in (RuntimeError("join failed"), ValueError("join failed")):
+            broken = SimpleNamespace(start=lambda: None, ident=1, is_alive=lambda: False,
+                                     join=lambda timeout, error=error: (_ for _ in ()).throw(error))
+            with self.subTest(error=type(error).__name__), self.assertRaises(RetirementUnverified):
+                self.stage(broken)
 
     def test_discovery_exchanges_three_controls_then_waits_for_the_native_exit(self):
         broker = Broker(self.root, _LIFE, {}, {})
@@ -605,6 +606,47 @@ class ClaudeProofEdgeTests(unittest.TestCase):
     def test_a_complete_proof_returns_the_reply_and_removes_its_scratch(self):
         self.assertEqual(self.proof(stages=self.turn_result), claude_protocol.REPLY)
         self.assertFalse((self.root / "scratch").exists())
+
+    def test_an_interrupt_while_retiring_keeps_and_names_the_scratch(self):
+        # An interrupt can land in run_stage's join or child check, or in broker.retire(), and cut
+        # retirement short. A native child may still be running in the scratch, so it stays.
+        for case in ("stage", "retire"):
+            with self.subTest(case=case):
+                shutil.rmtree(self.root / "scratch", ignore_errors=True)
+                stages = KeyboardInterrupt() if case == "stage" else self.turn_result
+                retire = KeyboardInterrupt() if case == "retire" else None
+                with patch.object(Broker, "retire", side_effect=retire), \
+                        patch.object(sys, "stderr", io.StringIO()) as stderr, self.assertRaises(KeyboardInterrupt):
+                    self.proof(stages=stages)
+                self.assertTrue((self.root / "scratch").is_dir())
+                self.assertIn(f"scratch kept after an interrupt: {self.root / 'scratch'}", stderr.getvalue())
+
+    def test_a_failed_notice_does_not_replace_the_interrupt(self):
+        class GoneTerminal:
+            def write(self, text):
+                raise BrokenPipeError("terminal gone")
+
+            def flush(self):
+                raise BrokenPipeError("terminal gone")
+
+        with patch.object(sys, "stderr", GoneTerminal()), self.assertRaises(KeyboardInterrupt):
+            self.proof(stages=KeyboardInterrupt())
+        self.assertTrue((self.root / "scratch").is_dir())
+
+    def test_an_interrupt_outside_the_retirement_window_still_cleans_up(self):
+        for target in ("fixture_instances", "verify_result"):
+            with self.subTest(target=target):
+                shutil.rmtree(self.root / "scratch", ignore_errors=True)
+                with patch.object(claude, target, side_effect=KeyboardInterrupt()), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.proof(stages=self.turn_result)
+                self.assertFalse((self.root / "scratch").exists())
+
+    def test_any_ordinary_failure_of_a_retirement_step_is_unverified(self):
+        with patch.object(Broker, "retire", side_effect=ValueError("bounded wait expired")), \
+                self.assertRaisesRegex(Failure, "retirement could not be verified"):
+            self.proof(stages=self.turn_result)
+        self.assertTrue((self.root / "scratch").is_dir())
 
     def test_proof_failures_are_reported_without_leaking_scratch(self):
         with self.assertRaisesRegex(Failure, "could not bind the approved route"):
