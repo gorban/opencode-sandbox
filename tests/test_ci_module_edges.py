@@ -10,6 +10,8 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,6 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
 import core_coverage  # noqa: E402
 import coverage_check  # noqa: E402
+import sonar_checkout as checkout  # noqa: E402
+import sonar_cloud as cloud  # noqa: E402
+import sonar_http as http  # noqa: E402
 import sonar_exec  # noqa: E402
 import sonar_sandbox as sandbox  # noqa: E402
 import sonar_state as state  # noqa: E402
@@ -260,6 +265,184 @@ class MeasurementScriptEdgeTests(unittest.TestCase):
             self.addCleanup(os.close, fd)
             with self.assertRaisesRegex(ValueError, 'not a regular file'):
                 core_coverage.read_bounded('pipe.py', 'pkg/pipe.py', 100, fd)
+
+
+
+MAIN = checkout.Revision('a' * 40, 'a' * 40)
+PR = checkout.Revision('b' * 40, 'a' * 40, 7, 'fix/x', 'fork/opencode-sandbox')
+NOW = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _sonar(table):
+    def call(endpoint, **params):
+        answer = table[endpoint]
+        return answer(params) if callable(answer) else answer
+    return call
+
+
+class CloudEdgeTests(unittest.TestCase):
+    def test_download_refuses_failures_and_the_wrappers_parse_json(self):
+        with patch.object(cloud, 'capture', return_value=(2, b'', b'')), \
+                self.assertRaisesRegex(PublishError, 'request failed or exceeded'):
+            cloud.download('https://sonarcloud.io/api/x', 10)
+        with patch.object(cloud, 'download', return_value=b'{"a": 1}') as download:
+            self.assertEqual(cloud.github('pulls/1'), {'a': 1})
+            self.assertEqual(cloud.sonar('ce/task', id='t'), {'a': 1})
+        self.assertIn('api.github.com/repos/', download.call_args_list[0].args[0])
+        self.assertTrue(download.call_args_list[1].args[0].endswith('/api/ce/task?id=t'))
+        with self.assertRaisesRegex(PublishError, 'lacks a time zone'):
+            cloud.stamp('2026-12-02T12:00:00')
+
+    def policy(self, **changes):
+        table = {
+            'navigation/component': {'qualityGate': {'key': 'g'}, 'autoscanEnabled': False},
+            'qualitygates/show': {'id': 'g', 'conditions': [
+                {'metric': 'new_coverage', 'op': 'LT', 'error': '100'},
+                {'metric': 'new_violations', 'op': 'GT', 'error': '0'}]},
+            'settings/values': {'settings': [{'key': 'sonar.leak.period', 'value': 'previous_version'}]},
+        }
+        table.update(changes)
+        with patch.object(cloud, 'sonar', _sonar(table)):
+            return cloud.mode_policy()
+
+    def test_the_gate_policy_must_be_the_reviewed_one(self):
+        automatic, policy = self.policy()
+        self.assertFalse(automatic)
+        self.assertEqual(policy['gate'], 'g')
+        with self.assertRaisesRegex(PublishError, 'reviewed coverage and issue policies'):
+            self.policy(**{'qualitygates/show': {'id': 'g', 'conditions': []}})
+        with self.assertRaisesRegex(PublishError, 'new-code definition'):
+            self.policy(**{'settings/values': {'settings': []}})
+
+    def test_latest_main_and_task_snapshots(self):
+        with patch.object(cloud, 'sonar', _sonar({'project_analyses/search': {'analyses': []}})):
+            self.assertIsNone(cloud.latest_main(allow_none=True))
+            with self.assertRaisesRegex(PublishError, 'no published main analysis'):
+                cloud.latest_main()
+        found = {'analyses': [{'key': 'k' * 12, 'revision': 'a' * 40, 'date': NOW.isoformat()}]}
+        with patch.object(cloud, 'sonar', _sonar({'project_analyses/search': found})):
+            self.assertEqual(cloud.latest_main(), ('k' * 12, 'a' * 40, NOW))
+        with patch.object(cloud, 'sonar', _sonar({'ce/component': {'queue': []}})):
+            self.assertIsNone(cloud.task_snapshot(MAIN, 'task', NOW))
+
+    def test_analysis_identity_matches_the_revision_and_timing(self):
+        with patch.object(cloud, 'latest_main', return_value=('an', 'a' * 40, NOW)):
+            self.assertEqual(cloud.analysis_identity(MAIN, 'an', NOW, NOW), ('a' * 40, NOW))
+            with self.assertRaisesRegex(PublishError, 'superseded'):
+                cloud.analysis_identity(MAIN, 'other', NOW, NOW)
+            with self.assertRaisesRegex(PublishError, 'revision or timing'):
+                cloud.analysis_identity(MAIN, 'an', NOW + timedelta(minutes=5), NOW + timedelta(minutes=5))
+        item = {'key': '7', 'branch': 'fix/x', 'target': 'main', 'commit': {'sha': 'b' * 40},
+                'analysisDate': NOW.isoformat()}
+        with patch.object(cloud, 'sonar', _sonar({'project_pull_requests/list': {'pullRequests': [item]}})):
+            self.assertEqual(cloud.analysis_identity(PR, 'an', NOW, NOW), ('b' * 40, NOW))
+        stale = {**item, 'commit': {'sha': 'c' * 40}}
+        with patch.object(cloud, 'sonar', _sonar({'project_pull_requests/list': {'pullRequests': [stale]}})), \
+                self.assertRaisesRegex(PublishError, 'does not identify the approved revision'):
+            cloud.pr_identity(PR)
+
+    def test_new_lines_to_cover_reads_either_period_shape(self):
+        def measure(entry):
+            return _sonar({'measures/component': {'component': {'measures': [entry]}}})
+
+        with patch.object(cloud, 'sonar', measure({'metric': 'new_lines_to_cover', 'periods': [{'value': '4'}]})):
+            self.assertEqual(cloud.new_lines_to_cover(PR), 4)
+        with patch.object(cloud, 'sonar', measure({'metric': 'new_lines_to_cover', 'period': {'value': 'x'}})), \
+                self.assertRaisesRegex(PublishError, 'invalid count'):
+            cloud.new_lines_to_cover(PR)
+        with patch.object(cloud, 'sonar', _sonar({'qualitygates/project_status': {'projectStatus': {
+                'status': 'ERROR'}}})), self.assertRaisesRegex(PublishError, 'does not match the scanner'):
+            cloud.gate_for(MAIN, 'an', 'OK')
+
+    def test_confirm_checks_the_receipt_and_the_identity_twice(self):
+        for output in ([], ['MAYBE', 'AaH_hkQkkJctEnst8Jf9'], ['OK', 'bad id!']):
+            with self.subTest(output=output), self.assertRaisesRegex(PublishError, 'valid task receipt'):
+                cloud.confirm(MAIN, output, NOW, {}, set(), None)
+        output = ['OK', 'AaH_hkQkkJctEnst8Jf9']
+        with patch.object(cloud, 'task_snapshot', return_value=None), \
+                self.assertRaisesRegex(PublishError, 'did not expose the completed'):
+            cloud.confirm(MAIN, output, NOW, {}, set(), None)
+        gate = {'conditions': [{'metricKey': 'new_coverage', 'actualValue': '100.0'}]}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cloud, 'task_snapshot', return_value=('an', NOW)))
+            identity = stack.enter_context(patch.object(cloud, 'analysis_identity',
+                                                        return_value=('a' * 40, NOW)))
+            stack.enter_context(patch.object(cloud, 'gate_for', return_value=gate))
+            stack.enter_context(patch.object(cloud, 'verify_metrics', return_value={'f.py': {}}))
+            result = cloud.confirm(MAIN, output, NOW, {}, set(), None)
+            self.assertEqual((result['gate'], result['new_coverage'], result['check']), ('OK', '100.0', None))
+            identity.side_effect = [('a' * 40, NOW), ('a' * 40, NOW + timedelta(seconds=1))]
+            with self.assertRaisesRegex(PublishError, 'identity changed during verification'):
+                cloud.confirm(MAIN, output, NOW, {}, set(), None)
+
+
+class _Response:
+    def __init__(self, status, body=b''):
+        self.status, self.body = status, body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, size):
+        return self.body[:size]
+
+
+class _Connection:
+    response = _Response(200, b'{}')
+
+    def __init__(self, host, timeout):
+        self.host = host
+
+    def request(self, method, target, headers):
+        self.headers = headers
+
+    def getresponse(self):
+        return self.response
+
+    def close(self):
+        pass
+
+
+class HttpEdgeTests(unittest.TestCase):
+    def test_hosts_and_modes(self):
+        self.assertEqual(http.api_host('api.github.com'), 'api.github.com')
+        parsed = http.urlsplit('https://api.github.com/repos/x')
+        host, headers = http.origin('https://api.github.com/repos/x', parsed, 'github', 'tok')
+        self.assertEqual((host, headers['Authorization']), ('api.github.com', 'Bearer tok'))
+        with self.assertRaisesRegex(ValueError, 'Unexpected publisher request mode'):
+            http.origin('https://api.github.com/x', parsed, 'ftp', None)
+
+    def test_only_a_200_within_the_limit_is_returned(self):
+        for response, message in ((_Response(204), 'Unexpected publisher API status'),
+                                  (_Response(200, b'x' * 11), 'exceeded the byte limit')):
+            with self.subTest(message=message), patch.object(_Connection, 'response', response), \
+                    patch.object(http, 'HTTPSConnection', _Connection), self.assertRaisesRegex(ValueError, message):
+                http.request('https://sonarcloud.io/api/x', 10)
+
+    def run_script(self, *argv, response=_Response(200, b'body'), stdin=''):
+        out, err = io.BytesIO(), io.StringIO()
+        with patch('http.client.HTTPSConnection', _Connection), \
+                patch.object(_Connection, 'response', response), \
+                patch.object(sys, 'argv', [http.__file__, *argv]), \
+                patch.object(sys, 'stdin', io.StringIO(stdin)), \
+                patch.object(sys, 'stdout', SimpleNamespace(buffer=out)), patch.object(sys, 'stderr', err):
+            try:
+                runpy.run_path(http.__file__, run_name='__main__')
+                code = 0
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_child_script_reports_status_codes_and_failures(self):
+        self.assertEqual(self.run_script('https://sonarcloud.io/api/x', '100', 'api'), (0, b'body', ''))
+        self.assertEqual(self.run_script('https://api.github.com/x', '100', 'github', stdin='tok\n'),
+                         (0, b'body', ''))
+        self.assertEqual(self.run_script('https://sonarcloud.io/api/x', '100', 'api', response=_Response(404)),
+                         (1, b'', '404\n'))
+        self.assertEqual(self.run_script('http://sonarcloud.io/api/x', '100', 'api'), (2, b'', ''))
 
 
 if __name__ == '__main__':
