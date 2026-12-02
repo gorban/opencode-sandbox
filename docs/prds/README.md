@@ -64,19 +64,22 @@ reservation explicitly in this index.
     wiring `WorkflowLeasePort` and `WorkflowResumeBatchCard` to `oc_controller.Controller`
     (`oc-sandbox` and `oc-bridge.py` remain untouched; Gate 1 design in
     [WAVE1D_GATE1_WALKTHROUGH.md](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md), implementation in
-    PR `#242`).
+    PR `#242`, currently open / pending merge on `main`).
   - [*] **Wave 2A (observe-only fleet supervisor backend in `oc_workflow/`):** host-authoritative
     metrics aggregator & `metrics_rollups` SQLite ring buffer, `mode = "supervision"` compiler with
     explicit role-named coupled `(route_id, reasoning_effort)` route pools and canonical
     `[supervision.excerpt_disclosure]`, closed `"decisions-typed"` & `"blind-check-typed"` policy
     builders/parsers + offline `decisions:local-rules-v1` + final-payload `OverlapCanaryScanner`,
     leading+single-trailing coalesced throttler with non-starvable/capped audit fairness +
-    sleep/wake & correlated-fault coalescers, `ObserveOnlySupervisor` runtime with anti-spoofing
-    freshness guard & paired `supervision_calibration_log`, and `builtin/firstmate-supervisor.toml`
+    sleep/wake & keyed correlated-fault coalescers, `ObserveOnlySupervisor` runtime + `restart.py`
+    supervision reconciliation with anti-spoofing freshness guard & paired
+    `supervision_calibration_log`, and `builtin/firstmate-supervisor.toml`
     ([prd_n2](prd_n2.md#concrete-checkboxes-and-open-decisions), Gate 1 design in
     [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)) — **PRD N workflows &
-    supervision**. Strictly inside `oc_workflow/`, `tests/`, `tools/ci/run.py`, and `docs/prds/`
-    (`oc-sandbox`, `oc-bridge.py`, `oc_controller.py`, and provider packages remain untouched).
+    supervision**. Builds on `main` after PR `#242` merges; strictly inside `oc_workflow/`,
+    `tests/`, `tools/ci/run.py`, and `docs/prds/` (`oc-sandbox`, `oc-bridge.py`,
+    `oc_controller.py`, and provider packages remain untouched; `oc_controller.py` supervision
+    covered-body v2 wiring is deferred to Wave 2B).
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.
