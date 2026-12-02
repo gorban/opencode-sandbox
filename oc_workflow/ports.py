@@ -31,6 +31,7 @@ from oc_workflow.errors import (
 
 SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
 SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
+SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
 MAX_ACTIVE_WORKFLOW_RUNS = 16
 MAX_BATCH_CARD_ACTIVE_RUNS = 16
 MAX_STEPS_PER_RUN = 64
@@ -97,8 +98,9 @@ WAVE1_STATECHART_EFFECTS = frozenset(
     }
 )
 WAVE1_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+WAVE2_STATECHART_ALLOWED_EFFECTS = WAVE1_ALLOWED_EFFECTS | frozenset({"spawn_scout_lane"})
 ALL_ALLOWED_EFFECTS = (
-    WAVE1_STATECHART_EFFECTS
+    WAVE2_STATECHART_ALLOWED_EFFECTS
     | OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
     | SUPERVISION_METERED_EFFECTS
 )
@@ -155,6 +157,9 @@ class OperatorDisplayConfirmation:
     route_pools_digest: str | None = None
     supervision_policy_digest: str | None = None
     display_summary_sha256: str | None = None
+    stage_contracts_digest: str | None = None
+    worker_target: str | None = None
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +229,9 @@ class WorkflowRunLeaseRequest:
     auto_resume_metered_observe_only: bool = False
     is_metered: bool = False
     display_summary: str = ""
+    stage_contracts_digest: str | None = None
+    worker_target: str = "workstation"
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] = "worker_derived"
 
 
 @dataclass(frozen=True, slots=True)

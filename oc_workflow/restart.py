@@ -460,11 +460,15 @@ def _verify_run_snapshot_in_tx(
     ):
         return None
     plan_json = str(snap["plan_json"])
-    verifier = (
-        verify_supervision_snapshot_integrity
-        if str(run["semantics_version"]) == SEMANTICS_VERSION_WAVE2_SUPERVISION
-        else verify_snapshot_integrity
-    )
+    sem = str(run["semantics_version"])
+    if sem == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+        verifier = verify_supervision_snapshot_integrity
+    elif sem == "wave2-statechart-v1":
+        from oc_workflow.statechart_v2 import verify_wave2_statechart_snapshot_integrity
+
+        verifier = verify_wave2_statechart_snapshot_integrity
+    else:
+        verifier = verify_snapshot_integrity
     if not verifier(
         plan_json,
         expected_plan_digest=plan_digest,
@@ -848,6 +852,7 @@ def _fail_incomplete_staging_run_in_tx(
         now_us=now_us,
     )
     conn.execute(_SQL_DELETE_LANE_LEASES, (run_id,))
+    conn.execute("DELETE FROM workflow_worker_reservations WHERE run_id = ?", (run_id,))
     conn.execute("DELETE FROM workflow_observer_subscriptions WHERE run_id = ?", (run_id,))
     conn.execute(
         """
@@ -2503,7 +2508,8 @@ class WorkflowRestartController:
             return ()
         body = (
             plan_doc["plan_body"]
-            if str(run.get("semantics_version", "")) == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            if str(run.get("semantics_version", ""))
+            in (SEMANTICS_VERSION_WAVE2_SUPERVISION, "wave2-statechart-v1")
             and isinstance(plan_doc.get("plan_body"), Mapping)
             else plan_doc
         )

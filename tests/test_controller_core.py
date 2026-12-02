@@ -1660,6 +1660,385 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                         JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=cand, ttl_ms=100
                     )
 
+    def _make_wave2_statechart_run_lease_body(
+        self,
+        *,
+        run_id: str = "sc2_run_1",
+        autonomy: str = "nudge_bounded",
+        route_kind: str = "synthetic",
+        worker_target: str = "workstation",
+        task_inputs_provenance: str = "operator_input",
+        target_selector: str = "launched_targets",
+        bound_targets: list[str] | None = None,
+        allow_remote_workers: bool = False,
+        effects: list[str] | None = None,
+        description: str = "Wave 2C delivery pipeline",
+    ) -> dict[str, object]:
+        eff = (
+            sorted(effects)
+            if effects is not None
+            else (
+                ["post_advisory_inbox", "read_metrics", "update_health_projection"]
+                if autonomy == "observe_only"
+                else [
+                    "acquire_lane_lease",
+                    "post_human_gate",
+                    "read_metrics",
+                    "run_safe_verify",
+                    "spawn_lane",
+                    "spawn_scout_lane",
+                    "terminal_complete",
+                    "update_health_projection",
+                ]
+            )
+        )
+        bt = list(bound_targets) if bound_targets is not None else []
+        route_pools_digest = "c" * 64
+        stage_contracts_digest = "d" * 64
+        allow_rem_str = "true" if allow_remote_workers else "false"
+        summary = "\n".join(
+            [
+                (
+                    f"workflow=builtin/prd-delivery-pipeline-v2 mode=statechart "
+                    f"autonomy={autonomy} route_kind={route_kind} worker={worker_target} "
+                    f"task_inputs={task_inputs_provenance}"
+                ),
+                f"digests: route_pools={route_pools_digest} stage_contracts={stage_contracts_digest}",
+                "caps: max_turns=32 max_review_rounds=3 max_spawns=8 parallel_max_branches=2 max_subagent_spawns=1",
+                f"scope: selector={target_selector} allow_remote_workers={allow_rem_str} bound_count={len(bt)} lease_ttl_s=3600",
+                "spend: worst_case_microusd=0 max_decisions_microusd=0 max_blind_check_microusd=0",
+                "route_pools: policy=host_auto_fallback slots=[scout(synthetic:scout-v2@low)]",
+                "worker_derived_prompt_bindings: [scout.task_brief<-run_inputs.task_brief_md]",
+                f"authored_description_json={json.dumps(description, ensure_ascii=True)}",
+            ]
+        )
+        summary_sha = sha256(summary.encode("utf-8")).hexdigest()
+        return {
+            "allowed_orchestrator_signals": [],
+            "autonomy": autonomy,
+            "blind_check_caps": {"max_spend_microusd": 0},
+            "decisions_caps": {"max_spend_microusd": 0},
+            "display_summary": summary,
+            "display_summary_sha256": summary_sha,
+            "expires_at_ms": 1_750_003_600_000,
+            "inputs": {
+                "base_commit_sha": "1" * 40,
+                "instance_name": "default",
+                "repo_id": "demo-repo",
+                "task_brief_md": "Ship Wave 2C",
+                "task_title": "Wave 2C",
+            },
+            "is_resume_batch": False,
+            "lane_caps": {"max_review_rounds": 3, "max_spawns": 8, "max_turns": 32},
+            "nudge_caps": {"max_total": 0},
+            "owner_role": "operator",
+            "reachable_effects": eff,
+            "requested_by": "op-1",
+            "resume_from_run_id": None,
+            "route_kind": route_kind,
+            "route_pools_digest": route_pools_digest,
+            "run_id": run_id,
+            "semantics_version": "wave2-statechart-v1",
+            "spec_digest": "a" * 64,
+            "stage_contracts_digest": stage_contracts_digest,
+            "target_scope": {
+                "allow_remote_workers": allow_remote_workers,
+                "bound_targets": bt,
+                "target_selector": target_selector,
+            },
+            "task_inputs_provenance": task_inputs_provenance,
+            "worker_target": worker_target,
+            "workflow_id": "builtin/prd-delivery-pipeline-v2",
+            "workflow_plan_digest": "b" * 64,
+        }
+
+    def test_wave2c_allowlist_matches_oc_workflow_and_wave1_rejects_scout(self):
+        from oc_workflow.ports import (
+            OBSERVE_ONLY_ALLOWED_EFFECTS,
+            WAVE2_STATECHART_ALLOWED_EFFECTS,
+        )
+
+        self.assertEqual(
+            oc_controller._WAVE2_STATECHART_ALLOWED_EFFECTS,
+            WAVE2_STATECHART_ALLOWED_EFFECTS,
+        )
+        self.assertEqual(
+            oc_controller._WAVE2_STATECHART_OBSERVE_ONLY_EFFECTS,
+            OBSERVE_ONLY_ALLOWED_EFFECTS,
+        )
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_run = self._make_run_lease_body()
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(
+                JOB,
+                APPLY,
+                kind=TYPED_KIND_RUN_LEASE,
+                body={**base_run, "reachable_effects": ["spawn_scout_lane"]},
+                ttl_ms=100,
+            )
+
+    def test_wave2c_statechart_run_lease_valid_variants_and_rejections(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        valid_bodies = [
+            self._make_wave2_statechart_run_lease_body(run_id="sc2_v1"),
+            self._make_wave2_statechart_run_lease_body(
+                run_id="sc2_v2",
+                autonomy="observe_only",
+                task_inputs_provenance="worker_derived",
+                target_selector="bound_targets",
+                bound_targets=["lane-a", "lane-b"],
+            ),
+            self._make_wave2_statechart_run_lease_body(
+                run_id="sc2_v3",
+                worker_target="gpu-box-1",
+                allow_remote_workers=True,
+                target_selector="bound_targets",
+                bound_targets=["gpu-box-1 / lane-a"],
+            ),
+        ]
+        for body in valid_bodies:
+            st = core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=body, ttl_ms=100)
+            self.assertEqual(st.state, State.PENDING)
+
+        base = self._make_wave2_statechart_run_lease_body(run_id="sc2_base")
+        lines = str(base["display_summary"]).split("\n")
+
+        def _with_summary(new_lines: list[str]) -> dict[str, object]:
+            text = "\n".join(new_lines)
+            return {
+                **base,
+                "display_summary": text,
+                "display_summary_sha256": sha256(text.encode("utf-8")).hexdigest(),
+            }
+
+        bad_bodies: list[dict[str, object]] = [
+            {k: v for k, v in base.items() if k != "worker_target"},
+            {**base, "extra_key": 1},
+            {**base, "is_resume_batch": True},
+            {**base, "worker_target": "local"},
+            {**base, "worker_target": "gpu-box-1"},  # allow_remote_workers is False
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["bad@target"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["gpu-box-1 / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base,
+                "worker_target": "gpu-box-1",
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["gpu-box-2 / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["lane-b", "lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["lane-a"],
+                    "target_selector": "launched_targets",
+                },
+            },
+            {**base, "allowed_orchestrator_signals": ["z", "a"]},
+            {**base, "reachable_effects": ["z", "a"]},
+            {**base, "reachable_effects": ["call_decisions_model"]},
+            {
+                **self._make_wave2_statechart_run_lease_body(
+                    run_id="sc2_obs_bad",
+                    autonomy="observe_only",
+                    effects=["read_metrics", "spawn_scout_lane"],
+                )
+            },
+            {**base, "task_inputs_provenance": "host_verified"},
+            {**base, "display_summary_sha256": "0" * 64},
+            _with_summary(lines[:7]),  # wrong line count
+            _with_summary(["workflow=wrong", *lines[1:]]),  # wrong header
+            _with_summary([lines[0], "digests: wrong", *lines[2:]]),  # wrong digests
+            _with_summary(
+                [
+                    *lines[:2],
+                    "caps: max_turns=99 max_review_rounds=3 max_spawns=8 parallel_max_branches=2 max_subagent_spawns=1",
+                    *lines[3:],
+                ]
+            ),
+            _with_summary(
+                [
+                    *lines[:5],
+                    "route_pools: policy=orchestrator_pick_from_pool slots=[scout(synthetic:scout-v2@low)]",
+                    *lines[6:],
+                ]
+            ),
+            _with_summary([*lines[:7], "authored_description_json={bad-json"]),
+            _with_summary([*lines[:7], "authored_description_json=123"]),
+            # S-P2-5: Cyrillic homoglyph rejected in slots, bindings, and authored description
+            _with_summary([*lines[:5], "route_pools: policy=host_auto_fallback slots=[scout(\u0430:v2@low)]", *lines[6:]]),
+            _with_summary([*lines[:6], "worker_derived_prompt_bindings: [scout.task_brief<-run_inputs.t\u0430sk_brief_md]", lines[7]]),
+            _with_summary([*lines[:7], 'authored_description_json="Cyrillic \u0430"']),
+            # S-P3-4: 5000-digit int (must raise InvalidRequest, not ValueError), leading zeros,
+            # parallel_max_branches=1, prose in slots, worst_case < dec+blind, and lease_ttl_s drift
+            _with_summary([
+                *lines[:2],
+                f"caps: max_turns={'9' * 5000} max_review_rounds=3 max_spawns=8 parallel_max_branches=2 max_subagent_spawns=1",
+                *lines[3:],
+            ]),
+            _with_summary([
+                *lines[:2],
+                "caps: max_turns=0032 max_review_rounds=3 max_spawns=8 parallel_max_branches=2 max_subagent_spawns=1",
+                *lines[3:],
+            ]),
+            _with_summary([
+                *lines[:2],
+                "caps: max_turns=32 max_review_rounds=3 max_spawns=8 parallel_max_branches=1 max_subagent_spawns=1",
+                *lines[3:],
+            ]),
+            _with_summary([
+                *lines[:5],
+                "route_pools: policy=host_auto_fallback slots=[NONE - this run cannot spend. Approved]",
+                *lines[6:],
+            ]),
+            _with_summary([
+                *lines[:6],
+                "worker_derived_prompt_bindings: [not a valid binding!]",
+                lines[7],
+            ]),
+            {
+                **_with_summary([
+                    *lines[:4],
+                    "spend: worst_case_microusd=50 max_decisions_microusd=100 max_blind_check_microusd=10",
+                    *lines[5:],
+                ]),
+                "decisions_caps": {"max_spend_microusd": 100},
+                "blind_check_caps": {"max_spend_microusd": 10},
+            },
+            _with_summary([
+                *lines[:3],
+                "scope: selector=launched_targets allow_remote_workers=false bound_count=0 lease_ttl_s=1",
+                *lines[4:],
+            ]),
+            # S-P3-5: workstation is reserved as a remote worker name
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["workstation / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **base,
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["workstation / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+        ]
+        for idx, body in enumerate(bad_bodies):
+            with self.subTest(case=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=body, ttl_ms=100
+                    )
+
+    def test_wave2c_statechart_resume_entry_dispatch_and_rejections(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_res = self._make_resume_batch_body()
+        sc_entry = {
+            **self._make_supervision_resume_entry(run_id="sc2_resume_1", route_kind="synthetic"),
+            "autonomy": "nudge_bounded",
+            "reachable_effects": ["acquire_lane_lease", "read_metrics", "spawn_scout_lane"],
+            "semantics_version": "wave2-statechart-v1",
+            "workflow_id": "builtin/prd-delivery-pipeline-v2",
+        }
+        sc_obs_entry = {
+            **sc_entry,
+            "autonomy": "observe_only",
+            "reachable_effects": ["post_advisory_inbox", "read_metrics"],
+            "run_id": "sc2_resume_obs",
+            "target_scope": {
+                "allow_remote_workers": True,
+                "bound_targets": ["gpu-box-1 / lane-a"],
+                "target_selector": "bound_targets",
+            },
+        }
+        st = core.propose_typed(
+            JOB,
+            APPLY,
+            kind=TYPED_KIND_RESUME_BATCH,
+            body={**base_res, "card_id": "card_sc2_ok", "eligible_entries": [sc_entry, sc_obs_entry]},
+            ttl_ms=100,
+        )
+        self.assertEqual(st.state, State.PENDING)
+
+        bad_entries = [
+            {**sc_entry, "semantics_version": "wave9-unknown-v1"},
+            {**sc_entry, "reachable_effects": ["call_decisions_model"]},
+            {
+                **sc_entry,
+                "autonomy": "observe_only",
+                "reachable_effects": ["read_metrics", "spawn_scout_lane"],
+            },
+            {
+                **sc_entry,
+                "target_scope": {
+                    "allow_remote_workers": False,
+                    "bound_targets": ["gpu-box-1 / lane-a"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {**sc_entry, "remaining_limits_json": "[]"},
+            {**sc_entry, "remaining_limits_json": '{"x":"\ud800"}'},
+            # S-P3-6: resume entry with mixed workers or workstation+remote rejected
+            {
+                **sc_entry,
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["gpu-box-1 / lane-a", "gpu-box-2 / lane-b"],
+                    "target_selector": "bound_targets",
+                },
+            },
+            {
+                **sc_entry,
+                "target_scope": {
+                    "allow_remote_workers": True,
+                    "bound_targets": ["gpu-box-1 / lane-a", "lane-b"],
+                    "target_selector": "bound_targets",
+                },
+            },
+        ]
+        for idx, entry in enumerate(bad_entries):
+            with self.subTest(case=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB,
+                        APPLY,
+                        kind=TYPED_KIND_RESUME_BATCH,
+                        body={**base_res, "card_id": f"card_sc2_bad_{idx}", "eligible_entries": [entry]},
+                        ttl_ms=100,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
