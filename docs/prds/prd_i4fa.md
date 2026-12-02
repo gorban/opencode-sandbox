@@ -140,6 +140,12 @@ configuration and policy. One provider can reach this milestone while the others
     and require continuity through the final readbacks. Temporary protected stores and synthetic
     authorities cover successful reads and refusals. Deployment of the independent evidence
     sources, launcher wiring, and live qualification remain open.
+  - [x] Project the verified catalog to bounded, keyless
+    [stock discovery configuration](../../oc_providers/ordinary_discovery_config.py) on
+    `codex/ordinary-stock-discovery-config` (Gate 1 R1 `372aad27`). The in-memory
+    stage reads once, retains each scoped model and redacted suggestion, and carries no
+    launch or dispatch authority. Full and Mini stock rendering, verified isolation and
+    foreground ownership remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and

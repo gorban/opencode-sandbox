@@ -374,9 +374,31 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     PR's new lines, so the two counts still agree. The PR head is measured and checked,
     because GitHub and Sonar attach the check to the head commit. The maintainer publisher
     keeps the stricter rule.
-  - Still open: if `main` moves while a PR run is in progress (about five minutes), the run
-    stops without publishing. Nothing re-runs it, so that PR has no Sonar check until its next
-    push or a re-run of its producer. Watch how often this happens under real traffic.
+  - Fixed after the fourth attempt (`sonar-ci-moving-main`): merges landing every few minutes made
+    almost every run fail. A run that bound one `main` failed at its next check with "The approved
+    base is no longer the current upstream main", or waited ten minutes for a baseline that a
+    superseded `main` never published, and a pushed PR failed instead of skipping. Now:
+    - Runs for `main` queue in one concurrency group and each publishes its own commit, even after
+      later merges. Upstream `main` must still contain it; a rewritten `main` fails. GitHub does
+      not order queued runs by commit, so before the scanner a `main` run checks Sonar's latest
+      `main` analysis: a newer one makes this run skip, and one outside its history fails
+      (PR #233 review, P2).
+    - A PR binds to the newest `main` in `prepare`, not the one `validate` saw. Its coverage does
+      not depend on `main`, and its new lines are counted from its merge base, which must be
+      unchanged. That `main`'s own run must have published a baseline with the same harness.
+      Merges during the scan alone do not stop it.
+    - A pushed or closed PR skips: its newer head has its own run.
+    - When a PR still cannot use the newest `main` (its merge base changed, the newer `main`
+      changed the harness, its baseline never appeared, or a newer `main` analysis was published
+      during the run), the run skips and the `retry` job dispatches the workflow again for the same
+      producer run, up to twice (three tries in all). `retry` holds `actions: write`, checks
+      out nothing and reads no artifact, and does not dispatch once the PR's head has moved.
+    - A published `main` analysis counts as newer only if its revision descends from the bound
+      commit and upstream `main` still contains it. Another analysis at the bound commit, or an
+      older or unrelated revision, fails at every check. A harness change is retried only after
+      the baseline's `main`, policy and measured files match (PR #233 review).
+    - The scan job holds a concurrency group per PR (or `main`), so a dispatched retry and a
+      producer run never scan the same PR at once (PR #233 review, P3).
   - Fourth attempt, 2026-12-01 (#219 merged as `9a53a0b`): **succeeded, and left on.** The owner
     turned off automatic analysis and paused merges, and the variable was set at 14:19 UTC.
     - `main` at `9a53a0b`: consumer run 46666058018, task `AaIx_BD4KruWrccPC2FP`, analysis
@@ -643,14 +665,15 @@ consumer checks against GitHub.
 
 ```text
 on: workflow_run (workflows ["oc-sandbox sonar coverage"]; types [completed])
+    workflow_dispatch (inputs producer_run, attempt)   # retries; a maintainer may dispatch too
 permissions: {}
-concurrency: sonar-analysis-<"main" for push, else head_repository/head_branch>,
-             cancel-in-progress false
-both jobs:
+concurrency: sonar-analysis-<retry-<producer_run> for a dispatch, "main" for push,
+             else head_repository/head_branch>, cancel-in-progress false
+validate and scan:
   if: vars.SONAR_CI_ANALYSIS == 'on'
-      && workflow_run.conclusion == 'success'
-      && workflow_run.path == '.github/workflows/sonar-coverage.yml'
-      && workflow_run.event in (pull_request, push)
+      && (dispatch || workflow_run.conclusion == 'success'
+          && workflow_run.path == '.github/workflows/sonar-coverage.yml'
+          && workflow_run.event in (pull_request, push))
   permissions: actions: read, contents: read, pull-requests: read
   first step: checkout github.sha into trusted/, persist-credentials false
 
@@ -665,31 +688,42 @@ job validate:                  # no environment, no secrets; timeout 20 min
 job scan:
   needs: validate
   environment: sonar-analysis  # deployment branches: main only; secret SONAR_TOKEN
+  concurrency: sonar-analysis-scan-<validate's target: PR number or main>   # one scan per PR
   timeout 25 min
   download-artifact (pinned SHA) name sonar-validated from this run, into an empty directory
   python3 -IB trusted/tools/ci/sonar_ci.py prepare ...      # no token in this step
   python3 -IB trusted/tools/ci/sonar_ci.py scan ...         # env SONAR_TOKEN only on this step
   push only: upload-artifact (pinned SHA) name sonar-baseline-<M>: baseline.json only,
       retention-days 90, if-no-files-found error
+
+job retry:                     # runs no repository code, reads no artifact
+  needs: validate, scan; if: always() && a PR run skipped with retry
+  permissions: actions: write, pull-requests: read
+  require producer_run, attempt, PR number and head to match strict patterns
+  stop if the PR is closed or its head moved, or after attempt 3
+  gh workflow run sonar-analysis.yml --ref main -f producer_run -f attempt+1
 ```
 
 `sonar_ci.py validate` runs without a token, and is the only code that reads the producer's bytes:
 
 ```text
-run = event.workflow_run
+run = event.workflow_run, or for a dispatch GitHub's actions/runs/<producer_run>, which must
+      be a pull request run
 require run.head_sha is 40 hex; run.path and run.event as above
-M = GitHub main tip (git/ref/heads/main)                   # the bound base
-require github.sha == M and trusted/ HEAD == M              # else stop: main moved, and the
-                                                           # run for the newer main publishes
+M = github.sha, which trusted/ HEAD must equal             # the bound main
+require GitHub main tip == M or descends from M            # merges since are fine; a
+                                                           # rewritten main fails
 files = input dir: exactly {meta.json}, a regular file, no link, <= 1 KiB
 meta = strict JSON with exactly the four keys; meta.event == run.event;
        meta.head_sha == run.head_sha
 if run.event == 'push':
-    require run.head_branch == 'main', meta.pr is null, run.head_sha == M; else stop
-    revision = sonar_checkout.resolve(github, head=M, base=M)
+    require run.head_branch == 'main', meta.pr is null, and run.head_sha in M's history
+    revision = sonar_checkout.resolve(github, head=M, base=M)   # always M: a late producer
+                                                                # for an older push publishes M
 else:
     n = meta.pr (a claim: run.pull_requests is empty for fork PRs)
     revision = sonar_checkout.resolve(github, head=run.head_sha, base=M, number=n)
+        # a closed PR or a moved head skips (checkout.Moved): the newer head has its own run
         # PR n is open, targets main of this repository, head.sha == run.head_sha, and its
         # branch name matches a strict pattern. Its base.sha need not be M: the PR is compared
         # with M through their merge base (pr_base_current=False; the publisher keeps base.sha == M)
@@ -715,23 +749,28 @@ write receipt.json = {schema, workflow_run id, event, head, base M, pr, branch, 
 ```text
 receipt = strict JSON <= 16 KiB with exactly the schema keys; its workflow_run id is this
           run's; sha256(report.xml) == receipt.report_sha256 (the XML is not parsed)
-require github.sha == receipt.base == GitHub main tip, and trusted/ HEAD == receipt.base
-revision = sonar_checkout.resolve(... as in validate ...), equal to the receipt's fields
-source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
-require merge_base == receipt.merge_base
+require github.sha == trusted/ HEAD == receipt.base == M, which GitHub main still contains
+B = M for push; for a PR, B = GitHub main tip now                      # late binding
+revision = sonar_checkout.resolve(... as in validate, base B ...), equal to the receipt's
+           fields with base B
+source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)   # main ref reset to B
+require merge_base == receipt.merge_base, else skip with retry     # so new_coverable holds
 automatic, policy = sonar_cloud.mode_policy()
 require automatic is false   # small-change ignoring is caught as ignoredConditions in confirm
-identity = {trusted: M, scanner and python image digests, wheel hash,
+identity = {trusted: B, scanner and python image digests, wheel hash,
             sha256 of trusted/tools/ci/sonar-project.properties, measured files}
-if PR: baseline = wait_for_baseline(M, identity, policy, limit 10 min)
-    # the artifact sonar-baseline-<M> whose run is a successful workflow_run run of
-    # .github/workflows/sonar-analysis.yml on main with head_sha M, and whose analysis is
-    # Sonar's latest main analysis (exactly one); strict JSON <= 16 KiB in an empty directory;
-    # baseline.identity == identity; baseline.policy == policy;
-    # latest_main() == (baseline.analysis, M, ...);
-    # verify_metrics(Revision(M, M), baseline.measures, all measured files)
-    # else fail "no verified K1-A baseline for main M"
-write state.json for the next step (revision, identity, policy, baseline analysis)
+if PR: baseline = wait_for_baseline(B, limit 15 min)
+    # the artifact sonar-baseline-<B> whose run is a successful workflow_run run of
+    # .github/workflows/sonar-analysis.yml on main with head_sha B; strict JSON <= 16 KiB in an
+    # empty directory; baseline.main == B, policy == policy, measured files match;
+    # then baseline.identity == identity, except that a late-bound B whose harness differs
+    # skips with retry;
+    # latest_main() == (baseline.analysis, B), before and after
+    # verify_metrics(Revision(B, B), baseline.measures, all measured files); a proven newer
+    # main (it descends from B and upstream main contains it) skips with retry, and any
+    # other revision or analysis fails
+    # no baseline by the limit: skip with retry if main moved past B, else fail
+write state.json for the next step (base B, identity, policy, baseline analysis)
 ```
 
 `sonar_ci.py scan` is the only process with the token:
@@ -739,8 +778,9 @@ write state.json for the next step (revision, identity, policy, baseline analysi
 ```text
 token = pop SONAR_TOKEN from os.environ; fail if empty      # never in argv or child env
 read state.json and receipt.json (both written by trusted code); check report.xml's hash again
-recheck: PR head and M still current (push: M still the tip); mode_policy() unchanged;
-         PR: latest_main() still the baseline's analysis; else skip without scanning
+recheck: the PR still open at its head, and B still in upstream main; mode_policy() unchanged;
+         PR: latest_main() still the baseline's analysis (a proven newer main: skip with retry);
+         push: Sonar's latest main is not newer than M (newer: skip; outside M's history: fail)
 previous_check_id = sonar_cloud.native_check_id(revision) if PR
 since = sonar_cloud.now()
 result = sonar_sandbox.scanner(image pinned by digest, read-only tree, trusted properties,
@@ -779,11 +819,11 @@ scanner in its container, as with the publisher.
 | The PR's core suites fail, or are missing, in the measurement container | `validate` fails | Fix the tests |
 | PR claim mismatch (number, head, base, repository) | `validate` fails | Investigate; possible spoofing |
 | PR's `base.sha` is older than the current `main` | Accepted. The PR is compared with the current `main` through their merge base | None needed |
-| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | On `main`, the newer run publishes. A PR's producer does not run again when only `main` moves: re-run it, or wait for the PR's next push. The branch need not be updated |
-| PR head moved before the scan | Skips with a notice | The push started a newer producer run, which publishes |
-| `main` moved before the scan | Skips with a notice | On `main`, the newer run publishes. For a PR, re-run its producer or wait for its next push |
+| `main` moved on by merges after GitHub created the run | The run keeps the `main` it was created for, which upstream `main` must still contain. A rewritten `main` fails | None needed. The branch need not be updated |
+| PR head moved, or the PR closed, during the run | Skips with a notice | The push started a newer producer run, which publishes |
+| `main` moved before the scan | A PR binds to the newest `main` if its merge base is unchanged and that `main` has a baseline from the same harness. Otherwise it skips | `retry` dispatches the workflow again, up to twice. After that, re-run the producer when merges are quiet |
 | No verified baseline for `M`: no receipt, a receipt from another workflow, event or commit, Sonar's latest `main` analysis is not the receipt's, or its imported counters differ | Waits 10 minutes, then fails naming the missing baseline | Re-run the `main` producer, so its consumer publishes a baseline, then re-run this one |
-| Overlapping `main` runs finish out of order | An older run skips, because it is no longer the tip | None needed |
+| Several merges in quick succession | `main` runs queue in one group and publish in order. GitHub cancels a waiting run when a newer one queues, so only a superseded `main` goes without a baseline | None needed |
 | Automatic analysis on, or the gate policy changed | Fails before the scanner | The owner restores the reviewed settings |
 | Small-change ignoring on (`ignoredConditions`) | Fails after the scan, so the check is not accepted | The owner turns the setting off |
 | `main`'s own gate is `ERROR` | The `main` run succeeds, keeps its baseline and warns. Sonar's check on the `main` commit shows the failure | Fix `main`'s issues or coverage. PRs are not blocked |

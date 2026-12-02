@@ -7,16 +7,37 @@ name: oc-sandbox sonar analysis
 # not an attestation against hostile PR code. For the scanner, the PR tree is only data.
 # Dormant until the owner sets the repository variable SONAR_CI_ANALYSIS to 'on', after creating
 # the sonar-analysis environment (main only) with SONAR_TOKEN and turning automatic analysis off.
+# When main moves on in a way that a pull request run cannot use, `retry` dispatches this workflow
+# again for the same producer run, up to twice: three tries in all. A maintainer may dispatch it
+# too, naming a pull request producer run.
 on:
   workflow_run:
     workflows: [oc-sandbox sonar coverage]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      producer_run:
+        description: A successful pull request run of oc-sandbox sonar coverage
+        required: true
+        type: string
+      attempt:
+        description: Retry number, set by the retry job
+        required: false
+        default: '1'
+        type: string
 
 permissions: {}
 
+# Runs for main queue in one group. GitHub keeps one waiting run per group and cancels the older
+# waiting one, and producers can finish out of commit order, so whichever run is left analyzes
+# the main it is bound to (github.sha, the newest when GitHub created it) even if main has moved
+# on since. sonar_ci.py requires the push to be in that main's history and never publishes over a
+# newer main analysis. A retry has its own group per producer run.
 concurrency:
   group: >-
-    sonar-analysis-${{ github.event.workflow_run.event == 'push' && 'main'
+    sonar-analysis-${{ github.event_name == 'workflow_dispatch'
+    && format('retry-{0}', inputs.producer_run)
+    || github.event.workflow_run.event == 'push' && 'main'
     || format('{0}/{1}', github.event.workflow_run.head_repository.full_name,
     github.event.workflow_run.head_branch) }}
   cancel-in-progress: false
@@ -27,9 +48,10 @@ jobs:
     name: Measure coverage
     if: >-
       vars.SONAR_CI_ANALYSIS == 'on'
-      && github.event.workflow_run.conclusion == 'success'
+      && (github.event_name == 'workflow_dispatch'
+      || github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.path == '.github/workflows/sonar-coverage.yml'
-      && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+      && (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -38,9 +60,12 @@ jobs:
       pull-requests: read
     outputs:
       skip: ${{ steps.validate.outputs.skip }}
+      retry: ${{ steps.validate.outputs.retry }}
+      target: ${{ steps.validate.outputs.target }}
+      head: ${{ steps.validate.outputs.head }}
     steps:
-      # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
-      # then requires that commit to be the current main tip.
+      # No ref: the job checks out the default branch at github.sha. sonar_ci.py binds that
+      # commit, which upstream main must still contain; later merges do not stop the run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: trusted
@@ -49,7 +74,7 @@ jobs:
         with:
           name: sonar-request
           path: ${{ runner.temp }}/producer
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ inputs.producer_run || github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       - name: Measure coverage with trusted code, without a Sonar token
         id: validate
@@ -74,13 +99,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: sonar-analysis
+    # One scan at a time per pull request (or for main), whether a run came from the producer or
+    # from a dispatched retry. `target` is the PR number GitHub resolved in validate, or 'main'.
+    concurrency:
+      group: sonar-analysis-scan-${{ needs.validate.outputs.target }}
+      cancel-in-progress: false
     permissions:
       actions: read
       contents: read
       pull-requests: read
+    outputs:
+      retry: ${{ steps.prepare.outputs.retry || steps.verify.outputs.retry || steps.scan.outputs.retry }}
     steps:
-      # No ref: a workflow_run job checks out the default branch at github.sha. sonar_ci.py
-      # then requires that commit to be the current main tip.
+      # No ref: the job checks out the default branch at github.sha. sonar_ci.py binds that
+      # commit, which upstream main must still contain; later merges do not stop the run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: trusted
@@ -104,6 +136,7 @@ jobs:
           run-id: ${{ steps.prepare.outputs.baseline-run }}
           github-token: ${{ github.token }}
       - name: Verify the main baseline without the Sonar token
+        id: verify
         if: ${{ steps.prepare.outputs.skip != 'true' && steps.prepare.outputs.baseline-run != '' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -112,7 +145,7 @@ jobs:
           --input "$RUNNER_TEMP/validated" --work "$RUNNER_TEMP/work" --baseline "$RUNNER_TEMP/baseline"
       - name: Scan and confirm
         id: scan
-        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        if: ${{ steps.prepare.outputs.skip != 'true' && steps.verify.outputs.skip != 'true' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -126,3 +159,42 @@ jobs:
           path: ${{ runner.temp }}/baseline-out/
           retention-days: 90
           if-no-files-found: error
+
+  # Runs no repository code and reads nothing from the analyzed tree. When a pull request run
+  # skipped because main moved on in a way it could not use, dispatch this workflow again for the
+  # same producer run, up to twice: three tries in all.
+  retry:
+    name: Retry against the newer main
+    needs: [validate, scan]
+    if: >-
+      always() && vars.SONAR_CI_ANALYSIS == 'on'
+      && (needs.validate.outputs.retry == 'true' || needs.scan.outputs.retry == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Dispatch a retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER: ${{ inputs.producer_run || github.event.workflow_run.id }}
+          ATTEMPT: ${{ inputs.attempt || '1' }}
+          PR: ${{ needs.validate.outputs.target }}
+          HEAD: ${{ needs.validate.outputs.head }}
+        run: |
+          [[ "$PRODUCER" =~ ^[1-9][0-9]{0,19}$ && "$ATTEMPT" =~ ^[1-9]$ && "$PR" =~ ^[1-9][0-9]{0,9}$ \
+            && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Invalid retry inputs'; exit 1; }
+          # A push to the pull request has its own run, and a retry of the old head would only
+          # queue ahead of it.
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.state + " " + .head.sha')
+          if [[ "$current" != "open $HEAD" ]]; then
+            echo "::notice::Pull request $PR was updated or closed; its newer run publishes."
+            exit 0
+          fi
+          if (( ATTEMPT >= 3 )); then
+            echo "::warning::Three tries ended without a usable main. Re-run producer run $PRODUCER when main is quiet."
+            exit 0
+          fi
+          exec gh workflow run sonar-analysis.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f producer_run="$PRODUCER" -f attempt="$((ATTEMPT + 1))"

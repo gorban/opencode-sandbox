@@ -4,16 +4,19 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 import fcntl
+import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import time
 from typing import cast
 import unittest
 from unittest.mock import patch
 
+from oc_providers import ordinary_discovery_config as discovery_config
 from oc_providers.catalog import (
-    DiscoveryExclusionReason, DiscoveryPlacement, DiscoveryReadiness, DiscoverySuggestionStatus,
+    DiscoveryBilling, DiscoveryCatalog, DiscoveryExclusion, DiscoveryExclusionReason, DiscoveryRow, DiscoveryPlacement, DiscoveryReadiness, DiscoverySuggestionStatus,
     DiscoveryTarget, DiscoveryUiMode, LaunchRefusedError,
 )
 from oc_providers.config import (
@@ -45,6 +48,13 @@ PERSONAL_FILTER = "openai/personal"
 BILLING_SCOPE = "shared-billing-scope"
 EXPOSURE_SCOPE = "shared-exposure-scope"
 UNAVAILABLE = "ordinary_discovery_unavailable"
+OPENAI_PERSONAL_SCOPE = "openai--personal"
+OPENAI_WORK_SCOPE = "openai--work"
+GOOGLE_PERSONAL_SCOPE = "google--personal"
+STOCK_REQUEST_INVALID = "invalid_stock_discovery_request"
+STOCK_CATALOG_INVALID = "invalid_stock_discovery_catalog"
+STOCK_CANCELLED = "stock_discovery_cancelled"
+STOCK_EXPIRED = "stock_discovery_expired"
 CONFIG = b"""
 [providers.openai.personal]
 enabled = true
@@ -168,7 +178,8 @@ class LocalReadback:
         return [(called, value) for called, value in self.calls if called in ("billing", "exposure")]
 
     def add_profile(self, target, registration):
-        self.profiles[target] = ProfileReadback(target, PLACEMENT, DiscoveryReadiness.QUALIFIED, registration, (MODEL,))
+        inventory = tuple(sorted(registration.qualified_models))
+        self.profiles[target] = ProfileReadback(target, PLACEMENT, DiscoveryReadiness.QUALIFIED, registration, inventory)
         self.mappings[target] = CanonicalScopeBinding(
             target, PLACEMENT, OBSERVATION_ID, registration.credential,
             registration.billing_scope, registration.exposure_scope,
@@ -217,7 +228,7 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
         self.standing.managed_config(sample.evidence)
         self.local.expected_epoch = ConfigObservation(self.standing.config_epoch, sample.evidence)
 
-    def make_rule(self, target, *, route="sandbox/full/isolated-worker"):
+    def make_rule(self, target, *, route="sandbox/full/isolated-worker", models=(MODEL,)):
         epoch = self.local.expected_epoch
         seal = ConfigSeal(epoch.epoch, epoch.evidence.digest, epoch.evidence.ancestry)
         credential = CredentialIdentity(f"private-{target.kind}-{target.label}", "private-account-id", "private-lineage-id", 1)
@@ -225,10 +236,10 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
         billing = Billing(BILLING_SCOPE, 1, no_charge, no_charge)
         exposure = ExposureLimits(EXPOSURE_SCOPE, "tokens", "window-1", 5, 2, 20, 4, 1)
         rule = RouteRule(
-            seal, target.kind, target.label, credential, "subscription", route, (MODEL,), None, None,
+            seal, target.kind, target.label, credential, "subscription", route, models, None, None,
             billing, BillingConsent(False, False, False, False), exposure,
         )
-        registration = Registration(credential, "subscription", frozenset({MODEL}), billing.scope, exposure.scope)
+        registration = Registration(credential, "subscription", frozenset(models), billing.scope, exposure.scope)
         available = ExposureObservation(exposure, False, 5, 2, 20)
         self.standing.registrations[target.kind, target.label, route] = registration
         self.standing.bills[billing.scope] = self.local.bills[billing.scope] = billing
@@ -756,3 +767,332 @@ class OrdinaryDiscoveryReaderTests(unittest.TestCase):
             self.read(provider_filter=PERSONAL_FILTER)
         self.assertEqual(self.local.calls[-1], ("exit", None))
         self.assert_no_scope_calls()
+
+    def build_stock_config(self, **options):
+        return discovery_config.build_stock_discovery_config(
+            self.reader, **{"placement": PLACEMENT, "deadline": time.monotonic() + 10, **options},
+        )
+
+    def assert_config_refusal(self, code, **options):
+        with self.assertRaises(LaunchRefusedError) as caught:
+            self.build_stock_config(**options)
+        self.assertEqual(caught.exception.code, code)
+        self.assertNotIn("private", str(caught.exception))
+
+    def test_stock_config_groups_all_scoped_models_in_one_protected_read(self):
+        self.approve(
+            self.make_rule(PERSONAL, models=("Model-common", MODEL)),
+            self.make_rule(WORK),
+            self.make_rule(GOOGLE),
+            self.make_rule(CLAUDE),
+        )
+
+        with (
+            patch.object(self.reader, "read", wraps=self.reader.read) as read,
+            patch("socket.socket", side_effect=AssertionError("stock config opened a socket")),
+            patch("subprocess.Popen", side_effect=AssertionError("stock config started a process")),
+        ):
+            deadline = time.monotonic() + 10
+            result = self.build_stock_config(deadline=deadline)
+        read.assert_called_once_with(placement=PLACEMENT, deadline=deadline, provider_filter="", saved_row=None)
+        self.assertEqual(self.local.values("open"), [PLACEMENT])
+        self.assertEqual(self.local.calls[-2:], [("verify", None), ("exit", None)])
+        self.assertEqual(self.local.values("profile"), [CLAUDE, GOOGLE, PERSONAL, WORK])
+
+        stock = json.loads(result.config_bytes)
+        expected = {
+            "claude--work": {MODEL: f"{MODEL} - claude/work"},
+            GOOGLE_PERSONAL_SCOPE: {MODEL: f"{MODEL} - google/personal"},
+            OPENAI_PERSONAL_SCOPE: {"Model-common": "Model-common - openai/personal", MODEL: f"{MODEL} - openai/personal"},
+            OPENAI_WORK_SCOPE: {MODEL: f"{MODEL} - openai/work"},
+        }
+        self.assertEqual(
+            stock["providers"],
+            {
+                scope: {
+                    "name": scope.replace("--", "/", 1),
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {"baseURL": "http://127.0.0.1:8421/v1"},
+                    "models": {
+                        model: {
+                            "name": label,
+                            "capabilities": {"tools": False, "input": ["text"], "output": ["text"]},
+                            "limit": {"context": 65536, "output": 2048},
+                        }
+                        for model, label in models.items()
+                    },
+                }
+                for scope, models in expected.items()
+            },
+        )
+        self.assertEqual(result.catalog.suggestion_status, DiscoverySuggestionStatus.ABSENT)
+        self.assertIsNone(result.catalog.suggestion)
+        self.assertNotIn("model", stock)
+        self.assertEqual(
+            [policy["resource"] for policy in stock["policies"] if policy["effect"] == "allow"],
+            sorted(expected),
+        )
+        self.assertEqual(
+            {row.credit for row in result.catalog.rows} | {row.overage for row in result.catalog.rows},
+            {DiscoveryBilling.NO_CHARGE},
+        )
+        self.assertEqual(
+            {exclusion.reason for exclusion in result.catalog.exclusions},
+            {DiscoveryExclusionReason.DISABLED, DiscoveryExclusionReason.API_KEY},
+        )
+        self.assertEqual(self.build_stock_config().config_bytes, result.config_bytes)
+        for forbidden in (
+            b"private-", BILLING_SCOPE.encode(), EXPOSURE_SCOPE.encode(),
+            b"no_charge_observed", b"apiKey", b"credential", b"authorization",
+        ):
+            self.assertNotIn(forbidden, result.config_bytes)
+
+    def test_stock_config_has_only_fixed_keyless_policy_and_agents(self):
+        self.approve(self.make_rule(PERSONAL), self.make_rule(GOOGLE))
+        for target in (WORK, CLAUDE):
+            self.local.profiles[target] = ProfileReadback(target, PLACEMENT, DiscoveryReadiness.UNQUALIFIED, None, ())
+
+        result = self.build_stock_config()
+        stock = json.loads(result.config_bytes)
+        self.assertEqual(result.config_bytes, (
+            json.dumps(stock, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("ascii"))
+        deny = [{"action": "*", "resource": "*", "effect": "deny"}]
+        policies = [
+            {"action": action, "resource": "*", "effect": "deny"}
+            for action in ("provider.use", "integration.connect", "mcp.use", "skill.use", "websearch.use")
+        ]
+        policies.extend([
+            {"action": "provider.use", "resource": GOOGLE_PERSONAL_SCOPE, "effect": "allow"},
+            {"action": "provider.use", "resource": OPENAI_PERSONAL_SCOPE, "effect": "allow"},
+        ])
+        self.assertEqual(
+            {key: value for key, value in stock.items() if key != "providers"},
+            {
+                "defaultAgent": "discovery",
+                "update": "disable",
+                "share": "disabled",
+                "snapshots": False,
+                "permissions": deny,
+                "plugins": ["-opencode.tool.*"],
+                "policies": policies,
+                "agents": {
+                    "discovery": {"mode": "primary", "permissions": deny},
+                    **{name: {"disabled": True} for name in
+                       ("build", "plan", "general", "explore", "title", "summary", "compaction")},
+                },
+            },
+        )
+
+    def test_stock_config_sets_only_exact_retained_suggestion(self):
+        self.configure(CONFIG + b'\n[launch]\ndefault_provider = "openai/personal"\ndefault_model = "model-common"\n')
+        self.approve(self.make_rule(PERSONAL), self.make_rule(WORK))
+        for target in (GOOGLE, CLAUDE):
+            self.local.profiles[target] = ProfileReadback(target, PLACEMENT, DiscoveryReadiness.UNQUALIFIED, None, ())
+
+        cases = (
+            (None, DiscoverySuggestionStatus.SELECTED),
+            (replace(PERSONAL, model=MODEL), DiscoverySuggestionStatus.SELECTED),
+            (PERSONAL, DiscoverySuggestionStatus.INCOMPLETE),
+            (replace(PERSONAL, model="missing-model"), DiscoverySuggestionStatus.UNAVAILABLE),
+            (replace(WORK, model=MODEL), DiscoverySuggestionStatus.CONFLICT),
+        )
+        for saved, status in cases:
+            with self.subTest(saved=saved, status=status):
+                result = self.build_stock_config(saved_row=saved)
+                self.assertIs(result.catalog.suggestion_status, status)
+                config = json.loads(result.config_bytes)
+                self.assertEqual(set(config["providers"]), {OPENAI_PERSONAL_SCOPE, OPENAI_WORK_SCOPE})
+                if status is DiscoverySuggestionStatus.SELECTED:
+                    self.assertEqual(config["model"], f"{OPENAI_PERSONAL_SCOPE}/{MODEL}")
+                else:
+                    self.assertNotIn("model", config)
+
+    def test_stock_config_retains_exact_and_bare_reader_scope(self):
+        self.approve(self.make_rule(PERSONAL), self.make_rule(WORK), self.make_rule(GOOGLE))
+        result = self.build_stock_config(provider_filter="google/personal")
+        self.assertEqual(set(json.loads(result.config_bytes)["providers"]), {GOOGLE_PERSONAL_SCOPE})
+        self.assertEqual(self.local.values("selection"), [])
+        self.assertEqual(self.local.values("profile"), [GOOGLE])
+
+        self.local.calls.clear()
+        self.local.selection_state = PersistedSelection(SelectionState.SELECTED, "work")
+        result = self.build_stock_config(provider_filter="openai")
+        self.assertEqual(set(json.loads(result.config_bytes)["providers"]), {OPENAI_WORK_SCOPE})
+        self.assertEqual(self.local.values("selection"), ["openai"])
+        self.assertEqual(self.local.values("profile"), [WORK])
+
+        self.local.selection_state = PersistedSelection(SelectionState.DISCONNECTED)
+        self.assert_config_refusal("discovery_target_unavailable", provider_filter="openai")
+
+    def test_stock_config_bad_request_and_pre_cancel_never_open_authority(self):
+        cancelled = Event()
+        cancelled.set()
+        absent_reader = cast(OrdinaryDiscoveryReader, None)
+        future = time.monotonic() + 10
+        with self.assertRaises(LaunchRefusedError) as wrong_reader:
+            discovery_config.build_stock_discovery_config(absent_reader, placement=PLACEMENT, deadline=future)
+        self.assertEqual(wrong_reader.exception.code, STOCK_REQUEST_INVALID)
+        for options in (
+            {"placement": "private-placement"},
+            {"deadline": 1},
+            {"deadline": float("inf")},
+            {"deadline": float("nan")},
+            {"provider_filter": []},
+            {"saved_row": object()},
+            {"cancelled": object()},
+        ):
+            with self.subTest(options=options):
+                self.assert_config_refusal(STOCK_REQUEST_INVALID, **options)
+        deadline = time.monotonic() - 1
+        self.assert_config_refusal(STOCK_EXPIRED, deadline=deadline)
+        self.assert_config_refusal(STOCK_CANCELLED, cancelled=cancelled)
+        self.assert_config_refusal("invalid_provider_filter", provider_filter="private-filter")
+        self.assertEqual(self.local.values("open"), [])
+
+    def test_stock_config_cancellation_after_read_or_serialization_yields_no_artifact(self):
+        self.approve(self.make_rule(PERSONAL))
+        cancelled = Event()
+
+        def cancel_on_exit(name, _value):
+            if name == "exit":
+                cancelled.set()
+
+        self.local.hook = cancel_on_exit
+        with patch.object(discovery_config, "_encode_config") as encode:
+            self.assert_config_refusal(STOCK_CANCELLED, provider_filter=PERSONAL_FILTER, cancelled=cancelled)
+        encode.assert_not_called()
+        self.assertEqual(self.local.calls[-1], ("exit", None))
+
+        cancelled = Event()
+        self.local.hook = no_op
+        real_encode = discovery_config._encode_config
+
+        def cancel_after_encoding(catalog):
+            encoded = real_encode(catalog)
+            cancelled.set()
+            return encoded
+
+        with patch.object(discovery_config, "_encode_config", side_effect=cancel_after_encoding):
+            self.assert_config_refusal(STOCK_CANCELLED, provider_filter=PERSONAL_FILTER, cancelled=cancelled)
+
+    def test_stock_config_deadline_after_read_or_serialization_yields_no_artifact(self):
+        self.approve(self.make_rule(PERSONAL))
+        now = time.monotonic()
+        deadline = now + 10
+        real_read = self.reader.read
+        real_encode = discovery_config._encode_config
+
+        with patch.object(discovery_config.time, "monotonic", return_value=now) as clock:
+            def expire_after_read(**options):
+                result = real_read(**options)
+                clock.return_value = deadline
+                return result
+
+            with (
+                patch.object(self.reader, "read", side_effect=expire_after_read),
+                patch.object(discovery_config, "_encode_config") as encode,
+            ):
+                self.assert_config_refusal(STOCK_EXPIRED, provider_filter=PERSONAL_FILTER, deadline=deadline)
+            encode.assert_not_called()
+            clock.return_value = now
+
+            def expire_after_encode(catalog):
+                result = real_encode(catalog)
+                clock.return_value = deadline
+                return result
+
+            with patch.object(discovery_config, "_encode_config", side_effect=expire_after_encode):
+                self.assert_config_refusal(STOCK_EXPIRED, provider_filter=PERSONAL_FILTER, deadline=deadline)
+
+    def test_stock_config_propagates_empty_stale_refused_and_interrupted_reads(self):
+        for target in (PERSONAL, WORK, GOOGLE, CLAUDE):
+            self.local.profiles[target] = ProfileReadback(target, PLACEMENT, DiscoveryReadiness.UNQUALIFIED, None, ())
+        with patch.object(discovery_config, "_encode_config") as encode:
+            self.assert_config_refusal("no_discovery_rows")
+            self.assert_config_refusal("discovery_target_unavailable", provider_filter=PERSONAL_FILTER)
+
+            self.approve(self.make_rule(PERSONAL))
+
+            def drift(name, _value):
+                if name == "verify":
+                    self.local.mapping_epoch += 1
+
+            self.local.hook = drift
+            self.assert_config_refusal(UNAVAILABLE, provider_filter=PERSONAL_FILTER)
+            self.local.hook = no_op
+            self.local.fail_exit = OSError("private-exit-proof")
+            self.assert_config_refusal(UNAVAILABLE, provider_filter=PERSONAL_FILTER)
+
+            for interruption in (KeyboardInterrupt, SystemExit):
+                def interrupt(name, _value, control=interruption):
+                    if name == "mapping":
+                        raise control
+
+                self.local.hook = interrupt
+                with self.subTest(interruption=interruption), self.assertRaises(interruption):
+                    self.build_stock_config(provider_filter=PERSONAL_FILTER)
+            encode.assert_not_called()
+        self.assertEqual(self.local.calls[-1], ("exit", None))
+
+    def test_stock_config_rejects_malformed_or_ambiguous_catalog_before_json(self):
+        self.approve(self.make_rule(PERSONAL))
+        catalog = self.read(provider_filter=PERSONAL_FILTER)
+        row = catalog.rows[0]
+        other = replace(row, target=replace(WORK, model=MODEL), scoped_provider_id=OPENAI_WORK_SCOPE)
+        cases = (
+            replace(catalog, rows=()),
+            replace(catalog, rows=cast(tuple[DiscoveryRow, ...], [row])),
+            replace(catalog, rows=(row, row)),
+            replace(catalog, rows=(row, other)),
+            replace(catalog, rows=(replace(row, scoped_provider_id=GOOGLE_PERSONAL_SCOPE),)),
+            replace(catalog, rows=(replace(row, target=replace(row.target, model="has/slash")),)),
+            replace(catalog, rows=(replace(row, display_label="bad\x1b"),)),
+            replace(catalog, rows=(replace(row, display_label="x" * 107),)),
+            replace(catalog, rows=(replace(row, display_label="private-unrelated-label-marker"),)),
+            replace(catalog, rows=(replace(row, credit=cast(DiscoveryBilling, "no_charge_observed")),)),
+            replace(catalog, suggestion_status=cast(DiscoverySuggestionStatus, "selected")),
+            replace(catalog, suggestion_status=DiscoverySuggestionStatus.SELECTED),
+            replace(catalog, suggestion_status=DiscoverySuggestionStatus.SELECTED, suggestion=other.target),
+            replace(catalog, suggestion=row.target),
+            replace(catalog, exclusions=(cast(DiscoveryExclusion, None),)),
+        )
+        for malformed in cases:
+            with self.subTest(malformed=malformed):
+                with patch.object(self.reader, "read", return_value=malformed):
+                    self.assert_config_refusal(STOCK_CATALOG_INVALID, provider_filter=PERSONAL_FILTER)
+
+    def test_stock_config_checks_row_group_and_serialized_size_bounds(self):
+        def row(provider, model):
+            label = f"profile-{provider:02}"
+            target = DiscoveryTarget("openai", label, f"model-{model:058}")
+            return DiscoveryRow(
+                target, f"openai--{label}", f"{target.model} - {label}",
+                DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE,
+            )
+
+        rows = tuple(row(provider, model) for provider in range(16) for model in range(64))
+        catalog = DiscoveryCatalog(rows, (), None, DiscoverySuggestionStatus.ABSENT)
+        with patch.object(self.reader, "read", return_value=catalog):
+            result = self.build_stock_config()
+        self.assertLessEqual(len(result.config_bytes), 512 * 1024)
+        providers = json.loads(result.config_bytes)["providers"]
+        self.assertEqual(len(providers), 16)
+        self.assertTrue(all(len(entry["models"]) == 64 for entry in providers.values()))
+
+        violations = (
+            rows + (row(16, 0),),
+            tuple(row(provider, 0) for provider in range(17)),
+            tuple(row(0, model) for model in range(65)),
+        )
+        for malformed in violations:
+            with (
+                self.subTest(row_count=len(malformed)),
+                patch.object(self.reader, "read", return_value=replace(catalog, rows=malformed)),
+            ):
+                self.assert_config_refusal(STOCK_CATALOG_INVALID)
+        with patch.object(self.reader, "read", return_value=catalog):
+            with patch.object(discovery_config, "_MAX_BYTES", len(result.config_bytes)):
+                self.assertEqual(self.build_stock_config(), result)
+            with patch.object(discovery_config, "_MAX_BYTES", len(result.config_bytes) - 1):
+                self.assert_config_refusal(STOCK_CATALOG_INVALID)
