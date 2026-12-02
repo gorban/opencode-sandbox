@@ -482,7 +482,9 @@ def release_scratch(root, error, *, retiring):
     if isinstance(error, Exception) or not retiring:
         remove_proof_scratch(root)
     else:
-        print(f"Claude fixture scratch kept after an interrupt: {root}", file=sys.stderr)
+        # The notice is best effort: a terminal that went away must not replace the interrupt.
+        with suppress(Exception):
+            print(f"Claude fixture scratch kept after an interrupt: {root}", file=sys.stderr)
 
 
 def run_proof(lifeline):

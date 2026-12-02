@@ -621,6 +621,18 @@ class ClaudeProofEdgeTests(unittest.TestCase):
                 self.assertTrue((self.root / "scratch").is_dir())
                 self.assertIn(f"scratch kept after an interrupt: {self.root / 'scratch'}", stderr.getvalue())
 
+    def test_a_failed_notice_does_not_replace_the_interrupt(self):
+        class GoneTerminal:
+            def write(self, text):
+                raise BrokenPipeError("terminal gone")
+
+            def flush(self):
+                raise BrokenPipeError("terminal gone")
+
+        with patch.object(sys, "stderr", GoneTerminal()), self.assertRaises(KeyboardInterrupt):
+            self.proof(stages=KeyboardInterrupt())
+        self.assertTrue((self.root / "scratch").is_dir())
+
     def test_an_interrupt_outside_the_retirement_window_still_cleans_up(self):
         for target in ("fixture_instances", "verify_result"):
             with self.subTest(target=target):
