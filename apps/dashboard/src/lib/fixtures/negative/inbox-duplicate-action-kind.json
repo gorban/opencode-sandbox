@@ -91,10 +91,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/actions",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "two approve/mark_reviewed actions (the leaf holds three const pairs, maxItems 3): only the semantic rule \"at most once per kind, distinct action_ids\" catches it",
   "repair": [

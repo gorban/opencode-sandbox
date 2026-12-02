@@ -15,7 +15,9 @@ third-party code, so the container gets as little as possible and SELinux confin
     label.
   - The paths are `apps/dashboard`, this directory, `docs/prds/spikes/m/ui-contract/WALKTHROUGH.md`
     (a spec compares its 2.2 keyword list with the loader's), and the two spike fixture sources under
-    `docs/prds/spikes/m/`.
+    `docs/prds/spikes/m/`. `apps/dashboard` includes the hand-written corpus,
+    `src/lib/fixtures/conformance/`, which `test_run_stage.sh` proves is staged, tracked and untracked
+    files alike; no writer ever writes there (see `copy_back.py` below).
   - The copy holds tracked files and untracked files that are not ignored, and never `.git`.
   - The run exits non-zero before Podman starts, and never skips or follows, for each of these among
     the staged files: a symlink (committed, untracked, or a tracked file turned into one), a symlink
@@ -104,7 +106,12 @@ directory, read-write in its place, so the container cannot replace any ancestor
     exact head is a written merge condition.** Hosted CI runs this test: `tools/ci/run.py` has a `Suite` entry for it ('UI contract generated code').
 
 Stale staging directories from killed runs are found by `flock` on each stage's lock file and
-removed at start.
+removed at start. `copy_back.py` refuses unless the stage's lock is held and its own inherited fd 9 is
+that lock file (same device and inode) and is the descriptor that holds the lock (a `LOCK_EX|LOCK_NB`
+on fd 9 succeeds only through the open file description that already holds it), so it runs only for the
+`run.sh` that holds the stage, not for any other live run or for a process that merely opened the file.
+`run.sh` checks only that fd 9 is the same file (`-ef`) before it calls it; the lock itself is
+`copy_back.py`'s check.
 
 `test_copy_back.py` holds adversarial tests for the copy-back. Run it with:
 

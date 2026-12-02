@@ -20,7 +20,7 @@ lane's modules are at 100% line, branch, function and statement coverage.
 | Schema core | `contract/schema/common.schema.json`, `envelope.schema.json`, `queries.schema.json`, `events.schema.json`, `surface.schema.json`, `index.json`, `DIGEST`; `contract/schema-index.ts` and its CLI | 1.1, 1.2, 1.4 to 1.6, 2.1, 2.2, 4.1 |
 | Commands | `contract/schema/commands.schema.json` | 1.3, 4.3 |
 | Parsing and text | `contract/parse.ts`, `contract/unicode.ts`, `contract/schema/unicode-policy.json` | 2.2, 2.5, 4.1 |
-| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema | 3, DP-35 to DP-40 |
+| Fixtures | `fixtures/**`: 148 JSON files, 43 scenarios, 65 negatives, a deterministic generator (`fixtures/generate/`), canary, digest and hello helpers, and a conformance spec that validates every frame against the schema (the Wave 1 snapshot; wave 2 brings it to 157 files from `write-fixtures` and 45 scenarios) | 3, DP-35 to DP-40 |
 
 Not in wave 1: the lint (`contract/lint.ts`, L1 to L12), the generated TypeScript validators and
 types (`contract/generated/`), the conformance corpus (`fixtures/conformance/`), `contract/arming.ts`,
@@ -250,16 +250,79 @@ complete until the semantic layer enforces the rules listed under host question 
   `--check` modes.
 - The conformance corpus (`fixtures/conformance/`), including a depth-17 parse case.
 - The semantic-rule layer. Nine semantic-stage negatives wait on it and are reported as pending.
-- `contract/arming.ts` (DP-45).
+- done: `contract/arming.ts` (DP-45), with its spec: `ARMING_DWELL_MS`, the trusted-activation rule, and the
+  restore-without-new-activation rule. The foundation lane wires the DOM events (`keydown`, `keyup`, `pointerdown`,
+  `blur`, `click`) and the read cycle to it. It must also listen for `keyup` on `window`, so that a release after
+  a blur is seen. **Deviation for the DP-45 owners to confirm (S-P3-1):** DP-45 asks only that the initiating
+  `keydown` or `pointerdown` came after the change. The module also requires that the press's own `timeStamp` is at
+  or after the moment the view became armed (fresh, visible, the 750 ms dwell met) and that the view was armed when
+  it was noted, so a press stamped during the dwell does not fire when the dwell ends, even if it was handled late,
+  and the operator starts a new press; an assistive-technology click needs its own timestamp at or after arming. A
+  press that began while armed survives a disarm and a fresh read of the same value. Known residual of
+  the assistive-technology path, by the spec: repeating `detail 0` clicks with no key event at all are allowed
+  from arming. Keys are tracked by `code`, or by `key` where `code` is empty or `Unidentified`. A trusted keydown that names nothing (no `code`, and a `key` that is empty or `Unidentified`) is tracked as one nameless press, judged like an Enter: while it is held an AT click is judged against it, and a repeat of it is refused. A `keyup` with no `code`, and blur, end it; a device that pairs nameless keydowns with named keyups strands it until a blur or a nameless `keyup`, and clicks meanwhile are refused (fail closed). Second accepted
+  residual: a `keyup` with an empty or `Unidentified` `code` and `key: 'Enter'` (or `' '`) ends a physical Enter (or
+  Space) press, because such a keyup can only be matched by its `key`. It matters only when all three hold: a second
+  device sends the code-less keyup, Enter is held across a change, and the platform sets no `repeat` on
+  auto-repeat, so the next auto-repeat then counts as a fresh press. It is accepted because closing it would strand
+  devices that send named keydowns with code-less keyups (the press would never end). A named `keyup` never ends a
+  different named key, and a change or arming moment left undated by a bad clock reading is dated by the next good
+  reading.
 - Fixture follow-ups:
-  - each gap declares the paths and operations it may touch (until then a `relabel`, `delete`
-    or `map` patch could hide a second defect);
+  - done: each gap declares the operations and paths it may touch (`touches` in `schema-gaps.json`,
+    written in `generate/gaps.mjs`). `patch.ts` refuses a step outside them, and also pins values: a
+    `map`'s rewrites, a `relabel`'s old and new value (checked as a pair), a `delete`'s dropped value, a
+    `truncate`'s length and dropped elements, and the values a `set` or `default` may write;
   - done: `clean.ts` refuses any path under `conformance/`, which is written by hand,
     including through symlinks; its regression tests stay;
-  - `copy_back.py` proves that some live `run.sh` holds the stage, not that the caller is that
-    run; checking that inherited fd 9 is the stage's `.lock` would bind it to its own run;
-  - `patch.ts` should refuse a `set` at an array index past the end (today it leaves `null` holes,
-    which fail validation, so nothing is hidden);
+  - done: `copy_back.py` requires that its inherited fd 9 is the stage's `.lock` and is the descriptor
+    that holds the lock (same device and inode, and a `LOCK_EX|LOCK_NB` that only that descriptor
+    passes), so it runs only for the `run.sh` that holds the stage. `run.sh` checks only that fd 9 is the
+    same file (`-ef`) before it calls it; that it holds the lock is `copy_back.py`'s check;
+  - done: `patch.ts` refuses a `set` or `default` at an array index past the end, and a `delete` of
+    an array element, which would leave `null` holes;
   - a separate PENDING pair for `resolve.shape.decision-frame`;
-  - the `run-pl-03` restart scenario;
+  - done: the `run-pl-03` restart scenario, as the Wave 2 variants `pl-restart-observe-only` (generation
+    6) and `pl-restart-twice-observe-only` (generation 9);
   - the approval-twin anchors, once the oracle PR lands.
+
+## Owner decisions pending (semantic-rule stream)
+
+Found while writing the semantic layer and its corpus (`contract/semantic.ts`, `fixtures/conformance/`). None changes the schema
+yet.
+
+1. **Approval `pin.target` is typed `Addr` for every kind** (`queries.schema.json`: the `pin` object of the approval head and of
+   each inline approval def). The controller's pin target is often not an address, and these are different examples: a
+   `config_store_target` (the literal target in `oc_store.py`), or a 64-hex `request_id`. The fixture's `user/docs-lint` is
+   a third kind, a workflow id (the config revision's own alias), and no one of the three is an `Addr`. Such a row fails
+   `semantic.addr` at its `pin/target`, and a frame that holds one is invalid as a whole, so one row blanks the whole approvals
+   list. The fixture `crew/pl-change-review.json` holds two frames with the workflow id. The spec keeps them as a declared gap (`SEMANTIC_GAPS` in `contract-conformance.spec.ts`, which fails the day a frame
+   starts to pass) and the corpus keeps the provisional case `semantic.addr.approval_pin_target`.
+   **Recommendation:** type `pin.target` per kind, as the leaf unions already do: `Addr` only for the sandbox kinds
+   (`sandbox_launch_plan`, `input_lease`), and `HostId` for every other kind. Decision needed from the schema owner (PRD N and
+   the controller owner for the list of kinds).
+2. **Walkthrough errors, with the corpus following the schema.**
+   - V2 lists `FRAME_INVALID (semantic.operator_ident)` for a 64-character `instance_name`, a 65-character `repo_id`, an
+     upper-case name, `Repo.Name-1`, U+FF41, U+0661, and a name holding U+202E or U+200B. The schema stops all of them first
+     (`maxLength` or the class), so their stage is `schema`. Only `-a` (instance name) and `.a` (repo id) reach
+     `semantic.operator_ident.<field>`.
+   - V16(a) lists a `base_commit_sha` of 41 or 64 characters as `pattern`, and V16(b) says a 201-byte `task_title` gives
+     `too_long`. The 1.3 table gives `maxLength` 40 for the commit and 200 for the title, and a value over `maxLength` is a broken
+     form (`FRAME_INVALID`). Those inputs never reach `START_INPUTS_INVALID`; `too_long` is reachable for a title only through
+     multi-byte characters (101 U+00E9 are 202 bytes). Either the table's `maxLength` (PRD N allows 40 or 64 for a commit) or
+     the V16 rows change; today the corpus follows the schema.
+3. **Foundation lane (pending).** A `START_INPUTS_INVALID` reply to any op but `command.workflow.start` is a host fault
+   (`semantic.error_op`, needs the op of the request that the reply answers). The client must treat it like any `FRAME_INVALID`
+   (F3): blank the view and enable no control. It must not take it for the form refusal of F21. No client code exists yet.
+   **The decoder calls `validateFrame(frame, ref, op, schemaStep)`**, the one entry point that runs the schema step and then the rules
+   (`checkSemanticAfterSchema` alone is the shape pass and the rules, for a caller that has run the schema itself; it answers
+   `semantic.unchecked` for a frame of the wrong shape, a missing `required` property or a leaf outside its `enum` or `const`, but
+   does not check the schema's bounds). **The decoder must pass the op of the pending request** to the semantic layer for every error reply (`check(ref, frame, op)`):
+   the layer throws `SemanticSchemaError` for an error reply without one, never passes it, because a reply carries no op of its
+   own and the rule cannot be applied without it. The same holds for the Python and Rust layers.
+   **An error reply that matches no pending request** (an unparseable `id`, a late reply, a duplicate) has no op to pass. The
+   decoder drops it, or handles it as `FRAME_INVALID`, before the semantic step; it never reaches `check` without an op. Any throw
+   out of `validateFrame` (a `SemanticSchemaError`, or anything else) counts as a rejection of the frame, never as an acceptance
+   and never as a crash that leaves the view as it was. There is no decoder in this repository yet, so nothing here wraps
+   `validateFrame` in a try and catch; the contract for the wrapper is this note, to be held by the foundation lane's decoder and
+   its tests.

@@ -94,10 +94,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/data/evidence_artifact/content_too_large",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "differs from size_bytes > 262144 or total_pages > 16",
   "repair": [

@@ -266,6 +266,7 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_providers/standing_policy.py'))
         self.assertTrue(core_coverage.within('oc_google/registration.py'))
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
+        self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
         self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
 
     def report(self, root, files):
@@ -727,6 +728,7 @@ class PortableTests(unittest.TestCase):
         expected = [
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_controller_core.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_orchestrator_text.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_orchestrator_module_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_account_binding.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_auth_offer.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_connect.py'),

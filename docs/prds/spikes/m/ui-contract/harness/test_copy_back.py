@@ -109,10 +109,16 @@ class CopyBackTest(unittest.TestCase):
         return harness / "copy_back.py", fixtures
 
     @staticmethod
-    def run_cli(script, cwd, *args):
+    def run_cli(script, cwd, *args, inherit=None):
+        """Run the script. INHERIT is a descriptor handed down as fd 9, as run.sh does with the lock it holds; none otherwise."""
+        def hand_down():
+            os.dup2(inherit, 9)  # a no-op when INHERIT is already 9, and then the descriptor is still close-on-exec:
+            os.set_inheritable(9, True)  # so make it inheritable in every case (and kept: close_fds is off below)
+
         return subprocess.run(
             [sys.executable, "-I", "-B", str(script), *args], cwd=cwd,
-            capture_output=True, text=True, timeout=60, check=False)
+            capture_output=True, text=True, timeout=60, check=False,
+            close_fds=inherit is None, preexec_fn=None if inherit is None else hand_down)
 
     def make_stage(self):
         stage = Path(self.scratch.name) / "stage.test"
@@ -147,10 +153,100 @@ class CopyBackTest(unittest.TestCase):
         stage = self.make_stage()
         with open(stage / ".lock", "rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            result = self.run_cli(script, stage / "out", "fixtures")
+            result = self.run_cli(script, stage / "out", "fixtures", inherit=lock.fileno())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((fixtures / "crew" / "a.json").read_text(), '{"ok": 1}\n')
         self.assertFalse((fixtures / "crew" / "old.json").exists())
+
+    def test_the_command_line_works_when_the_lock_is_already_fd_9(self):
+        """open() returns 9 when fds 3 to 8 are taken (a busy test runner): dup2(9, 9) must still hand the lock down.
+
+        fd 9 may already be open here (a runner started with `9</dev/null`): it is saved and closed first, and put
+        back afterwards, so the test does not depend on it being free.
+        """
+        script, fixtures = self.scratch_checkout()
+        stage = self.make_stage()
+        saved = None
+        try:
+            saved = (os.dup(9), os.get_inheritable(9))
+            os.close(9)
+        except OSError:  # fd 9 is free, as it usually is
+            pass
+        filler = []
+        try:
+            while (fd := os.open(os.devnull, os.O_RDONLY)) < 9:
+                filler.append(fd)
+            os.close(fd)  # the lowest free descriptor is now 9
+            with open(stage / ".lock", "rb") as lock:
+                self.assertEqual(lock.fileno(), 9)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = self.run_cli(script, stage / "out", "fixtures", inherit=lock.fileno())
+        finally:
+            for fd in filler:
+                os.close(fd)
+            if saved is not None:
+                os.dup2(saved[0], 9, inheritable=saved[1])
+                os.close(saved[0])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((fixtures / "crew" / "a.json").read_text(), '{"ok": 1}\n')
+
+    def test_the_command_line_refuses_a_stage_that_a_different_live_run_holds(self):
+        """A live holder of the lock is not enough: the caller's fd 9 must be this stage's own lock (same device and inode)."""
+        script, fixtures = self.scratch_checkout()
+        before = snapshot(fixtures)
+        stage = self.make_stage()
+        other = Path(self.scratch.name) / "stage.other"
+        other.mkdir()
+        (other / ".lock").touch()
+        unrelated = Path(self.scratch.name) / "unrelated"
+        unrelated.touch()
+        directory = os.open(stage, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        with open(stage / ".lock", "rb") as mine, open(other / ".lock", "rb") as theirs, open(unrelated, "rb") as plain, \
+                open(stage / ".lock", "rb") as reopened:
+            fcntl.flock(mine, fcntl.LOCK_EX)  # the stage is live: some run.sh holds it
+            fcntl.flock(theirs, fcntl.LOCK_EX)  # another run.sh is live too
+            cases = {
+                "no fd 9 at all": None,
+                "another live run's lock": theirs.fileno(),
+                "an unrelated regular file": plain.fileno(),
+                "a directory": directory,
+                "the stage's lock opened again, not held": reopened.fileno(),
+            }
+            for label, handed_down in cases.items():
+                with self.subTest(case=label):
+                    result = self.run_cli(script, stage / "out", "fixtures", inherit=handed_down)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("is not this stage's lock", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(snapshot(fixtures), before)
+            # the same lock file is the control: it is accepted
+            self.assertEqual(self.run_cli(script, stage / "out", "fixtures", inherit=mine.fileno()).returncode, 0)
+
+    def test_the_command_line_refuses_a_lock_that_was_replaced_after_the_run_took_it(self):
+        """The caller's fd 9 is the old .lock, and a live holder keeps the new one: not the same file, so refused."""
+        script, fixtures = self.scratch_checkout()
+        before = snapshot(fixtures)
+        stage = self.make_stage()
+        with open(stage / ".lock", "rb") as old:
+            (stage / ".lock").unlink()
+            (stage / ".lock").touch()
+            with open(stage / ".lock", "rb") as new:
+                fcntl.flock(new, fcntl.LOCK_EX)
+                result = self.run_cli(script, stage / "out", "fixtures", inherit=old.fileno())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is not this stage's lock", result.stderr)
+        self.assertEqual(snapshot(fixtures), before)
+
+    def test_an_unheld_stage_is_still_refused_as_unheld_even_when_fd_9_is_its_lock(self):
+        script, fixtures = self.scratch_checkout()
+        before = snapshot(fixtures)
+        stage = self.make_stage()
+        with open(stage / ".lock", "rb") as lock:  # fd 9 is the stage's lock, but nobody holds the flock
+            result = self.run_cli(script, stage / "out", "fixtures", inherit=lock.fileno())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not held by a running run.sh", result.stderr)
+        self.assertEqual(snapshot(fixtures), before)
 
     def test_the_command_line_refuses_a_dead_or_fake_stage(self):
         script, fixtures = self.scratch_checkout()
@@ -220,7 +316,7 @@ class CopyBackTest(unittest.TestCase):
         stage = self.make_stage()
         with open(stage / ".lock", "rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            result = self.run_cli(script, stage / "out", "fixtures")
+            result = self.run_cli(script, stage / "out", "fixtures", inherit=lock.fileno())
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("link or not a directory", result.stderr)
         self.assertEqual(snapshot(real), before)
