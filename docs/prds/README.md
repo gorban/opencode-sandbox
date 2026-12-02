@@ -77,22 +77,37 @@ reservation explicitly in this index.
     wiring, anti-forgery host-first `display_summary` binding, 1-token-per-byte worst-case spend
     reserves + overage audit, `budget_exhausted` vs. `ledger_unavailable` lifecycle,
     `ObserveOnlySupervisor.for_production(...)`, and out-of-scope / headroom / upsert hardening.
-  - [*] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
+  - [x] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
     `parallel_lanes`, coupled stage/subagent route pools & workflow queue with concurrency limits
-    and blocker annotations):** extend `oc_workflow/` and `oc_controller.py` for
+    and blocker annotations):** merged on `main` in PR `#269` (`dae1c5ee`, Gate 1 design in
+    [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Shipped
     `semantics_version = "wave2-statechart-v1"` (25-key covered run-lease body with anti-forgery
     `display_summary` and `worker_target` binding + 18-key `semantics_version`-dispatched resume
     entry), typed stage input/output contracts with origin-and-chooser provenance bindings and
     `workflow_stage_contract_changed` delta trigger, host-generated tables + allowlisted Mermaid
     diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`
-    with deterministic merge, coupled per-stage/subagent `(route_id, reasoning_effort)` pools
-    (`host_auto_fallback` with mandatory `QuotaLedger` reservation; `orchestrator_pick_from_pool`
-    remains `(decision needed)` in [prd_n1](prd_n1.md)), `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed
-    worker registry, workstation/remote concurrency caps and fail-closed blocker annotations
-    (`oc_workflow/queue.py`) — **PRD N workflows & supervision** (Gate 1 design in
-    [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Untouched seams:
+    with containerized hardened merge and verified delivery, coupled per-stage/subagent
+    `(route_id, reasoning_effort)` pools (`host_auto_fallback` with mandatory `QuotaLedger`
+    reservation; `orchestrator_pick_from_pool` remains `(decision needed)` in [prd_n1](prd_n1.md)),
+    `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed worker
+    registry, workstation/remote concurrency caps and fail-closed blocker annotations
+    (`oc_workflow/queue.py`).
+  - [*] **Wave 3A (live `nudge_bounded` & `orchestrator_signal` supervision actions, `FN_hat` /
+    `FP` drift alerts, per-record `calibration_examples_query`, and Tier-A `CalibrationReplayGrant`
+    replay):** extend `docs/prds/spikes/m/oc_coord_contract.py` (`CoordRole.WORKFLOW` ->
+    `TrustClass.SYSTEM_ALERT`, `[Workflow: <id>]` badge, non-control-priority invariant),
+    `oc_workflow/`, and `oc_controller.py` for `semantics_version = "wave3-supervision-v1"`
+    (27-key covered run-lease body + 18-key resume entry) and
+    `calibration_replay_grant` (`semantics_version = "wave3-calibration-replay-v1"`, 20-key
+    single-use short-TTL Tier-A grant bound to exact `candidate_rubric_digest` and
+    `authorized_sample_scope`), host-static `[templates]` with `workflow_template_changed` delta,
+    human `InputLease` auto-suspend + monotonic release grace window, nonce-framed canary-scanned
+    `IncidentDossier` wakes, rolling 24h `FP` / `FN_hat` drift advisories, per-record authorized
+    `calibration_examples_query` & scorecard, and offline-first `workflow_calibration_replay` —
+    **PRD N workflows & supervision** (Gate 1 design in
+    [WAVE3A_GATE1_WALKTHROUGH.md](spikes/n/WAVE3A_GATE1_WALKTHROUGH.md)). Untouched seams:
     `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`,
-    `oc_orchestrator/`, and `apps/dashboard/` remain untouched.
+    `oc_orchestrator/`, `apps/dashboard/`, and `docs/prds/spikes/m/oc_hub.py` remain untouched.
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.
