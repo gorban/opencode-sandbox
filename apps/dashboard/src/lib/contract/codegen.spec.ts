@@ -619,7 +619,72 @@ describe('the validators generator', () => {
     has('x = {a: 1, b(c) { return c; }};', METHOD);
     has('x = f({a: 1}, g(2));', METHOD);
     // what Ajv writes passes: a block that opens with if or for, an object of keys, and comparisons
-    expect(emittedProblems('if (a) { if (b) { x = 1; } for(let i0=0; i0<len0; i0++){ y = 2; } } z = {instancePath, schemaPath: 1, params: {limit: 1}};', want)).toEqual([]);
+    expect(emittedProblems('let x, y, z; if (a) { if (b) { x = 1; } for(let i0=0; i0<len0; i0++){ y = 2; } } z = {instancePath, schemaPath: 1, params: {limit: 1}};', want)).toEqual([]);
+  });
+
+  it('refuses an optional call and a new before anything but RegExp, and allows a property that is only called new', () => {
+    const want = new Set<string>();
+    const OPTIONAL = 'an optional call (?.( )';
+    const NEW = 'new before anything other than RegExp';
+    const found = (code: string): string[] => emittedProblems(code, want);
+    for (const code of ['validate63?.(schema28);', 'x = validate63 ?. (schema28);', 'x = data?.\n(1);', 'x = (isNaN)?.(1);']) {
+      expect(found(code).some((p) => p.startsWith(OPTIONAL)), code).toBe(true);
+    }
+    for (const code of ['new validate63(schema28);', 'x = new validate63(schema28);', 'x = new\nvalidate63(1);', 'x = new (Array)(3);', 'x = new RegExpX("a", "u");', 'x = new.target;', 'x = new Object();', 'x = new Function("return 1");']) {
+      expect(found(code).some((p) => p.startsWith(NEW)), code).toBe(true);
+    }
+    // not these: a property named new is only a property, `?.` without a call is refused elsewhere, and new RegExp( is the one construction Ajv writes
+    for (const code of ['x = data.new;', 'x = data1.new !== undefined;', 'x = renew(1);', 'x = new_value;', 'x = $new;', 'x = new RegExp("^a$", "u");']) {
+      expect(found(code).filter((p) => p.startsWith(NEW) || p.startsWith(OPTIONAL)), code).toEqual([]);
+    }
+  });
+
+  it('decides the pinned assignment and call patterns in under 50 ms on a 100,000 character adversarial input', () => {
+    const want = new Set<string>();
+    const long = 100_000;
+    const inputs = [
+      `validate9${' '.repeat(long)}= Object.keys;`, // a pinned target, a long gap, a form Ajv does not write: the message names the target without scanning back over the gap
+      `validate9${' '.repeat(long)}+= 1;`,
+      `${'validate9 '.repeat(long / 10)}= 1;`,
+      `${'len0 '.repeat(long / 5)}`,
+      `func0${' '.repeat(long)}.call(data, 0 );`,
+      `func0.call(${'a'.repeat(long)}, 0 );`,
+      `${'func0.call(data, 0 ) '.repeat(long / 20)}`,
+      `${'func0 '.repeat(long / 6)}`,
+      ' '.repeat(long),
+      `x = ${'.'.repeat(long)}`,
+      `x = ${'?.('.repeat(long / 3)}`,
+      `x = ${'new '.repeat(long / 4)}`
+    ];
+    for (const input of inputs) {
+      const started = performance.now();
+      const problems = emittedProblems(input, want);
+      const took = performance.now() - started;
+      expect(Array.isArray(problems), input.slice(0, 30)).toBe(true);
+      expect(took, `${input.slice(0, 30)}: ${took} ms`).toBeLessThan(50);
+    }
+    // and the message for a gap still names the target, not the gap
+    const named = emittedProblems(`validate9${' '.repeat(40)}= Object.keys;`, want).find((p) => p.startsWith('an assignment to validate9 of a form'));
+    expect(named).toBeDefined();
+  });
+
+  it('walks back over the brackets of a long text once, not once per bracket', () => {
+    const want = new Set<string>();
+    const long = 100_000;
+    // tens of thousands of brackets, each with a name or a chain before it: a walk back over the whole text from each would take seconds
+    const inputs = [
+      `func0.call(${'[]'.repeat(long / 2)}, 0 );`,
+      `x = data${'[0]'.repeat(long / 3)}`,
+      `${'f(schema1.oneOf[0].a.oneOf[1]) '.repeat(long / 30)}`,
+      `${'x[0]\n'.repeat(long / 5)}`,
+      `${'schema1.oneOf [0].a.oneOf[1];\n'.repeat(long / 30)}`
+    ];
+    for (const input of inputs) {
+      const started = performance.now();
+      expect(Array.isArray(emittedProblems(input, want)), input.slice(0, 30)).toBe(true);
+      const took = performance.now() - started;
+      expect(took, `${input.slice(0, 30)}: ${took} ms`).toBeLessThan(1000);
+    }
   });
 
   it('requires the one import of the length function exactly when a module calls it, under the name it calls', () => {
@@ -685,7 +750,9 @@ describe('the validators generator', () => {
       'x = schema12.oneOf[0].properties.a.oneOf[k];', 'x = schema12.oneOf[0].properties.a.oneOf["x"];', 'x = schema12.oneOf[0].properties.a.oneOf[0+1];',
       'x = schema12.oneOf[0].properties.a.oneOf[0]["constructor"];', 'x = schema12.properties[0].oneOf[1];', 'x = schema12.items[1].oneOf[0];', 'x = schema12.properties.a[0].oneOf[0];',
       'x = schema12.oneOf[0][1].oneOf[0];', 'x = f().oneOf[0].properties.a.oneOf[0];', 'x = a.schema12.oneOf[0].properties.b.oneOf[0];', 'x = schema12.oneOf[x].properties.a.oneOf[0];',
-      'x = schema12.oneOf[0].Properties.a.oneOf[0];', 'x = schema12.oneOf[0]..a.oneOf[0];'
+      'x = schema12.oneOf[0].Properties.a.oneOf[0];', 'x = schema12.oneOf[0]..a.oneOf[0];',
+      // the chain is whole: a gap before a bracket in it breaks it, and a bracket after a non-oneOf name never joins it
+      'x = schema12.oneOf [0];', 'x = schema12.oneOf [0].properties.a.oneOf[0];', 'x = schema12.oneOf\n[0].properties.a.oneOf[0];', 'x = schema12.properties.a[0].oneOf[0].b.oneOf[1];', 'x = data[0]data[i0];'
     ]) {
       expect(accessProblems(code), code).not.toEqual([]);
     }
@@ -867,11 +934,11 @@ describe('the validators generator', () => {
     has('--Object.hasOwn;', 'an increment or decrement of a member');
     has('data1[i0]--;', 'an increment or decrement of a member');
     // the words inside string literals are data, and the one read Ajv writes is allowed
-    expect(emittedProblems('const func9 = Object.prototype.hasOwnProperty; x = func9.call(data, "constructor"); y = "prototype __proto__";', want)).toEqual([]);
+    expect(emittedProblems('let x, y; const func9 = Object.prototype.hasOwnProperty; x = func9.call(data, "constructor"); y = "prototype __proto__";', want)).toEqual([]);
     // what Ajv does write: members of validate, evaluated and vErrors, and comparisons and arrows around members
     expect(
       emittedProblems(
-        'validate63.errors = [{instancePath}]; validate63.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false}; const evaluated0 = validate63.evaluated;' +
+        'let errors, g; validate63.errors = [{instancePath}]; validate63.evaluated = {"props":true,"dynamicProps":false,"dynamicItems":false}; const evaluated0 = validate63.evaluated;' +
           ' evaluated0.props = undefined; evaluated0.items = undefined; evaluated0.props = props3; vErrors.length = errors;' +
           ' if (data.a == 1 && data.b === 2 && data.c !== 3 && data.d <= 4 && data.e >= 5) { errors++; } g = data.m ? data.n : data.o;',
         want
@@ -881,11 +948,11 @@ describe('the validators generator', () => {
 
   it('checks the emitted module: require, import(, eval, Function, a constructor gadget, a timer, the flag string, the pattern set', () => {
     const want = new Set(['^a$']);
-    const site = 'const p = new RegExp("^a$", "u");';
+    const site = 'let x; const p = new RegExp("^a$", "u");';
     expect(emittedProblems(site, want)).toEqual([]);
     expect(emittedProblems(`${site} x = require("y");`, want)).toEqual(['a require( remains in the generated validators']);
     expect(emittedProblems(`${site} eval("1");`, want)).toEqual(['eval( or Function( in the generated validators (the CSP forbids it)']);
-    expect(emittedProblems(`${site} new Function("1");`, want)).toEqual(['eval( or Function( in the generated validators (the CSP forbids it)']);
+    expect(emittedProblems(`${site} new Function("1");`, want)).toEqual(['eval( or Function( in the generated validators (the CSP forbids it)', expect.stringContaining('new before anything other than RegExp')]);
     expect(emittedProblems(`${site} import("data:text/javascript,1");`, want)).toEqual(['an import( call in the generated validators', IMPORT_WORD]);
     expect(emittedProblems(`${site} import ("x");`, want)).toEqual(['an import( call in the generated validators', IMPORT_WORD]);
     expect(emittedProblems(`${site} setTimeout("x", 1);`, want)).toEqual(['a timer call in the generated validators']);
@@ -961,7 +1028,7 @@ describe('the validators generator', () => {
     expect(emittedProblems(`${site} export { a };`, want)).toEqual(['a re-export in the generated validators', EXPORT_OTHER]);
     // the plain property read Ajv would write for a property called constructor is refused too: the loader refuses such a property name
     expect(emittedProblems(`${site} if (data.constructor !== undefined) { key0 === "constructor"; }`, want)).toEqual([CONSTRUCTOR_TEXT]);
-    expect(emittedProblems(`${site} x = { "constructor": 1, "prototype": 2 }; y = "__proto__";`, want)).toEqual([]); // inside string literals the words are data
+    expect(emittedProblems(`${site} x = { "constructor": 1, "prototype": 2 }; let y; y = "__proto__";`, want)).toEqual([]); // inside string literals the words are data
     expect(emittedProblems('new RegExp("^a$", "ui");', want)).toEqual(['new RegExp( with flags "ui", want "u" exactly']);
     expect(emittedProblems('new RegExp("^a$");', want)[0]).toBe('1 new RegExp( site(s) are not new RegExp(<pattern>, "u")');
     expect(emittedProblems('new RegExp(p, "u");', want)[0]).toBe('1 new RegExp( site(s) are not new RegExp(<pattern>, "u")');

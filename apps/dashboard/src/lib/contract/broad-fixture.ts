@@ -98,7 +98,9 @@ export function writeBroadSchema(dir: string): void {
     events: { ev_one: obj({ event: { const: 'one' }, payload: { type: 'array', items: { type: 'array', items: ref('Leaves'), maxItems: 2 }, maxItems: 2 } }, ['event']) }
   };
   for (const name of BROAD_NAMES) {
-    writeFileSync(join(dir, `${name}.schema.json`), `${JSON.stringify({ $schema: 'https://json-schema.org/draft/2020-12/schema', $id: `${SCHEMA_BASE}${name}.schema.json`, $defs: defs[name] }, null, 2)}\n`);
+    const file = `${name}.schema.json`;
+    const schema = { $schema: 'https://json-schema.org/draft/2020-12/schema', $id: SCHEMA_BASE + file, $defs: defs[name] };
+    writeFileSync(join(dir, file), `${JSON.stringify(schema, null, 2)}\n`);
   }
   copyFileSync(join(REAL_SCHEMA, 'unicode-policy.json'), join(dir, 'unicode-policy.json'));
   const dispatch = { requests: { 'q.one': 'queries.schema.json#/$defs/req_one' }, responses: { 'q.one': 'queries.schema.json#/$defs/res_one' }, events: { 'e.one': 'events.schema.json#/$defs/ev_one' }, errors: 'envelope.schema.json#/$defs/error_response' };
@@ -132,21 +134,35 @@ export function renderBroad(): { [path: string]: string } {
   }
 }
 
-/** The fixture directory DIR as it is, keyed like renderBroad, and a line for every entry that is not a regular file. */
+/** What PATH is, looked at without following a link: nothing at all, a real directory, a regular file, or anything else (a link, a device, a socket). */
+function kindOf(path: string): 'missing' | 'directory' | 'file' | 'other' {
+  try {
+    const info = lstatSync(path);
+    if (info.isDirectory()) return 'directory';
+    return info.isFile() ? 'file' : 'other';
+  } catch {
+    return 'missing';
+  }
+}
+
+/** True when PATH is a real KIND, or is not there at all (so that it can be made); a link is neither. */
+function isOrWillBe(path: string, kind: 'directory' | 'file'): boolean {
+  return [kind, 'missing'].includes(kindOf(path));
+}
+
+/** The fixture directory DIR as it is, keyed like renderBroad, and a line for every entry that is not a regular file. DIR and each of its parts must be real directories. */
 function readFixture(dir: string): { files: { [path: string]: string }; problems: string[] } {
   const files: { [path: string]: string } = {};
   const problems: string[] = [];
   for (const part of PARTS) {
-    let names: string[];
-    try {
-      names = readdirSync(join(dir, part)).sort(byCodeUnit);
-    } catch {
-      problems.push(`${part}/: missing or unreadable`);
+    const kind = kindOf(join(dir, part));
+    if (kind !== 'directory') {
+      problems.push(kind === 'missing' ? `${part}/: missing or unreadable` : `${part}/: not a real directory (a link or a file)`);
       continue;
     }
-    for (const name of names) {
+    for (const name of readdirSync(join(dir, part)).sort(byCodeUnit)) {
       const path = join(dir, part, name);
-      if (lstatSync(path).isFile()) files[`${part}/${name}`] = readFileSync(path, 'utf8');
+      if (kindOf(path) === 'file') files[`${part}/${name}`] = readFileSync(path, 'utf8');
       else problems.push(`${part}/${name}: not a regular file`);
     }
   }
@@ -155,6 +171,7 @@ function readFixture(dir: string): { files: { [path: string]: string }; problems
 
 /** Check mode: the drift lines (empty when the fixture is exactly what the generators give for the scratch schema, and holds nothing else). */
 export function checkBroad(dir: string): string[] {
+  if (!isOrWillBe(dir, 'directory')) return ['the fixture directory is not a real directory (a link or a file)'];
   const want = renderBroad();
   const { files, problems } = readFixture(dir);
   for (const path of Object.keys(want)) {
@@ -165,16 +182,18 @@ export function checkBroad(dir: string): string[] {
   return problems.sort(byCodeUnit);
 }
 
-/** Write the fixture into DIR, replacing what is there; refuses to write through anything but a regular file. Returns the paths written. */
+/**
+ * Write the fixture into DIR, replacing what is there. DIR, `schema` and `generated` must each be a real directory (or not there yet, and then made) and every target
+ * a regular file (or not there yet): a link or anything else at any of them refuses the write, before the first file is written. Returns the paths written.
+ */
 export function writeBroad(dir: string): string[] {
   const files = renderBroad();
-  for (const path of Object.keys(files)) {
-    try {
-      if (!lstatSync(join(dir, path)).isFile()) throw new Error(`${path}: not a regular file`);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
-  }
+  const refuse = (path: string): never => {
+    throw new Error(`${path}: not a real directory or a regular file (a link, or something else)`);
+  };
+  if (!isOrWillBe(dir, 'directory')) refuse(dir);
+  for (const part of PARTS) if (!isOrWillBe(join(dir, part), 'directory')) refuse(part);
+  for (const path of Object.keys(files)) if (!isOrWillBe(join(dir, path), 'file')) refuse(path);
   for (const part of PARTS) mkdirSync(join(dir, part), { recursive: true });
   for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, path), text);
   return Object.keys(files);

@@ -2,7 +2,7 @@
 // Both generators render it, the rendered files are held to every rule (emittedProblems, importProblems, identifierProblems, typesProblems), the generated
 // validators agree with Ajv's interpreter on frames built from it, and the files are committed under harness/broad-fixture/ so that harness/test_generated.py
 // checks the same output with the Python rules, which cannot run the generators. `run.sh write-broad-fixture` refreshes them.
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,7 @@ import { writeGenerated } from './codegen';
 import { byCodeUnit, loadContract, parseRef, type Contract } from './codegen-model';
 import { declaredNames, renderTypes, typesProblems } from './codegen-types';
 import { emittedProblems, exportName, identifierProblems, importProblems, reachablePatterns, renderValidators } from './codegen-validators';
-import { BROAD_NAMES, checkBroad, fixtureName, renderBroad, runBroadCli, writeBroadSchema } from './broad-fixture';
+import { BROAD_NAMES, checkBroad, fixtureName, renderBroad, runBroadCli, writeBroad, writeBroadSchema } from './broad-fixture';
 import { SCHEMA_BASE } from './schema-index';
 
 const FIXTURE = fileURLToPath(new URL('../../../../../docs/prds/spikes/m/ui-contract/harness/broad-fixture/', import.meta.url));
@@ -31,6 +31,7 @@ const broadDir = (): string => {
   writeBroadSchema(d);
   return d;
 };
+const writeBroadInto = (dir: string): string[] => writeBroad(dir);
 const read = (dir: string, name: string): string => readFileSync(join(dir, name), 'utf8');
 
 describe('the broad scratch schema', () => {
@@ -180,17 +181,46 @@ describe('the broad scratch schema', () => {
     symlinkSync(join(dir, 'schema', 'index.json'), join(dir, 'generated', 'manifest.json'));
     lines.length = 0;
     expect(run([])).toBe(1);
-    expect(lines).toEqual(['generated/manifest.json: not a regular file']);
+    expect(lines).toEqual(['generated/manifest.json: not a real directory or a regular file (a link, or something else)']);
     rmSync(join(dir, 'generated', 'manifest.json'));
     rmSync(join(dir, 'schema'), { recursive: true });
     writeFileSync(join(dir, 'schema'), 'a file where a directory belongs');
     lines.length = 0;
     expect(run([])).toBe(1);
-    expect(lines[0]).toMatch(/ENOTDIR/);
+    expect(lines[0]).toMatch(/^schema: not a real directory or a regular file/);
     for (const argv of [['--bogus'], ['--check', '--check'], ['write']]) {
       lines.length = 0;
       expect(run(argv), argv.join(' ')).toBe(2);
       expect(lines).toEqual(['usage: broad-fixture [--check]']);
+    }
+  });
+
+  it('neither reads nor writes through a link at the fixture directory or at schema/ or generated/', () => {
+    const base = scratch();
+    const real = join(base, 'real');
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    expect(writeBroadInto(real)).toHaveLength(14);
+    expect(checkBroad(real)).toEqual([]);
+    const sentinel = (): string[] => readdirSync(outside);
+    // the fixture directory itself is a link to a real fixture: nothing is written through it, and it is not read as a fixture
+    const linked = join(base, 'linked');
+    symlinkSync(real, linked);
+    const before = readFileSync(join(real, 'generated', 'types.ts.txt'), 'utf8');
+    writeFileSync(join(real, 'generated', 'types.ts.txt'), 'stale\n');
+    expect(() => writeBroadInto(linked)).toThrow(/linked: not a real directory or a regular file/);
+    expect(readFileSync(join(real, 'generated', 'types.ts.txt'), 'utf8')).toBe('stale\n');
+    expect(checkBroad(linked)).toEqual(['the fixture directory is not a real directory (a link or a file)']);
+    writeFileSync(join(real, 'generated', 'types.ts.txt'), before);
+    // schema/ and generated/ are links to a directory elsewhere: nothing is written into it, and nothing is read from it
+    for (const part of ['schema', 'generated']) {
+      const dir = join(base, `part-${part}`);
+      expect(writeBroadInto(dir)).toHaveLength(14);
+      rmSync(join(dir, part), { recursive: true });
+      symlinkSync(outside, join(dir, part));
+      expect(() => writeBroadInto(dir), part).toThrow(new RegExp(`^${part}: not a real directory or a regular file`));
+      expect(sentinel(), part).toEqual([]);
+      expect(checkBroad(dir)).toContain(`${part}/: not a real directory (a link or a file)`);
     }
   });
 

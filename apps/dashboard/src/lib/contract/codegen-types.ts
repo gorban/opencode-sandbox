@@ -160,8 +160,8 @@ interface Structure {
 
 const count = (text: string, ch: string): number => text.split(ch).length - 1;
 
-/** The rules of position: a head only at the top, a property only inside an open object, a union row only after a line that awaits one, a name once. */
-function positionProblems(kind: 'head' | 'property' | 'union' | 'closer', name: string | undefined, bare: string, state: Structure, at: string): string[] {
+/** Where a line may stand: a head only at the top, a property only inside an open object, a union row only after a line that awaits one, a closer only when something is open, a name once. */
+function placeProblems(kind: 'head' | 'property' | 'union' | 'closer', name: string | undefined, state: Structure, at: string): string[] {
   const out: string[] = [];
   if (kind === 'head' && state.depth > 0) out.push(`${at}: a declaration inside an open type`);
   if (kind === 'head' && name !== undefined && state.declared.has(name)) out.push(`${at}: ${name} is declared twice`);
@@ -169,6 +169,11 @@ function positionProblems(kind: 'head' | 'property' | 'union' | 'closer', name: 
   if (kind === 'union' && !state.awaiting[state.depth]) out.push(`${at}: a union row with no union open`);
   if (kind === 'closer' && state.depth === 0) out.push(`${at}: a closing brace with nothing open`);
   if (name !== undefined) state.declared.add(name);
+  return out;
+}
+
+/** What the line does to the structure: the brace depth after it, and whether a union is awaited at the depth where it started or ended. */
+function advance(bare: string, state: Structure): void {
   const start = state.depth;
   const opens = count(bare, '{');
   const closes = count(bare, '}');
@@ -176,6 +181,12 @@ function positionProblems(kind: 'head' | 'property' | 'union' | 'closer', name: 
   if (opens > closes) state.awaiting[state.depth] = false; // a new object type: nothing is waiting inside it yet
   if (opens === 0 && closes === 0 && /[=:<]$/.test(bare)) state.awaiting[start] = true; // `=`, `:` and `Array<` each wait for a type, and a union may follow
   else if (bare.endsWith(';') && opens <= closes) state.awaiting[state.depth] = false;
+}
+
+/** The rules of position (placeProblems), then the line's effect on the structure (advance). */
+function positionProblems(kind: 'head' | 'property' | 'union' | 'closer', name: string | undefined, bare: string, state: Structure, at: string): string[] {
+  const out = placeProblems(kind, name, state, at);
+  advance(bare, state);
   return out;
 }
 

@@ -21,6 +21,10 @@ What it proves, and what it does not:
   Object.freeze, Object.create, the read Object.prototype.hasOwnProperty, Array.isArray), with the arguments of assign, freeze and create
   pinned (Object.assign(propsN | Object.create(null), ...), Object.freeze(Object.assign(Object.create(null), ...)), Object.create(null)), and
   RegExp only as `new RegExp(`. So `Object.defineProperty`, `Object.setPrototypeOf`, `Object.assign(Array, ...)` and an alias of Object are closed.
+  Member access and assignment are an allow-list: a `.` is only between a name (or the `]` of a pinned bracket) and a name with no space around it, a `[` after a name,
+  `]`, `)` or `}` is only a pinned access that follows its name directly, a `function` keyword is only the one signature at the start of a line, a bare name is
+  assigned, compounded or stepped only if the module declares it with let, const or var, isNaN and isFinite are only called on the input, labels are refused, and
+  so is any character outside printable ASCII outside a string literal.
   It also refuses an arrow function and a method shorthand (both bind parameters), checks every declarator of a const, let or var (not only the first) and
   refuses a pattern in any position, and pins computed keys: the only bracket accesses are `data[iN]` / `dataN[iN]` and `schemaN.oneOf[N]`, the `for` heads are
   pinned whole (the key loop over `Object.keys(data)` and the counted loop over `len`), and a loop variable is never declared or written outside its head, so
@@ -68,8 +72,10 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -134,8 +140,8 @@ PINNED_LISTS = {
 }
 FUNCTION_NAME = re.compile(r"\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)")
 DECLARATION = re.compile(r"\b(?:const|let|var)\s+")
-FOR_OPEN = re.compile(r"\bfor\s*\($")
-SIGNATURE = re.compile(r"function validate[0-9]+\(data, \{instancePath= 0 , parentData, parentDataProperty, rootData=data, dynamicAnchors=\{\}\}=\{\}\)\{")
+# The one signature Ajv writes, at the start of a line: a function keyword anywhere else (an expression, a statement after something else) is not a validator and is refused.
+SIGNATURE = re.compile(r"^function validate[0-9]+\(data, \{instancePath= 0 , parentData, parentDataProperty, rootData=data, dynamicAnchors=\{\}\}=\{\}\)\{", re.M)
 IDENTIFIER_LIST = "generated-identifiers.json"
 # Words that give a way to the function constructor or to a prototype: refused as text outside a string literal, member positions included. Ajv emits
 # none of them, except the read Object.prototype.hasOwnProperty that its ownProperties option writes (the one exception, unless it is assigned to).
@@ -144,9 +150,7 @@ ALLOWED_READ = re.compile(r"\bObject\.prototype\.hasOwnProperty\b(?!\s*=(?!=))")
 # Ajv assigns only these members, whole: validate12.errors, validate12.evaluated, evaluated3.props, evaluated3.items, vErrors.length; never to a global,
 # an alias such as func9, or data. It also never increments or decrements a member.
 ASSIGNABLE_TARGET = re.compile(r"validate[0-9]+\.(?:errors|evaluated)|evaluated[0-9]+\.(?:props|items)|vErrors\.length")
-MEMBER_CHAIN = r"(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)((?:\.[A-Za-z0-9_]+|\[[^\]\n]*\])+)"
 ASSIGNMENT = r"(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])"
-MEMBER_ASSIGNMENT = re.compile(MEMBER_CHAIN + r"\s*" + ASSIGNMENT)
 # `] =` and `} =` end a destructuring target ([Array.isArray] = [isNaN], ({a: Array.isArray} = {a: isNaN})); Ajv writes none outside its one signature.
 DESTRUCTURING_TARGET = re.compile(r"[\]}]\s*=(?![=>])")
 # Every for head Ajv writes, whole up to its `{`: the key loop over the input's own keys, or the counted loop over an array. The iterated expression is pinned
@@ -184,7 +188,6 @@ PINNED_ASSIGNMENTS = (
     (r"validate[0-9]+\.evaluated", re.compile(r"\s*\{ 0 :(?:true|false)(?:, 0 :(?:true|false)){1,2}\}\s*;")),
 )
 BUILTIN_ROOT = re.compile(r"(?<![A-Za-z0-9_$.])(Object|Array|RegExp)\b")
-MEMBER_STEP = re.compile(r"(?:\+\+|--)\s*" + MEMBER_CHAIN + "|" + MEMBER_CHAIN + r"\s*(?:\+\+|--)")
 
 
 def free_identifiers(bare):
@@ -211,33 +214,84 @@ def list_problems(lst):
     return out
 
 
+def opens_for(bare, index):
+    """True when the text before INDEX ends in `for(` (whitespace may stand around the paren): looked at from INDEX back, so a long text is not scanned for each declaration."""
+    end = index
+    while end > 0 and bare[end - 1].isspace():
+        end -= 1
+    if end == 0 or bare[end - 1] != "(":
+        return False
+    end -= 1
+    while end > 0 and bare[end - 1].isspace():
+        end -= 1
+    return re.search(r"(?<![\w$])for\Z", bare[max(0, end - 4) : end]) is not None
+
+
+def join_run(runs, depth, start):
+    """A run is the declarations that began at the same bracket depth and are still open: its base depth, where each declaration that has not met a comma began, and where
+    the segment after the last comma began (the same for every declaration of the run)."""
+    if runs and runs[-1]["base"] == depth:
+        runs[-1]["firsts"].append(start)
+    else:
+        runs.append({"base": depth, "firsts": [start], "shared": None})
+
+
+def emit_run(run, end, bare, out):
+    out.extend(bare[start:end] for start in run["firsts"])
+    if run["shared"] is not None:
+        out.append(bare[run["shared"] : end])
+    run["firsts"] = []
+
+
+def split_run(runs, depth, at, bare, out):
+    """A `,` at the depth of the top run ends its segment and starts the next."""
+    if runs and runs[-1]["base"] == depth:
+        emit_run(runs[-1], at, bare, out)
+        runs[-1]["shared"] = at + 1
+
+
+def end_run(runs, depth, at, bare, out):
+    """A `;` or a closing bracket at the depth of the top run ends it."""
+    if runs and runs[-1]["base"] == depth:
+        emit_run(runs[-1], at, bare, out)
+        runs.pop()
+
+
 def declarators(bare):
-    """The declarators of every const, let and var statement, split at the commas outside brackets; the heads of for are pinned elsewhere and skipped."""
+    """The declarators of every const, let and var statement, split at the commas outside brackets (the heads of for are pinned elsewhere and skipped), and whether a
+    ( [ or { is still open inside a declaration at the end of the text. One pass over the text, each character visited once: a declaration nested in another is a run
+    of its own and costs nothing per character. The end of the text ends every run, so an unclosed `const data(` ends the scan and is reported, never waited for."""
     out = []
-    for match in DECLARATION.finditer(bare):
-        if FOR_OPEN.search(bare[max(0, match.start() - 12) : match.start()]):
-            continue
-        depth, start, i = 0, match.end(), match.end()
-        while True:
-            ch = bare[i] if i < len(bare) else ";"  # the end of the text ends the statement
-            if ch in "([{":
-                depth += 1
-            elif ch in ")]}" and depth > 0:
-                depth -= 1
-            elif ch == "," and depth == 0:
-                out.append(bare[start:i])
-                start = i + 1
-            elif depth == 0 and (ch == ";" or ch in ")]}"):
-                out.append(bare[start:i])
-                break
-            i += 1
-    return out
+    starts = [m.end() for m in DECLARATION.finditer(bare) if not opens_for(bare, m.start())]
+    runs, depth, nxt = [], 0, 0
+    for i, ch in enumerate(bare):
+        while nxt < len(starts) and starts[nxt] == i:
+            join_run(runs, depth, i)
+            nxt += 1
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            end_run(runs, depth, i, bare, out)
+            depth = max(0, depth - 1)
+        elif ch == ";":
+            end_run(runs, depth, i, bare, out)
+        elif ch == ",":
+            split_run(runs, depth, i, bare, out)
+    for _ in starts[nxt:]:
+        join_run(runs, depth, len(bare))  # a declaration that begins at the very end is an empty declarator
+    unclosed = bool(runs) and depth > runs[0]["base"]
+    for run in reversed(runs):
+        emit_run(run, len(bare), bare, out)
+    return out, unclosed
 
 
 def declaration_problems(bare, locals_, declarable):
     """Every declarator, not only the first: a plain name that is a generated local or a declared export, never a loop variable or a function name, no pattern."""
     out = []
-    for declarator in declarators(bare):
+    declared, unclosed = declarators(bare)
+    if unclosed:
+        out.append("a const, let or var with a ( [ or { still open at the end of the text: the declaration never ends")
+    for declarator in declared:
         found = re.match(r"\s*([A-Za-z_$][A-Za-z0-9_$]*)", declarator)
         if found is None:
             out.append("a const, let or var that does not declare a plain name (a destructuring pattern)")
@@ -294,22 +348,31 @@ def target_problems(name, bare):
 
 
 # The whole calls of funcN: .call( on the input or a schema's properties with a literal or a loop key, and the imported length function on the input.
-FUNC_CALL = re.compile(r"\.call\((?:data[0-9]*|schema[0-9]+(?:\.\w+|\[[0-9]+\])*), (?: 0 |key[0-9]+)\)|\(data[0-9]*\)")
+# The whole calls of funcN, as three small patterns: the length call, the .call with its subject taken as the run of name characters up to the comma, and the subject on its own.
+LENGTH_CALL = re.compile(r"\(data[0-9]*\)")
+PROPERTY_CALL = re.compile(r"\.call\(([\w.\[\]]+), ( 0 |key[0-9]+)\)")
+CALL_SUBJECT = re.compile(r"data[0-9]*|schema[0-9]+(?:\.\w+|\[[0-9]+\])*")
+
+
+def is_func_call(rest):
+    if LENGTH_CALL.match(rest):
+        return True
+    call = PROPERTY_CALL.match(rest)
+    return call is not None and CALL_SUBJECT.fullmatch(call.group(1)) is not None
 
 
 def alias_problems(name, bare):
     """No variable is pointed at a built-in: each pinned target is only assigned the forms Ajv writes, and funcN is only declared, .call-ed or called."""
     out = []
     for target, value in PINNED_ASSIGNMENTS:
-        for match in re.finditer(r"(?<![A-Za-z0-9_$.])" + target + r"\s*" + ASSIGN_OP, bare):
+        for match in re.finditer(r"(?<![A-Za-z0-9_$.])(" + target + r")\s*" + ASSIGN_OP, bare):
             rest = bare[match.end() : match.end() + 400]
             if not value.match(rest):
-                target_text = match.group().strip().rstrip("=+-*/%&|^<>?").strip()
-                out.append(f"{name}: an assignment to {target_text} of a form Ajv does not write ({match.group().strip()}{rest[:30].splitlines()[0] if rest else ''})")
+                out.append(f"{name}: an assignment to {match.group(1)} of a form Ajv does not write ({match.group().strip()}{rest[:30].splitlines()[0] if rest else ''})")
     for match in re.finditer(r"(?<![A-Za-z0-9_$.])func[0-9]+\b", bare):
         rest = bare[match.end() : match.end() + 400]
         declaration = rest.startswith(" = Object.prototype.hasOwnProperty;") and bare[max(0, match.start() - 8) : match.start()].endswith("const ")
-        if not declaration and not FUNC_CALL.match(rest):
+        if not declaration and not is_func_call(rest):
             out.append(f"{name}: {match.group()} used other than as its declaration or as a call, {match.group()}.call( or {match.group()}( (an alias of a built-in or of the imported length function)")
     return out
 
@@ -341,50 +404,199 @@ METHOD_SHORTHAND = re.compile(r"[{,]\s*(?!(?:if|for)\b)[A-Za-z_$][A-Za-z0-9_$]*\
 
 
 # The schema a `oneOf[N]` is read from: schemaN, then any chain of property-name segments (the 2.2 property grammar, as in subset.ts) and of branches of an outer
-# oneOf (.oneOf[digits], a number in brackets only directly after .oneOf), then .oneOf.
-ONE_OF_ROOT = re.compile(r"schema[0-9]+(?:\.[a-z][a-z0-9_]{0,47}|\.oneOf\[[0-9]+\])*\.oneOf")
+# oneOf (.oneOf[digits], a number in brackets only directly after .oneOf), then .oneOf. It is checked in two parts so that a long chain is checked in linear time:
+# a name with no brackets in it is a ROOT (it starts at schemaN), and the name after a branch bracket is a TAIL (the rest of the chain), which counts only when the
+# bracket before it was itself an accepted oneOf[N] access.
+SEGMENTS = r"(?:\.[a-z][a-z0-9_]{0,47})*\.oneOf"
+ONE_OF_ROOT = re.compile(r"schema[0-9]+" + SEGMENTS)
+ONE_OF_TAIL = re.compile(SEGMENTS)
+BRANCH = re.compile(r"\[[0-9]{1,28}\]\Z")
 
 
 def bracket_problems(name, bare):
     """Computed keys: Ajv writes exactly two bracket accesses, data[iN] / dataN[iN] (an array element at a counter) and schemaN.<property names>.oneOf[N]; every
     other [ that follows a name, ], ) or `?.` is refused, so a key built at run time (data[k] with k = "constr" + "uctor") cannot be used. The text before a [ is
-    found by stepping back over whitespace, however much there is, and then over the whole chain of name characters and dots, so neither padding nor a long
-    chain can move the root out of sight."""
+    found by stepping back over whitespace, however much there is, and then over the run of name characters and dots, so neither padding nor a long chain can
+    move the root out of sight. Returns the problems and the index of the `]` of every accepted access: the only `]` that a `.` may follow."""
     out = []
+    closes = set()
+    branches = set()  # the index of the [ of every accepted oneOf[N] access that follows its name directly
     for match in re.finditer(r"\[", bare):
         end = match.start()
         while end > 0 and bare[end - 1].isspace():
             end -= 1
-        if not re.search(r"[\w$\])]$|\?\.$", bare[max(0, end - 2) : end]):
-            continue  # an array literal, not an access
+        if not re.search(r"[\w$\])}]$|\?\.$", bare[max(0, end - 2) : end]):
+            continue  # an array literal, not an access (`?.[` is one, and so is `}[`: an object or function expression ends there)
         content = re.match(r"[^\]\n]*", bare[match.end() : match.end() + 200]).group()
-        start = end
-        while start > 0:
-            if bare[start - 1].isalnum() or bare[start - 1] in "_$.":
-                start -= 1
-                continue
-            # a branch of an outer oneOf, [digits], is stepped over (the pattern below allows it only directly after .oneOf); any other bracket ends the walk
-            branch = re.search(r"\[[0-9]{1,28}\]\Z", bare[max(0, start - 30) : start])
-            if branch is None:
-                break
-            start -= len(branch.group())
-        word = bare[start:end]
-        allowed = (re.fullmatch(r"data[0-9]*", word) and re.fullmatch(r"i[0-9]+", content)) or (ONE_OF_ROOT.fullmatch(word) and re.fullmatch(r"[0-9]+", content))
-        if not allowed:
-            out.append(f"{name}: a bracket access that is not one Ajv writes ({bare[max(0, end - 24) : end].strip()}[{content}])")
+        problem = access_problem(name, bare, match, end, content, branches)
+        if problem is not None:
+            out.append(problem)
+        else:
+            closes.add(match.end() + len(content))
+    return out, closes
+
+
+def access_problem(name, bare, match, end, content, branches):
+    """The problem with the bracket access at MATCH, whose name ends at END, or None when it is one of the two Ajv writes. An accepted oneOf[N] is added to BRANCHES."""
+    start = end
+    while start > 0 and (bare[start - 1].isalnum() or bare[start - 1] in "_$."):
+        start -= 1
+    word = bare[start:end]
+    branch = BRANCH.search(bare[max(0, start - 30) : start])
+    chained = branch is not None and start - len(branch.group()) in branches
+    one_of = (ONE_OF_TAIL if chained else ONE_OF_ROOT).fullmatch(word) is not None and re.fullmatch(r"[0-9]+", content) is not None
+    direct = end == match.start()  # no space between the name and the bracket: Ajv writes none
+    if one_of and direct:
+        branches.add(match.start())
+    element = branch is None and re.fullmatch(r"data[0-9]*", word) is not None and re.fullmatch(r"i[0-9]+", content) is not None
+    if direct and (one_of or element):
+        return None
+    return f"{name}: a bracket access that is not one Ajv writes ({bare[max(0, end - 24) : end].strip()}[{content}])"
+
+
+LABEL = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*(?=\s*:)", re.A)
+
+
+def label_problems(name, bare):
+    """A label (`name:` where a statement starts, after `;`, `}` or `)` or at the start of the text) gives `break name` somewhere to go; Ajv writes none. Object keys follow
+    `{` or `,`, and a ternary's `:` follows an expression."""
+    for match in LABEL.finditer(bare):
+        end = match.start()
+        while end > 0 and bare[end - 1].isspace():
+            end -= 1
+        if end == 0 or bare[end - 1] in ";})":
+            return [f"{name}: a label ({match.group()}:) (Ajv emits none)"]
+    return []
+
+
+def is_member_dot(bare, dot, closes):
+    prev = bare[dot - 1] if dot > 0 else ""
+    nxt = bare[dot + 1] if dot + 1 < len(bare) else ""
+    if prev.isdecimal() and nxt.isdecimal():
+        return True  # a decimal number
+    if not re.fullmatch(r"[A-Za-z_$]", nxt):
+        return False
+    if prev == "]":
+        return dot - 1 in closes  # only the ] of an access that bracket_problems accepted: [data].length is no member access
+    start = dot
+    while start > 0 and (bare[start - 1].isalnum() or bare[start - 1] in "_$"):
+        start -= 1
+    return start < dot and re.fullmatch(r"[A-Za-z_$]", bare[start]) is not None  # a name, not a number: 0.5.x is no member access
+
+
+def member_problems(name, bare, closes):
+    """Member access, as an allow-list. Ajv writes a `.` only between a name and a name (validate12.errors, data.kind), after the `]` of a pinned bracket access
+    (schema3.oneOf[0].properties), or inside a decimal number (0.5); never after whitespace, a `)` or a `}`, never before whitespace, never on a literal. So a receiver that is
+    a parenthesised expression, an object literal, a function expression or a call ((data).pwn, {}["k"].x, f().x, data .pwn) is refused at its dot. The first bad dot is reported."""
+    dot = bare.find(".")
+    while dot != -1:
+        if not is_member_dot(bare, dot, closes):
+            return [f"{name}: a \".\" that is not a member access in a form Ajv writes ({bare[max(0, dot - 12) : dot + 12].strip()}): no receiver but a name or a pinned bracket access, and no space before or after"]
+        dot = bare.find(".", dot + 1)
+    return []
+
+
+# Member chains, in one pass left to right. A chain is a root name, then .name and [...] segments one after the other with nothing between them. The roots are the names
+# that no name or `]` and dot precede, so (data).x.y has the root x, and a chain is parsed once, from its root: a segment is jumped over, never scanned again from a
+# later name, so the work is linear however long the chain is and however many brackets are nested in it.
+ROOT = re.compile(r"(?<![\w$])(?<![\w$\]]\.)[A-Za-z_$][\w$]*", re.A)
+NAME_RUN = re.compile(r"\w+", re.A)
+ASSIGN_AFTER = re.compile(r"\s*" + ASSIGNMENT, re.A)
+STEP_AFTER = re.compile(r"\s*(?:\+\+|--)", re.A)
+
+
+def stops_of(bare):
+    """For each index, the index of the first `]` or newline at or after it (the text length when there is none), so that a bracket segment is jumped over."""
+    stops = [len(bare)] * (len(bare) + 1)
+    for i in range(len(bare) - 1, -1, -1):
+        stops[i] = i if bare[i] in "]\n" else stops[i + 1]
+    return stops
+
+
+def chain_end(bare, index, stops):
+    """The end of the chain whose root name ends at INDEX: the .name and [...] segments that follow it directly."""
+    end = index
+    while True:
+        if bare.startswith(".", end):
+            word = NAME_RUN.match(bare, end + 1)
+            if word is None:
+                return end
+            end = word.end()
+        elif bare.startswith("[", end) and bare.startswith("]", stops[end + 1]):
+            end = stops[end + 1] + 1
+        else:
+            return end
+
+
+def step_before(bare, start):
+    end = start
+    while end > 0 and bare[end - 1].isspace():
+        end -= 1
+    return bare[max(0, end - 2) : end] in ("++", "--")
+
+
+def tampering_problems(name, bare):
+    """An assignment to, or an increment of, a member of anything but the few roots Ajv writes: Object.hasOwn = isNaN, func9.call = f, data.x = 1."""
+    out = []
+    stops = stops_of(bare)
+    for match in ROOT.finditer(bare):
+        end = chain_end(bare, match.end(), stops)
+        if end == match.end():
+            continue  # a name with no member after it: bare assignments are decided by assignment_problems
+        chain = bare[match.start() : end]
+        assigned = ASSIGN_AFTER.match(bare, end)
+        if assigned is not None and not ASSIGNABLE_TARGET.fullmatch(chain):
+            out.append(f"{name}: an assignment to a member of {match.group()} ({chain}{assigned.group().rstrip()}): Ajv assigns only to validate.errors, evaluated.props and the like")
+        if STEP_AFTER.match(bare, end) is not None or step_before(bare, match.start()):
+            out.append(f"{name}: an increment or decrement of a member ({chain}): Ajv writes none")
     return out
 
 
+# Three small patterns, not one: a name assigned or compounded, a name stepped after it (x++), and a name stepped before it (++x).
+ASSIGNED_NAME = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*" + ASSIGNMENT, re.A)
+STEPPED_AFTER = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\+\+|--)", re.A)
+STEPPED_BEFORE = re.compile(r"(?:\+\+|--)\s*([A-Za-z_$][\w$]*)", re.A)
+DECLARED_NAME = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)", re.A)
+
+
+def assignment_problems(name, code):
+    """A bare name is assigned, compounded or stepped only if the module declares it with let, const or var: `isNaN = f`, `isFinite ||= f`, `undefined = 1`, `Object++`,
+    `func63 = f` (the import) and a parameter such as `data = f` all write to something Ajv's code never writes to."""
+    bare = SIGNATURE.sub("", code)  # the defaults of the one signature (rootData=data) are not assignments
+    declared = {m.group(1) for m in DECLARED_NAME.finditer(bare)}
+    for declarator in declarators(bare)[0]:
+        first = re.match(r"\s*([A-Za-z_$][\w$]*)", declarator, re.A)
+        if first is not None:
+            declared.add(first.group(1))
+    unknown = sorted({m.group(1) for pattern in (ASSIGNED_NAME, STEPPED_AFTER, STEPPED_BEFORE) for m in pattern.finditer(bare)} - declared)
+    return [f"{name}: an assignment to, or an increment of, {target}, which the module does not declare with let, const or var (Ajv writes only to its own locals: a global such as isNaN, a parameter or the import is never a target)" for target in unknown]
+
+
+GLOBAL_CALL = re.compile(r"(?<![\w$.])(?:isNaN|isFinite)(?![\w$])(?!\(data[0-9]*\))")
+
+
+def global_call_problems(name, bare):
+    """isNaN and isFinite are the allowed globals that can be called; Ajv calls them on the input only, isNaN(data1). Any other use (an alias, a read, isNaN["k"]) is refused."""
+    if GLOBAL_CALL.search(bare):
+        return [f"{name}: isNaN or isFinite used other than as isNaN(dataN) or isFinite(dataN) (an alias, a read or a member: Ajv calls them on the input only)"]
+    return []
+
+
 def shape_problems(name, bare):
-    """What Ajv never writes: an arrow function, a method shorthand (both bind parameters), and a write to a loop variable outside its for head."""
+    """What Ajv never writes: an arrow function, a method shorthand (both bind parameters), an optional call `?.(`, `new` before anything but `RegExp`, and a write to a loop variable outside its for head."""
     out = []
     if "=>" in bare:
         out.append(f"{name}: an arrow function (=>) (Ajv emits none)")
+    if re.search(r"\?\.\s*\(", bare):
+        out.append(f"{name}: an optional call (?.( ) (Ajv emits none: it would call something that may be absent)")
+    if re.search(r"(?<![\w$.])new\b(?!\s+RegExp\b)", bare):
+        out.append(f"{name}: new before anything other than RegExp (Ajv emits none: it would construct a function the module declares)")
     if METHOD_SHORTHAND.search(bare):
         out.append(f"{name}: a method shorthand or a call right after {{ or , (it can bind parameters; Ajv emits none)")
     if LOOP_VARIABLE_WRITE.search(LOOP_HEAD_ANY.sub("for(){", bare)):
         out.append(f"{name}: a loop variable (keyN, iN) written outside its for head: it must stay the loop key or counter")
-    return out + bracket_problems(name, bare)
+    problems, closes = bracket_problems(name, bare)
+    return out + label_problems(name, bare) + member_problems(name, bare, closes) + problems
 
 
 # The tables at the end of a validators module, whole: nothing but rows of `"wire name": validate_<file>_<def>,` between the braces.
@@ -547,6 +759,8 @@ def file_problems(name, text, schema_digest, type_names, identifiers, derived):
     imported = {m.group(1) for line in import_lines if (m := IMPORT_LINE.match(line))}
     if len(imports) != len(import_lines) or len(import_lines) != len(imported) or called != imported or len(called) > 1:
         out.append(f"{name}: want exactly one import funcN from \"../ucs2length\", of that form, when the module calls funcN( for a length, with the name it calls, and none when it does not")
+    if re.search(r"[^\t\n\x20-\x7e]", bare):
+        out.append(f"{name}: a character outside printable ASCII (or a tab or newline) outside a double-quoted string (Ajv emits none: a non-ASCII name is read differently by different tools)")
     if re.search(r"[/'`\"\\]", bare):
         out.append(f"{name}: a /, ' or backtick, or a quote or backslash, outside a double-quoted one-line string (a comment, regex literal, division, template, line continuation or unterminated string; Ajv emits none)")
     # import"spec"; is a side-effect import with no space, so the text import is refused anywhere, fused into a word or not; and the only export
@@ -568,11 +782,9 @@ def file_problems(name, text, schema_digest, type_names, identifiers, derived):
         # a whole token: data.prototype_id is a property of another name and passes, .prototype and .constructor are refused
         if re.search(r"(?<![A-Za-z0-9_$])" + re.escape(word) + r"(?![A-Za-z0-9_$])", unread):
             out.append(f"{name}: the text {word} outside a string literal (a way to the function constructor or a prototype; Ajv emits none)")
-    for match in MEMBER_ASSIGNMENT.finditer(bare):
-        if not ASSIGNABLE_TARGET.fullmatch(match.group(1) + match.group(2)):
-            out.append(f"{name}: an assignment to a member of {match.group(1)} ({match.group(0).strip()}): Ajv assigns only to validate.errors, evaluated.props and the like")
-    for match in MEMBER_STEP.finditer(bare):
-        out.append(f"{name}: an increment or decrement of a member ({match.group(0).strip()}): Ajv writes none")
+    out += tampering_problems(name, bare)
+    out += assignment_problems(name, bare)
+    out += global_call_problems(name, bare)
     out += identifier_problems(name, bare, identifiers, derived)
     pins = SCHEMA_DIGEST.findall(text)
     if pins != [schema_digest]:
@@ -874,6 +1086,35 @@ class TamperedGeneratedTest(unittest.TestCase):
                 self.assertTrue(refused(text), label)
         self.edit("types.ts", lambda t: 'import x from "y";\n' + t)
         self.assert_problem("types.ts: an import")
+
+    def test_an_optional_call_and_a_new_before_anything_but_regexp_are_refused(self):
+        optional = "an optional call (?.( )"
+        new = "new before anything other than RegExp"
+        self.check_lines([(line, (optional,)) for line in (
+            "validate63?.(schema28);", "x = validate63 ?. (schema28);", "x = data?.\n(1);", "x = (isNaN)?.(1);")])
+        self.check_lines([(line, (new,)) for line in (
+            "new validate63(schema28);", "x = new validate63(schema28);", "x = new\nvalidate63(1);", "x = new (Array)(3);", 'x = new RegExpX("a", "u");', "x = new.target;",
+            "x = new Object();", 'x = new Function("return 1");')])
+        # a property that is only called new, a longer name, and the one construction Ajv writes
+        self.assert_clean((
+            "x = data.new;", "x = data1.new !== undefined;", "x = renew(1);", "x = new_value;", "x = $new;", 'x = new RegExp("^a$", "u");'), (optional, new))
+
+    def test_the_pinned_patterns_decide_a_long_adversarial_input_in_linear_time(self):
+        long = 100_000
+        inputs = (
+            "validate9" + " " * long + "= Object.keys;", "validate9" + " " * long + "+= 1;", "validate9 " * (long // 10) + "= 1;", "len0 " * (long // 5),
+            "func0" + " " * long + ".call(data, 0 );", "func0.call(" + "a" * long + ", 0 );", "func0.call(" + "[]" * (long // 2) + ", 0 );", "func0.call(data, 0 ) " * (long // 20),
+            "func0 " * (long // 6), " " * long, "x = " + "." * long, "x = " + "?.(" * (long // 3), "x = " + "new " * (long // 4), "x = data" + "[0]" * (long // 3),
+            "x = schema1" + ".oneOf[0]" * (long // 9), "x = schema1" + ".oneOf[0].a" * (long // 11) + "[0];",
+        )
+        for text in inputs:
+            for check in (alias_problems, shape_problems, lambda name, bare: builtin_problems(name, bare, []), target_problems):
+                started = time.perf_counter()
+                self.assertIsInstance(check("validators-events.ts", text), list)
+                took = time.perf_counter() - started
+                # Python does about 3 microseconds of work per bracket or match, so 50,000 of them take a few hundred milliseconds; a pattern that backtracks takes tens of seconds
+                self.assertLess(took, 1.0, f"{text[:30]!r}: {took * 1000:.1f} ms")
+        self.assertIn("an assignment to validate9 of a form", alias_problems("f", "validate9" + " " * 40 + "= Object.keys;")[0])
 
     def test_code_that_could_run_something_is_refused(self):
         for label, code in (
@@ -1422,7 +1663,9 @@ class TamperedGeneratedTest(unittest.TestCase):
             "x = schema12.oneOf[0].properties.a.oneOf[k];", 'x = schema12.oneOf[0].properties.a.oneOf["x"];', "x = schema12.oneOf[0].properties.a.oneOf[0+1];",
             'x = schema12.oneOf[0].properties.a.oneOf[0]["constructor"];', "x = schema12.properties[0].oneOf[1];", "x = schema12.items[1].oneOf[0];", "x = schema12.properties.a[0].oneOf[0];",
             "x = schema12.oneOf[0][1].oneOf[0];", "x = f().oneOf[0].properties.a.oneOf[0];", "x = a.schema12.oneOf[0].properties.b.oneOf[0];", "x = schema12.oneOf[x].properties.a.oneOf[0];",
-            "x = schema12.oneOf[0].Properties.a.oneOf[0];", "x = schema12.oneOf[0]..a.oneOf[0];")])
+            "x = schema12.oneOf[0].Properties.a.oneOf[0];", "x = schema12.oneOf[0]..a.oneOf[0];",
+            # the chain is whole: a gap before a bracket in it breaks it, and a bracket after a non-oneOf name never joins it
+            "x = schema12.oneOf [0];", "x = schema12.oneOf [0].properties.a.oneOf[0];", "x = schema12.oneOf\n[0].properties.a.oneOf[0];", "x = schema12.properties.a[0].oneOf[0].b.oneOf[1];", "x = data[0]data[i0];")])
         self.assert_clean((
             "x = schema12.oneOf[0];", "x = schema12.properties.rows.items.oneOf[3];", "x = schema1.properties.a.items.items.items.oneOf[12];",
             "x = schema5.properties." + "a" * 48 + ".oneOf[0];",
@@ -1646,6 +1889,218 @@ class TamperedGeneratedTest(unittest.TestCase):
     def test_ucs2length_must_be_beside_generated_not_in_it(self):
         (self.contract / "ucs2length.ts").unlink()
         self.assert_problem("ucs2length.ts: missing from contract/")
+
+
+class VerifierBypassTest(unittest.TestCase):
+    """The ways past the lexical check of generated validators that an external review found, and the sweep that followed them. Each payload is held to the whole
+    verdict a hand edit has to get past (file_problems, on a minimal module) and must be refused for the stated reason; apps/dashboard/src/lib/contract/bypass.spec.ts
+    holds the TypeScript check to the same payloads."""
+
+    MEMBER = 'a "." that is not a member access'
+    BRACKET = "a bracket access that is not one Ajv writes"
+    ASSIGN = "which the module does not declare with let, const or var"
+    MEMBER_ASSIGN = "an assignment to a member of"
+    STEP = "an increment or decrement of a member"
+    GLOBAL_CALL = "isNaN or isFinite used other than as"
+    NON_ASCII = "a character outside printable ASCII"
+    SIGNATURE = "a function that does not have the one signature Ajv writes"
+    LABEL = "a label ("
+    IDENT = "an identifier that is not on the list"
+    SIG = 'function validate9999(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){}'
+
+    @staticmethod
+    def verdict(code):
+        digest = "0" * 64
+        text = (f"// Generated by contract/codegen-validators.ts from contract/schema/ (DIGEST {digest}) with Ajv 8.20.0. Do not edit.\n// Regenerate.\n// @ts-nocheck\n"
+                f'export const SCHEMA_DIGEST = "{digest}";\n{code}\n')
+        identifiers = (CONTRACT / IDENTIFIER_LIST).read_text()
+        return file_problems("validators-events.ts", text, digest, frozenset(), identifiers, frozenset())
+
+    def refuses(self, cases):
+        for code, reasons in cases:
+            with self.subTest(code=code):
+                problems = self.verdict(code)
+                for reason in reasons:
+                    self.assertTrue(any(reason in problem for problem in problems), (code, reason, problems))
+
+    def test_what_ajv_writes_passes_so_the_refusals_are_not_an_artefact_of_the_harness(self):
+        for code in (
+            "let err0 = 0; err0 = 1;",
+            "let err0; err0 = isNaN(data1) && isFinite(data);",
+            "let err0; err0 = schema1.properties.x; err0 = schema1.oneOf[0].properties;",
+            "let err0; const len0 = data1.length; for(let i0=0; i0<len0; i0++){ err0 = data1[i0]; } err0 = 0.5; err0 = data > 0 ? 1 : 2;",
+            "let err0; err0 = (valid1, err1);",  # a comma expression only sequences what is allowed anyway
+            "let err0; err0 = {err1: 1, get: 2};",  # a key called get is a key
+            self.SIG.replace("){}", "){\n  return true;\n}"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(self.verdict(code), [])
+
+    def test_s_p2_1_1_a_closing_brace_ends_an_expression_so_brace_bracket_is_a_computed_member_access(self):
+        self.refuses((
+            ("let err0; err0 = {}[err0];", (self.BRACKET,)),
+            ('let err0; err0 = {a: 1}["a"];', (self.BRACKET,)),
+            ('let err0;\nif(err0){}\n["constr"+"uctor"]("return 6 * 7")();', (self.BRACKET,)),
+            ('let err0; err0 = {}["__pro" + "to__"];', (self.BRACKET,)),
+            ('let err0; if(err0){ err0 = 1; } ["x"];', (self.BRACKET,)),
+        ))
+
+    def test_s_p2_1_2_a_function_keyword_is_only_the_one_signature_at_the_start_of_a_line(self):
+        sig = self.SIG
+        self.refuses((
+            (f'const err999 = {sig}["constr" + "uctor"]("return 6 * 7")();', (self.BRACKET, self.SIGNATURE)),
+            (f"const err999 = {sig};", (self.SIGNATURE,)),
+            (f"let err0; err0 = ({sig});", (self.SIGNATURE,)),
+            (f" {sig}", (self.SIGNATURE,)),
+            (f"let err0; {sig}", (self.SIGNATURE,)),
+            (f"{sig}\nlet err0; err0 = {sig};", (self.SIGNATURE,)),
+            ("function validate1(data){}", (self.SIGNATURE,)),
+        ))
+
+    def test_s_p2_1_3_a_member_is_a_name_or_a_pinned_bracket_access_a_dot_and_a_name_with_no_space_around_the_dot(self):
+        self.refuses((
+            ('let err999;\nerr999 = {}["__pro" + "to__"];\nerr999 .polluted = true;', (self.BRACKET, self.MEMBER)),
+            ("(data).pwn = 1;", (self.MEMBER,)),
+            ("data .pwn2 = 2;", (self.MEMBER,)),
+            ("(data).pwn++;", (self.MEMBER,)),
+            ("(data).x.y = 1;", (self.MEMBER, self.MEMBER_ASSIGN)),
+            ("(data).x.y++;", (self.MEMBER, self.STEP)),
+            ("data. pwn = 1;", (self.MEMBER,)),
+            ("data.\npwn = 1;", (self.MEMBER,)),
+            ("isNaN(data).x = 1;", (self.MEMBER,)),
+            ("{}.x = 1;", (self.MEMBER,)),
+            ('let err0; err0 = "s".length;', (self.MEMBER,)),
+            ("let err0; err0 = 1..x;", (self.MEMBER,)),
+            ("let err0; err0 = 1.5.x;", (self.MEMBER,)),
+            ("let err0; err0 = .5;", (self.MEMBER,)),
+            ("let err0; err0 = data?.x;", (self.MEMBER,)),
+            ("let err0; err0 = [...data];", (self.MEMBER,)),
+            (".err1 = 1;", (self.MEMBER,)),  # a dot at the very start of the text
+            ("let err0; err0 = data.", (self.MEMBER,)),  # and at the very end
+            ("let err0, i0; data1[i0].polluted = 1;", (self.MEMBER_ASSIGN,)),
+            ("let err0, i0; err0 = data1 [i0];", (self.BRACKET,)),
+            ("let err0, i0; err0 = data1[i0] [i0];", (self.BRACKET,)),
+        ))
+
+    def test_s_p2_2_a_name_the_module_does_not_declare_is_never_assigned_and_isnan_and_isfinite_are_only_called_on_the_input(self):
+        assign, call = self.ASSIGN, self.GLOBAL_CALL
+        self.refuses(tuple((code, (assign,)) for code in (
+            "isNaN = valid1;", "isFinite = valid1;", "isNaN ||= valid1;", "isNaN &&= valid1;", "isNaN ??= valid1;", "isNaN++;", "isNaN--;", "++isFinite;", "--isNaN;",
+            "undefined = 1;", "Object = valid1;", "Array += 1;", "RegExp = 1;", "data = valid1;", "rootData = valid1;", "errors = 1;", "vErrors++;", "func63 = valid1;",
+        )) + (
+            ("let err0; err0 = isNaN;", (call,)),
+            ("let err0; err0 = isNaN(valid1);", (call,)),
+            ("let err0; err0 = isFinite(err0);", (call,)),
+            ('let err0; err0 = isNaN["x"];', (call, self.BRACKET)),
+            ('let err0; err0 = isNaN ["x"];', (call, self.BRACKET)),
+        ))
+
+    def test_a_name_outside_printable_ascii_is_refused_outside_a_string_literal(self):
+        non_ascii = self.NON_ASCII
+        self.refuses(tuple((code, (non_ascii,)) for code in (
+            "let err0; err0 = \u00aa[0];", "let \u00aaerr1;", "let err0; err0 = \u00badata;", "let err0;\u00a0err0 = 1;", "let err0; err0 = 1;\u2028err0 = 2;",
+            "let err0; err0 = 1;\x00", "let err0; err0 = 1;\x7f",
+        )))
+        self.assertEqual(self.verdict('let err0; err0 = "\u00e9 \u00aa";'), [], "inside a string literal the characters are data")
+
+    def test_the_sweep_computed_access_on_any_receiver_accessors_with_labels_import_eval_globalthis_this_arguments_and_new_globals(self):
+        bracket, ident, label = self.BRACKET, self.IDENT, self.LABEL
+        self.refuses((
+            ('let err0; err0 = isNaN(data)["x"];', (bracket,)),
+            ('let err0; err0 = (err0)["x"];', (bracket,)),
+            ('let err0; err0 = [1]["x"];', (bracket,)),
+            ('let err0; err0 = "s"["x"];', (bracket,)),
+            ('let err0; err0 = data?.["x"];', (bracket, self.MEMBER)),
+            ('let err0; err0 = new RegExp("a", "u")["x"];', (bracket,)),
+            ('let err0; err0 = Object.keys(data)["x"];', (bracket,)),
+            ('let err0, i0; err0 = data1[i0]["x"];', (bracket,)),
+            ('let err0; err0 = data["x"];', (bracket,)),
+            ('let err0; err0 = err0 ["x"];', (bracket,)),
+            ("let err0; err0 = {get err1(){return 1}};", (ident,)),
+            ("let err0; err0 = {set err1(err2){}};", (ident,)),
+            ("with(data){}", (ident,)),
+            ("err1: if(err0){break err1;}", (label,)),
+            ("let err0; err0 = 1; err1: for(;;){break err1;}", (label,)),
+            ("let err0; err0 = 1;}err1: err0 = 2;", (label,)),
+            ("err1: err0 = 2;", (label,)),
+            ('let err0; err0 = import("x");', ("import(",)),
+            ('let err0; err0 = eval("1");', ("eval(",)),
+            ("let err0; err0 = globalThis;", (ident,)),
+            ("let err0; err0 = this;", (ident,)),
+            ("let err0; err0 = arguments;", (ident,)),
+            ("let err0; err0 = new.target;", ("new before anything other than RegExp",)),
+            ("let err0; err0 = Reflect;", (ident,)),
+            ("let err0; err0 = Proxy;", (ident,)),
+            ("let err0; err0 = Symbol;", (ident,)),
+            ("let err0; err0 = Number;", (ident,)),
+            ("let err0; err0 = JSON;", (ident,)),
+            ("let err0; err0 = parseInt;", (ident,)),
+            ("let err0; err0 = `x`;", ("backtick",)),
+            ("let err0; err0 = String.raw`x`;", ("backtick",)),
+            ("let err0; err0 = async()=>1;", ("an arrow function",)),
+            ("class valid5{}", (ident,)),
+            ("let err0; delete data.err2;", (ident,)),
+            ("let err0; err0 = void 0;", (ident,)),
+            ("let err0; err0 = 1 in data;", (ident,)),
+        ))
+
+    def test_p3_a_dot_follows_a_bracket_only_when_the_bracket_is_a_pinned_access_not_an_array_literal(self):
+        self.refuses((
+            ("[data].length = 0;", (self.MEMBER,)),
+            ("[data].at(0);", (self.MEMBER,)),
+            ("[data].x.y = 1;", (self.MEMBER,)),
+            ("let err0; err0 = [data, err0].length;", (self.MEMBER,)),
+            ("let err0; err0 = [][0].x;", (self.MEMBER,)),
+            ("let err0; err0 = [[data]].x;", (self.MEMBER,)),
+            ("let err0; err0 = (data)[0].x;", (self.MEMBER, self.BRACKET)),
+            ("let err0; err0 = data1[err0].x;", (self.MEMBER, self.BRACKET)),
+        ))
+        for code in (
+            "let err0; const len0 = data1.length; for(let i0=0; i0<len0; i0++){ err0 = data1[i0].kind; }",
+            "let err0; err0 = schema1.oneOf[0].properties; err0 = schema1.properties.x.oneOf[1].properties.y;",
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(self.verdict(code), [])
+
+    UNCLOSED = "a const, let or var with a ( [ or { still open at the end of the text"
+
+    def test_a_const_let_or_var_with_an_opener_left_open_at_the_end_of_the_text_is_refused_and_the_scan_ends_there(self):
+        self.refuses(tuple((code, (self.UNCLOSED,)) for code in (
+            "const data(", "var data(", "let err0 = (", "let err0 = [1,", "let err0 = {", "const {", "let (", "let err0 = (1, [2, {3", "let err0; let err1 = (let err2 = 1,",
+        )))
+        for code in ("let err0 = (1), err1 = [2], err2 = {a: 3}; err0 = 1;", "let err0 = 1, err1", "let err0 = 1;\nlet err1 = 2;\n", "let "):
+            with self.subTest(code=code):
+                self.assertEqual([p for p in self.verdict(code) if self.UNCLOSED in p], [])
+
+    def test_the_declaration_scan_is_one_pass_and_never_waits_for_a_closer_that_does_not_come(self):
+        """Each payload runs in its own interpreter under a time bound, so that a scan that never ends (a loop that waits for a closer) fails here instead of
+        hanging the suite. The scan before the fix looped forever on `const data(`."""
+        n = 100_000
+        payloads = ("const data(", "var data(", "let err1 = (" * (n // 12), "const data(" * (n // 11), "let err0 = " + "[" * n, "let err1 = {" * (n // 12), "let err1 = 1, " * (n // 14))
+        for payload in payloads:
+            with self.subTest(payload=payload[:24]):
+                code = (f"import sys; sys.path.insert(0, sys.argv[1]); import {Path(__file__).stem} as t; "
+                        "declared, unclosed = t.declarators(sys.argv[2]); print(unclosed)")
+                started = time.perf_counter()
+                try:
+                    done = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve().parent), payload], capture_output=True, text=True, timeout=20)
+                except subprocess.TimeoutExpired:
+                    self.fail("the declaration scan did not end within 20 s")
+                self.assertEqual(done.returncode, 0, done.stderr[-300:])
+                self.assertLess(time.perf_counter() - started, 10)
+                self.assertEqual(done.stdout.strip(), "False" if payload.startswith("let err1 = 1,") else "True")
+
+    def test_the_member_scan_is_linear_100000_segments_take_a_fraction_of_a_second_not_a_minute(self):
+        n = 100_000
+        inputs = (
+            "let err0; err0 = data" + ".a" * n + ";", "data" + ".a" * n + " = 1;", "err0 = data" + "[err0" * (n // 2), "data" + "[0]" * n + " = 1;",
+            "schema1" + ".oneOf[0]" * n + " = 1;", "(data).x.y " * (n // 10), "a: " * (n // 3), "x = " + "\u00aa" * n,
+        )
+        for text in inputs:
+            started = time.perf_counter()
+            self.assertIsInstance(self.verdict(text), list)
+            took = time.perf_counter() - started
+            self.assertLess(took, 5.0, f"{text[:30]!r}: {took * 1000:.0f} ms")
 
 
 if __name__ == "__main__":

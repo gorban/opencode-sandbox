@@ -107,20 +107,20 @@ function requiredProblems(node: JsonObject, at: string, out: string[]): void {
   for (const name of required) if (typeof name === 'string' && FORBIDDEN_PROPERTY_NAMES.includes(name)) out.push(forbiddenName(at, name));
 }
 
+/** One name of `properties` or `$defs`: it follows the grammar of its map, a property is not a forbidden name, and its schema is checked in turn. */
+function entryProblems(keyword: 'properties' | '$defs', name: string, child: JsonValue, at: string, annotations: ReadonlySet<string>, out: string[]): void {
+  const grammar = keyword === 'properties' ? PROPERTY_NAME : DEF_NAME;
+  if (!grammar.test(name)) out.push(`${at}/${keyword}: the name ${JSON.stringify(name)} does not match ${grammar.source}`);
+  if (keyword === 'properties' && FORBIDDEN_PROPERTY_NAMES.includes(name)) out.push(forbiddenName(at, name));
+  schemaProblems(child, `${at}/${keyword}/${name}`, annotations, false, out);
+}
+
 /** `properties` and `$defs`: each is an object of schemas whose names follow their grammar, and each schema is checked in turn. */
 function mapProblems(node: JsonObject, at: string, annotations: ReadonlySet<string>, out: string[]): void {
   for (const [keyword, map] of [['properties', node['properties']], ['$defs', node['$defs']]] as const) {
     if (map === undefined) continue;
-    if (!isObject(map)) {
-      out.push(`${at}/${keyword}: must be an object of schemas`);
-      continue;
-    }
-    const grammar = keyword === 'properties' ? PROPERTY_NAME : DEF_NAME;
-    for (const [name, child] of Object.entries(map)) {
-      if (!grammar.test(name)) out.push(`${at}/${keyword}: the name ${JSON.stringify(name)} does not match ${grammar.source}`);
-      if (keyword === 'properties' && FORBIDDEN_PROPERTY_NAMES.includes(name)) out.push(forbiddenName(at, name));
-      schemaProblems(child, `${at}/${keyword}/${name}`, annotations, false, out);
-    }
+    if (!isObject(map)) out.push(`${at}/${keyword}: must be an object of schemas`);
+    else for (const [name, child] of Object.entries(map)) entryProblems(keyword, name, child, at, annotations, out);
   }
 }
 
