@@ -1,6 +1,7 @@
 # prd_l: Composable sandbox configuration, host providers, communication adapters, and orchestrator config management
 
-[Index](README.md) · children: [external secret isolation](prd_l1.md),
+[Index](README.md) · children: [external secret isolation](prd_l1.md)
+([common egress relay and credential broker](prd_l1a.md)),
 [grouped CLI and tests](prd_l2.md) · related:
 [Postgres host access](prd_a.md), [per-instance networking](prd_d.md),
 [local HTTPS](prd_e.md), [host tools](prd_f.md), [orchestrator](prd_i.md),
@@ -242,6 +243,9 @@ for architectural completeness and are out of scope for the offline spike PoC.)*
    to sandboxes, caches immutable `.tgz`/`.whl`/`.crate`/`.nupkg` blobs verified by client lockfiles,
    injects private registry credentials strictly on the host side, and partitions private-registry
    cache entries by job grant scope).
+   The `registries-only` policy of the [common egress relay](prd_l1a.md#policies) shares this
+   tier's allowlist and upstream verification; whether the mirror becomes a mode of the relay is
+   for that PRD to settle.
 2. **Tier 2 (Hot-Path Acceleration, owned by [prd_i5](prd_i5.md)):** Content-addressed immutable
    materialized dependency layers built offline via Tier 1, mounted locally via Podman `:O` overlay
    or Btrfs reflink and promoted to signed OCI Image Volumes for remote/cloud workers.
@@ -708,6 +712,11 @@ may be owned by a mapped UID, run tests and CLI examples with a user-owned `TMPD
 - [ ] **External secret isolation for unrestricted sandboxes** — tracked in child PRD
       [prd_l1](prd_l1.md) (coordinated with [prd_i3](prd_i3.md) and [prd_i4a](prd_i4a.md));
       required before mounting or brokering credentials for real external, accessible targets.
+- [ ] **Common egress relay and credential broker** — one egress solution for the opencode agent
+      sandboxes and the dashboard tool boxes, and the placeholder-broker decision, planned in
+      [prd_l1a](prd_l1a.md) (operator direction, 2026-12-01). Decisions open. It changes the
+      network of agent pods ([prd_i](prd_i.md)) and gates the dashboard's networked steps
+      ([prd_m](prd_m.md#wave-0-prove-and-decide)).
 - [ ] **Production port & live qualification** — port reviewed compiler/store/MCP/CLI onto
       production `oc-sandbox`, qualify live OpenCode v2 `managed`-tier workspace lockout flags,
       wire real Podman / SSH-macOS / Render runtime engines, and integrate Tier-1 registry mirror +

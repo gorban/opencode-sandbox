@@ -6,7 +6,7 @@
 [per-instance DNS](prd_d.md), [local HTTPS/TLS](prd_e.md), [orchestrator fleet](prd_i.md),
 [worker fleet & browser wall](prd_i2.md), [credential broker](prd_i3.md),
 [LLM gateway](prd_i4.md), [composable config & external brokers](prd_l.md),
-[host credential brokering](prd_l1.md)
+[host credential brokering](prd_l1.md), [common egress relay](prd_l1a.md)
 
 ## Executive summary
 
@@ -227,7 +227,8 @@ In order:
       with async Svelte on. Record the pinned command sequence and the generator manifest.
       Resolve the base into a candidate lockfile, review that exact graph under
       [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
-      not in the base. Nothing is built on it yet.
+      not in the base. Nothing is built on it yet. The resolve is a networked step: it waits for
+      the [egress relay](#wave-0-egress-relay) below.
 - [ ] **Step 3: tech-stack spike** ([prd_m3b](prd_m3b.md#tech-stack-spike)). Under
       `docs/prds/spikes/`, it reruns the generation and checks it against the manifest. It then
       builds scratch variants on a copy of the base, each with its own frozen lockfile: one for
@@ -238,7 +239,8 @@ In order:
       [UI SDK decision](prd_m3a2.md#open-decision).
 - [ ] **Step 4: finish the frontend foundation** ([prd_m3a3](prd_m3a3.md#order-of-work)).
       Promote the winning Storybook framework and each add-on that qualified into the code
-      home. Resolve the promoted set into a candidate lockfile, review that exact graph, and
+      home. Resolve the promoted set into a candidate lockfile (a networked step, which waits
+      for the [egress relay](#wave-0-egress-relay)), review that exact graph, and
       commit it as the production lockfile. Rerun the shared checks on the promoted project,
       and the full `devtools` isolation checks too if `devtools` was promoted. Add the test
       harness in two browser engines and the style guide with rule IDs.
@@ -248,6 +250,14 @@ In order:
 
 Who starts when:
 
+- **Critical path.** Steps 2 to 4 each resolve or install packages, which are networked steps, and
+  they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (about 3 to 5
+  weeks of work and about 4 to 7 calendar weeks on Linux, counting its first spike and the Gate 1
+  and Gate 2 reviews with their fix rounds; rough, from the
+  [Part 1 estimate](prd_l1a.md#estimate-for-part-1)). The contract and fixtures merge
+  into the code home only after step 2, and every later UI stream waits for step 4 or 5, so they
+  wait too. Contract, fixture, design and host work does not. Whether to wait or to take an interim
+  path for the lockfile-only resolve is a decision for the operator (see the relay item below).
 - Drafting the style guide can begin during steps 2 and 3. It is finished in step 4.
 - The conversion lane starts after step 4. It builds presentational components, which read no
   data.
@@ -256,6 +266,51 @@ Who starts when:
 
 In parallel with those steps:
 
+<a id="wave-0-egress-relay"></a>
+
+- [ ] **Common egress relay** ([prd_l1a](prd_l1a.md); operator direction, 2026-12-01). Every
+      networked step of the dashboard lane waits for it: the dependency resolves and installs in
+      steps 2 to 4, refresh-install, and image builds. The dashboard box tool (`tools/dashboard/box.py`, PR #235)
+      refuses these steps until the relay exists, and its boxes then use the relay's
+      `registries-only` policy. The relay is also the network for the opencode agent sandboxes
+      ([prd_i](prd_i.md)), so it is built once for both. It has open decisions and a first spike
+      in [prd_l1a](prd_l1a.md#decisions-and-open-items). Steps that need no network (the scaffold
+      without install, the contract, fixtures, design) do not wait.
+      - [ ] (decision needed) **Interim path for the lockfile review.** What is wrong with
+            running a resolve now: a package manager's own fetches are chosen by third-party
+            registry data. A dependency can be a tarball URL, a git URL or a file or link spec, so
+            "it runs no package code" does not make the network safe. Registry data **chooses
+            destinations**. The narrowest network `box.py` uses today is none, and a resolve
+            cannot run without network. So until the relay exists it cannot run in a box at all.
+            Two options:
+            - **Wait for the relay's `registries-only` slice** (recommended: that slice is exactly
+              the control, and the generator and the installs of steps 3 and 4 need it anyway).
+              Pros: every step runs in a box. Cons: steps 2 to 5 and the UI streams start about
+              4 to 7 weeks later; no extra work.
+            - **A trusted-fetcher exception**, recorded as a one-off and not a box: a pinned
+              package-manager image with an **empty `HOME`** and no host `~/.npmrc` or other host
+              file, the registry pinned, `--package-lock-only --ignore-scripts` (no package code),
+              and **non-registry specs refused anywhere in the tree**: git URLs, **GitHub-style
+              shorthand** (`user/repo`, `github:`, `gitlab:`, `bitbucket:`), tarball URLs, file and
+              `link:` specs. Refuse them by package-manager configuration where it exists (pnpm has
+              a setting for exotic transitive specs; **npm's support is unverified** and must be
+              checked first), or by scanning the package metadata before any fetch. The scan is
+              **resolver-grade work**: it has to check every version a range could select, so it is
+              estimated separately below. It still needs network, so it runs with
+              the network a trusted fetcher needs, which is the residual PR #235 refuses for its
+              own boxes. The generator (`sv create`, which downloads and runs a package) is not
+              part of it: it waits, or runs from a reviewed, pinned tarball with its dependency
+              closure inside a `--network none` box. Optionally the trusted side prefetches the
+              reviewed lockfile's tarballs so steps 3 and 4 install offline in `--network none`
+              boxes; the prefetch fetches **only the lockfile's `resolved` URLs on the pinned
+              registry host**, checks **every integrity hash**, and never follows a redirect off
+              that host. It unblocks the lockfile resolve and review of steps 2 and 4 and, with the
+              prefetch, the installs of steps 3 and 4. It does not unblock the generator, browser
+              downloads or image builds. Pros: starts the lockfile review now. Cons: a package
+              manager runs with network outside the relay; the refusal of non-registry specs
+              narrows but does not remove the residual; extra trusted-side code. Time: 2 to 3 days
+              for the resolve with a package manager that can refuse the specs, or 4 to 6 days with
+              the pre-scan, plus 2 to 3 for the prefetch. Neither changes PR #235's refusal.
 - [ ] **Shared UI contract and one fixture set**
       ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)). Every view stream builds against the
       fixtures and every host stream against the contract. The lane drafts in its own branch
@@ -383,6 +438,9 @@ Decisions:
   reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
 - Whether the managed-tier workspace lockout should cover only the product floor: open, for
   the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
+- Network egress: the relay and credential broker decisions are open in
+  [prd_l1a](prd_l1a.md#decisions-and-open-items), and the interim path for the Wave 0 lockfile
+  review is open in [Wave 0](#wave-0-egress-relay). Both are for the operator.
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).
@@ -401,6 +459,11 @@ Dependencies owned elsewhere:
 - Credential brokering for sandboxes: [prd_i3](prd_i3.md), [prd_i3a](prd_i3a.md),
   [prd_i4](prd_i4.md) and [prd_l1](prd_l1.md). The dashboard's part is the Approval Inbox and
   grant revocation.
+- Network egress for sandboxes and dashboard boxes: the common egress relay and its operator
+  permits ([prd_l1a](prd_l1a.md)). Wave 0's networked steps wait on it
+  ([Wave 0](#wave-0-egress-relay)). Permits are grants, so the Approval Inbox is where the
+  operator approves a requested one. [prd_n](prd_n.md#shared-blockers-and-decisions) carries the
+  same bullet.
 - Sandbox profiles and the config tools the orchestrator uses: the
   [prd_l](prd_l.md) production port.
 - Named workstream [reservations](README.md#workstream-reservations). Take an epic by reserving it

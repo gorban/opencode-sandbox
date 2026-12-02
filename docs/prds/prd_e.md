@@ -40,6 +40,13 @@ certificate for any site (your bank, GitHub) and intercept host traffic. Therefo
 - [ ] Per-instance leaf certificates, renewal, and where apps find them ([prd_e2](prd_e2.md)).
 - [ ] Postgres with TLS by default ([prd_e3](prd_e3.md)).
 - [ ] Tool pinning via mise ([prd_f](prd_f.md)).
+- [ ] (decision needed) Certificates for brokered data-source names and the CA they chain to: a
+      sandbox-only per-instance CA constrained to the instance's subtree (recommended), or this CA,
+      with the same name-constraint profile as [prd_e1](prd_e1.md). **Mirror of
+      [prd_l1a decision 15](prd_l1a.md#decisions-and-open-items): decided there; check both
+      together.** The broker's leaf keys stay out of the pod, unlike the app leaf of
+      [prd_e2](prd_e2.md). Position: the CA scope is decided before E1 and E2 are implemented, so the
+      CA profile is fixed once; broker leaves come after the relay and the broker decision.
 
 Estimated time: 2–4 days after [prd_d](prd_d.md).
 
