@@ -26,6 +26,7 @@ from oc_workflow.canonical import (
     validate_run_parameters_wave1,
 )
 from oc_workflow.errors import (
+    ERR_WAVE2B_CONTROLLER_REQUIRED,
     LeaseCheckUnavailableError,
     WorkflowAuthError,
     WorkflowDegradedError,
@@ -43,6 +44,7 @@ from oc_workflow.ports import (
     MAX_BATCH_CARD_ACTIVE_RUNS,
     OBSERVE_ONLY_ALLOWED_EFFECTS,
     SEMANTICS_VERSION_WAVE1,
+    SEMANTICS_VERSION_WAVE2_SUPERVISION,
     ClockPort,
     EffectiveTargetScope,
     LaneCaps,
@@ -754,8 +756,25 @@ def _grant_matches_pending_request(
 
 def _reconciled_grant_matches_pending_request(
     grant: WorkflowRunLeaseGrant,
-    req: WorkflowRunLeaseRequest,
+    pending: _PendingLeaseProposal,
 ) -> bool:
+    req = pending.req
+    expected_decisions = canonical_json_str(
+        {"max_spend_microusd": req.max_decisions_spend_microusd}
+    )
+    expected_blind = canonical_json_str(
+        {"max_spend_microusd": req.max_blind_check_spend_microusd}
+    )
+    expected_nudge = canonical_json_str(_parse_nudge_caps(req.nudge_caps_json))
+    if grant.expires_at_us > pending.covered_lease_expires_at_ms * 1000:
+        return False
+    if (
+        grant.boottime_expires_at_us is None
+        or grant.boottime_expires_at_us > pending.covered_lease_boottime_expires_at_us
+    ):
+        return False
+    if grant.boot_id is None or not _safe_str_equal(grant.boot_id, pending.propose_boot_id):
+        return False
     return (
         grant.run_id == req.run_id
         and grant.workflow_id == req.workflow_id
@@ -768,6 +787,11 @@ def _reconciled_grant_matches_pending_request(
         and grant.owner_principal == req.owner_principal
         and grant.owner_role == req.owner_role
         and grant.autonomy == req.autonomy
+        and grant.effective_target_scope == req.requested_target_scope
+        and grant.lane_caps == req.lane_caps
+        and grant.nudge_caps_json == expected_nudge
+        and grant.decisions_caps_json == expected_decisions
+        and grant.blind_check_caps_json == expected_blind
     )
 
 
@@ -1273,6 +1297,11 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             raise WorkflowPolicyError(
                 "PLAN_DIGEST_MISMATCH",
                 "req.workflow_plan_digest does not match expected_workflow_plan_digest",
+            )
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            raise WorkflowPolicyError(
+                ERR_WAVE2B_CONTROLLER_REQUIRED,
+                "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B",
             )
         if req.semantics_version != SEMANTICS_VERSION_WAVE1:
             raise WorkflowSchemaError(
@@ -2012,7 +2041,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             pending_lease = self._pending_by_req_id.get(request_id)
         body_mismatch = (
             pending_lease is not None
-            and not _reconciled_grant_matches_pending_request(grant, pending_lease.req)
+            and not _reconciled_grant_matches_pending_request(grant, pending_lease)
         )
         if body_mismatch and not is_revoked:
             is_revoked = True
@@ -2211,6 +2240,11 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         boottime_us: int | None = None,
         boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            raise WorkflowPolicyError(
+                ERR_WAVE2B_CONTROLLER_REQUIRED,
+                "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B",
+            )
         if actor.role != Role.OPERATOR:
             raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "mint_operator_lease requires OPERATOR")
         if actor.channel != "local_cli_attended":
@@ -2247,6 +2281,11 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         boottime_us: int | None = None,
         boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
+            raise WorkflowPolicyError(
+                ERR_WAVE2B_CONTROLLER_REQUIRED,
+                "ControllerWorkflowLeasePort refuses wave2-supervision-v1 until Wave 2B",
+            )
         if actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
             raise WorkflowAuthError(
                 _ERR_UNSUPPORTED_ROLE, "mint_auto_observer_lease requires OPERATOR or ORCHESTRATOR"
@@ -2430,6 +2469,10 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         reason: str,
     ) -> WorkflowLeaseRevocation:
         validate_opaque_id(run_id, label="run_id")
+        if actor.role == Role.OPERATOR:
+            validate_controller_principal_id(actor.identifier, label="actor.identifier")
+        else:
+            validate_opaque_id(actor.identifier, label="actor.identifier")
         _validate_revocation_reason(reason, actor_identifier=actor.identifier, run_id=run_id)
 
         with self._lock:

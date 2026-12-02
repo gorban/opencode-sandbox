@@ -417,16 +417,15 @@ graph. These ideas carry over without its Python node functions or its graph run
 - [ ] Generate the workflow diagram on the host from the compiled plan. An agent never supplies
       diagram markup. Labels taken from authored fields stay inert, provenance-labelled text
       ([prd_n3](prd_n3.md#4-workflow-views-and-change-review)).
-- [ ] (decision needed) **Authoring surface.** Time estimates are rough.
-  - **Keep TOML as the one stored form, and generate the tables and diagram as a view
-    (recommended).** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
-    store, journal and approval path. The readable form is always derived from what runs, so
-    the two cannot disagree. Agents author TOML rather than tables. ~2–3 days for the generated
-    view.
-  - **Markdown tables as the stored form, compiled to the same plan.** The format agents and
+- [x] **Authoring surface — Decided by the operator on 2026-12-01: Option A (TOML as the one stored form, host-generated tables and diagram as a view).**
+  - **Option A (Chosen) — Keep TOML as the one stored form, and generate the tables and diagram as a view.**
+    Matches every other config kind in [prd_l](prd_l.md) and the reviewed store, journal and approval
+    path. The readable form is always derived from what runs, so the two cannot disagree. Agents
+    author TOML rather than tables. ~2–3 days for the generated view.
+  - **Markdown tables as the stored form, compiled to the same plan (Not chosen).** The format agents and
     people read is the format that is stored. Needs a second parser with its own hostile-input
     review, and differs from the other config kinds. ~1–2 weeks, and a Gate 1 return.
-  - **Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
+  - **Both, with a converter (Not chosen).** Flexible. Two forms to keep in step, and the approval must bind
     to one canonical form anyway. ~2 weeks, and a Gate 1 return.
 
 ### Where deterministic work runs

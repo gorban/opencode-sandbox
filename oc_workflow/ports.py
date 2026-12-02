@@ -29,6 +29,7 @@ from oc_workflow.errors import (
 )
 
 SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
+SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
 MAX_ACTIVE_WORKFLOW_RUNS = 16
 MAX_BATCH_CARD_ACTIVE_RUNS = 16
 MAX_STEPS_PER_RUN = 64
@@ -69,12 +70,19 @@ OBSERVE_ONLY_ALLOWED_EFFECTS = frozenset(
         "post_advisory_inbox",
     }
 )
-OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+    {
+        "call_local_decisions_offline",
+        "call_local_synthetic_verifier",
+    }
+)
+SUPERVISION_METERED_EFFECTS = frozenset(
     {
         "call_decisions_model",
         "call_blind_check_model",
     }
 )
+OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | SUPERVISION_METERED_EFFECTS
 WAVE1_STATECHART_EFFECTS = frozenset(
     {
         "run_safe_verify",
@@ -87,7 +95,11 @@ WAVE1_STATECHART_EFFECTS = frozenset(
         "terminal_cancel",
     }
 )
-ALL_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+ALL_ALLOWED_EFFECTS = (
+    WAVE1_STATECHART_EFFECTS
+    | OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+    | SUPERVISION_METERED_EFFECTS
+)
 
 AutonomyMode = Literal["observe_only", "nudge_bounded", "orchestrator_signal"]
 OwnerRoleLiteral = Literal["operator", "orchestrator"]
@@ -197,6 +209,13 @@ class WorkflowRunLeaseRequest:
     inputs: Mapping[str, str] | None = None
     allowed_orchestrator_signals: frozenset[str] = frozenset()
     nudge_caps_json: str = '{"max_total":0}'
+    candidate_rubric_digest: str | None = None
+    route_pools_digest: str | None = None
+    supervision_policy_digest: str | None = None
+    excerpt_disclosure_mode: Literal["none", "error_excerpt"] = "none"
+    auto_resume_metered_observe_only: bool = False
+    is_metered: bool = False
+    display_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -793,7 +812,22 @@ class InMemoryWorkflowLeasePort:
         validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         if req.autonomy != "observe_only":
             raise WorkflowLeaseError("OBSERVE_ONLY_REQUIRED", "auto-observer requires observe_only")
-        if not req.reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS:
+        if req.is_metered:
+            raise WorkflowLeaseError(
+                "METERED_AUTO_ADMIT_FORBIDDEN",
+                "metered supervision plans require explicit operator Tier-A approval",
+            )
+        if req.excerpt_disclosure_mode != "none":
+            raise WorkflowLeaseError(
+                "EXCERPT_DISCLOSURE_FORBIDDEN",
+                "auto-observer requires excerpt_disclosure_mode == 'none'",
+            )
+        allowed_effects = (
+            OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+            if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            else OBSERVE_ONLY_ALLOWED_EFFECTS
+        )
+        if not req.reachable_effects <= allowed_effects:
             raise WorkflowLeaseError("OBSERVE_ONLY_EFFECT_FORBIDDEN", "disallowed auto-observer effect")
         if req.max_decisions_spend_microusd != 0 or req.max_blind_check_spend_microusd != 0:
             raise WorkflowLeaseError("ZERO_SPEND_REQUIRED", "auto-observer requires $0 spend caps")
