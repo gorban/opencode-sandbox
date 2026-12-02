@@ -1,11 +1,12 @@
 """Keep an inert discovery result private through one held admission call."""
 
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 import math
 import threading
 import time
+from typing import TypeVar
 
 from oc_providers.catalog import DiscoveryCatalog, LaunchRefusedError
 from oc_providers.contracts import ProviderIntegrityError
@@ -25,6 +26,7 @@ _AVAILABLE = object()
 _INVOKING = object()
 _BOUND = object()
 _FINISHED = object()
+_Result = TypeVar("_Result")
 
 
 def _intent_pairs(value: object) -> bool:
@@ -80,39 +82,40 @@ class HeldOrdinaryReservation:
         self._entry = threading.local()
         self._state: object = _AVAILABLE
 
-    @contextmanager
-    def _fence(self, *, blocking: bool):
+    def _run_fenced(self, action: Callable[[], _Result], *, blocking: bool) -> _Result:
+        """Run action under the mutex with one recovery region around it.
+
+        This is a plain call, not a generator context manager: no wrapper frame
+        is ever suspended or executing outside this try while the mutex is held,
+        so one interruption anywhere under the lock reaches the recovery below.
+        """
         if getattr(self._entry, "active", False):
             raise _ordinary_owner_refusal()
-        busy = False
+        acquired = False
         try:
             self._entry.active = True
-            if blocking:
-                with self._mutex:
-                    yield
-            else:
-                acquired = self._mutex.acquire(blocking=False)
-                if acquired is False:
-                    busy = True
-                elif acquired is True:
-                    try:
-                        yield
-                    finally:
-                        self._mutex.release()
-                else:
+            # Acquire inside the inner try so no statement boundary sits between
+            # a successful acquire and the region that releases it.
+            try:
+                acquired = self._mutex.acquire(blocking=blocking)
+                if acquired is not True:
+                    # Busy, or an anomalous lock result. Nothing was acquired.
                     raise _ordinary_owner_refusal()
-            self._entry.active = False
+                return action()
+            finally:
+                if acquired is True:
+                    self._mutex.release()
         except BaseException:
             # An interruption can land before acquire or release returns to Python.
-            # RLock recovery only releases a mutex owned by this thread.
+            # RLock recovery only releases a mutex owned by this thread. Plain
+            # bytecode keeps helper frames out of the region that holds the lock.
             try:
-                with suppress(RuntimeError):
-                    self._mutex.release()
-            finally:
-                self._entry.active = False
+                self._mutex.release()
+            except RuntimeError:
+                pass  # Not owned by this thread, so there is nothing to recover.
             raise
-        if busy:
-            raise _ordinary_owner_refusal()
+        finally:
+            self._entry.active = False
 
     def _finish(self) -> None:
         if type(self._state) is _Invocation:
@@ -121,19 +124,22 @@ class HeldOrdinaryReservation:
 
     def revoke(self) -> None:
         """Serialize logical revocation. The host owns physical retirement."""
-        with self._fence(blocking=True):
-            self._finish()
+        self._run_fenced(self._finish, blocking=True)
 
     def _claim(self, invocation: _Invocation) -> None:
-        with self._fence(blocking=False):
+        def claim() -> None:
             if self._state is not _AVAILABLE:
                 raise _ordinary_owner_refusal()
             self._state = invocation
 
+        self._run_fenced(claim, blocking=False)
+
     def _discard(self, invocation: _Invocation) -> None:
-        with self._fence(blocking=True):
+        def discard() -> None:
             if self._state is invocation:
                 self._finish()
+
+        self._run_fenced(discard, blocking=True)
 
 
 class ReservationOrdinaryAdmissionOwner:
@@ -146,25 +152,28 @@ class ReservationOrdinaryAdmissionOwner:
         self._origin = threading.current_thread()
         self._active: _Invocation | None = None
 
-    @contextmanager
-    def _operation(self):
+    def _run_operation(self, action: Callable[[_Invocation], _Result]) -> _Result:
         if threading.current_thread() is not self._origin:
             raise _ordinary_owner_refusal()
         reservation = self._reservation
-        with reservation._fence(blocking=False):
+
+        def operate() -> _Result:
             invocation = self._active
             if invocation is None or invocation.owner is not self or reservation._state is not invocation:
                 raise _ordinary_owner_refusal()
             try:
-                yield invocation
+                return action(invocation)
             except BaseException:
                 reservation._finish()
                 raise
 
+        return reservation._run_fenced(operate, blocking=False)
+
     def bind(self, intent: tuple[tuple[str, str], ...], deadline: float) -> OrdinaryAdmissionBinding:
         reservation = self._reservation
         expected = reservation._binding
-        with self._operation() as invocation:
+
+        def record(invocation: _Invocation) -> OrdinaryAdmissionBinding:
             if (
                 invocation.stage is not _INVOKING
                 or not _intent_pairs(intent)
@@ -176,6 +185,8 @@ class ReservationOrdinaryAdmissionOwner:
             invocation.deadline = deadline
             invocation.stage = _BOUND
             return expected
+
+        return self._run_operation(record)
 
     def _require_bound(
         self, invocation: _Invocation, binding: OrdinaryAdmissionBinding, deadline: float,
@@ -190,8 +201,7 @@ class ReservationOrdinaryAdmissionOwner:
             raise _ordinary_owner_refusal()
 
     def require_current(self, binding: OrdinaryAdmissionBinding, deadline: float) -> None:
-        with self._operation() as invocation:
-            self._require_bound(invocation, binding, deadline)
+        self._run_operation(lambda invocation: self._require_bound(invocation, binding, deadline))
 
     def accept_discovery(
         self,
@@ -200,7 +210,7 @@ class ReservationOrdinaryAdmissionOwner:
         deadline: float,
         window_check: Callable[[], None],
     ) -> None:
-        with self._operation() as invocation:
+        def accept(invocation: _Invocation) -> None:
             self._require_bound(invocation, binding, deadline)
             if (
                 type(result) is not StockDiscoveryConfig
@@ -215,11 +225,14 @@ class ReservationOrdinaryAdmissionOwner:
                 raise _ordinary_owner_refusal()
             invocation.stage = accepted
 
+        self._run_operation(accept)
+
     def _collect(
         self, invocation: _Invocation, status: object, channel: AdmissionChannel, cancelled: threading.Event,
     ) -> tuple[int, StockDiscoveryConfig | None]:
         reservation = self._reservation
-        with reservation._fence(blocking=True):
+
+        def collect() -> tuple[int, StockDiscoveryConfig | None]:
             if reservation._state is not invocation:
                 return (1, None)
             accepted = invocation.stage
@@ -236,6 +249,8 @@ class ReservationOrdinaryAdmissionOwner:
             ):
                 return (0, accepted.result)
             return (1, None)
+
+        return reservation._run_fenced(collect, blocking=True)
 
     def run(self, channel: AdmissionChannel, terminal: StreamTerminal) -> tuple[int, StockDiscoveryConfig | None]:
         if (

@@ -2086,9 +2086,11 @@ class OrdinaryAdmissionTests(unittest.TestCase):
                         request()
                     except LaunchRefusedError:
                         outcomes.append("refused")
-                with reservation._fence(blocking=True):
+                def hold():
                     held.set()
                     release.wait(3)
+
+                reservation._run_fenced(hold, blocking=True)
 
             callback = Mock(return_value=None)
             thread = threading.Thread(target=contend, daemon=True)
@@ -2203,7 +2205,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
 
     @contextmanager
     def _interrupt_fence(self, reservation, moment, error):
-        code = reservation._fence.__wrapped__.__code__
+        code = type(reservation)._run_fenced.__code__
         calls = {
             instruction.offset for instruction in dis.get_instructions(code)
             if instruction.opname == "CALL"
@@ -2250,6 +2252,78 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         thread.join(timeout=2)
         return acquired.is_set()
 
+    def test_concrete_owner_single_interrupt_in_any_frame_under_the_mutex_strands_nothing(self):
+        # Sweep every frame, including helper and context-manager frames, while
+        # this thread holds the reservation mutex. One interruption must leave
+        # the mutex free and the fence closed while the error is still alive.
+        result = self.fixture.build_stock_config()
+        for operation in ("claim", "bind", "require_current", "accept_discovery", "collect", "revoke"):
+            total = self._interrupt_under_mutex(operation, result, None)
+            self.assertGreater(total, 0)
+            for index in range(1, total + 1):
+                with self.subTest(operation=operation, index=index):
+                    self._interrupt_under_mutex(operation, result, index)
+
+    def _interrupt_under_mutex(self, operation, result, index):
+        binding = self._binding()
+        reservation, owner = self._concrete_owner(binding)
+        error = KeyboardInterrupt()
+        owned = reservation._mutex._is_owned
+        seen = [0]
+
+        def trace(frame, event, _argument):
+            frame.f_trace_opcodes = True
+            if event in ("call", "opcode") and owned():
+                seen[0] += 1
+                if seen[0] == index:
+                    raise error
+            return trace
+
+        def traced(function, *args):
+            previous = sys.gettrace()
+            scope = sys._getframe()
+            prior_opcodes = scope.f_trace_opcodes
+            scope.f_trace_opcodes = True
+            sys.settrace(trace)
+            try:
+                return function(*args)
+            finally:
+                sys.settrace(previous)
+                scope.f_trace_opcodes = prior_opcodes
+
+        def admit(_channel, _terminal, *, ordinary_owner):
+            deadline = time.monotonic() + 30
+            ordinary_owner.bind(binding.intent, deadline)
+            ordinary_owner.require_current(binding, deadline)
+            ordinary_owner.accept_discovery(binding, result, deadline, lambda: None)
+            return 0
+
+        try:
+            if operation == "revoke":
+                traced(reservation.revoke)
+                outcome = None
+            else:
+                target, name = {
+                    "claim": (reservation, "_claim"), "collect": (owner, "_collect"),
+                }.get(operation, (owner, operation))
+                original = getattr(target, name)
+                with patch.object(target, name, side_effect=partial(traced, original)):
+                    outcome = self._with_owner_session(owner, admit)
+        except KeyboardInterrupt as caught:
+            self.assertIs(caught, error)
+            # Checked while the traceback still references every interrupted frame.
+            self.assertTrue(self._mutex_available_on_other_thread(reservation))
+            self.assertFalse(getattr(reservation._entry, "active", False))
+            self.assertIsNot(type(reservation._state), foreground._Invocation)
+            if operation != "revoke" and operation != "claim":
+                # Anything after a published claim is terminal, with no retained result.
+                self.assertIs(reservation._state, foreground._FINISHED)
+        else:
+            self.assertIsNone(index)
+            if operation != "revoke":
+                self.assertEqual(outcome, (0, result))
+        return seen[0]
+
     def test_concrete_owner_redacts_malformed_placement_and_saved_row(self):
         binding = self._binding()
         marker = "private malformed\nvalue"
@@ -2270,17 +2344,20 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         release = threading.Event()
 
         def hold():
-            with reservation._fence(blocking=True):
+            def wait():
                 held.set()
                 release.wait(3)
+
+            reservation._run_fenced(wait, blocking=True)
 
         holder = threading.Thread(target=hold, daemon=True)
         holder.start()
         try:
             self.assertTrue(held.wait(2))
+            entered = Mock()
             with self.assertRaises(LaunchRefusedError):
-                with reservation._fence(blocking=False):
-                    self.fail("A busy contender entered the fence")
+                reservation._run_fenced(entered, blocking=False)
+            entered.assert_not_called()
             self.assertFalse(self._mutex_available_on_other_thread(reservation))
         finally:
             release.set()
@@ -2288,8 +2365,10 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         self.assertFalse(holder.is_alive())
 
         # The thread refused above must be able to enter as soon as the holder leaves.
-        with reservation._fence(blocking=False):
+        def nested():
             with self.assertRaises(LaunchRefusedError):
                 reservation.revoke()
             self.assertFalse(self._mutex_available_on_other_thread(reservation))
+
+        reservation._run_fenced(nested, blocking=False)
         self.assertTrue(self._mutex_available_on_other_thread(reservation))
