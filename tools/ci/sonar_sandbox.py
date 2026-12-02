@@ -158,7 +158,9 @@ def measure(store, source, tooling, wheel):
     test_script = r'''
 {
     mkdir /measure/home /measure/home/work
-    tar -C /work --exclude=./.git -cf - . | tar -C /measure/home/work -xf -
+    tar -C /work --exclude=./.git -cf /measure/tree.tar .
+    tar -C /measure/home/work -xf /measure/tree.tar
+    rm /measure/tree.tar
     chmod -R a-w /measure/home/work
     cd /measure/home/work
     python -Im venv /measure/venv

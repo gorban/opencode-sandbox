@@ -141,7 +141,20 @@ class ProtocolTests(unittest.TestCase):
         def reply(ident, result):
             os.write(replies_write, json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}).encode() + b"\n")
 
+        failures = []
+
         def peer():
+            # A failed check here closes the replies, so the exchange ends at once, and the
+            # failure is raised again after the join instead of surfacing as a timeout.
+            try:
+                dialogue()
+            except BaseException as failure:
+                failures.append(failure)
+            finally:
+                os.close(replies_write)
+                os.close(errors_write)
+
+        def dialogue():
             with os.fdopen(requests_read, "rb") as requests:
                 lines = iter(requests.readline, b"")
                 session = "fixture-session"
@@ -161,8 +174,6 @@ class ProtocolTests(unittest.TestCase):
                                                     "params": {**binding, "update": update}}).encode() + b"\n")
                 reply(4, {**binding, "stopReason": "end_turn"})
                 self.assertEqual(requests.read(), b"")
-            os.close(replies_write)
-            os.close(errors_write)
 
         process = SimpleNamespace(
             stdin=os.fdopen(requests_write, "wb", buffering=0), stdout=os.fdopen(replies_read, "rb"),
@@ -177,6 +188,8 @@ class ProtocolTests(unittest.TestCase):
             thread.join(5)
             for stream in (process.stdout, process.stderr):
                 stream.close()
+            if failures:
+                raise failures[0]
         self.assertEqual(text, "ok")
 
 

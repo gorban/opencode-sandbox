@@ -616,6 +616,7 @@ class _Slot:
                     raise
                 except Exception as cleanup:
                     # The temporary is still in place only after a failure, so a primary exists.
+                    assert primary is not None, 'temporary-record cleanup ran without a failure'
                     _retain_cleanup_uncertainty(
                         primary, cleanup, _TEMP_CLEANUP_INSPECTION)
 
