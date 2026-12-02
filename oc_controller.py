@@ -367,20 +367,29 @@ def _valid_pos_int(value: object) -> bool:
     return type(value) is int and 0 < value <= _MAX_TICKS
 
 
-def _validate_json_value(value: Any) -> None:
+_MAX_JSON_DEPTH = 32
+
+
+def _validate_json_value(value: Any, *, _depth: int = 0) -> None:
+    if _depth > _MAX_JSON_DEPTH:
+        raise InvalidRequest()
     if value is None or type(value) in (bool, int, str):
         return
     if type(value) is list:
         for item in value:
-            _validate_json_value(item)
+            _validate_json_value(item, _depth=_depth + 1)
         return
     if type(value) is dict:
         for key, item in value.items():
             if type(key) is not str:
                 raise InvalidRequest()
-            _validate_json_value(item)
+            _validate_json_value(item, _depth=_depth + 1)
         return
     raise InvalidRequest()
+
+
+def _valid_enum(value: Any, allowed: frozenset[str]) -> bool:
+    return type(value) is str and value in allowed
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -470,13 +479,13 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
         raise InvalidRequest()
     if (
         not _matches(body["requested_by"], _ID, 64)
-        or body["owner_role"] not in _VALID_OWNER_ROLES
+        or not _valid_enum(body["owner_role"], _VALID_OWNER_ROLES)
         or not _matches(body["run_id"], _OPAQUE_ID, 128)
         or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
         or not _matches(body["spec_digest"], _DIGEST, 64)
         or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
-        or body["route_kind"] not in _VALID_ROUTE_KINDS
-        or body["autonomy"] not in _VALID_AUTONOMY
+        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_enum(body["autonomy"], _VALID_AUTONOMY)
         or not _valid_pos_int(body["expires_at_ms"])
     ):
         raise InvalidRequest()
@@ -499,9 +508,9 @@ def _validate_resume_entry(entry: Any) -> None:
         or not _matches(entry["instance_name"], _INSTANCE_NAME, 63)
         or not _matches(entry["spec_digest"], _DIGEST, 64)
         or not _matches(entry["workflow_plan_digest"], _DIGEST, 64)
-        or entry["route_kind"] not in _VALID_ROUTE_KINDS
-        or entry["started_by_role"] not in _VALID_OWNER_ROLES
-        or entry["autonomy"] not in _VALID_AUTONOMY
+        or not _valid_enum(entry["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_enum(entry["started_by_role"], _VALID_OWNER_ROLES)
+        or not _valid_enum(entry["autonomy"], _VALID_AUTONOMY)
         or type(entry["remaining_limits_json"]) is not str
         or not _valid_pos_int(entry["reserved_grant_generation"])
         or not _valid_pos_int(entry["fresh_lease_expires_at_us"])
@@ -1083,20 +1092,30 @@ class Controller:
                 and request.state in _REVOCABLE
             )
 
+    def reconcile(self, actor: Principal, request_id: str) -> Status:
+        """Settle an UNCERTAIN request from the fixture adapter for an authorized reader."""
+        with self._lock:
+            request = self._request(request_id)
+            self._reader(actor, request.payload.subject)
+            return self._reconcile_locked(request, request_id)
+
     def _reconcile(self, request_id: str) -> Status:
         """Controller-internal settlement from the exact fixture journal entry."""
         with self._lock:
             request = self._request(request_id)
-            if request.state is not State.UNCERTAIN or not request.consumed:
-                raise Conflict()
-            attempt = Attempt(request_id, request.attempts)
-            try:
-                outcome = self._adapter.reconcile(attempt, request.payload)
-            except Exception:
-                outcome = Outcome.UNKNOWN
-            if outcome is Outcome.SUCCEEDED or outcome is Outcome.DEFINITE_FAILURE:
-                self._fences.remove(request.effect_key())
-                if outcome is Outcome.SUCCEEDED:
-                    return self._transition(request, State.SUCCEEDED, Reason.SUCCEEDED)
-                return self._transition(request, State.FAILED, Reason.FAILED)
-            return self._status(request, self._eligibility(request))
+            return self._reconcile_locked(request, request_id)
+
+    def _reconcile_locked(self, request: _Request, request_id: str) -> Status:
+        if request.state is not State.UNCERTAIN or not request.consumed:
+            raise Conflict()
+        attempt = Attempt(request_id, request.attempts)
+        try:
+            outcome = self._adapter.reconcile(attempt, request.payload)
+        except Exception:
+            outcome = Outcome.UNKNOWN
+        if outcome is Outcome.SUCCEEDED or outcome is Outcome.DEFINITE_FAILURE:
+            self._fences.remove(request.effect_key())
+            if outcome is Outcome.SUCCEEDED:
+                return self._transition(request, State.SUCCEEDED, Reason.SUCCEEDED)
+            return self._transition(request, State.FAILED, Reason.FAILED)
+        return self._status(request, self._eligibility(request))

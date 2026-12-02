@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 import hmac
+import inspect
 import json
 from pathlib import Path
 import re
@@ -26,6 +27,7 @@ from oc_workflow.errors import (
     LeaseCheckUnavailableError,
     WorkflowAuthError,
     WorkflowDegradedError,
+    WorkflowError,
     WorkflowLeaseError,
     WorkflowPolicyError,
     WorkflowSchemaError,
@@ -34,6 +36,7 @@ from oc_workflow.errors import (
 )
 from oc_workflow.plan import CompiledWorkflowPlan, assert_plan_integrity
 from oc_workflow.ports import (
+    ALL_ALLOWED_EFFECTS,
     MAX_ACTIVE_WORKFLOW_RUNS,
     MAX_BATCH_CARD_ACTIVE_RUNS,
     OBSERVE_ONLY_ALLOWED_EFFECTS,
@@ -81,6 +84,7 @@ REVOCATION_PERSIST_DEADLINE_MS = 250
 DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 1000
 DEFAULT_SQLITE_REVOCATION_SYNC_TIMEOUT_MS = 25
 DEFAULT_DEGRADED_MARKER_DEADLINE_MS = 100
+MAX_REVOCATION_REASON_BYTES = 4096
 
 DEFAULT_WORKFLOW_TARGET = "workflow_lease_engine"
 DEFAULT_WORKFLOW_ALIAS = "workflow_lease_engine"
@@ -127,6 +131,13 @@ _DEFINITE_REFUSAL_ERRORS = (
     WorkflowAuthError,
     WorkflowSchemaError,
     WorkflowDegradedError,
+)
+_CONTROLLER_PROPOSAL_ERRORS = (
+    oc_controller.CapacityExceeded,
+    oc_controller.Unavailable,
+    oc_controller.InvalidRequest,
+    oc_controller.Denied,
+    oc_controller.Conflict,
 )
 _TERMINAL_OR_REVOKED_RUN_STATUSES = frozenset({"revoked", "completed", "failed", "cancelled"})
 _ACTIVE_OR_PAUSED_RUN_STATUSES = frozenset({"admitted_staging", "running", "paused"})
@@ -218,6 +229,12 @@ def build_workflow_run_lease_body(
     nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
     signals = sorted(set(req.allowed_orchestrator_signals))
     effects = sorted(set(req.reachable_effects))
+    unknown_effects = sorted(set(effects) - ALL_ALLOWED_EFFECTS)
+    if unknown_effects:
+        raise WorkflowPolicyError(
+            "DISALLOWED_REACHABLE_EFFECT",
+            f"Unknown reachable_effects outside ALL_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
+        )
     return {
         "allowed_orchestrator_signals": signals,
         "autonomy": req.autonomy,
@@ -243,6 +260,12 @@ def build_workflow_run_lease_body(
 
 
 def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any]:
+    unknown_effects = sorted(set(entry.reachable_effects) - ALL_ALLOWED_EFFECTS)
+    if unknown_effects:
+        raise WorkflowPolicyError(
+            "DISALLOWED_REACHABLE_EFFECT",
+            f"Unknown resume reachable_effects outside ALL_ALLOWED_EFFECTS: {', '.join(unknown_effects)}",
+        )
     return {
         "allowed_orchestrator_signals": list(entry.allowed_orchestrator_signals),
         "autonomy": entry.autonomy,
@@ -536,6 +559,160 @@ class _PendingLeaseProposal:
     covered_lease_expires_at_ms: int
     covered_lease_boottime_expires_at_us: int
     receipt: WorkflowLeaseProposalReceipt
+    admit_fn: Callable[..., WorkflowRunLeaseGrant] | None = None
+
+
+def _validate_revocation_reason(reason: object) -> str:
+    if type(reason) is not str or not reason.strip():
+        raise WorkflowSchemaError("INVALID_REASON", "revocation reason must be a non-empty str")
+    try:
+        encoded = reason.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise WorkflowSchemaError(
+            "INVALID_REASON", "revocation reason must be valid UTF-8"
+        ) from exc
+    if len(encoded) > MAX_REVOCATION_REASON_BYTES:
+        raise WorkflowSchemaError(
+            "INVALID_REASON",
+            f"revocation reason exceeds {MAX_REVOCATION_REASON_BYTES} UTF-8 bytes",
+        )
+    return reason
+
+
+def _is_settled_controller_status(status: oc_controller.Status) -> bool:
+    return (
+        status.revoked
+        or status.state in _TERMINAL_CONTROLLER_STATES
+        or status.reason in (oc_controller.Reason.EXPIRED, oc_controller.Reason.STALE)
+    )
+
+
+def _translate_controller_proposal_error(exc: Exception) -> WorkflowError:
+    if isinstance(exc, oc_controller.CapacityExceeded):
+        return WorkflowLeaseError(
+            "CONTROLLER_CAPACITY_EXCEEDED",
+            "Controller proposal capacity or budget exceeded",
+        )
+    if isinstance(exc, oc_controller.Unavailable):
+        return WorkflowLeaseError(
+            "CONTROLLER_UNAVAILABLE",
+            "Controller unavailable or clock read failed",
+        )
+    if isinstance(exc, oc_controller.InvalidRequest):
+        return WorkflowSchemaError(
+            "CONTROLLER_INVALID_REQUEST",
+            "Controller rejected typed proposal request",
+        )
+    if isinstance(exc, oc_controller.Denied):
+        return WorkflowAuthError(
+            "CONTROLLER_DENIED",
+            "Controller denied proposal request",
+        )
+    if isinstance(exc, oc_controller.Conflict):
+        return WorkflowLeaseError(
+            "CONTROLLER_CONFLICT",
+            "Controller proposal conflict",
+        )
+    return WorkflowLeaseError("CONTROLLER_ERROR", str(exc))
+
+
+def _checker_accepts_incarnation(checker: Callable[..., bool] | None) -> bool:
+    if checker is None:
+        return False
+    try:
+        sig = inspect.signature(checker)
+    except (TypeError, ValueError):
+        return True
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 2
+
+
+def _assert_admit_closure_matches_request(
+    *,
+    req: WorkflowRunLeaseRequest,
+    actor: Principal,
+    plan: CompiledWorkflowPlan,
+    params: Mapping[str, Any],
+    params_digest: str,
+    autonomy: str,
+    survives_restart: bool,
+) -> None:
+    mismatches: list[str] = []
+    if plan.workflow_id != req.workflow_id:
+        mismatches.append("workflow_id")
+    if not _safe_str_equal(plan.spec_digest, req.spec_digest):
+        mismatches.append("spec_digest")
+    if not _safe_str_equal(plan.workflow_plan_digest, req.workflow_plan_digest):
+        mismatches.append("workflow_plan_digest")
+    if plan.route_kind != req.route_kind:
+        mismatches.append("route_kind")
+    if plan.semantics_version != req.semantics_version:
+        mismatches.append("semantics_version")
+    if not _safe_str_equal(params_digest, req.run_parameters_digest):
+        mismatches.append("run_parameters_digest")
+    if params["instance_name"] != req.instance_name:
+        mismatches.append("instance_name")
+    if autonomy != req.autonomy:
+        mismatches.append("autonomy")
+    if actor.identifier != req.owner_principal:
+        mismatches.append("owner_principal")
+    if actor.role.value != req.owner_role:
+        mismatches.append("owner_role")
+    if bool(survives_restart) != bool(plan.spec.survives_restart):
+        mismatches.append("survives_restart")
+    if mismatches:
+        raise WorkflowPolicyError(
+            "APPROVED_BODY_MISMATCH",
+            f"Admission parameters do not match approved lease request: {', '.join(mismatches)}",
+        )
+
+
+def _grant_matches_pending_request(
+    grant: WorkflowRunLeaseGrant,
+    *,
+    request_id: str,
+    req: WorkflowRunLeaseRequest,
+    grant_exp_us: int,
+    grant_boot_exp_us: int,
+    current_boot_id: str,
+) -> bool:
+    expected_decisions = canonical_json_str(
+        {"max_spend_microusd": req.max_decisions_spend_microusd}
+    )
+    expected_blind = canonical_json_str(
+        {"max_spend_microusd": req.max_blind_check_spend_microusd}
+    )
+    return (
+        grant.run_id == req.run_id
+        and grant.workflow_id == req.workflow_id
+        and _safe_str_equal(grant.spec_digest, req.spec_digest)
+        and _safe_str_equal(grant.workflow_plan_digest, req.workflow_plan_digest)
+        and grant.route_kind == req.route_kind
+        and grant.semantics_version == req.semantics_version
+        and grant.instance_name == req.instance_name
+        and _safe_str_equal(grant.run_parameters_digest, req.run_parameters_digest)
+        and grant.lease_request_id == request_id
+        and grant.owner_principal == req.owner_principal
+        and grant.owner_role == req.owner_role
+        and grant.autonomy == req.autonomy
+        and grant.effective_target_scope == req.requested_target_scope
+        and grant.allowed_orchestrator_signals == req.allowed_orchestrator_signals
+        and grant.lane_caps == req.lane_caps
+        and grant.nudge_caps_json == req.nudge_caps_json
+        and grant.decisions_caps_json == expected_decisions
+        and grant.blind_check_caps_json == expected_blind
+        and grant.expires_at_us == grant_exp_us
+        and grant.boottime_expires_at_us == grant_boot_exp_us
+        and grant.boot_id == current_boot_id
+    )
 
 
 @dataclass(frozen=True)
@@ -612,7 +789,7 @@ def make_engine_admit_fn(
     plan: CompiledWorkflowPlan,
     inputs: Mapping[str, Any],
     autonomy: str,
-    survives_restart: bool,
+    survives_restart: bool | None = None,
     daemon_incarnation: str,
 ) -> Callable[..., WorkflowRunLeaseGrant]:
     """Create the single-tx Flow A SQLite admission callback for decide_and_invoke_run_lease."""
@@ -626,6 +803,9 @@ def make_engine_admit_fn(
     params = validate_run_parameters_wave1(inputs)
     params_digest = compute_run_parameters_digest(params)
     lock_json_str = canonical_json_str(plan.to_lock_dict())
+    effective_survives_restart = (
+        bool(plan.spec.survives_restart) if survives_restart is None else bool(survives_restart)
+    )
 
     def _admit_fn(
         *,
@@ -636,6 +816,15 @@ def make_engine_admit_fn(
         grant_boottime_expires_at_us: int,
         boot_id: str,
     ) -> WorkflowRunLeaseGrant:
+        _assert_admit_closure_matches_request(
+            req=req,
+            actor=actor,
+            plan=plan,
+            params=params,
+            params_digest=params_digest,
+            autonomy=autonomy,
+            survives_restart=effective_survives_restart,
+        )
         with engine.store.write_tx() as conn:
             engine.assert_store_not_degraded()
             _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
@@ -693,8 +882,8 @@ def make_engine_admit_fn(
                 actor=actor,
                 params=params,
                 params_digest=params_digest,
-                autonomy=autonomy,
-                survives_restart=survives_restart,
+                autonomy=req.autonomy,
+                survives_restart=effective_survives_restart,
                 now_us=issued_at_us,
             )
             append_workflow_event_in_tx(
@@ -762,6 +951,9 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             min_value=1,
         )
         self._human_input_lease_checker = human_input_lease_checker
+        self._human_lease_checker_takes_incarnation = _checker_accepts_incarnation(
+            human_input_lease_checker
+        )
 
         self._lock = threading.Lock()
         self._quiesce_cv = threading.Condition(self._lock)
@@ -1029,6 +1221,36 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             )
         require_strict_int(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
 
+    def _try_reconcile_uncertain(self, request_id: str) -> oc_controller.Status | None:
+        try:
+            reconciled = self._controller.reconcile(self._proposer_job, request_id)
+        except Exception:
+            return None
+        if _is_settled_controller_status(reconciled):
+            self.settle_proposal(request_id)
+        return reconciled
+
+    def reconcile_proposal(
+        self,
+        actor: Principal,
+        request_id: str,
+    ) -> oc_controller.Status:
+        """Reconcile an UNCERTAIN controller request for an operator or host-internal caller."""
+        if actor.channel == "host_internal":
+            ctrl_actor = self._proposer_job
+        else:
+            ctrl_actor = _translate_operator_principal(actor)
+        with self._lock:
+            if self._shutdown_state != "running":
+                raise WorkflowLeaseError(ERR_DAEMON_SHUTTING_DOWN, _MSG_DAEMON_SHUTTING_DOWN)
+        try:
+            status = self._controller.reconcile(ctrl_actor, request_id)
+        except _CONTROLLER_PROPOSAL_ERRORS as exc:
+            raise _translate_controller_proposal_error(exc) from exc
+        if _is_settled_controller_status(status):
+            self.settle_proposal(request_id)
+        return status
+
     def _check_existing_start_proposal(
         self,
         actor: Principal,
@@ -1055,14 +1277,17 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         except oc_controller.Denied:
             self.settle_proposal(existing_entry)
             return None
-        if ctrl_status.revoked or ctrl_status.state in _TERMINAL_CONTROLLER_STATES:
-            self.settle_proposal(existing_entry)
-            return None
         if ctrl_status.state is oc_controller.State.UNCERTAIN:
+            reconciled = self._try_reconcile_uncertain(existing_entry)
+            if reconciled is not None and _is_settled_controller_status(reconciled):
+                return None
             raise WorkflowLeaseError(
                 ERR_START_ALREADY_PENDING,
                 f"Start proposal {existing_entry} is UNCERTAIN for instance {req.instance_name!r}",
             )
+        if _is_settled_controller_status(ctrl_status):
+            self.settle_proposal(existing_entry)
+            return None
         if existing_rec is not None and _is_identical_start_proposal(existing_rec, actor, req):
             return existing_rec.receipt
         raise WorkflowLeaseError(
@@ -1077,6 +1302,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         *,
         expected_workflow_plan_digest: str,
         card_ttl_ms: int | None = None,
+        admit_fn: Callable[..., WorkflowRunLeaseGrant] | None = None,
     ) -> WorkflowLeaseProposalReceipt:
         self._validate_propose_run_lease_inputs(actor, req, expected_workflow_plan_digest)
         ttl_ms = self._default_card_ttl_ms if card_ttl_ms is None else card_ttl_ms
@@ -1104,13 +1330,16 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             body = build_workflow_run_lease_body(
                 actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
             )
-            status = self._controller.propose_typed(
-                self._proposer_job,
-                self._proposal_template,
-                kind=oc_controller.TYPED_KIND_RUN_LEASE,
-                body=body,
-                ttl_ms=ttl_ms,
-            )
+            try:
+                status = self._controller.propose_typed(
+                    self._proposer_job,
+                    self._proposal_template,
+                    kind=oc_controller.TYPED_KIND_RUN_LEASE,
+                    body=body,
+                    ttl_ms=ttl_ms,
+                )
+            except _CONTROLLER_PROPOSAL_ERRORS as exc:
+                raise _translate_controller_proposal_error(exc) from exc
         except BaseException:
             with self._lock:
                 if self._pending_start_by_instance.get(req.instance_name) is sentinel:
@@ -1132,6 +1361,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 covered_lease_expires_at_ms=covered_lease_expires_at_ms,
                 covered_lease_boottime_expires_at_us=covered_lease_boottime_expires_at_us,
                 receipt=receipt,
+                admit_fn=admit_fn,
             )
             self._pending_start_by_instance[req.instance_name] = status.request_id
             self._pending_by_req_id[status.request_id] = pending
@@ -1146,9 +1376,24 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         revision: int,
         digest: str,
         decision: oc_controller.Decision,
-        admit_fn: Callable[..., WorkflowRunLeaseGrant],
+        admit_fn: Callable[..., WorkflowRunLeaseGrant] | None = None,
     ) -> tuple[oc_controller.Status, WorkflowRunLeaseGrant | None]:
         ctrl_operator = _translate_operator_principal(operator)
+        with self._lock:
+            pending = self._pending_by_req_id.get(request_id)
+        if (
+            pending is not None
+            and pending.admit_fn is not None
+            and admit_fn is not None
+            and admit_fn is not pending.admit_fn
+        ):
+            raise WorkflowPolicyError(
+                "ADMIT_FN_MISMATCH",
+                "Cannot override propose-time admit_fn at decide time",
+            )
+        effective_admit_fn = (
+            pending.admit_fn if pending is not None and pending.admit_fn is not None else admit_fn
+        )
         status = self._controller.decide(ctrl_operator, request_id, revision, digest, decision)
         if status.state in (
             oc_controller.State.REJECTED,
@@ -1160,7 +1405,9 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if status.state is not oc_controller.State.APPROVED:
             return status, None
 
-        ctx = _DispatchContext(kind=oc_controller.TYPED_KIND_RUN_LEASE, admit_fn=admit_fn)
+        ctx = _DispatchContext(
+            kind=oc_controller.TYPED_KIND_RUN_LEASE, admit_fn=effective_admit_fn
+        )
         with self._lock:
             self._dispatch_contexts[request_id] = ctx
         try:
@@ -1170,7 +1417,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 if self._dispatch_contexts.get(request_id) is ctx:
                     del self._dispatch_contexts[request_id]
 
-        if invoke_status.revoked or invoke_status.state in _TERMINAL_CONTROLLER_STATES:
+        if _is_settled_controller_status(invoke_status):
             self.settle_proposal(request_id)
         receipt = self.get_dispatch_receipt(request_id)
         return invoke_status, (receipt.grant if receipt is not None else None)
@@ -1200,13 +1447,19 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         except oc_controller.Denied:
             self.settle_proposal(existing_entry)
             return None
-        if ctrl_status.revoked or ctrl_status.state in _TERMINAL_CONTROLLER_STATES:
+        if ctrl_status.state is oc_controller.State.UNCERTAIN:
+            reconciled = self._try_reconcile_uncertain(existing_entry)
+            if reconciled is not None and _is_settled_controller_status(reconciled):
+                return None
+            raise WorkflowLeaseError(
+                ERR_RESUME_ALREADY_PENDING,
+                f"Resume proposal {existing_entry} is UNCERTAIN for card {card.card_id!r}",
+            )
+        if _is_settled_controller_status(ctrl_status):
             self.settle_proposal(existing_entry)
             return None
-        if (
-            ctrl_status.state is not oc_controller.State.UNCERTAIN
-            and existing_rec is not None
-            and _safe_str_equal(existing_rec.card.card_digest, card.card_digest)
+        if existing_rec is not None and _safe_str_equal(
+            existing_rec.card.card_digest, card.card_digest
         ):
             return existing_rec.receipt
         raise WorkflowLeaseError(
@@ -1249,13 +1502,16 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
 
         try:
             body = build_workflow_resume_batch_body(card)
-            status = self._controller.propose_typed(
-                self._proposer_job,
-                self._proposal_template,
-                kind=oc_controller.TYPED_KIND_RESUME_BATCH,
-                body=body,
-                ttl_ms=ttl_ms,
-            )
+            try:
+                status = self._controller.propose_typed(
+                    self._proposer_job,
+                    self._proposal_template,
+                    kind=oc_controller.TYPED_KIND_RESUME_BATCH,
+                    body=body,
+                    ttl_ms=ttl_ms,
+                )
+            except _CONTROLLER_PROPOSAL_ERRORS as exc:
+                raise _translate_controller_proposal_error(exc) from exc
         except BaseException:
             with self._lock:
                 if self._pending_resume_by_card_id.get(card.card_id) is sentinel:
@@ -1488,6 +1744,20 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             )
         except Exception:
             return oc_controller.Outcome.UNKNOWN
+
+        if not _grant_matches_pending_request(
+            grant,
+            request_id=request_id,
+            req=pending.req,
+            grant_exp_us=grant_exp_us,
+            grant_boot_exp_us=grant_boot_exp_us,
+            current_boot_id=current_boot_id,
+        ):
+            return self._record_definite_failure(
+                request_id,
+                error_code="APPROVED_BODY_MISMATCH",
+                error_message="Returned lease grant does not match approved request",
+            )
 
         if self._on_dispatch_after_commit is not None:
             self._on_dispatch_after_commit(request_id)
@@ -2081,8 +2351,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         reason: str,
     ) -> WorkflowLeaseRevocation:
         validate_opaque_id(run_id, label="run_id")
-        if type(reason) is not str or not reason.strip():
-            raise WorkflowSchemaError("INVALID_REASON", "revocation reason must be a non-empty str")
+        _validate_revocation_reason(reason)
 
         with self._lock:
             if self._shutdown_state != "running":
@@ -2167,8 +2436,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         *,
         reason: str,
     ) -> oc_controller.Status:
-        if type(reason) is not str or not reason.strip():
-            raise WorkflowSchemaError("INVALID_REASON", "revocation reason must be a non-empty str")
+        _validate_revocation_reason(reason)
         ctrl_operator = _translate_operator_principal(actor)
 
         with self._lock:
@@ -2234,13 +2502,10 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         incarnation_id: str = "",
     ) -> bool:
         if self._human_input_lease_checker is None:
-            return False
+            return True
         try:
-            if incarnation_id:
-                try:
-                    return bool(self._human_input_lease_checker(sandbox_addr, incarnation_id))
-                except TypeError:
-                    return bool(self._human_input_lease_checker(sandbox_addr))
+            if self._human_lease_checker_takes_incarnation:
+                return bool(self._human_input_lease_checker(sandbox_addr, incarnation_id))
             return bool(self._human_input_lease_checker(sandbox_addr))
         except Exception:
             return True

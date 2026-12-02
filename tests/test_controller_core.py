@@ -961,6 +961,57 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
             with self.assertRaises(InvalidRequest):
                 core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=cand, ttl_ms=100)
 
+    def test_gp3_2_unhashable_enum_and_deep_nesting_and_public_reconcile(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, adapter = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_run = self._make_run_lease_body()
+        base_res = self._make_resume_batch_body()
+        base_entry = base_res["eligible_entries"][0]
+
+        # G-P3-2: unhashable list/dict values on enum fields must raise InvalidRequest, not TypeError
+        for patch_dict in (
+            {"owner_role": []},
+            {"route_kind": {}},
+            {"autonomy": ["nudge_bounded"]},
+        ):
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(
+                    JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body={**base_run, **patch_dict}, ttl_ms=100
+                )
+        for patch_dict in (
+            {"route_kind": {}},
+            {"started_by_role": []},
+            {"autonomy": []},
+        ):
+            cand = {**base_res, "eligible_entries": [{**base_entry, **patch_dict}]}
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(
+                    JOB, APPLY, kind=TYPED_KIND_RESUME_BATCH, body=cand, ttl_ms=100
+                )
+
+        # G-P3-2: deeply nested JSON payload must raise InvalidRequest, not RecursionError
+        nested: Any = 1
+        for _ in range(40):
+            nested = [nested]
+        with self.assertRaises(InvalidRequest):
+            compute_controller_body_digest(TYPED_KIND_RUN_LEASE, {"deep": nested})
+
+        # G-P3-1: public Controller.reconcile settles UNCERTAIN for authorized operator/job and rejects unauthorized
+        st = core.propose_typed(
+            JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=base_run, ttl_ms=1_000
+        )
+        view = core.view(OPERATOR, st.request_id)
+        core.decide(OPERATOR, st.request_id, view.payload.revision, view.digest, Decision.APPROVE)
+        adapter.outcomes.append(Fault.LOST_APPLIED_REPLY)
+        inv = core.invoke(JOB, st.request_id)
+        self.assertEqual(inv.state, State.UNCERTAIN)
+        with self.assertRaises(Denied):
+            core.reconcile(Principal(Role.OPERATOR, "other-op"), st.request_id)
+        rec = core.reconcile(OPERATOR, st.request_id)
+        self.assertEqual(rec.state, State.SUCCEEDED)
+        with self.assertRaises(Conflict):
+            core.reconcile(JOB, st.request_id)
+
 
 if __name__ == "__main__":
     unittest.main()

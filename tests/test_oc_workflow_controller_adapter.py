@@ -54,6 +54,7 @@ from oc_workflow.errors import (
     WorkflowDegradedError,
     WorkflowLeaseError,
     WorkflowPolicyError,
+    WorkflowSchemaError,
     WorkflowStaleError,
     WorkflowStoreError,
     WorkspaceProbeError,
@@ -95,6 +96,8 @@ _OP_ID = "op_alice"
 _OP_DASH = Principal(Role.OPERATOR, _OP_ID, channel="dashboard_http")
 _OP_CLI = Principal(Role.OPERATOR, _OP_ID, channel="local_cli_attended")
 _ORCH = Principal(Role.ORCHESTRATOR, "orch_1", channel="orchestrator_mcp")
+_OP_SESSION = OperatorSession(session_id="sess_wave1d_rec", principal_id=_OP_ID)
+_CTRL_OP = oc_controller.Principal(oc_controller.Role.OPERATOR, _OP_ID)
 
 def _compile_pipeline(
     toml_text: str = BUILTIN_PRD_DELIVERY_PIPELINE_TOML,
@@ -1286,7 +1289,7 @@ class TestMaterialFieldTwinsAndActorTranslation(unittest.TestCase):
             spec_digest="a" * 64,
             workflow_plan_digest="b" * 64,
             route_kind="synthetic",
-            reachable_effects=("read_status", "spawn_agent"),
+            reachable_effects=("read_metrics", "spawn_lane"),
             started_by_role="operator",
             autonomy="nudge_bounded",
             remaining_limits_json='{"max_turns":4}',
@@ -1340,7 +1343,7 @@ class TestMaterialFieldTwinsAndActorTranslation(unittest.TestCase):
             "spec_digest": "1" * 64,
             "workflow_plan_digest": "2" * 64,
             "route_kind": "live",
-            "reachable_effects": ["read_status"],
+            "reachable_effects": ["read_metrics"],
             "started_by_role": "orchestrator",
             "autonomy": "observe_only",
             "remaining_limits_json": '{"max_turns":1}',
@@ -2642,8 +2645,8 @@ class TestGate2ReviewRegressions(unittest.TestCase):
                 # Positional reason per WorkflowLeasePort Protocol
                 rev = port.revoke_lease(_OP_DASH, "run_pos_1", "positional_reason")
                 self.assertEqual(rev.reason, "positional_reason")
-                # 2-arg has_active_human_input_lease per Protocol
-                self.assertFalse(port.has_active_human_input_lease("127.0.0.1:9000", "inc_1"))
+                # 2-arg has_active_human_input_lease per Protocol (S-P3-1: fails closed True with no checker)
+                self.assertTrue(port.has_active_human_input_lease("127.0.0.1:9000", "inc_1"))
 
                 # S-P3-1: degraded marker blocks clean_shutdown
                 (store.state_dir / ".coord_degraded").write_text("degraded\n", encoding="utf-8")
@@ -2681,6 +2684,399 @@ class TestGate2ReviewRegressions(unittest.TestCase):
                 self.assertEqual(cm.exception.code, ERR_REVOCATION_DURABILITY_UNPROVED)
                 self.assertTrue(port.unproved_revocation_latched)
                 self.assertTrue(port.is_run_revoked(g1.run_id))
+            finally:
+                store.close()
+
+
+class TestReciprocalGate2Regressions(unittest.TestCase):
+    """Gate 4 old-red/new-green regressions for reciprocal Gate 2 findings."""
+
+    def test_sp2_1_approved_body_binds_admitted_run_autonomy_inputs_actor_and_propose_fn(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                # 1. Autonomy mismatch: propose nudge_bounded, attempt decide with orchestrator_signal
+                req, inputs = _make_lease_request(
+                    plan, run_id="run_bind_aut", instance_name="lane-bindaut"
+                )
+                receipt = port.propose_run_lease(
+                    _OP_DASH, req, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                view = ctrl.view(_CTRL_OP, receipt.request_id)
+                bad_autonomy_fn = make_engine_admit_fn(
+                    engine,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    inputs=inputs,
+                    autonomy="orchestrator_signal",
+                    survives_restart=True,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                st, grant = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=bad_autonomy_fn,
+                )
+                self.assertEqual(st.state, oc_controller.State.FAILED)
+                self.assertIsNone(grant)
+                with store.read_conn() as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) AS cnt FROM workflow_runs").fetchone()["cnt"], 0
+                    )
+
+                # 2. Inputs/instance_name + actor mismatch: zero rows written, DEFINITE_FAILURE
+                req2, inputs2 = _make_lease_request(
+                    plan, run_id="run_bind_inp", instance_name="lane-bindinp"
+                )
+                receipt2 = port.propose_run_lease(
+                    _OP_DASH, req2, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                view2 = ctrl.view(_CTRL_OP, receipt2.request_id)
+                mallory = Principal(Role.OPERATOR, "op_mallory", channel="dashboard_http")
+                bad_inputs = {**inputs2, "instance_name": "lane-other", "task_brief_md": "evil"}
+                bad_fn2 = make_engine_admit_fn(
+                    engine,
+                    actor=mallory,
+                    plan=plan,
+                    inputs=bad_inputs,
+                    autonomy=req2.autonomy,
+                    survives_restart=True,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                st2, grant2 = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt2.request_id,
+                    revision=view2.payload.revision,
+                    digest=view2.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=bad_fn2,
+                )
+                self.assertEqual(st2.state, oc_controller.State.FAILED)
+                self.assertIsNone(grant2)
+                with store.read_conn() as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) AS cnt FROM workflow_runs").fetchone()["cnt"], 0
+                    )
+
+                # 3. survives_restart mismatch against compiled plan fails closed
+                req3, inputs3 = _make_lease_request(
+                    plan, run_id="run_bind_sr", instance_name="lane-bindsr"
+                )
+                receipt3 = port.propose_run_lease(
+                    _OP_DASH, req3, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                view3 = ctrl.view(_CTRL_OP, receipt3.request_id)
+                bad_sr_fn = make_engine_admit_fn(
+                    engine,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    inputs=inputs3,
+                    autonomy=req3.autonomy,
+                    survives_restart=False,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                st3, grant3 = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt3.request_id,
+                    revision=view3.payload.revision,
+                    digest=view3.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=bad_sr_fn,
+                )
+                self.assertEqual(st3.state, oc_controller.State.FAILED)
+                self.assertIsNone(grant3)
+
+                # 4. Propose-time admit_fn binding cannot be overridden at decide time and runs when admit_fn=None
+                req4, inputs4 = _make_lease_request(
+                    plan, run_id="run_bind_ok", instance_name="lane-bindok"
+                )
+                bound_fn = make_engine_admit_fn(
+                    engine,
+                    actor=_OP_DASH,
+                    plan=plan,
+                    inputs=inputs4,
+                    autonomy=req4.autonomy,
+                    daemon_incarnation=port.daemon_incarnation,
+                )
+                receipt4 = port.propose_run_lease(
+                    _OP_DASH,
+                    req4,
+                    expected_workflow_plan_digest=plan.workflow_plan_digest,
+                    admit_fn=bound_fn,
+                )
+                view4 = ctrl.view(_CTRL_OP, receipt4.request_id)
+                with self.assertRaises(WorkflowPolicyError) as cm:
+                    port.decide_and_invoke_run_lease(
+                        _OP_DASH,
+                        request_id=receipt4.request_id,
+                        revision=view4.payload.revision,
+                        digest=view4.digest,
+                        decision=oc_controller.Decision.APPROVE,
+                        admit_fn=bad_autonomy_fn,
+                    )
+                self.assertEqual(cm.exception.code, "ADMIT_FN_MISMATCH")
+                st4, grant4 = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=receipt4.request_id,
+                    revision=view4.payload.revision,
+                    digest=view4.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                )
+                self.assertEqual(st4.state, oc_controller.State.SUCCEEDED)
+                self.assertIsNotNone(grant4)
+                self.assertEqual(grant4.run_id, "run_bind_ok")
+            finally:
+                store.close()
+
+    def test_gp2_1_expired_undecided_start_and_resume_cards_settle_fences(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, staging, clk, port, ctrl, engine, _ = _build_env(
+                Path(td), default_card_ttl_ms=30_000
+            )
+            try:
+                # Start card expires undecided -> new start proposal for same instance succeeds
+                req_a, _ = _make_lease_request(plan, run_id="run_exp_a", instance_name="lane-exp")
+                rec_a = port.propose_run_lease(
+                    _OP_DASH, req_a, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                clk.advance_us(31_000_000)
+                st_a = ctrl.status(port._proposer_job, rec_a.request_id)
+                self.assertEqual(st_a.state, oc_controller.State.PENDING)
+                self.assertEqual(st_a.reason, oc_controller.Reason.EXPIRED)
+
+                # Identical re-proposal must NOT return the expired receipt
+                rec_a2 = port.propose_run_lease(
+                    _OP_DASH, req_a, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                self.assertNotEqual(rec_a2.request_id, rec_a.request_id)
+                clk.advance_us(31_000_000)
+
+                # Distinct run_id for same instance succeeds cleanly
+                req_b, _ = _make_lease_request(plan, run_id="run_exp_b", instance_name="lane-exp")
+                rec_b = port.propose_run_lease(
+                    _OP_DASH, req_b, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                self.assertNotEqual(rec_b.request_id, rec_a2.request_id)
+
+                # Resume card expires undecided -> re-proposing same card_id settles old fence
+                _approve_flow_a_run(
+                    port=port, ctrl=ctrl, engine=engine, plan=plan,
+                    run_id="run_res_exp", instance_name="lane-resexp",
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET status = 'running' WHERE run_id = ?",
+                        ("run_res_exp",),
+                    )
+                self.assertTrue(port.shutdown_cleanly())
+                port2, ctrl2, _, restart_ctrl2, _ = _start_restarted_daemon(
+                    store, staging, clk, daemon_incarnation=_INCARNATION_B
+                )
+                card = restart_ctrl2.build_resume_batch_card(_OP_SESSION)
+                self.assertEqual([e.run_id for e in card.eligible_entries], ["run_res_exp"])
+                res_rec1 = port2.propose_resume_batch(_OP_DASH, card, card_ttl_ms=30_000)
+                clk.advance_us(31_000_000)
+                self.assertEqual(
+                    ctrl2.status(port2._proposer_job, res_rec1.request_id).reason,
+                    oc_controller.Reason.EXPIRED,
+                )
+                res_rec2 = port2.propose_resume_batch(_OP_DASH, card, card_ttl_ms=30_000)
+                self.assertNotEqual(res_rec2.request_id, res_rec1.request_id)
+            finally:
+                store.close()
+
+    def test_sp3_1_human_input_lease_fails_closed_and_keeps_incarnation_on_typeerror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port_default, _, _, _ = _build_env(Path(td))
+            try:
+                # Default checker=None fails closed (True)
+                self.assertTrue(port_default.has_active_human_input_lease("127.0.0.1:9000", "inc_1"))
+
+                seen_calls: list[tuple[str, ...]] = []
+
+                def _two_arg_typeerror(addr: str, inc: str) -> bool:
+                    seen_calls.append((addr, inc))
+                    raise TypeError("internal bug in checker")
+
+                port_te, _ = ControllerWorkflowLeasePort.create_with_controller(
+                    operator_id=_OP_ID,
+                    store=store,
+                    clock=clk,
+                    daemon_incarnation=_INCARNATION_B,
+                    human_input_lease_checker=_two_arg_typeerror,
+                )
+                # Must fail closed (True) and NOT retry with 1 arg dropping incarnation
+                self.assertTrue(port_te.has_active_human_input_lease("127.0.0.1:9000", "inc_9"))
+                self.assertEqual(seen_calls, [("127.0.0.1:9000", "inc_9")])
+
+                # Valid 2-arg checker returning False passes both args cleanly
+                port_ok, _ = ControllerWorkflowLeasePort.create_with_controller(
+                    operator_id=_OP_ID,
+                    store=store,
+                    clock=clk,
+                    daemon_incarnation=_INCARNATION_B,
+                    human_input_lease_checker=lambda addr, inc: (addr, inc) == ("x", "y"),
+                )
+                self.assertFalse(port_ok.has_active_human_input_lease("127.0.0.1:9000", "inc_1"))
+                self.assertTrue(port_ok.has_active_human_input_lease("x", "y"))
+            finally:
+                store.close()
+
+    def test_sp3_2_oversized_and_surrogate_revocation_reasons_rejected_cleanly(self) -> None:
+        from oc_workflow.staging import write_revocation_tombstone
+
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                _, g1 = _approve_flow_a_run(
+                    port=port, ctrl=ctrl, engine=engine, plan=plan,
+                    run_id="run_big_reason", instance_name="lane-bigreason",
+                )
+                # Oversized reason rejected BEFORE tombstone write -> no degraded latch, clean shutdown
+                with self.assertRaises(WorkflowSchemaError) as cm:
+                    port.revoke_lease(_OP_DASH, g1.run_id, "x" * 20_000)
+                self.assertEqual(cm.exception.code, "INVALID_REASON")
+                self.assertFalse(port.unproved_revocation_latched)
+                self.assertFalse(port.is_run_revoked(g1.run_id))
+
+                # Lone surrogate rejected cleanly before tombstone write
+                with self.assertRaises(WorkflowSchemaError) as cm2:
+                    port.revoke_lease(_OP_DASH, g1.run_id, "stop \ud800")
+                self.assertEqual(cm2.exception.code, "INVALID_REASON")
+                self.assertFalse(port.unproved_revocation_latched)
+
+                # Direct writer also enforces _MAX_TOMBSTONE_BYTES and valid UTF-8
+                with self.assertRaises(WorkflowStoreError) as cm3:
+                    write_revocation_tombstone(
+                        store.state_dir,
+                        run_id="run_direct_big",
+                        revoked_by="op_test",
+                        reason="y" * 20_000,
+                        revoked_at_us=clk.wall_us(),
+                    )
+                self.assertEqual(cm3.exception.code, "TOMBSTONE_TOO_LARGE")
+
+                # Clean shutdown still succeeds
+                self.assertTrue(port.shutdown_cleanly())
+            finally:
+                store.close()
+
+    def test_sp3_3_unknown_reachable_effects_rejected_before_proposal(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, _, port, _, _, _ = _build_env(Path(td))
+            try:
+                req, _ = _make_lease_request(plan, run_id="run_bad_eff", instance_name="lane-badeff")
+                bad_req = replace(req, reachable_effects=frozenset({"spawn_lane", "arbitrary_effect"}))
+                with self.assertRaises(WorkflowPolicyError) as cm:
+                    port.propose_run_lease(
+                        _OP_DASH, bad_req, expected_workflow_plan_digest=plan.workflow_plan_digest
+                    )
+                self.assertEqual(cm.exception.code, "DISALLOWED_REACHABLE_EFFECT")
+            finally:
+                store.close()
+
+    def test_gp3_1_and_gp3_3_uncertain_auto_reconcile_and_translated_capacity_error(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, _, clk, _, _, _, _ = _build_env(Path(td))
+            try:
+                port, ctrl = ControllerWorkflowLeasePort.create_with_controller(
+                    operator_id=_OP_ID,
+                    store=store,
+                    clock=clk,
+                    daemon_incarnation=_INCARNATION_A,
+                    proposal_budget=2,
+                )
+                # 1. UNCERTAIN start proposal resolves via reconcile_proposal and unblocks instance
+                req1, _ = _make_lease_request(plan, run_id="run_unc_1", instance_name="lane-unc")
+                rec1 = port.propose_run_lease(
+                    _OP_DASH, req1, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                view1 = ctrl.view(_CTRL_OP, rec1.request_id)
+
+                def _transient_fail(**_kwargs: Any) -> WorkflowRunLeaseGrant:
+                    raise RuntimeError("transient sqlite busy")
+
+                st1, _ = port.decide_and_invoke_run_lease(
+                    _OP_DASH,
+                    request_id=rec1.request_id,
+                    revision=view1.payload.revision,
+                    digest=view1.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    admit_fn=_transient_fail,
+                )
+                self.assertEqual(st1.state, oc_controller.State.UNCERTAIN)
+
+                # Re-proposing on the same instance reconciles UNCERTAIN (no SQLite row -> FAILED)
+                # and accepts the fresh proposal cleanly
+                req2, _ = _make_lease_request(plan, run_id="run_unc_2", instance_name="lane-unc")
+                rec2 = port.propose_run_lease(
+                    _OP_DASH, req2, expected_workflow_plan_digest=plan.workflow_plan_digest
+                )
+                self.assertNotEqual(rec2.request_id, rec1.request_id)
+                self.assertEqual(
+                    ctrl.status(port._proposer_job, rec1.request_id).state,
+                    oc_controller.State.FAILED,
+                )
+
+                # 2. G-P3-3: 3rd proposal exceeds proposal_budget=2 -> translated WorkflowLeaseError
+                req3, _ = _make_lease_request(plan, run_id="run_unc_3", instance_name="lane-unc3")
+                with self.assertRaises(WorkflowLeaseError) as cm:
+                    port.propose_run_lease(
+                        _OP_DASH, req3, expected_workflow_plan_digest=plan.workflow_plan_digest
+                    )
+                self.assertEqual(cm.exception.code, "CONTROLLER_CAPACITY_EXCEEDED")
+            finally:
+                store.close()
+
+    def test_gp3_4_post_commit_resume_grant_sync_error_returns_unknown_not_failed(self) -> None:
+        plan = _compile_pipeline()
+        with tempfile.TemporaryDirectory() as td:
+            store, staging, clk, port, ctrl, engine, _ = _build_env(Path(td))
+            try:
+                _approve_flow_a_run(
+                    port=port, ctrl=ctrl, engine=engine, plan=plan,
+                    run_id="run_post_err", instance_name="lane-posterr",
+                )
+                with store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_runs SET status = 'running' WHERE run_id = ?",
+                        ("run_post_err",),
+                    )
+                self.assertTrue(port.shutdown_cleanly())
+                port2, ctrl2, _, restart_ctrl2, _ = _start_restarted_daemon(
+                    store, staging, clk, daemon_incarnation=_INCARNATION_B
+                )
+                card = restart_ctrl2.build_resume_batch_card(_OP_SESSION)
+                self.assertEqual([e.run_id for e in card.eligible_entries], ["run_post_err"])
+                rec = port2.propose_resume_batch(_OP_DASH, card)
+                view = ctrl2.view(_CTRL_OP, rec.request_id)
+
+                # Simulate a WorkflowSchemaError raised AFTER SQLite commit during grant sync
+                def _boom_record(*_args: Any, **_kwargs: Any) -> None:
+                    raise WorkflowSchemaError("SIMULATED_POST_COMMIT", "post-commit sync boom")
+
+                port2.record_resumed_grant = _boom_record  # type: ignore[method-assign]
+                st, _ = port2.decide_and_invoke_resume_batch(
+                    _OP_DASH,
+                    request_id=rec.request_id,
+                    revision=view.payload.revision,
+                    digest=view.digest,
+                    decision=oc_controller.Decision.APPROVE,
+                    restart_controller=restart_ctrl2,
+                    operator_session=_OP_SESSION,
+                )
+                # Must be UNCERTAIN (Outcome.UNKNOWN), NOT FAILED, and reconcile resolves to SUCCEEDED!
+                self.assertEqual(st.state, oc_controller.State.UNCERTAIN)
+                reconciled = port2.reconcile_proposal(_OP_DASH, rec.request_id)
+                self.assertEqual(reconciled.state, oc_controller.State.SUCCEEDED)
             finally:
                 store.close()
 

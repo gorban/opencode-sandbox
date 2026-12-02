@@ -1083,12 +1083,13 @@ def write_revocation_tombstone(
     require_strict_int(revoked_at_us, label="revoked_at_us", min_value=0)
     if type(revoked_by) is not str or not revoked_by or type(reason) is not str or not reason:
         raise WorkflowStoreError("INVALID_TOMBSTONE", "revoked_by and reason must be non-empty str")
-    state_fd = open_trusted_dir_nofollow(state_dir, max_mode_mask=0o077)
     try:
-        rev_fd = _ensure_subdir_nofollow(state_fd, REVOCATIONS_DIR_NAME, mode=0o700)
-        os.close(rev_fd)
-    finally:
-        os.close(state_fd)
+        revoked_by.encode("utf-8")
+        reason.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise WorkflowStoreError(
+            "INVALID_TOMBSTONE", "revoked_by and reason must be valid UTF-8"
+        ) from exc
     payload = canonical_json_bytes(
         {
             "reason": reason,
@@ -1097,6 +1098,17 @@ def write_revocation_tombstone(
             "run_id": run_id,
         }
     )
+    if len(payload) > _MAX_TOMBSTONE_BYTES:
+        raise WorkflowStoreError(
+            "TOMBSTONE_TOO_LARGE",
+            f"Tombstone payload size {len(payload)} exceeds {_MAX_TOMBSTONE_BYTES} bytes",
+        )
+    state_fd = open_trusted_dir_nofollow(state_dir, max_mode_mask=0o077)
+    try:
+        rev_fd = _ensure_subdir_nofollow(state_fd, REVOCATIONS_DIR_NAME, mode=0o700)
+        os.close(rev_fd)
+    finally:
+        os.close(state_fd)
     return write_file_atomic_nofollow(
         Path(state_dir) / REVOCATIONS_DIR_NAME,
         f"{run_id}.json",

@@ -39,6 +39,7 @@ from oc_workflow.errors import (
     WorkflowDegradedError,
     WorkflowLeaseError,
     WorkflowPolicyError,
+    WorkflowPostCommitError,
     WorkflowSchemaError,
     WorkflowStaleError,
     WorkflowStoreError,
@@ -2351,16 +2352,22 @@ class WorkflowRestartController:
             )
 
         rec.consumed_at_us = decision_now_us
-        for run_row, entry, clamped_boot_exp in resumed_rows:
-            _record_grant_if_supported(
-                self.lease_port,
-                run_row,
-                grant_generation=entry.reserved_grant_generation,
-                issued_at_us=decision_now_us,
-                expires_at_us=entry.fresh_lease_expires_at_us,
-                boottime_expires_at_us=clamped_boot_exp,
-                boot_id=current_boot_id,
-            )
+        try:
+            for run_row, entry, clamped_boot_exp in resumed_rows:
+                _record_grant_if_supported(
+                    self.lease_port,
+                    run_row,
+                    grant_generation=entry.reserved_grant_generation,
+                    issued_at_us=decision_now_us,
+                    expires_at_us=entry.fresh_lease_expires_at_us,
+                    boottime_expires_at_us=clamped_boot_exp,
+                    boot_id=current_boot_id,
+                )
+        except Exception as exc:
+            raise WorkflowPostCommitError(
+                "POST_COMMIT_GRANT_SYNC_FAILED",
+                f"Resume batch committed in SQLite but post-commit grant sync failed: {exc}",
+            ) from exc
         return receipts
 
     def _precheck_approve_batch(
