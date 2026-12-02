@@ -287,6 +287,7 @@ def resume_batch_card_to_wire(card: WorkflowResumeBatchCard) -> dict[str, Any]:
         "daemon_incarnation": card.daemon_incarnation,
         "eligible_entries": [
             {
+                "allowed_orchestrator_signals": list(entry.allowed_orchestrator_signals),
                 "autonomy": entry.autonomy,
                 "fresh_lease_expires_at_us": entry.fresh_lease_expires_at_us,
                 "head_hash": entry.head_hash,
@@ -300,6 +301,7 @@ def resume_batch_card_to_wire(card: WorkflowResumeBatchCard) -> dict[str, Any]:
                 "spec_digest": entry.spec_digest,
                 "started_by_role": entry.started_by_role,
                 "state_version": entry.state_version,
+                "target_scope": entry.target_scope.to_canonical_dict(),
                 "workflow_id": entry.workflow_id,
                 "workflow_plan_digest": entry.workflow_plan_digest,
             }

@@ -31,6 +31,10 @@ class WorkflowStoreError(WorkflowError):
     """Raised when the host SQLite store or staging directory violates integrity invariants."""
 
 
+class WorkflowPostCommitError(WorkflowError):
+    """Raised when a post-commit side effect fails after the SQLite transaction committed."""
+
+
 class WorkflowStaleError(WorkflowError):
     """Raised when an incarnation, generation, state version, or digest is stale."""
 

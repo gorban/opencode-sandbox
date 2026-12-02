@@ -38,7 +38,13 @@ from oc_workflow.errors import (
     WorkflowStoreError,
     WorkspaceProbeError,
 )
-from oc_workflow.ports import WorkflowLeasePort
+from oc_workflow.ports import (
+    ClockPort,
+    TrustedClock,
+    WorkflowLeasePort,
+    persisted_lease_expiry_reason,
+    read_clock_bracket,
+)
 from oc_workflow.spool import (
     EXPECTED_MANIFEST_KEYS,
     GATE_ITEM_ID_RE,
@@ -776,6 +782,23 @@ def _incarnations_match(left: str, right: str) -> bool:
     )
 
 
+def _sample_probe_clock(
+    clock: Callable[[], int] | None,
+    clock_port: ClockPort | None,
+) -> tuple[int, int | None, str | None]:
+    if clock_port is not None:
+        _, wall_us, boot_after_us, current_boot_id = read_clock_bracket(clock_port)
+        return wall_us, boot_after_us, current_boot_id
+    if clock is None:
+        _, wall_us, boot_after_us, current_boot_id = read_clock_bracket(TrustedClock())
+        return wall_us, boot_after_us, current_boot_id
+    owner = getattr(clock, "__self__", None)
+    if owner is not None and hasattr(owner, "read_bracket_us") and hasattr(owner, "boot_id"):
+        _, wall_us, boot_after_us, current_boot_id = read_clock_bracket(owner)
+        return wall_us, boot_after_us, current_boot_id
+    return clock(), None, None
+
+
 def _verify_run_lease_port_authority(
     conn: sqlite3.Connection,
     *,
@@ -785,6 +808,8 @@ def _verify_run_lease_port_authority(
     expected_fence: LaneLeaseFence,
     current_daemon_incarnation: str,
     now_us: int,
+    boottime_us: int | None = None,
+    boot_id: str | None = None,
 ) -> None:
     try:
         grant = lease_port.verify_active_lease(
@@ -798,6 +823,8 @@ def _verify_run_lease_port_authority(
             expected_instance_name=str(run_row["instance_name"]),
             expected_run_parameters_digest=str(run_row["run_parameters_digest"]),
             now_us=now_us,
+            boottime_us=boottime_us,
+            boot_id=boot_id,
         )
     except WorkflowLeaseError as exc:
         raise WorkspaceProbeError(
@@ -828,6 +855,7 @@ def assert_exclusive_lane_lease_and_step(
     lease_port: WorkflowLeasePort,
     degraded_checker: Callable[[], None],
     clock: Callable[[], int] | None = None,
+    clock_port: ClockPort | None = None,
 ) -> None:
     """Verify durable exclusive lane lease, active run/state_version, lease TTL, and lease_port."""
     _assert_not_degraded(degraded_checker)
@@ -835,10 +863,11 @@ def assert_exclusive_lane_lease_and_step(
         raise WorkspaceProbeError(ERR_LANE_PROBE_FENCE_UNPROVABLE, "WorkflowLeasePort is required")
     with db.write_tx() as conn:
         _assert_not_degraded(degraded_checker)
-        now_us = time.time_ns() // 1_000 if clock is None else clock()
+        now_us, boottime_us, boot_id = _sample_probe_clock(clock, clock_port)
         run_row = conn.execute(
             """
             SELECT status, state_version, is_exclusive, grant_generation, lease_expires_at_us,
+                   lease_boot_id, lease_boottime_expires_at_us,
                    workflow_plan_digest, spec_digest, route_kind, semantics_version,
                    instance_name, run_parameters_digest
               FROM workflow_runs
@@ -852,7 +881,13 @@ def assert_exclusive_lane_lease_and_step(
             or int(run_row["state_version"]) != expected_fence.state_version
             or int(run_row["is_exclusive"]) != 1
             or int(run_row["grant_generation"]) != expected_fence.grant_generation
-            or int(run_row["lease_expires_at_us"]) <= now_us
+            or persisted_lease_expiry_reason(
+                run_row,
+                wall_us=now_us,
+                boottime_us=boottime_us,
+                boot_id=boot_id,
+            )
+            is not None
         ):
             raise WorkspaceProbeError(
                 ERR_LANE_PROBE_FENCE_UNPROVABLE, "SQLite workflow_runs fence mismatch or lease expired"
@@ -904,6 +939,8 @@ def assert_exclusive_lane_lease_and_step(
             expected_fence=expected_fence,
             current_daemon_incarnation=current_daemon_incarnation,
             now_us=now_us,
+            boottime_us=boottime_us,
+            boot_id=boot_id,
         )
 
 
