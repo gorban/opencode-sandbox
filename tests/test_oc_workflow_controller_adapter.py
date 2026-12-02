@@ -3001,7 +3001,7 @@ class TestReciprocalGate2Regressions(unittest.TestCase):
                 )
                 view1 = ctrl.view(_CTRL_OP, rec1.request_id)
 
-                def _transient_fail(**_kwargs: Any) -> WorkflowRunLeaseGrant:
+                def _transient_fail(**_kwargs: object) -> object:
                     raise RuntimeError("transient sqlite busy")
 
                 st1, _ = port.decide_and_invoke_run_lease(
@@ -3060,7 +3060,7 @@ class TestReciprocalGate2Regressions(unittest.TestCase):
                 view = ctrl2.view(_CTRL_OP, rec.request_id)
 
                 # Simulate a WorkflowSchemaError raised AFTER SQLite commit during grant sync
-                def _boom_record(*_args: Any, **_kwargs: Any) -> None:
+                def _boom_record(*_args: object, **_kwargs: object) -> None:
                     raise WorkflowSchemaError("SIMULATED_POST_COMMIT", "post-commit sync boom")
 
                 port2.record_resumed_grant = _boom_record  # type: ignore[method-assign]

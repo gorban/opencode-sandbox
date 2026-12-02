@@ -990,7 +990,7 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                 )
 
         # G-P3-2: deeply nested JSON payload must raise InvalidRequest, not RecursionError
-        nested: Any = 1
+        nested: object = 1
         for _ in range(40):
             nested = [nested]
         with self.assertRaises(InvalidRequest):
