@@ -14,11 +14,11 @@
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
-  ANY, ANNOTATION_NAMES, DIGEST_COVERS, RETIRING_ROWS, REQUIRED_MEMBERS, ASCII_IDENT_CLASSES, AUTHORED_CEILINGS, COMMAND_ONLY_CLASSES, COMMON, COMMON_STRING_CLASSES, ANNOTATION_WHERE, EXCEPTIONS, LIMIT_PINS, OPTIONAL_MEMBERS, POSITION_CLASSES, POSITION_KINDS, POSITION_SOURCES, REF_FILES, SCHEMA_FILES, boundViews, byCodeUnit, hasUrlScheme, identClassProblems, lintDir, lintFiles, lintSet,
-  digestCovers, openPositions, parseSchemaFiles, requiredMembers, positionClasses, priceDef, projectedPaths, readTree, scanForFixtureMarker,
+  ANY, ANNOTATION_NAMES, ASCII_IDENT_CLASSES, AUTHORED_CEILINGS, SCHEMA_BASELINE, COMMAND_ONLY_NAMES, COMMON, COMMON_STRING_CLASSES, ANNOTATION_WHERE, EXCEPTIONS, LIMIT_PINS, POSITION_KINDS, REF_FILES,
+  SCHEMA_FILES, boundViews, byCodeUnit, hasUrlScheme, identClassProblems, lintDir, lintFiles, lintSet, loadBaseline, parseSchemaFiles, priceDef, projectedPaths, readTree, scanForFixtureMarker,
   type CodePointRange, type Finding, type LintException, type RuleId, type SchemaSet
 } from './lint';
 import { SCHEMA_BASE, readSchemaDir, type SchemaFile } from './schema-index';
@@ -74,8 +74,9 @@ const ENVELOPE = 'envelope.schema.json';
 interface Mut {
   files: Record<string, Json>;
   index: Json;
+  policy: Json;
 }
-const copy = (): Mut => structuredClone({ files: REAL.files, index: REAL.index }) as Mut;
+const copy = (): Mut => structuredClone({ files: REAL.files, index: REAL.index, policy: REAL.policy }) as Mut;
 const def = (s: Mut, file: string, name: string): Json => s.files[file]!.$defs[name];
 const lintWith = (mutate: (s: Mut) => void, options = {}): Finding[] => {
   const s = copy();
@@ -530,10 +531,10 @@ describe('L6: no actor, role, principal, owner, channel or source, and no secret
   it('follows refs through a missing file or a loop without failing', () => {
     // neither a def of the commands file, so each is a dispatch problem and nothing else
     const found = lintWith((s) => { s.index.dispatch.requests['command.x'] = 'nowhere.schema.json#/$defs/a'; s.index.dispatch.requests['command.y'] = 'common.schema.json#/$defs/HostId'; });
-    expect(hits(found, 'L6').map((f) => `${f.check} ${f.where}`)).toEqual([
+    expect(hits(found, 'L6', 'dispatch-prefix').map((f) => `${f.check} ${f.where}`)).toEqual([
       'dispatch-prefix index.json#/dispatch/requests/command.x', 'dispatch-prefix index.json#/dispatch/requests/command.y'
     ]);
-    expect(hits(lintWith((s) => { delete s.index.dispatch.requests; delete s.index.dispatch.responses; }), 'L6')).toEqual([]);
+    expect(hits(lintWith((s) => { delete s.index.dispatch.requests; delete s.index.dispatch.responses; }), 'L6', 'dispatch-prefix')).toEqual([]);
   });
 });
 
@@ -1367,7 +1368,7 @@ describe('review round 4: the command roots are every def of the commands file, 
     fails(outside('responses'), 'L6', 'authored', `${QUERIES}#/$defs/zz_frame/properties/x`);
     fails(outside('requests'), 'L6', 'authored', `${QUERIES}#/$defs/zz_frame/properties/x`);
     // and the same frame under a query key is a read-side frame, free to use Authored
-    expect(hits(lintWith((s) => { outside('responses')(s); delete s.index.dispatch.responses['command.zz']; s.index.dispatch.responses['query.zz'] = `${QUERIES}#/$defs/zz_frame`; }), 'L6')).toEqual([]);
+    expect(hits(lintWith((s) => { outside('responses')(s); delete s.index.dispatch.responses['command.zz']; s.index.dispatch.responses['query.zz'] = `${QUERIES}#/$defs/zz_frame`; }), 'L6', 'dispatch-prefix')).toEqual([]);
   });
 
   it('a dispatch key names a def of the file its prefix belongs to: command in commands, query in queries, events in events', () => {
@@ -1964,8 +1965,6 @@ describe('round 6: Authored in any shape, frozen sources per position, registry-
     for (const [prop, node, rule, check] of cases) {
       const union = { zz_u: { oneOf: [authored('authored_detail_r'), withheld] } };
       fails(inNewOp({ [prop]: node }, union), rule as RuleId, check, holdPath(prop));
-      // its sources are held too: the position is not in the frozen table
-      fails(inNewOp({ [prop]: node }, union), 'L2', 'position-source-unlisted', holdPath(prop));
     }
     // however deep the lists nest (a parsed file allows 16 levels of JSON), the Authored at the bottom is still found
     const deep = (n: number): Json => (n === 0 ? authored('authored_desc_bor_w') : { type: 'array', items: deep(n - 1), maxItems: 1 });
@@ -1973,7 +1972,6 @@ describe('round 6: Authored in any shape, frozen sources per position, registry-
     // a position of the right name, kind and shape is found and is only a new position
     const ok = lintWith(inNewOp({ title: { oneOf: [authored('authored_title_r_w'), withheld] } }));
     expect(hits(ok, 'L2', 'position-kind')).toEqual([]);
-    expect(hits(ok, 'L2', 'position-source-unlisted').map((f) => f.where)).toEqual([holdPath('title')]);
     // a shape with no Authored in it holds none
     expect(hits(lintWith(inNewOp({ caption: { oneOf: [{ type: 'boolean' }, withheld] } })), 'L2', 'position-unlisted')).toEqual([]);
   });
@@ -1999,56 +1997,6 @@ describe('round 6: Authored in any shape, frozen sources per position, registry-
       expect(hits(lintWith(inNewOp({ caption }, chain(levels))), 'L2', 'position-depth'), String(levels)).toEqual([]);
     }
     expect(hits(BASELINE, 'L2', 'position-depth')).toEqual([]);
-  });
-
-  it('2: a position allows the sources frozen for it: moving it to a wider class, renaming a class or swapping within a kind is a finding', () => {
-    expect(POSITION_SOURCES.size).toBeGreaterThan(0);
-    for (const [where, letters] of POSITION_SOURCES) {
-      expect(where, where).toMatch(/^[a-z]+\.schema\.json#\/\$defs\/\w+(\/(properties|oneOf|items)(\/\w+)?)*$/);
-      expect(letters, where).toMatch(/^(?=.)b?o?r?s?$/);
-    }
-    const positions = positionsOf;
-    // the review's three probes
-    const advisoryTitle = positions('title').find((p) => p.holder.endsWith('inbox_get_advisory'))!;
-    fails(retarget(advisoryTitle, `${COMMON}#/$defs/authored_title_bors_w`), 'L2', 'position-source', whereOf(advisoryTitle));
-    const rename = (s: Mut): void => {
-      const text = JSON.stringify(s.files).replace(/authored_title_r(?=_w|")/g, 'authored_title_rs');
-      s.files = JSON.parse(text) as Mut['files'];
-      def(s, COMMON, 'authored_title_rs').properties.source.enum = ['orchestrator', 'sandbox'];
-    };
-    fails(rename, 'L2', 'position-source', whereOf(advisoryTitle));
-    // the name and kind are right (authored_title_rs), and the class itself is within its name: only the position says no
-    expect(hits(lintWith(rename), 'L2', 'source')).toEqual([]);
-    expect(hits(lintWith(rename), 'L2', 'position-kind')).toEqual([]);
-    const advisoryLabels = positions('label').filter((p) => p.ref.endsWith('authored_label_r_n'));
-    expect(advisoryLabels.length).toBeGreaterThan(0);
-    for (const pos of advisoryLabels) fails(retarget(pos, `${COMMON}#/$defs/authored_label_bors_n`), 'L2', 'position-source', whereOf(pos));
-    // a position that holds two classes holds the sources of both: the frozen sources are for the wider of them
-    const advisoryOneOf = (...names: string[]) => (s: Mut): void => { def(s, QUERIES, 'inbox_get_advisory').properties.title = { oneOf: names.map((n) => authored(n)) }; };
-    fails(advisoryOneOf('authored_title_r_w', 'authored_title_bors_w'), 'L2', 'position-source', whereOf(advisoryTitle));
-    fails(advisoryOneOf('authored_title_bors_w', 'authored_title_r_w'), 'L2', 'position-source', whereOf(advisoryTitle));
-    expect(hits(lintWith(advisoryOneOf('authored_title_r_w', 'authored_title_r')), 'L2', 'position-source')).toEqual([]);
-    // a class widened under its position (its name allows it): the position stays as frozen
-    fails((s) => { def(s, COMMON, 'authored_title_bo').properties.source.enum = ['builtin', 'operator']; def(s, COMMON, 'authored_title_bo').properties.source.enum.push('operator'); }, 'L2', 'source', 'authored_title_bo');
-  });
-
-  it('2: narrowing is a tightening: a narrower class or a narrower position class is no finding', () => {
-    const letters = (name: string, sources: string[]) => (s: Mut): void => { def(s, COMMON, name).properties.source.enum = sources; };
-    expect(hits(lintWith(letters('authored_title_bors', ['operator', 'orchestrator'])), 'L2')).toEqual([]);
-    expect(hits(lintWith(letters('authored_label_bors_n', ['operator'])), 'L2')).toEqual([]);
-    expect(hits(lintWith(letters('authored_title_r', ['orchestrator'])), 'L2')).toEqual([]);
-    const titles = positionsOf('title');
-    // a position frozen at ors may hold a class of fewer sources, and the one frozen at bors one of ors
-    const ors = titles.find((p) => POSITION_SOURCES.get(whereOf(p)) === 'ors')!;
-    const bors = titles.find((p) => POSITION_SOURCES.get(whereOf(p)) === 'bors')!;
-    expect(hits(lintWith(retarget(ors, `${COMMON}#/$defs/authored_title_r_w`)), 'L2', 'position-source')).toEqual([]);
-    expect(hits(lintWith(retarget(bors, `${COMMON}#/$defs/authored_title_ors_w`)), 'L2', 'position-source')).toEqual([]);
-    fails(retarget(ors, `${COMMON}#/$defs/authored_title_bors_w`), 'L2', 'position-source', whereOf(ors));
-    fails(retarget(ors, `${COMMON}#/$defs/authored_title_bo_w`), 'L2', 'position-source', whereOf(ors));
-    // a class with no source enum is no valid class, and is its own finding
-    fails((s) => { delete def(s, COMMON, 'authored_title_r').properties.source.enum; }, 'L2', 'source', 'authored_title_r');
-    expect(hits(BASELINE, 'L2', 'position-source')).toEqual([]);
-    expect(hits(BASELINE, 'L2', 'position-source-unlisted')).toEqual([]);
   });
 
   it('4: each annotation sits where its registry entry says, and the registry says what the design says', () => {
@@ -2183,7 +2131,7 @@ describe('review P3s', () => {
 
 // ---- the rules agree with the shapes the schema relies on ---------------------------------------------------------
 
-describe('round 7: the class of every position, the optional members, the command-only classes, depth, the cursor and the limits', () => {
+describe('round 7: the command-only classes, depth, the cursor and the limits', () => {
   /** The slot a position path names (`file#/$defs/name/properties/x/items/oneOf/0`), or undefined when the schema has no such slot. */
   const slotAt = (s: Mut, where: string): { holder: Json; key: string } | undefined => {
     const [file, rest] = where.split('#/') as [string, string];
@@ -2196,21 +2144,15 @@ describe('round 7: the class of every position, the optional members, the comman
     const slot = slotAt(s, where)!;
     slot.holder[slot.key] = node;
   };
-  const putAll = (wheres: readonly string[], node: (where: string) => Json) => (s: Mut): void => {
-    for (const w of wheres) put(w, node(w))(s);
-  };
   const ref = (name: string): Json => ({ $ref: `${COMMON}#/$defs/${name}` });
   const hold = (file: string, name: string, prop: string): string => `${file}#/$defs/${name}/properties/${prop}`;
   const at = (findings: readonly Finding[], rule: RuleId, check: string): string[] => hits(findings, rule, check).map((f) => f.where);
-  const sorted = (xs: readonly string[]): string[] => [...xs].sort(byCodeUnit);
-  /** The first position the frozen table holds for a class. */
-  const pick = (cls: string): string => [...POSITION_CLASSES].find(([, c]) => c === cls)![0];
   const COMMAND_ONLY = ['start_instance_name', 'start_repo_id', 'start_commit_sha', 'start_task_title', 'start_task_brief', 'inbox_resolve_note'];
   const LEASE = `${QUERIES}#/$defs/approval_workflow_run_lease/properties`;
   const NEW = hold(QUERIES, 'inbox_get_advisory', 'unprovenanced_blob');
 
-  it('1: a bare-string class of a command is held by a command alone: every repro of the review is found, outside commands and inside it', () => {
-    expect([...COMMAND_ONLY_CLASSES.keys()]).toEqual(COMMAND_ONLY);
+  it('1: a bare-string class of a command is held by a command alone: every repro of the review is found outside commands', () => {
+    expect([...COMMAND_ONLY_NAMES]).toEqual(COMMAND_ONLY);
     expect(hits(BASELINE, 'L1', 'command-only')).toEqual([]);
     const probes: [string, string][] = [
       [`${LEASE}/intent`, 'start_task_brief'], [hold(QUERIES, 'inbox_get_decision', 'summary_md'), 'start_task_brief'],
@@ -2218,152 +2160,16 @@ describe('round 7: the class of every position, the optional members, the comman
       [`${LEASE}/kind_body/properties/inputs/properties/task_brief_md`, 'inbox_resolve_note'],
       ['surface.schema.json#/$defs/kv_row_orchestrator_overlay/properties/value', 'start_task_title']
     ];
-    for (const [where, cls] of probes) {
-      const found = lintWith(put(where, ref(cls)));
-      expect(at(found, 'L1', 'command-only'), where).toContain(where);
-      // and the retyped Authored position is a finding of the other two tables
-      expect(at(found, 'L2', 'position-lost'), where).toContain(where);
-      expect(at(found, 'L1', 'class-unlisted'), where).toContain(where);
-    }
+    for (const [where, cls] of probes) expect(at(lintWith(put(where, ref(cls))), 'L1', 'command-only'), where).toContain(where);
     // a new position of a bound view, whatever the class
     for (const cls of COMMAND_ONLY) fails(put(NEW, ref(cls)), 'L1', 'command-only', NEW);
     // a read-side def, an event and the error frame hold none either
     const event = (REAL.index['dispatch'] as Json).events['stream.open'].split('#/$defs/') as [string, string];
     for (const where of [hold(QUERIES, 'grant', 'zz'), hold(event[0], event[1], 'zz'), hold(ENVELOPE, 'error', 'zz')])
       for (const cls of ['start_task_brief', 'start_instance_name']) fails(put(where, ref(cls)), 'L1', 'command-only', where);
-    // inside commands it is held to its own position
-    const inputs = hold(COMMANDS, 'workflow_start_inputs', 'task_title');
-    const found = lintWith(put(inputs, ref('start_task_brief')));
-    expect(at(found, 'L1', 'command-only-position')).toEqual([inputs]);
-    expect(at(found, 'L1', 'class-retarget')).toEqual([inputs]);
-    fails(put(hold(COMMANDS, 'workflow_start_inputs', 'extra'), ref('start_task_title')), 'L1', 'command-only-position', 'workflow_start_inputs/properties/extra');
-    fails(put(hold(COMMANDS, 'inbox_resolve_params', 'note'), ref('start_task_brief')), 'L1', 'command-only-position', 'inbox_resolve_params/properties/note');
-    fails(put(hold(COMMANDS, 'workflow_start_inputs', 'repo_id'), ref('start_task_brief')), 'L1', 'command-only-position', 'workflow_start_inputs/properties/repo_id');
-    // a def of another file that merely shares the name of a class is not that class
+    // inside the commands it is no finding of this rule (the baseline holds where), and a def of another file that shares a name is not the class
+    expect(at(lintWith(put(hold(COMMANDS, 'workflow_start_inputs', 'extra'), ref('start_task_title'))), 'L1', 'command-only')).toEqual([]);
     expect(at(lintWith((s) => { s.files[QUERIES]!.$defs.start_task_brief = { type: 'integer', minimum: 0, maximum: 9 }; put(hold(QUERIES, 'grant', 'zz'), { $ref: '#/$defs/start_task_brief' })(s); }), 'L1', 'command-only')).toEqual([]);
-    // each class names where it may sit, and the table of classes agrees with that
-    for (const [cls, wheres] of COMMAND_ONLY_CLASSES) for (const w of wheres) expect(POSITION_CLASSES.get(w), w).toBe(cls);
-  }, 30_000);
-
-  it('2: the class of a position is frozen: a retargeted one, a new one, one retyped to something else and a former Authored one are findings', () => {
-    expect(positionClasses(REAL).get(pick('HostId'))).toBe('HostId');
-    for (const [from, to] of [['HostId', 'Addr'], ['HostId', 'HostUrl'], ['HostNum', 'HostTime'], ['HostDigest', 'HostId'], ['frame_id', 'HostId'], ['cursor', 'HostId'], ['Addr', 'HostId'], ['HostUrl', 'Addr']] as const) {
-      const where = pick(from);
-      fails(put(where, ref(to)), 'L1', 'class-retarget', where);
-    }
-    // a position retyped to a class that is no longer a ref to common
-    const id = pick('HostId');
-    fails(put(id, { type: 'string', enum: ['a_b'], 'x-oc-authority': true }), 'L1', 'class-lost', id);
-    fails(put(id, { type: 'integer', minimum: 0, maximum: 9 }), 'L1', 'class-lost', id);
-    // a new position, of any class
-    for (const cls of ['HostId', 'Addr', 'HostUrl', 'HostNum']) fails(put(NEW, ref(cls)), 'L1', 'class-unlisted', NEW);
-    // a position through a local alias is held by the class at its end
-    const alias = hold(QUERIES, 'grant', 'zz');
-    fails((s) => { s.files[QUERIES]!.$defs.zz_alias = ref('Addr'); put(alias, { $ref: '#/$defs/zz_alias' })(s); }, 'L1', 'class-unlisted', alias);
-    // a position that is gone leaves its row behind, which says nothing
-    expect(hits(lintWith((s) => { delete def(s, QUERIES, 'grant').properties.name; def(s, QUERIES, 'grant').required = def(s, QUERIES, 'grant').required.filter((r: string) => r !== 'name'); }), 'L1', 'class-lost')).toEqual([]);
-    // the two tables never hold the same position: an Authored one is POSITION_SOURCES's, every other is POSITION_CLASSES's
-    for (const where of POSITION_CLASSES.keys()) expect(POSITION_SOURCES.has(where), where).toBe(false);
-    for (const [where, cls] of positionClasses(REAL)) expect(POSITION_CLASSES.get(where), where).toBe(cls);
-    expect(hits(BASELINE, 'L1', 'class-retarget')).toEqual([]);
-    expect(hits(BASELINE, 'L1', 'class-unlisted')).toEqual([]);
-    expect(hits(BASELINE, 'L1', 'class-lost')).toEqual([]);
-  }, 30_000);
-
-  it('3: every position of both tables is held at once: each one retargeted is a finding, each Authored one retyped is a finding', () => {
-    const classes = [...positionClasses(REAL).keys()];
-    expect(classes.length).toBeGreaterThan(0);
-    const swapped = lintWith(putAll(classes, (w) => ref(POSITION_CLASSES.get(w) === 'Addr' ? 'HostId' : 'Addr')));
-    expect(sorted(at(swapped, 'L1', 'class-retarget'))).toEqual(sorted(classes));
-    // every Authored position, retyped to an address, a URL, an operator text: the stale row is a finding at that position
-    const authoredRows = [...POSITION_SOURCES.keys()].filter((w) => slotAt(copy(), w)?.holder[slotAt(copy(), w)!.key] !== undefined);
-    expect(authoredRows.length).toBeGreaterThan(0);
-    for (const cls of ['Addr', 'HostUrl', 'start_task_brief', 'HostId']) {
-      const lost = lintWith(putAll(authoredRows, () => ref(cls)));
-      expect(sorted(at(lost, 'L2', 'position-lost')), cls).toEqual(sorted(authoredRows));
-    }
-    // and to a bare string, a pattern string, an enum
-    for (const node of [{ type: 'string', maxLength: 9 }, { type: 'string', minLength: 1, maxLength: 9, pattern: '^[a-z]{1,9}$' }, { type: 'string', enum: ['a_b'], 'x-oc-authority': true }])
-      expect(sorted(at(lintWith(putAll(authoredRows, () => node)), 'L2', 'position-lost'))).toEqual(sorted(authoredRows));
-    expect(hits(BASELINE, 'L2', 'position-lost')).toEqual([]);
-  }, 60_000);
-
-  /** Every property slot of the schema, by position. */
-  const propertyPaths = (): string[] => {
-    const out: string[] = [];
-    const walk = (node: Json, path: string): void => {
-      if (node === null || typeof node !== 'object') return;
-      for (const [k, v] of Object.entries((node.properties ?? {}) as Record<string, Json>)) {
-        out.push(`${path}/properties/${k}`);
-        walk(v, `${path}/properties/${k}`);
-      }
-      if (node.items) walk(node.items, `${path}/items`);
-      (node.oneOf ?? []).forEach((b: Json, i: number) => walk(b, `${path}/oneOf/${i}`));
-    };
-    for (const [file, doc] of Object.entries(REAL.files) as [string, Json][]) for (const [d, v] of Object.entries(doc.$defs as Record<string, Json>)) walk(v, `${file}#/$defs/${d}`);
-    return out;
-  };
-  /** Applies `fn` to every object schema of every file (a node with `properties`), at any depth of members, items and branches. */
-  const everyObject = (s: Mut, fn: (node: Json) => void): void => {
-    const walk = (node: Json): void => {
-      if (node === null || typeof node !== 'object') return;
-      if (node.properties) fn(node);
-      for (const v of [...Object.values((node.properties ?? {}) as Record<string, Json>), node.items, ...(node.oneOf ?? [])]) walk(v);
-    };
-    for (const doc of Object.values(s.files)) for (const v of Object.values(doc.$defs as Record<string, Json>)) walk(v);
-  };
-  const dropRequired = (s: Mut): void => everyObject(s, (node) => { node.required = []; });
-  const requireAll = (s: Mut): void => everyObject(s, (node) => { node.required = Object.keys(node.properties); });
-
-  it('4: a member that leaves required is a finding unless it is frozen as optional: every property of every def, a bound view, a command and an event', () => {
-    for (const [where, member] of [
-      [`${QUERIES}#/$defs/approval_head_v1`, 'digest'], [`${QUERIES}#/$defs/inbox_get_advisory`, 'title'], [`${COMMANDS}#/$defs/command_workflow_start_request`, 'idempotency_key'],
-      [`${COMMANDS}#/$defs/approval_decide_data`, 'status'], ['events.schema.json#/$defs/ev_stream_open', (REAL.files['events.schema.json'] as Json).$defs.ev_stream_open.required.at(-1)]
-    ] as const) {
-      const [file, name] = where.split('#/$defs/') as [string, string];
-      const probe = (s: Mut): void => { def(s, file, name).required = def(s, file, name).required.filter((r: string) => r !== member); };
-      fails(probe, 'L5', 'optional-member', `${where}/properties/${member}`);
-    }
-    // all of them at once: exactly the properties that the table does not hold as optional
-    const all = propertyPaths();
-    const open = lintWith(dropRequired);
-    expect(sorted(at(open, 'L5', 'optional-member'))).toEqual(sorted(all.filter((p) => !(OPTIONAL_MEMBERS.get(p) ?? '').includes('o'))));
-    // the frozen ones are the four optional members of the commands and the optional ones of the views today, listed and nothing else
-    const commandOptional = [...OPTIONAL_MEMBERS].filter(([w, l]) => w.startsWith(COMMANDS) && l.includes('o')).map(([w]) => w);
-    expect(commandOptional).toHaveLength(4);
-    // making every member required is only a tightening
-    const required = lintWith(requireAll);
-    expect(hits(required, 'L5', 'optional-member')).toEqual([]);
-    expect(hits(BASELINE, 'L5', 'optional-member')).toEqual([]);
-  }, 60_000);
-
-  it('5: a member that takes null is a finding unless it is frozen as nullable: a null type, const, enum member, branch, or a nullable class', () => {
-    const name = hold(QUERIES, 'grant', 'name');
-    const nullable: [string, Json][] = [
-      ['a null type', { type: ['string', 'null'], minLength: 1, maxLength: 9 }], ['a null const', { const: null }], ['a null enum member', { enum: ['a_b', null] }],
-      ['a null branch', { oneOf: [ref('HostId'), { type: 'null' }] }], ['a nullable class', ref('authored_label_bors_n')]
-    ];
-    for (const [, node] of nullable) fails(put(name, node), 'L5', 'nullable-member', name);
-    expect(at(lintWith(put(name, nullable[0]![1])), 'L5', 'optional-member'), 'it is still required').toEqual([]);
-    // a null that sits behind a ref, a union of unions, or deeper than the depth limit (which is taken as null)
-    const chain = (levels: number, tail: Json): ((s: Mut) => void) => (s) => {
-      for (let k = 0; k < levels; k++) s.files[QUERIES]!.$defs[`zz_n${k}`] = { oneOf: [k === levels - 1 ? tail : { $ref: `#/$defs/zz_n${k + 1}` }, { type: 'boolean' }] };
-      put(name, { $ref: '#/$defs/zz_n0' })(s);
-    };
-    fails(chain(3, { type: 'null' }), 'L5', 'nullable-member', name);
-    fails(chain(17, { type: 'boolean' }), 'L5', 'nullable-member', name);
-    fails(chain(20, { type: 'boolean' }), 'L5', 'nullable-member', name);
-    expect(at(lintWith(chain(3, { type: 'boolean' })), 'L5', 'nullable-member')).toEqual([]);
-    expect(at(lintWith(chain(16, { type: 'boolean' })), 'L5', 'nullable-member')).toEqual([]);
-    // a ref that does not resolve is L8's, and is not also taken for a null
-    const lost = lintWith(put(name, { $ref: '#/$defs/zz_missing' }));
-    expect(at(lost, 'L8', 'dangling')).toContain(name);
-    expect(at(lost, 'L5', 'nullable-member')).toEqual([]);
-    // an optional member that also takes null needs both letters
-    const open = hold(COMMANDS, 'approval_decide_data', 'replayed');
-    fails(put(open, { oneOf: [{ $ref: '#/$defs/replayed_flag' }, { type: 'null' }] }), 'L5', 'nullable-member', open);
-    expect(hits(BASELINE, 'L5', 'nullable-member')).toEqual([]);
-    expect(openPositions(REAL).size).toBeGreaterThan(0);
   }, 30_000);
 
   it('6: a def of common that no def of another file reaches is a finding, however many defs reach it from within common', () => {
@@ -2487,257 +2293,575 @@ describe('round 7: the class of every position, the optional members, the comman
   }, 30_000);
 });
 
-describe('round 8: a member that is deleted is a finding, the digest keys are frozen, and a frozen row or an exception is retired in three changes', () => {
-  /** Deletes a member from the object at `where` (`file#/$defs/def[/properties/x...]`), with every display and digest path that names it. */
-  const dropMember = (where: string, member: string, prune = true) => (s: Mut): void => {
-    const [file, rest] = where.split('#/') as [string, string];
-    let node: Json = s.files[file];
-    for (const seg of rest.split('/')) node = node[seg];
-    delete node.properties[member];
-    node.required = node.required.filter((r: string) => r !== member);
-    if (!prune) return;
-    const under = (p: string): boolean => p === `/${member}` || p.startsWith(`/${member}/`);
-    node['x-oc-must-display'] &&= node['x-oc-must-display'].filter((p: string) => !under(p));
-    node['x-oc-covered-not-shown'] &&= node['x-oc-covered-not-shown'].filter((e: Json) => !under(e.path));
-    for (const [key, list] of Object.entries((node['x-oc-digest-covers'] ?? {}) as Record<string, string[]>)) node['x-oc-digest-covers'][key] = list.filter((p) => !under(p));
-  };
-  const at = (findings: readonly Finding[], rule: RuleId, check: string): string[] => hits(findings, rule, check).map((f) => f.where);
+describe('B1: the live schema is held to the frozen baseline, keyword by keyword, and may only tighten', () => {
+  const at = (findings: readonly Finding[], check: string): string[] => hits(findings, 'B1', check).map((f) => f.where);
   const sorted = (xs: readonly string[]): string[] => [...xs].sort(byCodeUnit);
-  const memberPath = (where: string, member: string): string => `${where}/properties/${member}`;
-  const def$ = (file: string, name: string): string => `${file}#/$defs/${name}`;
-  const LEASE = def$(QUERIES, 'approval_workflow_run_lease');
-  const BINDING = def$(COMMANDS, 'approval_decide_binding');
-  const EVENT = (REAL.index['dispatch'] as Json).events['stream.open'] as string;
+  const baseCopy = (): Mut => structuredClone({ files: SCHEMA_BASELINE.files, index: SCHEMA_BASELINE.index, policy: SCHEMA_BASELINE.policy }) as Mut;
+  const asBaseline = (s: Mut): SchemaSet => s as unknown as SchemaSet;
+  const BASELINE_DIR = new URL('./oracle/schema-baseline/', import.meta.url);
 
-  it('1: every repro of a member deleted outright is found, in a command def and in a bound view', () => {
-    const cases: [string, string][] = [
-      [BINDING, 'digest'], [BINDING, 'revision'], [def$(COMMANDS, 'command_approval_decide_request'), 'idempotency_key'],
-      [def$(COMMANDS, 'inbox_resolve_binding_code_review_normal'), 'expected_commit_sha'],
-      [LEASE, 'request_id'], [LEASE, 'pin'], [LEASE, 'digest'], [def$(QUERIES, 'approval_head_v1'), 'digest'], [EVENT, (REAL.files['events.schema.json'] as Json).$defs.ev_stream_open.required.at(-1)]
+  /** Every schema node of a set, by the position the lint gives it (`file#/$defs/def`, then `/properties/x`, `/items`, `/oneOf/n`). */
+  const allNodes = (s: Mut): { node: Json; ptr: string }[] => {
+    const out: { node: Json; ptr: string }[] = [];
+    const walk = (node: Json, ptr: string): void => {
+      if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
+      out.push({ node, ptr });
+      for (const [k, v] of Object.entries((node.properties ?? {}) as Record<string, Json>)) walk(v, `${ptr}/properties/${k}`);
+      if (node.items) walk(node.items, `${ptr}/items`);
+      (node.oneOf ?? []).forEach((b: Json, i: number) => walk(b, `${ptr}/oneOf/${i}`));
+    };
+    for (const [file, doc] of Object.entries(s.files)) for (const [name, def] of Object.entries(doc.$defs as Record<string, Json>)) walk(def, `${file}#/$defs/${name}`);
+    return out;
+  };
+  /**
+   * Changes every node that `select` picks and expects exactly one finding of `check` at each of them, no more and no fewer: the whole
+   * keyword is swept at once, so that no node is a place the comparison does not look.
+   */
+  const sweep = (select: (n: Json) => boolean, change: (n: Json) => void, check: string, label: string, wheres: (n: Json, ptr: string) => string[] = (_n, ptr) => [ptr]): void => {
+    const expected = allNodes(copy()).filter(({ node }) => select(node)).flatMap(({ node, ptr }) => wheres(node, ptr));
+    expect(expected.length, `${label}: some node holds it`).toBeGreaterThan(0);
+    const found = lintWith((s) => { for (const { node } of allNodes(s)) if (select(node)) change(node); });
+    expect(sorted(at(found, check)), label).toEqual(sorted(expected));
+  };
+  /** The same sweep as a tightening: nothing of B1 is a finding. */
+  const tightens = (select: (n: Json) => boolean, change: (n: Json) => void, label: string): void => {
+    expect(allNodes(copy()).filter(({ node }) => select(node)).length, `${label}: some node holds it`).toBeGreaterThan(0);
+    const found = lintWith((s) => { for (const { node } of allNodes(s)) if (select(node)) change(node); });
+    expect(hits(found, 'B1'), label).toEqual([]);
+  };
+  const num = (key: string) => (n: Json): boolean => typeof n[key] === 'number';
+  const isDigest = (n: Json): boolean => typeof n['x-oc-digest-covers'] === 'object' && n['x-oc-digest-covers'] !== null && Object.keys(n['x-oc-digest-covers']).length > 0;
+
+  // ---- the baseline itself -----------------------------------------------------------------------------------------
+
+  it('1: the baseline is the six schema files and index.json, plain files and nothing else, parsed strictly, and it lints clean itself', () => {
+    expect(Object.keys(SCHEMA_BASELINE.files).sort(byCodeUnit)).toEqual([...SCHEMA_FILES].sort(byCodeUnit));
+    expect(Object.keys(SCHEMA_BASELINE.index)).toContain('dispatch');
+    // portable subset, every rule and the comparison against itself: no finding
+    expect(lintSet(SCHEMA_BASELINE, { baseline: SCHEMA_BASELINE }).findings).toEqual([]);
+    expect(hits(BASELINE, 'B1')).toEqual([]);
+    expect(loadBaseline(BASELINE_DIR).index).toEqual(SCHEMA_BASELINE.index);
+    const dir = (): string => {
+      const d = mkdtempSync(join(tmpdir(), 'oc-baseline-'));
+      cpSync(fileURLToPath(BASELINE_DIR), d, { recursive: true });
+      return d;
+    };
+    const load = (d: string): SchemaSet => loadBaseline(pathToFileURL(`${d}/`));
+    const withDir = (fn: (d: string) => void): void => {
+      const d = dir();
+      try {
+        fn(d);
+      } finally {
+        rmSync(d, { recursive: true, force: true });
+      }
+    };
+    withDir((d) => expect(load(d).index).toEqual(SCHEMA_BASELINE.index));
+    withDir((d) => { writeFileSync(join(d, 'extra.json'), '{}'); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { mkdirSync(join(d, 'sub')); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { rmSync(join(d, 'surface.schema.json')); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { rmSync(join(d, 'index.json')); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { rmSync(join(d, 'unicode-policy.json')); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { rmSync(join(d, 'unicode-policy.json')); symlinkSync(join(d, 'index.json'), join(d, 'unicode-policy.json')); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { writeFileSync(join(d, 'unicode-policy.json'), '[1.5]'); expect(() => load(d)).toThrow(/strict parsing profile/); });
+    withDir((d) => expect(load(d).policy).toEqual(SCHEMA_BASELINE.policy));
+    withDir((d) => { rmSync(join(d, 'index.json')); symlinkSync(join(d, 'common.schema.json'), join(d, 'index.json')); expect(() => load(d)).toThrow(/plain files/); });
+    withDir((d) => { writeFileSync(join(d, 'index.json'), '{'); expect(() => load(d)).toThrow(/strict parsing profile/); });
+    withDir((d) => { writeFileSync(join(d, 'common.schema.json'), '{"a": 1, "a": 2}'); expect(() => load(d)).toThrow(/strict parsing profile/); });
+    withDir((d) => { writeFileSync(join(d, 'events.schema.json'), '{"a": 1.5}'); expect(() => load(d)).toThrow(/strict parsing profile/); });
+  });
+
+  // ---- every repro of the reviews ------------------------------------------------------------------------------------
+
+  it('2: each loosening of the reviews, one by one, is a finding at its own position', () => {
+    const q = (name: string, prop: string): string => `${QUERIES}#/$defs/${name}/properties/${prop}`;
+    const c = (name: string, prop: string): string => `${COMMANDS}#/$defs/${name}/properties/${prop}`;
+    const retype = (where: string, node: Json) => (s: Mut): void => {
+      const [file, rest] = where.split('#/') as [string, string];
+      const segs = rest.split('/');
+      let holder: Json = s.files[file];
+      for (const seg of segs.slice(0, -1)) holder = holder[seg];
+      holder[segs.at(-1)!] = node;
+    };
+    const cases: [string, (s: Mut) => void, string, string][] = [
+      ['a binding detached', retype(c('command_approval_decide_request', 'binding'), { type: 'boolean' }), 'ref-changed', c('command_approval_decide_request', 'binding')],
+      ['the inbox binding detached', retype(c('command_inbox_resolve_request', 'binding'), { type: 'boolean' }), 'ref-changed', c('command_inbox_resolve_request', 'binding')],
+      ['the params detached', retype(c('command_approval_decide_request', 'params'), { type: 'boolean' }), 'ref-changed', c('command_approval_decide_request', 'params')],
+      ['approve actions on a closed gate', (s) => { def(s, QUERIES, 'inbox_get_code_review_closed').properties.actions.items = { $ref: '#/$defs/code_review_action' }; def(s, QUERIES, 'inbox_get_code_review_closed').properties.actions.maxItems = 3; }, 'ref-changed', `${q('inbox_get_code_review_closed', 'actions')}/items`],
+      ['the same, the bound alone', (s) => { def(s, QUERIES, 'inbox_get_code_review_closed').properties.actions.maxItems = 3; }, 'bound-loosened', q('inbox_get_code_review_closed', 'actions')],
+      ['a decision enum made an open pattern', retype(c('approval_decide_params', 'decision'), { type: 'string', pattern: '^[A-Za-z0-9_.:/@+-]{0,64}$', minLength: 0, maxLength: 64 }), 'ref-changed', c('approval_decide_params', 'decision')],
+      ['a boolean made boolean or integer', retype(q('inbox_get_code_review_normal', 'review_ready'), { type: ['boolean', 'integer'], minimum: -100, maximum: 100 }), 'type-widened', q('inbox_get_code_review_normal', 'review_ready')],
+      ['HostDigest pattern opened', (s) => { Object.assign(def(s, COMMON, 'HostDigest'), { pattern: '^[A-Za-z0-9_.:/@+-]{0,64}$', minLength: 0 }); }, 'pattern-widened', `${COMMON}#/$defs/HostDigest`],
+      ['HostDigest minLength zeroed', (s) => { def(s, COMMON, 'HostDigest').minLength = 0; }, 'bound-loosened', `${COMMON}#/$defs/HostDigest`],
+      ['HostNum minimum negative', (s) => { def(s, COMMON, 'HostNum').minimum = -9007199254740991; }, 'bound-loosened', `${COMMON}#/$defs/HostNum`],
+      ['HostTime minimum negative', (s) => { def(s, COMMON, 'HostTime').minimum = -9007199254740991; }, 'bound-loosened', `${COMMON}#/$defs/HostTime`],
+      ['idempotency_key minLength zeroed', (s) => { def(s, COMMON, 'idempotency_key').minLength = 0; }, 'bound-loosened', `${COMMON}#/$defs/idempotency_key`],
+      ['HostId an integer', (s) => { s.files[COMMON]!.$defs.HostId = { type: 'integer', minimum: 0, maximum: 999 }; }, 'type-widened', `${COMMON}#/$defs/HostId`],
+      ['the note raised to 3000', (s) => { def(s, COMMON, 'inbox_resolve_note').maxLength = 3000; def(s, COMMON, 'inbox_resolve_note')['x-oc-max-bytes'] = 3000; }, 'bound-loosened', `${COMMON}#/$defs/inbox_resolve_note`],
+      ['HostUrl raised to 3500', (s) => { def(s, COMMON, 'HostUrl').maxLength = 3500; def(s, COMMON, 'HostUrl')['x-oc-max-bytes'] = 3500; }, 'bound-loosened', `${COMMON}#/$defs/HostUrl`],
+      ['HostUrl byte cap removed', (s) => { delete def(s, COMMON, 'HostUrl')['x-oc-max-bytes']; }, 'bound-loosened', `${COMMON}#/$defs/HostUrl`],
+      ['a start budget swapped', (s) => { def(s, COMMON, 'start_task_brief').maxLength = 8000; def(s, COMMON, 'start_task_brief')['x-oc-max-bytes'] = 8000; def(s, COMMON, 'start_commit_sha').maxLength = 200; }, 'bound-loosened', `${COMMON}#/$defs/start_commit_sha`],
+      ['Withheld added to a plain Authored position', retype(q('data_inbox_artifact', 'page'), { oneOf: [{ $ref: `${COMMON}#/$defs/authored_page_s` }, { $ref: `${COMMON}#/$defs/Withheld` }] }), 'shape', q('data_inbox_artifact', 'page')],
+      ['the same, as the baseline sees the $ref', retype(q('data_inbox_artifact', 'page'), { oneOf: [{ $ref: `${COMMON}#/$defs/authored_page_s` }, { $ref: `${COMMON}#/$defs/Withheld` }] }), 'ref-changed', q('data_inbox_artifact', 'page')],
+      ['a closed gate with room for eight actions', (s) => { def(s, QUERIES, 'inbox_get_code_review_closed').properties.actions.maxItems = 8; }, 'bound-loosened', q('inbox_get_code_review_closed', 'actions')],
+      ['an invalidation list of none to fifty', (s) => { Object.assign(def(s, COMMANDS, 'workflow_start_data').properties.invalidates, { minItems: 0, maxItems: 50 }); }, 'bound-loosened', c('workflow_start_data', 'invalidates')],
+      ['an op that names another operation', (s) => { def(s, COMMANDS, 'command_approval_decide_request').properties.op.const = 'command.totally_wrong'; }, 'const-changed', c('command_approval_decide_request', 'op')],
+      ['an event that names another event', (s) => { def(s, 'events.schema.json', 'ev_stream_open').properties.event.const = 'stream.reset'; }, 'const-changed', 'events.schema.json#/$defs/ev_stream_open/properties/event']
     ];
-    for (const [where, member] of cases) {
-      const found = lintWith(dropMember(where, member));
-      expect(at(found, 'L5', 'member-lost'), `${where} ${member}`).toContain(memberPath(where, member));
+    for (const [, mutate, check, where] of cases) fails(mutate, 'B1', check, where);
+    // the wrong direction of each, as a control: the same defs, tightened, are no finding of B1
+    expect(hits(lintWith((s) => { def(s, COMMON, 'HostUrl').maxLength = 1000; def(s, COMMON, 'HostUrl')['x-oc-max-bytes'] = 1000; }), 'B1')).toEqual([]);
+    expect(cases.length).toBeGreaterThan(20);
+  }, 60_000);
+
+  // ---- the sweeps: every node of the schema, one keyword at a time ----------------------------------------------------------
+
+  it('3: every bound of every node, raised or lowered the wrong way or removed, is a finding at that node', () => {
+    for (const key of ['maxLength', 'maxItems', 'maximum', 'x-oc-max-bytes']) {
+      sweep(num(key), (n) => { n[key] += 1; }, 'bound-loosened', `${key} raised`);
+      sweep(num(key), (n) => { delete n[key]; }, 'bound-loosened', `${key} removed`);
+      sweep(num(key), (n) => { n[key] = 'x'; }, 'bound-loosened', `${key} not a number`);
+      sweep(num(key), (n) => { n[key] = null; }, 'bound-loosened', `${key} null`);
+      sweep(num(key), (n) => { n[key] = true; }, 'bound-loosened', `${key} true`);
     }
-    // a bound view that loses its digest, with its covering list emptied as well
-    const emptied = lintWith((s) => { dropMember(LEASE, 'digest')(s); def(s, QUERIES, 'approval_workflow_run_lease')['x-oc-digest-covers'] = {}; });
-    expect(at(emptied, 'L5', 'member-lost')).toContain(memberPath(LEASE, 'digest'));
-    expect(at(emptied, 'L10', 'digest-lost')).toContain(LEASE);
-    // a required member renamed onto an optional sibling that is made required in its place
-    const entry = def$(QUERIES, 'thread_entry_agent/oneOf/0');
-    const renamed = lintWith((s) => { dropMember(entry, 'msg_id')(s); const e = def(s, QUERIES, 'thread_entry_agent').oneOf[0]; e.required.push('sender'); });
-    expect(at(renamed, 'L5', 'member-lost')).toEqual([memberPath(entry, 'msg_id')]);
-    expect(hits(BASELINE, 'L5', 'member-lost')).toEqual([]);
+    for (const key of ['minLength', 'minItems', 'minimum']) {
+      sweep(num(key), (n) => { n[key] -= 1; }, 'bound-loosened', `${key} lowered`);
+      sweep(num(key), (n) => { delete n[key]; }, 'bound-loosened', `${key} removed`);
+      sweep(num(key), (n) => { n[key] = null; }, 'bound-loosened', `${key} null`);
+      sweep(num(key), (n) => { n[key] = false; }, 'bound-loosened', `${key} false`);
+    }
+    // a bound that the baseline does not hold may be added, at any value
+    tightens((n) => n.type === 'array' && n.minItems === undefined && n.$ref === undefined, (n) => { n.minItems = 1; }, 'a bound added');
+  }, 120_000);
+
+  it('4: every type, enum, const, pattern, required list, closed object and $ref, widened or removed, is a finding at that node', () => {
+    sweep((n) => typeof n.type === 'string' && n.type !== 'null', (n) => { n.type = [n.type, 'null']; }, 'type-widened', 'a null added to a type');
+    sweep((n) => typeof n.type === 'string', (n) => { n.type = n.type === 'boolean' ? 'integer' : 'boolean'; }, 'type-widened', 'a type changed');
+    sweep((n) => n.type !== undefined, (n) => { delete n.type; }, 'type-widened', 'a type removed');
+    sweep((n) => Array.isArray(n.enum), (n) => { n.enum.push('zz_new'); }, 'enum-widened', 'a value added to an enum');
+    sweep((n) => Array.isArray(n.enum), (n) => { delete n.enum; }, 'enum-widened', 'an enum removed');
+    sweep((n) => n.const !== undefined, (n) => { n.const = 'zz'; }, 'const-changed', 'a const changed');
+    sweep((n) => n.const !== undefined, (n) => { delete n.const; }, 'const-changed', 'a const removed');
+    sweep((n) => typeof n.pattern === 'string', (n) => { n.pattern = '^[ -~]{0,64}$'; }, 'pattern-widened', 'a pattern opened');
+    sweep((n) => typeof n.pattern === 'string', (n) => { delete n.pattern; }, 'pattern-widened', 'a pattern removed');
+    sweep((n) => Array.isArray(n.required) && n.required.length > 0, (n) => { n.required = []; }, 'required-lost', 'required emptied');
+    sweep((n) => Array.isArray(n.required) && n.required.length > 0, (n) => { n.required = n.required.slice(1); }, 'required-lost', 'a required member dropped');
+    sweep((n) => n.additionalProperties === false, (n) => { delete n.additionalProperties; }, 'closed-loosened', 'an object opened');
+    sweep((n) => n.additionalProperties === false, (n) => { n.additionalProperties = true; }, 'closed-loosened', 'an object opened by true');
+    sweep((n) => typeof n.$ref === 'string', (n) => { n.$ref = n.$ref === `${COMMON}#/$defs/Addr` ? `${COMMON}#/$defs/HostId` : `${COMMON}#/$defs/Addr`; }, 'ref-changed', 'a $ref retargeted');
+    // every $ref retargeted to each of eight classes of common, one class at a time
+    for (const target of ['HostId', 'HostNum', 'HostTime', 'HostDigest', 'Addr', 'HostUrl', 'frame_id', 'cursor'])
+      sweep((n) => typeof n.$ref === 'string' && n.$ref !== `${COMMON}#/$defs/${target}`, (n) => { n.$ref = `${COMMON}#/$defs/${target}`; }, 'ref-changed', `every $ref retargeted to ${target}`);
+    sweep((n) => typeof n.$ref === 'string', (n) => { delete n.$ref; n.type = 'boolean'; }, 'ref-changed', 'a $ref made an inline boolean');
+    sweep((n) => typeof n.$ref === 'string', (n) => { delete n.$ref; n.type = 'integer'; n.minimum = 0; n.maximum = 9; }, 'ref-changed', 'a $ref made an inline integer');
+    sweep((n) => typeof n.$ref === 'string', (n) => { delete n.$ref; n.type = 'string'; n.enum = ['a_b']; }, 'ref-changed', 'a $ref made an inline enum');
+  }, 120_000);
+
+  it('5: every member and every def, deleted or added, is a finding; every dispatch entry swapped, rotated, removed or added is a finding', () => {
+    // the first leaf member of every object, deleted, and a new member added to every object
+    const leaf = (n: Json): string | undefined => Object.keys(n.properties ?? {}).find((k) => !('properties' in n.properties[k]) && !('items' in n.properties[k]) && !('oneOf' in n.properties[k]));
+    const expectedLost = allNodes(copy()).filter(({ node }) => leaf(node) !== undefined).map(({ node, ptr }) => `${ptr}/properties/${leaf(node)}`);
+    expect(expectedLost.length).toBeGreaterThan(100);
+    const lost = lintWith((s) => { for (const { node } of allNodes(s)) { const k = leaf(node); if (k !== undefined) delete node.properties[k]; } });
+    expect(sorted(at(lost, 'member-lost'))).toEqual(sorted(expectedLost));
+    // the first optional leaf member of every object, deleted
+    const optionalLeaf = (n: Json): string | undefined => Object.keys(n.properties ?? {}).find((k) => !(n.required ?? []).includes(k) && !('properties' in n.properties[k]) && !('items' in n.properties[k]) && !('oneOf' in n.properties[k]));
+    const optionalLost = allNodes(copy()).filter(({ node }) => optionalLeaf(node) !== undefined).map(({ node, ptr }) => `${ptr}/properties/${optionalLeaf(node)}`);
+    expect(optionalLost.length).toBeGreaterThan(50);
+    expect(sorted(at(lintWith((s) => { for (const { node } of allNodes(s)) { const k = optionalLeaf(node); if (k !== undefined) delete node.properties[k]; } }), 'member-lost'))).toEqual(sorted(optionalLost));
+    sweep((n) => Object.keys(n.properties ?? {}).length > 0, (n) => { n.properties.zz_new = { type: 'boolean' }; }, 'member-unlisted', 'a member added', (_n, ptr) => [`${ptr}/properties/zz_new`]);
+    // a new def in every file, and every def of every file removed
+    const files = Object.keys(REAL.files);
+    expect(sorted(at(lintWith((s) => { for (const f of files) s.files[f]!.$defs.zz_new = { type: 'boolean' }; }), 'def-unlisted'))).toEqual(sorted(files.map((f) => `${f}#/$defs/zz_new`)));
+    const every = files.flatMap((f) => Object.keys((REAL.files[f] as Json).$defs).map((n) => `${f}#/$defs/${n}`));
+    expect(sorted(at(lintWith((s) => { for (const f of files) s.files[f]!.$defs = {}; }), 'def-lost'))).toEqual(sorted(every));
+    // the dispatch table: every section rotated by one, every entry removed, a new entry, an entry swapped with another
+    const d = REAL.index['dispatch'] as Json;
+    for (const sec of ['requests', 'responses', 'events'] as const) {
+      const rows = Object.entries(d[sec] as Record<string, string>);
+      const where = (name: string): string => `index.json#/dispatch/${sec}/${name}`;
+      const rotated = lintWith((s) => { rows.forEach(([name], i) => { s.index.dispatch[sec][name] = rows[(i + 1) % rows.length]![1]; }); });
+      expect(sorted(at(rotated, 'dispatch-retarget')), sec).toEqual(sorted(rows.map(([n]) => where(n))));
+      expect(sorted(at(lintWith((s) => { s.index.dispatch[sec] = {}; }), 'dispatch-lost')), sec).toEqual(sorted(rows.map(([n]) => where(n))));
+      expect(at(lintWith((s) => { s.index.dispatch[sec]['zz.new'] = rows[0]![1]; }), 'dispatch-unlisted'), sec).toEqual([where('zz.new')]);
+      const [[a], [b]] = [rows[0]!, rows[1]!];
+      expect(sorted(at(lintWith((s) => { [s.index.dispatch[sec][a], s.index.dispatch[sec][b]] = [s.index.dispatch[sec][b], s.index.dispatch[sec][a]]; }), 'dispatch-retarget')), sec).toEqual(sorted([where(a), where(b)]));
+    }
+    expect(at(lintWith((s) => { s.index.dispatch.errors = 'envelope.schema.json#/$defs/error'; }), 'dispatch-changed')).toEqual(['index.json#/dispatch/errors']);
+    expect(at(lintWith((s) => { s.index.dispatch.zz = { a: 'x' }; }), 'dispatch-changed')).toEqual(['index.json#/dispatch/zz']);
+  }, 120_000);
+
+  it('6: a union loses a branch and nothing else: a branch added (a Withheld included), widened or turned into another shape is a finding', () => {
+    const unions = (n: Json): boolean => Array.isArray(n.oneOf);
+    sweep(unions, (n) => { n.oneOf.push({ $ref: `${COMMON}#/$defs/Withheld` }); }, 'oneOf-new', 'a Withheld branch added', (n, ptr) => [`${ptr}/oneOf/${n.oneOf.length}`]);
+    sweep(unions, (n) => { n.oneOf.push({ type: 'boolean' }); }, 'oneOf-new', 'a boolean branch added', (n, ptr) => [`${ptr}/oneOf/${n.oneOf.length}`]);
+    sweep(unions, (n) => { delete n.oneOf; }, 'shape', 'a union dissolved');
+    sweep((n) => n.type === 'object' && n.oneOf === undefined && n.properties !== undefined, (n) => { n.oneOf = [{ type: 'boolean' }]; }, 'shape', 'a union appearing');
+    tightens((n) => unions(n) && n.oneOf.length > 1, (n) => { n.oneOf.pop(); }, 'a branch removed');
+    tightens((n) => unions(n) && n.oneOf.length > 1, (n) => { n.oneOf.shift(); }, 'the first branch removed');
+    tightens(unions, (n) => { n.oneOf.reverse(); }, 'branches reordered');
+    // a branch widened is found at that branch, wherever it now sits: its own place first, then the other branches of the baseline
+    const review = `${QUERIES}#/$defs/inbox_get_code_review`;
+    expect(((REAL.files[QUERIES] as Json).$defs.inbox_get_code_review.oneOf as Json[]).length).toBeGreaterThan(2);
+    fails((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf[0] = { $ref: '#/$defs/inbox_get_advisory' }; }, 'B1', 'ref-changed', `${review}/oneOf/0`);
+    fails((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf.shift(); def(s, QUERIES, 'inbox_get_code_review').oneOf[0] = { $ref: '#/$defs/inbox_get_advisory' }; }, 'B1', 'ref-changed', `${review}/oneOf/0`);
+    // after the first branch is removed, the others keep their place by what they narrow, not by their index
+    expect(at(lintWith((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf.shift(); }), 'ref-changed')).toEqual([]);
+    expect(hits(lintWith((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf.shift(); }), 'B1')).toEqual([]);
+    // more branches than the baseline has, whatever they are, are new
+    // a copy of a branch narrows the branch it copies: it is no new shape
+    expect(at(lintWith((s) => { const u = def(s, QUERIES, 'inbox_get_code_review').oneOf; u.push(structuredClone(u[0])); }), 'oneOf-new')).toEqual([]);
+    fails((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf.push({ type: 'boolean' }); }, 'B1', 'oneOf-new', `${review}/oneOf/3`);
+    fails((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf = [{ type: 'boolean' }]; }, 'B1', 'ref-changed', `${review}/oneOf/0`);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'inbox_get_code_review').oneOf[0] = 5; }), 'shape')).toEqual([`${review}/oneOf/0`]);
+  }, 120_000);
+
+  // ---- patterns -------------------------------------------------------------------------------------------------------------
+
+  it('7: a pattern is the same, or a single class that is provably narrower; anything else is a finding', () => {
+    const pattern = (name: string, p: string, extra: Json = {}) => (s: Mut): void => { Object.assign(def(s, COMMON, name), { pattern: p }, extra); };
+    const check = (mutate: (s: Mut) => void): string[] => at(lintWith(mutate), 'pattern-widened');
+    const here = `${COMMON}#/$defs/frame_id`;
+    // frame_id is ^[A-Za-z0-9_-]{1,64}$
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_-]{1,64}$'))).toEqual([]);
+    expect(check(pattern('frame_id', '^[a-z0-9_-]{1,64}$'))).toEqual([]);
+    expect(check(pattern('frame_id', '^[0-9a-f]{1,64}$'))).toEqual([]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_-]{2,60}$'))).toEqual([]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_-]{64}$'))).toEqual([]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_]{1,64}$'))).toEqual([]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_.-]{1,64}$'))).toEqual([here]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_-]{0,64}$'))).toEqual([here]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_-]{1,65}$'))).toEqual([here]);
+    expect(check(pattern('frame_id', '^[A-Za-z0-9_:/@+-]{1,64}$'))).toEqual([here]);
+    expect(check(pattern('frame_id', '^(a|b)$'))).toEqual([here]);
+    expect(check(pattern('frame_id', '^[a-z]{1,4}[0-9]$'))).toEqual([here]);
+    expect(check((s) => { delete def(s, COMMON, 'frame_id').pattern; })).toEqual([here]);
+    expect(check((s) => { def(s, COMMON, 'frame_id').pattern = 7; })).toEqual([here]);
+    // a pattern where the baseline had none is a tightening
+    expect(check((s) => { def(s, COMMON, 'Addr').pattern = '^[a-z ]{1,64}$'; })).toEqual([]);
+    // the classes of the other ranges
+    expect(check(pattern('GitOid', '^[0-9a-f]{40}$'))).toEqual([]);
+    expect(check(pattern('GitOid', '^[0-9a-z]{40,64}$'))).toEqual([`${COMMON}#/$defs/GitOid`]);
   }, 30_000);
 
-  it('2: all the required members at once: each of the table is a finding when its object loses them, and only a deleted member is', () => {
-    const rows = [...REQUIRED_MEMBERS].flatMap(([path, list]) => list.split(',').map((m) => memberPath(path, m)));
-    expect(rows.length).toBeGreaterThan(0);
-    // every required member of every object deleted: the rows of the table, every one
-    const gone = lintWith((s) => {
-      const walk = (node: Json): void => {
-        if (node === null || typeof node !== 'object') return;
-        const children = [...Object.values((node.properties ?? {}) as Record<string, Json>), node.items, ...(node.oneOf ?? [])];
-        if (node.properties) {
-          for (const r of node.required ?? []) delete node.properties[r];
-          node.required = [];
-        }
-        for (const c of children) walk(c);
-      };
-      for (const doc of Object.values(s.files)) for (const v of Object.values(doc.$defs as Record<string, Json>)) walk(v);
-    });
-    expect(sorted(at(gone, 'L5', 'member-lost'))).toEqual(sorted(rows));
-    // an optional member deleted, and every member made required, are tightenings of this check
-    expect(at(lintWith(dropMember(def$(COMMANDS, 'approval_decide_data'), 'replayed')), 'L5', 'member-lost')).toEqual([]);
-    expect(at(lintWith((s) => { for (const d of Object.values(s.files[QUERIES]!.$defs as Record<string, Json>)) if (d.properties && d.required) d.required = Object.keys(d.properties); }), 'L5', 'member-lost')).toEqual([]);
-    expect(requiredMembers(REAL).get(BINDING)).toContain('digest');
+  it('7b: the odd shapes of a baseline are compared too: a pattern that is no string, a member that is no schema, a union that is no list', () => {
+    const odd = (mutate: (s: Mut) => void): SchemaSet => { const b = baseCopy(); mutate(b); return asBaseline(b); };
+    const live = (mutate: (s: Mut) => void): SchemaSet => copyWith(mutate);
+    const five0 = (s: Mut): void => { def(s, QUERIES, 'grant').properties.name = 5; };
+    // a baseline pattern that is no string is no class: the live pattern is not provably narrower
+    const none = odd((b) => { def(b, COMMON, 'frame_id').pattern = 7; });
+    expect(at(lintSet(REAL, { baseline: none }).findings, 'pattern-widened')).toEqual([`${COMMON}#/$defs/frame_id`]);
+    // a class written with the a-f range is a subset of the one written a-z, and an equal pattern that is no class is the same pattern
+    expect(at(lintSet(REAL, { baseline: odd((b) => { def(b, COMMON, 'GitOid').pattern = '^[0-9a-z]{40,64}$'; }) }).findings, 'pattern-widened')).toEqual([]);
+    const group = (s: Mut): void => { def(s, COMMON, 'frame_id').pattern = '^(a|b)$'; };
+    expect(at(lintSet(live(group), { baseline: odd(group) }).findings, 'pattern-widened')).toEqual([]);
+    // an object that is open on both sides is the same
+    const open = (s: Mut): void => { def(s, QUERIES, 'grant').additionalProperties = true; };
+    expect(at(lintSet(live(open), { baseline: odd(open) }).findings, 'closed-loosened')).toEqual([]);
+    // a schema where the baseline has a number is a shape, whatever it holds
+    expect(at(lintSet(live((s) => { def(s, QUERIES, 'grant').properties.name = { $ref: `${COMMON}#/$defs/HostId` }; }), { baseline: odd(five0) }).findings, 'shape')).toEqual([`${QUERIES}#/$defs/grant/properties/name`]);
+    // a pattern that fixes the count (`{64}`) is narrowed by a subset class of the same count
+    expect(at(lintWith((s) => { def(s, COMMON, 'HostDigest').pattern = '^[0-9]{64}$'; }), 'pattern-widened')).toEqual([]);
+    // a member that is no schema, the same on both sides, is the same; unlike it is a finding
+    const five = (s: Mut): void => { def(s, QUERIES, 'grant').properties.name = 5; };
+    expect(at(lintSet(live(five), { baseline: odd(five) }).findings, 'shape')).toEqual([]);
+    expect(at(lintSet(live((s) => { def(s, QUERIES, 'grant').properties.name = 6; }), { baseline: odd(five) }).findings, 'shape')).toEqual([`${QUERIES}#/$defs/grant/properties/name`]);
+    // a union that is no list, the same on both sides, is the same
+    const five2 = (s: Mut): void => { def(s, QUERIES, 'grant').oneOf = 5; };
+    expect(at(lintSet(live(five2), { baseline: odd(five2) }).findings, 'shape')).toEqual([]);
+    expect(at(lintSet(live(five2), { baseline: odd((b) => { def(b, QUERIES, 'grant').oneOf = [{ type: 'boolean' }]; }) }).findings, 'shape')).toEqual([`${QUERIES}#/$defs/grant`]);
+    // a baseline whose dispatch or limits are no tables holds the live ones to nothing they could match
+    expect(at(lintSet(REAL, { baseline: odd((b) => { b.index.dispatch = 5; }) }).findings, 'dispatch-changed')).toEqual(['index.json#/dispatch/requests', 'index.json#/dispatch/responses', 'index.json#/dispatch/events', 'index.json#/dispatch/errors']);
+    expect(at(lintSet(REAL, { baseline: odd((b) => { b.index.limits = 5; }) }).findings, 'limits-raised')).toHaveLength(Object.keys(REAL.index['limits'] as Json).length);
+    expect(lintSet(REAL, { baseline: odd((b) => { b.index.dispatch = 5; }), retiring: new Set(['index.json#/dispatch/requests/query.inbox.get']) }).findings.filter((f) => f.check === 'retiring-unknown')).toHaveLength(1);
   }, 60_000);
 
-  it('3: the digest keys of every bound view are frozen: a key that is gone, emptied or shrunk, a view that is new or gone', () => {
-    const keysOf = (view: string): [string, string[]][] => Object.entries((REAL.files[QUERIES] as Json).$defs[view]['x-oc-digest-covers'] as Record<string, string[]>);
-    const withDigests = ['approval_head_v1', 'approval_workflow_run_lease', 'approval_input_lease', 'inbox_get_decision', 'inbox_get_code_review_normal', 'inbox_get_code_review_anomaly'];
-    for (const view of withDigests) {
-      const where = def$(QUERIES, view);
-      const [key, list] = keysOf(view)[0]!;
-      const covers = (s: Mut): Json => def(s, QUERIES, view)['x-oc-digest-covers'];
-      fails((s) => { def(s, QUERIES, view)['x-oc-digest-covers'] = {}; }, 'L10', 'digest-lost', where);
-      fails((s) => { delete covers(s)[key]; }, 'L10', 'digest-lost', where);
-      fails((s) => { covers(s)[key] = []; }, 'L10', 'digest-lost', where);
-      fails((s) => { covers(s)[key] = list.slice(1); }, 'L10', 'digest-lost', where);
-      fails((s) => { covers(s)[key] = list.slice(0, -1); }, 'L10', 'digest-lost', where);
-      fails((s) => { delete def(s, QUERIES, view)['x-oc-digest-covers']; }, 'L10', 'digest-lost', where);
-      // a covering digest may grow, and the paths may be reordered
-      const grown = lintWith((s) => { covers(s)[key] = [...[...list].reverse(), '/extra']; });
-      expect(at(grown, 'L10', 'digest-lost'), view).toEqual([]);
+  it('7c: a keyword that the baseline lacks may be added by the schema: it only narrows', () => {
+    for (const key of ['maxLength', 'maxItems', 'maximum', 'x-oc-max-bytes', 'minLength', 'minItems', 'minimum', 'enum', 'pattern', 'required', 'type', 'additionalProperties', 'x-oc-must-display']) {
+      const b = baseCopy();
+      for (const { node } of allNodes(b)) delete node[key];
+      expect(hits(lintSet(REAL, { baseline: asBaseline(b) }).findings, 'B1'), key).toEqual([]);
     }
-    // a view that has no digest key may gain one
-    expect(at(lintWith((s) => { def(s, QUERIES, 'inbox_get_advisory')['x-oc-digest-covers'] = { '/item_id': ['/title'] }; }), 'L10', 'digest-lost')).toEqual([]);
-    // a view that is not in the table is new, and one that the table holds and the schema does not is gone
-    const without = new Map([...DIGEST_COVERS].filter(([p]) => p !== def$(QUERIES, 'approval_head_v1')));
-    expect(at(lintSet(REAL, { digestCovers: without }).findings, 'L10', 'digest-unlisted')).toEqual([def$(QUERIES, 'approval_head_v1')]);
-    const ghost = def$(QUERIES, 'zz_gone');
-    const extra = new Map([...DIGEST_COVERS, [ghost, { '/digest': ['/a'] }] as const]);
-    expect(at(lintSet(REAL, { digestCovers: extra }).findings, 'L10', 'digest-lost')).toEqual([ghost]);
-    expect(hits(BASELINE, 'L10', 'digest-lost')).toEqual([]);
-    expect(hits(BASELINE, 'L10', 'digest-unlisted')).toEqual([]);
-    // the generator reads a view with no digest object, or a list that is not one, as empty
-    expect(digestCovers(copyWith((s) => { delete def(s, QUERIES, 'approval_head_v1')['x-oc-digest-covers']; })).get(def$(QUERIES, 'approval_head_v1'))).toEqual({});
-    expect(digestCovers(copyWith((s) => { def(s, QUERIES, 'approval_head_v1')['x-oc-digest-covers']['/digest'] = 5; })).get(def$(QUERIES, 'approval_head_v1'))).toEqual({ '/digest': [] });
+    // the ones that are not a narrowing when added are findings: a const, a format, a topic, an omission, a union, items, a member
+    for (const [key, check] of [['const', 'const-changed'], ['x-oc-format', 'annotation-changed'], ['x-oc-authority', 'annotation-changed'], ['x-oc-covered-not-shown', 'annotation-added'], ['oneOf', 'shape'], ['items', 'shape'], ['properties', 'member-unlisted'], ['$ref', 'ref-changed']] as const) {
+      const b = baseCopy();
+      for (const { node } of allNodes(b)) delete node[key];
+      expect(hits(lintSet(REAL, { baseline: asBaseline(b) }).findings, 'B1').some((f) => f.check === check), key).toBe(true);
+    }
+  }, 120_000);
+
+  // ---- annotations, keywords and the index -------------------------------------------------------------------------------
+
+  it('8: the display and digest paths only grow, the omissions only shrink, and the annotations that carry meaning do not move', () => {
+    const views = allNodes(copy()).filter(({ node }) => Array.isArray(node['x-oc-must-display']));
+    expect(views.length).toBeGreaterThanOrEqual(13);
+    const displayed = (n: Json): boolean => Array.isArray(n['x-oc-must-display']) && n['x-oc-must-display'].length > 0;
+    const firstKey = (n: Json): string => Object.keys(n['x-oc-digest-covers'])[0]!;
+    sweep(displayed, (n) => { n['x-oc-must-display'].shift(); }, 'display-lost', 'a must-display path dropped', (n, ptr) => [`${ptr}/x-oc-must-display${n['x-oc-must-display'][0]}`]);
+    sweep(displayed, (n) => { delete n['x-oc-must-display']; }, 'display-lost', 'must-display removed', (n, ptr) => n['x-oc-must-display'].map((p: string) => `${ptr}/x-oc-must-display${p}`));
+    sweep(isDigest, (n) => { delete n['x-oc-digest-covers'][firstKey(n)]; }, 'digest-lost', 'a digest key dropped', (n, ptr) => [`${ptr}/x-oc-digest-covers${firstKey(n)}`]);
+    sweep(isDigest, (n) => { n['x-oc-digest-covers'][firstKey(n)].shift(); }, 'digest-lost', 'a digest path dropped', (n, ptr) => [`${ptr}/x-oc-digest-covers${firstKey(n)}${n['x-oc-digest-covers'][firstKey(n)][0]}`]);
+    sweep(isDigest, (n) => { n['x-oc-digest-covers'] = {}; }, 'digest-lost', 'digests emptied', (n, ptr) => Object.keys(n['x-oc-digest-covers']).map((k) => `${ptr}/x-oc-digest-covers${k}`));
+    sweep(isDigest, (n) => { delete n['x-oc-digest-covers']; }, 'digest-lost', 'digests removed', (n, ptr) => Object.keys(n['x-oc-digest-covers']).map((k) => `${ptr}/x-oc-digest-covers${k}`));
+    sweep((n) => Array.isArray(n['x-oc-covered-not-shown']), (n) => { n['x-oc-covered-not-shown'].push({ path: '/zz_new', reason: 'viewer' }); }, 'annotation-added', 'an omission added');
+    sweep((n) => Array.isArray(n['x-oc-covered-not-shown']) && n['x-oc-covered-not-shown'].length > 0, (n) => { n['x-oc-covered-not-shown'][0].reason = 'fence'; n['x-oc-covered-not-shown'][0].path += '2'; }, 'annotation-added', 'an omission changed');
+    sweep((n) => n['x-oc-format'] !== undefined, (n) => { n['x-oc-format'] = 'html'; }, 'annotation-changed', 'x-oc-format changed');
+    sweep((n) => n['x-oc-format'] !== undefined, (n) => { delete n['x-oc-format']; }, 'annotation-changed', 'x-oc-format removed');
+    sweep((n) => n['x-oc-authority'] !== undefined, (n) => { n['x-oc-authority'] = !n['x-oc-authority']; }, 'annotation-changed', 'x-oc-authority flipped');
+    sweep((n) => n['x-oc-authority'] !== undefined, (n) => { delete n['x-oc-authority']; }, 'annotation-changed', 'x-oc-authority removed');
+    // topics are the staleness dependencies of a query: one dropped leaves a card armed over changed data, so they only grow
+    const topical = (n: Json): boolean => Array.isArray(n['x-oc-topics']) && n['x-oc-topics'].length > 0;
+    sweep(topical, (n) => { n['x-oc-topics'].pop(); }, 'topics-lost', 'a topic dropped');
+    sweep(topical, (n) => { n['x-oc-topics'].shift(); }, 'topics-lost', 'the first topic dropped');
+    sweep(topical, (n) => { n['x-oc-topics'] = []; }, 'topics-lost', 'the topics emptied');
+    sweep(topical, (n) => { delete n['x-oc-topics']; }, 'topics-lost', 'the topics removed');
+    // tightenings of these: more displayed, more covered, more topics, a deprecation added, the words changed
+    tightens((n) => isDigest(n), (n) => { for (const list of Object.values(n['x-oc-digest-covers'] as Record<string, string[]>)) list.push('/zz_added'); }, 'a digest path added');
+    tightens((n) => Array.isArray(n['x-oc-must-display']), (n) => { n['x-oc-must-display'].push('/zz_added'); }, 'a must-display path added');
+    tightens((n) => Array.isArray(n['x-oc-covered-not-shown']) && n['x-oc-covered-not-shown'].length > 0, (n) => { n['x-oc-covered-not-shown'].shift(); }, 'an omission dropped');
+    tightens(topical, (n) => { n['x-oc-topics'].push('zz_topic'); }, 'a topic added');
+    tightens(topical, (n) => { n['x-oc-topics'].reverse(); }, 'the topics reordered');
+    tightens((n) => typeof n.$ref === 'string', (n) => { n.description = 'reworded'; n.title = 'retitled'; n.$comment = 'recommented'; }, 'the words of a node changed');
+    tightens((n) => n.type === 'object', (n) => { n['x-oc-deprecated'] = { since_minor: 1, removal: 3 }; }, 'a deprecation added');
+    // a deprecation that the baseline holds may not be taken back or changed
+    const deprecated = baseCopy();
+    def(deprecated, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 1, removal: 3 };
+    expect(at(lintSet(REAL, { baseline: asBaseline(deprecated) }).findings, 'deprecation-removed')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    const changed = copy();
+    def(changed, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 1, removal: 4 };
+    expect(at(lintSet(asBaseline(changed), { baseline: asBaseline(deprecated) }).findings, 'deprecation-removed')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    expect(at(lintSet(asBaseline(deprecated), { baseline: asBaseline(deprecated) }).findings, 'deprecation-removed')).toEqual([]);
+  }, 120_000);
+
+  it('9: an unknown keyword fails closed, the words of a node are free, and the root and the index are the baseline\'s but for the limits, which only fall', () => {
+    sweep((n) => n.type === 'boolean', (n) => { n.uniqueItems = true; }, 'keyword', 'an unknown keyword added');
+    sweep((n) => n.maxProperties !== undefined || n.type === 'boolean', (n) => { n.maxProperties = 3; }, 'keyword', 'another unknown keyword');
+    expect(at(lintWith((s) => { s.files[COMMON]!.$id = 'x'; }), 'keyword')).toEqual([`${COMMON}#`]);
+    expect(at(lintWith((s) => { s.files[COMMON]!.extra = 1; }), 'keyword')).toEqual([`${COMMON}#`]);
+    expect(at(lintWith((s) => { s.files[COMMON]!.title = 'a new title'; s.files[COMMON]!.$comment = 'a new comment'; }), 'keyword')).toEqual([]);
+    // the same objects with their keys written in another order are the same
+    const reorder = (o: Json): Json => Object.fromEntries(Object.entries(o).reverse());
+    tightens((n) => Array.isArray(n['x-oc-covered-not-shown']) && n['x-oc-covered-not-shown'].length > 0, (n) => { n['x-oc-covered-not-shown'] = n['x-oc-covered-not-shown'].map(reorder); }, 'omissions with their keys reordered');
+    expect(hits(lintWith((s) => { s.index.annotations = reorder(s.index.annotations); s.index.path_notation = reorder(s.index.path_notation); }), 'B1')).toEqual([]);
+    // the index
+    // the digests of the files move with every schema change, and are no business of the comparison; the paths and ids are
+    expect(at(lintWith((s) => { for (const e of s.index.files) e.sha256 = '0'.repeat(64); }), 'index')).toEqual([]);
+    expect(at(lintWith((s) => { s.index.files[0].path = 'zz.schema.json'; }), 'index')).toEqual(['index.json#/files']);
+    expect(at(lintWith((s) => { s.index.files[0].id = 'x'; }), 'index')).toEqual(['index.json#/files']);
+    expect(at(lintWith((s) => { s.index.files.pop(); }), 'index')).toEqual(['index.json#/files']);
+    expect(at(lintWith((s) => { s.index.files.push(5); }), 'index')).toEqual(['index.json#/files']);
+    expect(at(lintWith((s) => { delete s.index.files[0].path; }), 'index')).toEqual(['index.json#/files']);
+    for (const key of ['contract', 'minor', 'dialect', 'files', 'path_notation', 'annotations'])
+      expect(at(lintWith((s) => { s.index[key] = key === 'files' ? [] : 'x'; }), 'index'), key).toEqual([`index.json#/${key}`]);
+    expect(at(lintWith((s) => { s.index.zz = 1; }), 'index')).toEqual(['index.json#/zz']);
+    expect(at(lintWith((s) => { s.index.annotations['x-oc-format'].where = ['any_def']; }), 'index')).toEqual(['index.json#/annotations']);
+    for (const key of Object.keys(REAL.index['limits'] as Json)) {
+      expect(at(lintWith((s) => { s.index.limits[key] += 1; }), 'limits-raised'), key).toEqual([`index.json#/limits/${key}`]);
+      expect(at(lintWith((s) => { delete s.index.limits[key]; }), 'limits-raised'), key).toEqual([`index.json#/limits/${key}`]);
+      expect(at(lintWith((s) => { s.index.limits[key] -= 1; }), 'limits-raised'), key).toEqual([]);
+      for (const bad of [null, true, '1']) expect(at(lintWith((s) => { s.index.limits[key] = bad; }), 'limits-raised'), `${key} ${String(bad)}`).toEqual([`index.json#/limits/${key}`]);
+    }
+    expect(at(lintWith((s) => { s.index.limits.zz_limit = 1; }), 'limits-raised')).toEqual(['index.json#/limits/zz_limit']);
+    expect(at(lintWith((s) => { s.index.limits.request_bytes = 'x'; }), 'limits-raised')).toEqual(['index.json#/limits/request_bytes']);
+    // a file that is missing, and a def that is no schema
+    expect(at(lintWith((s) => { delete s.files['surface.schema.json']; }), 'def-lost').length).toBeGreaterThan(0);
+    expect(at(lintWith((s) => { s.files[COMMON]!.$defs.HostNum = 5; }), 'shape')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'grant').properties.name = [1]; }), 'shape')).toEqual([`${QUERIES}#/$defs/grant/properties/name`]);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'grant').properties = 5; }), 'member-lost').length).toBeGreaterThan(0);
+    expect(at(lintWith((s) => { def(s, QUERIES, 'req_inbox_get').properties.id.items = { type: 'boolean' }; }), 'shape')).toEqual([`${QUERIES}#/$defs/req_inbox_get/properties/id`]);
+    expect(at(lintWith((s) => { delete def(s, QUERIES, 'inbox_get_decision').properties.actions.items; }), 'shape')).toEqual([`${QUERIES}#/$defs/inbox_get_decision/properties/actions`]);
+  }, 120_000);
+
+  it('13: unicode-policy.json is held by direction: what is replaced, refused or blank only grows, what a mode keeps only shrinks, the rest is the baseline\'s', () => {
+    const edit = (mutate: (p: Json) => void) => (s: Mut): void => mutate(s.policy);
+    const found = (mutate: (p: Json) => void, check: string): string[] => at(lintWith(edit(mutate)), check);
+    const none = (mutate: (p: Json) => void): void => expect(hits(lintWith(edit(mutate)), 'B1')).toEqual([]);
+    const P = (REAL.policy as Json);
+    const where = (key: string, from: string): string => `unicode-policy.json#/${key}/${from}`;
+    expect(P).toBeDefined();
+    // the two repros of the review
+    expect(found((p) => { p.sanitise = p.sanitise.filter((r: Json) => r.name !== 'bidi_embeddings_and_overrides'); }, 'policy-shrunk')).toEqual([where('sanitise', 'U+202A')]);
+    expect(found((p) => { p.line_modes.single_line.keep = ['U+000A']; }, 'policy-keep')).toEqual(['unicode-policy.json#/line_modes/single_line/keep']);
+    // each of the three sets emptied: one finding for each range the baseline held, and one range shrunk at its end, or its start
+    for (const key of ['sanitise', 'reject', 'blank'] as const) {
+      expect(sorted(found((p) => { p[key] = []; }, 'policy-shrunk')), key).toEqual(sorted((P[key] as Json[]).map((r) => where(key, r.from))));
+      const wide = (P[key] as Json[]).filter((r) => r.from !== r.to);
+      expect(wide.length, key).toBeGreaterThan(0);
+      expect(found((p) => { for (const r of p[key]) if (r.from !== r.to) r.to = `U+${(Number.parseInt(r.to.slice(2), 16) - 1).toString(16).toUpperCase().padStart(4, '0')}`; }, 'policy-shrunk').length, key).toBe(wide.length);
+      expect(found((p) => { for (const r of p[key]) if (r.from !== r.to) r.from = `U+${(Number.parseInt(r.from.slice(2), 16) + 1).toString(16).toUpperCase().padStart(4, '0')}`; }, 'policy-shrunk').length, key).toBe(wide.length);
+      // a set that grows, is renamed, is split, or is written in another order, is the same set or a bigger one
+      none((p) => { p[key].push({ name: 'zz_added', from: 'U+E0100', to: 'U+E01EF' }); });
+      none((p) => { for (const r of p[key]) r.name = `${r.name}_renamed`; });
+      none((p) => { p[key].reverse(); });
+      // one wide range ahead of the others that it contains covers them all
+      none((p) => { p[key] = [{ name: 'zz_wide', from: 'U+0000', to: 'U+10FFFF' }, { name: 'zz_inside', from: 'U+0005', to: 'U+0005' }]; });
+      none((p) => { p[key] = p[key].flatMap((r: Json) => (r.from === r.to ? [r] : [{ ...r, to: r.from }, { ...r, from: `U+${(Number.parseInt(r.from.slice(2), 16) + 1).toString(16).toUpperCase().padStart(4, '0')}` }])); });
+      none((p) => { p[key][0].to = 'U+0020'; p[key][0].from = 'U+0000'; });
+    }
+    // what a mode keeps only shrinks, and a code point it did not keep is a finding in either mode
+    none((p) => { p.line_modes.multi_line.keep = ['U+0009']; });
+    none((p) => { p.line_modes.multi_line.keep = []; });
+    expect(found((p) => { p.line_modes.multi_line.keep.push('U+000D'); }, 'policy-keep')).toEqual(['unicode-policy.json#/line_modes/multi_line/keep']);
+    expect(found((p) => { p.line_modes.single_line.keep = ['U+0009']; }, 'policy-keep')).toHaveLength(1);
+    expect(found((p) => { p.line_modes.single_line.keep = 'U+0009'; }, 'policy-keep')).toHaveLength(1);
+    expect(found((p) => { p.line_modes.single_line.keep = [9]; }, 'policy-keep')).toHaveLength(1);
+    // the rest is the baseline's: the version, the replacement, the joiners, the CRLF rule of each mode, an unknown key, an unknown mode
+    expect(found((p) => { p.version = 2; }, 'policy-changed')).toEqual(['unicode-policy.json#/version']);
+    expect(found((p) => { p.replacement = 'U+0020'; }, 'policy-changed')).toEqual(['unicode-policy.json#/replacement']);
+    expect(found((p) => { p.joiners.pop(); }, 'policy-changed')).toEqual(['unicode-policy.json#/joiners']);
+    expect(found((p) => { p.joiners.push({ name: 'zz', from: 'U+2062', to: 'U+2062' }); }, 'policy-changed')).toEqual(['unicode-policy.json#/joiners']);
+    expect(found((p) => { p.line_modes.multi_line.crlf_to_lf = false; }, 'policy-changed')).toEqual(['unicode-policy.json#/line_modes/multi_line/crlf_to_lf']);
+    expect(found((p) => { p.line_modes.single_line.crlf_to_lf = true; }, 'policy-changed')).toEqual(['unicode-policy.json#/line_modes/single_line/crlf_to_lf']);
+    expect(found((p) => { p.zz = 1; }, 'policy-changed')).toEqual(['unicode-policy.json#/zz']);
+    expect(found((p) => { delete p.version; }, 'policy-changed')).toEqual(['unicode-policy.json#/version']);
+    expect(found((p) => { p.line_modes.zz = { keep: [], crlf_to_lf: false }; }, 'policy-changed')).toEqual(['unicode-policy.json#/line_modes/zz']);
+    expect(found((p) => { p.line_modes.single_line.zz = 1; }, 'policy-changed')).toEqual(['unicode-policy.json#/line_modes/single_line/zz']);
+    expect(found((p) => { delete p.line_modes.multi_line; }, 'policy-changed')).toEqual(['unicode-policy.json#/line_modes/multi_line']);
+    expect(found((p) => { p.line_modes = 5; }, 'policy-changed')).toHaveLength(2);
+    none((p) => { p.description = 'reworded'; });
+    // a set that is not a list of ranges, in the schema or in the baseline, is a finding unless both are the same
+    for (const bad of [5, [5], [null], [{ from: 'u+0041', to: 'U+0042' }], [{ from: 'U+0041' }], [{ from: 'U+0041', to: 'u+0042' }], [{ from: 'U+0042', to: 'U+0041' }], [{ from: 'U+41', to: 'U+42' }]])
+      expect(found((p) => { p.blank = bad; }, 'policy-shape'), JSON.stringify(bad)).toEqual(['unicode-policy.json#/blank']);
+    const odd = baseCopy();
+    odd.policy.blank = 5;
+    expect(at(lintSet(REAL, { baseline: asBaseline(odd) }).findings, 'policy-shape')).toEqual(['unicode-policy.json#/blank']);
+    expect(at(lintSet(copyWith((s) => { s.policy.blank = 5; }), { baseline: asBaseline(odd) }).findings, 'policy-shape')).toEqual([]);
+    // a mode, or the table of modes, that is no object is the same on both sides or a finding
+    const modes = baseCopy();
+    modes.policy.line_modes = 5;
+    expect(at(lintSet(REAL, { baseline: asBaseline(modes) }).findings, 'policy-changed')).toEqual(['unicode-policy.json#/line_modes/multi_line', 'unicode-policy.json#/line_modes/single_line']);
+    const five = baseCopy();
+    five.policy.line_modes.multi_line = 5;
+    expect(at(lintSet(copyWith((s) => { s.policy.line_modes.multi_line = 5; }), { baseline: asBaseline(five) }).findings, 'policy-changed')).toEqual([]);
+    // the file itself: missing from the schema files, or the baseline without one
+    expect(at(lintWith((s) => { delete (s as Partial<Mut>).policy; }), 'policy-missing')).toEqual(['unicode-policy.json#']);
+    const bare = baseCopy();
+    delete (bare as Partial<Mut>).policy;
+    expect(hits(lintSet(REAL, { baseline: asBaseline(bare) }).findings, 'B1')).toEqual([]);
+    // baseline first: a looser baseline lets the schema it was loosened for stand, and a schema that grows is never a finding
+    const loose = baseCopy();
+    loose.policy.sanitise = loose.policy.sanitise.filter((r: Json) => r.name !== 'bidi_embeddings_and_overrides');
+    expect(hits(lintSet(REAL, { baseline: asBaseline(loose) }).findings, 'B1')).toEqual([]);
+    expect(at(lintSet(copyWith(edit((p) => { p.sanitise = p.sanitise.filter((r: Json) => r.name !== 'bidi_embeddings_and_overrides'); })), { baseline: asBaseline(baseCopy()) }).findings, 'policy-shrunk')).toEqual([where('sanitise', 'U+202A')]);
+    expect(hits(BASELINE, 'B1')).toEqual([]);
+    // and the live files are read: a policy that is not JSON is a load finding, one that is is part of the set
+    expect(parseSchemaFiles([...FILES.filter((f) => f.path !== 'unicode-policy.json'), { path: 'unicode-policy.json', bytes: bytes('{') }]).findings.map((f) => f.check)).toEqual(['parse.syntax']);
+    expect(parseSchemaFiles(FILES).set!.policy).toEqual(REAL.policy);
+    expect(parseSchemaFiles(FILES.filter((f) => f.path !== 'unicode-policy.json')).set!.policy).toBeUndefined();
+  }, 120_000);
+
+  // ---- the guard flow ------------------------------------------------------------------------------------------------------
+
+  it('10: a deliberate loosening is the baseline first, then the schema; a tightening is the schema alone; no step deadlocks', () => {
+    const loosen = (s: Mut): void => { def(s, COMMON, 'HostUrl').maxLength = 3000; def(s, COMMON, 'HostUrl')['x-oc-max-bytes'] = 3000; };
+    const baseLoose = baseCopy();
+    loosen(baseLoose);
+    // 1: the guard edits the baseline: the schema (tighter) still passes
+    expect(hits(lintSet(REAL, { baseline: asBaseline(baseLoose) }).findings, 'B1')).toEqual([]);
+    // 2: the schema follows, and passes; without the baseline change it is a finding
+    const live = copyWith(loosen);
+    expect(hits(lintSet(live, { baseline: asBaseline(baseLoose) }).findings, 'B1')).toEqual([]);
+    expect(at(lintSet(live).findings, 'bound-loosened')).toEqual([`${COMMON}#/$defs/HostUrl`, `${COMMON}#/$defs/HostUrl`]);
+    // the baseline looser than the schema is never a finding of its own, and one step further than the baseline is
+    const further = copyWith((s) => { def(s, COMMON, 'HostUrl').maxLength = 3001; def(s, COMMON, 'HostUrl')['x-oc-max-bytes'] = 3001; });
+    expect(at(lintSet(further, { baseline: asBaseline(baseLoose) }).findings, 'bound-loosened')).toHaveLength(2);
+    // a new def is the baseline first as well
+    const baseNew = baseCopy();
+    baseNew.files[COMMON]!.$defs.zz_new = { type: 'boolean' };
+    const liveNew = copyWith((s) => { s.files[COMMON]!.$defs.zz_new = { type: 'boolean' }; });
+    expect(at(lintSet(liveNew).findings, 'def-unlisted')).toEqual([`${COMMON}#/$defs/zz_new`]);
+    expect(hits(lintSet(liveNew, { baseline: asBaseline(baseNew) }).findings, 'B1')).toEqual([]);
+    expect(at(lintSet(REAL, { baseline: asBaseline(baseNew) }).findings, 'def-lost')).toEqual([`${COMMON}#/$defs/zz_new`]);
+    // the whole of the tightenings at once, in one schema-only change: nothing is a finding
+    const tight = lintWith((s) => {
+      for (const { node } of allNodes(s)) {
+        for (const key of ['maxLength', 'maxItems', 'maximum', 'x-oc-max-bytes']) if (typeof node[key] === 'number' && node[key] > 1) node[key] -= 1;
+        for (const key of ['minLength', 'minItems', 'minimum']) if (typeof node[key] === 'number') node[key] += 1;
+        if (Array.isArray(node.enum) && node.enum.length > 1) node.enum.pop();
+        if (Array.isArray(node.oneOf) && node.oneOf.length > 1) node.oneOf.pop();
+        if (node.properties) node.required = Object.keys(node.properties);
+        if (Array.isArray(node['x-oc-topics'])) node['x-oc-topics'].push('zz_topic');
+        if (Array.isArray(node['x-oc-must-display'])) node['x-oc-must-display'].push('/zz_added');
+        node.description = 'reworded';
+      }
+      for (const key of Object.keys(s.index.limits)) s.index.limits[key] -= 1;
+    });
+    expect(hits(tight, 'B1')).toEqual([]);
   }, 60_000);
 
-  it('4: removing a member is three changes: a guard change marks it, a schema change removes it, a guard change deletes the row; none deadlocks', () => {
-    const where = def$(COMMANDS, 'command_approval_decide_request');
-    const member = memberPath(where, 'idempotency_key');
-    const mark = new Set([member]);
-    const removed = (s: Mut): void => dropMember(where, 'idempotency_key')(s);
-    // the row as the table holds it, and with the member struck from it (the third change)
-    const [list] = [REQUIRED_MEMBERS.get(where)!];
-    const struck = new Map([...REQUIRED_MEMBERS, [where, list.split(',').filter((m) => m !== 'idempotency_key').join(',')] as const]);
-    // 0: today the removal alone is a finding, and so is a mark with nothing to remove it from: the deadlock this avoids
-    expect(at(lintWith(removed), 'L5', 'member-lost')).toEqual([member]);
-    // 1: the guard marks the row; the schema still holds the member
-    expect(lintSet(REAL, { retiring: mark }).findings).toEqual([]);
-    // 2: the schema removes the member: nothing is a finding
-    expect(lintSet(copyWith(removed), { retiring: mark }).findings).toEqual([]);
-    // 3: the guard deletes the row and the mark: nothing is a finding
-    expect(lintSet(copyWith(removed), { requiredMembers: struck }).findings).toEqual([]);
-    // and a mark that is left behind once the row is gone is a finding of its own
-    expect(at(lintSet(copyWith(removed), { requiredMembers: struck, retiring: mark }).findings, 'exception', 'retiring-unknown')).toEqual([member]);
-  }, 60_000);
-
-  it('5: a retiring row silences only the member being gone: never a member that stays, widens or becomes optional', () => {
-    const where = BINDING;
-    const digest = memberPath(where, 'digest');
-    const mark = new Set([digest]);
-    // another member lost is still found
-    expect(at(lintSet(copyWith(dropMember(where, 'revision')), { retiring: mark }).findings, 'L5', 'member-lost')).toEqual([memberPath(where, 'revision')]);
-    // the marked member that stays but is no longer required is an optional member, found
-    const optional = lintSet(copyWith((s) => { def(s, COMMANDS, 'approval_decide_binding').required = def(s, COMMANDS, 'approval_decide_binding').required.filter((r: string) => r !== 'digest'); }), { retiring: mark });
-    expect(at(optional.findings, 'L5', 'optional-member')).toEqual([digest]);
-    // retyped to another class, or to a nullable one: found
-    expect(at(lintSet(copyWith((s) => { def(s, COMMANDS, 'approval_decide_binding').properties.digest = { $ref: `${COMMON}#/$defs/Addr` }; }), { retiring: mark }).findings, 'L1', 'class-retarget')).toEqual([digest]);
-    expect(at(lintSet(copyWith((s) => { def(s, COMMANDS, 'approval_decide_binding').properties.digest = { oneOf: [{ $ref: `${COMMON}#/$defs/HostDigest` }, { type: 'null' }] }; }), { retiring: mark }).findings, 'L5', 'nullable-member')).toContain(digest);
-    // a mark on an object excuses its members only when the whole object is gone: while the object stays, every member lost is a finding
-    const object = new Set([where]);
-    const both = (s: Mut): void => { dropMember(where, 'digest')(s); dropMember(where, 'revision')(s); };
-    expect(sorted(at(lintSet(copyWith(both), { retiring: object }).findings, 'L5', 'member-lost'))).toEqual(sorted([digest, memberPath(where, 'revision')]));
-    expect(at(lintSet(copyWith(dropMember(where, 'digest')), { retiring: object }).findings, 'L5', 'member-lost')).toEqual([digest]);
-    expect(at(lintSet(copyWith(dropMember(def$(COMMANDS, 'command_approval_decide_request'), 'idempotency_key')), { retiring: object }).findings, 'L5', 'member-lost')).toHaveLength(1);
-    // a view mark covers the REQUIRED_MEMBERS row of the view too, and a view that stays and loses `operation` is still a finding
-    expect(at(lintSet(copyWith(dropMember(LEASE, 'operation')), { retiring: new Set([LEASE]) }).findings, 'L5', 'member-lost')).toEqual([memberPath(LEASE, 'operation')]);
-    // an object that is gone altogether is excused by its mark (the position of `pin` is that of the member and of the object it holds)
-    const pin = memberPath(LEASE, 'pin');
-    const noPin = copyWith(dropMember(LEASE, 'pin'));
-    const underPin = (list: readonly string[]): string[] => list.filter((w) => w.startsWith(`${pin}/`));
-    expect(underPin(at(lintSet(noPin).findings, 'L5', 'member-lost'))).not.toHaveLength(0);
-    expect(at(lintSet(noPin, { retiring: new Set([pin]) }).findings, 'L5', 'member-lost')).toEqual([]);
-    // and a mark on one member of that object excuses that member only
-    const target = memberPath(pin, 'target');
-    const found = at(lintSet(noPin, { retiring: new Set([target]) }).findings, 'L5', 'member-lost');
-    expect(found).toContain(pin);
-    expect(found).not.toContain(target);
-    expect(underPin(found)).not.toHaveLength(0);
-    // a mark that names no frozen row: a member that was never required, an object that is not frozen, a view, a key that is not frozen
-    const unknown = [memberPath(where, 'zz_never'), def$(COMMANDS, 'zz_none'), memberPath(def$(COMMANDS, 'approval_decide_data'), 'replayed'), `${def$(QUERIES, 'approval_head_v1')}/zz_key`];
-    expect(sorted(at(lintSet(REAL, { retiring: new Set(unknown) }).findings, 'exception', 'retiring-unknown'))).toEqual(sorted(unknown));
-    // a digest row is retired by its view or by its key, and a view that is gone is retired by the view alone
-    const head = def$(QUERIES, 'approval_head_v1');
-    const shrunk = (s: Mut): void => { def(s, QUERIES, 'approval_head_v1')['x-oc-digest-covers'] = {}; };
-    expect(at(lintSet(copyWith(shrunk)).findings, 'L10', 'digest-lost')).toEqual([head]);
-    expect(at(lintSet(copyWith(shrunk), { retiring: new Set([`${head}/digest`]) }).findings, 'L10', 'digest-lost')).toEqual([]);
-    // a mark on the view excuses the view being gone, and nothing else: the view stays here, and its digest is gone
-    expect(at(lintSet(copyWith(shrunk), { retiring: new Set([head]) }).findings, 'L10', 'digest-lost')).toEqual([head]);
-    // and the mark does not excuse the display rule, which the emptied digest breaks as well
-    expect(at(lintSet(copyWith(shrunk), { retiring: new Set([head]) }).findings, 'L10', 'not-displayed')).toEqual([head]);
-    // a key mark excuses the key being gone, and never a key that stays with its list shrunk or emptied
-    const keyKept = (s: Mut): void => { def(s, QUERIES, 'approval_workflow_run_lease')['x-oc-digest-covers']['/digest'].pop(); };
-    expect(at(lintSet(copyWith(keyKept), { retiring: new Set([`${LEASE}/digest`]) }).findings, 'L10', 'digest-lost')).toEqual([LEASE]);
-    expect(at(lintSet(copyWith(keyKept), { retiring: new Set([LEASE]) }).findings, 'L10', 'digest-lost')).toEqual([LEASE]);
-    expect(at(lintSet(copyWith((s) => { def(s, QUERIES, 'approval_workflow_run_lease')['x-oc-digest-covers']['/digest'] = []; }), { retiring: new Set([`${LEASE}/digest`]) }).findings, 'L10', 'digest-lost')).toEqual([LEASE]);
-    // a view with no digest object at all has its key gone, and its key mark excuses that
-    const noDigest = (s: Mut): void => { delete def(s, QUERIES, 'approval_head_v1')['x-oc-digest-covers']; };
-    expect(at(lintSet(copyWith(noDigest), { retiring: new Set([`${head}/digest`]) }).findings, 'L10', 'digest-lost')).toEqual([]);
-    expect(at(lintSet(copyWith(shrunk), { retiring: new Set([def$(QUERIES, 'approval_input_lease')]) }).findings, 'L10', 'digest-lost')).toEqual([head]);
-    const ghost = def$(QUERIES, 'zz_gone');
-    const extra = new Map([...DIGEST_COVERS, [ghost, { '/digest': ['/a'] }] as const]);
-    expect(at(lintSet(REAL, { digestCovers: extra, retiring: new Set([`${ghost}/digest`]) }).findings, 'L10', 'digest-lost')).toEqual([ghost]);
-    expect(at(lintSet(REAL, { digestCovers: extra, retiring: new Set([ghost]) }).findings, 'L10', 'digest-lost')).toEqual([]);
-    expect(at(lintSet(REAL, { digestCovers: extra, retiring: new Set([ghost]) }).findings, 'exception', 'retiring-unknown')).toEqual([]);
-    // every kind of mark names a row: a member, an object, a view, a digest key
-    const valid = new Set([digest, where, head, `${head}/digest`]);
-    expect(lintSet(REAL, { retiring: valid }).findings).toEqual([]);
-    // the committed list marks nothing, and what it marks is checked
-    expect(hits(BASELINE, 'exception', 'retiring-unknown')).toEqual([]);
-    expect(RETIRING_ROWS.size).toBeGreaterThanOrEqual(0);
-  }, 60_000);
-
-  it('7: a required member that was never frozen is a finding: a new enum, const or class, a new object, and an optional member made required is not', () => {
-    const added = (node: Json) => (s: Mut): void => {
-      const d = def(s, COMMANDS, 'approval_decide_binding');
-      d.properties.zz_new = node;
-      d.required.push('zz_new');
+  it('11: removing something deliberately is three changes: the guard marks its position, the schema removes it, the guard deletes it from the baseline', () => {
+    const view = `${QUERIES}#/$defs/approval_head_v1`;
+    const member = `${view}/properties/request_id`;
+    const display = `${view}/x-oc-must-display/request_id`;
+    const digest = `${view}/x-oc-digest-covers/digest/request_id`;
+    const strip = (s: Mut): void => {
+      const d = def(s, QUERIES, 'approval_head_v1');
+      delete d.properties.request_id;
+      d.required = d.required.filter((r: string) => r !== 'request_id');
+      d['x-oc-must-display'] = d['x-oc-must-display'].filter((p: string) => p !== '/request_id');
+      d['x-oc-digest-covers']['/digest'] = d['x-oc-digest-covers']['/digest'].filter((p: string) => p !== '/request_id');
     };
-    const flag = memberPath(BINDING, 'zz_new');
-    for (const node of [
-      { type: 'string', enum: ['a_b'], 'x-oc-authority': false }, { type: 'string', const: 'a_b' }, { type: 'boolean', const: true }, { $ref: `${COMMON}#/$defs/HostId` },
-      { type: 'integer', minimum: 0, maximum: 9 }
-    ])
-      expect(at(lintWith(added(node)), 'L5', 'member-unlisted')).toEqual([flag]);
-    // the member that was added is not lost when it is deleted again, and a row that holds it is the guard's decision first
-    expect(at(lintWith(added({ type: 'string', const: 'a_b' })), 'L5', 'member-lost')).toEqual([]);
-    // a member made required from optional is a tightening, accepted while OPTIONAL_MEMBERS lists it so
-    const replayed = memberPath(def$(COMMANDS, 'approval_decide_data'), 'replayed');
-    expect(OPTIONAL_MEMBERS.get(replayed)).toContain('o');
-    expect(at(lintWith((s) => { def(s, COMMANDS, 'approval_decide_data').required.push('replayed'); }), 'L5', 'member-unlisted')).toEqual([]);
-    expect(at(lintWith((s) => { for (const d of Object.values(s.files[QUERIES]!.$defs as Record<string, Json>)) if (d.properties && d.required) d.required = Object.keys(d.properties); }), 'L5', 'member-unlisted')).toEqual([]);
-    // a required member that takes null is frozen by its row in REQUIRED_MEMBERS: OPTIONAL_MEMBERS listing it as nullable does not freeze it as required
-    const [nullable] = [...OPTIONAL_MEMBERS].filter(([w, l]) => l === 'n' && /\/properties\/\w+$/.test(w) && w.split('/properties/').length > 1 && (REQUIRED_MEMBERS.get(w.slice(0, w.lastIndexOf('/properties/')))?.split(',') ?? []).includes(w.slice(w.lastIndexOf('/') + 1)));
-    expect(nullable).toBeDefined();
-    const [row, member] = [nullable![0].slice(0, nullable![0].lastIndexOf('/properties/')), nullable![0].slice(nullable![0].lastIndexOf('/') + 1)];
-    const struck = new Map([...REQUIRED_MEMBERS, [row, REQUIRED_MEMBERS.get(row)!.split(',').filter((m) => m !== member).join(',')] as const]);
-    expect(at(lintSet(REAL, { requiredMembers: struck }).findings, 'L5', 'member-unlisted')).toEqual([nullable![0]]);
-    // a new object with required members needs its row first, like a new Authored position
-    const object = (s: Mut): void => { s.files[QUERIES]!.$defs.zz_obj = { type: 'object', properties: { a: { type: 'boolean' }, b: { type: 'boolean' } }, required: ['a', 'b'], additionalProperties: false }; };
-    expect(at(lintWith(object), 'L5', 'member-unlisted')).toEqual([memberPath(def$(QUERIES, 'zz_obj'), 'a'), memberPath(def$(QUERIES, 'zz_obj'), 'b')]);
-    // an object whose properties are not there, or a required list with something other than a name in it, is another check's
-    expect(at(lintWith((s) => { s.files[QUERIES]!.$defs.zz_obj = { type: 'object', required: ['a'], additionalProperties: false }; }), 'L5', 'member-unlisted')).toEqual([]);
-    expect(at(lintWith((s) => { def(s, COMMANDS, 'approval_decide_binding').required.push(7); }), 'L5', 'member-unlisted')).toEqual([]);
-    // adding the row first (the guard change), marked until the schema holds the member, then the schema, then the mark off: no deadlock
-    const grown = new Map([...REQUIRED_MEMBERS, [BINDING, `${REQUIRED_MEMBERS.get(BINDING)},zz_new`] as const]);
-    const mark = new Set([flag]);
-    const schema = copyWith(added({ type: 'string', const: 'a_b' }));
-    expect(at(lintSet(REAL, { requiredMembers: grown }).findings, 'L5', 'member-lost')).toEqual([flag]);
-    expect(lintSet(REAL, { requiredMembers: grown, retiring: mark }).findings).toEqual([]);
-    expect(lintSet(schema, { requiredMembers: grown, retiring: mark }).findings).toEqual([]);
-    expect(lintSet(schema, { requiredMembers: grown }).findings).toEqual([]);
-    // and from then on the member is frozen: deleting it is a finding again
-    const dropped = copyWith((s) => { added({ type: 'string', const: 'a_b' })(s); dropMember(BINDING, 'zz_new')(s); });
-    expect(at(lintSet(dropped, { requiredMembers: grown }).findings, 'L5', 'member-lost')).toEqual([flag]);
-    expect(hits(BASELINE, 'L5', 'member-unlisted')).toEqual([]);
+    const retiring = new Set([member, display, digest]);
+    // 0: the removal alone is a finding at each of the three positions the baseline froze, and at nothing else
+    const alone = lintSet(copyWith(strip)).findings;
+    expect(sorted([...at(alone, 'member-lost'), ...at(alone, 'display-lost'), ...at(alone, 'digest-lost')])).toEqual(sorted([...retiring]));
+    expect(at(alone, 'required-lost')).toEqual([view]);
+    expect(hits(alone, 'B1')).toHaveLength(4);
+    // 1: marked, still present: nothing; 2: removed and marked: nothing
+    expect(hits(lintSet(REAL, { retiring }).findings, 'B1')).toEqual([]);
+    expect(hits(lintSet(copyWith(strip), { retiring }).findings, 'B1')).toEqual([]);
+    // each mark excuses its own position: without one of them that finding comes back, and no other
+    for (const [name, check] of [[member, 'member-lost'], [display, 'display-lost'], [digest, 'digest-lost']] as const)
+      expect(at(lintSet(copyWith(strip), { retiring: new Set([...retiring].filter((m) => m !== name)) }).findings, check), name).toEqual([name]);
+    // 3: the baseline loses the same: nothing, and the marks that are left are findings of their own
+    const baseStruck = baseCopy();
+    strip(baseStruck);
+    expect(hits(lintSet(copyWith(strip), { baseline: asBaseline(baseStruck) }).findings, 'B1')).toEqual([]);
+    const left = lintSet(copyWith(strip), { baseline: asBaseline(baseStruck), retiring }).findings.filter((f) => f.rule === 'exception' && f.check === 'retiring-unknown');
+    expect(sorted(left.map((f) => f.where))).toEqual(sorted([...retiring]));
   }, 60_000);
 
-  it('6: an exception is retired the same way: marked, then its def removed, then deleted; a mark never silences more than the exception did', () => {
-    const SOURCE = `${COMMON}#/$defs/source`;
-    const retiring = EXCEPTIONS.map((e): LintException => (e.where === SOURCE ? { ...e, retiring: true } : e));
-    const without = EXCEPTIONS.filter((e) => e.where !== SOURCE);
-    const removed = (s: Mut): void => { delete s.files[COMMON]!.$defs.source; };
-    // today: the removal alone leaves a stale exception, and the exception alone removed leaves the unreferenced def
-    expect(hits(lintSet(copyWith(removed)).findings, 'exception', 'stale').map((f) => f.where)).toEqual([SOURCE]);
-    expect(at(lintSet(REAL, { exceptions: without }).findings, 'L1', 'unreferenced')).toEqual([SOURCE]);
-    // 1: marked, the def still there (the exception still silences it)
-    expect(lintSet(REAL, { exceptions: retiring }).findings).toEqual([]);
-    // 2: the def gone: the mark says nothing
-    expect(lintSet(copyWith(removed), { exceptions: retiring }).findings).toEqual([]);
-    // 3: the exception deleted
-    expect(lintSet(copyWith(removed), { exceptions: without }).findings).toEqual([]);
-    // a mark silences what its exception silenced and nothing else: another unreferenced def, or the same def under another name
-    const another = lintSet(copyWith((s) => { s.files[COMMON]!.$defs.zz_class = { type: 'string', enum: ['a_b'], 'x-oc-authority': true }; }), { exceptions: retiring });
-    expect(at(another.findings, 'L1', 'unreferenced')).toEqual([`${COMMON}#/$defs/zz_class`]);
-    // an exception that is not marked and matches nothing is still stale
-    const stale = EXCEPTIONS.map((e): LintException => (e.where === SOURCE ? { ...e, where: `${COMMON}#/$defs/zz_nothing` } : e));
-    expect(hits(lintSet(REAL, { exceptions: stale }).findings, 'exception', 'stale').map((f) => f.where)).toEqual([`${COMMON}#/$defs/zz_nothing`]);
-    // the exceptions of the committed list are none of them marked
-    expect(EXCEPTIONS.filter((e) => e.retiring !== undefined).every((e) => e.retiring)).toBe(true);
+  it('12: a mark excuses a thing being gone and nothing else; a def and a dispatch entry are retired the same way', () => {
+    const object = `${COMMANDS}#/$defs/command_approval_decide_request`;
+    const member = `${object}/properties/idempotency_key`;
+    const mark = new Set([member]);
+    const drop = (s: Mut): void => {
+      const d = def(s, COMMANDS, 'command_approval_decide_request');
+      delete d.properties.idempotency_key;
+      d.required = d.required.filter((r: string) => r !== 'idempotency_key');
+    };
+    // gone: the member and the place it had in required are excused together, by the one mark
+    expect(hits(lintSet(copyWith(drop), { retiring: mark }).findings, 'B1')).toEqual([]);
+    expect(at(lintSet(copyWith(drop)).findings, 'required-lost')).toEqual([object]);
+    // the member that stays is no excuse: made optional, retyped, or with a bound loosened
+    const keep = (mutate: (s: Mut) => void, check: string): string[] => at(lintSet(copyWith(mutate), { retiring: mark }).findings, check);
+    expect(keep((s) => { const d = def(s, COMMANDS, 'command_approval_decide_request'); d.required = d.required.filter((r: string) => r !== 'idempotency_key'); }, 'required-lost')).toEqual([object]);
+    expect(keep((s) => { def(s, COMMANDS, 'command_approval_decide_request').properties.idempotency_key = { $ref: `${COMMON}#/$defs/HostId` }; }, 'ref-changed')).toEqual([member]);
+    expect(keep((s) => { def(s, COMMON, 'idempotency_key').minLength = 0; }, 'bound-loosened')).toEqual([`${COMMON}#/$defs/idempotency_key`]);
+    // a mark on a def, and on a dispatch entry
+    const defMark = `${COMMON}#/$defs/source`;
+    const dispatchMark = 'index.json#/dispatch/responses/query.workspace.tree';
+    const noSource = (s: Mut): void => { delete s.files[COMMON]!.$defs.source; };
+    const noTree = (s: Mut): void => { delete s.index.dispatch.responses['query.workspace.tree']; };
+    expect(at(lintSet(copyWith(noSource)).findings, 'def-lost')).toEqual([defMark]);
+    expect(at(lintSet(copyWith(noSource), { retiring: new Set([defMark]) }).findings, 'def-lost')).toEqual([]);
+    expect(at(lintSet(copyWith(noTree)).findings, 'dispatch-lost')).toEqual([dispatchMark]);
+    expect(at(lintSet(copyWith(noTree), { retiring: new Set([dispatchMark]) }).findings, 'dispatch-lost')).toEqual([]);
+    // a mark excuses no new def and no retarget
+    expect(at(lintSet(copyWith((s) => { s.files[COMMON]!.$defs.zz_new = { type: 'boolean' }; }), { retiring: new Set([defMark, dispatchMark]) }).findings, 'def-unlisted')).toEqual([`${COMMON}#/$defs/zz_new`]);
+    expect(at(lintSet(copyWith((s) => { s.index.dispatch.responses['query.workspace.tree'] = s.index.dispatch.responses['query.targets.list']; }), { retiring: new Set([dispatchMark]) }).findings, 'dispatch-retarget')).toEqual([dispatchMark]);
+    // a mark names a position of the baseline (a def, a member, a dispatch entry, a path, a digest key or path); any other is a finding
+    const head = `${QUERIES}#/$defs/approval_head_v1`;
+    const known = [defMark, member, dispatchMark, `${head}/x-oc-must-display/request_id`, `${head}/x-oc-digest-covers/digest`, `${head}/x-oc-digest-covers/digest/revision`];
+    expect(lintSet(REAL, { retiring: new Set(known) }).findings).toEqual([]);
+    const unknown = [`${COMMON}#/$defs/zz_none`, `${object}/properties/zz_none`, 'index.json#/dispatch/requests/zz.none', `${head}/x-oc-must-display/zz_none`, `${head}/x-oc-digest-covers/digest/zz_none`, `${head}/x-oc-digest-covers/zz_none`];
+    const refused = lintSet(REAL, { retiring: new Set([...known, ...unknown]) }).findings.filter((f) => f.rule === 'exception' && f.check === 'retiring-unknown');
+    expect(sorted(refused.map((f) => f.where))).toEqual(sorted(unknown));
+    // a baseline whose view holds no digest object, and whose dispatch holds a section that is no table, offers no mark there
+    const odd = baseCopy();
+    def(odd, QUERIES, 'approval_head_v1')['x-oc-digest-covers'] = 5;
+    odd.index.dispatch.zz = 5;
+    const oddRefused = lintSet(REAL, { baseline: asBaseline(odd), retiring: new Set([`${head}/x-oc-digest-covers/digest`, 'index.json#/dispatch/zz/a']) }).findings.filter((f) => f.rule === 'exception');
+    expect(oddRefused.map((f) => f.where)).toEqual([`${head}/x-oc-digest-covers/digest`, 'index.json#/dispatch/zz/a']);
   }, 60_000);
 });
 
