@@ -109,6 +109,9 @@ PACKAGES = {
         'test_oc_workflow_supervision_policy.py',
         'test_oc_workflow_supervision_throttler.py',
         'test_oc_workflow_supervision_runtime.py',
+        'test_oc_workflow_statechart_v2.py',
+        'test_oc_workflow_diagram.py',
+        'test_oc_workflow_queue.py',
     ),
     'oc_orchestrator': (
         'test_orchestrator_module_edges.py',

@@ -311,17 +311,30 @@ _TYPED_KINDS = frozenset({TYPED_KIND_RUN_LEASE, TYPED_KIND_RESUME_BATCH})
 _BODY_DIGEST_DOMAIN = b"oc-ctrl-body-v1:"
 _SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
 _SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
+_SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
 _SUPERVISION_PARAMS_SCHEMA = "supervision_run_parameters@1"
 _VALID_ROUTE_KINDS = frozenset({"synthetic", "live"})
 _VALID_OWNER_ROLES = frozenset({"operator", "orchestrator"})
 _VALID_AUTONOMY = frozenset({"observe_only", "nudge_bounded", "orchestrator_signal"})
 _VALID_TARGET_SELECTORS = frozenset({"launched_targets", "bound_targets"})
 _VALID_EXCERPT_DISCLOSURE_MODES = frozenset({"none", "error_excerpt"})
+_VALID_TASK_INPUTS_PROVENANCE = frozenset({"operator_input", "worker_derived"})
+_RESERVED_WORKER_TARGETS = frozenset({"local", "peer"})
+_WORKER_TARGET = re.compile(r"[a-z\d](?:[a-z\d-]{0,30}[a-z\d])?", re.ASCII)
+_BOUND_LOCAL_TARGET = re.compile(r"[a-z\d](?:[a-z\d-]{0,22}[a-z\d])?", re.ASCII)
+_BOUND_REMOTE_TARGET = re.compile(
+    r"([a-z\d](?:[a-z\d-]{0,30}[a-z\d])?) / ([a-z\d](?:[a-z\d-]{0,22}[a-z\d])?)",
+    re.ASCII,
+)
+_WAVE2_STATECHART_OBSERVE_ONLY_EFFECTS = frozenset({
+    "read_metrics", "update_health_projection", "post_advisory_inbox",
+})
 _WAVE1_ALLOWED_EFFECTS = frozenset({
     "read_metrics", "update_health_projection", "post_advisory_inbox",
     "run_safe_verify", "spawn_lane", "acquire_lane_lease", "post_human_gate",
     "terminal_complete", "terminal_reject", "terminal_fail", "terminal_cancel",
 })
+_WAVE2_STATECHART_ALLOWED_EFFECTS = _WAVE1_ALLOWED_EFFECTS | frozenset({"spawn_scout_lane"})
 _SUPERVISION_OFFLINE_EFFECTS = frozenset({
     "read_metrics", "update_health_projection", "post_advisory_inbox",
     "call_local_decisions_offline", "call_local_synthetic_verifier",
@@ -367,6 +380,28 @@ _DISPLAY_DISCLOSURE_RE = re.compile(
     r"excerpt_disclosure: mode=(none|error_excerpt) routes=\[[^\]\n]*\] sources=\[[^\]\n]*\] uses=\[[^\]\n]*\] max_bytes=\d+",
     re.ASCII,
 )
+_STATECHART_CAPS_RE = re.compile(
+    r"caps: max_turns=(\d+) max_review_rounds=(\d+) max_spawns=(\d+) "
+    r"parallel_max_branches=(\d+) max_subagent_spawns=(\d+)",
+    re.ASCII,
+)
+_STATECHART_SCOPE_RE = re.compile(
+    r"scope: selector=(launched_targets|bound_targets) allow_remote_workers=(true|false) "
+    r"bound_count=(\d+) lease_ttl_s=(\d+)",
+    re.ASCII,
+)
+_STATECHART_SPEND_RE = re.compile(
+    r"spend: worst_case_microusd=(\d+) max_decisions_microusd=(\d+) max_blind_check_microusd=(\d+)",
+    re.ASCII,
+)
+_STATECHART_POOLS_RE = re.compile(
+    r"route_pools: policy=host_auto_fallback slots=\[[^\]\n]*\]",
+    re.ASCII,
+)
+_STATECHART_BINDINGS_RE = re.compile(
+    r"worker_derived_prompt_bindings: \[[^\]\n]*\]",
+    re.ASCII,
+)
 _RUN_LEASE_KEYS = frozenset({
     "semantics_version", "is_resume_batch", "resume_from_run_id",
     "requested_by", "owner_role", "inputs", "run_id", "workflow_id",
@@ -374,6 +409,10 @@ _RUN_LEASE_KEYS = frozenset({
     "target_scope", "allowed_orchestrator_signals", "reachable_effects",
     "lane_caps", "nudge_caps", "decisions_caps", "blind_check_caps",
     "expires_at_ms",
+})
+_WAVE2_STATECHART_RUN_LEASE_KEYS = _RUN_LEASE_KEYS | frozenset({
+    "route_pools_digest", "stage_contracts_digest", "worker_target",
+    "task_inputs_provenance", "display_summary", "display_summary_sha256",
 })
 _SUPERVISION_RUN_LEASE_KEYS = frozenset({
     "semantics_version", "is_resume_batch", "resume_from_run_id",
@@ -528,7 +567,7 @@ def _has_forbidden_display_char(text: str) -> bool:
     return False
 
 
-def _validate_supervision_display_summary(body: dict[str, Any]) -> None:
+def _extract_verified_display_summary(body: dict[str, Any]) -> str:
     summary = body["display_summary"]
     digest = body["display_summary_sha256"]
     if (
@@ -542,6 +581,27 @@ def _validate_supervision_display_summary(body: dict[str, Any]) -> None:
     actual_digest = sha256(summary.encode("utf-8")).hexdigest()
     if not hmac.compare_digest(actual_digest, digest):
         raise InvalidRequest()
+    return summary
+
+
+def _parse_remaining_limits_dict(raw_json: str) -> dict[str, Any]:
+    try:
+        encoded = raw_json.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvalidRequest() from exc
+    if len(encoded) > _MAX_REMAINING_LIMITS_BYTES:
+        raise InvalidRequest()
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise InvalidRequest() from exc
+    if type(parsed) is not dict:
+        raise InvalidRequest()
+    return parsed
+
+
+def _validate_supervision_display_summary(body: dict[str, Any]) -> None:
+    summary = _extract_verified_display_summary(body)
     auto_resume = body["supervision_params"]["auto_resume_metered_observe_only"]
     lines = summary.split("\n")
     expected_line_count = 9 if auto_resume else 8
@@ -713,17 +773,8 @@ def _validate_supervision_run_lease_body(body: dict[str, Any]) -> str:
 
 
 def _validate_supervision_remaining_limits(raw_json: str) -> None:
-    try:
-        encoded = raw_json.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise InvalidRequest() from exc
-    if len(encoded) > _MAX_REMAINING_LIMITS_BYTES:
-        raise InvalidRequest()
-    try:
-        parsed = json.loads(raw_json)
-    except ValueError as exc:
-        raise InvalidRequest() from exc
-    if type(parsed) is not dict or type(parsed.get("remaining")) is not dict:
+    parsed = _parse_remaining_limits_dict(raw_json)
+    if type(parsed.get("remaining")) is not dict:
         raise InvalidRequest()
     rem = parsed["remaining"]
     for key in _SUPERVISION_RESUME_ZERO_KEYS:
@@ -773,9 +824,143 @@ def _validate_caps_dicts(body: dict[str, Any]) -> None:
             raise InvalidRequest()
 
 
+def _parse_statechart_bound_target_worker(target: str) -> str:
+    if _BOUND_LOCAL_TARGET.fullmatch(target) is not None:
+        return "workstation"
+    remote_match = _BOUND_REMOTE_TARGET.fullmatch(target)
+    if remote_match is not None and remote_match.group(1) not in _RESERVED_WORKER_TARGETS:
+        return remote_match.group(1)
+    raise InvalidRequest()
+
+
+def _validate_statechart_target_scope(scope: Any, *, worker_target: str | None = None) -> None:
+    _validate_target_scope(scope)
+    bound = scope["bound_targets"]
+    if len(bound) > _MAX_BOUND_TARGETS or bound != sorted(set(bound)):
+        raise InvalidRequest()
+    if (scope["target_selector"] == "launched_targets") == bool(bound):
+        raise InvalidRequest()
+    for target in bound:
+        resolved = _parse_statechart_bound_target_worker(target)
+        if not scope["allow_remote_workers"] and resolved != "workstation":
+            raise InvalidRequest()
+        if worker_target is not None and resolved != worker_target:
+            raise InvalidRequest()
+
+
+def _validate_worker_target(worker_target: Any, scope: Any) -> None:
+    if (
+        not _matches(worker_target, _WORKER_TARGET, 32)
+        or worker_target in _RESERVED_WORKER_TARGETS
+    ):
+        raise InvalidRequest()
+    _validate_statechart_target_scope(scope, worker_target=worker_target)
+    if not scope["allow_remote_workers"] and worker_target != "workstation":
+        raise InvalidRequest()
+
+
+def _validate_statechart_display_summary(body: dict[str, Any]) -> None:
+    summary = _extract_verified_display_summary(body)
+    lines = summary.split("\n")
+    if len(lines) != 8:
+        raise InvalidRequest()
+    expected_header = (
+        f"workflow={body['workflow_id']} mode=statechart autonomy={body['autonomy']} "
+        f"route_kind={body['route_kind']} worker={body['worker_target']} "
+        f"task_inputs={body['task_inputs_provenance']}"
+    )
+    expected_digests = (
+        f"digests: route_pools={body['route_pools_digest']} "
+        f"stage_contracts={body['stage_contracts_digest']}"
+    )
+    if lines[0] != expected_header or lines[1] != expected_digests:
+        raise InvalidRequest()
+    _validate_statechart_display_lines(lines, body)
+
+
+def _validate_statechart_display_lines(lines: list[str], body: dict[str, Any]) -> None:
+    caps_match = _STATECHART_CAPS_RE.fullmatch(lines[2])
+    scope_match = _STATECHART_SCOPE_RE.fullmatch(lines[3])
+    spend_match = _STATECHART_SPEND_RE.fullmatch(lines[4])
+    lane_caps = body["lane_caps"]
+    scope = body["target_scope"]
+    if (
+        caps_match is None
+        or int(caps_match.group(1)) != lane_caps["max_turns"]
+        or int(caps_match.group(2)) != lane_caps["max_review_rounds"]
+        or int(caps_match.group(3)) != lane_caps["max_spawns"]
+        or int(caps_match.group(4)) > 4
+        or int(caps_match.group(5)) > lane_caps["max_spawns"]
+        or scope_match is None
+        or scope_match.group(1) != scope["target_selector"]
+        or scope_match.group(2) != ("true" if scope["allow_remote_workers"] else "false")
+        or int(scope_match.group(3)) != len(scope["bound_targets"])
+        or int(scope_match.group(4)) < 1
+    ):
+        raise InvalidRequest()
+    if (
+        spend_match is None
+        or int(spend_match.group(2)) != body["decisions_caps"]["max_spend_microusd"]
+        or int(spend_match.group(3)) != body["blind_check_caps"]["max_spend_microusd"]
+        or _STATECHART_POOLS_RE.fullmatch(lines[5]) is None
+        or _STATECHART_BINDINGS_RE.fullmatch(lines[6]) is None
+        or not lines[7].startswith("authored_description_json=")
+    ):
+        raise InvalidRequest()
+    try:
+        desc_val = json.loads(lines[7][len("authored_description_json="):])
+    except ValueError as exc:
+        raise InvalidRequest() from exc
+    if type(desc_val) is not str:
+        raise InvalidRequest()
+
+
+def _validate_wave2_statechart_run_lease_body(body: dict[str, Any]) -> str:
+    if set(body.keys()) != _WAVE2_STATECHART_RUN_LEASE_KEYS:
+        raise InvalidRequest()
+    if (
+        body["is_resume_batch"] is not False
+        or body["resume_from_run_id"] is not None
+        or not _matches(body["requested_by"], _ID, 64)
+        or not _valid_enum(body["owner_role"], _VALID_OWNER_ROLES)
+        or not _matches(body["run_id"], _OPAQUE_ID, 128)
+        or not _matches(body["workflow_id"], _WORKFLOW_ID, 72)
+        or not _matches(body["spec_digest"], _DIGEST, 64)
+        or not _matches(body["workflow_plan_digest"], _DIGEST, 64)
+        or not _matches(body["route_pools_digest"], _DIGEST, 64)
+        or not _matches(body["stage_contracts_digest"], _DIGEST, 64)
+        or not _valid_enum(body["route_kind"], _VALID_ROUTE_KINDS)
+        or not _valid_enum(body["autonomy"], _VALID_AUTONOMY)
+        or not _valid_enum(body["task_inputs_provenance"], _VALID_TASK_INPUTS_PROVENANCE)
+        or not _valid_pos_int(body["expires_at_ms"])
+    ):
+        raise InvalidRequest()
+    _validate_run_inputs(body["inputs"])
+    _validate_worker_target(body["worker_target"], body["target_scope"])
+    if not _valid_sorted_str_list(body["allowed_orchestrator_signals"]):
+        raise InvalidRequest()
+    if not _valid_sorted_str_list(body["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS):
+        raise InvalidRequest()
+    effects = set(body["reachable_effects"])
+    if not effects <= _WAVE2_STATECHART_ALLOWED_EFFECTS:
+        raise InvalidRequest()
+    if body["autonomy"] == "observe_only" and not effects <= _WAVE2_STATECHART_OBSERVE_ONLY_EFFECTS:
+        raise InvalidRequest()
+    _validate_caps_dicts(body)
+    _validate_statechart_display_summary(body)
+    return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
+
+
+def _validate_wave2_statechart_remaining_limits(raw_json: str) -> None:
+    _parse_remaining_limits_dict(raw_json)
+
+
 def _validate_run_lease_body(body: dict[str, Any]) -> str:
-    if body.get("semantics_version") == _SEMANTICS_VERSION_WAVE2_SUPERVISION:
+    sem = body.get("semantics_version")
+    if sem == _SEMANTICS_VERSION_WAVE2_SUPERVISION:
         return _validate_supervision_run_lease_body(body)
+    if sem == _SEMANTICS_VERSION_WAVE2_STATECHART:
+        return _validate_wave2_statechart_run_lease_body(body)
     if set(body.keys()) != _RUN_LEASE_KEYS:
         raise InvalidRequest()
     if (
@@ -809,12 +994,42 @@ def _validate_run_lease_body(body: dict[str, Any]) -> str:
     return f"{TYPED_KIND_RUN_LEASE}:{body['run_id']}"
 
 
+def _validate_wave2_resume_entry(entry: dict[str, Any]) -> None:
+    sem = entry["semantics_version"]
+    if sem == _SEMANTICS_VERSION_WAVE2_STATECHART:
+        _validate_statechart_target_scope(entry["target_scope"])
+        effects = set(entry["reachable_effects"])
+        if not effects <= _WAVE2_STATECHART_ALLOWED_EFFECTS:
+            raise InvalidRequest()
+        if (
+            entry["autonomy"] == "observe_only"
+            and not effects <= _WAVE2_STATECHART_OBSERVE_ONLY_EFFECTS
+        ):
+            raise InvalidRequest()
+        _validate_wave2_statechart_remaining_limits(entry["remaining_limits_json"])
+        return
+    if (
+        sem != _SEMANTICS_VERSION_WAVE2_SUPERVISION
+        or entry["autonomy"] != "observe_only"
+        or entry["allowed_orchestrator_signals"] != []
+    ):
+        raise InvalidRequest()
+    _validate_supervision_target_scope(entry["target_scope"])
+    effects = set(entry["reachable_effects"])
+    if entry["route_kind"] == "synthetic":
+        if not effects <= _SUPERVISION_OFFLINE_EFFECTS:
+            raise InvalidRequest()
+    elif not (effects <= _SUPERVISION_ALLOWED_EFFECTS and (effects & _SUPERVISION_METERED_EFFECTS)):
+        raise InvalidRequest()
+    _validate_supervision_remaining_limits(entry["remaining_limits_json"])
+
+
 def _validate_resume_entry(entry: Any) -> None:
     if type(entry) is not dict:
         raise InvalidRequest()
     keys = set(entry.keys())
-    is_supervision = keys == _SUPERVISION_RESUME_ENTRY_KEYS
-    if not is_supervision and keys != _RESUME_ENTRY_KEYS:
+    is_wave2 = keys == _SUPERVISION_RESUME_ENTRY_KEYS
+    if not is_wave2 and keys != _RESUME_ENTRY_KEYS:
         raise InvalidRequest()
     if (
         not _matches(entry["run_id"], _OPAQUE_ID, 128)
@@ -835,25 +1050,12 @@ def _validate_resume_entry(entry: Any) -> None:
         or not _valid_sorted_str_list(entry["reachable_effects"], max_len=_MAX_REACHABLE_EFFECTS)
     ):
         raise InvalidRequest()
-    if not is_supervision:
+    if not is_wave2:
         _validate_target_scope(entry["target_scope"])
         if not set(entry["reachable_effects"]) <= _WAVE1_ALLOWED_EFFECTS:
             raise InvalidRequest()
         return
-    if (
-        entry["semantics_version"] != _SEMANTICS_VERSION_WAVE2_SUPERVISION
-        or entry["autonomy"] != "observe_only"
-        or entry["allowed_orchestrator_signals"] != []
-    ):
-        raise InvalidRequest()
-    _validate_supervision_target_scope(entry["target_scope"])
-    effects = set(entry["reachable_effects"])
-    if entry["route_kind"] == "synthetic":
-        if not effects <= _SUPERVISION_OFFLINE_EFFECTS:
-            raise InvalidRequest()
-    elif not (effects <= _SUPERVISION_ALLOWED_EFFECTS and (effects & _SUPERVISION_METERED_EFFECTS)):
-        raise InvalidRequest()
-    _validate_supervision_remaining_limits(entry["remaining_limits_json"])
+    _validate_wave2_resume_entry(entry)
 
 
 def _validate_excluded_run(item: Any) -> None:

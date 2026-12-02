@@ -610,14 +610,12 @@ for the crew pipeline.
 Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)
 (`semantics_version = "wave2-statechart-v1"`):
 
-- [x] **Coupled model/reasoning route pools — Decided by the operator on 2026-12-01 (Option 1):**
-      workflows may configure pinned coupled `(route_id, reasoning_effort, max_reasoning_effort)`
-      pools per non-deterministic stage and per host-brokered subagent preset so
-      cost/quota-equivalent pairs (e.g., `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`)
-      are selected quota-aware by the host (`host_auto_fallback`) with mandatory `QuotaLedger`
+- [x] **Coupled model/reasoning route pools:** workflows may configure pinned coupled
+      `(route_id, reasoning_effort, max_reasoning_effort)` pools per non-deterministic stage
+      selected quota-aware by the host (`host_auto_fallback`) with mandatory `QuotaLedger`
       reservation/settlement. Worker-direct subagent route selection remains forbidden in Wave 2C.
 - [ ] (decision needed) **Who selects from a pinned stage/subagent route pool at runtime:**
-  - **Option A (Settled baseline in Wave 2C — Recommended for initial rollout):** Host-only
+  - **Option A (Default until decided — Recommended for initial rollout):** Host-only
     quota-aware selection (`host_auto_fallback`). The host walks the operator-approved coupled
     pool in order, skipping routes whose `QuotaLedger` lacks headroom and reserving quota
     atomically before launch.
@@ -633,43 +631,44 @@ Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROU
     - *Pros:* Lets `-o` adapt cost/speed/reasoning depth per task within operator-approved
       cost-equivalent bands.
     - *Cons:* Widens `-o`'s runtime choice surface (can always pick the most expensive entry in
-      the approved pool if compromised or prompt-injected); requires additional Gate 1 review
-      when enabled.
-    - *Effort:* ~0.5 days follow-up once decided.
-- [ ] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/schema.py`,
-      `plan.py`, `engine.py`):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
-      `ref_id`), origin-and-chooser provenance tags (`host_verified`, `operator_input`,
-      `authored_inert`, `worker_derived`), loop/retry epoch invalidation, 4-column default-deny
-      recipient matrix (forbidding `worker_derived` in `verify` profiles, `[templates]`, gate
-      pins, and transition guards), `stage_contracts_digest`, and
-      `workflow_stage_contract_changed` / `workflow_route_pool_changed` security delta triggers.
-- [ ] **Host-generated workflow tables & allowlisted Mermaid diagram (`oc_workflow/diagram.py`):**
+      the approved pool if compromised or prompt-injected); requires a Gate 1 return when enabled.
+    - *Effort:* ~1–1.5 days including Gate 1 return once decided.
+- [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py`):**
+      closed value types (`str`, `int`, `bool`, `enum`, `sha256`, `git_oid`, `ref_id`),
+      origin-and-chooser provenance tags (`host_verified`, `operator_input`, `authored_inert`,
+      `worker_derived`), loop/retry epoch invalidation (`workflow_stage_outputs`), 4-column
+      default-deny recipient matrix (forbidding `worker_derived` in `verify` profiles,
+      `[templates]`, gate pins, and transition guards), `stage_contracts_digest`, and
+      `workflow_stage_contract_changed` / `workflow_route_pool_changed` security delta triggers
+      (branch `prd-n-wave2c`).
+- [x] **Host-generated workflow tables & allowlisted Mermaid diagram (`oc_workflow/diagram.py`):**
       pure `render_workflow_view(plan)` from compiled TOML plan with strict printable-ASCII label
       allowlist, closed 3-production line grammar, `[authored_inert]` trailing labels, zero `%%`
-      or HTML, and fail-closed size ceiling.
-- [ ] **Read-only `scout_lane`, isolated-worktree `parallel_lanes` with deterministic merge,
+      or HTML, and fail-closed size ceiling (branch `prd-n-wave2c`).
+- [x] **Read-only `scout_lane`, isolated-worktree `parallel_lanes` with deterministic merge,
       coupled stage/subagent route pools & `builtin/prd-delivery-pipeline-v2`
-      (`oc_workflow/schema.py`, `plan.py`, `engine.py`, `builtin_pipeline.py`):** `scout_lane`
-      (`:ro` mount, no push credentials, `network_egress = "none"`), `parallel_lanes` (`2..4`
-      isolated worktrees, deterministic fail-closed merge producing `host_verified`
+      (`oc_workflow/statechart_v2.py`, `builtin_pipeline.py`):** `scout_lane` (`:ro` mount, no
+      push credentials, `network_egress = "none"`), `parallel_lanes` (`2..4` isolated worktrees,
+      host-initialized deterministic fail-closed merge producing `host_verified`
       `(merged_commit_sha, merged_tree_oid)`, `all_succeeded` / `fail_fast`, run-wide cumulative
       cap enforcement), coupled `(route_id, reasoning_effort, max_reasoning_effort)` pools with
       mandatory `QuotaLedger` reservation/settlement, stage-bound slot verification, and full v2
-      delivery pipeline asset.
-- [ ] **Workflow queue, closed worker registry, per-worker concurrency limits & fail-closed
+      delivery pipeline asset (branch `prd-n-wave2c`).
+- [x] **Workflow queue, closed worker registry, per-worker concurrency limits & fail-closed
       blocker annotations (`oc_workflow/store.py`, `queue.py`):** additive STRICT tables
       (`workflow_worker_concurrency_limits`, `workflow_run_queue`, `workflow_worker_reservations`),
       closed operator-registered `prd_m2` RFC-1123 worker targets (with `"workstation"` safe
-      defaults), single-formula active-run/reserved-lane ceilings, terminal cleanup across
-      `completed | failed | cancelled | revoked`, orchestrator priority/share caps, and structured
-      `WorkflowBlocker` (with `created_by` / `created_by_role` and Jira/GitHub/Linear
-      `external_system`/`external_key` placeholders) enforcing `can_approve_and_start = False` and
-      `WORKFLOW_QUEUE_ENTRY_BLOCKED`.
-- [ ] **`oc_controller.py` & `ControllerWorkflowLeasePort` `wave2-statechart-v1` wiring:**
-      `_WAVE2_STATECHART_ALLOWED_EFFECTS`, closed 25-key run-lease covered body (binding
-      `route_pools_digest`, `stage_contracts_digest`, `worker_target`, `display_summary`, and
-      `display_summary_sha256`), `semantics_version`-dispatched 18-key resume entry,
-      `mint_auto_observer_lease` rejection for `"wave2-statechart-v1"`, direct display/digest/worker
-      checks on `OperatorDisplayConfirmation`, `make_engine_admit_fn`, and reconciliation, and
-      100% statement + branch coverage across all `oc_workflow/` files and all new/modified lines
-      in `oc_controller.py`.
+      defaults and separate supervision run ceiling), single-formula active-run/reserved-lane
+      ceilings, terminal cleanup across `completed | failed | cancelled | revoked`, orchestrator
+      priority/share caps, and structured `WorkflowBlocker` (with `created_by` / `created_by_role`
+      and Jira/GitHub/Linear `external_system`/`external_key` placeholders) enforcing
+      `can_approve_and_start = False` and `WORKFLOW_QUEUE_ENTRY_BLOCKED` (branch `prd-n-wave2c`).
+- [x] **`oc_controller.py` & `ControllerWorkflowLeasePort` `wave2-statechart-v1` wiring:**
+      `_WAVE2_STATECHART_ALLOWED_EFFECTS`, closed 26-key run-lease covered body (binding
+      `route_pools_digest`, `stage_contracts_digest`, `worker_target`, `task_inputs_provenance`,
+      `display_summary`, and `display_summary_sha256`), `semantics_version`-dispatched 18-key
+      resume entry, `mint_auto_observer_lease` rejection for `"wave2-statechart-v1"`, direct
+      display/digest/worker checks on `OperatorDisplayConfirmation`,
+      `make_wave2_statechart_admit_fn`, and reconciliation, and 100% statement + branch coverage
+      across all `oc_workflow/` files and all new/modified lines in `oc_controller.py` (branch
+      `prd-n-wave2c`).
