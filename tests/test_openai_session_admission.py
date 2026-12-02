@@ -2252,20 +2252,33 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         thread.join(timeout=2)
         return acquired.is_set()
 
-    @staticmethod
-    def _interrupt_delivery_point(frame, event):
-        # Inject at frame entry and at every real instruction of source code.
-        # Skip what no signal can reach. Line and branch markers (NOP, NOT_TAKEN)
-        # never check for signals, and their exception-table coverage varies by
-        # CPython patch release. Compiler-generated handler bookkeeping has no
-        # source line (PUSH_EXC_INFO, and the COPY/POP_EXCEPT/RERAISE cleanup).
-        # It never checks for signals either, and a raise injected before it
-        # finishes leaves a stale handled exception on the thread.
+    # Compiler-generated instructions with no source line that never check for
+    # signals: closure prologue (MAKE_CELL, COPY_FREE_VARS), handler entry and
+    # exit (PUSH_EXC_INFO, COPY, POP_EXCEPT, RERAISE) and intrinsic helpers.
+    # A raise injected before handler bookkeeping finishes leaves a stale
+    # handled exception on the thread, which no real signal can do.
+    _LINELESS_BOOKKEEPING = frozenset({
+        "MAKE_CELL", "COPY_FREE_VARS", "PUSH_EXC_INFO", "COPY", "POP_EXCEPT", "RERAISE",
+        "CALL_INTRINSIC_1",
+    })
+
+    @classmethod
+    def _interrupt_delivery_point(cls, frame, event):
+        # Inject at frame entry and at every real instruction. Skip only what no
+        # signal can reach: line and branch markers (NOP, NOT_TAKEN), whose
+        # exception-table coverage varies by CPython patch release, and the
+        # named lineless bookkeeping above. Any other instruction without a
+        # source line (for example a generator's RESUME after a yield) is still
+        # a delivery point, so a future CPython that leaves a real check point
+        # without a line is swept rather than silently skipped.
         if event == "call":
             return True
-        if event != "opcode" or frame.f_lineno is None:
+        if event != "opcode":
             return False
-        return dis.opname[frame.f_code.co_code[frame.f_lasti]] not in ("NOP", "NOT_TAKEN")
+        opname = dis.opname[frame.f_code.co_code[frame.f_lasti]]
+        if frame.f_lineno is None:
+            return opname not in cls._LINELESS_BOOKKEEPING
+        return opname not in ("NOP", "NOT_TAKEN")
 
     def test_concrete_owner_single_interrupt_in_any_frame_under_the_mutex_strands_nothing(self):
         # Sweep every frame, including helper and context-manager frames, while
