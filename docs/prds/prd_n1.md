@@ -610,14 +610,32 @@ for the crew pipeline.
 Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)
 (`semantics_version = "wave2-statechart-v1"`):
 
-- [x] **Coupled model/reasoning route pools & selection boundary — Decided by the operator on
-      2026-12-01 (Option 1):** workflows may configure pinned coupled
-      `(route_id, reasoning_effort, max_reasoning_effort)` pools per non-deterministic stage and
-      per host-brokered subagent preset so cost/quota-equivalent pairs (e.g.,
-      `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`) are selected quota-aware via
-      `host_auto_fallback` (default) or `orchestrator_pick_from_pool` (strictly host-clamped to
-      the approved pool, effort cap, and mandatory `QuotaLedger` reservation). Worker-direct
-      subagent route selection remains forbidden in Wave 2C.
+- [x] **Coupled model/reasoning route pools — Decided by the operator on 2026-12-01 (Option 1):**
+      workflows may configure pinned coupled `(route_id, reasoning_effort, max_reasoning_effort)`
+      pools per non-deterministic stage and per host-brokered subagent preset so
+      cost/quota-equivalent pairs (e.g., `Luna <= max` <-> `Terra <= medium` <-> `Sol <= low`)
+      are selected quota-aware by the host (`host_auto_fallback`) with mandatory `QuotaLedger`
+      reservation/settlement. Worker-direct subagent route selection remains forbidden in Wave 2C.
+- [ ] (decision needed) **Who selects from a pinned stage/subagent route pool at runtime:**
+  - **Option A (Settled baseline in Wave 2C — Recommended for initial rollout):** Host-only
+    quota-aware selection (`host_auto_fallback`). The host walks the operator-approved coupled
+    pool in order, skipping routes whose `QuotaLedger` lacks headroom and reserving quota
+    atomically before launch.
+    - *Pros:* Smallest trust surface (`-o` cannot steer model/effort selection even within the
+      pool); deterministic, auditable failover; no extra `-o` MCP surface required in Wave 2C.
+    - *Cons:* `-o` cannot override pool order dynamically per task complexity (e.g., picking a
+      cheaper/faster entry on an easy step or a deeper entry on a hard step).
+    - *Effort:* Included in Wave 2C baseline (~0.5 days).
+  - **Option B (Deferred until operator chooses):** Allow opt-in `orchestrator_pick_from_pool`
+    on explicitly marked slots so `-o` may select any `(route_id, reasoning_effort)` inside the
+    approved pool up to `max_reasoning_effort` (still host-clamped against `ModelCatalog` and
+    mandatory `QuotaLedger` reservation, with `workflow.route_selected` event logging).
+    - *Pros:* Lets `-o` adapt cost/speed/reasoning depth per task within operator-approved
+      cost-equivalent bands.
+    - *Cons:* Widens `-o`'s runtime choice surface (can always pick the most expensive entry in
+      the approved pool if compromised or prompt-injected); requires additional Gate 1 review
+      when enabled.
+    - *Effort:* ~0.5 days follow-up once decided.
 - [ ] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/schema.py`,
       `plan.py`, `engine.py`):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
       `ref_id`), origin-and-chooser provenance tags (`host_verified`, `operator_input`,
