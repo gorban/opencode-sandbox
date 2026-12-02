@@ -689,6 +689,7 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
+    @unittest.skipUnless((ci.ROOT / '.git').exists(), 'needs the Git checkout; the coverage measurement runs on a copy of the tree without .git')
     def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
         settings = {}
         for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():

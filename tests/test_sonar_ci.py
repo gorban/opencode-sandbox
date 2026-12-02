@@ -761,6 +761,7 @@ class CoverageRuleTest(unittest.TestCase):
 
 
 class RepositoryTreeTest(unittest.TestCase):
+    @unittest.skipUnless((REPO / '.git').exists(), 'needs the Git checkout; the coverage measurement runs on a copy of the tree without .git')
     def test_this_repository_passes_the_consumers_tree_checks(self):
         # The consumer refuses a tree with an unsupported path or over its limits. Running its check
         # here makes the PR that would break it fail its own tests, not the next Sonar analysis.

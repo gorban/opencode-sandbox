@@ -137,7 +137,7 @@ class SandboxEdgeTests(unittest.TestCase):
 
     def test_a_verified_private_store_is_yielded_and_cleaned_up(self):
         store = Mock()
-        with TemporaryDirectory() as directory, \
+        with TemporaryDirectory() as directory, patch.object(sandbox, 'owner_directory'), \
                 patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
                 patch.object(sandbox, 'Store', return_value=store):
             with sandbox.private_store(Path(directory) / 'root') as yielded:
@@ -213,7 +213,10 @@ class StateEdgeTests(unittest.TestCase):
             real_stat = os.stat
 
             def other(name, **kwargs):
+                # Only the receipt itself; Path.lstat also goes through os.stat on Python 3.12.
                 info = real_stat(name, **kwargs)
+                if name != state.BASELINE_NAME:
+                    return info
                 return os.stat_result((info.st_mode, info.st_ino + 1, *tuple(info)[2:]))
 
             with patch.object(state.os, 'stat', side_effect=other), \
