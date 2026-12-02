@@ -430,16 +430,38 @@ the gap sooner, with the agent's current tools unchanged.
   any member of that instance's pod is running (an agent from before the upgrade, a sidecar
   started by hand), the launcher first stops that pod's members, by exact container ID and only
   after checking the instance's owner labels. It then applies, verifies and starts again in the
-  order above. If it cannot show that every member stopped, it **fences** the namespace instead:
-  it stops the pod's own pasta process, found through the infra container's namespace path and
-  matched by exact process ID. That process is the namespace's only path out, so this cuts every
-  route off the pod without relying on the table. It then verifies that no pasta process serves
-  that namespace. The check stays failed until the members are gone or the fence is verified.
-  Until then every launch refuses and reports which containers are still running. If neither can
-  be established, it reports that the instance may still have unfiltered egress, and names the
-  containers for the operator to stop. Tests cover a running pre-filter pod, a stale label, a
-  member that will not stop (fenced), and a fence that cannot be verified (refused and
-  reported).
+  order above. If it cannot show that every member stopped, it **fences** the namespace instead,
+  and the fence is durable:
+  - **Tied to the exact pod.** The launcher writes an owner-only fence record in its state
+    directory before acting. The record names the instance, the pod ID, the infra container ID,
+    the namespace path, the exact IDs of the members that did not stop, and the pasta process it
+    stops.
+  - **Stopping pasta safely.** The launcher checks the pod's owner labels before it resolves the
+    infra container's namespace. It pins the candidate process with a process file descriptor and
+    re-checks, through that descriptor, that it is the same user's `pasta` executable bound to that
+    namespace with the expected start time. Matching command-line text is never enough. It signals
+    only through the descriptor. If the namespace is held by anything other than pasta, the fence
+    is unverified.
+  - **The fence works without the table.** pasta is the namespace's only path out. Stopping it
+    cuts every route off the pod, and nothing re-creates it while the namespace lives, because a
+    member restarted by hand rejoins the same namespace with no uplink.
+  - **Re-checked on every launch and attach** for that instance while the record exists. While
+    any recorded member still runs, every launch and attach is refused and the remaining
+    containers are named. A verified fence clears only the egress hazard, never this refusal. A
+    pasta process serving that namespace again, or a changed namespace while recorded members run,
+    makes the fence unverified.
+  - **Recovery** happens only after every recorded member is gone. The launcher then recreates the
+    pod, applies and verifies the new policy in the order above, and only after that deletes the
+    record and allows launches. A reboot ends the old members, so the next launch recovers the
+    same way.
+  - **Unverified containment.** If the fence cannot be established or later stops verifying, the
+    refusal stays, and every launch warns that the instance may still have unfiltered egress and
+    names the containers for the operator to stop.
+
+  Tests cover a running pre-filter pod, a stale label, a member that will not stop (fenced, then
+  recovered after it exits), a relaunch and an attach while fenced (both refused), a recycled
+  process ID and a non-pasta holder (both unverified), and a fence that cannot be verified
+  (refused with the warning).
 - **Outbound policy, by destination, for every IP protocol** (not only TCP, UDP and ICMP):
   - accept loopback and replies to inbound connections;
   - accept Podman's DNS forward address, on TCP and UDP port 53 only;
@@ -1025,7 +1047,7 @@ and a rough time, including cons of the recommended one.
       hand-off; the configuration-label bump that recreates older pods; the stop-or-refuse path
       for running members when the check fails; the complete host-address snapshot with refusal
       on a partial or unreadable one; per-mode evidence that nested traffic crosses the filter;
-      the pasta fence for a member that will not stop; its Gate 1 also spells out how a
+      the durable pasta fence, its record and its recovery; its Gate 1 also spells out how a
       stale-label recreation interacts with stopping members, whether a shell attach stops
       members or only refuses, and the sidecar setting that refuses unproven nested modes;
       the same for the OpenAI
