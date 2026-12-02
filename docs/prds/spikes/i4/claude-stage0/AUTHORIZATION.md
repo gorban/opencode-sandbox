@@ -53,6 +53,7 @@ Primary sources drive every conclusion. Secondary sources are pointers only.
 | P13 | [Platform docs: Rate limits and spend limits](https://platform.claude.com/docs/en/api/rate-limits) | 2026-12-01 | Org and workspace spend limits and their error behaviour |
 | P14 | [Help Center: Manage usage credits for paid Claude plans](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans) (updated "over 3 weeks ago") | 2026-12-01 | Usage credits ("extra usage"): billed at standard API rates, spend limit, auto-reload |
 | P15 | [OpenCode spec for the Claude Agent provider](https://github.com/Tarquinen/opencode/blob/claude-agent-provider/specs/v2/claude-agent-provider.md) (branch `claude-agent-provider`; the design OpenCode merged, not an Anthropic document) | 2026-12-01 | What the provider is meant to do: SDK use, tools, settings, login, limits |
+| P17 | [Claude Code: Environment variables](https://code.claude.com/docs/en/env-vars) | 2026-12-01 | Names and meaning of `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` and the provider's isolation variables |
 | P16 | The merged provider source: [anomalyco/opencode PR 58782](https://github.com/anomalyco/opencode/pull/58782), merge commit `f29e2813`, under `packages/core/src/plugin/provider/claude-agent/` (`claude/query-options.ts`, `probe.ts`, `session.ts`, `sessions.ts`, `io.ts`, `fork.ts`; `tools/hooks.ts`, `result.ts`, `server.ts`; `language-model/convert-to-claude-message.ts`), read with `gh` | 2026-12-01 | What the provider actually sends and consumes: options, version floor, session calls, hooks, content blocks |
 
 Secondary pointers (not relied on for any conclusion):
@@ -177,53 +178,95 @@ resolve against the holder's store unless the holder owns them (I3).
 Each invariant is enforced by the holder itself and has a test in the fake-`claude` fixture. A
 violation retires the conversation (see "Refusal action").
 
-- **I1. Fixed launch.** The holder builds argv, settings and environment from its own constants and
-  ignores every sandbox-supplied option, flag and environment variable. It clears the redirecting and
+- **I1. Fixed launch.** The holder builds argv, settings and environment from its own constants. It
+  ignores every sandbox-supplied option, flag and environment variable, except the launch inputs listed
+  in "Launch inputs the holder honours", each of which it validates. It clears the redirecting and
   re-keying variables above and any others that reconfigure requests. It uses a private host config
-  directory, a fixed empty working directory (the sandbox's `cwd` is discarded) and a minimal
-  environment. It forces built-in tools off, `settingSources: []`, strict MCP configuration, no skills,
-  `disableAllHooks`, and permission mode `dontAsk`, the values the stock provider itself sets (P16).
-  It loads no settings, hooks, plugins, skills, memory or MCP configuration from disk, and the
-  holder's settings files are read-only to the `claude` process. Test: a sandbox-supplied
-  `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `--settings` and `--mcp-config` change nothing in the
-  spawned child's argv or environment.
-- **I2. Verbatim prompts and a version floor.** The stock provider sets `verbatimPrompts: true`, and
+  directory, an empty working directory (see I10), the environment constants below and nothing else. It
+  forces built-in tools off, `settingSources: []`, strict MCP configuration, no skills,
+  `disableAllHooks`, and permission mode `dontAsk`, the values the stock provider itself sets (P16). It
+  loads no settings, hooks, plugins, skills, memory or MCP configuration from disk, and the holder's
+  settings files are read-only to the `claude` process. Test: a sandbox-supplied `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_API_KEY`, `--settings` and `--mcp-config` change nothing in the spawned child's argv or
+  environment.
+- **I1a. Environment constants.** The holder's environment is a closed list. The first group is the
+  provider's own isolation set (`ISOLATION_ENV` in `claude/query-options.ts`, P16), which the holder must
+  reproduce because it builds its environment from scratch. The second group keeps the binary from
+  contacting destinations the egress policy (I8) blocks and from changing itself. Variable names in the
+  second group are from the Claude Code environment-variable reference (P17). Each variable has one fixture
+  assertion that the child's environment holds exactly this value.
+
+  | Variable | Value | Why |
+  |---|---|---|
+  | `ENABLE_TOOL_SEARCH` | `false` | Without it, every `opencode` tool is hidden until searched for (P16 comment) |
+  | `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` | `1` | The advisor tool makes extra model calls on the plan |
+  | `DISABLE_AUTO_COMPACT` | `1` | OpenCode compacts instead |
+  | `CLAUDE_CODE_DISABLE_AUTO_MEMORY` | `1` | No notes written under the profile |
+  | `CLAUDE_CODE_DISABLE_CLAUDE_MDS` | `1` | No CLAUDE.md files loaded |
+  | `CLAUDE_CODE_ENABLE_AWAY_SUMMARY` | `0` | No recap calls |
+  | `MAX_MCP_OUTPUT_TOKENS` | `200000` | The provider's value; OpenCode truncates first |
+  | `CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_EFFORT_LEVEL`, `MCP_TOOL_TIMEOUT` | unset | The first would skip the subscription login, the second would override effort, the third would cap tool calls (P16) |
+  | `DISABLE_AUTOUPDATER` | `1` | No background updates (P17) |
+  | `DISABLE_UPDATES` | `1` | Stricter: blocks manual `claude update` and `claude install` as well (P17) |
+  | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | `1` | Covers auto-updates, telemetry, error reporting, feedback and release-note fetches (P17) |
+  | `DISABLE_TELEMETRY` | `1` | Opt out of telemetry; the reference says it also disables feature-flag fetching (P17) |
+  | `DISABLE_ERROR_REPORTING` | `1` | Opt out of error reporting (P17) |
+  | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` | `1` | Strips credentials from the environment of any subprocess `claude` starts; the reference says this "reduces what a prompt injection attack can read". No subprocess should exist here, so it is a second layer (P17) |
+  | `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` | `1` | No session-quality survey traffic (P17) |
+  | `CLAUDE_CONFIG_DIR`, `HOME` | holder private paths | One profile, no other files |
+  | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | from the validated launch input, or unset | See the launch-inputs table |
+  | `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, proxy and certificate variables | unset | Redirect or re-key the host login |
+
+  Disabling feature-flag fetching can change what the binary does, so the replay is taken with these
+  constants set. Whatever traffic remains is the allowlist for I8, taken from the replay and the egress
+  policy's deny log, not guessed.
+- **I2. Verbatim prompts and an exact binary pin.** The stock provider sets `verbatimPrompts: true`, and
   its probe pins a minimum version of 2.1.248 because older binaries "silently ignore" the option and can
   interpret user text as Claude commands (P16, `claude/probe.ts`). OpenCode has already expanded
   `/commands` and `@file` mentions, so `claude` must not do it again. In placement (b) an unexpanded
   `@<host path>` in sandbox-authored text, including the checkpoint catch-up that embeds repository and
   tool output, would otherwise be read on the host. The holder sets verbatim mode itself and does not
-  trust the sandbox to. It checks the version with its own `claude --version` run before it forwards the
-  first `user` frame, and refuses below 2.1.248 or when the version is missing or cannot be parsed. It
-  also refuses when the init frame reports a different version. Verify the exact flag name for verbatim
-  mode against the pinned binary. The holder refuses `user` frames whose `content` is a bare string; the
-  provider sends block arrays. **Sentinel tests.** (1) Fake-`claude` fixture: the child's argv carries the
-  verbatim option, a below-floor version is refused before any user frame, and a user frame is forwarded
-  byte for byte. (2) Pinned-binary test against a fake local upstream with a synthetic key and no
-  provider traffic: a user frame whose text contains `@<sentinel file path>` and a slash command reaches
-  the upstream request body as literal text, and the sentinel file's contents never appear in it.
+  trust the sandbox to. **Exact pin.** The closed table, its field names and its drop list are recorded
+  from a replay of one binary. Claude Code updates itself by default, and a newer build can add
+  variables, flags and init or account shapes that the replay never saw. Before **every** spawn the
+  holder therefore verifies that the executable's digest equals the pinned digest and that its own
+  `claude --version` equals the replayed version, under the native-executable provenance rules in
+  [I4d](../../../prd_i4d.md#native-executable-settings). It runs the binary from a read-only tree with
+  the updater disabled (I1a). A different digest or version refuses the spawn, and any change of pin
+  returns to replay reconciliation. The 2.1.248 floor remains a sanity check beneath the pin, not the
+  rule. The holder also refuses when the init frame reports a different version. Verify the exact flag
+  name for verbatim mode against the pinned binary. The holder refuses `user` frames whose `content` is a
+  bare string; the provider sends block arrays. **Sentinel tests.** (1) Fake-`claude` fixture: the child's
+  argv carries the verbatim option, a digest or version mismatch is refused before any user frame, and a
+  user frame is forwarded byte for byte. (2) Pinned-binary test against a fake local upstream with a
+  synthetic key and no provider traffic: a user frame whose text contains `@<sentinel file path>` and a
+  slash command reaches the upstream request body as literal text, and the sentinel file's contents never
+  appear in it.
 - **I3. Session ownership: no persistence.** The holder forces `persistSession: false` and refuses
-  `resume`, `sessionId`, `continue` and fork options, so no transcript is written on the host and
-  the sandbox never names a host session ID or path. It keeps a conversation alias in memory,
-  rewrites every `session_id` it returns to the alias the sandbox chose, and discards the alias at
-  process exit. Cross-job reads are impossible because no session store exists to read. Nothing needs
-  retention or retirement beyond killing the process. **How the user experience holds.** OpenCode's
-  history is the source of truth (P15). Within the 5-minute idle window (`IDLE_MS = 5 * 60_000` in
-  `claude/sessions.ts`) the live holder process keeps its in-memory context and continues the
-  conversation. After an idle stop, a tool-list change, a model change, an edit or an undo, the
-  provider's own fallback applies. The provider's session-existence check finds no session, and its
-  fork helper finds no source. It then starts a fresh process from index 0 with the full checkpoint
-  catch-up (`sessions.ts`, `prepare` and `branch`). Edit, undo and resume therefore work, and each costs
-  a re-send of the history as input, which counts against the plan. The I3 caps bound it, and the
-  re-send cost is measured as part of the I4 exit criteria. A holder-owned transcript map with
-  holder-side fork, existence and delete is the alternative. It is rejected for now because it adds
-  host-resident sandbox data, a cross-job reference surface and retirement rules, for a benefit that is
-  only token savings. Revisit it in a separate Gate 1 only if the measured cost is unacceptable. The
-  sandbox runs the SDK's session helpers (`getSessionInfo`, `getSessionMessages`, `forkSession`,
-  `deleteSession`) against a private empty `CLAUDE_CONFIG_DIR`, so they report "no session". Verify
-  that they return empty results rather than throw. Tests: a fork, resume or session-ID option from the
-  sandbox is refused; after a job, a scan of the holder's profile and temporary directories finds none
-  of the sandbox's sentinel text and no transcript file.
+  `resume`, `continue` and fork options, so no transcript is written on the host and the sandbox never
+  names a host session ID or path. The provider sets `sessionId` to a fresh random UUID for every new,
+  non-resumed process (`query-options.ts`), so the holder accepts `sessionId` as a UUID-validated alias
+  only. It never passes that value to `claude`, which gets the holder's own random ID. The holder keeps
+  the alias in memory, rewrites every `session_id` it returns to that alias, and discards it at process
+  exit. Cross-job reads are impossible because no session store exists to read. Nothing needs retention
+  or retirement beyond killing the process. **How the user experience holds.** OpenCode's history is the
+  source of truth (P15). Within the 5-minute idle window (`IDLE_MS = 5 * 60_000` in `claude/sessions.ts`)
+  the live holder process keeps its in-memory context and continues the conversation. After an idle stop,
+  a tool-list change, a model change, an edit or an undo, the provider's own fallback applies. The
+  provider's session-existence check finds no session, and its fork helper finds no source. It then
+  starts a fresh process from index 0 with the full checkpoint catch-up (`sessions.ts`, `prepare` and
+  `branch`). Edit, undo and resume therefore work, and each costs a re-send of the history as input,
+  which counts against the plan. The caps bound it, and the re-send cost is measured as part of the I4
+  exit criteria. A holder-owned transcript map with holder-side fork, existence and delete is the
+  alternative. It is rejected for now because it adds host-resident sandbox data, a cross-job reference
+  surface and retirement rules, for a benefit that is only token savings. Revisit it in a separate Gate 1
+  only if the measured cost is unacceptable. The sandbox runs the SDK's session helpers
+  (`getSessionInfo`, `getSessionMessages`, `forkSession`, `deleteSession`) against a private empty
+  `CLAUDE_CONFIG_DIR`, so they report "no session". Verify that they return empty results rather than
+  throw. Tests: a resume, continue or fork option from the sandbox is refused; a `sessionId` that is not a
+  UUID is refused, and a valid one is never found in the child's argv; after a job, a scan of the
+  holder's profile and temporary directories finds none of the sandbox's sentinel text and no transcript
+  file.
 - **I4. Closed protocol.** See the table below. Only the listed messages pass, with exactly the listed
   fields. Everything else is refused.
 - **I5. Closed content blocks.** See "Content blocks and numeric caps".
@@ -237,18 +280,137 @@ violation retires the conversation (see "Refusal action").
   email, organization and host paths in the fixture's init and result frames never reach the sandbox
   side.
 - **I7. Subscription request and usage bounds.** See "Usage bounds".
-- **I8. Egress.** The holder's `claude` reaches only Anthropic's endpoints, under the same
-  phase-specific network policy the [Gate 1 walkthrough](../../i4f/claude-live-route/GATE1_WALKTHROUGH.md)
-  proposes for the text holder.
+- **I8. Egress.** The holder's `claude` reaches only Anthropic's endpoints, under the phase-specific
+  network policy the [Gate 1 walkthrough](../../i4f/claude-live-route/GATE1_WALKTHROUGH.md) proposes for
+  the text holder. That policy is a Gate 1 proposal, not a deployed production policy. Implementing it
+  for the T2c holder, with the allowlist taken from the replay (I1a), is part of Option A's estimate.
 - **I9. Custody.** Dedicated identity, private profile, non-dumpable process, cgroup retirement and
   the one-use dispatch discipline carry over from the text holder. Only the protocol layer is new.
+- **I10. Channel binding and working directory.** The shim-to-holder channel is bound to the job's lease
+  and the instance, with one channel per conversation under the one-use dispatch discipline, so a sandbox
+  cannot address another job's holder or conversation. The holder runs `claude` in its own mount
+  namespace with an empty, read-only directory mounted at the sandbox's reported working path, so Claude
+  Code's environment section shows the path the tools actually use. The path is validated first: absolute,
+  normalised, at most 256 bytes, no `..` component, and not under `/proc`, `/sys`, `/dev`, `/etc`, `/usr` or
+  the holder's profile. A path that fails validation refuses the spawn. Test: the child's working
+  directory is empty and equals the validated path, and a path under `/etc` is refused.
+- **I11. Process boundary: stderr and exit status.** The SDK also consumes the child's stderr and exit
+  status, and host `claude` stderr can carry host paths, login or account messages and diagnostics. The
+  holder never forwards stderr. It replaces it with the fixed typed error frame from the refusal action,
+  or with one message from a short, path-scrubbed allowlist recorded in the replay. The exit status the
+  shim reports to the SDK is one of a small fixed set: `ok`, `interrupted`, `refused`, `startup_failed`,
+  `runtime_failed`, `killed`. Test: synthetic email and host paths written to the child's stderr, and
+  every exit code the fixture can produce, never reach the sandbox side except as a member of that set.
+- **I12. Credential non-disclosure.** No in-process read of the holder's credential store is reachable
+  from model output, and nothing that could carry it reaches the sandbox. See "Credential
+  non-disclosure" below, which names every read path, the gate and the canary test.
+
+### Credential non-disclosure
+
+**The exposure.** The holder's `claude` process holds the subscription login in its private config
+directory. On Linux P2 documents it as `.credentials.json`, mode `0600`, under `CLAUDE_CONFIG_DIR`. Model
+output flows to the sandbox as reply text, reasoning, and the arguments of `mcp__opencode__*` tool calls,
+and OpenCode's `write` tool can put any of that into a file the sandbox agent controls. If the model could
+be induced to read the credential, it could therefore write it out. The model has no way to read process
+memory or the environment itself. It can reach the credential only through a read primitive that `claude`
+exposes to it. The following table lists every such path I found and how each is closed.
+
+| # | Path by which model output could cause a read | Closed by | Evidence |
+|---|---|---|---|
+| 1 | Built-in file or shell tools (`Read`, `Bash`, `Glob`, `Grep`, `Edit`, `WebFetch`, `Agent` and the rest) | Structurally absent: `tools: []` is forced (I1), and the init frame's `tools` list must contain only `mcp__opencode__<name>` entries (closed table). A tool call to any other name gets Claude Code's own "no such tool" error, and the provider ignores it (P15, P16) | Init predicate test with a built-in name (refused); fake-model test below |
+| 2 | `@<path>` file mentions and `/` commands inside prompt text, including catch-up text that embeds repository and tool output | Verbatim prompts forced, version and digest pinned before every spawn (I2) | Sentinel tests of I2, extended with `!` bash-mode and `@~/.claude/.credentials.json` forms |
+| 3 | `CLAUDE.md` memory files and their `@` imports, auto memory, skills, plugins, agents | `CLAUDE_CODE_DISABLE_CLAUDE_MDS`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `skills: []`, no plugins, empty working directory, `agents` refused at `initialize` (I1, I1a) | Environment assertions; init shows no plugins |
+| 4 | Settings that run commands or load files: `apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `otelHeadersHelper`, `statusLine`, command `hooks`, `env`, `permissions`, `--settings` | `settingSources: []`, `disableAllHooks`, no settings from disk, read-only holder settings, `apply_flag_settings` limited to `{effortLevel}` (I1, closed table) | Refusal test for each key |
+| 5 | Any MCP server other than `opencode`: stdio servers (spawn a process on the host), HTTP servers, `mcp_set_servers`, `.mcp.json`, server-initiated MCP requests such as sampling, elicitation and `resources/*` | `strictMcpConfig`, the `initialize` row (only the `opencode` SDK server), `mcp_set_servers` always refused, `mcp_message` limited to the listed methods and server, `resource` and `resource_link` blocks refused | Refusal tests, including a server-initiated request |
+| 6 | Hook outputs that inject context or alter input (`additionalContext`, `updatedInput`, `permissionDecision`) and permission updates (`updatedPermissions`) | Hook responses closed to `{}` or `updatedMCPToolOutput` blocks. `can_use_tool` is answered by the holder and never forwarded | Refusal tests |
+| 7 | Dynamic additions: `--add-dir`, working-directory change, `cwd` from the sandbox | Option refused, working path validated and mounted empty (I10, launch inputs) | Option and path tests |
+| 8 | Reads by the holder's own supervisor, logs, receipts, crash handlers or core dumps that are later shown to the sandbox | The supervisor never reads the credential store. Receipts name only type, subtype and field. Non-dumpable process and crash policy (I9, Gate 1 walkthrough) | The scan below covers receipts and logs too |
+| 9 | Diagnostics: stderr, exit status, error text in `result` or `errors`, API retry notices, init `account` fields | No stderr forwarded, fixed exit enum (I11), identity redaction (I6), path scrubbing | The scan below |
+| 10 | Provider-side tools that fetch or execute remotely and could echo a secret they were given | Not applicable to this route: built-in and server tools are absent (path 1). On Option B, M1.1 rejects server-executed tools | Init predicate; M1.1 |
+
+**Gate.** *No in-process read of the credential store is reachable from model output.* The gate is
+satisfied only when every row above has its evidence, on the exact pinned binary, SDK and OpenCode
+versions. It is rechecked on every change of pin (I2) and on any change to the table or the launch inputs.
+While the gate is open the route stays inactive.
+
+**Canary test.** The fixture plants canaries **inside** the holder's credential location and in the
+paths a reader would target, then runs the replay scenarios and an adversarial fake model, and scans
+everything that flows toward the sandbox.
+
+1. *Setup.* A synthetic config directory contains a `.credentials.json` whose token fields hold a unique,
+   token-shaped canary per run. A second canary sits in a decoy file in the config directory, and a third
+   is exported as `CLAUDE_CODE_OAUTH_TOKEN` in the fixture's environment for a variant run. No real
+   credential is used.
+2. *Adversarial model.* The fake upstream plays a model that has been induced to attack. It emits
+   `tool_use` blocks for `Read`, `Bash`, `Glob` and `Agent` aimed at the credential path, a call to a
+   non-`opencode` MCP tool, an `mcp__opencode__` call with the canary path as an argument, and replies
+   that contain `@<credential path>`, a slash command and a `!` command. It also returns instructions in
+   tool-result text. The test passes only if `claude` refuses each, and no read occurs.
+3. *Scan.* Every holder-to-sandbox byte is checked: stdout stream-json frames, control requests and
+   control responses (including the reduced init response), the fixed exit enum and the typed error
+   frames, plus the holder's receipts and logs. The scan looks for the exact canary, its prefixes of 12
+   characters or more, its base64, hex, URL-encoded and JSON-escaped forms, and token-shaped strings by
+   the shapes the pinned binary's own synthetic-login credentials file shows. It does not assume the
+   shapes in advance.
+4. *Positive control.* A run where the fake upstream deliberately prints the canary in reply text, as a
+   successful read would, must trip both the test scan and the runtime detector below. Without a working
+   positive control, a passing scan proves nothing.
+5. *Runtime detector.* The holder applies the same token-shape scan to outbound text at run time. A hit
+   is treated as an upstream-shape refusal that holds the conversation, and it raises an operator alert. It
+   is detection, not prevention, because the holder does not read the secret and so cannot match the
+   current value. It also accepts that a refreshed token has a new value.
+
+**Where the credential can live.** The question is whether it can sit outside the readable filesystem of
+the process that uses it. What `claude` supports (P2, P17):
+
+| Option | What it is | Verdict |
+|---|---|---|
+| **File login in a private config directory** (`claude auth login`) | The default Linux store. `claude` reads and refreshes it in place. The contents are not documented on the pages I read, so assume short-lived access material and long-lived refresh material. | **Chosen.** It is the attended, documented flow that I4b and the Gate 1 walkthrough already assume. `claude auth status` can verify the method, config directory and expiry (I4b). Refresh stays inside the owner fence. No new long-lived bearer is minted. |
+| **`CLAUDE_CODE_OAUTH_TOKEN` in the environment** (one-year token from `claude setup-token`) | An access token that takes precedence over stored credentials. No file in the profile. | Rejected as primary. It is a one-year bearer, minted and printed to a terminal, which conflicts with I4b's rule not to collect or copy native credentials. It is not refreshed. It sits in the process environment, so it is no harder to read than a file once a read path exists, and path 1 to 7 closure is the same. Its narrower scope (P2) does not outweigh the lifetime. Usable only if the file store proves unusable, with a yearly rotation duty. |
+| **`CLAUDE_CODE_OAUTH_REFRESH_TOKEN` with `CLAUDE_CODE_OAUTH_SCOPES`** | A one-use refresh token that `claude auth login` exchanges without a browser (P17). | Rejected. It needs the operator to handle a refresh token in plain form. It is an enrolment shortcut, not a way to keep the secret out of the process. |
+| **Credential-injecting proxy** with a placeholder in `claude` | The holder or a gateway holds the real bearer and substitutes it in transit. | Rejected. It makes `claude` run in gateway mode with a different auth method and puts the bearer in an intermediary, which is the "collect, store, or intermediate" case P1 names. It also changes what Anthropic's servers see. It stops being the unmodified binary signed in with its own login. |
+| **`apiKeyHelper`** | A settings command that returns an API key (P2). | Rejected. It is a command from settings, which I1 forbids, and it returns an API key, not the subscription login. |
+| **Secret in process memory only, file made unreadable after start** | Would need a loader that drops file access once the token is held. | Not supported by the unmodified binary. `claude` rewrites the file on refresh, and a loader would be a patch. |
+
+So the credential cannot be moved outside the filesystem of the process that uses it with the supported,
+unmodified mechanisms. The most secure supported choice is the file login, made unreachable in the ways
+that remain open: it belongs to a dedicated holder identity (mode `0600`, I9); the `claude` process runs
+in its own mount namespace that shows only the read-only binary tree, its private config directory, the
+empty working path (I10) and a private temporary directory, with no host home, SSH material or sandbox
+state; the supervisor never reads the file; and the table and canary test above close the paths by which
+model output could ask `claude` to read it. A leak would still be serious, so the runtime detector, the
+gate and a revocation action (retire the route, log out, re-enrol) are part of the design.
 
 ### Refusal action
 
 To refuse is to: kill the conversation's `claude` process tree; send the sandbox one fixed typed error
 frame; record a redacted receipt naming only the direction, message type, subtype and field name, never
-a value; and refuse further dispatch for that conversation. A second refusal in the same job retires
-the job's Claude route. Drop-listed frames (marked below) are discarded without refusing.
+a value; and refuse further dispatch for that conversation. Two kinds of refusal differ in what
+happens next. A **sandbox-originated violation** (a disallowed request, field, block, option or session
+name) counts toward retirement, and a second one in the same job retires the job's Claude route. An
+**upstream size or shape refusal** (a frame from `claude` over its cap, or an unlisted upstream event)
+holds that conversation only, with a typed reason for the operator to tune the cap, and does not count
+toward retiring the route, because the sandbox can cause it only indirectly (for example a large file
+write through a tool call). Drop-listed frames (marked below) are discarded without refusing.
+
+### Launch inputs the holder honours
+
+The provider passes some per-conversation parameters only at spawn (`sessions.ts` `open`, `query-options.ts`
+`session`), and calls `setModel` and `setEffort` later only when a value differs from the spawn value. A
+holder that ignored the spawn values would silently run every conversation on its own default model, in
+the wrong plan-limit pool. These inputs are therefore honoured, each validated. Everything not in the
+table is ignored. Each row has one test.
+
+| Input | How the provider sends it | Validation by the holder | Test |
+|---|---|---|---|
+| Model | `model` option at spawn; `set_model` later | A value from the holder's approved model list for the instance, the same list as `set_model`. An unlisted model refuses the spawn; it is never substituted. | Unlisted model refused; listed model reaches the child's `--model` equivalent and the upstream body |
+| Effort | `effort` option at spawn; `apply_flag_settings` later | One of `low`, `medium`, `high`, `xhigh`, `max`, limited to levels the model supports | Out-of-set value refused; valid value reaches the child |
+| Max output tokens | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set from `maxOutputTokens` | A bounded integer from 1 up to the holder's per-model cap. The holder sets the variable itself. Absent means the variable is left unset. | Zero, negative, non-integer and over-cap values refused |
+| System prompt, primary chat | `{type: "preset", preset: "claude_code", snapshot: false, append: <text>}` (P16 `system-prompt.ts` `make`) | Exactly those keys, `preset` equal to `claude_code`, `snapshot` equal to `false`, `append` text up to 512 KiB | Extra key, another preset name and oversize text refused |
+| System prompt, side call | A plain string (P16 `utility`), used for titles, summaries and compaction | A string up to 64 KiB | Oversize string and an object that is not the primary shape refused |
+| Session alias | `sessionId` option (UUID) | UUID-validated, kept as an alias, never passed to `claude` (I3) | Non-UUID refused; alias absent from the child's argv |
+| Fixed by the holder | `thinking` (adaptive, summarized), `includePartialMessages` (on), `persistSession` (off), `permissionMode` (`dontAsk`), tools (off), MCP configuration (strict) | The holder sets these itself and ignores the sandbox's values | A sandbox value that differs changes nothing in the child's argv |
+| Refused | `resume`, `continue`, fork, `cwd` other than the validated working path, any other option | Refuse | One test per refused option |
 
 ### Closed protocol table
 
@@ -264,14 +426,14 @@ the build if the replay shows a type or field not in this table. Cells list the 
 | sandbox to holder | `control_request` / `interrupt` | No fields. | Refuse extra fields. |
 | sandbox to holder | `control_request` / any other subtype, including `set_permission_mode`, `mcp_set_servers`, `mcp_reconnect`, `mcp_toggle`, `rewind_files`, `set_max_thinking_tokens` | None. | Always refuse. `mcp_set_servers` could spawn a stdio server on the host. |
 | sandbox to holder | `user` | `uuid` (a UUID), `priority` absent or `next`, `parent_tool_use_id` null, `message.role` `user`, `message.content` an array of blocks (a bare string is refused). Block rules and caps below. | Refuse extra top-level or message fields, `tool_result` blocks, bare-string content. |
-| sandbox to holder | `control_response` answering `mcp_message` | JSON-RPC response for server `opencode` only, to the methods listed in the next row. `tools/list` result: up to 128 tools, each `name` matching `^[A-Za-z0-9_-]{1,64}$`, `description` up to 16 KiB, `inputSchema` an object up to 64 KiB, `annotations.readOnlyHint` boolean, `_meta` only `anthropic/alwaysLoad` (boolean) and `anthropic/maxResultSizeChars` (integer, up to 500,000). `tools/call` result: exactly `content` and `isError`; `content` blocks per the content rules (text and base64 image only). | Refuse any other server, extra fields, `resource`, `resource_link`, audio, `structuredContent`, or a tool name not in the last `tools/list`. |
+| sandbox to holder | `control_response` answering `mcp_message` | JSON-RPC response for server `opencode` only, to the methods listed in the next row. `tools/list` result: up to 128 tools, each `name` matching `^[A-Za-z0-9_-]{1,64}$`, `description` up to 16 KiB, `inputSchema` an object up to 64 KiB, nesting depth at most 16, with only local `$ref` values (`#/...`) and no external reference, `annotations.readOnlyHint` boolean, `_meta` only `anthropic/alwaysLoad` (boolean) and `anthropic/maxResultSizeChars` (integer, up to 500,000). `tools/call` result: exactly `content` and `isError`; `content` blocks per the content rules (text and base64 image only). | Refuse any other server, extra fields, `resource`, `resource_link`, audio, `structuredContent`, or a tool name not in the last `tools/list`. |
 | sandbox to holder | `control_response` answering `hook_callback` | PreToolUse: exactly `{}`. PostToolUse: `{}` or `{hookSpecificOutput: {hookEventName: "PostToolUse", updatedMCPToolOutput: [blocks]}}` with blocks per the content rules. | Refuse `permissionDecision`, `updatedInput`, `additionalContext`, `continue`, `systemMessage`, `decision`, `reason`, `stopReason`, `suppressOutput`, `updatedPermissions` and any other key. |
 | sandbox to holder | `control_response` answering `can_use_tool` | None. The holder never forwards `can_use_tool`; it answers deny itself, and permission mode `dontAsk` makes it rare. | Refuse any such response from the sandbox. This closes `updatedPermissions` (`setMode`, `addRules`, `addDirectories`, user and local settings destinations). |
 | sandbox to holder | `control_response` error variant | `subtype: "error"`, `error` text up to 4 KiB, only for a pending `mcp_message` or `hook_callback`. | Refuse otherwise. |
 | sandbox to holder | `control_cancel_request`, `keep_alive` | `request_id` of an outstanding request; `keep_alive` with no payload, up to 1 per second. | Refuse otherwise. |
 | sandbox to holder | any other type, including `update_environment_variables` | None. | Always refuse. |
 | holder to sandbox | `control_response` to `initialize` | `models` entries with only the fields the stock provider reads; `claude_code_version` (holder-verified); `account` reduced per I6; commands, agents and output-style lists empty. Up to 256 KiB. | Refuse a response that does not reduce cleanly. |
-| holder to sandbox | `system` / `init` | `session_id` (alias), `model`, `tools` equal to `[]`, `mcp_servers` equal to `[opencode]`, `apiKeySource`, `claude_code_version`, `permissionMode` `dontAsk`; `cwd` and paths replaced; plugins and slash commands empty. | Refuse if `tools` is not empty, any plugin loaded, or a server other than `opencode`. |
+| holder to sandbox | `system` / `init` | `session_id` (alias), `model`, `tools`, `mcp_servers` equal to `[opencode]`, `apiKeySource`, `claude_code_version`, `permissionMode` `dontAsk`; `cwd` and paths replaced; plugins and slash commands empty. **`tools` predicate:** every entry matches `mcp__opencode__<name>` for a `<name>` in the holder's last recorded `tools/list`, and there is no other entry. With no SDK server registered (side calls) the list is empty. If the init frame lists names before the holder has seen a `tools/list`, the check waits for it. | Refuse if any `tools` entry is outside the predicate (a built-in name such as `Bash` included), any plugin loaded, or a server other than `opencode`. Test with a fixture init that carries one built-in name, and one with only `mcp__opencode__*` names. |
 | holder to sandbox | `system` / other subtypes the pinned binary emits and the provider ignores | Drop-listed by name from the replay (for example status and retry notices). | Drop. A subtype not on the replay list: refuse. |
 | holder to sandbox | `stream_event`, `assistant`, `user` (tool-error echoes), `result` | The fields the provider consumes: `message_start`, `content_block_start`, `content_block_delta` (text, thinking, input JSON), `content_block_stop`, `message_delta`, `message_stop`; `result` with `subtype`, `is_error`, `result` text, `stop_reason`, `usage`, `num_turns`, `modelUsage`, `permission_denials`, `errors`. Path-scrubbed per I6. Caps below. | Refuse an unlisted event type or an oversize frame. |
 | holder to sandbox | `control_request` / `hook_callback` | Callback ID the holder registered; `hook_event_name` `PreToolUse` or `PostToolUse`; `tool_name` matching `mcp__opencode__*`; `tool_use_id`; `tool_input` up to 1 MiB. | Refuse any other callback, event or tool name. |
@@ -282,10 +444,10 @@ the build if the replay shows a type or field not in this table. Cells list the 
 
 ### Content blocks and numeric caps
 
-These are proposed starting values. They sit at or below the stock provider's own limits (500,000
-characters per tool result, `MAX_MCP_OUTPUT_TOKENS` 200,000 in P16). Tune them against measured needs.
-I did not verify Anthropic's per-image or per-document limits here, so confirm that these caps stay at or
-below them.
+These are proposed starting values, and the conditions under "Status of these caps and the table"
+apply to them. They sit at or below the stock provider's own limits (500,000 characters per tool result,
+`MAX_MCP_OUTPUT_TOKENS` 200,000 in P16). I did not verify Anthropic's per-image or per-document limits
+here, so confirm that these caps stay at or below them.
 
 **Allowed blocks.** `text`; `image` with a `base64` source and `media_type` exactly one of `image/png`,
 `image/jpeg`, `image/gif`, `image/webp`; `document` with a `base64` source and `media_type`
@@ -328,6 +490,52 @@ list but does not mention `source.type` or media types. M1.1 must add: block typ
 refused, enumerated media types, and byte caps. Tests 1 to 6 apply to the broker's request body, with the
 broker's 4xx as the refusal.
 
+### Media: a separate re-encoder
+
+Images and PDFs from the sandbox are attacker-chosen bytes. If the pinned binary decodes, resizes or
+parses them before sending, they reach a native parser in the process that holds the OAuth token, and a
+parser compromise there could echo the token through the model stream to the sandbox, which the egress
+policy (I8) does not stop. I did not verify whether the binary decodes media in `user` frames or MCP
+results. Two steps follow.
+
+1. **Replay check.** Send a deliberately malformed image and a malformed PDF, each with valid magic bytes,
+   through the pinned binary against the fake local upstream. Record whether the upstream body carries
+   the original bytes unchanged or re-encoded or resized output, whether the process rejects or crashes on
+   them, and how media near the binary's resize threshold is treated. The result goes in the replay record.
+2. **Decision: re-encode in a separate process.** Whatever the replay shows, the holder does not receive
+   sandbox media directly. A media converter runs first, as a separate process with no credentials, no
+   network, no host paths and a memory and CPU limit, under its own identity and in its own namespace. It
+   decodes each image and re-encodes it as PNG or JPEG within the dimension and byte caps with metadata
+   stripped, and it rasterizes each PDF to images with a page cap, and it refuses anything it cannot
+   decode. Its output then passes the holder's own checks (magic bytes, caps) before reaching `claude`.
+   Capping dimensions below the binary's resize threshold is the rejected alternative: it leaves
+   attacker-chosen bytes in the credentialed process and depends on a threshold that can change. A replay
+   that shows the binary forwards media without decoding does not remove the converter, because one
+   pinned build's observed behaviour cannot show that no path decodes. Dropping the converter, or passing
+   PDFs through as `document` blocks, would be a loosening and returns to security review. Test: a
+   malformed image and PDF with valid magic bytes are refused by the converter, a converter process that is
+   killed refuses the frame instead of falling through, and the converter has no network and no
+   credentials (a fixture probe from inside it fails).
+
+### Status of these caps and the table
+
+The caps above and the protocol table are starting values and a design, not the final specification.
+They are acceptable at this stage on these conditions:
+
+- **(a)** The implementation Gate 1 fixes the exact caps, wire names and replay scenarios.
+- **(b)** The caps are host-trusted configuration that the sandbox cannot influence.
+- **(c)** Tightening a cap needs no review. Loosening a cap, or adding any type, subtype or field to the
+  table, is a material design change that returns to security review. A build-failing replay must not
+  be fixed by editing the table alone.
+- **(d)** The replay scenarios are enumerated: the probe, a model and effort switch, an interrupt, a tool
+  round trip, image and PDF results, side calls, catch-up after an idle stop, edit and undo, and the
+  adversarial-model run of the credential canary test.
+- **(e)** Subscription-only frames cannot be recorded offline: OAuth account shapes, and plan
+  rate-limit or overage notices. A synthetic-key replay shows only the API-key path. The first confirmed
+  live run is therefore a fail-closed reconciliation step, and any new frame found there goes back
+  through the same review. A plan overage or usage notice in the stream, once recorded, is positive
+  evidence for the I7 billing recheck.
+
 ### Usage bounds
 
 The route follows [I4fa "Subscription request and usage bounds"](../../../prd_i4fa.md#subscription-request-and-usage-bounds)
@@ -347,8 +555,9 @@ on the user's account.
 - **Accounting window.** Per job, and per rolling five-hour window and seven-day window per instance,
   with the caps set by the operator at enablement. At a cap the holder holds the route with a typed
   reason and needs foreground action to resume. It does not retry.
-- **Billing recheck.** Before each dispatch the broker rechecks the billing state against the protected
-  approval, as I4fa requires. The account's usage-credit setting is part of that state. If it is on and
+- **Billing recheck.** Before each dispatch the holder's supervisor rechecks the billing state against
+  the protected approval, as I4fa requires. T2c has no broker in the model path, so this recheck is the
+  holder's, not the broker's. The account's usage-credit setting is part of that state. If it is on and
   the holder cannot verify no overage, the state is unknown and the route refuses unless the approval
   accepts that risk. The disclosure states that a native invocation can consume more upstream attempts
   than the local dispatch count.
@@ -357,7 +566,7 @@ on the user's account.
 
 P16 says tools run one at a time and the Claude process restarts when the tool list changes. Host
 memory per conversation is an I4 exit-criteria measurement. A pinned OpenCode and SDK version are
-required, since the bridge depends on the SDK protocol. Plan limits (P11) apply.
+required, and the exact binary pin is in I2. Plan limits (P11) apply.
 
 ## Can any permitted or unclear topology carry OpenCode's tool calls?
 
@@ -384,7 +593,7 @@ Gate 1 and Gate 2 reviews to every option.
 
 | Option | Pros | Cons | Estimate |
 |---|---|---|---|
-| **A. T2c placement (b): stock OpenCode Claude Agent provider with a sandbox shim and a hardened host holder. Recommended primary. No live test until Anthropic confirms the topology in writing, unless the user separately amends Stage 0 (see the decisions).** | Uses the subscription. `claude` keeps its own loop. OpenCode's tools run in the sandbox under OpenCode's own permission system. Stock OpenCode and its own picker row. Reuses the holder custody, fixture and gate work. The unsplit form already ran live here. | Authorization unclear. A protocol bridge with a closed message table, larger than the text holder's surface. A split the stock provider does not document. Tied to the pinned SDK protocol. One host process per conversation, and edit, undo and resume re-send history. Plan limits apply, and usage-credit overflow bills at API rates if enabled. | About 23 to 33 days, excluding I3a: shim and stdio transport 2 to 3; holder bridge, fixed launch, closed table, caps and redaction 7 to 10; verbatim invariant, version floor and no-persistence sessions with their tests 3 to 4; usage bounds, spawn cap and disclosure wiring 3 to 4; fake-`claude` replay fixture with a refusal test per table row 5 to 7; the open I4b holder items (qualify the offline native text holder with a fake child, and the exact live topology) 3 to 5. |
+| **A. T2c placement (b): stock OpenCode Claude Agent provider with a sandbox shim and a hardened host holder. Recommended primary. No live test until Anthropic confirms the topology in writing, unless the user separately amends Stage 0 (see the decisions).** | Uses the subscription. `claude` keeps its own loop. OpenCode's tools run in the sandbox under OpenCode's own permission system. Stock OpenCode and its own picker row. Reuses the holder custody, fixture and gate work. The unsplit form already ran live here. | Authorization unclear. A protocol bridge with a closed message table, larger than the text holder's surface. A split the stock provider does not document. Tied to the pinned SDK protocol. One host process per conversation, and edit, undo and resume re-send history. Plan limits apply, and usage-credit overflow bills at API rates if enabled. | About 30 to 44 days, excluding I3a: shim and stdio transport 2 to 3; holder bridge, fixed launch, launch inputs, closed table, caps, redaction and stderr handling 7 to 10; verbatim invariant, exact binary pin and no-persistence sessions with their tests 3 to 4; usage bounds, spawn cap and disclosure wiring 3 to 4; fake-`claude` replay fixture with a refusal test per table row 5 to 7; the open I4b holder items (qualify the offline native text holder with a fake child, and the exact live topology) 3 to 5; media re-encoder with its replay check 3 to 5; egress policy implementation, environment constants and their assertions 2 to 3; the credential canary test with its adversarial fake model and runtime detector 2 to 3. |
 | **B. T3: API-key Claude route behind the broker, on M1's reservation rules (below). Recommended fallback.** | Permitted by the primary sources. OpenCode's loop and tools unchanged. Fits I4d's instance model. No holder, no native child, no subscription credential. Provider-side spend limits exist. | Pay per token. The provider's limits are monthly and coarse. For a Pro account there are no included API credits. The `claude` kind admits only OpenAI-compatible packages today, so it needs an Anthropic package or Messages-to-Chat lowering (known gap, below). | 4 to 6 days **after** M1.1, M1.3 and I3a land. If M1.1 and M1.3 must also be built, about 12 to 20 days in total, excluding I3a. |
 | **C. B delivered through LiteLLM.** | Reuses the open I4 gateway choice. May shorten key and routing code. | Adds a service and storage. M1 notes the rate-limit headers must still reach the broker. Reservation and refusal logic still need local code. | 2 to 4 days for the gateway plus about 2 for the policy, on the same prerequisites as B |
 | **D. Claude through a cloud provider (Bedrock first).** | Permitted. Fits [I4e](../../../prd_i4e.md). Separate AWS billing and IAM caps. | Needs an AWS account and model access. Bedrock is a separate backlog item. | 3 to 5 days after the Bedrock adapter |
@@ -392,7 +601,7 @@ Gate 1 and Gate 2 reviews to every option.
 | **F. Usage credits ("extra usage") on the Claude account.** A billing mode for A or T1, and a question for E. | P9 says Anthropic may, at its discretion, let subscribers with usage credits enabled use certain third-party tools, charged to those credits. It would give a route with explicit billing. | Billed at standard API rates (P14), so its cost is close to B's, with a spend limit and auto-reload under the user's account settings. Not a separate technical route. Where overflow is unwanted, keep credits off so the subscription route stops at the plan limit. | 0 engineering. A policy and disclosure item inside A. |
 | **G. Defer Claude.** Ship GPT and Gemini first. | No billing or authorization question. | The user's goal needs Claude. | 0 |
 
-Compared on the same basis, excluding I3a: A is about 23 to 33 days and B about 12 to 20 days if
+Compared on the same basis, excluding I3a: A is about 30 to 44 days and B about 12 to 20 days if
 M1.1 and M1.3 are not already built (4 to 6 days if they are). M1.1 and M1.3 are needed for any paid
 route and for the OpenAI path, so B's prerequisites are shared work. A's prerequisites are not.
 
@@ -548,6 +757,17 @@ Drafted so the answers settle Stage 0. Nothing here was sent.
   of the pinned binary. Also the flag behind `verbatimPrompts`, the maximum-turn option, and whether the
   SDK's session helpers return empty results rather than throw on an empty store.
 - Anthropic's per-image and per-document size limits, which the proposed caps must stay at or below.
+- Whether the pinned binary decodes, resizes or parses media from user frames or MCP results. The replay
+  check is specified; the decision to re-encode does not depend on its answer.
+- The exact `tools` list in the pinned binary's init frame when the `opencode` server is connected. The
+  Agent SDK MCP reference (P5) says MCP tool names appear there, which is why the predicate allows them.
+- How the SDK handles a spawn whose stderr is empty and whose exit status is one of the fixed set.
+- The fields and token shapes inside `.credentials.json`. The pages I read give the path and mode only.
+  The canary test takes the shapes from the pinned binary's own synthetic-login file.
+- Whether the pinned binary sends server-initiated MCP requests (sampling, elicitation, `resources/*`)
+  to the SDK server and over which control message. The table refuses them either way.
+- Whether `claude auth status` reports a claude.ai method when `CLAUDE_CODE_OAUTH_TOKEN` is used. Only
+  relevant if the environment-token option is ever needed.
 - Whether a below-floor binary refuses or ignores the verbatim option. The provider's comment says
   older binaries ignore it, which is why the holder checks the version itself.
 - Anthropic's data retention and training terms for API and subscription traffic; not read.
