@@ -112,7 +112,8 @@ def _admission_parent() -> int:
 
 
 def _disable_core_dumps() -> None:
-    """Keep this process's memory, which holds credentials, out of core dumps and ptrace by peers."""
+    """No core dump of this credential-holding process, and no memory access from its own or a
+    nested user namespace. A process owning that namespace (the host user, for a container) keeps it."""
     import ctypes
     import resource
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

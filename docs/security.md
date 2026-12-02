@@ -24,9 +24,12 @@ default. The containers share your host kernel. A microVM runtime such as libkru
   line and environment to the journal. Another collector may keep the whole image. The agent's
   environment holds any provider API key you export (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …),
   and any process may hold credentials in memory. The provider session supervisor and its relays
-  also mark themselves non-dumpable with a core limit of 0, so other processes of your user cannot
-  read or trace their memory, and a collector that honours the limit keeps no image. Where that
-  matters, use such a collector and keep the journal private, or turn host crash collection off.
+  also mark themselves non-dumpable, so the kernel produces no core dump for them at all, and a
+  process of your user in the same or a nested user namespace (anything inside the sandbox
+  containers) cannot read or trace their memory. A process of your user on the host itself keeps
+  that access to the relays, because your user owns the containers' user namespace. For the other
+  containers, where it matters, use a collector that honours the limit and keep the journal
+  private, or turn host crash collection off.
 - **Shared files:** every agent mounts all of `~/opencode-sandbox` and shares one SELinux
   level and the `oc-home` volume. Each pod has its own network namespace and volumes for
   Chromium, Postgres and the Docker sidecar.

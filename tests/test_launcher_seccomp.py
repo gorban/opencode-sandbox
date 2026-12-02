@@ -436,24 +436,28 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             name = os.path.basename(self.spec["seccomp"])
             path = Path(scratch) / name
-            for damage in ("changed", "missing", "symlink", "fifo", "group-writable", "hard-link"):
+            for damage in ("changed", "missing", "symlink", "fifo", "group-writable", "hard-link", "directory"):
                 with self.subTest(damage=damage):
                     for leftover in Path(scratch).iterdir():
-                        leftover.unlink()
+                        leftover.rmdir() if leftover.is_dir() and not leftover.is_symlink() else leftover.unlink()
                     if damage == "changed":
                         path.write_bytes(b"{}")
                     elif damage == "symlink":
                         path.symlink_to(self.spec["seccomp"])
                     elif damage == "fifo":
                         os.mkfifo(path)
+                    elif damage == "directory":
+                        path.mkdir()
                     elif damage != "missing":
                         path.write_bytes(Path(self.spec["seccomp"]).read_bytes())
                         path.chmod(0o664 if damage == "group-writable" else 0o644)
                         if damage == "hard-link":
                             os.link(path, Path(scratch) / "second")
                     spec = {**self.spec, "seccomp": str(path)}
+                    before = len(os.listdir("/proc/self/fd"))
                     with self.assertRaisesRegex(RuntimeError, "seccomp profile"):
                         self.broker._prepared_create_args(["create", *self.broker._hardening_args(spec)], spec)
+                    self.assertEqual(len(os.listdir("/proc/self/fd")), before, "descriptor leaked")
 
     def test_the_created_agent_must_report_the_applied_hardening(self):
         good = {"HostConfig": {"SecurityOpt": ["no-new-privileges", f"seccomp={self.spec['seccomp']}"],
@@ -498,3 +502,20 @@ class ManagedSessionHardeningTests(unittest.TestCase):
         relay = (LAUNCHER.parent / "oc_openai/session_relay.py").read_text()
         main = relay[relay.index('if __name__ == "__main__":'):]
         self.assertLess(main.index("_disable_core_dumps()"), main.index("relay.PROOF.open"))
+
+    def test_the_session_agent_and_relays_are_checked_after_creation(self):
+        import inspect
+        start = inspect.getsource(self.broker._start_session_agent)
+        self.assertLess(start.index("coordinator.record_container(agent_id)"),
+                        start.index("_verify_agent_hardening(agent_id, spec)"))
+        details = {"HostConfig": {"ReadonlyRootfs": True, "Privileged": False, "IpcMode": "private",
+                                  "PidMode": "private", "CgroupMode": "private",
+                                  "SecurityOpt": ["no-new-privileges", f"seccomp={self.spec['seccomp']}"],
+                                  "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]},
+                   "Config": {"User": "0:0"}, "EffectiveCaps": []}
+        flags = self.broker._verify_relay_host_flags
+        self.assertTrue(flags(details, "s0:c1,c2", require_effective_caps=True, seccomp=self.spec["seccomp"]))
+        for ulimits in ([], [{"Name": "RLIMIT_CORE", "Soft": 4096, "Hard": 4096}], None):
+            with self.subTest(ulimits=ulimits):
+                changed = {**details, "HostConfig": {**details["HostConfig"], "Ulimits": ulimits}}
+                self.assertFalse(flags(changed, "s0:c1,c2", require_effective_caps=True, seccomp=self.spec["seccomp"]))

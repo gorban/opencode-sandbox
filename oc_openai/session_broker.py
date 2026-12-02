@@ -1408,9 +1408,9 @@ def _valid_relay_security_opt(sec_opt: object, expected_level: str, seccomp: str
 
 def _valid_core_limit(ulimits: object) -> bool:
     """Podman reports the applied --ulimit core=0 as a single RLIMIT_CORE entry of 0/0."""
-    if type(ulimits) is not list:
+    if not isinstance(ulimits, list):
         return False
-    cores = [item for item in ulimits if type(item) is dict and item.get("Name") == "RLIMIT_CORE"]
+    cores = [item for item in ulimits if isinstance(item, dict) and item.get("Name") == "RLIMIT_CORE"]
     return len(cores) == 1 and cores[0].get("Soft") == 0 and cores[0].get("Hard") == 0
 
 
@@ -1934,12 +1934,17 @@ def _check_seccomp_profile(spec: dict) -> None:
         fd = os.open(spec["seccomp"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         raise RuntimeError("The sandbox seccomp profile is missing") from None
-    with os.fdopen(fd, "rb") as source:
-        info = os.fstat(source.fileno())
+    try:
+        info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-                or info.st_mode & 0o022
-                or not hmac.compare_digest(hashlib.sha256(source.read()).hexdigest(), spec["seccomp_digest"])):
+                or info.st_mode & 0o022):
             raise RuntimeError("The sandbox seccomp profile changed")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            body = source.read()
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), spec["seccomp_digest"]):
+        raise RuntimeError("The sandbox seccomp profile changed")
 
 
 def _require_hardening(args: list[str], spec: dict) -> None:

@@ -19,7 +19,8 @@ import threading
 import time
 import unittest
 
-from fixtures.seccomp_profile import hardening_spec
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch

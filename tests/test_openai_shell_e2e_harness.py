@@ -25,7 +25,8 @@ import time
 from types import SimpleNamespace
 import unittest
 
-from fixtures.seccomp_profile import hardening_spec
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import patch
 
 from oc_openai.connection import ConnectionError

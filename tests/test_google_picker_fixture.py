@@ -13,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
 
-from fixtures.seccomp_profile import hardening_spec
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import Mock, patch
 
 from google_picker_fixture import (
