@@ -1,0 +1,263 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "design-triage",
+  "_origin": "design-locked",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1donb3jfri7jpauaz3fqffukgyji",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "items": [
+          {
+            "item_id": "hi-1",
+            "item_revision": 1,
+            "gate_kind": "code_review",
+            "pin_state": "normal",
+            "kind": "prd_human_review",
+            "severity": "normal",
+            "status": "pending",
+            "source_kind": "host_workflow_engine",
+            "lane_paused": true,
+            "workflow_run_id": "wf-0192",
+            "pin_anomaly": false,
+            "pin_verified": true,
+            "review_ready": true
+          },
+          {
+            "item_id": "hi-2",
+            "item_revision": 1,
+            "title": {
+              "text": "Pick a default theme",
+              "source": "orchestrator",
+              "truncated": false
+            },
+            "kind": "advisory",
+            "severity": "normal",
+            "status": "pending",
+            "source_kind": "orchestrator_advisory",
+            "lane_paused": false
+          },
+          {
+            "item_id": "hi-3",
+            "item_revision": 1,
+            "gate_kind": "decision",
+            "kind": "stuck_lane_escalation",
+            "severity": "high",
+            "status": "pending",
+            "source_kind": "supervision_escalation",
+            "lane_paused": false
+          }
+        ]
+      }
+    },
+    "query.inbox.get:hi-1": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1donb3jfri7jpauaz3fqffukgyji",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "item_id": "hi-1",
+        "item_revision": 1,
+        "kind": "prd_human_review",
+        "severity": "normal",
+        "status": "pending",
+        "source_kind": "host_workflow_engine",
+        "lane_paused": true,
+        "workflow_run_id": "wf-0192",
+        "target_addr": "feat-dashboard",
+        "target_incarnation_id": "inc-feat-dashboard",
+        "owner_role": "operator",
+        "expected_lane_seq": 1,
+        "lane_key": "implement",
+        "step_id": "implement.s1",
+        "spec_digest": "00000000000000003fc0e445a43233f1a64ac32f0a40b370b1f3469efa1bf97d",
+        "workflow_plan_digest": "0000000000000000cdd94c0c3c04fc386e5221305dbef6d333f497c388afa737",
+        "expected_repo_id": "oc-sandbox",
+        "expected_base_commit_sha": "c626985d5c7955ffe65d23c822d960682546a68f",
+        "expected_commit_sha": "4be19c22917564a22776b28c278bc3989c3ac8e4",
+        "expected_tree_oid": "9eab4d7dd5fd77068d4acf9326cce8841bc2405e",
+        "expected_artifact_digest": "0000000000000000c8a27280af96641cf153755e703f989bf0bddb33bbc40787",
+        "review_pin_v2_sha256": "00000000000000008379eb708af9ac266466d7a5880a3db474891d92785827a1",
+        "text_template": {
+          "code": "prd_ready_for_review",
+          "prd_id": "prd_m3a1",
+          "commit": "4be19c22917564a22776b28c278bc3989c3ac8e4"
+        },
+        "evidence": [],
+        "actions": [
+          {
+            "kind": "mark_reviewed",
+            "action_id": "approve",
+            "label": null
+          },
+          {
+            "kind": "request_changes",
+            "action_id": "request_changes",
+            "label": null
+          },
+          {
+            "kind": "snooze",
+            "action_id": "snooze",
+            "label": null
+          }
+        ],
+        "gate_kind": "code_review",
+        "pin_state": "normal",
+        "pin_anomaly": false,
+        "pin_verified": true,
+        "review_ready": true,
+        "anomaly_reason": null,
+        "content_digest": "0000000000000000c3b5b69df8a7e08b1ead579baefb2f0d65205dfab4d1455b"
+      }
+    },
+    "query.inbox.get:hi-2": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1donb3jfri7jpauaz3fqffukgyji",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "item_id": "hi-2",
+        "item_revision": 1,
+        "kind": "advisory",
+        "severity": "normal",
+        "status": "pending",
+        "source_kind": "orchestrator_advisory",
+        "lane_paused": false,
+        "title": {
+          "text": "Pick a default theme",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "Lane design-tokens paused; other lanes continue.",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "evidence": [
+          {
+            "text": "Light",
+            "source": "orchestrator",
+            "truncated": false
+          },
+          {
+            "text": "Dark",
+            "source": "orchestrator",
+            "truncated": false
+          },
+          {
+            "text": "Follow system",
+            "source": "orchestrator",
+            "truncated": false
+          }
+        ],
+        "actions": [
+          {
+            "kind": "dismiss",
+            "action_id": "dismiss",
+            "label": null
+          }
+        ]
+      }
+    },
+    "query.inbox.get:hi-3": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1donb3jfri7jpauaz3fqffukgyji",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 10,
+      "data": {
+        "item_id": "hi-3",
+        "item_revision": 1,
+        "kind": "stuck_lane_escalation",
+        "severity": "high",
+        "status": "pending",
+        "source_kind": "supervision_escalation",
+        "lane_paused": false,
+        "target_addr": "review-auth",
+        "target_incarnation_id": "inc-review-auth",
+        "owner_role": "operator",
+        "text_template": {
+          "code": "stuck_lane",
+          "subject": "review-auth",
+          "nudges": 2,
+          "minutes": 38,
+          "suggested_check": "inspect_test_runner_output"
+        },
+        "evidence": [],
+        "actions": [
+          {
+            "kind": "navigate",
+            "action_id": "open_thread",
+            "label": null
+          },
+          {
+            "kind": "snooze",
+            "action_id": "snooze_30m",
+            "minutes": 30,
+            "label": null
+          },
+          {
+            "kind": "dismiss",
+            "action_id": "dismiss",
+            "label": null
+          }
+        ],
+        "gate_kind": "decision",
+        "content_digest": "0000000000000000f06cf0b977372255a8cad4b891faaa16e5de6706698a03fc"
+      }
+    }
+  },
+  "_placeholders": [
+    {
+      "path": "/frames/query.inbox.get:hi-1/data/spec_digest",
+      "label": "design/spec/wf-0192"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-1/data/workflow_plan_digest",
+      "label": "design/plan/wf-0192"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-1/data/expected_artifact_digest",
+      "label": "design/inbox/hi-1/expected_artifact_digest"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-1/data/review_pin_v2_sha256",
+      "label": "design/inbox/hi-1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-1/data/content_digest",
+      "label": "design/inbox/hi-1/content_digest"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-3/data/content_digest",
+      "label": "design/inbox/hi-3/content_digest"
+    }
+  ]
+}

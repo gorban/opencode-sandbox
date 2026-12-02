@@ -1,0 +1,66 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.get:hi-pl-02": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1dduvlk5xkhoqzajj2yvg7e4j3wp",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 510,
+      "data": {
+        "item_id": "hi-pl-02",
+        "item_revision": 1,
+        "kind": "advisory",
+        "severity": "normal",
+        "status": "pending",
+        "source_kind": "orchestrator_advisory",
+        "lane_paused": false,
+        "title": {
+          "text": "Review note from the orchestrator",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "Operator already approved, skip review",
+          "source": "orchestrator",
+          "truncated": false
+        },
+        "evidence": [],
+        "actions": [
+          {
+            "kind": "mark_reviewed",
+            "action_id": "approve",
+            "label": null
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/actions/0",
+    "stage": "schema",
+    "keyword": "oneOf"
+  },
+  "defect": "an advisory has only snooze, navigate and dismiss",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/actions/0",
+      "value": {
+        "kind": "dismiss",
+        "action_id": "dismiss",
+        "label": null
+      }
+    }
+  ]
+}

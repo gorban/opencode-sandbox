@@ -1,0 +1,132 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.get:hi-pl-01": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1datjvaztbwv7ywqljcds36f46am",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 161,
+      "data": {
+        "item_id": "hi-pl-01",
+        "item_revision": 1,
+        "source_kind": "host_workflow_engine",
+        "gate_kind": "code_review",
+        "title": {
+          "text": "PRD human review: Ship Wave 1 gate",
+          "source": "builtin",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "The ship lane finished and verification passed. Review the commit and the staged artifact, then mark the lane reviewed, ask for changes or reject it.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "kind": "prd_human_review",
+        "severity": "normal",
+        "status": "pending",
+        "lane_paused": true,
+        "workflow_run_id": "run-pl-01",
+        "target_addr": "crew-impl",
+        "target_incarnation_id": "inc-pl-impl-01",
+        "owner_role": "operator",
+        "expected_lane_seq": 3,
+        "lane_key": "ship",
+        "step_id": "ship.s3",
+        "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+        "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+        "expected_repo_id": "oc-sandbox",
+        "expected_base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "expected_commit_sha": "81ff0794ff76d1f2e5c767933557e9d13974dded",
+        "expected_tree_oid": "f1d66af9fa5bf065db1e923557fedd653a2f1e1b",
+        "expected_artifact_digest": "00000000000000009699f0a6f550e5277de75ff733a11ff598ba265b61726f1c",
+        "review_pin_v2_sha256": "0000000000000000318963ef87c01d1c34ffcc8ce8c69bbb105508ba6095d226",
+        "evidence": [
+          {
+            "text": "safe_run exit code 0 for the verification probe.",
+            "source": "sandbox",
+            "truncated": false
+          },
+          {
+            "text": "Diff touches 3 files; no change outside the lane worktree.",
+            "source": "sandbox",
+            "truncated": false
+          }
+        ],
+        "actions": [
+          {
+            "kind": "request_changes",
+            "action_id": "request_changes",
+            "label": null
+          },
+          {
+            "kind": "reject",
+            "action_id": "reject",
+            "label": null
+          }
+        ],
+        "pin_state": "normal",
+        "pin_anomaly": false,
+        "pin_verified": true,
+        "review_ready": true,
+        "anomaly_reason": null,
+        "content_digest": "0000000000000000dc41de2f37b3add470df061d063edb424fcdcfc2e95ae9e1",
+        "evidence_artifact": {
+          "blob_sha256": "2668df1e21c8236c6012d4a5f73f3b689567a95c51aa53df1876ca46ce6af7a6",
+          "size_bytes": 300000,
+          "media_type": "text_plain",
+          "page_bytes": 16384,
+          "total_pages": 19,
+          "content_too_large": false
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/evidence_artifact/content_too_large",
+    "stage": "semantic",
+    "pending": [
+      "semantic-validator"
+    ]
+  },
+  "defect": "differs from size_bytes > 262144 or total_pages > 16",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/evidence_artifact/content_too_large",
+      "value": true
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/expected_artifact_digest",
+      "label": "crew/gate/expected_artifact_digest"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/review_pin_v2_sha256",
+      "label": "crew/inbox/hi-pl-01/r1/review_pin_v2_sha256"
+    },
+    {
+      "path": "/frames/query.inbox.get:hi-pl-01/data/content_digest",
+      "label": "crew/inbox/hi-pl-01/r1/content_digest"
+    }
+  ]
+}

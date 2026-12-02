@@ -1,0 +1,447 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "event-scripts",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:30:00-06:00",
+  "t0": 1795642200000,
+  "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+  "note": "from pl-lease-pending to pl-completed; gaps are normal, 120 to 125 and 130 to 150; includes stream.reset overflow and session.retired",
+  "script": [
+    {
+      "after_ms": 0,
+      "at": 1795642200000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "stream.open",
+        "delivery": "control",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 100,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "data": {
+          "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+          "seq": 100,
+          "resumed": false
+        }
+      }
+    },
+    {
+      "after_ms": 5000,
+      "at": 1795642205000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 110,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjExMH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 15000,
+      "at": 1795642215000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "stream.heartbeat",
+        "delivery": "control",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 111,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "data": {}
+      }
+    },
+    {
+      "after_ms": 190000,
+      "at": 1795642390000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 114,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjExNH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "approvals",
+              "key": "apr-pl-01"
+            },
+            {
+              "topic": "workflows"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 220000,
+      "at": 1795642420000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 117,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjExN30",
+        "data": {
+          "topics": [
+            {
+              "topic": "tree"
+            },
+            {
+              "topic": "header"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 220000,
+      "at": 1795642420000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "thread.entries",
+        "delivery": "payload",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 118,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjExOH0",
+        "data": {
+          "sandbox_addr": "crew-impl",
+          "thread_id": "pl-th-impl",
+          "incarnation_id": "inc-pl-impl-01",
+          "first_entry_seq": 1,
+          "entries": [
+            {
+              "msg_id": "pl-m-01",
+              "seq": 1,
+              "msg_kind": "prompt",
+              "badge": "workflow",
+              "authority_rank": 0,
+              "provenance_anomaly": false,
+              "untrusted_content": false,
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "time": 1795642420000,
+              "body": {
+                "text": "Lane ship started for Ship Wave 1 gate.",
+                "source": "builtin",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 525000,
+      "at": 1795642725000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "thread.entries",
+        "delivery": "payload",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 119,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjExOX0",
+        "data": {
+          "sandbox_addr": "crew-impl",
+          "thread_id": "pl-th-impl",
+          "incarnation_id": "inc-pl-impl-01",
+          "first_entry_seq": 2,
+          "entries": [
+            {
+              "msg_id": "pl-m-02",
+              "seq": 2,
+              "msg_kind": "status_report",
+              "badge": "agent",
+              "authority_rank": 0,
+              "provenance_anomaly": false,
+              "untrusted_content": true,
+              "time": 1795642725000,
+              "body": {
+                "text": "Gate card and tests are in place; running the probe next.",
+                "source": "sandbox",
+                "truncated": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 525000,
+      "at": 1795642725000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 120,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjEyMH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "tree"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 780000,
+      "at": 1795642980000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 125,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjEyNX0",
+        "data": {
+          "topics": [
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 1175000,
+      "at": 1795643375000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 130,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjEzMH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "tree"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 1392000,
+      "at": 1795643592000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 150,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjE1MH0",
+        "data": {
+          "topics": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "header"
+            },
+            {
+              "topic": "tree"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 1560000,
+      "at": 1795643760000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "stream.reset",
+        "delivery": "control",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 151,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "data": {
+          "reason": "overflow"
+        }
+      }
+    },
+    {
+      "after_ms": 2310000,
+      "at": 1795644510000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "invalidate",
+        "delivery": "invalidate",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 171,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "cursor": "v1.eyJlcG9jaCI6IjZjZWI0NGFkZmRhMmEyZGU4NTJhMTM0M2U0NzBkYWViNWFkYmMzMTQwNmIzODE1MDA5NjQ5OTQwZjI3OGFhMmMiLCJzZXEiOjE3MX0",
+        "data": {
+          "topics": [
+            {
+              "topic": "human_inbox",
+              "key": "hi-pl-01"
+            },
+            {
+              "topic": "workflow_run",
+              "key": "run-pl-01"
+            },
+            {
+              "topic": "workflows"
+            },
+            {
+              "topic": "header"
+            },
+            {
+              "topic": "tree"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "after_ms": 2370000,
+      "at": 1795644570000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "session.expiring",
+        "delivery": "control",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 172,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "data": {
+          "in_ms": 30000
+        }
+      }
+    },
+    {
+      "after_ms": 2400000,
+      "at": 1795644600000,
+      "frame": {
+        "contract": "oc.dashboard@1",
+        "minor": 0,
+        "kind": "event",
+        "event": "session.retired",
+        "delivery": "control",
+        "epoch": "6ceb44adfda2a2de852a1343e470daeb5adbc31406b3815009649940f278aa2c",
+        "seq": 173,
+        "session": {
+          "read_session_id": "fx6c1d5umzuyo2sb4cy4ofvqxnzhko4x",
+          "session_generation": 1
+        },
+        "data": {
+          "reason": "expired"
+        }
+      }
+    }
+  ]
+}

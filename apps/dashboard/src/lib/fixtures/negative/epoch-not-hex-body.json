@@ -1,0 +1,219 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.approval.get:apr-pl-02": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1d7mcygshl4jhseluijgh5xiamzv",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 300,
+      "data": {
+        "request_id": "apr-pl-02",
+        "revision": 1,
+        "digest": "00000000000000005e2113f2a6e1689fef0b8e1a431718c356ad1741f1e8cbb8",
+        "kind": "workflow_resume_batch",
+        "status": "pending",
+        "format_version": 2,
+        "subject": {
+          "worker_enrollment": "local",
+          "job_incarnation": "inc-pl-dashboard",
+          "channel": "operator"
+        },
+        "intent": {
+          "text": "Resume 2 paused workflows",
+          "source": "operator",
+          "truncated": false
+        },
+        "operation": "resume_workflows",
+        "alias": "apr-pl-02",
+        "pin": {
+          "target": "apr-pl-02",
+          "revision": 1,
+          "alias_generation": 1
+        },
+        "scope": {},
+        "capability": "workflow_resume",
+        "reference": "ref-apr-pl-02",
+        "expires_at_ms": 1795644690000,
+        "expires_at": 1,
+        "incarnation": "c0ffee00c0ffee00c0ffee00c0ffee01",
+        "operator_session": "op-session-pl-01",
+        "requester_role": "operator",
+        "kind_body": {
+          "daemon_incarnation": "dmn-pl-02",
+          "runs": [
+            {
+              "run_id": "run-pl-01",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "instance_name": "crew-ship-01",
+              "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+              "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+              "route_kind": "synthetic",
+              "reachable_effects": [
+                "acquire_lane_lease",
+                "post_human_gate",
+                "run_safe_verify",
+                "spawn_lane",
+                "terminal_complete",
+                "terminal_fail",
+                "terminal_reject"
+              ],
+              "owner_role": "operator",
+              "autonomy": "nudge_bounded",
+              "remaining_limits": [
+                {
+                  "code": "max_turns",
+                  "value": 8
+                },
+                {
+                  "code": "max_review_rounds",
+                  "value": 2
+                },
+                {
+                  "code": "max_spawns",
+                  "value": 3
+                },
+                {
+                  "code": "max_nudges",
+                  "value": 0
+                },
+                {
+                  "code": "max_decisions",
+                  "value": 0
+                },
+                {
+                  "code": "max_blind_checks",
+                  "value": 0
+                }
+              ],
+              "grant_generation": 7,
+              "target_scope": [],
+              "allowed_orchestrator_signals": [],
+              "lease_expires_at_ms": 1795649400000,
+              "state_version": 4,
+              "last_event_seq": 2,
+              "head_hash": "0000000000000000f687d2f587745c8016518b85abcf17b29738fde73945802d"
+            },
+            {
+              "run_id": "run-pl-05",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "instance_name": "crew-ship-02",
+              "spec_digest": "0000000000000000eed5d71561c175e5caaf9e3544de12f87314aeee7c628814",
+              "workflow_plan_digest": "00000000000000004129371dc358edceed1cb25028a57bea479da2291d3f1f12",
+              "route_kind": "synthetic",
+              "reachable_effects": [
+                "acquire_lane_lease",
+                "post_human_gate",
+                "run_safe_verify",
+                "spawn_lane",
+                "terminal_complete",
+                "terminal_fail",
+                "terminal_reject"
+              ],
+              "owner_role": "operator",
+              "autonomy": "nudge_bounded",
+              "remaining_limits": [
+                {
+                  "code": "max_turns",
+                  "value": 10
+                },
+                {
+                  "code": "max_review_rounds",
+                  "value": 2
+                },
+                {
+                  "code": "max_spawns",
+                  "value": 3
+                },
+                {
+                  "code": "max_nudges",
+                  "value": 0
+                },
+                {
+                  "code": "max_decisions",
+                  "value": 0
+                },
+                {
+                  "code": "max_blind_checks",
+                  "value": 0
+                }
+              ],
+              "grant_generation": 8,
+              "target_scope": [],
+              "allowed_orchestrator_signals": [],
+              "lease_expires_at_ms": 1795649400000,
+              "state_version": 3,
+              "last_event_seq": 2,
+              "head_hash": "00000000000000008d359715667d580be2705448d4c449fa8214b206ec58890f"
+            }
+          ],
+          "held_apart": [
+            {
+              "run_id": "run-pl-02",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "reason": "needs_reconcile"
+            },
+            {
+              "run_id": "run-pl-04",
+              "workflow_id": "builtin/prd-delivery-pipeline",
+              "reason": "digest_mismatch"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/kind_body/daemon_incarnation",
+    "stage": "schema",
+    "keyword": "pattern"
+  },
+  "defect": "resume.epoch-not-hex: daemon_incarnation must be 64 lower-case hex",
+  "repair": [
+    {
+      "op": "relabel",
+      "path": "/data/kind_body/daemon_incarnation",
+      "value": "37d9c716050f0b5a42e8ccdf1a2d6c7887caea1a8f02dcbf55eafbb413c7bf92"
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/digest",
+      "label": "crew/approval/apr-pl-02/r1/digest"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/0/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/0/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/0/head_hash",
+      "label": "crew/resume/run-pl-01/head_hash"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/1/spec_digest",
+      "label": "crew/spec/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/1/workflow_plan_digest",
+      "label": "crew/plan/builtin/prd-delivery-pipeline"
+    },
+    {
+      "path": "/frames/query.approval.get:apr-pl-02/data/kind_body/runs/1/head_hash",
+      "label": "crew/resume/run-pl-05/head_hash"
+    }
+  ]
+}

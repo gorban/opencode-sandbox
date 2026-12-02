@@ -1,0 +1,45 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "pl-gate-too-large",
+  "_origin": "m3.6-new",
+  "now": "2026-11-25T15:58:00-06:00",
+  "frames": {
+    "query.inbox.list": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1drquotg7dbr5weugtvp5xbxtkzv",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 161,
+      "data": {
+        "items": [
+          {
+            "item_id": "hi-pl-01",
+            "item_revision": 1,
+            "title": {
+              "text": "PRD human review: Ship Wave 1 gate",
+              "source": "builtin",
+              "truncated": false
+            },
+            "gate_kind": "code_review",
+            "pin_state": "normal",
+            "kind": "prd_human_review",
+            "severity": "normal",
+            "status": "pending",
+            "source_kind": "host_workflow_engine",
+            "lane_paused": true,
+            "workflow_run_id": "run-pl-01",
+            "pin_anomaly": false,
+            "pin_verified": true,
+            "review_ready": true
+          }
+        ]
+      }
+    }
+  }
+}

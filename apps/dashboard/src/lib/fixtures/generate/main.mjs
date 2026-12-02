@@ -1,0 +1,41 @@
+// Regenerates every fixture file except conformance/. Run through the harness (see lib.mjs).
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { cleanGenerated, writeAll, files, gapUses } from './lib.mjs';
+import { buildDesign, REPO, DESIGN_SRC, WEBUI_SRC } from './design.mjs';
+import { buildMini } from './mini.mjs';
+import { buildCrew } from './crew.mjs';
+import { buildHostile } from './hostile.mjs';
+import { buildCommands } from './commands.mjs';
+import { buildEvents } from './events.mjs';
+import { buildNegatives } from './negative.mjs';
+import { buildHost, buildGenLog, buildSession, buildHello } from './host.mjs';
+import { buildMergeMapFile } from './mergemap.mjs';
+import { buildClock, buildSchemas, annotatePlaceholders, buildManifest, buildGaps } from './meta.mjs';
+
+const sha = (path) => createHash('sha256').update(readFileSync(join(REPO, path))).digest('hex');
+const ws = await import(pathToFileURL(join(REPO, WEBUI_SRC)).href);
+
+cleanGenerated();
+const scenarios = [];
+buildSession();
+buildDesign(scenarios);
+buildMini(scenarios);
+buildCrew(scenarios);
+buildHostile(scenarios);
+buildCommands();
+buildEvents();
+buildNegatives();
+buildHost();
+buildHello();
+buildGenLog();
+buildMergeMapFile(ws.snapshot(1), sha(WEBUI_SRC), sha(DESIGN_SRC));
+buildGaps(gapUses);
+buildClock();
+buildSchemas();
+annotatePlaceholders();
+buildManifest(scenarios, { designSha: sha(DESIGN_SRC), wsSha: sha(WEBUI_SRC), designPath: DESIGN_SRC, wsPath: WEBUI_SRC });
+writeAll();
+console.log(`wrote ${files.size} files, ${scenarios.length} scenarios`);
