@@ -1,6 +1,7 @@
 """Join private native framing, the durable journal and a fake Google destination."""
 
 import json
+from dataclasses import replace
 import fcntl
 import os
 from pathlib import Path
@@ -8,11 +9,13 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import ssl
 from tempfile import TemporaryDirectory
 from threading import RLock
+from types import SimpleNamespace
+from typing import cast
 import time
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_google import connect, enrollment, metadata_destination, registration
+from oc_google import connect, enrollment, metadata_destination, metadata_workflow, registration
 from oc_google.account_binding import AccountBindingError
 from oc_google.auth_offer import Callback
 from oc_google.enrollment import EnrollmentMetadataError
@@ -596,6 +599,10 @@ class EnrollmentSessionTest(unittest.TestCase):
         self.assertIs(status.phase, registration.Phase.ENROLLMENT_RETIRED)
 
 
+_CATALOG_REFUSAL = "historical catalog is unavailable"
+_FLASH = "gemini-2.5-flash"
+
+
 class ColdMetadataSessionTest(unittest.TestCase):
     def setUp(self):
         self.native_gate = self.enterContext(patch.object(registration._HeldProfile, "_native_current"))
@@ -604,7 +611,10 @@ class ColdMetadataSessionTest(unittest.TestCase):
         journal = registration.RegistrationJournal("fixture")
         enrolled = journal.begin("e" * 64)
         with journal.enrollment_profile(enrolled) as initial:
-            initial.bind_subject(b"old-fixture-bearer", SUBJECT, authorized=lambda: True)
+            for route in (TOKEN, USERINFO, LOAD):
+                initial.spend_metadata(route, lambda: None, authorized=lambda: True)
+                if route is USERINFO:
+                    initial.bind_subject(b"old-fixture-bearer", SUBJECT, authorized=lambda: True)
             native = initial.path / "antigravity-acp"
             native.mkdir(mode=0o700)
             self.credential = native / "acp_token.json"
@@ -754,7 +764,7 @@ class ColdMetadataSessionTest(unittest.TestCase):
         root.parent.chmod(0o700)
         return root, "oc-google-acp-" + "b" * 24 + ".service"
 
-    def test_exact_custody_publication_waits_for_root_removal(self):
+    def cold_custody_settlement(self):
         self.native_gate.side_effect = lambda: _NATIVE_CURRENT(self.profile.spend_metadata.__self__)
         root, unit = self.make_replica_root()
         replica = self.profile.stage_cold_source(root, unit, authorized=lambda: True)
@@ -777,11 +787,22 @@ class ColdMetadataSessionTest(unittest.TestCase):
         acp = object.__new__(NativeEnrollmentAcp)
         acp._process = process
         acp._drained_cold_session = False
-        settlement = {"completion": result.completion, "service": service, "acp": acp}
+        settlement = {"observed": result, "completion": result.completion, "service": service, "acp": acp}
+        return replica, root, observation, settlement, identity
+
+    def finish_native_retirement(self, settlement, identity):
+        object.__setattr__(settlement["service"], "retired", identity)
+        settlement["acp"]._drained_cold_session = True
+
+    def read_historical_catalog(self):
+        return self.journal.read_historical_catalog(expected_build_digest=self.check.enrollment.build_digest,
+                                                    deadline=time.monotonic() + 1)
+
+    def test_exact_custody_publication_waits_for_root_removal(self):
+        replica, root, observation, settlement, identity = self.cold_custody_settlement()
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "phase retirement is incomplete"):
             self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
-        object.__setattr__(service, "retired", identity)
-        acp._drained_cold_session = True
+        self.finish_native_retirement(settlement, identity)
         with self.assertRaisesRegex(registration.RegistrationUnavailable, "retirement is incomplete"):
             self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
         moved = root.with_name(root.name + "-moved")
@@ -835,6 +856,154 @@ class ColdMetadataSessionTest(unittest.TestCase):
         self.assertIs(status.phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
         self.profile_scope.close()
         self.assertIs(self.journal.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
+        self.assertEqual(self.read_historical_catalog().models, ())
+
+    def test_cold_retirement_publishes_only_observed_allowlisted_models(self):
+        payload = json.loads(self.responses[CATALOG])
+        payload["models"][_FLASH] = payload["models"]["gemini-fixture"]
+        self.responses[CATALOG] = json.dumps(payload).encode()
+        replica, _, observation, settlement, identity = self.cold_custody_settlement()
+        self.finish_native_retirement(settlement, identity)
+        replica.remove()
+        status = self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
+        self.profile_scope.close()
+        self.assertEqual(self.journal.status(), status)
+        root = self.scratch / ".local/state/oc-sandbox/google/registrations/fixture"
+        raw = (root / "registration.json").read_bytes()
+        self.assertEqual(json.loads(raw).get("historical_catalog_models"), [_FLASH])
+        self.assertNotIn(b"gemini-fixture", raw)
+        self.assertEqual(self.read_historical_catalog().models, (_FLASH,))
+
+    def test_cold_retirement_rejects_mismatched_completion_and_invalid_models(self):
+        replica, _, observation, settlement, identity = self.cold_custody_settlement()
+        self.finish_native_retirement(settlement, identity)
+        replica.remove()
+        observed = settlement["observed"]
+        for bad_observation in (
+            object(),
+            replace(observed, completion=object()),
+            replace(observed, gemini_models=cast(tuple[str, ...], [_FLASH])),
+            replace(observed, gemini_models=(_FLASH,) * 2),
+            replace(observed, gemini_models=("invalid model!",)),
+            replace(observed, gemini_models=tuple(f"fixture-{index}" for index in range(129))),
+        ):
+            invalid = settlement | {"observed": bad_observation}
+            with self.subTest(observation=bad_observation):
+                with self.assertRaises(registration.RegistrationUnavailable):
+                    self.profile.complete_cold_custody(observation, **invalid, authorized=lambda: True)
+        self.profile_scope.close()
+        self.assertIs(self.journal.status().phase, registration.Phase.COLD_CHECKING)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.read_historical_catalog()
+
+    def test_cold_retirement_refuses_incomplete_enrollment_spend_before_publication(self):
+        replica, _, observation, settlement, identity = self.cold_custody_settlement()
+        self.finish_native_retirement(settlement, identity)
+        replica.remove()
+        held = self.profile.spend_metadata.__self__
+        legacy = replace(held._record, enrollment_metadata_spent=0)
+        held._slot.store(legacy)
+        held._record = legacy
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "retirement is incomplete"):
+            self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
+        self.profile_scope.close()
+        self.assertIs(self.journal.status().phase, registration.Phase.COLD_CHECKING)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.read_historical_catalog()
+
+    def test_changed_cold_source_never_exposes_terminal_catalog(self):
+        replica, _, observation, settlement, identity = self.cold_custody_settlement()
+        self.finish_native_retirement(settlement, identity)
+        replica.remove()
+        self.credential.write_bytes(b"replacement fixture bytes")
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, "credential content changed"):
+            self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
+        self.profile_scope.close()
+        self.assertIs(self.journal.status().phase, registration.Phase.COLD_CHECKING)
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.read_historical_catalog()
+
+    def test_failed_ready_marker_never_exposes_terminal_catalog(self):
+        replica, _, observation, settlement, identity = self.cold_custody_settlement()
+        self.finish_native_retirement(settlement, identity)
+        replica.remove()
+        real_write = os.pwrite
+
+        def interrupt_publication(fd, data, offset):
+            if data == b"R":
+                raise KeyboardInterrupt
+            return real_write(fd, data, offset)
+
+        with patch.object(registration.os, "pwrite", side_effect=interrupt_publication):
+            with self.assertRaises(KeyboardInterrupt):
+                self.profile.complete_cold_custody(observation, **settlement, authorized=lambda: True)
+        self.profile_scope.close()
+        with self.assertRaisesRegex(registration.RegistrationUnavailable, _CATALOG_REFUSAL):
+            self.read_historical_catalog()
+
+    def test_post_ready_runtime_failure_withholds_catalog_but_keeps_historical_receipt(self):
+        payload = json.loads(self.responses[CATALOG])
+        payload["models"][_FLASH] = payload["models"]["gemini-fixture"]
+        self.responses[CATALOG] = json.dumps(payload).encode()
+        root, unit = self.make_replica_root()
+        held = self.profile.spend_metadata.__self__
+        self.native_gate.side_effect = lambda: _NATIVE_CURRENT(held)
+        process = Mock()
+        process.poll.return_value = None
+        service = NativeService(unit, process, "fixture")
+        identity = NativeInvocation(unit, "c" * 32, b"/fixture", 123)
+        object.__setattr__(service, "attested", identity)
+        acp = object.__new__(NativeEnrollmentAcp)
+        acp._process = process
+        acp.initialize = Mock()
+        acp.open_metadata_session = Mock()
+        acp.finish_metadata_session = Mock()
+        acp.drain_retired_metadata = Mock(side_effect=lambda: setattr(acp, "_drained_cold_session", True))
+
+        @contextmanager
+        def opened(*_, replica, authorized, after_stop, **_kwargs):
+            replica.reserve_spawn(authorized)
+            try:
+                yield service
+            finally:
+                object.__setattr__(service, "retired", identity)
+                after_stop()
+
+        @contextmanager
+        def custody(_check):
+            try:
+                yield self.profile
+            finally:
+                self.profile_scope.close()
+
+        @contextmanager
+        def runtime_scope():
+            yield
+            self.assertIs(self.journal.status().phase, registration.Phase.COLD_RETIREMENT_OBSERVED)
+            raise RuntimeError("synthetic post-ready runtime failure")
+
+        def accept(route, _deadline):
+            return self.peers[route].channel()
+
+        enrollment = self.check.enrollment
+        runtime = SimpleNamespace(
+            build=SimpleNamespace(digest=enrollment.build_digest), root=root, custody=None, certificate=Path("/fixture/ca"),
+            listeners=Mock(return_value=nullcontext((Mock(), accept))),
+        )
+        with (patch.object(self.journal, "begin_cold_check", return_value=self.check),
+              patch.object(self.journal, "cold_profile", side_effect=custody),
+              patch.object(metadata_workflow, "open_cold_service", side_effect=opened),
+              patch.object(metadata_workflow, "reserve_native_unit", return_value=unit),
+              patch.object(metadata_workflow, "NativeEnrollmentAcp", return_value=acp),
+              patch.object(metadata_workflow, "BoundGoogleCatalog") as published,
+              patch.object(NativeService, "invocation", return_value=identity)):
+            with self.assertRaisesRegex(RuntimeError, "synthetic post-ready runtime failure"):
+                metadata_workflow.reopen_metadata(
+                    self.journal, enrollment, runtime, runtime_scope=runtime_scope(), destination=self.destination,
+                    authorized=lambda: True, fence=self.fence,
+                )
+        published.assert_not_called()
+        self.assertEqual(self.read_historical_catalog(), registration.HistoricalGoogleCatalog((_FLASH,)))
 
     def test_unstaged_cold_attempt_cannot_send_a_refresh(self):
         self.native_gate.side_effect = lambda: _NATIVE_CURRENT(self.profile.spend_metadata.__self__)
