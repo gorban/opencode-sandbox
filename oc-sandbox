@@ -571,8 +571,14 @@ SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY="" HARDENING=""
 # Sets SECCOMP to a profile path checked just now, or fails. HARDENING names the profile digest
 # and core limit; reused sidecars carry it in their config label and are recreated when it differs.
 ensure_seccomp() {
-  local source digest
+  local source digest state
   if [[ -z $SECCOMP ]]; then
+    # One spelling on every run, whatever HOME spelling started it (/home or /var/home): the
+    # host's own resolution of the trusted state directory. A reused agent's applied profile
+    # option must then equal it exactly, with no link followed when it is checked.
+    state=$(host_python -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$STATE") \
+      && [[ $state == /* && $state != *$'\n'* ]] \
+      || { echo "could not resolve $STATE on the host" >&2; return 1; }
     source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
       && [[ $source == /* && $source != *$'\n'* ]] \
       || { echo "Podman reported no usable default seccomp profile" >&2; return 1; }
@@ -580,7 +586,7 @@ ensure_seccomp() {
       || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
     digest=$(printf '%s' "$SECCOMP_BODY" | sha256sum) && digest=${digest%% *}
     [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
-    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
+    SECCOMP="$state/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
   fi
   # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
   host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
@@ -589,17 +595,14 @@ ensure_seccomp() {
     || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
 }
 
-RUNNING_AGENT_PY='import json, os, sys
+RUNNING_AGENT_PY='import json, sys
 label, options, limits, hardening, seccomp = sys.argv[1:]
 options, limits = json.loads(options), json.loads(limits)
 levels = [o for o in options if isinstance(o, str) and o.startswith("label=level:")]
-profiles = [o for o in options if isinstance(o, str) and o.startswith("seccomp=")]
 cores = [x for x in limits if isinstance(x, dict) and x.get("Name") == "RLIMIT_CORE"]
-# The same stored profile may be named through /home or /var/home; compare the resolved files.
-same = (len(profiles) == 1 and os.path.isabs(profiles[0][8:])
-        and os.path.realpath(profiles[0][8:]) == os.path.realpath(seccomp))
-sys.exit(0 if label == hardening and len(levels) <= 1 and same and isinstance(options, list)
-         and sorted(options) == sorted(["no-new-privileges", *profiles, *levels])
+# The profile option must name the stored profile exactly, as ensure_seccomp spells it.
+sys.exit(0 if label == hardening and len(levels) <= 1 and isinstance(options, list)
+         and sorted(options) == sorted(["no-new-privileges", "seccomp=" + seccomp, *levels])
          and cores == [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}] else 1)'
 running_agent_current() {  # dies unless the running agent runs under the current profile and core limit
   local -a applied

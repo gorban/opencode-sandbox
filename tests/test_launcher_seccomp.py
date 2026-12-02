@@ -341,18 +341,21 @@ echo reused
         body = re.search(r"^running_agent_current\(\) \{.*?^\}$", LAUNCHER.read_text(), re.MULTILINE | re.DOTALL)
         self.assertNotIn("oc.provider", body.group(0))
 
-    def test_another_spelling_of_the_same_profile_is_reused(self):
+    def test_only_the_exact_stored_spelling_is_accepted(self):
+        # No link is followed at check time: a leaf or parent link, another spelling of the same
+        # file, a relative value and "unconfined" are all refused, wherever the launcher runs.
         with tempfile.TemporaryDirectory() as scratch:
             real = Path(scratch) / "var-home" / "state"
             real.mkdir(parents=True)
             (real / "seccomp-p.json").write_text("{}")
             (Path(scratch) / "home").symlink_to(real.parent)
-            profile = str(Path(scratch) / "home" / "state" / "seccomp-p.json")
-            # A relative value would resolve against the working directory, which the sandbox can write.
+            (Path(scratch) / "leaf.json").symlink_to(real / "seccomp-p.json")
             (Path(scratch) / "unconfined").symlink_to(real / "seccomp-p.json")
-            for applied, accepted in ((str(real / "seccomp-p.json"), True), (profile, True),
-                                      (str(Path(scratch) / "other.json"), False), ("unconfined", False),
-                                      ("home/state/seccomp-p.json", False)):
+            profile = str(real / "seccomp-p.json")
+            for applied, accepted in ((profile, True),
+                                      (str(Path(scratch) / "home" / "state" / "seccomp-p.json"), False),
+                                      (str(Path(scratch) / "leaf.json"), False), ("unconfined", False),
+                                      ("var-home/state/seccomp-p.json", False), (profile + "/", False)):
                 with self.subTest(applied=applied):
                     output = "\n".join((self.CURRENT, json.dumps(["no-new-privileges", f"seccomp={applied}"]),
                                          json.dumps(self.LIMITS)))
@@ -417,6 +420,31 @@ ensure_seccomp
 """
             return subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False,
                                   timeout=60)
+
+    def test_the_profile_is_named_through_the_resolved_state_directory(self):
+        source = LAUNCHER.read_text()
+        start = source.index('SECCOMP="" SECCOMP_DIGEST=""')
+        ensure = source[start:source.index("\n}\n", start) + 3]
+        programs = "\n".join(
+            "{}='{}'".format(name, embedded(name)) for name in ("SECCOMP_PY", "SECCOMP_CHECK_PY", "SECCOMP_WRITE_PY")
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "real-state").mkdir(mode=0o700)
+            (root / "state").symlink_to(root / "real-state")
+            (root / "default.json").write_text(json.dumps(default_profile()))
+            script = f"""set -euo pipefail
+STATE={root}/state
+pm() {{ printf '%s\\n' {root}/default.json; }}
+host_python() {{ {sys.executable} -I "$@"; }}
+{programs}
+{ensure}
+ensure_seccomp
+printf '%s\\n' "$SECCOMP"
+"""
+            result = subprocess.run(["/usr/bin/bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.path.dirname(result.stdout.strip()), str((root / "real-state").resolve()))
 
     def test_a_changed_profile_is_replaced_before_the_next_start(self):
         for between in ('printf "{}" > "$SECCOMP"', 'rm -f "$SECCOMP"', 'rm -f "$SECCOMP"; mkfifo "$SECCOMP"',
