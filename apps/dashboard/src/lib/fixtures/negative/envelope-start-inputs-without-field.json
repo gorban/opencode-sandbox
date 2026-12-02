@@ -24,10 +24,7 @@
   "expect": {
     "error": "FRAME_INVALID",
     "path": "/error",
-    "stage": "semantic",
-    "pending": [
-      "semantic-validator"
-    ]
+    "stage": "semantic"
   },
   "defect": "START_INPUTS_INVALID needs field and reason (a semantic rule: the schema has no branch for it, L12)",
   "repair": [
