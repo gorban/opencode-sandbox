@@ -59,11 +59,12 @@ bad() {
   local name=$1
   fail=$((fail + 1)); echo "FAIL $name"; sed 's/^/     | /' "$scratch/err"
 }
-expect_refused() { # expect_refused NAME [COMMAND]
-  local name=$1 command=${2:-test}
+# expect_refused NAME MESSAGE [COMMAND]: run.sh must exit non-zero before podman and print MESSAGE, so each case pins its own check.
+expect_refused() {
+  local name=$1 message=$2 command=${3:-test}
   attempt "$command"
-  if ((status != 0)) && [[ ! -e $scratch/podman.calls ]] && grep -q "run.sh: refusing" "$scratch/err"; then ok "$name"; else
-    bad "$name (status $status, podman called: $([[ -e $scratch/podman.calls ]] && echo yes || echo no))"; fi
+  if ((status != 0)) && [[ ! -e $scratch/podman.calls ]] && grep -qF -- "$message" "$scratch/err"; then ok "$name"; else
+    bad "$name (status $status, wanted \"$message\", podman called: $([[ -e $scratch/podman.calls ]] && echo yes || echo no))"; fi
 }
 
 # Control: a clean tree reaches Podman, so the refusals below are the staging check and not a setup error.
@@ -74,23 +75,23 @@ if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok 
 # 1. A committed symlink to a file outside the checkout.
 ln -s ../../../../../../outside.json "$repo/$fx/linked.json"
 g add -A && g commit -q -m "commit a symlink"
-expect_refused "committed symlink is refused before podman"
+expect_refused "committed symlink is refused before podman" "run.sh: refusing to stage a symlink"
 g rm -q -f "$fx/linked.json" && g commit -q -m "drop it"
 
 # 2. An untracked symlink.
 ln -s ../../../../../../outside.json "$repo/$fx/untracked-link.json"
-expect_refused "untracked symlink is refused before podman"
+expect_refused "untracked symlink is refused before podman" "run.sh: refusing to stage a symlink"
 rm -f "$repo/$fx/untracked-link.json"
 
 # 3. A tracked regular file replaced by a symlink in the working tree (index still says 100644).
 rm -f "$repo/$fx/ok.json" && ln -s ../../../../../../outside.json "$repo/$fx/ok.json"
-expect_refused "tracked file turned into a symlink is refused before podman"
+expect_refused "tracked file turned into a symlink is refused before podman" "run.sh: refusing to stage a symlink"
 rm -f "$repo/$fx/ok.json" && g checkout -q -- "$fx/ok.json"
 
 # 4. A symlinked directory.
 mkdir "$scratch/outdir" && printf '{}\n' > "$scratch/outdir/x.json"
 ln -s ../../../../../../outdir "$repo/$fx/dirlink"
-expect_refused "untracked directory symlink is refused before podman"
+expect_refused "untracked directory symlink is refused before podman" "run.sh: refusing to stage a symlink"
 rm -f "$repo/$fx/dirlink"
 
 # 5. A tracked directory replaced by a symlink whose own name is ignored. git ls-files -c still lists the files
@@ -101,14 +102,14 @@ printf 'sub\n' > "$repo/.git/info/exclude"
 swap_sub() { rm -rf "$repo/$fx/sub" && ln -s ../../../../../../outdir "$repo/$fx/sub"; }
 restore_sub() { rm -rf "$repo/$fx/sub"; g checkout -q -- "$fx/sub"; : > "$repo/.git/info/exclude"; }
 swap_sub
-expect_refused "ignored symlinked parent directory is refused before podman"
+expect_refused "ignored symlinked parent directory is refused before podman" "run.sh: refusing to stage through a symlinked directory"
 restore_sub
 
 # 6. A staged root (apps/dashboard) replaced by an ignored symlink to a copy of itself.
 mv "$repo/apps/dashboard" "$repo/apps/dashboard.real"
 ln -s dashboard.real "$repo/apps/dashboard"
 printf '/apps/dashboard\n' > "$repo/.git/info/exclude"
-expect_refused "ignored symlinked staged root is refused before podman"
+expect_refused "ignored symlinked staged root is refused before podman" "run.sh: refusing to stage through a symlinked directory"
 rm -f "$repo/apps/dashboard"; mv "$repo/apps/dashboard.real" "$repo/apps/dashboard"; : > "$repo/.git/info/exclude"
 
 # 7. A parent swapped for a link after the check and before rsync runs (the race). The rsync stub makes the swap
@@ -121,7 +122,7 @@ exec "$real_rsync" "\$@"
 STUB
 chmod +x "$scratch/bin/rsync"
 printf 'sub\n' > "$repo/.git/info/exclude"
-expect_refused "a parent swapped for a link during the copy is refused before podman"
+expect_refused "a parent swapped for a link during the copy is refused before podman" "run.sh: refusing to stage through a symlinked directory"
 rm -f "$scratch/bin/rsync"; restore_sub
 
 # 8. The install inputs. `install` is the only networked command, and its stubbed Podman must never be reached with a
@@ -131,10 +132,23 @@ if [[ -e $scratch/podman.calls ]] && ! grep -q refusing "$scratch/err"; then ok 
 for input in package.json package-lock.json; do
   cp "$repo/$rel/$input" "$scratch/linked-$input"
   rm -f "$repo/$rel/$input" && ln -s "$scratch/linked-$input" "$repo/$rel/$input"
-  expect_refused "install refuses a symlinked $input before podman" install
-  expect_refused "test refuses a symlinked $input before podman" test
+  expect_refused "install refuses a symlinked $input before podman" "run.sh: refusing to use $input" install
+  expect_refused "test refuses a symlinked $input before podman" "run.sh: refusing to use $input" test
   rm -f "$repo/$rel/$input" && g checkout -q -- "$rel/$input"
 done
+
+# 9. package.json swapped for a link after the top-level input check and before the copy in install_deps. The first command
+# run.sh executes between the two checks is sha256sum (the lock hash), so a stub there makes the swap and then runs the
+# real one; only the second check, right before the copy, can refuse it.
+real_sha256sum=$(command -v sha256sum)
+cat > "$scratch/bin/sha256sum" <<STUB
+#!/bin/sh
+rm -f "$repo/$rel/package.json" && ln -s "$scratch/linked-package.json" "$repo/$rel/package.json"
+exec "$real_sha256sum" "\$@"
+STUB
+chmod +x "$scratch/bin/sha256sum"
+expect_refused "install refuses package.json swapped for a link before the copy" "run.sh: refusing to use package.json" install
+rm -f "$scratch/bin/sha256sum" "$repo/$rel/package.json" && g checkout -q -- "$rel/package.json"
 
 # Control again: after removing everything, the tree is accepted.
 attempt
