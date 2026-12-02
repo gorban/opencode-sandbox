@@ -68,9 +68,8 @@ def trusted_directory(path, home):
     sandbox = (home / 'opencode-sandbox').resolve()
     if path.is_relative_to(sandbox):
         raise ValueError('The publisher checkout must be outside the sandbox home')
-    for item in (path, *path.parents):
-        if not item.is_relative_to(home):
-            break
+    # The path and its parents up to and including home: the ancestors under home form a prefix.
+    for item in (path, *(parent for parent in path.parents if parent.is_relative_to(home))):
         info = item.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError('Publisher checkout or Git directory is not owner-controlled')

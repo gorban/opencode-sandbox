@@ -5,7 +5,7 @@
 # third-party code, so the container gets as little as possible and SELinux
 # confinement stays on:
 #   - each run copies only the paths the specs and the generator read
-#     (apps/dashboard, this harness, and the two spike fixture sources),
+#     (apps/dashboard, this harness, the walkthrough whose 2.2 allowlist a spec compares, and the two spike fixture sources),
 #     tracked and untracked but not ignored, without .git, into a private 0700 staging directory, and
 #     mounts that copy read-only with a private SELinux label; the checkout itself is never mounted;
 #     a symlink as a file or as any parent directory on a path makes the run fail, never skip or follow;
@@ -15,17 +15,21 @@
 #     process count and memory are capped;
 #   - every run except `install` has no network, and a missing or stale
 #     dependency cache is an error, never an implicit install.
-# The two writers also mount the staged tree read-only. Only one host-made
-# output directory (a copy of the fixtures or schema directory) is bound
+# The writers also mount the staged tree read-only. Only one host-made
+# output directory (a copy of the fixtures, schema, generated or broad-fixture directory) is bound
 # read-write over its place in the tree, so the container cannot replace any
 # ancestor. After the container exits, copy_back.py (host Python, isolated
 # mode) normalises and checks that output without following links, refuses
 # any entry that is not a regular file or a directory, and copies back only
-# the expected outputs: manifest.json and the fixture files it lists, or
-# schema/index.json and schema/DIGEST.
+# the expected outputs: manifest.json and the fixture files it lists,
+# schema/index.json and schema/DIGEST, the closed names of generated/ (the
+# three validators-*.ts files, or types.ts), or the closed names of the broad
+# fixture (harness/broad-fixture/: its schema/ and generated/ files, the
+# generated .ts files stored with .txt added so no scanner reads them as source).
 #
 # Usage: run.sh install | test | cover | typecheck | exec <cmd...>
 #        run.sh write-fixtures | write-schema-index [--check]
+#        run.sh write-validators [--check] | write-types [--check] | write-broad-fixture [--check]
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
@@ -70,8 +74,8 @@ exec 9>"$stage/.lock.new"
 flock -n 9
 mv -- "$stage/.lock.new" "$stage/.lock"
 trap 'remove_dir "$stage"' EXIT
-staged_paths=(apps/dashboard "$rel_harness" docs/prds/spikes/m/dashboard-design/brief/fixtures
-  docs/prds/spikes/m/web-ui/fixtures)
+staged_paths=(apps/dashboard "$rel_harness" docs/prds/spikes/m/ui-contract/WALKTHROUGH.md
+  docs/prds/spikes/m/dashboard-design/brief/fixtures docs/prds/spikes/m/web-ui/fixtures)
 
 # Refuse, rather than skip or follow, anything the copy below would drop or redirect:
 #   - a symlink leaf (committed, untracked or a typechange of a tracked file), a mode-120000 index
@@ -85,7 +89,7 @@ staged_paths=(apps/dashboard "$rel_harness" docs/prds/spikes/m/dashboard-design/
 # A parent swapped to a link and back during the copy is not detected: an accepted residual, since
 # anything able to do that can already write the checkout, and the bytes still face every spec.
 refuse_nonregular() {
-  local rec path dir rest part prefix bad=0
+  local rec path dir rest part prefix kind bad=0
   local -A seen=()
   check_chain() { # check_chain DIR: refuse a symlink at DIR or at any ancestor below the repository root
     local chain=$1
@@ -97,7 +101,10 @@ refuse_nonregular() {
       [[ -z ${seen["$prefix"]:-} ]] || continue
       seen["$prefix"]=1
       if [[ -L "$repo/$prefix" ]]; then
-        printf 'run.sh: refusing to stage through a symlinked directory: %q\n' "$prefix" >&2; bad=1
+        # A staged root can be a single file (WALKTHROUGH.md); a link to anything that is not a directory is named a file.
+        kind="file"
+        if [[ -d "$repo/$prefix" ]]; then kind="directory"; fi
+        printf 'run.sh: refusing to stage through a symlinked %s: %q\n' "$kind" "$prefix" >&2; bad=1
       fi
     done
   }
@@ -208,5 +215,28 @@ case $cmd in
     else
       echo "run.sh: write-schema-index takes no arguments or exactly --check" >&2; exit 2
     fi ;;
-  *) echo "usage: run.sh install|test|cover|typecheck|exec <cmd...>|write-fixtures|write-schema-index [--check]" >&2; exit 2 ;;
+  write-validators | write-types)
+    kind=${cmd#write-}
+    if (($# == 1)) && [[ $1 == --check ]]; then
+      run none ro,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/codegen.cli.ts" "$kind" --check
+    elif (($# == 0)); then
+      stage_out "$rel_lib/contract/generated"
+      run none ro,Z O -v "$stage/out:/work/repo/$rel_lib/contract/generated:rw,Z" -- \
+        "${tsx[@]}" "/work/repo/$rel_lib/contract/codegen.cli.ts" "$kind"
+      copy_back "$kind"
+    else
+      echo "run.sh: $cmd takes no arguments or exactly --check" >&2; exit 2
+    fi ;;
+  write-broad-fixture)
+    if (($# == 1)) && [[ $1 == --check ]]; then
+      run none ro,Z O -- "${tsx[@]}" "/work/repo/$rel_lib/contract/broad-fixture.cli.ts" --check
+    elif (($# == 0)); then
+      stage_out "$rel_harness/broad-fixture"
+      run none ro,Z O -v "$stage/out:/work/repo/$rel_harness/broad-fixture:rw,Z" -- \
+        "${tsx[@]}" "/work/repo/$rel_lib/contract/broad-fixture.cli.ts"
+      copy_back broad
+    else
+      echo "run.sh: write-broad-fixture takes no arguments or exactly --check" >&2; exit 2
+    fi ;;
+  *) echo "usage: run.sh install|test|cover|typecheck|exec <cmd...>|write-fixtures|write-schema-index [--check]|write-validators [--check]|write-types [--check]|write-broad-fixture [--check]" >&2; exit 2 ;;
 esac

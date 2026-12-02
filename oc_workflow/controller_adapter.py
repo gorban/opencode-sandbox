@@ -44,9 +44,11 @@ from oc_workflow.ports import (
     OBSERVE_ONLY_ALLOWED_EFFECTS,
     OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS,
     SEMANTICS_VERSION_WAVE1,
+    SEMANTICS_VERSION_WAVE2_STATECHART,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
     SUPERVISION_METERED_EFFECTS,
     WAVE1_ALLOWED_EFFECTS,
+    WAVE2_STATECHART_ALLOWED_EFFECTS,
     ClockPort,
     EffectiveTargetScope,
     LaneCaps,
@@ -458,13 +460,143 @@ def _build_supervision_run_lease_body(
     }
 
 
+def _validate_wave2_statechart_request_fields(
+    req: WorkflowRunLeaseRequest,
+) -> tuple[dict[str, str], dict[str, int], list[str], list[str], str, str, str]:
+    """Validate Wave 2C statechart lease request fields and return canonical body components."""
+    from oc_workflow.statechart_v2 import validate_worker_target_name
+
+    if req.inputs is None:
+        raise WorkflowSchemaError(
+            "MISSING_RUN_INPUTS",
+            "wave2-statechart-v1 lease request requires closed 5-field req.inputs",
+        )
+    params = validate_run_parameters_wave1(req.inputs)
+    if not _safe_str_equal(compute_run_parameters_digest(params), req.run_parameters_digest):
+        raise WorkflowPolicyError(
+            "RUN_PARAMETERS_DIGEST_MISMATCH",
+            "req.inputs canonical digest does not match req.run_parameters_digest",
+        )
+    if params["instance_name"] != req.instance_name:
+        raise WorkflowPolicyError(
+            "INSTANCE_NAME_MISMATCH",
+            "req.inputs['instance_name'] does not match req.instance_name",
+        )
+    route_pools_digest = validate_hex_sha256(req.route_pools_digest, label="route_pools_digest")
+    stage_contracts_digest = validate_hex_sha256(
+        req.stage_contracts_digest, label="stage_contracts_digest"
+    )
+    worker_target = validate_worker_target_name(req.worker_target)
+    if req.task_inputs_provenance not in ("operator_input", "worker_derived"):
+        raise WorkflowSchemaError("INVALID_TASK_INPUTS_PROVENANCE", "Invalid task_inputs_provenance")
+    nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
+    signals = sorted(set(req.allowed_orchestrator_signals))
+    effects = sorted(set(req.reachable_effects))
+    unknown_effects = sorted(set(effects) - WAVE2_STATECHART_ALLOWED_EFFECTS)
+    if unknown_effects:
+        raise WorkflowPolicyError(
+            _ERR_DISALLOWED_REACHABLE_EFFECT,
+            f"Unknown reachable_effects for {req.semantics_version}: {', '.join(unknown_effects)}",
+        )
+    if req.autonomy == "observe_only" and not set(effects).issubset(OBSERVE_ONLY_ALLOWED_EFFECTS):
+        raise WorkflowPolicyError(
+            _ERR_DISALLOWED_REACHABLE_EFFECT,
+            "observe_only wave2-statechart-v1 request carries non-observe effects",
+        )
+    summary = req.display_summary
+    if type(summary) is not str or not summary:
+        raise WorkflowPolicyError(
+            "MISSING_DISPLAY_SUMMARY",
+            "wave2-statechart-v1 lease request requires host-rendered display_summary",
+        )
+    check_no_control_or_bidi(summary, label="display_summary", allow_newlines=True)
+    summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+    probe_body = {
+        "autonomy": req.autonomy,
+        "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+        "decisions_caps": {"max_spend_microusd": req.max_decisions_spend_microusd},
+        "display_summary": summary,
+        "display_summary_sha256": summary_sha,
+        "lane_caps": req.lane_caps.to_canonical_dict(),
+        "route_kind": req.route_kind,
+        "route_pools_digest": route_pools_digest,
+        "stage_contracts_digest": stage_contracts_digest,
+        "target_scope": req.requested_target_scope.to_canonical_dict(),
+        "task_inputs_provenance": req.task_inputs_provenance,
+        "worker_target": worker_target,
+        "workflow_id": req.workflow_id,
+    }
+    try:
+        oc_controller._validate_worker_target(worker_target, probe_body["target_scope"])
+        oc_controller._validate_statechart_display_summary(probe_body)
+    except oc_controller.InvalidRequest as exc:
+        raise WorkflowPolicyError(
+            "INVALID_DISPLAY_SUMMARY",
+            "display_summary or worker_target failed controller statechart validation",
+        ) from exc
+    return (
+        params,
+        nudge_caps,
+        signals,
+        effects,
+        route_pools_digest,
+        stage_contracts_digest,
+        summary_sha,
+    )
+
+
+def _build_wave2_statechart_run_lease_body(
+    actor: Principal,
+    req: WorkflowRunLeaseRequest,
+    *,
+    covered_lease_expires_at_ms: int,
+) -> dict[str, Any]:
+    (
+        params,
+        nudge_caps,
+        signals,
+        effects,
+        route_pools_digest,
+        stage_contracts_digest,
+        summary_sha,
+    ) = _validate_wave2_statechart_request_fields(req)
+    return {
+        "allowed_orchestrator_signals": signals,
+        "autonomy": req.autonomy,
+        "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+        "decisions_caps": {"max_spend_microusd": req.max_decisions_spend_microusd},
+        "display_summary": req.display_summary,
+        "display_summary_sha256": summary_sha,
+        "expires_at_ms": covered_lease_expires_at_ms,
+        "inputs": dict(params),
+        "is_resume_batch": False,
+        "lane_caps": req.lane_caps.to_canonical_dict(),
+        "nudge_caps": nudge_caps,
+        "owner_role": req.owner_role,
+        "reachable_effects": effects,
+        "requested_by": actor.identifier,
+        "resume_from_run_id": None,
+        "route_kind": req.route_kind,
+        "route_pools_digest": route_pools_digest,
+        "run_id": req.run_id,
+        "semantics_version": SEMANTICS_VERSION_WAVE2_STATECHART,
+        "spec_digest": req.spec_digest,
+        "stage_contracts_digest": stage_contracts_digest,
+        "target_scope": req.requested_target_scope.to_canonical_dict(),
+        "task_inputs_provenance": req.task_inputs_provenance,
+        "worker_target": req.worker_target,
+        "workflow_id": req.workflow_id,
+        "workflow_plan_digest": req.workflow_plan_digest,
+    }
+
+
 def build_workflow_run_lease_body(
     actor: Principal,
     req: WorkflowRunLeaseRequest,
     *,
     covered_lease_expires_at_ms: int,
 ) -> dict[str, Any]:
-    """Build and validate the closed DP-47 workflow_run_lease covered body (Wave 1 or Wave 2 supervision)."""
+    """Build and validate the closed DP-47 workflow_run_lease covered body."""
     if actor.role != Role.OPERATOR:
         raise WorkflowAuthError(_ERR_UNSUPPORTED_ROLE, "workflow_run_lease requires OPERATOR actor")
     require_strict_int(
@@ -472,6 +604,10 @@ def build_workflow_run_lease_body(
     )
     if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
         return _build_supervision_run_lease_body(
+            actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
+        )
+    if req.semantics_version == SEMANTICS_VERSION_WAVE2_STATECHART:
+        return _build_wave2_statechart_run_lease_body(
             actor, req, covered_lease_expires_at_ms=covered_lease_expires_at_ms
         )
     if req.semantics_version != SEMANTICS_VERSION_WAVE1:
@@ -584,6 +720,18 @@ def _resume_entry_to_body_dict(entry: WorkflowResumeBatchEntry) -> dict[str, Any
         _validate_supervision_resume_entry(entry)
         base["semantics_version"] = SEMANTICS_VERSION_WAVE2_SUPERVISION
         return base
+    if entry.semantics_version == SEMANTICS_VERSION_WAVE2_STATECHART:
+        unknown_effects = sorted(set(entry.reachable_effects) - WAVE2_STATECHART_ALLOWED_EFFECTS)
+        if unknown_effects or (
+            entry.autonomy == "observe_only"
+            and not set(entry.reachable_effects).issubset(OBSERVE_ONLY_ALLOWED_EFFECTS)
+        ):
+            raise WorkflowPolicyError(
+                _ERR_DISALLOWED_REACHABLE_EFFECT,
+                "Disallowed resume reachable_effects for wave2-statechart-v1",
+            )
+        base["semantics_version"] = SEMANTICS_VERSION_WAVE2_STATECHART
+        return base
     if entry.semantics_version != SEMANTICS_VERSION_WAVE1:
         raise WorkflowSchemaError(
             _ERR_UNSUPPORTED_SEMANTICS_VERSION,
@@ -690,6 +838,10 @@ def _flush_tombstones_in_tx(
             (now_us, run_id),
         )
         conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
+            (run_id,),
+        )
+        conn.execute(
             """
             INSERT INTO workflow_lease_revocations (
                 run_id, revoked_by, reason, revoked_at_us
@@ -769,6 +921,10 @@ def _best_effort_sqlite_revocation_sync(
                AND status IN ('admitted_staging', 'running', 'paused')
             """,
             (revoked_at_us, run_id),
+        )
+        conn.execute(
+            "DELETE FROM workflow_worker_reservations WHERE run_id = ?",
+            (run_id,),
         )
         conn.execute(
             """
@@ -1058,6 +1214,35 @@ def _grant_matches_pending_request(
     )
 
 
+def _wave2_statechart_reconcile_meta_matches(
+    req: WorkflowRunLeaseRequest,
+    state_meta: Any,
+    persisted_worker: str | None,
+    *,
+    is_terminal: bool = False,
+) -> bool:
+    if req.semantics_version != SEMANTICS_VERSION_WAVE2_STATECHART:
+        return True
+    if not isinstance(state_meta, Mapping) or (
+        not is_terminal and persisted_worker != req.worker_target
+    ):
+        return False
+    expected_summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
+    return (
+        _safe_str_equal(str(state_meta.get("route_pools_digest", "")), req.route_pools_digest or "")
+        and _safe_str_equal(
+            str(state_meta.get("stage_contracts_digest", "")), req.stage_contracts_digest or ""
+        )
+        and _safe_str_equal(str(state_meta.get("worker_target", "")), req.worker_target)
+        and _safe_str_equal(
+            str(state_meta.get("task_inputs_provenance", "")), req.task_inputs_provenance
+        )
+        and _safe_str_equal(
+            str(state_meta.get("display_summary_sha256", "")), expected_summary_sha
+        )
+    )
+
+
 def _reconciled_grant_matches_pending_request(
     grant: WorkflowRunLeaseGrant,
     pending: _PendingLeaseProposal,
@@ -1210,6 +1395,9 @@ def make_engine_admit_fn(
         )
         with engine.store.write_tx() as conn:
             engine.assert_store_not_degraded()
+            from oc_workflow.queue import assert_instance_not_blocked_in_tx
+
+            assert_instance_not_blocked_in_tx(conn, req.instance_name)
             _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
             _assert_run_not_revoked_in_tx(conn, req.run_id)
             active_row = conn.execute(
@@ -1500,6 +1688,301 @@ def make_supervision_admit_fn(
                 started_by=actor.identifier,
                 started_by_role=owner_role,
                 now_wall_us=issued_at_us,
+            )
+            return grant
+
+    return _admit_fn
+
+
+def _assert_wave2_statechart_admit_matches_request(
+    *,
+    req: WorkflowRunLeaseRequest,
+    actor: Principal,
+    plan: Any,
+    params_digest: str,
+    scope: EffectiveTargetScope,
+    autonomy: str,
+    worker_target: str,
+    task_inputs_provenance: str,
+) -> None:
+    ttl_s = max(1, req.requested_ttl_us // 1_000_000)
+    expected_summary = plan.render_display_summary(
+        worker_target=worker_target,
+        task_inputs_provenance=task_inputs_provenance,
+        target_scope=scope,
+        lease_ttl_s=ttl_s,
+    )
+    if (
+        req.semantics_version != SEMANTICS_VERSION_WAVE2_STATECHART
+        or req.workflow_id != plan.workflow_id
+        or not _safe_str_equal(req.spec_digest, plan.spec_digest)
+        or not _safe_str_equal(req.workflow_plan_digest, plan.workflow_plan_digest)
+        or not _safe_str_equal(req.route_pools_digest or "", plan.route_pools_digest)
+        or not _safe_str_equal(req.stage_contracts_digest or "", plan.stage_contracts_digest)
+        or not _safe_str_equal(req.run_parameters_digest, params_digest)
+        or req.worker_target != worker_target
+        or req.task_inputs_provenance != task_inputs_provenance
+        or req.autonomy != autonomy
+        or req.route_kind != plan.route_kind
+        or req.requested_target_scope != scope
+        or frozenset(req.reachable_effects) != frozenset(plan.reachable_effects)
+        or req.owner_principal != actor.identifier
+        or not _safe_str_equal(req.display_summary, expected_summary)
+    ):
+        raise WorkflowPolicyError(
+            "ADMIT_REQUEST_MISMATCH",
+            "wave2-statechart-v1 admission request does not match compiled plan or fresh display_summary",
+        )
+
+
+def _check_wave2_statechart_admit_preconditions_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    state_dir: Path,
+    daemon_incarnation: str,
+    actor: Principal,
+    req: WorkflowRunLeaseRequest,
+    autonomy: str,
+    worker_target: str,
+    reserved_lanes: int,
+) -> None:
+    from oc_workflow.queue import assert_instance_not_blocked_in_tx, assert_worker_capacity_in_tx
+
+    if degraded_marker_present_or_unsafe(state_dir, _DEGRADED_MARKER):
+        raise WorkflowDegradedError("DEGRADED_HALT_RECOVERY_REQUIRED", "Store is degraded")
+    _assert_daemon_session_active_in_tx(conn, daemon_incarnation)
+    _assert_run_not_revoked_in_tx(conn, req.run_id)
+    assert_instance_not_blocked_in_tx(
+        conn,
+        req.instance_name,
+        starting_role="operator" if actor.role == Role.OPERATOR else "orchestrator",
+    )
+    if autonomy != "observe_only":
+        dup_row = conn.execute(
+            """
+            SELECT run_id FROM workflow_runs
+            WHERE instance_name = ?
+              AND is_exclusive = 1
+              AND status IN ('admitted_staging', 'running', 'paused')
+            LIMIT 1
+            """,
+            (req.instance_name,),
+        ).fetchone()
+        if dup_row is not None:
+            raise WorkflowPolicyError(
+                "ACTIVE_INSTANCE_CONFLICT",
+                f"Active exclusive workflow run ({dup_row['run_id']}) already exists for {req.instance_name!r}",
+            )
+    assert_worker_capacity_in_tx(
+        conn,
+        worker_target=worker_target,
+        incoming_reserved_lanes=reserved_lanes,
+    )
+
+
+def make_wave2_statechart_admit_fn(
+    store: WorkflowStore,
+    *,
+    actor: Principal,
+    plan: Any,
+    inputs: Mapping[str, Any],
+    autonomy: str,
+    worker_target: str = "workstation",
+    task_inputs_provenance: str = "worker_derived",
+    target_scope: EffectiveTargetScope | None = None,
+    survives_restart: bool | None = None,
+    daemon_incarnation: str,
+) -> Callable[..., WorkflowRunLeaseGrant]:
+    """Create the single-tx Flow A SQLite admission callback for wave2-statechart-v1 runs."""
+    from oc_workflow.queue import reserve_worker_capacity_in_tx
+
+    params = validate_run_parameters_wave1(inputs)
+    params_digest = compute_run_parameters_digest(params)
+    effective_scope = target_scope or plan.scope
+    effective_survives = plan.survives_restart if survives_restart is None else bool(survives_restart)
+    reserved_lanes = 0 if autonomy == "observe_only" else max(1, plan.parallel_max_branches)
+    lock_json_str = canonical_json_str(
+        {
+            "plan_body": dict(plan.plan_body),
+            "route_pools_digest": plan.route_pools_digest,
+            "semantics_version": plan.semantics_version,
+            "spec_digest": plan.spec_digest,
+            "stage_contracts_digest": plan.stage_contracts_digest,
+            "workflow_id": plan.workflow_id,
+            "workflow_plan_digest": plan.workflow_plan_digest,
+        }
+    )
+
+    def _admit_fn(
+        *,
+        request_id: str,
+        req: WorkflowRunLeaseRequest,
+        issued_at_us: int,
+        grant_expires_at_us: int,
+        grant_boottime_expires_at_us: int,
+        boot_id: str,
+    ) -> WorkflowRunLeaseGrant:
+        _assert_wave2_statechart_admit_matches_request(
+            req=req,
+            actor=actor,
+            plan=plan,
+            params_digest=params_digest,
+            scope=effective_scope,
+            autonomy=autonomy,
+            worker_target=worker_target,
+            task_inputs_provenance=task_inputs_provenance,
+        )
+        nudge_caps = _parse_nudge_caps(req.nudge_caps_json)
+        decisions_caps_json = canonical_json_str(
+            {"max_spend_microusd": req.max_decisions_spend_microusd}
+        )
+        blind_caps_json = canonical_json_str(
+            {"max_spend_microusd": req.max_blind_check_spend_microusd}
+        )
+        summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
+        with store.write_tx() as conn:
+            _check_wave2_statechart_admit_preconditions_in_tx(
+                conn,
+                state_dir=store.state_dir,
+                daemon_incarnation=daemon_incarnation,
+                actor=actor,
+                req=req,
+                autonomy=autonomy,
+                worker_target=worker_target,
+                reserved_lanes=reserved_lanes,
+            )
+            grant_generation = allocate_generations_in_tx(conn, count=1)[0]
+            grant = WorkflowRunLeaseGrant(
+                run_id=req.run_id,
+                workflow_id=req.workflow_id,
+                spec_digest=req.spec_digest,
+                workflow_plan_digest=req.workflow_plan_digest,
+                route_kind=req.route_kind,
+                semantics_version=req.semantics_version,
+                instance_name=req.instance_name,
+                run_parameters_digest=req.run_parameters_digest,
+                lease_request_id=request_id,
+                grant_generation=grant_generation,
+                daemon_incarnation=daemon_incarnation,
+                issued_at_us=issued_at_us,
+                expires_at_us=grant_expires_at_us,
+                owner_principal=req.owner_principal,
+                owner_role=req.owner_role,
+                autonomy=req.autonomy,
+                effective_target_scope=effective_scope,
+                allowed_orchestrator_signals=req.allowed_orchestrator_signals,
+                lane_caps=req.lane_caps,
+                nudge_caps_json=canonical_json_str(nudge_caps),
+                decisions_caps_json=decisions_caps_json,
+                blind_check_caps_json=blind_caps_json,
+                revoked=False,
+                boottime_expires_at_us=grant_boottime_expires_at_us,
+                boot_id=boot_id,
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id,
+                    workflow_rev, semantics_version, route_kind,
+                    source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    plan.workflow_plan_digest,
+                    plan.spec_digest,
+                    plan.workflow_id,
+                    plan.workflow_rev,
+                    plan.semantics_version,
+                    plan.route_kind,
+                    "built-in" if plan.workflow_id.startswith("builtin/") else "operator-authored",
+                    lock_json_str,
+                    issued_at_us,
+                ),
+            )
+            state_meta = canonical_json_str(
+                {
+                    "display_summary_sha256": summary_sha,
+                    "route_pools_digest": plan.route_pools_digest,
+                    "stage_contracts_digest": plan.stage_contracts_digest,
+                    "task_inputs_provenance": task_inputs_provenance,
+                    "worker_target": worker_target,
+                }
+            )
+            lease_caps_json = canonical_json_str(
+                {
+                    "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+                    "decisions_caps": {"max_spend_microusd": req.max_decisions_spend_microusd},
+                    "lane_caps": req.lane_caps.to_canonical_dict(),
+                    "nudge_caps": nudge_caps,
+                }
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_runs (
+                    run_id, workflow_id, spec_digest, workflow_plan_digest,
+                    instance_name, mode, route_kind, semantics_version,
+                    status, pause_reasons_json, autonomy, is_exclusive,
+                    state_version, state_json, run_parameters_json, run_parameters_digest,
+                    lease_request_id, grant_generation, lease_expires_at_us,
+                    lease_boot_id, lease_boottime_expires_at_us,
+                    effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+                    owner_principal, owner_role, started_by, started_by_role,
+                    survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
+                    created_at_us, updated_at_us
+                ) VALUES (?, ?, ?, ?, ?, 'statechart', ?, ?, 'admitted_staging', '[]',
+                          ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}',
+                          ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)
+                """,
+                (
+                    grant.run_id,
+                    grant.workflow_id,
+                    grant.spec_digest,
+                    grant.workflow_plan_digest,
+                    grant.instance_name,
+                    grant.route_kind,
+                    grant.semantics_version,
+                    grant.autonomy,
+                    0 if grant.autonomy == "observe_only" else 1,
+                    state_meta,
+                    canonical_json_str(params),
+                    params_digest,
+                    request_id,
+                    grant.grant_generation,
+                    grant.expires_at_us,
+                    grant.boot_id,
+                    grant.boottime_expires_at_us,
+                    canonical_json_str(effective_scope.to_canonical_dict()),
+                    lease_caps_json,
+                    grant.owner_principal,
+                    grant.owner_role,
+                    actor.identifier,
+                    req.owner_role,
+                    1 if effective_survives else 0,
+                    issued_at_us,
+                    issued_at_us,
+                ),
+            )
+            reserve_worker_capacity_in_tx(
+                conn,
+                run_id=grant.run_id,
+                worker_target=worker_target,
+                reserved_lanes=reserved_lanes,
+                created_at_us=issued_at_us,
+                exclude_run_id=grant.run_id,
+            )
+            append_workflow_event_in_tx(
+                conn,
+                run_id=grant.run_id,
+                event_type="run_admitted_staging",
+                payload={
+                    "grant_generation": grant.grant_generation,
+                    "lease_request_id": request_id,
+                    "route_pools_digest": plan.route_pools_digest,
+                    "stage_contracts_digest": plan.stage_contracts_digest,
+                    "worker_target": worker_target,
+                    "workflow_plan_digest": plan.workflow_plan_digest,
+                },
+                now_us=issued_at_us,
             )
             return grant
 
@@ -1811,6 +2294,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if req.semantics_version not in (
             SEMANTICS_VERSION_WAVE1,
             SEMANTICS_VERSION_WAVE2_SUPERVISION,
+            SEMANTICS_VERSION_WAVE2_STATECHART,
         ):
             raise _unsupported_semantics_error(req.semantics_version)
         require_strict_int(req.requested_ttl_us, label="requested_ttl_us", min_value=1)
@@ -2533,12 +3017,20 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                         error_message="No workflow_runs row found for lease_request_id",
                     )
                 run_id = str(row["run_id"])
-                is_revoked = self._is_run_revoked_in_store_or_fs(conn, run_id, str(row["status"]))
+                run_status = str(row["status"])
+                is_terminal = run_status in ("completed", "failed", "cancelled", "revoked")
+                is_revoked = self._is_run_revoked_in_store_or_fs(conn, run_id, run_status)
                 grant = _grant_from_sql_row(
                     row,
                     daemon_incarnation=self.daemon_incarnation,
                     revoked=is_revoked,
                 )
+                state_meta = json.loads(str(row["state_json"] or "{}"))
+                res_row = conn.execute(
+                    "SELECT worker_target FROM workflow_worker_reservations WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                persisted_worker = str(res_row["worker_target"]) if res_row is not None else None
         except (WorkflowStoreError, sqlite3.Error, OSError):
             return oc_controller.Outcome.UNKNOWN
 
@@ -2546,7 +3038,15 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
             pending_lease = self._pending_by_req_id.get(request_id)
         body_mismatch = (
             pending_lease is not None
-            and not _reconciled_grant_matches_pending_request(grant, pending_lease)
+            and (
+                not _reconciled_grant_matches_pending_request(grant, pending_lease)
+                or not _wave2_statechart_reconcile_meta_matches(
+                    pending_lease.req,
+                    state_meta,
+                    persisted_worker,
+                    is_terminal=is_terminal,
+                )
+            )
         )
         if body_mismatch and not is_revoked:
             is_revoked = True
@@ -2753,6 +3253,25 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
                 _ERR_OPERATOR_RECONFIRM_REQUIRED,
                 "OperatorDisplayConfirmation digests do not match lease request",
             )
+        if req.semantics_version == SEMANTICS_VERSION_WAVE2_STATECHART:
+            _, _, _, _, pools_digest, contracts_digest, summary_sha = (
+                _validate_wave2_statechart_request_fields(req)
+            )
+            sc_pairs = (
+                (display_confirmation.route_pools_digest, pools_digest),
+                (display_confirmation.stage_contracts_digest, contracts_digest),
+                (display_confirmation.worker_target, req.worker_target),
+                (display_confirmation.task_inputs_provenance, req.task_inputs_provenance),
+                (display_confirmation.display_summary_sha256, summary_sha),
+            )
+            if any(
+                actual is None or not _safe_str_equal(actual, expected)
+                for actual, expected in sc_pairs
+            ):
+                raise WorkflowAuthError(
+                    _ERR_OPERATOR_RECONFIRM_REQUIRED,
+                    "OperatorDisplayConfirmation wave2-statechart fields do not match request",
+                )
         if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION:
             _, _, _, digests, summary_sha = _validate_supervision_request_fields(req)
             sup_pairs = (
@@ -2809,6 +3328,7 @@ class ControllerWorkflowLeasePort(WorkflowLeasePort):
         if req.semantics_version not in (
             SEMANTICS_VERSION_WAVE1,
             SEMANTICS_VERSION_WAVE2_SUPERVISION,
+            SEMANTICS_VERSION_WAVE2_STATECHART,
         ):
             raise _unsupported_semantics_error(req.semantics_version)
         self._verify_operator_display_confirmation(actor, req, display_confirmation)
