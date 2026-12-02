@@ -27,7 +27,7 @@ ANALYSIS_PATH = gate.SONAR_ANALYSIS_PATH
 COVERAGE = (WORKFLOWS / 'sonar-coverage.yml').read_text()
 ANALYSIS = (WORKFLOWS / 'sonar-analysis.yml').read_text()
 TEMPLATE_COPY = (ROOT / 'tools' / 'dashboard' / 'sonar-analysis.yml.template').read_text()
-ON_BLOCK = '  workflow_run:\n    workflows: [oc-sandbox sonar coverage]\n    types: [completed]\n'
+ON_BLOCK = ANALYSIS[ANALYSIS.index('  workflow_run:'):ANALYSIS.index('\npermissions: {}\n')]        # the whole `on:` body of main's consumer (round 28: workflow_run and workflow_dispatch)
 JOB_PERMISSIONS = '    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n'
 SHAPE = 'the trigger must be exactly workflow_run'
 TOP = 'the top-level permissions must be exactly {}'
@@ -70,7 +70,9 @@ class TheRealFiles(unittest.TestCase):
         self.assertIn('sonar-coverage.yml', gate.WORKFLOWS_ALLOWED)
         self.assertIn('sonar-analysis.yml', gate.WORKFLOWS_ALLOWED)
         self.assertEqual(gate.SONAR_ANALYSIS_PATH, '.github/workflows/sonar-analysis.yml')
-        self.assertEqual(gate.SONAR_ANALYSIS_ON, {'workflow_run': {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']}})
+        self.assertEqual(gate.SONAR_ANALYSIS_ON['workflow_run'], {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']})
+        self.assertEqual(sorted(gate.SONAR_ANALYSIS_ON), ['workflow_dispatch', 'workflow_run'])
+        self.assertEqual(gate.SONAR_ANALYSIS_ON, gate.parse_yaml(ANALYSIS)['on'])
 
     def test_the_real_tree_passes_the_name_judge_by_both_routes(self):
         for tree in (gate.MemTree(real_files()), gate.DirTree(ROOT)):
@@ -95,7 +97,7 @@ class TheRealFiles(unittest.TestCase):
             for job_id, job in doc['jobs'].items():
                 self.assertNotIn('${{', job.get('name', job_id))
                 self.assertNotIn('uses', job)
-                self.assertEqual([k for k, v in (job.get('permissions') or {}).items() if v not in ('read', 'none')], [])
+                self.assertEqual([k for k, v in (job.get('permissions') or {}).items() if v not in ('read', 'none')], ['actions'] if job_id == 'retry' else [])      # round 28: the retry job
                 for step in job['steps']:
                     if 'uses' in step:
                         self.assertRegex(step['uses'], r'^[A-Za-z0-9_./-]+@[0-9a-f]{40}$')     # pinned by commit
@@ -177,7 +179,7 @@ class NearMissesStayRed(unittest.TestCase):
     def test_another_trigger_beside_it_or_in_its_place(self):
         for label, on_block in (('beside pull_request', ON_BLOCK + '  pull_request:\n    branches: [main]\n'),
                                 ('beside push', ON_BLOCK + '  push:\n    branches: [main]\n'),
-                                ('beside workflow_dispatch', ON_BLOCK + '  workflow_dispatch:\n'),
+                                ('beside issue_comment', ON_BLOCK + '  issue_comment:\n    types: [created]\n'),
                                 ('beside pull_request_target', ON_BLOCK + '  pull_request_target:\n    branches: [main]\n'),
                                 ('in place', '  push:\n    branches: [main]\n'),
                                 ('a string', None)):
@@ -234,7 +236,7 @@ class NearMissesStayRed(unittest.TestCase):
                            ('write-all', 'permissions: write-all\n'), ('contents write', 'permissions:\n  contents: write\n'),
                            ('missing', '')):
             with self.subTest(label):
-                variant = edit(ANALYSIS, 'permissions: {}\n\nconcurrency:', top + '\nconcurrency:')
+                variant = edit(ANALYSIS, 'permissions: {}\n\n# Runs for main', top + '\n# Runs for main')
                 messages = only(spoof(real_files(**{ANALYSIS_PATH: variant})), ANALYSIS_PATH)
                 self.assertTrue(any(TOP in m for m in messages), messages)
 

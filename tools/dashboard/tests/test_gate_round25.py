@@ -343,7 +343,7 @@ class JobLevelWrites(unittest.TestCase):
     (workflow, job, permission) triples; today main has one, the CodeQL upload."""
 
     def test_the_allowlist_is_main_s_one_write(self):
-        self.assertEqual(gate.JOB_WRITE_ALLOWED, (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'),))
+        self.assertEqual(gate.JOB_WRITE_ALLOWED, (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'), ('.github/workflows/sonar-analysis.yml', 'retry', 'actions')))
 
     def test_the_writes_of_main_s_workflows_are_exactly_the_allowlist(self):
         found = set()

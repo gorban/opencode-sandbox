@@ -115,7 +115,7 @@ class TheRealTree(unittest.TestCase):
         self.assertIsNone(status)
         printed = [line[len('PLAN '):] for line in rep.lines() if line.startswith('PLAN ')]
         real = gate.DirTree(ROOT)
-        self.assertEqual(printed, gate.format_sonar_pins(gate.sonar_code_table(real)) + gate.format_sonar_listing(gate.sonar_ci_listing(real)))
+        self.assertEqual(printed, gate.format_sonar_pins(gate.sonar_code_table(real)) + gate.format_sonar_listing(gate.sonar_ci_listing(real)) + gate.format_retry_hashes(real))
         table = gate.read_pin_table(('\n'.join(printed) + '\n').encode())
         self.assertEqual(gate.read_pin_table(('\n'.join(printed) + '\n').encode(), 'SONAR_CI_LISTING'), {p: (k, None) for p, k in gate.sonar_ci_listing(real).items()})
         self.assertEqual({p: v[0] for p, v in table.items()}, gate.sonar_code_table(gate.DirTree(ROOT)))

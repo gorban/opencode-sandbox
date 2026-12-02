@@ -26,20 +26,25 @@ guard against an easy mistake, not a control.
 | `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. |
 | `tests/` | `unittest` suites, one file per module. `tests/run.py` runs them all. |
 
+`register` also accepts one explicit state before the generator has been seeded: `apps/dashboard/` holds only regular files that a lane owns (`src-tauri/`, and
+`src/routes/` and `src/lib/` except the generator's own `+layout.*`, `+page.svelte` and `src/lib/index.ts`), none of them a dot file or a config file, and none of
+`GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package.json` or a lockfile exists. Anything else without the generator's records, or only some of them, stays red; once
+`GENERATOR.manifest` exists every rule applies unchanged.
+
 The workflows are `.github/workflows/dashboard.yml` (on `pull_request`; jobs `gate`, `toolchain-changed`,
 `policy-changed`, `checks`, `required`) and `.github/workflows/dashboard-trusted.yml` (on `pull_request_target`, option D).
 
 `.github/workflows/sonar-analysis.yml` is held byte for byte to the copy `tools/dashboard/sonar-analysis.yml.template`, or while a change is in flight to
 `tools/dashboard/sonar-analysis.yml.template.next`, that main's gate carries. Any other content, a mode other than 100644, a symlink, a deletion or a rename is red, and so is any
 change to an action pin in it. A change to the file is therefore two pull requests: a tools change that adds the new content as `.template.next`, then the workflow change that equals
-it. `workflow_run` is admitted for that file only. The workflow name `oc-sandbox sonar coverage`, which it listens for, may be carried only by `.github/workflows/sonar-coverage.yml`,
+it. `workflow_run` is admitted for that file only, in the shape of main's file: it watches the one workflow `oc-sandbox sonar coverage` on `completed`, and it has a `workflow_dispatch` trigger with exactly two declared inputs (`producer_run` and `attempt`) and no other trigger; its top-level `permissions` is `{}`; only the `retry` job has a write, `actions: write` beside `pull-requests: read`, with no checkout and no action, and it may run only a read of the pull request and the dispatch of this workflow on `main` (`--ref main`); only the `scan` job has the environment and `secrets.SONAR_TOKEN`. The workflow name `oc-sandbox sonar coverage`, which it listens for, may be carried only by `.github/workflows/sonar-coverage.yml`,
 and that file must carry exactly it. A `workflow_run` trigger in any other workflow is red, and the control-name, `checks` and `statuses` rules apply to both files as to any other
 workflow. The current pinned copy `tools/dashboard/sonar-analysis.yml.template` cannot be deleted, and both pinned copies are held to printable ASCII and line feeds, like the
 workflow they become.
 
 No workflow other than `sonar-analysis.yml` may name an environment or a secret: a key `environment` or `secrets` at any depth, or an expression that names the `secrets` or
 `environment` context, in any spelling, is red. The trigger names and the `on` key are compared after case folding, so `On:`, `Pull_Request_Target:` and `WORKFLOW_RUN:` are the
-reserved triggers. A job-level permission of every editable workflow is `read` or `none`; the only write is the CodeQL job's `security-events: write` in `ci-baselines.yml`, listed in
+reserved triggers. A job-level permission of every editable workflow is `read` or `none`; the only writes are the CodeQL job's `security-events: write` in `ci-baselines.yml` and the `retry` job's `actions: write` in `sonar-analysis.yml`, both listed in
 `tools/dashboard/gate.py`, and a new write is added to that list in a tools change first.
 
 The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way: `tools/ci/sonar_ci.py` and every file under `tools/ci/` that it imports or names (today `sonar_checkout.py`,
@@ -48,7 +53,7 @@ The code that `sonar-analysis.yml` runs from main's checkout is pinned the same 
 The advisory `toolchain-changed` job also names a pinned code file that changes and a change to the table in `gate.py`.
 The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist under `tools/ci/`, at any depth, with its
 type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a path there whose name is a standard-library module, a module the pinned code imports
-or the name of a pinned file in any form, even if it is listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `gate.py sonar-pins --dir .` prints both
+or the name of a pinned file in any form, even if it is listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `coverage_check.py` (new on `main`, run by `ci-baselines.yml`) is in the listing and is not among the pinned code. `gate.py sonar-pins --dir .` prints both
 tables, the hashes and the listing, for the tree.
 
 ## Running the tests
@@ -594,6 +599,7 @@ Each is a decision or a check of the operator, not something a file can do.
   waits for a maintainer's approval before it runs (read the workflow diff before approving). Residual: a branch in the same
   repository needs no approval, and that case falls under the accepted write-access residual (see the "required
   workflow" item above).
+- **The `sonar-analysis` environment keeps its deployment branch policy at `main` only.** The Sonar consumer can be dispatched by a user with write access (it has a `workflow_dispatch` trigger), and the environment's deployment branch policy is what keeps such a run from holding the token on another branch. The gate cannot see that setting, so the operator keeps it at `main` only and checks it.
 - **Making a check required** is a ruleset change by the operator after the first hosted run, one check at a time
   (below).
 

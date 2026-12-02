@@ -15,7 +15,7 @@ from tools.dashboard import box, gate  # noqa: E402
 from tools.dashboard.tests import gate_support  # noqa: E402
 from tools.dashboard.tests.gate_support import CASES, neg, uncovered_rules  # noqa: E402
 # Importing the test modules registers their negative cases.
-from tools.dashboard.tests import test_gate_paths, test_gate_pins, test_gate_review1, test_gate_round2, test_gate_round3, test_gate_round4, test_gate_round5, test_gate_round6, test_gate_round7, test_gate_round8, test_gate_round9, test_gate_round10, test_gate_round11, test_gate_round12, test_gate_round15, test_gate_round17, test_gate_round18, test_gate_round21, test_gate_round22, test_gate_round24, test_gate_round25, test_gate_round26, test_gate_round27, test_gate_workflows  # noqa: E402,F401
+from tools.dashboard.tests import test_gate_paths, test_gate_pins, test_gate_review1, test_gate_round2, test_gate_round3, test_gate_round4, test_gate_round5, test_gate_round6, test_gate_round7, test_gate_round8, test_gate_round9, test_gate_round10, test_gate_round11, test_gate_round12, test_gate_round15, test_gate_round17, test_gate_round18, test_gate_round21, test_gate_round22, test_gate_round24, test_gate_round25, test_gate_round26, test_gate_round27, test_gate_round28, test_gate_round29, test_gate_round30, test_gate_round31, test_gate_round32, test_gate_workflows  # noqa: E402,F401
 
 GATE = ROOT / 'tools' / 'dashboard' / 'gate.py'
 

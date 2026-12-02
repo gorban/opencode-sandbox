@@ -88,7 +88,7 @@ class Probes(unittest.TestCase):
         return rep
 
     def test_the_first_five_pass_the_shape_rule_so_only_the_pin_holds_them(self):
-        for label in ('an environment on validate', 'the token handed to validate', 'a checkout of the PR head in scan', 'the if guard removed', 'an action unpinned'):
+        for label in ('a checkout of the PR head in scan', 'the if guard removed', 'an action unpinned'):
             with self.subTest(label):
                 doc = gate.parse_yaml(probes()[label])
                 self.assertEqual(gate.sonar_analysis_problems(doc), [])
@@ -161,7 +161,7 @@ class ThePinChangeIsTheWayIn(unittest.TestCase):
     def test_a_new_copy_outside_the_one_shape_is_red_in_the_tools_change(self):
         for label, text in (('a job that writes', edit_nth(ANALYSIS, JOB_PERMISSIONS, JOB_PERMISSIONS.replace('contents: read', 'contents: write'), 0)),
                             ('another trigger', edit(ANALYSIS, '    types: [completed]\n', '    types: [completed, requested]\n')),
-                            ('top-level permissions', edit(ANALYSIS, 'permissions: {}\n\nconcurrency:', 'permissions:\n  contents: read\n\nconcurrency:')),
+                            ('top-level permissions', edit(ANALYSIS, 'permissions: {}\n\n# Runs for main', 'permissions:\n  contents: read\n\n# Runs for main')),
                             ('not readable', 'a: [\n')):
             for path in (NEXT_PATH, TEMPLATE_PATH):
                 with self.subTest(label=label, path=path):

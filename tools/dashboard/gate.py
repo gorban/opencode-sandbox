@@ -89,7 +89,7 @@ SONARCLOUD_PROPERTIES = (
     'sonar.tests=tests,tools/dashboard/tests\n'
     '# Keep test paths out of the source scope. The test scope still includes them.\n'
     'sonar.exclusions=tests/**,tools/dashboard/tests/**,apps/dashboard/package-lock.json,'
-    'apps/dashboard/.claude/**,apps/dashboard/svelte-docs/**\n'
+    'apps/dashboard/.claude/**,apps/dashboard/svelte-docs/**,apps/dashboard/src/lib/contract/generated/**\n'
     '# Archived spike probes under docs/prds/spikes/ are not production sources for CPD.\n'
     'sonar.cpd.exclusions=docs/prds/spikes/**\n'
     "# Start at the host minimum and end at SonarCloud's documented full support.\n"
@@ -2063,11 +2063,29 @@ def check_d8(rows, pkg_obj, rep, where):
             rep.fail(R_RG_D8, where, 'lockstep pair %s and %s differ' % (a, b))
 
 
+# The state before the seed: apps/dashboard exists because a lane merged its own paths first (the UI contract and its fixtures), and the
+# generator has not run. It is explicit, not a guess from what is missing: GENERATOR.manifest is absent, none of the generator's records, no
+# package.json and no lockfile exists, and every path is a regular file that a lane owns and that is not a dot or a config file. Anything
+# else without the records (a package.json, a dot file, a path outside the lane space, a single record, a directory entry that is not a
+# file) is the seed done wrongly or half done and stays red. Once GENERATOR.manifest exists, every rule below applies unchanged.
+PRE_SEED_ABSENT = APP_RECORDS + ('package.json', 'package-lock.json', 'package-lock.review.json')
+
+
+def pre_seed(rel):
+    """True when `rel` (the paths under apps/dashboard) is the pre-seed state: lane-owned regular files only, none of PRE_SEED_ABSENT."""
+    if any(p in rel for p in PRE_SEED_ABSENT):
+        return False
+    return all(rel[p].is_blob() and lane_owned(p) and not config_or_dot(p) for p in rel)
+
+
 def register(tree, rep):
     entries = [e for e in tree.entries() if e.path.startswith(APP + '/')]
     if not entries:
         return
     rel = {e.path[len(APP) + 1:]: e for e in entries}
+    if pre_seed(rel):
+        rep.info.append('%s holds only lane-owned files (%d): the generator has not been seeded yet' % (APP, len(rel)))
+        return
     hashes = {}
 
     def sha(path):
@@ -4194,9 +4212,28 @@ WRITE_PERMISSIONS = ('checks', 'statuses')
 
 # The one workflow other than dashboard-trusted.yml that may use `workflow_run`, in exactly the shape main has (prd_k1 sections 4 and 5):
 # it watches the one workflow named below and nothing else, runs on `completed` only, has top-level `permissions: {}`, and no job can
-# write anything. Any other file with `workflow_run`, and this file in any other shape, is WF-SPOOF.
+# write anything except the retry job's `actions: write` (below). Any other file with `workflow_run`, and this file in any other shape, is
+# WF-SPOOF. Main's file also has a `workflow_dispatch` trigger with exactly two inputs (a retry names the producer run and its attempt).
 SONAR_ANALYSIS_PATH = '.github/workflows/sonar-analysis.yml'
-SONAR_ANALYSIS_ON = {'workflow_run': {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']}}
+SONAR_ANALYSIS_ON = {
+    'workflow_run': {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']},
+    'workflow_dispatch': {'inputs': {
+        'producer_run': {'description': 'A successful pull request run of oc-sandbox sonar coverage', 'required': True, 'type': 'string'},
+        'attempt': {'description': 'Retry number, set by the retry job', 'required': False, 'default': '1', 'type': 'string'},
+    }},
+}
+# The jobs of the consumer and what each may hold. Only `scan` has the environment and the one secret; only `retry` has a write, `actions: write`
+# beside `pull-requests: read`, no checkout and no action, and runs two commands of `gh`: a read of the pull request and the dispatch of
+# this workflow on main.
+SONAR_ENVIRONMENT_JOB = ('scan', 'sonar-analysis')
+SONAR_SECRET_BODY = 'secrets.SONAR_TOKEN'
+SONAR_RETRY_JOB = 'retry'
+SONAR_RETRY_PERMISSIONS = {'actions': 'write', 'pull-requests': 'read'}
+# The retry job is held to main's job, key for key and byte for byte of every script and value: the sha256 of its canonical JSON must be
+# `current` or `next` (a new copy of the job is admitted by the tools change that lists its hash as `next`, then the copy, as for the
+# pinned code). The refusals of _sonar_retry_problems below are diagnostics that name what changed; this equality is the check, because a
+# list of refused forms cannot be closed. `gate.py sonar-pins --dir DIR` prints this line with the two tables.
+SONAR_RETRY_JOB_HASHES = ('ddce57d7fae2daf5e01e59ece679a275164b83450a242486fa295183d9a20e57', None)
 
 
 def _fold(text):
@@ -4225,21 +4262,70 @@ def sonar_analysis_problems(doc):
     """Why `doc` (the parsed sonar-analysis.yml) is not the one shape that may use `workflow_run`; [] when it is."""
     out = []
     if doc.get('on') != SONAR_ANALYSIS_ON:
-        out.append('the trigger must be exactly workflow_run of the workflow "oc-sandbox sonar coverage" with types [completed], and nothing else')
+        out.append('the trigger must be exactly workflow_run of the workflow "oc-sandbox sonar coverage" with types [completed], and workflow_dispatch with exactly its two declared inputs (producer_run, attempt), and nothing else')
     if doc.get('permissions') != {}:
         out.append('the top-level permissions must be exactly {}')
     jobs = doc.get('jobs')
     for job_id, job in (jobs.items() if isinstance(jobs, dict) else ()):
         perms = job.get('permissions') if isinstance(job, dict) else None
-        if perms is None or perms in ({}, 'read-all'):
-            continue
-        if not isinstance(perms, dict):
+        if job_id == SONAR_RETRY_JOB:
+            if retry_job_hash(job) not in [h for h in SONAR_RETRY_JOB_HASHES if h is not None]:
+                out.append('job %s: differs from main\'s retry job, which is held exactly (its steps, scripts, env, permissions and every other key): the change is listed in '
+                           'SONAR_RETRY_JOB_HASHES by a tools change first' % ascii(job_id))
+            if perms != SONAR_RETRY_PERMISSIONS:
+                out.append('job %s: permissions must be exactly actions: write and pull-requests: read' % ascii(job_id))
+        elif perms is None or perms in ({}, 'read-all'):
+            pass
+        elif not isinstance(perms, dict):
             out.append('job %s: permissions must be a mapping of read values' % ascii(job_id))
-            continue
-        for key, value in perms.items():
-            if value == 'none' or (value == 'read' and key != 'id-token'):
-                continue
-            out.append('job %s: permission %s: %s writes or is not a read value' % (ascii(job_id), ascii(key), ascii(value)))
+        else:
+            for key, value in perms.items():
+                if value == 'none' or (value == 'read' and key != 'id-token'):
+                    continue
+                out.append('job %s: permission %s: %s writes or is not a read value' % (ascii(job_id), ascii(key), ascii(value)))
+        if isinstance(job, dict):
+            out.extend(_sonar_job_problems(job_id, job))
+    return out
+
+
+def _sonar_job_problems(job_id, job):
+    """The environment, the secret and the retry job's commands: each held by one job only."""
+    out = []
+    env_job, env_name = SONAR_ENVIRONMENT_JOB
+    expected = env_name if job_id == env_job else None
+    if ('environment' in job) != (expected is not None) or (expected is not None and job.get('environment') != expected):
+        out.append('job %s: the environment %s belongs to the job %s alone' % (ascii(job_id), ascii(env_name), ascii(env_job)))
+    bodies = []
+    for text in _strings(job):
+        for body in expression_bodies(text):
+            if 'secrets' in _context_names(body):
+                bodies.append(body.strip())
+    wanted = [SONAR_SECRET_BODY] if job_id == env_job else []
+    if sorted(bodies) != wanted or 'secrets' in job:
+        out.append('job %s: the secrets context belongs to the job %s alone, once, as %s' % (ascii(job_id), ascii(env_job), ascii(SONAR_SECRET_BODY)))
+    if job_id == SONAR_RETRY_JOB:
+        out.extend(_sonar_retry_problems(job_id, job))
+    return out
+
+
+def _sonar_retry_problems(job_id, job):
+    out = []
+    steps = job.get('steps')
+    if not isinstance(steps, list) or not steps or any(not isinstance(s, dict) or 'run' not in s or 'uses' in s or not isinstance(s['run'], str) for s in steps):
+        return ['job %s: every step is a run step (no checkout and no action)' % ascii(job_id)]
+    text = '\n'.join(s['run'] for s in steps)
+    commands = re.findall(r'(?<![A-Za-z0-9_./-])gh[ \t]+([a-z-]+)[ \t]*([a-z-]*)', text)
+    if sorted(commands) != [('api', ''), ('workflow', 'run')]:
+        out.append('job %s: the only commands of gh are one read of the pull request and one dispatch of the consumer' % ascii(job_id))
+    dispatch = re.findall(r'gh[ \t]+workflow[ \t]+run[ \t]+sonar-analysis\.yml[ \t]+--repo[ \t]+"\$GITHUB_REPOSITORY"[ \t]+--ref[ \t]+main(?=[ \t\\\n]|\Z)', text)
+    if len(dispatch) != 1 or re.search(r'--ref(?![ \t]+main(?=[ \t\\\n]|\Z))', text):
+        out.append('job %s: the consumer is dispatched once, on main (--ref main), and nowhere else' % ascii(job_id))
+    read = re.search(r'gh[ \t]+api[ \t][^\n]*', text)
+    if read is None or re.search(r'(?:^|[ \t])(?:-X|--method|-f|-F|--field|--raw-field|--input)(?![A-Za-z-])', read.group(0)):
+        out.append('job %s: the gh api call only reads' % ascii(job_id))
+    for word in ('curl', 'wget', 'git ', 'eval', 'source', 'bash -c', 'sh -c'):
+        if re.search(r'(?<![A-Za-z0-9_-])' + re.escape(word), text):
+            out.append('job %s: %s is not part of the retry job' % (ascii(job_id), ascii(word.strip())))
     return out
 
 
@@ -4250,7 +4336,7 @@ CONTEXT_RE = re.compile(r'(?<![A-Za-z0-9_])(secrets|environment)(?![A-Za-z0-9_])
 
 def expression_spans(text):
     """[(start, end, terminated)] of every `${{ ... }}` of `text`, in one forward pass: each character is read at most once, so the time is
-    linear in the text whatever it holds (the lazy pattern `\$\{\{.*?\}\}` rescans to the end of the text from every `${{` that has no end).
+    linear in the text whatever it holds (a lazy pattern from the opener to the first closer rescans to the end of the text from every opener that has no end).
     `start` is the index of `${{` and `end` the index after `}}` (the end of the text when there is none). Inside the expression a single
     quote opens a string literal, in which `''` is an escaped quote and `}}` does not end anything; this is GitHub's grammar for string
     literals. An expression that never ends takes the rest of the text, and so does a string that never closes: the ambiguous case is
@@ -4346,7 +4432,7 @@ def _on_triggers(doc):
 # Job-level permissions of every editable workflow are `read` or `none`, except the (workflow, job, permission) triples listed here. main's
 # workflows have exactly one write: the CodeQL job uploads its results (checked against main on 2026-12-01). The pull request that adds a
 # write adds it here first, in a tools change.
-JOB_WRITE_ALLOWED = (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'),)
+JOB_WRITE_ALLOWED = (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'), (SONAR_ANALYSIS_PATH, SONAR_RETRY_JOB, 'actions'))
 
 
 def _job_permission_problems(path, job_id, perms):
@@ -4486,10 +4572,11 @@ def _pinned_code_changes(base, head):
     if entry is None or base.blob_id('tools/dashboard/gate.py') == head.blob_id('tools/dashboard/gate.py'):
         return out                       # no gate.py in head, or the same file as base: the table cannot differ from main's
     table = read_pin_table(head.read(entry, MAX_BLOB)) if entry.is_blob() else None
+    retry = _retry_hash_changes(head.read(entry, MAX_BLOB)) if entry.is_blob() else []
     if table is None:
         out.append(('tools/dashboard/gate.py', 'the pin table', 'table', 'the table of pinned Sonar code files cannot be read from head\'s gate.py as one '
                                                                          'dict literal, so which versions main will accept cannot be compared'))
-        return out
+        return out + retry
     for path in sorted(set(SONAR_CODE_PINS) | set(table)):
         mine, theirs = SONAR_CODE_PINS.get(path), table.get(path)
         norm = lambda pin: None if pin is None else tuple(None if v is None else tuple(v) for v in pin)      # noqa: E731
@@ -4501,7 +4588,7 @@ def _pinned_code_changes(base, head):
     if listing is None:
         out.append(('tools/dashboard/gate.py', 'the admitted listing of tools/ci', 'table', 'the table of paths that main\'s gate admits under tools/ci/ cannot be '
                                                                                             'read from head\'s gate.py as one dict literal, so which paths main will admit cannot be compared'))
-        return out
+        return out + retry
     for path in sorted(set(SONAR_CI_LISTING) | set(listing)):
         mine, theirs = SONAR_CI_LISTING.get(path), listing.get(path)
         norm = lambda pin: None if pin is None else tuple(pin)      # noqa: E731
@@ -4509,7 +4596,7 @@ def _pinned_code_changes(base, head):
             what = 'the admitted listing of tools/ci: the path %s' % ('added to the listing' if mine is None else 'removed from the listing' if theirs is None
                                                                       else 'has another admitted type')
             out.append(('tools/ci/' + path, what, 'table', 'the paths that main\'s gate admits under tools/ci/ change'))
-    return out
+    return out + retry
 
 
 def _pinned_meaning(kind, how, b, h):
@@ -4548,16 +4635,16 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (('e753643218414d9464b878dccb833d0b3b40ca5be0b3fb5992f9384e175eb87f', '100644'), None),
-    'tools/ci/sonar-project.properties': (('779091967a8addea2008caa850a09732486675fe0e1fd357f3ac76fd96fd7fa5', '100644'), None),
-    'tools/ci/sonar_checkout.py': (('7fe02d3f49b19818edf7e7236239c4bbdeaa49e095013ed7ed80835870b70075', '100644'), None),
-    'tools/ci/sonar_ci.py': (('5138d7d97f82c0dfccbaf063e24c06b4135451d78f4a58c5efd69cc8d0364764', '100644'), None),
-    'tools/ci/sonar_cloud.py': (('3a7461efa91a032ec5dadc80b80b501043a080493724e422e70a1a930874fe2e', '100644'), None),
-    'tools/ci/sonar_coverage.py': (('d7ab1f0d272b16ee96dcf47beae8ff1b8b7133f2c490f9383fce9270d886b058', '100644'), None),
+    'tools/ci/core_coverage.py': (('5db75053ed9bf17d6d5c08f2f40ee3394ae5609640a159409cf33298e95e1860', '100644'), None),
+    'tools/ci/sonar-project.properties': (('bd8cc64fb234edd3a2c28fd5be39fa17e68bb106091c9f5cba7d8f1224ab7041', '100644'), None),
+    'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
+    'tools/ci/sonar_ci.py': (('180872523e988db9d8ea22fdcde8a53d0168a3be85549c5ce2c9b5b8c77e021e', '100644'), None),
+    'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
+    'tools/ci/sonar_coverage.py': (('4d1fea1613a38ad37babb5b01c5161072d2d460aa44d5908bd7ebe2be3d07c44', '100644'), None),
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
     'tools/ci/sonar_http.py': (('18b04a1f68fba0f9e8923b6240c33b9aaeb923457242c904cfd4660a62bbce49', '100644'), None),
-    'tools/ci/sonar_publish.py': (('03a6b6a09738828fc2fae68604275d56302955e8d613cab7dfe4135b97104aa7', '100644'), None),
-    'tools/ci/sonar_sandbox.py': (('ce6cff8bad83e9d60901e1e78058eb6fb8dc3e9697dbe993ab65d98b59bbfeb0', '100644'), None),
+    'tools/ci/sonar_publish.py': (('e1f233d1757701ce76c4e71d7e66ad21d4397b70f7e848e0747c36afc53ed436', '100644'), None),
+    'tools/ci/sonar_sandbox.py': (('eef43961de18043126bd683c544b5d0439688324de77861ca3105d0d8117620e', '100644'), None),
     'tools/ci/sonar_state.py': (('33f8758f5de81dad12e96b6886c79e15d905d5b779c4680e18dc7095a3e6e418', '100644'), None),
 }
 # String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar
@@ -4575,6 +4662,7 @@ R_SA_LISTING = rule('SA-LISTING', 'a path under tools/ci/ that main\'s admitted 
 # must go in the same change. Regenerate with `gate.py sonar-pins --dir DIR`.
 SONAR_CI_LISTING = {
     'core_coverage.py': ('file', None),
+    'coverage_check.py': ('file', None),
     'mise.lock': ('file', None),
     'mise.toml': ('file', None),
     'run.py': ('file', None),
@@ -4694,6 +4782,25 @@ def sonar_ci_listing(tree):
     return {e.path[len(prefix):]: _listing_kind(e) for e in tree.entries() if e.path.startswith(prefix)}
 
 
+def retry_job_hash(job):
+    """sha256 of the canonical JSON of a parsed job (sorted keys, no white space, ASCII): equal parsed jobs have equal hashes, and the hash
+    prints as one plain line, which the text of a job (quotes, backslashes, line breaks) does not."""
+    try:
+        text = json.dumps(job, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(text.encode('ascii')).hexdigest()
+
+
+def format_retry_hashes(tree):
+    """`SONAR_RETRY_JOB_HASHES = ('<sha256>', None)` for the retry job of the consumer workflow of `tree`."""
+    entry = tree.get(SONAR_ANALYSIS_PATH)
+    if entry is None or not entry.is_blob():
+        raise CannotCheck('%s is not a regular file in the tree' % SONAR_ANALYSIS_PATH)
+    job = parse_yaml(tree.read(entry, MAX_BLOB).decode('utf-8', 'replace'))['jobs'][SONAR_RETRY_JOB]
+    return ["SONAR_RETRY_JOB_HASHES = (%r, None)" % retry_job_hash(job)]
+
+
 def format_sonar_listing(listing):
     lines = ['SONAR_CI_LISTING = {']
     for path in sorted(listing):
@@ -4778,6 +4885,40 @@ def read_pin_table(source, name='SONAR_CODE_PINS'):
     except (ValueError, SyntaxError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def read_retry_hashes(source):
+    """SONAR_RETRY_JOB_HASHES from the bytes of a gate.py as data (never imported): a tuple of two items, each a sha256 string or None; None when it is not that."""
+    try:
+        module = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    found = [n for n in module.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SONAR_RETRY_JOB_HASHES' for t in n.targets)]
+    if len(found) != 1:
+        return None
+    try:
+        value = ast.literal_eval(found[0].value)
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    if not isinstance(value, tuple) or len(value) != 2 or any(v is not None and not isinstance(v, str) for v in value):
+        return None
+    return value
+
+
+def _retry_hash_changes(source):
+    """The advisory line for SONAR_RETRY_JOB_HASHES in head's gate.py (`source`): what main's gate accepts of the retry job changes, or cannot be read."""
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return []                        # a gate.py that does not parse is named once, by the table line
+    theirs = read_retry_hashes(source)
+    if theirs is None:
+        return [('tools/dashboard/gate.py', 'the retry job hashes', 'table', 'SONAR_RETRY_JOB_HASHES cannot be read from head\'s gate.py as a tuple of two '
+                                                                             'hashes (or None), so which versions of the retry job main will accept cannot be compared')]
+    if tuple(theirs) == tuple(SONAR_RETRY_JOB_HASHES):
+        return []
+    return [('tools/dashboard/gate.py', 'the retry job hashes: the accepted versions of the retry job differ from main\'s',
+             'table', 'the versions of the retry job that main\'s gate will accept change')]
 
 
 def _accepted(pin):
@@ -5176,6 +5317,7 @@ def run(args):
         elif cmd == 'sonar-pins':
             rep.info.extend(format_sonar_pins(sonar_code_table(head)))
             rep.info.extend(format_sonar_listing(sonar_ci_listing(head)))
+            rep.info.extend(format_retry_hashes(head))
         elif cmd == 'policy-changed':
             base = open_tree(args, 'base')
             trees.append(base)

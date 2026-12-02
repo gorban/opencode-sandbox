@@ -357,7 +357,7 @@ class ExactContent(unittest.TestCase):
         text = gate.SONARCLOUD_PROPERTIES.decode()
         self.assertIn('sonar.tests=tests,tools/dashboard/tests\n', text)
         self.assertIn('sonar.exclusions=tests/**,tools/dashboard/tests/**,apps/dashboard/package-lock.json,'
-                      'apps/dashboard/.claude/**,apps/dashboard/svelte-docs/**\n', text)
+                      'apps/dashboard/.claude/**,apps/dashboard/svelte-docs/**,apps/dashboard/src/lib/contract/generated/**\n', text)
 
     @neg('AC-NPMRC-CONTENT')
     def test_npmrc(self):

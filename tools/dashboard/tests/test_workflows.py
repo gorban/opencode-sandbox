@@ -1412,6 +1412,28 @@ class Readme(unittest.TestCase):
             self.assertIn(text, flat, text)
         self.assertNotIn('Anything else, or no output, is red: a cancelled, failed, queued or running trusted run', flat)
 
+    def test_the_sonar_analysis_environment_item_keeps_its_deployment_branch_policy_at_main(self):
+        """Round 43: the operator item on the `sonar-analysis` environment: its deployment branch policy stays at `main` only, because the consumer has a
+        `workflow_dispatch` trigger that a user with write access can use, and the gate cannot see that setting."""
+        items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
+        flat = ' '.join(items.split())
+        item = '- **The `sonar-analysis` environment' + flat.split('- **The `sonar-analysis` environment', 1)[1].split(' - **Making a check required**', 1)[0]
+        self.assertEqual(item, '- **The `sonar-analysis` environment keeps its deployment branch policy at `main` only.** The Sonar consumer can be dispatched by a user with write '
+                               'access (it has a `workflow_dispatch` trigger), and the environment\'s deployment branch policy is what keeps such a run from holding the token on '
+                               'another branch. The gate cannot see that setting, so the operator keeps it at `main` only and checks it.')
+
+    def test_the_register_judge_paragraph_is_the_one_s4_sent_in_round_30(self):
+        """Round 44: S4's paragraph (requests.md, `S4 -> S7 (round 30, 2026-12-01)`), word for word (line breaks are free), directly below the table of files
+        and above the paragraph on the two dashboard workflows: `register` accepts one explicit state before the generator has been seeded (only regular files
+        that a lane owns in `apps/dashboard/`, none of the generator's records), and once `GENERATOR.manifest` exists every rule applies unchanged."""
+        flat = ' '.join(README.split())
+        paragraph = ("`register` also accepts one explicit state before the generator has been seeded: `apps/dashboard/` holds only regular files that a lane owns "
+                     "(`src-tauri/`, and `src/routes/` and `src/lib/` except the generator's own `+layout.*`, `+page.svelte` and `src/lib/index.ts`), none of them a "
+                     "dot file or a config file, and none of `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package.json` or a lockfile exists. Anything else "
+                     "without the generator's records, or only some of them, stays red; once `GENERATOR.manifest` exists every rule applies unchanged.")
+        self.assertEqual(flat.count(paragraph), 1)
+        self.assertIn('runs them all. | ' + paragraph + ' The workflows are `.github/workflows/dashboard.yml`', flat)
+
     def test_the_gate_2_probe_item_names_the_two_questions_before_the_check_is_made_required(self):
         """Round 40 (Re-review 17 notes): the operator item on the Gate 2 probes says two questions have to be settled before the trusted check is made required:
         whether a required-check ruleset sees the trusted check run (which may be attached to the tip of main, the run being against the base branch) and whether
@@ -1449,7 +1471,7 @@ class Readme(unittest.TestCase):
         items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
         flat = ' '.join(items.split())
         self.assertEqual(flat.count('Require approval for all outside collaborators'), 1)
-        item = flat.split('- **Fork pull request workflows:', 1)[1].split('- **Making a check required**', 1)[0]
+        item = flat.split('- **Fork pull request workflows:', 1)[1].split('- **The `sonar-analysis` environment', 1)[0]
         self.assertEqual('- **Fork pull request workflows:' + item.rstrip(), self.FORK_ITEM)
         self.assertNotIn('has seen the workflow diff', flat)
 
@@ -1731,8 +1753,8 @@ class Readme(unittest.TestCase):
     WORKFLOW_RULES = ('No workflow other than `sonar-analysis.yml` may name an environment or a secret: a key `environment` or `secrets` at any depth, or an '
                       'expression that names the `secrets` or `environment` context, in any spelling, is red. The trigger names and the `on` key are compared after '
                       'case folding, so `On:`, `Pull_Request_Target:` and `WORKFLOW_RUN:` are the reserved triggers. A job-level permission of every editable workflow '
-                      'is `read` or `none`; the only write is the CodeQL job\'s `security-events: write` in `ci-baselines.yml`, listed in `tools/dashboard/gate.py`, and '
-                      'a new write is added to that list in a tools change first.')
+                      'is `read` or `none`; the only writes are the CodeQL job\'s `security-events: write` in `ci-baselines.yml` and the `retry` job\'s `actions: write` in '
+                      '`sonar-analysis.yml`, both listed in `tools/dashboard/gate.py`, and a new write is added to that list in a tools change first.')
 
     def test_the_workflow_rules_and_the_pinned_copy_sentence_are_the_ones_s4_sent_in_rounds_24_and_25(self):
         """Round 32: S4's sentences (requests.md, `S4 -> S7 (round 24 ...)` and `S4 -> S7 (round 25 ...)`), word for word (line breaks are free): `environment` and
@@ -1755,18 +1777,22 @@ class Readme(unittest.TestCase):
         paragraph = ("`.github/workflows/sonar-analysis.yml` is held byte for byte to the copy `tools/dashboard/sonar-analysis.yml.template`, or while a change is in "
                      "flight to `tools/dashboard/sonar-analysis.yml.template.next`, that main's gate carries. Any other content, a mode other than 100644, a symlink, "
                      "a deletion or a rename is red, and so is any change to an action pin in it. A change to the file is therefore two pull requests: a tools "
-                     "change that adds the new content as `.template.next`, then the workflow change that equals it. `workflow_run` is admitted for that file only. "
+                     "change that adds the new content as `.template.next`, then the workflow change that equals it. `workflow_run` is admitted for that file only, in the shape of main's file: it watches the one workflow "
+                     "`oc-sandbox sonar coverage` on `completed`, and it has a `workflow_dispatch` trigger with exactly two declared inputs (`producer_run` and `attempt`) and no other "
+                     "trigger; its top-level `permissions` is `{}`; only the `retry` job has a write, `actions: write` beside `pull-requests: read`, with no checkout and no action, "
+                     "and it may run only a read of the pull request and the dispatch of this workflow on `main` (`--ref main`); only the `scan` job has the environment and "
+                     "`secrets.SONAR_TOKEN`. "
                      "The workflow name `oc-sandbox sonar coverage`, which it listens for, may be carried only by `.github/workflows/sonar-coverage.yml`, and that "
                      "file must carry exactly it. A `workflow_run` trigger in any other workflow is red, and the control-name, `checks` and `statuses` rules apply "
                      "to both files as to any other workflow.")
         self.assertEqual(flat.count(paragraph), 1)
         self.assertIn('(on `pull_request_target`, option D). ' + paragraph + ' ' + self.PINNED_COPY_SENTENCE + ' ' + self.WORKFLOW_RULES + " The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way", flat)
-        for gone in ('exact shape', 'in the shape of main\'s file', 'this file in any other shape', 'The gate\'s closed list of workflow files also holds'):
+        for gone in ('exact shape', 'only in the shape of main\'s file', 'this file in any other shape', 'The gate\'s closed list of workflow files also holds'):
             self.assertNotIn(gone, flat, gone)
         self.assertIn('| `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. | '
                       '| `tests/` |', flat)
         # the properties it states are the ones the gate holds
-        self.assertEqual(gate.SONAR_ANALYSIS_ON, {'workflow_run': {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']}})
+        self.assertEqual(gate.SONAR_ANALYSIS_ON['workflow_run'], {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']})      # round 28: the dispatch trigger joined it
         for name in ('sonar-coverage.yml', 'sonar-analysis.yml'):
             self.assertIn(name, gate.WORKFLOWS_ALLOWED)
 
@@ -1807,7 +1833,7 @@ class Readme(unittest.TestCase):
         listing = ("The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist "
                    "under `tools/ci/`, at any depth, with its type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a "
                    "path there whose name is a standard-library module, a module the pinned code imports or the name of a pinned file in any form, even if it is "
-                   "listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `gate.py sonar-pins --dir .` prints both tables, the "
+                   "listed; the pinned files themselves are exempt from that name rule (they must still be listed with their type and have the pinned hash). Adding a path is two pull requests: a tools change that lists it, then the file. `coverage_check.py` (new on `main`, run by `ci-baselines.yml`) is in the listing and is not among the pinned code. `gate.py sonar-pins --dir .` prints both tables, the "
                    "hashes and the listing, for the tree.")
         self.assertEqual(flat.count(paragraph + ' ' + listing), 1)
         self.assertIn(self.WORKFLOW_RULES + ' ' + paragraph + ' ' + listing + ' ## Running the tests', flat)
