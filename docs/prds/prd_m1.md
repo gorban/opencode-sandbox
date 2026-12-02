@@ -312,3 +312,5 @@ function handle_llm_broker_request(conn, lease, route, req):
       emits `x-codex-{primary,secondary}-*` headers or requires an OS-confined `codex app-server`
       companion; keep live Claude OAuth subscription traffic disabled fail-closed until
       [prd_i4](prd_i4.md) Stage 0 provider authorization is cleared.
+      See the [Stage 0 finding](spikes/i4/claude-stage0/AUTHORIZATION.md). The API-key fallback
+      extends the reservation and send-boundary rules above to a primary paid route.
