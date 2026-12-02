@@ -6,11 +6,17 @@
 //   - a keyword or a shape outside the portable subset, at any depth, in any `$defs` entry (subset.ts), and an annotation name that is
 //     not `x-oc-` plus lower-case words;
 //   - a `dispatch` table that is not closed maps of `file#/$defs/name` references that resolve.
-import { MAX_FILE_BYTES, SCHEMA_BASE, computeEntries, drift, readSchemaDir } from './schema-index';
+import { MAX_FILE_BYTES, computeEntries, drift, readSchemaDir } from './schema-index';
 import { parseFrame, type JsonObject, type JsonValue } from './parse';
 import { ANNOTATION_NAME, isObject, subsetProblems } from './subset';
 
-export { SCHEMA_BASE };
+export { SCHEMA_BASE } from './schema-index';
+
+/** Order strings by UTF-16 code unit, which is what `.sort()` with no comparator does. Not `localeCompare`: its order depends on the locale. */
+export function byCodeUnit(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
 
 export interface SchemaDoc {
   readonly path: string;
@@ -41,7 +47,7 @@ export interface Contract {
   readonly digest: string;
 }
 
-const REF = /^([A-Za-z0-9._-]*)#\/\$defs\/([A-Za-z0-9_]+)$/;
+const REF = /^([A-Za-z0-9._-]*)#\/\$defs\/(\w+)$/;
 
 /** Read a `$ref` of the subset: `#/$defs/name` (in FROM) or `file#/$defs/name`. */
 export function parseRef(ref: string, from: string | null): DefAddr {

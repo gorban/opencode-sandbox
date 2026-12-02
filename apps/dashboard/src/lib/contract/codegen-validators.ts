@@ -32,7 +32,7 @@
 import { createRequire } from 'node:module';
 import Ajv2020 from 'ajv/dist/2020.js';
 import standaloneCode from 'ajv/dist/standalone/index.js';
-import { SCHEMA_BASE, defOf, parseRef, type Contract, type DefAddr } from './codegen-model';
+import { SCHEMA_BASE, byCodeUnit, defOf, parseRef, type Contract, type DefAddr } from './codegen-model';
 import { childSchemas } from './subset';
 import identifierList from './generated-identifiers.json';
 import type { JsonObject } from './parse';
@@ -111,7 +111,7 @@ export function emittedProblems(code: string, patterns: ReadonlySet<string>): st
   for (const site of sites) if (site[2] !== '"u"') out.push(`new RegExp( with flags ${site[2]}, want "u" exactly`);
   const emitted = new Set(sites.map((site) => JSON.parse(site[1]!) as string));
   if ([...patterns].some((p) => !emitted.has(p)) || [...emitted].some((p) => !patterns.has(p))) {
-    out.push(`emitted patterns differ from the schema's: emitted ${JSON.stringify([...emitted].sort())}, schema ${JSON.stringify([...patterns].sort())}`);
+    out.push(`emitted patterns differ from the schema's: emitted ${JSON.stringify([...emitted].sort(byCodeUnit))}, schema ${JSON.stringify([...patterns].sort(byCodeUnit))}`);
   }
   return out;
 }
@@ -151,11 +151,11 @@ function freeIdentifiers(bare: string): Set<string> {
 
 /** What is wrong with the list itself: a `locals` entry that is not a literal prefix and `\\d+`, or a fixed group that is not its pinned contents. */
 export function listProblems(list: IdentifierList): string[] {
-  const out = list.locals.filter((entry) => !LOCAL_SHAPE.test(entry)).map((entry) => `generated-identifiers.json: the locals entry ${JSON.stringify(entry)} is not a lower-case prefix followed by \\d+`);
+  const out = list.locals.filter((entry) => !LOCAL_SHAPE.test(entry)).map((entry) => String.raw`generated-identifiers.json: the locals entry ${JSON.stringify(entry)} is not a lower-case prefix followed by \d+`);
   for (const group of ['names', 'globals', 'keywords', 'declared'] as const) {
     const have: readonly string[] = list[group];
-    const extra = have.filter((n) => !PINNED_LISTS[group].includes(n as never)).sort();
-    const missing = PINNED_LISTS[group].filter((n) => !have.includes(n)).sort();
+    const extra = have.filter((n) => !PINNED_LISTS[group].includes(n as never)).sort(byCodeUnit);
+    const missing = PINNED_LISTS[group].filter((n) => !have.includes(n)).sort(byCodeUnit);
     if (extra.length > 0 || missing.length > 0) {
       out.push(`generated-identifiers.json: ${group} is not its pinned contents (extra ${JSON.stringify(extra)}, missing ${JSON.stringify(missing)})`);
     }
@@ -195,7 +195,7 @@ export function identifierProblems(code: string, derived: ReadonlySet<string>, l
     if (!locals.test(name) && !fixed.has(name) && !derived.has(name)) unknown.add(name);
   }
   if (bare.includes('...')) out.push('a spread or `...` in the generated validators (Ajv emits none)');
-  if (unknown.size > 0) out.push(`an identifier that is not on the list (generated-identifiers.json): ${[...unknown].sort().join(', ')}`);
+  if (unknown.size > 0) out.push(`an identifier that is not on the list (generated-identifiers.json): ${[...unknown].sort(byCodeUnit).join(', ')}`);
   for (const [, name] of bare.matchAll(DECLARED)) {
     if (!locals.test(name!) && !declarable.has(name!)) out.push(`a declaration of ${name}, which is neither a generated local nor a declared export`);
   }
@@ -247,8 +247,8 @@ function tables(contract: Contract, group: Group): string[] {
 /** The entry references a group's module holds a validator for. */
 function entriesOf(contract: Contract, group: Group): string[] {
   const { requests, responses, events, errors } = contract.dispatch;
-  const refs = group === 'requests' ? Object.values(requests) : group === 'responses' ? [...Object.values(responses), errors] : Object.values(events);
-  return [...new Set(refs)];
+  const refs: Record<Group, string[]> = { requests: Object.values(requests), responses: [...Object.values(responses), errors], events: Object.values(events) };
+  return [...new Set(refs[group])];
 }
 
 /** The text of one group's validators module for CONTRACT; LIST is the identifier allowlist the emitted code is held to. */

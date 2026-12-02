@@ -24,7 +24,32 @@ describe('the vendored ucs2length', () => {
     expect(ucs2length(LO + HI)).toBe(2);
     expect(ucs2length(HI + HI + LO)).toBe(2);
     expect(ucs2length('a\u{1F600}b')).toBe(3);
-    expect('\u{1F600}'.length).toBe(2); // what .length would have said
+    expect('\u{1F600}').toHaveLength(2); // what .length would have said
+  });
+
+  it('counts every lone and misordered surrogate as one, as the loop over UTF-16 units does', () => {
+    const cases: [string, number, string][] = [
+      [HI, 1, 'a lone high surrogate'],
+      [LO, 1, 'a lone low surrogate'],
+      ['abc' + HI, 4, 'a high surrogate at the end'],
+      [HI + 'abc', 4, 'a high surrogate before a letter'],
+      [LO + 'abc', 4, 'a low surrogate at the start'],
+      [LO + HI, 2, 'a reversed pair'],
+      ['a' + LO + HI + 'b', 4, 'a reversed pair in the middle'],
+      [HI + HI, 2, 'two high surrogates'],
+      [LO + LO, 2, 'two low surrogates'],
+      [HI + HI + LO, 2, 'a high surrogate, then a pair'],
+      [HI + LO + LO, 2, 'a pair, then a low surrogate'],
+      [LO + HI + LO, 2, 'a low surrogate, then a pair'],
+      [HI + LO + HI, 2, 'a pair, then a high surrogate'],
+      [HI + LO + HI + LO, 2, 'two pairs'],
+      ['\ud7ff\ue000', 2, 'the code units just outside the surrogate range'],
+      ['', 0, 'the empty string']
+    ];
+    for (const [text, expected, why] of cases) {
+      expect(ucs2length(text), why).toBe(expected);
+      expect(ajvOwn(text), `${why} (Ajv)`).toBe(expected);
+    }
   });
 
   it('equals Ajv own function, and the code-point count, on named cases', () => {

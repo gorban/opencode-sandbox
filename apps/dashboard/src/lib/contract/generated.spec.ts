@@ -69,7 +69,7 @@ describe('the committed types module', () => {
     // @ts-expect-error only the dispatched wire names are keys
     const notAnOp: keyof RequestFrames = 'command.nothing';
     const failed = (frame: ErrorFrame): false => frame.ok;
-    expect([ok, badSource, extra, missing, op, notAnOp, failed].length).toBe(7);
+    expect([ok, badSource, extra, missing, op, notAnOp, failed]).toHaveLength(7);
   });
 
   it('is only comments and type or interface declarations, by the generator own check', () => {

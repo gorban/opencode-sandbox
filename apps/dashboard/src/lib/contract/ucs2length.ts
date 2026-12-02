@@ -7,18 +7,11 @@
 // Hand-written, not generated: nothing writes this file, and the harness copy-back does not list it. It sits beside generated/, not in
 // it, so that generated/ is only generator output and this file is under the coverage gate.
 export default function ucs2length(str: string): number {
-  const len = str.length;
+  // String iteration is by code point: a high surrogate followed by a low one is one step, and any other surrogate (a lone high one, a lone
+  // low one, a low one before a high one) is a step of its own. That is the count of Ajv's loop over UTF-16 units, which skips a low
+  // surrogate only when it directly follows a high one.
+  const points = str[Symbol.iterator]();
   let length = 0;
-  let pos = 0;
-  let value: number;
-  while (pos < len) {
-    length++;
-    value = str.charCodeAt(pos++);
-    if (value >= 0xd800 && value <= 0xdbff && pos < len) {
-      // high surrogate, and there is a next character
-      value = str.charCodeAt(pos);
-      if ((value & 0xfc00) === 0xdc00) pos++; // low surrogate
-    }
-  }
+  while (!points.next().done) length++;
   return length;
 }

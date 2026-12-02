@@ -53,8 +53,8 @@ GENERATED_DIR = str(REPO_ROOT / "apps" / "dashboard" / "src" / "lib" / "contract
 # The names each generated-code writer may write into GENERATED_DIR: closed, one per mode, and no other name ever qualifies.
 # manifest.json lists the generated files; both writers write the same bytes for it.
 GENERATED_FILES = {
-    "validators": ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", "manifest.json"),
-    "types": ("types.ts", "manifest.json"),
+    "validators": ("validators-requests.ts", "validators-responses.ts", "validators-events.ts", MANIFEST_FILE),
+    "types": ("types.ts", MANIFEST_FILE),
 }
 
 

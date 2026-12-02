@@ -3,7 +3,7 @@
 // committed bytes with what the render gives and reports the first difference.
 import { lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadContract, type Contract } from './codegen-model';
+import { byCodeUnit, loadContract, type Contract } from './codegen-model';
 import { declaredNames, renderTypes } from './codegen-types';
 import { VALIDATOR_FILES, renderValidators } from './codegen-validators';
 
@@ -18,7 +18,7 @@ export const GENERATED: Readonly<Record<Kind, readonly string[]>> = { validators
 export const MANIFEST = 'manifest.json';
 
 /** Every name generated/ may hold, sorted. */
-export const ALL_GENERATED: readonly string[] = [...GENERATED.types, ...GENERATED.validators, MANIFEST].sort();
+export const ALL_GENERATED: readonly string[] = [...GENERATED.types, ...GENERATED.validators, MANIFEST].sort(byCodeUnit);
 
 /**
  * The manifest text: the generated files other than itself, sorted, and the type names types.ts declares. A check that does not read the
@@ -84,7 +84,7 @@ function fileDrift(outDir: string, file: GeneratedFile): string[] {
 function closedSetProblems(kind: Kind, outDir: string): string[] {
   let names: string[];
   try {
-    names = readdirSync(outDir).sort();
+    names = readdirSync(outDir).sort(byCodeUnit);
   } catch {
     return [`${outDir}: the generated directory is missing or unreadable`];
   }
@@ -121,37 +121,51 @@ export function writeGenerated(kind: Kind, schemaDir: string, outDir: string): {
 
 const USAGE = 'usage: codegen <validators|types> [--check] [--dir <schema directory>] [--out <generated directory>]';
 
-/** The CLI body: returns the exit code (0 ok, 1 drift or failure, 2 usage). */
-export function runCli(argv: readonly string[], defaults: { schemaDir: string; outDir: string }, out: (line: string) => void): number {
-  const [kind, ...rest] = argv;
-  if (kind !== 'validators' && kind !== 'types') {
-    out(USAGE);
-    return 2;
+interface CliArgs {
+  check: boolean;
+  schemaDir: string;
+  outDir: string;
+}
+
+/** The flags after the kind, or null when one is unknown or lacks its value. */
+function parseFlags(rest: readonly string[], defaults: { schemaDir: string; outDir: string }): CliArgs | null {
+  const args: CliArgs = { check: false, schemaDir: defaults.schemaDir, outDir: defaults.outDir };
+  let i = 0;
+  while (i < rest.length) {
+    const arg = rest[i++];
+    if (arg === '--check') args.check = true;
+    else if (arg === '--dir' && i < rest.length) args.schemaDir = rest[i++]!;
+    else if (arg === '--out' && i < rest.length) args.outDir = rest[i++]!;
+    else return null;
   }
-  let check = false;
-  let { schemaDir, outDir } = defaults;
-  for (let i = 0; i < rest.length; i++) {
-    const arg = rest[i];
-    if (arg === '--check') check = true;
-    else if (arg === '--dir' && i + 1 < rest.length) schemaDir = rest[++i]!;
-    else if (arg === '--out' && i + 1 < rest.length) outDir = rest[++i]!;
-    else {
-      out(USAGE);
-      return 2;
-    }
-  }
-  if (check) {
-    const lines = checkGenerated(kind, schemaDir, outDir);
-    for (const line of lines) out(line);
-    if (lines.length > 0) return 1;
-    out(`${GENERATED[kind].join(', ')} ok`);
-    return 0;
-  }
+  return args;
+}
+
+function runCheck(kind: Kind, args: CliArgs, out: (line: string) => void): number {
+  const lines = checkGenerated(kind, args.schemaDir, args.outDir);
+  for (const line of lines) out(line);
+  if (lines.length > 0) return 1;
+  out(`${GENERATED[kind].join(', ')} ok`);
+  return 0;
+}
+
+function runWrite(kind: Kind, args: CliArgs, out: (line: string) => void): number {
   try {
-    for (const { name, size } of writeGenerated(kind, schemaDir, outDir)) out(`wrote ${name} (${size} bytes)`);
+    for (const { name, size } of writeGenerated(kind, args.schemaDir, args.outDir)) out(`wrote ${name} (${size} bytes)`);
     return 0;
   } catch (e) {
     out((e as Error).message);
     return 1;
   }
+}
+
+/** The CLI body: returns the exit code (0 ok, 1 drift or failure, 2 usage). */
+export function runCli(argv: readonly string[], defaults: { schemaDir: string; outDir: string }, out: (line: string) => void): number {
+  const [kind, ...rest] = argv;
+  const args = parseFlags(rest, defaults);
+  if ((kind !== 'validators' && kind !== 'types') || args === null) {
+    out(USAGE);
+    return 2;
+  }
+  return args.check ? runCheck(kind, args, out) : runWrite(kind, args, out);
 }

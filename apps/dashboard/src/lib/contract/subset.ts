@@ -39,7 +39,7 @@ export const DIALECT = 'https://json-schema.org/draft/2020-12/schema';
 export const ANNOTATION_NAME = /^x-oc-[a-z-]+$/;
 
 /** A `$defs` key: the `$ref` name grammar (codegen-model.ts REF), one letter first, and short enough to be a type name. */
-export const DEF_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+export const DEF_NAME = /^[A-Za-z]\w{0,63}$/;
 
 /** 2.2 "Objects": property names. */
 export const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,47}$/;
@@ -65,26 +65,36 @@ export function childSchemas(node: JsonObject): JsonValue[] {
   return out;
 }
 
-function schemaProblems(node: JsonValue, at: string, annotations: ReadonlySet<string>, root: boolean, out: string[]): void {
-  if (!isObject(node)) {
-    out.push(`${at}: a schema must be an object`);
-    return;
-  }
+/** A schema's `type` as a list: none, one name, or the list it already is. */
+function typeList(type: JsonValue | undefined): JsonValue[] {
+  if (type === undefined) return [];
+  return Array.isArray(type) ? type : [type];
+}
+
+/** The keyword rules of one schema object: every key is on the allowlist, `$ref` and `oneOf` stand alone, the root-only keys stay at the root. */
+function keywordProblems(node: JsonObject, at: string, annotations: ReadonlySet<string>, root: boolean, out: string[]): void {
   const known = (key: string): boolean => ALLOWED_KEYWORDS.includes(key) || (annotations.has(key) && ANNOTATION_NAME.test(key));
+  const alone = (siblings: readonly string[], key: string): boolean => siblings.includes(key) || annotations.has(key);
   for (const key of Object.keys(node)) {
     if (!known(key)) out.push(`${at}: keyword ${JSON.stringify(key)} is outside the portable subset`);
-    else if ('$ref' in node && !REF_SIBLINGS.includes(key) && !annotations.has(key)) {
+    else if ('$ref' in node && !alone(REF_SIBLINGS, key)) {
       out.push(`${at}: ${JSON.stringify(key)} beside $ref (a $ref has no assertion keyword beside it)`);
-    } else if ('oneOf' in node && !ONEOF_SIBLINGS.includes(key) && !annotations.has(key)) {
+    } else if ('oneOf' in node && !alone(ONEOF_SIBLINGS, key)) {
       out.push(`${at}: ${JSON.stringify(key)} beside oneOf (a oneOf is a tagged union and has no assertion keyword beside it)`);
     } else if (!root && (key === '$schema' || key === '$id' || key === '$defs')) {
       out.push(`${at}: ${JSON.stringify(key)} is allowed only at the document root`);
     }
   }
-  const type = node['type'];
-  for (const t of type === undefined ? [] : Array.isArray(type) ? type : [type]) {
+}
+
+function typeProblems(type: JsonValue | undefined, at: string, out: string[]): void {
+  for (const t of typeList(type)) {
     if (typeof t !== 'string' || !ALLOWED_TYPES.includes(t)) out.push(`${at}: type ${JSON.stringify(t)} is outside the portable subset`);
   }
+}
+
+/** `properties` and `$defs`: each is an object of schemas whose names follow their grammar, and each schema is checked in turn. */
+function mapProblems(node: JsonObject, at: string, annotations: ReadonlySet<string>, out: string[]): void {
   for (const [keyword, map] of [['properties', node['properties']], ['$defs', node['$defs']]] as const) {
     if (map === undefined) continue;
     if (!isObject(map)) {
@@ -97,17 +107,36 @@ function schemaProblems(node: JsonValue, at: string, annotations: ReadonlySet<st
       schemaProblems(child, `${at}/${keyword}/${name}`, annotations, false, out);
     }
   }
+}
+
+/** 2.2: every object is closed. An object (a `type` with `object`, or `properties`) declares `additionalProperties: false`, and nothing else is accepted. */
+function closedProblems(node: JsonObject, at: string, annotations: ReadonlySet<string>, out: string[]): void {
   const extra = node['additionalProperties'];
-  const isObjectSchema = node['properties'] !== undefined || (Array.isArray(type) ? type : [type]).includes('object');
-  if (extra !== false && (extra !== undefined || isObjectSchema)) {
-    out.push(`${at}: additionalProperties must be false (2.2: every object is closed)`);
-    if (isObject(extra)) schemaProblems(extra, `${at}/additionalProperties`, annotations, false, out);
-  }
+  const isObjectSchema = node['properties'] !== undefined || typeList(node['type']).includes('object');
+  if (extra === false || (extra === undefined && !isObjectSchema)) return;
+  out.push(`${at}: additionalProperties must be false (2.2: every object is closed)`);
+  if (isObject(extra)) schemaProblems(extra, `${at}/additionalProperties`, annotations, false, out);
+}
+
+/** `items` and the `oneOf` branches. */
+function applicatorProblems(node: JsonObject, at: string, annotations: ReadonlySet<string>, out: string[]): void {
   if (node['items'] !== undefined) schemaProblems(node['items'], `${at}/items`, annotations, false, out);
   const branches = node['oneOf'];
   if (branches === undefined) return;
   if (!Array.isArray(branches)) out.push(`${at}/oneOf: must be an array of schemas`);
   else branches.forEach((branch, i) => schemaProblems(branch, `${at}/oneOf/${i}`, annotations, false, out));
+}
+
+function schemaProblems(node: JsonValue, at: string, annotations: ReadonlySet<string>, root: boolean, out: string[]): void {
+  if (!isObject(node)) {
+    out.push(`${at}: a schema must be an object`);
+    return;
+  }
+  keywordProblems(node, at, annotations, root, out);
+  typeProblems(node['type'], at, out);
+  mapProblems(node, at, annotations, out);
+  closedProblems(node, at, annotations, out);
+  applicatorProblems(node, at, annotations, out);
 }
 
 /**

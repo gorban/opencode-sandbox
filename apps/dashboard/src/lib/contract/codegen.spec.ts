@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ALL_GENERATED, GENERATED, MANIFEST, MAX_GENERATED_BYTES, checkGenerated, generate, renderManifest, runCli, writeGenerated } from './codegen';
-import { defOf, loadContract, parseRef, type Contract } from './codegen-model';
+import { byCodeUnit, defOf, loadContract, parseRef, type Contract } from './codegen-model';
 import { TYPE_NAME, checkedTypes, declaredNames, literal, pascal, renderTypes, typeNames, typesProblems } from './codegen-types';
 import identifierList from './generated-identifiers.json';
 import { GROUPS, LOCAL_SHAPE, PINNED_LISTS, VALIDATOR_FILES, emittedProblems, identifierProblems, listProblems, exportName, reachablePatterns, renderValidatorGroup, renderValidators, vendorUcs2length } from './codegen-validators';
@@ -80,6 +80,20 @@ function contractDir(over: { defs?: { [n in Name]?: Defs }; root?: { [n in Name]
   return d;
 }
 const load = (over?: Parameters<typeof contractDir>[0]): Contract => loadContract(contractDir(over));
+
+describe('byCodeUnit', () => {
+  it('orders strings by UTF-16 code unit: the order of .sort() with no comparator, never the locale order', () => {
+    expect(byCodeUnit('a', 'b')).toBe(-1);
+    expect(byCodeUnit('b', 'a')).toBe(1);
+    expect(byCodeUnit('a', 'a')).toBe(0);
+    const words = ['b', 'a', 'B', 'A', '\u00e9', 'e', '\u{1F600}', '\uffff', 'ab', 'a', '', 'Z', 'a_b', 'a-b', 'validate_x', 'validate1'];
+    expect([...words].sort(byCodeUnit)).toEqual([...words].sort());
+    // a locale comparison would put the capitals after the small letters; the code unit order puts them first
+    expect(['b', 'B', 'a', 'A'].sort(byCodeUnit)).toEqual(['A', 'B', 'a', 'b']);
+    // an astral character is two code units, both below U+FFFF's one: the code unit order, not the code point order
+    expect(['\uffff', '\u{1F600}'].sort(byCodeUnit)).toEqual(['\u{1F600}', '\uffff']);
+  });
+});
 
 describe('parseRef and defOf', () => {
   it('reads file#/$defs/name and #/$defs/name, and refuses anything else', () => {

@@ -8,7 +8,7 @@
 //     `exactOptionalPropertyTypes` means absent, never `undefined`, as in JSON;
 //   - `integer` is `number`; lengths, bounds, patterns and byte caps are the validator's, not the type's;
 //   - a `oneOf` is the union of its branches (each branch is a tagged object, 2.2), a `$ref` is the referenced type's name.
-import { defOf, parseRef, type Contract, type DefAddr } from './codegen-model';
+import { byCodeUnit, defOf, parseRef, type Contract, type DefAddr } from './codegen-model';
 import { isObject } from './subset';
 import type { JsonObject, JsonValue } from './parse';
 
@@ -25,7 +25,7 @@ const GLOBAL_NAMES: readonly string[] = ['Array', 'Record'];
 
 /** A value as a JSON literal, with U+2028 and U+2029 escaped so that no line separator other than LF is ever in the output. */
 export function literal(value: unknown): string {
-  return JSON.stringify(value).replace(/[\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16)}`);
+  return JSON.stringify(value).replace(/[\u2028\u2029]/g, (c) => String.raw`\u${c.codePointAt(0)!.toString(16)}`);
 }
 
 /** `authored_label_r_n` is `AuthoredLabelRN`, `Authored` stays. */
@@ -75,7 +75,7 @@ function after(prefix: string, expr: string): string {
 }
 
 function propertyName(name: string): string {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : literal(name);
+  return /^[A-Za-z_]\w*$/.test(name) ? name : literal(name);
 }
 
 interface Context {
@@ -92,9 +92,10 @@ function objectType(node: JsonObject, ctx: Context, file: string, indent: string
   const properties = isObject(node['properties']) ? node['properties'] : {};
   const required = new Set(Array.isArray(node['required']) ? node['required'] : []);
   const inner = `${indent}  `;
-  const lines = Object.entries(properties).map(
-    ([name, child]) => `${after(`${inner}${propertyName(name)}${required.has(name) ? '' : '?'}:`, typeExpr(child, ctx, file, inner))};`
-  );
+  const lines = Object.entries(properties).map(([name, child]) => {
+    const head = `${inner}${propertyName(name)}${required.has(name) ? '' : '?'}:`;
+    return `${after(head, typeExpr(child, ctx, file, inner))};`;
+  });
   return lines.length === 0 ? 'Record<string, never>' : `{\n${lines.join('\n')}\n${indent}}`;
 }
 
@@ -121,8 +122,9 @@ function typeExpr(value: JsonValue | undefined, ctx: Context, file: string, inde
   const members = node['enum'];
   if (Array.isArray(members)) return union(() => members.map((member) => literal(member)), indent);
   if (node['type'] === undefined) throw new Error(`${file}: a schema with no $ref, oneOf, const, enum or type`);
-  const kinds = Array.isArray(node['type']) ? node['type'] : [node['type']];
-  return union((at) => kinds.map((kind) => typeOfKind(String(kind), node, ctx, file, at)), indent);
+  // subset.ts refused any `type` that is not one of the six names, so each kind here is a string
+  const kinds = (Array.isArray(node['type']) ? node['type'] : [node['type']]) as string[];
+  return union((at) => kinds.map((kind) => typeOfKind(kind, node, ctx, file, at)), indent);
 }
 
 function dispatchInterface(name: string, table: Readonly<Record<string, string>>, ctx: Context): string {
@@ -142,10 +144,10 @@ const STRING_LITERAL = /"(?:[^"\\\n]|\\.)*"/g;
 // TYPE is names, the keywords of WORDS, | < > { } , digits and spaces, a `-` only directly before a digit (never `--`), and at most one
 // `;`, at the end. No [ ] ( ) . = $ ` or / appears outside a string literal, so no line can index, call, assign, decrement, import or
 // comment anything.
-const TYPE = String.raw`(?:[A-Za-z0-9 {}<>|,"]|-(?=[0-9]))*;?`;
-const HEAD_TYPE = new RegExp(String.raw`^export type ([A-Z][A-Za-z0-9]*) =(?: (${TYPE}))?$`);
+const TYPE = String.raw`(?:[A-Za-z0-9 {}<>|,"]|-(?=\d))*;?`;
+const HEAD_TYPE = new RegExp(`^export type ([A-Z][A-Za-z0-9]*) =(?: (${TYPE}))?$`);
 const HEAD_INTERFACE = /^export interface ([A-Z][A-Za-z0-9]*) \{$/;
-const PROPERTY = new RegExp(String.raw`^ +(?:[A-Za-z_][A-Za-z0-9_]*|"")\??:(?: ${TYPE})?$`);
+const PROPERTY = new RegExp(String.raw`^ +(?:[A-Za-z_]\w*|"")\??:(?: ${TYPE})?$`);
 const UNION_ROW = new RegExp(String.raw`^ +\| ${TYPE}$`);
 const CLOSER = /^ *\}>*;?$/;
 
@@ -167,7 +169,7 @@ export function typesProblems(text: string, names: ReadonlySet<string>): string[
     } else if (!PROPERTY.test(bare) && !UNION_ROW.test(bare) && !CLOSER.test(bare)) {
       out.push(`${at}: not a declaration, a property, a union row or a closing brace`);
     }
-    for (const word of bare.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+    for (const word of bare.matchAll(/[A-Za-z_]\w*/g)) {
       const w = word[0];
       if (!WORDS.has(w) && !names.has(w) && !/^\??:/.test(bare.slice(word.index + w.length))) out.push(`${at}: the word ${w} is not part of a type declaration`);
     }
@@ -177,7 +179,7 @@ export function typesProblems(text: string, names: ReadonlySet<string>): string[
 
 /** Every name types.ts declares, sorted: one per definition, and the four the generator declares itself. The manifest pins this list. */
 export function declaredNames(contract: Contract): string[] {
-  return [...typeNames(contract).values(), ...FIXED_NAMES].sort();
+  return [...typeNames(contract).values(), ...FIXED_NAMES].sort(byCodeUnit);
 }
 
 /** The text of types.ts for CONTRACT. */
@@ -191,15 +193,19 @@ export function renderTypes(contract: Contract): string {
   for (const { path, doc } of contract.docs) {
     out.push(`// ${path}`);
     for (const [key, def] of Object.entries(doc['$defs'] as JsonObject)) {
-      out.push(`${after(`export type ${ctx.names.get(`${path}#${key}`)!} =`, typeExpr(def, ctx, path, ''))};`);
+      const name = ctx.names.get(`${path}#${key}`)!;
+      const head = `export type ${name} =`;
+      out.push(`${after(head, typeExpr(def, ctx, path, ''))};`);
     }
     out.push('');
   }
-  out.push('// index.json dispatch: the frame each wire name carries.');
-  out.push(dispatchInterface('RequestFrames', contract.dispatch.requests, ctx));
-  out.push(dispatchInterface('ResponseFrames', contract.dispatch.responses, ctx));
-  out.push(dispatchInterface('EventFrames', contract.dispatch.events, ctx));
-  out.push(`export type ErrorFrame = ${nameOf(ctx, parseRef(contract.dispatch.errors, null))};`);
+  out.push(
+    '// index.json dispatch: the frame each wire name carries.',
+    dispatchInterface('RequestFrames', contract.dispatch.requests, ctx),
+    dispatchInterface('ResponseFrames', contract.dispatch.responses, ctx),
+    dispatchInterface('EventFrames', contract.dispatch.events, ctx),
+    `export type ErrorFrame = ${nameOf(ctx, parseRef(contract.dispatch.errors, null))};`
+  );
   return checkedTypes(`${out.join('\n')}\n`, new Set([...ctx.names.values(), ...FIXED_NAMES]));
 }
 
