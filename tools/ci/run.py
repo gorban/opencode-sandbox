@@ -253,6 +253,9 @@ SUITES = (
     discover('Egress host view and control IPC', 'test_oc_egress_host_view.py'),
     discover('Egress L7 relay, TLS inspection, and shim', 'test_oc_egress_relay.py'),
     discover('Egress seccomp profile and launcher args', 'test_oc_egress_seccomp_launcher.py'),
+    discover('Host tools lockfile comparator', 'test_lockcmp.py'),
+    discover('Host tools mise runner and path validation', 'test_host_tools.py'),
+    discover('Host tools direct certutil NSS trust management', 'test_nss_trust.py'),
 )
 
 SHELL_FILES = (
@@ -558,6 +561,9 @@ PYTHON_FILES = (
     'tests/test_standing_approval.py',
     'tests/test_standing_policy.py',
     'tests/test_supply_chain_pins.py',
+    'tests/test_host_tools.py',
+    'tests/test_lockcmp.py',
+    'tests/test_nss_trust.py',
     'tests/worktree_review_regressions.py',
     'tests/worktree_state_regressions.py',
     'tests/test_opencode_supervisor.py',

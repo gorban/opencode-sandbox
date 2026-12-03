@@ -696,6 +696,9 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
         self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
+        self.assertTrue(core_coverage.within('tools/lockcmp.py'))
+        self.assertTrue(core_coverage.within('tools/host_tools.py'))
+        self.assertTrue(core_coverage.within('tools/nss_trust.py'))
         self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
         self.assertTrue(core_coverage.within('oc_egress/policy.py'))
         self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
@@ -1345,6 +1348,9 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_host_view.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_relay.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_egress_seccomp_launcher.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_lockcmp.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_host_tools.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_nss_trust.py'),
         ]
         seen = []
         roots = set()
