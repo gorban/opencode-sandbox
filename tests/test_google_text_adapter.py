@@ -26,6 +26,10 @@ from oc_openai import session_relay
 from oc_providers.contracts import (
     ProviderInstanceSpec, ProviderIntegrityError, ReadinessState, SelectionState,
 )
+from tests import google_tool_continuation_cases
+
+# Collect the cases through the suite that the trusted coverage runner selects from main.
+TestToolContinuation = google_tool_continuation_cases.ToolContinuationTests
 
 
 MODEL = "gemini-2.5-flash"
