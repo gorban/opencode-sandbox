@@ -34,12 +34,12 @@ import errno
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -1271,27 +1271,172 @@ def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
     }
 
 
-def _require_private_runtime_base() -> Path:
-    """Require XDG_RUNTIME_DIR to be an existing, non-symlink, owner-only (0700) directory."""
-    raw = os.environ.get("XDG_RUNTIME_DIR", "")
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _parse_runtime_parts(raw: str) -> list[str]:
     if not raw or not os.path.isabs(raw):
-        raise RuntimeError("XDG_RUNTIME_DIR must be set to an absolute private directory path")
-    st = os.lstat(raw)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise RuntimeError("XDG_RUNTIME_DIR must be a real non-symlink directory")
-    if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-        raise RuntimeError("XDG_RUNTIME_DIR must be owned by the current UID with mode 0700")
-    return Path(raw)
+        raise RuntimeError("XDG_RUNTIME_DIR must be an absolute path")
+    parts = [part for part in raw.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise RuntimeError("XDG_RUNTIME_DIR must not be root or contain dot segments")
+    return parts
+
+
+def _verify_ancestor_fd(fd: int, owner_uid: int) -> None:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("runtime ancestor is not a directory")
+    if st.st_uid not in (0, owner_uid) or (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+        raise RuntimeError("runtime ancestor must be owned by root or current UID without group/other write bits")
+
+
+def _open_pinned_runtime_base_fd(raw: str, *, euid: int | None = None) -> tuple[int, Path, os.stat_result]:
+    """Walk every component of raw with O_DIRECTORY|O_NOFOLLOW and verify private 0700 ownership."""
+    owner_uid = os.geteuid() if euid is None else euid
+    parts = _parse_runtime_parts(raw)
+    cur_fd = os.open("/", _DIR_OPEN_FLAGS)
+    try:
+        for part in parts:
+            _verify_ancestor_fd(cur_fd, owner_uid)
+            nxt_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner_uid or stat.S_IMODE(st.st_mode) != 0o700:
+            raise RuntimeError("XDG_RUNTIME_DIR must be owned by current UID with exact mode 0700")
+        return cur_fd, Path("/" + "/".join(parts)), st
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _create_pinned_runtime_dir(
+    raw: str,
+    *,
+    prefix: str = "oc-s2-spike-",
+    euid: int | None = None,
+) -> tuple[Path, int, int, os.stat_result]:
+    """Create a 0700 child directory bound to the verified base dir_fd and pin its (dev, ino)."""
+    owner_uid = os.geteuid() if euid is None else euid
+    base_fd, base_path, base_st = _open_pinned_runtime_base_fd(raw, euid=owner_uid)
+    child_fd = -1
+    try:
+        child_name = f"{prefix}{secrets.token_hex(8)}"
+        os.mkdir(child_name, 0o700, dir_fd=base_fd)
+        child_fd = os.open(child_name, _DIR_OPEN_FLAGS, dir_fd=base_fd)
+        child_st = os.fstat(child_fd)
+        if child_st.st_uid != owner_uid or stat.S_IMODE(child_st.st_mode) != 0o700:
+            raise RuntimeError("created runtime directory failed mode/owner verification")
+        runtime_dir = base_path / child_name
+        base_path_st = os.lstat(base_path)
+        child_path_st = os.lstat(runtime_dir)
+        if (base_path_st.st_dev, base_path_st.st_ino) != (base_st.st_dev, base_st.st_ino):
+            raise RuntimeError("runtime base path changed during creation")
+        if (child_path_st.st_dev, child_path_st.st_ino) != (child_st.st_dev, child_st.st_ino):
+            raise RuntimeError("runtime child path changed during creation")
+        return runtime_dir, base_fd, child_fd, child_st
+    except BaseException:
+        if child_fd >= 0:
+            os.close(child_fd)
+        os.close(base_fd)
+        raise
+
+
+def _remove_pinned_runtime_dir(runtime_dir: Path, expected_st: os.stat_result) -> None:
+    cur_st = os.lstat(runtime_dir)
+    if (cur_st.st_dev, cur_st.st_ino) != (expected_st.st_dev, expected_st.st_ino):
+        raise OSError("runtime directory device/inode changed before removal")
+    shutil.rmtree(runtime_dir)
+
+
+def _expect_runtime_refused(raw: str, *, euid: int | None = None) -> None:
+    try:
+        runtime_dir, base_fd, child_fd, child_st = _create_pinned_runtime_dir(raw, euid=euid)
+    except (OSError, RuntimeError):
+        return
+    try:
+        _remove_pinned_runtime_dir(runtime_dir, child_st)
+    finally:
+        os.close(child_fd)
+        os.close(base_fd)
+    raise AssertionError(f"expected refusal for runtime path {raw!r}")
+
+
+def run_offline_self_test() -> int:
+    """Offline regression test for runtime-dir custody and observation gates (zero Podman calls)."""
+    raw_base = os.environ.get("XDG_RUNTIME_DIR", "")
+    root_dir, root_base_fd, root_child_fd, root_st = _create_pinned_runtime_dir(
+        raw_base, prefix="oc-s2-selftest-"
+    )
+    try:
+        # 1. Accepted: real 0700 owner-matched directory
+        ok_dir = root_dir / "ok-dir"
+        os.mkdir(ok_dir, 0o700)
+        created, c_base_fd, c_child_fd, c_st = _create_pinned_runtime_dir(os.fspath(ok_dir))
+        try:
+            assert created.parent == ok_dir
+            assert stat.S_IMODE(c_st.st_mode) == 0o700
+            _remove_pinned_runtime_dir(created, c_st)
+        finally:
+            os.close(c_child_fd)
+            os.close(c_base_fd)
+
+        # 2. Refused: unset, relative, root, dot-segment, missing, regular file
+        reg_file = root_dir / "regular-file"
+        reg_file.write_text("x", encoding="ascii")
+        for bad in ("", "relative/dir", "/", "/var/../run", os.fspath(root_dir / "missing"), os.fspath(reg_file)):
+            _expect_runtime_refused(bad)
+
+        # 3. Refused: final symlink, trailing-slash symlink, and intermediate symlink
+        sym = root_dir / "sym"
+        sym.symlink_to(ok_dir)
+        nested_ok = ok_dir / "nested"
+        os.mkdir(nested_ok, 0o700)
+        _expect_runtime_refused(os.fspath(sym))
+        _expect_runtime_refused(os.fspath(sym) + "/")
+        _expect_runtime_refused(os.fspath(sym / "nested"))
+
+        # 4. Refused: wrong modes (group-read 0740, setgid 02700, missing-exec 0600) and wrong owner
+        for mode in (stat.S_IRWXU | stat.S_IRGRP, stat.S_IRWXU | stat.S_ISGID, stat.S_IRUSR | stat.S_IWUSR):
+            bad_mode_dir = root_dir / f"mode-{oct(mode)}"
+            os.mkdir(bad_mode_dir, 0o700)
+            os.chmod(bad_mode_dir, mode)
+            try:
+                _expect_runtime_refused(os.fspath(bad_mode_dir))
+            finally:
+                os.chmod(bad_mode_dir, 0o700)
+        _expect_runtime_refused(os.fspath(ok_dir), euid=os.geteuid() + 1)
+
+        # 5. Refused: unobserved checks and generic nonzero exits without kernel errnos
+        empty = _evaluate_checks({})
+        assert len(empty) == 25 and not any(empty.values())
+        fake = _evaluate_checks(
+            {
+                "s2_2_and_s2_3_seqpacket_bridge": {"s2_2_agent": {"route_mod_rc": 2, "route_mod_stderr": "not found"}},
+                "s2_4_dind_bridge": {"standard_seccomp_dind_rc": 126, "standard_seccomp_dind_err": "unrelated"},
+            }
+        )
+        assert fake["s2_2_agent_route_mod_eperm"] is False
+        assert fake["s2_4_standard_seccomp_blocks_dind_nft_enosys"] is False
+    finally:
+        try:
+            _remove_pinned_runtime_dir(root_dir, root_st)
+        finally:
+            os.close(root_child_fd)
+            os.close(root_base_fd)
+    print(json.dumps({"self_test_passed": True}))
+    return 0
 
 
 def main() -> int:
-    runtime_base = _require_private_runtime_base()
-    before = podman_inventory()
-    runtime_dir = Path(tempfile.mkdtemp(prefix="oc-s2-spike-", dir=runtime_base))
+    runtime_dir, base_fd, child_fd, runtime_st = _create_pinned_runtime_dir(os.environ.get("XDG_RUNTIME_DIR", ""))
+    before: dict[str, list[str]] | None = None
     cleanup_errors: list[dict[str, object]] = []
     out: dict[str, object] = {}
     probe_exception: str | None = None
     try:
+        before = podman_inventory()
         seccomp_path = write_seccomp_profile(runtime_dir / "seccomp.json")
         out["s2_1_selinux_tun_custody"] = probe_s2_1_selinux_tun_custody(seccomp_path, runtime_dir, cleanup_errors)
         out["s2_2_and_s2_3_seqpacket_bridge"] = probe_s2_2_and_s2_3_seqpacket_bridge(
@@ -1309,20 +1454,24 @@ def main() -> int:
             cleanup_errors.append({"target": "podman_inventory_after", "error": repr(exc)})
             out["s2_6_inventory_clean"] = False
         else:
-            out["s2_6_inventory_clean"] = before == after
+            out["s2_6_inventory_clean"] = before is not None and before == after
             if before != after:
                 out["s2_6_diff"] = {"before": before, "after": after}
         out["cleanup_errors"] = cleanup_errors
         checks = _evaluate_checks(out)
-        if all(checks.values()):
-            try:
-                shutil.rmtree(runtime_dir)
-            except OSError as exc:
-                cleanup_errors.append({"target": os.fspath(runtime_dir), "op": "rmtree", "error": repr(exc)})
+        try:
+            if all(checks.values()):
+                try:
+                    _remove_pinned_runtime_dir(runtime_dir, runtime_st)
+                except OSError as exc:
+                    cleanup_errors.append({"target": os.fspath(runtime_dir), "op": "rmtree", "error": repr(exc)})
+                    out["preserved_runtime_dir"] = os.fspath(runtime_dir)
+                    checks = _evaluate_checks(out)
+            else:
                 out["preserved_runtime_dir"] = os.fspath(runtime_dir)
-                checks = _evaluate_checks(out)
-        else:
-            out["preserved_runtime_dir"] = os.fspath(runtime_dir)
+        finally:
+            os.close(child_fd)
+            os.close(base_fd)
     out["checks"] = checks
     out["failed_checks"] = [name for name, passed in checks.items() if not passed]
     out["all_passed"] = all(checks.values())
@@ -1331,4 +1480,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+        raise SystemExit(run_offline_self_test())
     raise SystemExit(main())
