@@ -437,6 +437,9 @@ class OwnerCheckTests(unittest.TestCase):
                 self.assertEqual(owner._acquire_pinned_grant_lock(grant_fd, dev, ino, timeout=0.5),
                                  ('mismatch', None))
         self.assertEqual(owner._acquire_pinned_grant_lock(grant_fd, None, None, timeout=0.5), ('mismatch', None))
+        # A recorded identity must be the exact ints the owner wrote; equal floats from a damaged journal are not.
+        self.assertEqual(owner._acquire_pinned_grant_lock(grant_fd, float(dev), float(ino), timeout=0.5),
+                         ('mismatch', None))
 
     def test_revocation_skips_a_root_or_grant_of_another_owner(self):
         root_fd = _fd(self, self.root)
