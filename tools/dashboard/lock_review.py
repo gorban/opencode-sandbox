@@ -1846,7 +1846,8 @@ def main(argv=None, net=None, stdout=None):
         return usage_error(problem)
     try:
         refuse_under_sandbox([str(SCRIPT), os.getcwd()] + [p for p in (args.lock, args.policy, args.stamp, args.package_json,
-                              args.base_lock, args.reresolved) if p and p != 'none'])
+                              args.base_lock, args.base_policy, args.base_stamp, args.base_package_json, args.reresolved,
+                              args.inform_out, args.write_stamp) if p and p != 'none'])
         today = parse_date(args.today) if args.today is not None else None
     except CannotCheck as exc:
         return usage_error(str(exc))

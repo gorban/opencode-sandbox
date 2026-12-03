@@ -679,6 +679,21 @@ class OfflineMode(unittest.TestCase):
         finally:
             case.close()
 
+    def test_every_file_argument_refuses_the_sandbox_directory(self):
+        case = sup.Case()
+        try:
+            sandbox = case.dir / 'opencode-sandbox'
+            sandbox.mkdir()
+            argv = sup.offline_args(case)
+            with mock.patch.object(lr, 'sandbox_roots', return_value=[str(sandbox)]):
+                for flag in ('--base-policy', '--base-stamp', '--base-package-json', '--inform-out', '--write-stamp'):
+                    with self.subTest(flag=flag):
+                        code, out = case.run(argv + [flag, str(sandbox / 'candidate')])
+                        self.assertEqual(code, 2)
+                        self.assertIn('sandbox', out)
+        finally:
+            case.close()
+
     def test_output_for_hostile_keys_is_one_ascii_line(self):
         lock = lock_with(lambda o: o['packages'].__setitem__('node_modules/x\n::error::pwned‮', {'version': '1.0.0'}))
         code, out = run_offline(lock, make_stamp(good_world(), lock))

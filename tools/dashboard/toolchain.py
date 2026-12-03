@@ -250,9 +250,10 @@ READABLE_IMPORTS = frozenset({
     'argparse', 'ast', 'base64', 'codecs', 'fcntl', 'hashlib', 'io', 'json', 'os', 'pathlib', 'platform', 'posixpath', 'pwd', 're', 'run',
     'shlex', 'shutil', 'stat', 'sys', 'tarfile', 'tempfile', 'tokenize', 'tomllib', 'urllib.error', 'urllib.parse', 'urllib.request',
 })
+DASHBOARD_PACKAGE = 'tools.dashboard'
 READABLE_FROM_IMPORTS = frozenset({
     ('contextlib', 'contextmanager'), ('pathlib', 'Path'), ('.', 'run'),
-    ('tools.dashboard', 'box'), ('tools.dashboard', 'images'), ('tools.dashboard', 'supervisor'), ('tools.dashboard', 'toolchain'),
+    (DASHBOARD_PACKAGE, 'box'), (DASHBOARD_PACKAGE, 'images'), (DASHBOARD_PACKAGE, 'supervisor'), (DASHBOARD_PACKAGE, 'toolchain'),
     ('tools.dashboard.supervisor', 'CheckError'),
 })
 
