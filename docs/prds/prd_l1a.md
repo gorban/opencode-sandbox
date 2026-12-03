@@ -1098,11 +1098,12 @@ gives options with pros, cons and a rough time, including cons of the recommende
       PR `#299`, `b3ac4354`, R4 SHA-256 `2036c7ed...`): Security and General reciprocal reviews
       cleared (`0` P1–P3) for `oc_egress/` (shared Rule 4 policy engine, Placement 4-D control-UDS
       IPC, `registries-only` L7 `CONNECT`/SNI+no-ECH relay, sandbox shim, and seccomp generator).
-- [ ] **Slice 2 Gate 1 walkthrough** ([SLICE2_GATE1_WALKTHROUGH.md](spikes/l1a/SLICE2_GATE1_WALKTHROUGH.md):
-      Option E confined `TUN <-> SOCK_SEQPACKET` + userspace L3/L4 `gVisor netstack` router,
-      split/filtering DNS, `-P`/PRD D loopback splicing, `dind` Compose under `dind` seccomp, and
-      any `managed` `public-internet` override grant), reviewed by the security reviewer and a
-      general reviewer, before Slice 2 code.
+- [x] **Slice 2 Gate 1 walkthrough** ([SLICE2_GATE1_WALKTHROUGH.md](spikes/l1a/SLICE2_GATE1_WALKTHROUGH.md),
+      PR `#311`, `53c9fe51`, R10 `SLICE2_GATE1_WALKTHROUGH.md` SHA-256 `86327997...`,
+      `slice2_probe.py` SHA-256 `d79257e1...`): Security and General reciprocal reviews cleared
+      (`0` P1–P3) for Option E confined `TUN <-> SOCK_SEQPACKET` + Placement 4-D userspace L3/L4
+      `gVisor netstack` router, Rule 10 filtering DNS, `-P`/PRD D loopback splicing, `dind` Compose
+      under `dind` seccomp, and `managed` `public-internet` override grant contract.
 - [ ] **Gate 1 walkthrough** for each adapter, including its field list, parser and R1 mechanism,
       before code.
 - [x] Amend [prd_l1](prd_l1.md) invariant 2 with the narrow `64:ff9b::/96` NAT64 rule (recorded in

@@ -508,5 +508,88 @@ class PolicyBypassCorpusTests(unittest.TestCase):
         self.assertEqual(err, "dns_too_many_answers")
 
 
+class SharedRule4ConformanceCorpusTests(unittest.TestCase):
+    """Verify Python oc_egress.policy matches every vector in oc_egress/conformance/rule4_vectors.json."""
+
+    def test_shared_rule4_json_conformance_vectors(self) -> None:
+        import json
+        from pathlib import Path
+
+        corpus_path = Path(__file__).resolve().parents[1] / "oc_egress" / "conformance" / "rule4_vectors.json"
+        corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
+        self.assertEqual(corpus["schema_version"], 1)
+        self.assertGreaterEqual(len(corpus["classify_ip_cases"]), 10)
+        self.assertGreaterEqual(len(corpus["filter_dns_cases"]), 2)
+
+        class _StaticRouteChecker:
+            def __init__(self, route: RouteLookupResult | None) -> None:
+                self._route = route
+
+            def check_route(self, _ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> RouteLookupResult | None:
+                return self._route
+
+        class _MapRouteChecker:
+            def __init__(self, mapping: dict[str, RouteLookupResult]) -> None:
+                self._mapping = mapping
+
+            def check_route(self, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> RouteLookupResult | None:
+                return self._mapping.get(str(ip))
+
+        for case in corpus["classify_ip_cases"]:
+            with self.subTest(classify_case=case["name"]):
+                snap = HostSnapshot.from_dict(case["snapshot"])
+                route = None if case["route"] is None else RouteLookupResult.from_dict(case["route"])
+                permits = tuple(
+                    IntranetPermit(
+                        hostname=p["hostname"],
+                        cidrs=tuple(ipaddress.ip_network(c, strict=False) for c in p["cidrs"]),
+                        ports=frozenset(p["ports"]),
+                        expires_at=p["expires_at"],
+                    )
+                    for p in case["permits"]
+                )
+                policy = EgressPolicy(
+                    mode="registries-only",
+                    allowlist=StepAllowlist(
+                        "conformance", frozenset({case["hostname"]}), frozenset({case["port"]})
+                    ),
+                    intranet_permits=permits,
+                )
+                verdict = classify_ip(
+                    case["ip"],
+                    snap,
+                    _StaticRouteChecker(route),
+                    policy,
+                    hostname=case["hostname"],
+                    port=case["port"],
+                    now=case["now"],
+                )
+                self.assertEqual(verdict.allow, case["expected_allow"])
+                self.assertEqual(verdict.hard_fail, case["expected_hard_fail"])
+                self.assertEqual(verdict.reason, case["expected_reason"])
+
+        for case in corpus["filter_dns_cases"]:
+            with self.subTest(dns_case=case["name"]):
+                snap = HostSnapshot.from_dict(case["snapshot"])
+                route_map = {k: RouteLookupResult.from_dict(v) for k, v in case["routes"].items()}
+                policy = EgressPolicy(
+                    mode="registries-only",
+                    allowlist=StepAllowlist(
+                        "conformance", frozenset({case["hostname"]}), frozenset({case["port"]})
+                    ),
+                )
+                ips, err = filter_dns_answers(
+                    case["answers"],
+                    snap,
+                    _MapRouteChecker(route_map),
+                    policy,
+                    hostname=case["hostname"],
+                    port=case["port"],
+                    now=case["now"],
+                )
+                self.assertEqual([str(ip) for ip in ips], case["expected_ips"])
+                self.assertEqual(err, case["expected_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

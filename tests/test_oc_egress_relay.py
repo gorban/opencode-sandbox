@@ -1550,5 +1550,531 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 shim_bad.stop()
 
 
+class Slice2LoopbackSplicerTests(unittest.TestCase):
+    """Full unit and branch tests for oc_egress.loopback_splicer (in-pod splicer + host -P / PRD D forwarder)."""
+
+    def test_port_policy_and_proc_net_tcp_parser(self) -> None:
+        from oc_egress.loopback_splicer import (
+            CHROMIUM_DEVTOOLS_PORT,
+            POSTGRES_PORT,
+            SplicePortPolicy,
+            effective_sensitive_ports,
+            parse_proc_net_tcp_listening_ports,
+            scan_pod_listening_ports,
+        )
+
+        # Sensitive-port denylist with and without Postgres
+        denied_default = effective_sensitive_ports()
+        self.assertIn(CHROMIUM_DEVTOOLS_PORT, denied_default)
+        self.assertIn(8401, denied_default)
+        self.assertIn(8416, denied_default)
+        self.assertIn(POSTGRES_PORT, denied_default)
+        denied_pg_ok = effective_sensitive_ports(allow_postgres=True, extra_denied_ports=frozenset({2375}))
+        self.assertNotIn(POSTGRES_PORT, denied_pg_ok)
+        self.assertIn(2375, denied_pg_ok)
+        with self.assertRaises(ValueError):
+            effective_sensitive_ports(extra_denied_ports=frozenset({0}))
+
+        # SplicePortPolicy validation and evaluation
+        with self.assertRaises(ValueError):
+            SplicePortPolicy(static_ports=frozenset({9222}))
+        with self.assertRaises(ValueError):
+            SplicePortPolicy(static_ports=frozenset({True}))  # type: ignore[arg-type]
+
+        pol_static = SplicePortPolicy(static_ports=frozenset({80, 3000}))
+        self.assertTrue(pol_static.is_port_allowed(80))
+        self.assertTrue(pol_static.is_port_allowed(3000))
+        self.assertFalse(pol_static.is_port_allowed(4000))
+        self.assertFalse(pol_static.is_port_allowed(9222))
+        self.assertFalse(pol_static.is_port_allowed(True))
+        self.assertFalse(pol_static.is_port_allowed(0))
+
+        pol_dyn = SplicePortPolicy(allow_dynamic_unprivileged=True)
+        self.assertTrue(pol_dyn.is_port_allowed(3000))
+        self.assertFalse(pol_dyn.is_port_allowed(80))
+        self.assertFalse(pol_dyn.is_port_allowed(5432))
+        self.assertFalse(pol_dyn.is_port_allowed(8405))
+        self.assertFalse(pol_dyn.is_port_allowed(9222))
+
+        # /proc/<pid>/net/tcp{,6} parsing
+        sample_tcp = "\n".join(
+            [
+                "  sl  local_address rem_address   st tx_queue rx_queue",
+                "   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000",  # 3000 LISTEN
+                "   1: 0100007F:1F90 0100007F:9999 01 00000000:00000000",  # 8080 ESTABLISHED (ignored)
+                "   2: badfield",
+                "   3: NOSEP 00000000:0000 0A 00",
+                "   4: 0100007F:ZZZZ 00000000:0000 0A 00",
+                "   5: 0100007F:0000 00000000:0000 0A 00",  # port 0 ignored
+            ]
+        )
+        self.assertEqual(parse_proc_net_tcp_listening_ports(sample_tcp), frozenset({3000}))
+
+        with tempfile.TemporaryDirectory() as td:
+            proc_root = Path(td)
+            net_dir = proc_root / "4242" / "net"
+            net_dir.mkdir(parents=True)
+            (net_dir / "tcp").write_text(sample_tcp + "\n", encoding="ascii")
+            # tcp6 missing -> gracefully skipped
+            self.assertEqual(scan_pod_listening_ports(4242, proc_root=proc_root), (3000,))
+            with self.assertRaises(ValueError):
+                scan_pod_listening_ports(0, proc_root=proc_root)
+
+    def test_in_pod_splicer_and_host_forwarder_end_to_end_static_and_dynamic(self) -> None:
+        from oc_egress.loopback_splicer import (
+            HostLoopbackForwarder,
+            InPodLoopbackSplicer,
+            SplicePortPolicy,
+        )
+
+        nonce = "12" * 32
+
+        # Start two mock 127.0.0.1-only agent echo servers
+        def _start_echo() -> tuple[socket.socket, int, threading.Thread, threading.Event]:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(8)
+            srv.settimeout(0.2)
+            stop = threading.Event()
+            port = int(srv.getsockname()[1])
+
+            def _serve() -> None:
+                while not stop.is_set():
+                    try:
+                        c, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        data = c.recv(1024)
+                        c.sendall(b"ECHO:" + data)
+                    except OSError:
+                        pass
+                    finally:
+                        c.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            return srv, port, th, stop
+
+        echo1_srv, echo1_port, echo1_th, echo1_stop = _start_echo()
+        echo2_srv, echo2_port, echo2_th, echo2_stop = _start_echo()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                splice_dir = Path(td)
+                sock_path = splice_dir / "splice.sock"
+                policy = SplicePortPolicy(static_ports=frozenset({echo1_port}), allow_dynamic_unprivileged=True)
+
+                # Constructor validation branches
+                with self.assertRaises(ValueError):
+                    InPodLoopbackSplicer(sock_path, nonce, policy, expected_peer_uid=-1)
+                with self.assertRaises(ValueError):
+                    InPodLoopbackSplicer(sock_path, nonce, policy, max_conns=0)
+                with self.assertRaises(ValueError):
+                    InPodLoopbackSplicer(sock_path, nonce, policy, header_timeout_s=0)
+                with self.assertRaises(ValueError):
+                    HostLoopbackForwarder(splice_dir, os.getpid(), nonce, policy, static_bind_ip="0.0.0.0")
+                with self.assertRaises(ValueError):
+                    HostLoopbackForwarder(splice_dir, os.getpid(), nonce, policy, static_bind_ip="not-an-ip")
+                with self.assertRaises(ValueError):
+                    HostLoopbackForwarder(splice_dir, os.getpid(), nonce, policy, static_bindings={-1: echo1_port})
+                with self.assertRaises(ValueError):
+                    HostLoopbackForwarder(
+                        splice_dir,
+                        os.getpid(),
+                        nonce,
+                        SplicePortPolicy(static_ports=frozenset({echo1_port})),
+                        static_bindings={0: echo2_port},
+                    )
+
+                splicer = InPodLoopbackSplicer(sock_path, nonce, policy, max_conns=4, header_timeout_s=1.0)
+                splicer.start()
+
+                # Direct UDS negative auth/policy/dial/header checks on InPodLoopbackSplicer
+                def _raw_splice_req(raw: bytes | None) -> bytes:
+                    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    cli.settimeout(2.0)
+                    cli.connect(os.fspath(sock_path))
+                    try:
+                        if raw is not None:
+                            cli.sendall(raw)
+                        else:
+                            cli.shutdown(socket.SHUT_WR)
+                        return cli.recv(1024)
+                    finally:
+                        cli.close()
+
+                self.assertIn(b'"ok":false', _raw_splice_req(None))
+                self.assertIn(b'"invalid_json"', _raw_splice_req(b"{bad\n"))
+                self.assertIn(b'"invalid_json"', _raw_splice_req(b'{"nonce":"a","nonce":"b"}\n'))
+                self.assertIn(b'"invalid_header"', _raw_splice_req(b'{"nonce":"' + nonce.encode() + b'"}\n'))
+                self.assertIn(b'"invalid_nonce"', _raw_splice_req(b'{"nonce":"short","port":80}\n'))
+                self.assertIn(b'"invalid_port"', _raw_splice_req(b'{"nonce":"' + nonce.encode() + b'","port":true}\n'))
+                self.assertIn(
+                    b'"nonce_mismatch"',
+                    _raw_splice_req(b'{"nonce":"' + ("34" * 32).encode() + b'","port":' + str(echo1_port).encode() + b"}\n"),
+                )
+                self.assertIn(
+                    b'"port_denied"',
+                    _raw_splice_req(b'{"nonce":"' + nonce.encode() + b'","port":9222}\n'),
+                )
+                # Dial failure to closed unused port
+                closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                closed_sock.bind(("127.0.0.1", 0))
+                closed_port = int(closed_sock.getsockname()[1])
+                closed_sock.close()
+                self.assertIn(
+                    b'"dial_failed"',
+                    _raw_splice_req(b'{"nonce":"' + nonce.encode() + b'","port":' + str(closed_port).encode() + b"}\n"),
+                )
+                # Pipelined payload arriving in same buffer after header is forwarded cleanly
+                pipe_cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                pipe_cli.settimeout(2.0)
+                pipe_cli.connect(os.fspath(sock_path))
+                try:
+                    hdr = f'{{"nonce":"{nonce}","port":{echo1_port}}}\n'.encode()
+                    pipe_cli.sendall(hdr + b"PIPELINED")
+                    resp_data = pipe_cli.recv(1024)
+                    while b"ECHO:PIPELINED" not in resp_data:
+                        resp_data += pipe_cli.recv(1024)
+                    self.assertIn(b'{"ok":true}\n', resp_data)
+                finally:
+                    pipe_cli.close()
+
+                # Host forwarder: static -P + PRD D dynamic 127.0.1.7 binding, cap, and unbinding
+                live_ports: list[int] = [echo2_port, 9222, 8401, 5432, 60001, 60002]
+                fwd = HostLoopbackForwarder(
+                    splice_dir,
+                    os.getpid(),
+                    nonce,
+                    policy,
+                    static_bindings={0: echo1_port},
+                    dynamic_bind_ip="127.0.1.7",
+                    dynamic_scanner=lambda: tuple(live_ports),
+                    max_dynamic_ports=2,
+                    dynamic_poll_interval_s=0.05,
+                    max_conns=4,
+                    header_timeout_s=1.0,
+                )
+                fwd.start()
+                try:
+                    # Static -P forwarding round-trip
+                    static_host_port = next(iter(fwd.bound_static_ports.keys()))
+                    with socket.create_connection(("127.0.0.1", static_host_port), timeout=2.0) as c1:
+                        c1.sendall(b"STATIC-OK")
+                        self.assertEqual(c1.recv(64), b"ECHO:STATIC-OK")
+
+                    # PRD D dynamic binding: sensitive ports skipped, capped at max_dynamic_ports=2
+                    self.assertNotIn(9222, fwd.bound_dynamic_ports)
+                    self.assertNotIn(8401, fwd.bound_dynamic_ports)
+                    self.assertNotIn(5432, fwd.bound_dynamic_ports)
+                    self.assertLessEqual(len(fwd.bound_dynamic_ports), 2)
+                    self.assertGreaterEqual(fwd.dynamic_cap_ignored_count, 1)
+                    if echo2_port in fwd.bound_dynamic_ports:
+                        with socket.create_connection(("127.0.1.7", echo2_port), timeout=2.0) as c2:
+                            c2.sendall(b"DYNAMIC-OK")
+                            self.assertEqual(c2.recv(64), b"ECHO:DYNAMIC-OK")
+
+                    # Dynamic unbinding when pod listener closes
+                    live_ports[:] = []
+                    self.assertEqual(fwd.sync_dynamic_listeners(), ())
+                finally:
+                    fwd.stop()
+
+                # No-dynamic forwarder sync_dynamic_listeners returns ()
+                fwd_nod = HostLoopbackForwarder(splice_dir, os.getpid(), nonce, policy)
+                self.assertEqual(fwd_nod.sync_dynamic_listeners(), ())
+                fwd_nod.stop()
+
+                # Start error rolls back cleanly (binding invalid duplicate path)
+                with self.assertRaises(OSError):
+                    splicer_dup = InPodLoopbackSplicer(sock_path, nonce, policy)
+                    splicer_dup.start()
+
+                # Splicer peer_uid mismatch rejection
+                splicer_uid = InPodLoopbackSplicer(
+                    splice_dir / "uid.sock", nonce, policy, expected_peer_uid=os.getuid() + 1
+                )
+                splicer_uid.start()
+                try:
+                    c_uid = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    c_uid.settimeout(2.0)
+                    c_uid.connect(os.fspath(splice_dir / "uid.sock"))
+                    try:
+                        self.assertIn(b"peer_uid_mismatch", c_uid.recv(256))
+                    finally:
+                        c_uid.close()
+                finally:
+                    splicer_uid.stop()
+
+                splicer.stop()
+        finally:
+            echo1_stop.set()
+            echo2_stop.set()
+            echo1_srv.close()
+            echo2_srv.close()
+            echo1_th.join(timeout=2.0)
+            echo2_th.join(timeout=2.0)
+
+    def test_loopback_splicer_edge_branches_and_cli_entrypoint(self) -> None:
+        import runpy
+        import signal
+        import sys
+        from oc_egress import loopback_splicer as ls
+
+        nonce = "56" * 32
+        policy = ls.SplicePortPolicy(static_ports=frozenset({3000}), allow_dynamic_unprivileged=True)
+
+        # Float NaN/Inf, dial_host loopback validation, and half-configured dynamic forwarder
+        fake_sock_path = Path("/run/oc-egress-test/x.sock")
+        fake_dir_path = Path("/run/oc-egress-test")
+        with self.assertRaises(ValueError):
+            ls.InPodLoopbackSplicer(fake_sock_path, nonce, policy, header_timeout_s=float("nan"))
+        with self.assertRaises(ValueError):
+            ls.InPodLoopbackSplicer(fake_sock_path, nonce, policy, dial_host="not-an-ip")
+        with self.assertRaises(ValueError):
+            ls.InPodLoopbackSplicer(fake_sock_path, nonce, policy, dial_host="10.0.0.1")
+        with self.assertRaises(ValueError):
+            ls.HostLoopbackForwarder(fake_dir_path, os.getpid(), nonce, policy, dynamic_bind_ip="127.0.1.7")
+        with self.assertRaises(ValueError):
+            ls.HostLoopbackForwarder(fake_dir_path, os.getpid(), nonce, policy, dynamic_scanner=lambda: ())
+
+        # _dial_pod_loopback IPv6 fallback + explicit ::1 failure path
+        with patch(
+            "oc_egress.loopback_splicer.socket.create_connection",
+            side_effect=[OSError("v4 refused"), MagicMock()],
+        ) as m_conn:
+            ls._dial_pod_loopback("127.0.0.1", 3000, 1.0)
+            self.assertEqual(m_conn.call_count, 2)
+        with (
+            patch("oc_egress.loopback_splicer.socket.create_connection", side_effect=OSError("v6 refused")),
+            self.assertRaises(OSError),
+        ):
+            ls._dial_pod_loopback("::1", 3000, 1.0)
+
+        # _spawn_bounded_worker slot exhaustion and thread-start failure release slot
+        sem = threading.BoundedSemaphore(1)
+        sem.acquire()
+        s_drop = MagicMock()
+        self.assertFalse(ls._spawn_bounded_worker(sem, s_drop, lambda: None, (), "t"))
+        s_drop.close.assert_called_once()
+        sem.release()
+
+        s_fail = MagicMock()
+        with (
+            patch("oc_egress.loopback_splicer.threading.Thread.start", side_effect=RuntimeError("no thread")),
+            self.assertRaises(RuntimeError),
+        ):
+            ls._spawn_bounded_worker(sem, s_fail, lambda: None, (), "t")
+        s_fail.close.assert_called_once()
+        self.assertTrue(sem.acquire(blocking=False))
+        sem.release()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Symlink sock_path rejected before bind
+            sym_sock = root / "sym.sock"
+            sym_sock.symlink_to(root / "target.sock")
+            with self.assertRaises(PermissionError):
+                ls.InPodLoopbackSplicer(sym_sock, nonce, policy).start()
+
+            # InPodLoopbackSplicer leftover sendall_bounded False, splice OSError, active stop, double stop
+            sp = ls.InPodLoopbackSplicer(root / "sp.sock", nonce, policy, max_conns=2)
+            s_a, s_b = socket.socketpair()
+            try:
+                sp._slots.acquire()
+                fake_up = MagicMock()
+                s_b.sendall(f'{{"nonce":"{nonce}","port":3000}}\nEXTRA'.encode())
+                with (
+                    patch("oc_egress.loopback_splicer._dial_pod_loopback", return_value=fake_up),
+                    patch("oc_egress.loopback_splicer.sendall_bounded", return_value=False),
+                ):
+                    sp._handle_conn(s_a)
+                self.assertIn(b'{"ok":true}\n', s_b.recv(1024))
+            finally:
+                s_b.close()
+
+            s_c, s_d = socket.socketpair()
+            try:
+                sp._slots.acquire()
+                fake_up2 = MagicMock()
+                s_d.sendall(f'{{"nonce":"{nonce}","port":3000}}\n'.encode())
+                with (
+                    patch("oc_egress.loopback_splicer._dial_pod_loopback", return_value=fake_up2),
+                    patch("oc_egress.loopback_splicer.splice_streams", side_effect=OSError("reset")),
+                ):
+                    sp._handle_conn(s_c)
+            finally:
+                s_d.close()
+
+            # Active socket shutdown during stop() + idempotent second stop() + stopped _accept_loop exit
+            active_s = MagicMock()
+            sp._register(active_s)
+            sp.stop()
+            active_s.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            sp._accept_loop(MagicMock())
+            sp.stop()
+
+            # HostLoopbackForwarder edge branches: static-only start, bind error rollback, dynamic preserve/OSError/stop race
+            fwd_static = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, static_bindings={0: 3000})
+            fwd_static.start()
+            try:
+                self.assertEqual(len(fwd_static.bound_static_ports), 1)
+                busy_port = next(iter(fwd_static.bound_static_ports.keys()))
+                # Binding already-used port triggers _bind_listener except + start() rollback
+                fwd_busy = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, static_bindings={busy_port: 3000})
+                with (
+                    patch("oc_egress.loopback_splicer.socket.socket.bind", side_effect=OSError("in use")),
+                    self.assertRaises(OSError),
+                ):
+                    fwd_busy.start()
+            finally:
+                active_f = MagicMock()
+                fwd_static._register(active_f)
+                fwd_static.stop()
+                active_f.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+
+            # Dynamic preserve already-bound port, skip OSError port, and close aborted listener on stop race
+            dyn_ports = [45001, 45002]
+            fwd_dyn = ls.HostLoopbackForwarder(
+                root,
+                os.getpid(),
+                nonce,
+                policy,
+                dynamic_bind_ip="127.0.1.8",
+                dynamic_scanner=lambda: tuple(dyn_ports),
+            )
+            try:
+                # 1st sync: 45001 succeeds, 45002 raises OSError (skipped)
+                real_bind = fwd_dyn._bind_listener
+
+                def _selective_bind(bind_ip: str, host_port: int, pod_port: int) -> ls._BoundListener:
+                    if host_port == 45002:
+                        raise OSError("busy")
+                    return real_bind(bind_ip, host_port, pod_port)
+
+                with patch.object(fwd_dyn, "_bind_listener", side_effect=_selective_bind):
+                    bound1 = fwd_dyn.sync_dynamic_listeners()
+                self.assertEqual(bound1, (45001,))
+                # 2nd sync with 45001 still desired keeps 45001 bound (hits port in desired branch)
+                dyn_ports[:] = [45001]
+                self.assertEqual(fwd_dyn.sync_dynamic_listeners(), (45001,))
+                # 3rd sync with _stop set aborts newly bound port 45003 and closes it cleanly
+                dyn_ports[:] = [45001, 45003]
+                fwd_dyn._stop.set()
+                fwd_dyn.sync_dynamic_listeners()
+                self.assertNotIn(45003, fwd_dyn.bound_dynamic_ports)
+            finally:
+                fwd_dyn.stop()
+
+            # _open_spliced_uds EOF, refused reply, and _handle_client leftover/error branches
+            fwd_cli = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, max_conns=2)
+            # EOF before reply (half-close write side so sendall succeeds and recv gets EOF)
+            u1, u2 = socket.socketpair()
+            u2.shutdown(socket.SHUT_WR)
+            try:
+                with (
+                    patch("oc_egress.loopback_splicer.connect_control_uds_safe", return_value=u1),
+                    self.assertRaises(PermissionError),
+                ):
+                    fwd_cli._open_spliced_uds(3000)
+            finally:
+                u2.close()
+
+            # Refused JSON reply
+            u3, u4 = socket.socketpair()
+            u4.sendall(b'{"ok":false,"err":"port_denied"}\n')
+            with (
+                patch("oc_egress.loopback_splicer.connect_control_uds_safe", return_value=u3),
+                self.assertRaises(PermissionError),
+            ):
+                fwd_cli._open_spliced_uds(3000)
+            u4.close()
+
+            # _handle_client with failed _open_spliced_uds (uds_sock is None branch)
+            c1, c2 = socket.socketpair()
+            fwd_cli._slots.acquire()
+            with patch.object(fwd_cli, "_open_spliced_uds", side_effect=PermissionError("denied")):
+                fwd_cli._handle_client(c1, 3000)
+            c2.close()
+
+            # _handle_client with leftover bytes + sendall_bounded False
+            c3, c4 = socket.socketpair()
+            u5, u6 = socket.socketpair()
+            fwd_cli._slots.acquire()
+            with (
+                patch.object(fwd_cli, "_open_spliced_uds", return_value=(u5, b"LEFTOVER")),
+                patch("oc_egress.loopback_splicer.sendall_bounded", return_value=False),
+            ):
+                fwd_cli._handle_client(c3, 3000)
+            c4.close()
+            u6.close()
+
+            from collections.abc import Callable
+
+            # run_splicer_cli (signal install + stop_event + __main__)
+            nonce_file = root / "splice.nonce"
+            nonce_file.write_text(nonce + "\n", encoding="ascii")
+            cli_sock = root / "cli.sock"
+            installed: dict[int, Callable[[int, object], None]] = {}
+
+            def _capture_sig(sig: int, handler: Callable[[int, object], None]) -> None:
+                installed[sig] = handler
+
+            stop_evt = threading.Event()
+            stop_evt.set()
+            rc_nosig = ls.run_splicer_cli(
+                [
+                    "--sock-path",
+                    os.fspath(cli_sock),
+                    "--nonce-file",
+                    os.fspath(nonce_file),
+                    "--static-port",
+                    "3000",
+                    "--allow-dynamic-unprivileged",
+                ],
+                stop_event=stop_evt,
+                install_signals=False,
+            )
+            self.assertEqual(rc_nosig, 0)
+
+            cli_sock2 = root / "cli2.sock"
+            stopper2 = threading.Event()
+
+            def _trigger_sigterm() -> None:
+                while signal.SIGTERM not in installed:
+                    threading.Event().wait(0.01)
+                installed[signal.SIGTERM](signal.SIGTERM, None)
+
+            t_sig = threading.Thread(target=_trigger_sigterm, daemon=True)
+            t_sig.start()
+            with patch("oc_egress.loopback_splicer.signal.signal", side_effect=_capture_sig):
+                rc_sig = ls.run_splicer_cli(
+                    ["--sock-path", os.fspath(cli_sock2), "--nonce-file", os.fspath(nonce_file)],
+                    stop_event=stopper2,
+                    install_signals=True,
+                )
+            t_sig.join(timeout=2.0)
+            self.assertEqual(rc_sig, 0)
+            self.assertTrue(stopper2.is_set())
+
+            import contextlib
+            import io
+            import warnings
+
+            with (
+                warnings.catch_warnings(),
+                patch.object(sys, "argv", ["oc_egress.loopback_splicer", "--help"]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                warnings.simplefilter("ignore", RuntimeWarning)
+                with self.assertRaises(SystemExit) as cm:
+                    runpy.run_module("oc_egress.loopback_splicer", run_name="__main__")
+                self.assertEqual(cm.exception.code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

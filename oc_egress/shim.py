@@ -38,12 +38,13 @@ def sendall_bounded(
     return sent == len(view)
 
 
-def _splice_pair(
+def splice_streams(
     client_sock: socket.socket,
     uds_sock: socket.socket,
     idle_timeout_s: float,
     stop_event: threading.Event,
 ) -> None:
+    """Bidirectionally splice two connected sockets until EOF, idle timeout, or stop_event."""
     last_activity = time.monotonic()
     sockets = [client_sock, uds_sock]
     while not stop_event.is_set():
@@ -58,6 +59,9 @@ def _splice_pair(
             if not data or not sendall_bounded(dst, data, idle_timeout_s, stop_event):
                 return
             last_activity = time.monotonic()
+
+
+_splice_pair = splice_streams
 
 
 class LoopbackUdsShim:
@@ -152,7 +156,7 @@ class LoopbackUdsShim:
         try:
             uds_sock.settimeout(5.0)
             uds_sock.connect(os.fspath(self._relay_sock_path))
-            _splice_pair(client_sock, uds_sock, self._idle_timeout_s, self._stop)
+            splice_streams(client_sock, uds_sock, self._idle_timeout_s, self._stop)
         except OSError:
             return
         finally:

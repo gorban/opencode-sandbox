@@ -1,0 +1,378 @@
+{
+  "schema_version": 1,
+  "description": "Shared Rule 4 IP classification and DNS answer aggregation conformance corpus for Python (oc_egress/policy.py) and Go (cmd/oc-egress-router).",
+  "classify_ip_cases": [
+    {
+      "name": "public_ipv4_matching_default_route",
+      "ip": "93.184.216.34",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": ["192.168.1.50"],
+        "host_and_onlink_prefixes": ["192.168.1.0/24"],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v4_high": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+      "permits": [],
+      "expected_allow": true,
+      "expected_reason": "allowed_public_default",
+      "expected_hard_fail": false
+    },
+    {
+      "name": "public_ipv6_matching_default_route",
+      "ip": "2606:2800:220:1:248:1893:25c8:1946",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": ["fe80::1"],
+        "host_and_onlink_prefixes": ["fe80::/64"],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": {"family": 6, "oif": 2, "table": 254, "gateway": "fe80::2", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_high": {"family": 6, "oif": 2, "table": 254, "gateway": "fe80::2", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "route": {"family": 6, "oif": 2, "table": 254, "gateway": "fe80::2", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+      "permits": [],
+      "expected_allow": true,
+      "expected_reason": "allowed_public_default",
+      "expected_hard_fail": false
+    },
+    {
+      "name": "deny_loopback_non_overridable",
+      "ip": "127.0.0.1",
+      "hostname": "local.internal",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [{"hostname": "local.internal", "cidrs": ["127.0.0.0/8"], "ports": [443], "expires_at": 500.0}],
+      "expected_allow": false,
+      "expected_reason": "non_overridable_block",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_cloud_metadata_non_overridable",
+      "ip": "169.254.169.254",
+      "hostname": "meta.internal",
+      "port": 80,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [{"hostname": "meta.internal", "cidrs": ["169.254.169.254/32"], "ports": [80], "expires_at": 500.0}],
+      "expected_allow": false,
+      "expected_reason": "non_overridable_block",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_ipv4_mapped_loopback",
+      "ip": "::ffff:127.0.0.1",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "non_overridable_block",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_rfc1918_without_permit",
+      "ip": "10.20.30.40",
+      "hostname": "intranet.corp",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "not_global_unicast",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "allow_rfc1918_with_explicit_intranet_permit",
+      "ip": "10.20.30.40",
+      "hostname": "intranet.corp",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": ["10.20.30.1"],
+        "host_and_onlink_prefixes": ["10.20.30.0/24"],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [{"hostname": "intranet.corp", "cidrs": ["10.20.30.40/32"], "ports": [443], "expires_at": 500.0}],
+      "expected_allow": true,
+      "expected_reason": "intranet_permit",
+      "expected_hard_fail": false
+    },
+    {
+      "name": "deny_host_self_ip_even_with_permit",
+      "ip": "198.51.100.10",
+      "hostname": "self.corp",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": ["198.51.100.10"],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [{"hostname": "self.corp", "cidrs": ["198.51.100.10/32"], "ports": [443], "expires_at": 500.0}],
+      "expected_allow": false,
+      "expected_reason": "host_self_ip",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_host_onlink_prefix",
+      "ip": "203.0.113.5",
+      "hostname": "peer.corp",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": ["203.0.113.0/24"],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": null,
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "host_or_onlink_prefix",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_split_tunnel_vpn_route_mismatch_soft_fail",
+      "ip": "93.184.216.34",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": ["192.168.1.50"],
+        "host_and_onlink_prefixes": ["192.168.1.0/24"],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v4_high": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "route": {"family": 4, "oif": 9, "table": 254, "gateway": "10.99.0.1", "scope": 0, "rtype": "UNICAST", "dst_len": 24, "error": null},
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "route_mismatch",
+      "expected_hard_fail": false
+    },
+    {
+      "name": "allow_well_known_nat64_global_on_ipv6_only",
+      "ip": "64:ff9b::5db8:d822",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": true,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_high": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "route": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+      "permits": [],
+      "expected_allow": true,
+      "expected_reason": "allowed_public_default",
+      "expected_hard_fail": false
+    },
+    {
+      "name": "deny_well_known_nat64_embedded_rfc1918",
+      "ip": "64:ff9b::0a00:0001",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": true,
+        "network_specific_pref64s": [],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_high": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "route": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "nat64_wkp_embedded_denied",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_well_known_nat64_when_dual_stack",
+      "ip": "64:ff9b::5db8:d822",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v4_high": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_low": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_high": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "route": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "nat64_wkp_disabled",
+      "expected_hard_fail": true
+    },
+    {
+      "name": "deny_network_specific_pref64_embedded_private",
+      "ip": "2001:db8:64::0a00:0005",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": true,
+        "network_specific_pref64s": ["2001:db8:64::/96"],
+        "ref_v4_low": null,
+        "ref_v4_high": null,
+        "ref_v6_low": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_high": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "route": {"family": 6, "oif": 3, "table": 254, "gateway": "fe80::1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+      "permits": [],
+      "expected_allow": false,
+      "expected_reason": "nat64_nsp_embedded_denied",
+      "expected_hard_fail": true
+    }
+  ],
+  "filter_dns_cases": [
+    {
+      "name": "mixed_public_and_rfc1918_hard_fails_entire_set",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "answers": ["93.184.216.34", "10.0.0.1"],
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v4_high": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "routes": {
+        "93.184.216.34": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "10.0.0.1": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "expected_ips": [],
+      "expected_reason": "not_global_unicast"
+    },
+    {
+      "name": "mixed_public_and_split_tunnel_drops_only_soft_fail",
+      "hostname": "example.com",
+      "port": 443,
+      "now": 105.0,
+      "answers": ["93.184.216.34", "1.1.1.1"],
+      "snapshot": {
+        "captured_at": 100.0,
+        "host_ips": [],
+        "host_and_onlink_prefixes": [],
+        "ipv6_only_nat64": false,
+        "network_specific_pref64s": [],
+        "ref_v4_low": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v4_high": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null},
+        "ref_v6_low": null,
+        "ref_v6_high": null
+      },
+      "routes": {
+        "93.184.216.34": {"family": 4, "oif": 9, "table": 254, "gateway": "10.99.0.1", "scope": 0, "rtype": "UNICAST", "dst_len": 24, "error": null},
+        "1.1.1.1": {"family": 4, "oif": 2, "table": 254, "gateway": "192.168.1.1", "scope": 0, "rtype": "UNICAST", "dst_len": 0, "error": null}
+      },
+      "expected_ips": ["1.1.1.1"],
+      "expected_reason": null
+    }
+  ]
+}
