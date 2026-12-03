@@ -1608,10 +1608,10 @@ class ParallelTests(unittest.TestCase):
         order = ci.dispatch_order(parallel_indices)
         self.assertTrue(ci.SUITES[order[0]].stub_security)
         self.assertEqual(sorted(order), parallel_indices)
-        with patch.object(ci, 'run_suite') as run_one:
+        with patch.object(ci, 'run_suites') as run_batch:
             ci.single_suite(Supervisor(), 0)
-        run_one.assert_called_once()
-        self.assertEqual(run_one.call_args.args[0], ci.SUITES[0])
+        run_batch.assert_called_once()
+        self.assertEqual(run_batch.call_args.args[0], (ci.SUITES[0],))
 
     def test_spawn_worker_environment_and_pipe_cleanup(self):
         supervisor = Supervisor()

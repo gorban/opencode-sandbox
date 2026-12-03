@@ -25,6 +25,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
+CI_LOCALE = 'C.UTF-8'
 SUITE_TIMEOUT = 120
 SECURITY_SUITE_TIMEOUT = 240
 TOOL_TIMEOUT = 30
@@ -639,7 +640,7 @@ def tool_required(name, path):
 def suite_environment(scratch):
     env = {
         'PATH': SYSTEM_PATH,
-        'LC_ALL': 'C.UTF-8',
+        'LC_ALL': CI_LOCALE,
         'PYTHONDONTWRITEBYTECODE': '1',
         'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': '/dev/null',
@@ -703,6 +704,42 @@ def suite_scratch(supervisor):
         remove_scratch(directory, identity, supervisor)
 
 
+def require_tools():
+    for name in ('python3', 'bash', 'git'):
+        tool_required(name, SYSTEM_PATH)
+
+
+def run_suites(suites, supervisor):
+    for suite in suites:
+        supervisor.check_interrupted()
+        file_required(suite.path)
+        print(f'== {suite.name} ==', flush=True)
+        with suite_scratch(supervisor) as directory:
+            env = suite_environment(directory)
+            if suite.stub_security:
+                env['OC_TEST_NO_PODMAN'] = '1'
+            timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
+            output = run(suite.command, env, timeout, supervisor, scratch=directory)
+        if suite.unittest:
+            counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
+            if len(counts) != 1 or int(counts[0]) < 1:
+                raise CheckError(f'{suite.name} did not report a positive unittest count')
+
+
+def tests(supervisor, *, jobs=1):
+    if jobs < 1 or jobs > MAX_WORKERS:
+        raise CheckError(f'Invalid worker count {jobs}; expected 1..{MAX_WORKERS}')
+    require_tools()
+    if jobs == 1:
+        run_suites(SUITES, supervisor)
+    else:
+        run_parallel_tests(supervisor, jobs)
+    print('SKIP real Podman security checks (portable profile has no configured isolated fixture)')
+    print('SKIP real Postgres acceptance (portable profile has no configured isolated fixture)')
+    print('SKIP SELinux/Wayland acceptance (portable profile has no configured isolated fixture)')
+    print('SKIP remote acceptance (unavailable in the portable profile)')
+
+
 @dataclass
 class ActiveWorker:
     index: int
@@ -741,29 +778,12 @@ def dispatch_order(parallel_indices):
 
 
 def worker_environment():
-    return {'PATH': SYSTEM_PATH, 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
-
-
-def run_suite(suite, supervisor):
-    supervisor.check_interrupted()
-    file_required(suite.path)
-    print(f'== {suite.name} ==', flush=True)
-    with suite_scratch(supervisor) as directory:
-        env = suite_environment(directory)
-        if suite.stub_security:
-            env['OC_TEST_NO_PODMAN'] = '1'
-        timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
-        output = run(suite.command, env, timeout, supervisor, scratch=directory)
-    if suite.unittest:
-        counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
-        if len(counts) != 1 or int(counts[0]) < 1:
-            raise CheckError(f'{suite.name} did not report a positive unittest count')
+    return {'PATH': SYSTEM_PATH, 'LC_ALL': CI_LOCALE, 'PYTHONDONTWRITEBYTECODE': '1'}
 
 
 def single_suite(supervisor, index):
-    for name in ('python3', 'bash', 'git'):
-        tool_required(name, SYSTEM_PATH)
-    run_suite(SUITES[index], supervisor)
+    require_tools()
+    run_suites((SUITES[index],), supervisor)
 
 
 def spawn_worker(python, script_path, index, env, supervisor):
@@ -910,13 +930,15 @@ def confirm_drained(supervisor):
 
 
 def _signal_or_reap_active(active, signalled):
-    for idx in list(active):
-        worker = active[idx]
+    done = []
+    for idx, worker in active.items():
         if worker.proc.poll() is not None:
-            active.pop(idx)
+            done.append(idx)
         elif worker.proc.pid not in signalled:
             signal_child(worker.proc.pid, signal.SIGTERM)
             signalled.add(worker.proc.pid)
+    for idx in done:
+        active.pop(idx)
 
 
 def _finalize_stopped_workers(active, drained):
@@ -949,13 +971,15 @@ def _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, fai
         stop_workers(active, supervisor)
     except BaseException as cleanup:
         exc.add_note(f'Worker cleanup could not be verified: {cleanup}')
-    if failure is not None:
-        flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc)
+        raise exc from None
+    finally:
+        if failure is not None:
+            flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc)
 
 
 def run_parallel_tests(supervisor, jobs):
-    for suite in SUITES:
-        file_required(suite.path)
+    for entry in SUITES:
+        file_required(entry.path)
     python = tool_required('python3', SYSTEM_PATH)
     script_path = str(Path(__file__).resolve())
     env = worker_environment()
@@ -985,28 +1009,7 @@ def run_parallel_tests(supervisor, jobs):
         _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, failure, supervisor, exc)
         raise
 
-    for suite in serial_suites:
-        run_suite(suite, supervisor)
-
-
-def print_portable_skips():
-    print('SKIP real Podman security checks (portable profile has no configured isolated fixture)')
-    print('SKIP real Postgres acceptance (portable profile has no configured isolated fixture)')
-    print('SKIP SELinux/Wayland acceptance (portable profile has no configured isolated fixture)')
-    print('SKIP remote acceptance (unavailable in the portable profile)')
-
-
-def tests(supervisor, *, jobs=1):
-    if jobs < 1 or jobs > MAX_WORKERS:
-        raise CheckError(f'Invalid worker count {jobs}; expected 1..{MAX_WORKERS}')
-    for name in ('python3', 'bash', 'git'):
-        tool_required(name, SYSTEM_PATH)
-    if jobs == 1:
-        for suite in SUITES:
-            run_suite(suite, supervisor)
-    else:
-        run_parallel_tests(supervisor, jobs)
-    print_portable_skips()
+    run_suites(serial_suites, supervisor)
 
 
 def validate_scope():
@@ -1027,7 +1030,7 @@ def quality(supervisor):
     validate_scope()
     bash = tool_required('bash', SYSTEM_PATH)
     shellcheck = tool_required('shellcheck', os.environ.get('PATH', os.defpath))
-    env = {'PATH': SYSTEM_PATH, 'LC_ALL': 'C.UTF-8'}
+    env = {'PATH': SYSTEM_PATH, 'LC_ALL': CI_LOCALE}
     with suite_scratch(supervisor) as scratch:
         print(sys.version.splitlines()[0], flush=True)
         bash_version = run((bash, '--version'), env, TOOL_TIMEOUT, supervisor, scratch=scratch, print_output=False)
