@@ -205,22 +205,22 @@ server", most default to loopback); an in-pod forwarder sidecar (no NET_ADMIN, b
       `-t ADDR/~9222,~5432,auto`, plus an in-pod nft `REDIRECT` of `127.0.1.0/24` to `127.0.0.1`.
 - [x] Exclude 9222 (and 5432 unless [prd_a](prd_a.md) allows it) from automatic forwarding (branch
       spike-d1): in pasta (`~`) and again in the nft table; each alone is enough.
-- [ ] Implement: allocate `127.0.1.N` (2-254) per instance under a lock in `$STATE`, store it in the pod
-      label and `oc.podcfg`, recreate pods created without it.
-- [ ] Implement: per-instance `CONTAINERS_CONF_OVERRIDE` file in a host-trusted directory, exported by `pm`
-      for every podman call of the instance; report clearly if a pod was started without it.
-- [ ] Implement `ensure_netfilter`: apply the nft table with `podman unshare nsenter` (no container), read
-      back and compare, verify the pasta command line, on every start and attach; **refuse to run on mismatch**.
-- [ ] Make "Chromium and Postgres bind `127.0.0.1` only" an enforced, tested invariant (Postgres
-      `listen_addresses`), see [prd_a](prd_a.md).
-- [ ] Tests in `tests/parallel.sh`: two pods, same internal port, each answers only on its own address,
+- [x] Implement: allocate `127.0.1.N` (2-254) per instance under a lock in `$STATE`, store it in the pod
+      label and `oc.podcfg`, recreate pods created without it (branch `prd-d2-net`).
+- [x] Implement: per-instance `CONTAINERS_CONF_OVERRIDE` file in a host-trusted directory, exported by `pm`
+      for every podman call of the instance; report clearly if a pod was started without it (branch `prd-d2-net`).
+- [x] Implement `ensure_netfilter`: apply the nft table with `podman unshare nsenter` (no container), read
+      back and compare, verify the pasta command line, on every start and attach; **refuse to run on mismatch** (branch `prd-d2-net`).
+- [x] Make "Chromium and Postgres bind `127.0.0.1` only" an enforced, tested invariant (Postgres
+      `listen_addresses`), see [prd_a](prd_a.md) (branch `prd-d2-net`).
+- [x] Tests in `tests/parallel.sh`: two pods, same internal port, each answers only on its own address,
       from a `127.0.0.1` app; 9222/5432 refused with a positive control; nothing on the LAN address; rules
-      re-applied and verified after `pod stop` + `start`; mismatch is refused; list change on a running pod.
-- [x] Decide on host-port conflicts: **Decision (Option A):** keep mandatory non-overridable exclusions (`5432`, `9222`, `8401..8416`) plus a configurable default host-service exclusion list (`1716`, `3389`, `5355`) for common wildcard-bound desktop daemons via trusted host config/env (implemented in PR-D2).
-- [ ] With [prd_d2](prd_d2.md): inside a pod, other instances' names must not resolve to `127.0.1.x`
-      (self-redirect), or the redirect must be limited to pasta's connections (only partly possible, row 26).
-- [ ] Document: ports >= 32768 are not forwarded; `[::1]`-only apps are not reachable; every forwarded
-      port is reachable by all local users and the app sees `127.0.0.1`; ~1 s before a new listener is forwarded.
+      re-applied and verified after `pod stop` + `start`; mismatch is refused; list change on a running pod (branch `prd-d2-net`).
+- [x] Decide on host-port conflicts: **Decision (Option A):** keep mandatory non-overridable exclusions (`5432`, `9222`, `8401..8416`) plus a configurable default host-service exclusion list (`1716`, `3389`, `5355`) for common wildcard-bound desktop daemons via trusted host config/env (implemented in `prd-d2-net`).
+- [x] With [prd_d2](prd_d2.md): inside a pod, other instances' names must not resolve to `127.0.1.x`
+      (self-redirect), or the redirect must be limited to pasta's connections (only partly possible, row 26; `table ip oc_d1` rejects sibling `127.0.1.0/24 != own` traffic in `prd-d2-net`).
+- [x] Document: ports >= 32768 are not forwarded; `[::1]`-only apps are not reachable; every forwarded
+      port is reachable by all local users and the app sees `127.0.0.1`; ~1 s before a new listener is forwarded (`docs/services.md`, branch `prd-d2-net`).
 - [ ] Privileged ports on the host (443/80) for portless `https://feat-a…`. **Decision (2026-11-15):
       a narrow host forwarder** that holds only `CAP_NET_BIND_SERVICE`, binds only instance addresses
       (`127.0.1.x`) on 80/443, never the LAN, and is installed once with an admin prompt. Options

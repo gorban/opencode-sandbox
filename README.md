@@ -90,9 +90,9 @@ security-key options and teardown.
 
 [Start parallel instances and create Git worktrees.](docs/operations.md#parallel-instances)
 
-### Port mapping (`-P`)
+### Per-instance loopback address & port mapping (`-P`)
 
-[Reach a pod service from your host.](docs/services.md#port-mapping--p)
+[Reach pod services on `127.0.1.N` or via explicit `-P` mappings.](docs/services.md#per-instance-loopback-address-12701n)
 
 ### Docker-in-docker (`-D`)
 

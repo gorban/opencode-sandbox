@@ -2223,7 +2223,8 @@ case "$1 $2" in
     fi
     if [[ "$*" == *"oc.ports"* ]]; then echo ""; exit 0; fi
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
-    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
+    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v2|addr=127.0.1.2|excl=5432,9222|"; exit 0; fi
+    if [[ "$*" == *"{{{{.InfraContainerID}}}}"* ]]; then echo "{('1' * 64)}"; exit 0; fi
     if [[ "$*" == *".Containers"* ]]; then printf '%b' "${{STUB_POD_CONTAINERS:-}}"; exit 0; fi
     exit 0 ;;
   "pod create")
@@ -2251,6 +2252,9 @@ case "$1 $2" in
     exit 1 ;;
   "container inspect")
     target="${{@: -1}}"
+    if [[ "$*" == *".State.Pid"* ]]; then echo "4242"; exit 0; fi
+    if [[ "$*" == *".NetworkSettings.SandboxKey"* ]]; then echo "/run/user/1000/netns/stub"; exit 0; fi
+    if [[ "$*" == *".State.Status"* && "$target" == "{('1' * 64)}" ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *"oc.role"* && "$*" != *"{{{{.Id}}}}"* ]]; then
       if [[ "$target" == *-relay-* ]]; then echo "provider-relay"; exit 0; fi
       echo ""; exit 0
@@ -2373,6 +2377,31 @@ esac
         self.assertEqual(podman_log.read_text().splitlines(), ["podman --version"])
 
         # 3. pod_relays / any_relay_running: running `oc-relay-0` blocks `-r -n`, and exact `pod inspect` is used.
+        relay_checkout = self.root / "gate4_relay_checkout"
+        relay_checkout.mkdir(mode=0o700, exist_ok=True)
+        for fname in (
+            "oc-sandbox", "oc-bridge.py", "oc-bridge-unit.py", "oc-setup-lock.py", "oc-launch-recovery.py",
+            "oc-openai-session.py", "oc-opencode-run.py", "oc-opencode-update.py",
+            "oc-opencode-supervisor.py",
+        ):
+            shutil.copy2(SOURCE / fname, relay_checkout / fname)
+        (relay_checkout / "tools").mkdir(mode=0o700, exist_ok=True)
+        oc_net_p = relay_checkout / "tools" / "oc_net.py"
+        oc_net_p.write_text(
+            "import os, pathlib, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'excluded-ports': print('5432,9222')\n"
+            "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+            "elif cmd == 'hold-lock':\n"
+            "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+            "elif cmd == 'write-pasta':\n"
+            "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+            "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+            encoding="utf-8",
+        )
+        oc_net_p.chmod(0o644)
         podman_log.write_text("", encoding="utf-8")
         _, env3 = _prepare_home("relay_busy_home")
         env3["OC_OPENCODE_VERSION"] = "keep"
@@ -2380,7 +2409,7 @@ esac
         env3["STUB_POD_CONTAINERS"] = "oc-chromium\\noc-relay-0\\n"
         env3["STUB_RUNNING_RELAY"] = "oc-relay-0"
         res3 = subprocess.run(
-            ["bash", str(script), "-r", "-n"],
+            ["bash", str(relay_checkout / "oc-sandbox"), "-r", "-n"],
             env=env3, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(res3.returncode, 1, res3.stderr)
@@ -2414,6 +2443,23 @@ esac
         ):
             shutil.copyfile(SOURCE / filename, checkout / filename)
         recovery = checkout / "oc-launch-recovery.py"
+        (checkout / "tools").mkdir(mode=0o700, exist_ok=True)
+        oc_net_stub = checkout / "tools" / "oc_net.py"
+        oc_net_stub.write_text(
+            "import os, pathlib, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'excluded-ports': print('5432,9222')\n"
+            "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+            "elif cmd == 'hold-lock':\n"
+            "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+            "elif cmd == 'write-pasta':\n"
+            "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+            "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+            encoding="utf-8",
+        )
+        oc_net_stub.chmod(0o644)
         fake_podman = self.root / "stubs" / "podman"
         pin = f"\ndef _trusted_podman():\n    return {str(fake_podman)!r}\n\n"
         recovery.write_text(recovery.read_text().replace(

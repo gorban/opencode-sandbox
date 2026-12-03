@@ -34,6 +34,8 @@ _ROOT_MANIFEST_FILES: tuple[str, ...] = (
     "oc-openai-session.py",
     "oc-setup-lock.py",
     "oc-launch-recovery.py",
+    "tools/host_tools.py",
+    "tools/oc_net.py",
     "tests/e2e/live/conftest.py",
     _SELF_RELPATH,
     "tests/e2e/live/openai_shell_driver.py",

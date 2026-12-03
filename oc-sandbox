@@ -26,6 +26,12 @@ case $SCRIPT_REAL in
 esac
 STATE="${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox"
 BUILD="$STATE/build"
+NET_STATE="$STATE/net"
+POD_PASTA_CONF=""
+ADDR_LOCK_FD=""
+ADDR_LOCK_PID=""
+ADDR_LOCK_OWNER_PID=""
+ADDR_LOCK_OWNER_START=""
 BIN="$HOME/.local/bin"
 UNITS="$HOME/.config/systemd/user"
 UNITS_SOURCE=$UNITS
@@ -508,6 +514,89 @@ host_python() {  # arguments for the host's system Python, which always runs iso
 }
 pm() { "${H[@]}" podman "$@"; }
 sc() { "${H[@]}" systemctl --user "$@"; }
+
+# Per-instance loopback forwarding helpers (PRD D): CONTAINERS_CONF_OVERRIDE is scoped strictly
+# to agent-pod lifecycle calls via pm_pod, never exported globally to safe_run or builds.
+pm_pod() {
+  [[ -n ${POD_PASTA_CONF:-} ]] || die "missing per-instance pasta override for pod '$POD'"
+  "${H[@]}" env CONTAINERS_CONF_OVERRIDE="$POD_PASTA_CONF" podman "$@"
+}
+
+oc_net_helper() {
+  trusted_file "$SCRIPT_DIR/tools/oc_net.py"
+}
+
+oc_net_run() {
+  local helper
+  helper=$(oc_net_helper) || die "missing or unsafe tools/oc_net.py"
+  host_python "$helper" "$@"
+}
+
+acquire_addr_lock() {
+  local helper line tag pid start rfd wfd
+  helper=$(oc_net_helper) || die "missing or unsafe tools/oc_net.py"
+  coproc OC_ADDR_LOCK { host_python "$helper" hold-lock "$NET_STATE" "$SB"; }
+  ADDR_LOCK_PID=$OC_ADDR_LOCK_PID rfd=${OC_ADDR_LOCK[0]} wfd=${OC_ADDR_LOCK[1]}
+  if ! IFS= read -r -u "$rfd" line; then
+    exec {wfd}>&-; exec {rfd}<&-; wait "$ADDR_LOCK_PID" || true
+    ADDR_LOCK_FD="" ADDR_LOCK_PID=""
+    die "could not acquire loopback address lock"
+  fi
+  read -r tag pid start <<<"$line"
+  if [[ $tag != LOCKED || ! $pid =~ ^[0-9]+$ || ! $start =~ ^[0-9]+$ ]]; then
+    exec {wfd}>&-; exec {rfd}<&-; wait "$ADDR_LOCK_PID" || true
+    ADDR_LOCK_FD="" ADDR_LOCK_PID=""
+    die "invalid loopback address lock handshake"
+  fi
+  exec {rfd}<&-
+  ADDR_LOCK_FD=$wfd
+  ADDR_LOCK_OWNER_PID=$pid
+  ADDR_LOCK_OWNER_START=$start
+}
+
+release_addr_lock() {
+  if [[ -n ${ADDR_LOCK_FD:-} ]]; then
+    exec {ADDR_LOCK_FD}>&-
+    ADDR_LOCK_FD=""
+  fi
+  if [[ -n ${ADDR_LOCK_PID:-} ]]; then
+    wait "$ADDR_LOCK_PID" || die "loopback address lock helper failed"
+    ADDR_LOCK_PID=""
+  fi
+  ADDR_LOCK_OWNER_PID=""
+  ADDR_LOCK_OWNER_START=""
+}
+
+podcfg_excl_csv() {  # v2|addr=...|excl=...|ports -> excl CSV
+  local cfg=$1 rest
+  [[ $cfg == v2\|addr=*\|excl=*\|* ]] || return 1
+  rest=${cfg#*|excl=}
+  printf '%s' "${rest%%|*}"
+}
+
+verify_pod_network() {  # pod_name addr excl_csv ports_csv
+  local pod=$1 addr=$2 excl_csv=$3 ports_csv=$4 infra_id infra_pid sandbox_key
+  infra_id=$(pm pod inspect --format '{{.InfraContainerID}}' "$pod" 2>/dev/null) || {
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  }
+  infra_pid=$(pm container inspect --format '{{.State.Pid}}' "$infra_id" 2>/dev/null) || {
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  }
+  sandbox_key=$(pm container inspect --format '{{.NetworkSettings.SandboxKey}}' "$infra_id" 2>/dev/null) || {
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  }
+  if [[ ! $infra_pid =~ ^[1-9][0-9]*$ || -z $sandbox_key ]]; then
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  fi
+  if ! oc_net_run ensure-netfilter "$infra_pid" "$sandbox_key" "$addr" "$excl_csv" "$ports_csv" "$SB"; then
+    pm pod stop -t 5 "$pod" >/dev/null 2>&1 || true
+    return 1
+  fi
+}
 
 # Sandbox containers run with the host's default seccomp profile minus the kernel keyring calls.
 # The profile is derived from the host's own default, kept content-addressed in host state and
@@ -1278,11 +1367,18 @@ instance_pods() {
 
 if (( LIST )); then
   pods=$(instance_pods) || die "could not list instance pods"
-  printf '%-14s %-10s %-8s %-22s %-24s %s\n' INSTANCE POD AGENT PORTS "WORKING DIR" SIDECARS
+  printf '%-14s %-10s %-8s %-13s %-32s %-22s %-24s %s\n' \
+    INSTANCE POD AGENT ADDRESS NAME PORTS "WORKING DIR" SIDECARS
   while read -r pod; do
     [[ -n $pod ]] || continue
     if [[ $pod == oc ]]; then inst=default INST=""; else inst=${pod#oc-} INST=${pod#oc-}; fi
     set_names
+    addr=$(pm pod inspect "$pod" --format '{{index .Labels "oc.addr"}}' 2>/dev/null || true)
+    if [[ $addr =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]; then
+      if [[ $inst == default ]]; then host_name=oc-sandbox.internal; else host_name="$inst.oc-sandbox.internal"; fi
+    else
+      addr="-" host_name="-"
+    fi
     ports=$(pm pod inspect "$pod" --format '{{index .Labels "oc.ports"}}' 2>/dev/null || true)
     wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT" 2>/dev/null || true)
     side=""
@@ -1308,8 +1404,8 @@ if (( LIST )); then
       if [[ $LEVEL =~ ^s0:c[0-9]+,c[0-9]+$ ]]; then info=$(tree_run info "${wd#/sandbox/}" 2>/dev/null) || info=""; fi
       if [[ $info =~ ^[A-Za-z0-9._@+/-]+:[A-Za-z0-9._/@+-]+$ ]]; then wt_info=" worktree:$info"; fi
     fi
-    printf '%-14s %-10s %-8s %-22s %-24s %s%s\n' "$inst" "$pod" "$(cstate "$AGENT")" \
-      "$(sed 's/:/->/g' <<<"${ports:--}")" "${wd:--}" "${side:--}" "$wt_info"
+    printf '%-14s %-10s %-8s %-13s %-32s %-22s %-24s %s%s\n' "$inst" "$pod" "$(cstate "$AGENT")" \
+      "$addr" "$host_name" "$(sed 's/:/->/g' <<<"${ports:--}")" "${wd:--}" "${side:--}" "$wt_info"
   done <<<"$pods"
   exit 0
 fi
@@ -1317,6 +1413,16 @@ if (( EXEC )); then
   [[ $(cstate "$AGENT") == running ]] \
     || { echo "OpenCode is not running in instance '$ILABEL'. Start it first (${0##*/}${INST:+ -i $INST}) in another terminal." >&2; exit 1; }
   running_agent_current
+  have_addr=$(pm pod inspect "$POD" --format '{{index .Labels "oc.addr"}}' 2>/dev/null || true)
+  have_podcfg=$(pm pod inspect "$POD" --format '{{index .Labels "oc.podcfg"}}' 2>/dev/null || true)
+  have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}' 2>/dev/null || true)
+  if [[ ! $have_addr =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]] ||
+     ! have_excl=$(podcfg_excl_csv "$have_podcfg"); then
+    pm pod stop -t 5 "$POD" >/dev/null 2>&1 || true
+    die "refusing to attach to pod '$POD': missing or invalid v2 loopback configuration; pod stopped"
+  fi
+  verify_pod_network "$POD" "$have_addr" "$have_excl" "$have_ports" \
+    || die "refusing to attach to pod '$POD': network forwarding verification failed; pod stopped"
   wd=$(pm container inspect --format '{{.Config.WorkingDir}}' "$AGENT")
   exec "${H[@]}" podman exec -it -e SHELL=/bin/zsh -w "${wd:-/sandbox}" "$AGENT" zsh
 fi
@@ -1878,6 +1984,7 @@ if (( DELETE )); then
   if (( INST_SET )); then                                   # one instance only (also -i default)
     log "Removing instance '$ILABEL' (pod $POD)"
     remove_pod "$POD" || die "could not verify that pod '$POD' was removed"
+    oc_net_run release-addr "$NET_STATE" "$POD" "$SB" || die "could not release loopback address for pod '$POD'"
     if (( ALL )); then
       if confirm "Also delete volumes $CHROMEVOL $PGVOL $DINDRUN $DINDVOL $OPENAI_HOMEVOL (Chromium profile, Postgres data, docker storage, provider home)?"; then
         purge_failed=0
@@ -1907,6 +2014,7 @@ if (( DELETE )); then
     [[ -n $pod ]] || continue
     log "Removing pod '$pod'"
     remove_pod "$pod" || die "could not verify that pod '$pod' was removed"
+    oc_net_run release-addr "$NET_STATE" "$pod" "$SB" || die "could not release loopback address for pod '$pod'"
   done <<<"$pods"
   pods=$(instance_pods) || die "could not verify that all instance pods were removed"
   [[ -z $pods ]] || die "instance pods remain; teardown stopped"
@@ -2795,7 +2903,7 @@ ensure_postgres() {
       # The password goes over stdin into a Podman secret and is mounted as a file: it never appears
       # in any argv, in the container's environment, or in 'podman inspect'.
       printf '%s' "$PG_PASSWORD" | create_pg_secret "$PGSECRET" || return 1
-      pm run -d --name "$PGC" --pod "$pod_target" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
+      pm_pod run -d --name "$PGC" --pod "$pod_target" --label "oc.pg=$want_cfg" --security-opt=no-new-privileges \
         --cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID \
         --cap-add=FOWNER --cap-add=DAC_OVERRIDE \
         --pids-limit=256 --memory=2g --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
@@ -2894,7 +3002,7 @@ ensure_dind() {
     running) echo "docker-in-docker already running." ;;
     none)
       log "Starting docker-in-docker sidecar in pod '$POD' (image $DIND_IMG, storage $DINDVOL)"
-      pm run -d "${pull[@]}" --name "$DINDC" --pod "$pod_target" --label "oc.dind=$want" "${create_labels[@]}" \
+      pm_pod run -d "${pull[@]}" --name "$DINDC" --pod "$pod_target" --label "oc.dind=$want" "${create_labels[@]}" \
         --user podman --device /dev/fuse --device /dev/net/tun --security-opt label=disable \
         --pids-limit=4096 --memory="$DIND_MEM" --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
         -v "$DINDVOL":/home/podman/.local/share/containers -v "$DINDRUN":/run/dind:U -v "$SB":/sandbox:ro \
@@ -2902,7 +3010,7 @@ ensure_dind() {
           podman system service --time=0 unix://$s & i=0
           while [ ! -S $s ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
           chmod 0666 $s; wait' >/dev/null ;;
-    *) log "Starting existing docker-in-docker sidecar"; pm start "$DINDC" >/dev/null ;;
+    *) log "Starting existing docker-in-docker sidecar"; pm_pod start "$DINDC" >/dev/null ;;
   esac
   for _ in $(seq 1 60); do
     pm exec "$DINDC" curl -sf --unix-socket /run/dind/podman.sock http://d/_ping >/dev/null 2>&1 && { ok=1; break; }
@@ -3000,21 +3108,35 @@ if pod_exists && (( !PORTS_SET )); then
     PORTS_SET=0
   fi
 fi
-want_podcfg="v1|$(ports_label)"
+EXCL_CSV=$(oc_net_run excluded-ports) || die "could not determine excluded ports"
+INST_HOST=$(oc_net_run hostname "$ILABEL") || die "could not determine instance hostname for '$ILABEL'"
+acquire_addr_lock
+INST_ADDR=$(oc_net_run allocate-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+  "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID") || {
+  release_addr_lock
+  die "could not allocate loopback address for pod '$POD'"
+}
+want_podcfg="v2|addr=$INST_ADDR|excl=$EXCL_CSV|$(ports_label)"
 recreate=""
 if pod_exists; then
   have_podcfg=$(pm pod inspect "$POD" --format '{{index .Labels "oc.podcfg"}}' 2>/dev/null || true)
   if (( REBUILD )); then recreate="rebuild (-r)"
-  elif (( PORTS_SET )) && [[ $have_podcfg != "$want_podcfg" ]]; then recreate="port mapping changed"
+  elif [[ $have_podcfg != "$want_podcfg" ]]; then recreate="pod network or port configuration changed"
   fi
 fi
 if [[ -n $recreate ]]; then
   if [[ $(cstate "$AGENT") == running ]]; then
+    oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+      "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+    release_addr_lock
     echo "Cannot recreate pod '$POD' ($recreate): OpenCode is running in instance '$ILABEL'." >&2
     echo "Exit it first, then rerun this command." >&2
     exit 1
   fi
   if any_relay_running "$POD"; then
+    oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+      "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+    release_addr_lock
     echo "Cannot recreate pod '$POD' ($recreate): Provider relay is running in instance '$ILABEL'." >&2
     echo "Exit it first, then rerun this command." >&2
     exit 1
@@ -3026,38 +3148,66 @@ if [[ -n $recreate ]]; then
     case $pg_exists_rc in
       0) PG=1; load_pg_config ;;
       1) ;;
-      *) die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
+      *) release_addr_lock; die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
     esac
   fi
   if (( PG )); then
-    preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" ||
+    preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" || {
+      release_addr_lock
       die "refusing to recreate pod '$POD' without verified Postgres secrets"
+    }
   fi
   [[ $(cstate "$DINDC") != none ]] && DIND=1
   log "Recreating pod '$POD' ($recreate)"
   pm pod rm -f "$POD" >/dev/null
 fi
+POD_PASTA_CONF=$(oc_net_run write-pasta "$NET_STATE" "$POD" "$INST_ADDR" "$EXCL_CSV" "$SB") || {
+  oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+    "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+  release_addr_lock
+  die "could not write per-instance pasta override for pod '$POD'"
+}
 prepared_pod_id= fresh_pod_target= LAUNCH_TOKEN=
 NEW_POD_CONFIRMED=0
 fresh_sidecar_labels=()
 if ! pod_exists; then
-  log "Creating pod '$POD'${PORTS[*]:+ (ports: $(ports_label))}"
+  log "Creating pod '$POD' (address $INST_ADDR, host $INST_HOST${PORTS[*]:+, ports: $(ports_label)})"
   podargs=()
   for p in "${PORTS[@]}"; do podargs+=(-p "127.0.0.1:$p"); done
   if (( MANAGED_MODE && !NOLAUNCH )) && [[ -z $recreate ]]; then
     LAUNCH_TOKEN=$(/usr/bin/python3 -I -c 'import secrets; print(secrets.token_hex(16))')
-    recovery_state intent "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" ||
+    recovery_state intent "$STATE" "$ILABEL" "$POD" "$LAUNCH_TOKEN" || {
+      oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+        "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+      release_addr_lock
       die "could not durably record managed launch intent for '$POD'"
+    }
     podargs+=(--label "oc.launch=$LAUNCH_TOKEN")
     fresh_sidecar_labels=(--label "oc.launch=$LAUNCH_TOKEN" --label oc.sandbox=1 --label "oc.instance=$ILABEL")
   fi
-  prepared_pod_id=$(pm pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
-    --label "oc.podcfg=$want_podcfg" --label "oc.ports=$(ports_label)" \
-    --network pasta:--host-lo-to-ns-lo --sysctl net.ipv4.ip_unprivileged_port_start=0 \
-    "${podargs[@]}")
+  pod_create_rc=0
+  prepared_pod_id=$(pm_pod pod create --name "$POD" --label oc.sandbox=1 --label "oc.instance=$ILABEL" \
+    --label "oc.addr=$INST_ADDR" --label "oc.podcfg=$want_podcfg" --label "oc.ports=$(ports_label)" \
+    --add-host "$INST_HOST:127.0.0.1" --network pasta --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+    "${podargs[@]}") || pod_create_rc=$?
+  if (( pod_create_rc != 0 )); then
+    oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+      "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+    release_addr_lock
+    exit "$pod_create_rc"
+  fi
+  oc_net_run commit-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" "$INST_ADDR" \
+    "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" || {
+    release_addr_lock
+    die "could not commit bound loopback address for pod '$POD'"
+  }
 elif (( MANAGED_MODE && !NOLAUNCH )); then
-  prepared_pod_id=$(pm pod inspect --format '{{.Id}}' "$POD") || die "could not verify prepared pod '$POD'"
+  prepared_pod_id=$(pm pod inspect --format '{{.Id}}' "$POD") || {
+    release_addr_lock
+    die "could not verify prepared pod '$POD'"
+  }
 fi
+release_addr_lock
 if (( MANAGED_MODE && !NOLAUNCH )); then
   [[ $prepared_pod_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete pod ID"
 fi
@@ -3070,6 +3220,17 @@ if [[ -n $LAUNCH_TOKEN ]]; then
   NEW_POD_CONFIRMED=1
   fresh_pod_target=$prepared_pod_id
 fi
+
+# Start ONLY the pod infra container before applying/verifying netfilter + pasta so sidecars
+# never run unverified and stopped-pod sidecar guards remain intact.
+INFRA_ID=$(pm pod inspect --format '{{.InfraContainerID}}' "$POD") || die "could not inspect infra container for pod '$POD'"
+[[ -n $INFRA_ID ]] || die "pod '$POD' reported no infra container ID"
+if [[ $(cstate "$INFRA_ID") != running ]]; then
+  pm_pod start "$INFRA_ID" >/dev/null || die "could not start infra container for pod '$POD'"
+fi
+verify_pod_network "$POD" "$INST_ADDR" "$EXCL_CSV" "$(ports_label)" \
+  || die "pod '$POD' loopback forwarding verification failed; pod stopped"
+echo "Address: $INST_ADDR ($INST_HOST)"
 
 # ---- Chromium ---------------------------------------------------------------------------------------
 want_id=$(pm image inspect --format '{{.Id}}' "$CHROME_IMG")
@@ -3127,7 +3288,7 @@ if [[ -z $have_id ]]; then
       devargs+=("${fresh_sidecar_labels[@]}" --label oc.role=chromium)
     fi
 # >>>chromium-run
-  pm run -d --name "$CHROME" --pod "$POD" --label "oc.cfg=$cfg" \
+  pm_pod run -d --name "$CHROME" --pod "$POD" --label "oc.cfg=$cfg" \
     --cap-drop=ALL --cap-add=DAC_OVERRIDE --security-opt=no-new-privileges \
     --security-opt label=type:oc_chromium.process \
     --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
@@ -3142,7 +3303,7 @@ if [[ -z $have_id ]]; then
   )
 elif [[ $(cstate "$CHROME") != running ]]; then
   log "Starting existing Chromium container"
-  pm start "$CHROME" >/dev/null
+  pm_pod start "$CHROME" >/dev/null
 fi
 
 log "Waiting for Chromium DevTools (127.0.0.1:9222 inside pod '$POD')"
@@ -3268,4 +3429,4 @@ agent_id=$(pm create -it --rm --name "$AGENT" --pod "$POD" --label oc.sandbox=1 
 [[ $agent_id =~ ^[0-9a-f]{64}$ ]] || die "Podman did not return a complete agent container ID"
 release_launch_guards
 log "Launching OpenCode (instance '$ILABEL') in /sandbox/$CWD"
-exec "${H[@]}" podman start -ai "$agent_id"
+exec "${H[@]}" env CONTAINERS_CONF_OVERRIDE="$POD_PASTA_CONF" podman start -ai "$agent_id"
