@@ -246,7 +246,11 @@ def _cached_tarball(cache, spec):
     path = pathlib.Path(cache) / spec['file']
     if not path.is_file() or path.is_symlink():
         return None
-    data = path.read_bytes()[:TARBALL_CAP + 1]
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        data = fh.read(TARBALL_CAP + 1)
     if len(data) > TARBALL_CAP:
         raise GenError('cached tarball too large: ' + spec['file'])
     return data
@@ -986,17 +990,55 @@ def render_table(columns, rows):
     return '\n'.join([line(columns), '| ' + ' | '.join('-' * w for w in widths) + ' |'] + [line(r) for r in cells]) + '\n'
 
 
+def _read_app_file(app_dir, relative):
+    """Read a bounded regular app file without following a link in any path component; None when absent."""
+    parts = relative.split('/')
+    try:
+        directory = os.open(app_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise GenError('register app path contains a link or invalid directory') from exc
+    directories = [directory]
+    try:
+        for part in parts[:-1]:
+            try:
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise GenError('register path contains a link or invalid directory: ' + ascii(relative)) from exc
+            directories.append(directory)
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise GenError('register path contains a link or invalid file: ' + ascii(relative)) from exc
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, 'rb') as fh:
+            data = fh.read(MAX_FILE + 1)
+        if len(data) > MAX_FILE:
+            raise GenError('register file too large: ' + ascii(relative))
+        return data
+    finally:
+        for fd in directories:
+            os.close(fd)
+
+
 def _read_app_records(app_dir):
     """(manifest, package.json text) of the app directory; empty or None for what is not there."""
     manifest = {}
     package_text = None
     if app_dir is not None:
-        mpath = os.path.join(app_dir, GENERATOR_MANIFEST)
-        if os.path.isfile(mpath):
-            _, manifest = parse_manifest(pathlib.Path(mpath).read_text(encoding='utf-8'))
-        ppath = os.path.join(app_dir, PACKAGE_JSON)
-        if os.path.isfile(ppath):
-            package_text = pathlib.Path(ppath).read_text(encoding='utf-8')
+        mdata = _read_app_file(app_dir, GENERATOR_MANIFEST)
+        if mdata is not None:
+            _, manifest = parse_manifest(mdata.decode('utf-8'))
+        pdata = _read_app_file(app_dir, PACKAGE_JSON)
+        if pdata is not None:
+            package_text = pdata.decode('utf-8')
     return manifest, package_text
 
 
@@ -1004,10 +1046,8 @@ def _committed_hash(app_dir, kind, path):
     """The sha256 of the file a departure of kind add or edit names, or '' when there is no regular file for it."""
     if app_dir is None or kind not in ('add', 'edit'):
         return ''
-    target = os.path.join(app_dir, path)
-    if os.path.isfile(target) and not os.path.islink(target):
-        return sha256_hex(pathlib.Path(target).read_bytes())
-    return ''
+    data = _read_app_file(app_dir, path)
+    return sha256_hex(data) if data is not None else ''
 
 
 def register_skeleton(app_dir=None):
@@ -1075,6 +1115,12 @@ def main(argv=None, stdout=None, context=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)
     try:
+        from tools.dashboard import box
+        repo = args.repo if args.command in ('run', 'commit-check') else None
+        cache = args.cache if args.command == 'run' else None
+        app = args.app if args.command == 'register' else None
+        paths = [REPO_ROOT, __file__, os.getcwd(), repo, cache, app]
+        box.refuse_in_sandbox(*(p for p in paths if p is not None))
         if args.command == 'record':
             from tools.dashboard import toolchain
             out.write(generator_md(toolchain.NODE_VERSION))
@@ -1082,9 +1128,6 @@ def main(argv=None, stdout=None, context=None):
         if args.command == 'register':
             out.write(register_skeleton(args.app))
             return 0
-        from tools.dashboard import box
-        paths = [str(pathlib.Path(__file__).resolve()), os.getcwd(), args.repo]
-        box.refuse_in_sandbox(*paths)
         if args.command == 'run':
             ctx = context if context is not None else default_context(args)
             return run_generator(args.repo, ctx, out)

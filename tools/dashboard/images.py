@@ -1443,6 +1443,7 @@ def main(argv=None):
     lock_command.add_argument('--review-day', help='YYYY-MM-DD; also applies the 7-day cooldown to the snapshot')
     args = parser.parse_args(argv)
     try:
+        toolchain.refuse_sandbox_paths(_REPO, __file__, os.getcwd(), getattr(args, 'file', None))
         if args.command == 'build-args':
             print(' '.join(build_args(args.kind)))
         elif args.command == 'check-record':

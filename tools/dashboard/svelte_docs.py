@@ -3046,6 +3046,9 @@ def main(argv=None):
         parser.print_usage(sys.stderr)
         return 2
     try:
+        path_names = ('app_lock', 'lock', 'inputs', 'out', 'scratch', 'repo', 'verdict_out', 'dir', 'refresh_report', 'verdict')
+        values = vars(args)
+        refuse_in_sandbox(REPO_ROOT, __file__, os.getcwd(), *(values.get(name) for name in path_names))
         return handlers[args.command](args)
     except DocsError as exc:
         print('svelte_docs.py: refused: %s' % clean(exc), file=sys.stderr)

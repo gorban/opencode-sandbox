@@ -7,8 +7,9 @@ Helpers copied from tools/ci/toolchain.py (bounded_regular, extract_mise, bootst
 mise_environment, unique_json_object, verify_effective_config in shape) come from origin commit
 82e57f0710458e5bcc51971adb60a6fe9c9bdf12 (git blobs ORIGIN_BLOBS below: tools/ci/toolchain.py is as at that commit;
 tools/ci/supervisor.py is as at that commit with the cleanup handler of Supervisor.execute narrowed in PR 235).
-They differ from the originals only in the exception class (supervisor.CheckError), the local
-bounded runner `run` in place of tools.ci.run.run, and the interrupt check. Nothing is imported
+They differ from the originals in the exception class (supervisor.CheckError), the local
+bounded runner `run` in place of tools.ci.run.run, the interrupt check, and the shared
+HTTPS_PROTOCOL literal for curl. Nothing is imported
 from tools/ci. A later security fix to the originals is NOT picked up: `ci-notices` prints a
 notice when either original differs from ORIGIN_BLOBS, and the fix is ported here by hand (the
 merge checklist says so). The five MISE_* constants of tools/ci/toolchain.py are read as data
@@ -69,7 +70,8 @@ NODE_SYMLINKS = ('bin/npm', 'bin/npx')
 PLATFORM = 'linux-x64'
 MANIFEST_NAME = 'mise.toml'
 LOCK_NAME = 'mise.lock'
-CURL_HTTPS_ONLY = ('--proto', '=https', '--proto-redir', '=https')          # a download may follow only https links
+HTTPS_PROTOCOL = '=https'
+CURL_HTTPS_ONLY = ('--proto', HTTPS_PROTOCOL, '--proto-redir', HTTPS_PROTOCOL)          # a download may follow only https links
 ARCHIVE_LIMIT = 64 * 1024 * 1024
 CONFIG_LIMIT = 16 * 1024
 SOURCE_LIMIT = 1024 * 1024
@@ -657,7 +659,7 @@ def bootstrap_mise(scratch, env, supervisor):
     # Older curl needs a kernel limit when the response does not advertise its size.
     command = (SYSTEM_PYTHON, '-I', '-B', '-c', FILE_LIMITED_EXEC, str(ARCHIVE_LIMIT),
                '/usr/bin/curl', '--disable', '--fail', '--silent', '--show-error', '--location',
-               '--proto', '=https', '--proto-redir', '=https', '--max-redirs', '5',
+               '--proto', HTTPS_PROTOCOL, '--proto-redir', HTTPS_PROTOCOL, '--max-redirs', '5',
                '--connect-timeout', '10', '--max-time', '90', '--max-filesize', str(ARCHIVE_LIMIT),
                '--output', str(archive), '--', MISE_URL)
     run(command, env, 95, supervisor, scratch=scratch)
@@ -800,6 +802,20 @@ def account_home():
 
 def sandbox_dir():
     return account_home() / SANDBOX_NAME
+
+
+def refuse_sandbox_paths(*paths):
+    """Reject a path reached through either the account home or the caller's HOME sandbox."""
+    roots = {os.path.realpath(sandbox_dir())}
+    if os.environ.get('HOME'):
+        roots.add(os.path.realpath(os.path.join(os.environ['HOME'], SANDBOX_NAME)))
+    for path in paths:
+        if path is None:
+            continue
+        candidates = (os.path.abspath(path), os.path.realpath(path))
+        for root in roots:
+            if any(candidate == root or candidate.startswith(root + '/') for candidate in candidates):
+                raise CheckError('Refused: path resolves inside the sandbox directory', status=2)
 
 
 def _owned_private(path, *, exact_mode=None):
@@ -1613,6 +1629,7 @@ def locked_checksum(lock_bytes):
 def resolve_keyring(keyring):
     """The keyring as an absolute path of a regular file: the executor judges gpg's argv with absolute paths only, and a relative
     name means the caller's directory, which the command does not run in."""
+    refuse_sandbox_paths(keyring)
     try:
         path = os.path.realpath(keyring, strict=True)
         if not stat.S_ISREG(os.stat(path).st_mode):
@@ -1929,6 +1946,14 @@ def _ci_notices_action(root):
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     root = args.repo_root
+
+    try:
+        into = args.into if args.command == 'provision' else None
+        keyring = args.keyring if args.command == 'relock-check' else None
+        refuse_sandbox_paths(__file__, os.getcwd(), root, into, keyring)
+    except CheckError as exc:
+        emit('FAIL', exc)
+        return exc.status
 
     if args.command == 'validate':
         return run_plain(lambda: _validate_action(root, args.ci_pin_notice))
