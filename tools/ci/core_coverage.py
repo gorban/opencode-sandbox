@@ -2,6 +2,7 @@
 """Measure statement and branch coverage of the offline Python cores and the measured packages."""
 
 import ast
+from contextlib import ExitStack
 import errno
 from fnmatch import fnmatchcase
 import json
@@ -42,16 +43,17 @@ CORES = {
     'oc_controller.py': 'test_controller_core.py',
 }
 # Root entry points must reach 100%, like the files in measured packages.
+ROOT_ENTRY_POINTS_SUITE = 'test_root_entry_points.py'
 ROOT_SCRIPTS = {
     'oc-bridge-unit.py': 'test_bridge_unit_and_setup_lock.py',
     'oc-bridge.py': 'test_bridge_script.py',
     'oc-launch-recovery.py': 'test_launch_recovery_and_opencode_run.py',
-    'oc-openai-session.py': 'test_root_entry_points.py',
-    'oc-openai.py': 'test_root_entry_points.py',
+    'oc-openai-session.py': ROOT_ENTRY_POINTS_SUITE,
+    'oc-openai.py': ROOT_ENTRY_POINTS_SUITE,
     'oc-opencode-run.py': 'test_launch_recovery_and_opencode_run.py',
     'oc-opencode-supervisor.py': 'test_opencode_supervisor.py',
     'oc-opencode-update.py': 'test_opencode_update.py',
-    'oc-orchestrate.py': 'test_root_entry_points.py',
+    'oc-orchestrate.py': ROOT_ENTRY_POINTS_SUITE,
     'oc-setup-lock.py': 'test_bridge_unit_and_setup_lock.py',
 }
 # Packages measured in full, with the suites that exercise them. Every Python file under each
@@ -316,14 +318,15 @@ def statement_free(source, name):
 
 def read_bounded(item, name, budget, directory):
     """Read a regular file in an open directory, without following a link, refusing more than `budget` bytes."""
-    descriptor = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
-    try:
+    with ExitStack() as cleanup:
+        descriptor = os.open(
+            item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory,
+        )
+        cleanup.callback(os.close, descriptor)
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f'Measured path {name} is not a regular file')
-        with os.fdopen(descriptor, 'rb', closefd=False) as handle:
-            source = handle.read(budget + 1)
-    finally:
-        os.close(descriptor)
+        handle = cleanup.enter_context(os.fdopen(descriptor, 'rb', closefd=False))
+        source = handle.read(budget + 1)
     if len(source) > budget:
         raise ValueError('Measured packages exceed the inventory byte limit')
     return source

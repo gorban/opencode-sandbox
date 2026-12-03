@@ -150,6 +150,16 @@ class CoverageTests(unittest.TestCase):
         file.assert_not_called()
         closed.assert_called_once_with(79)
 
+    def test_inventory_closes_a_regular_file_when_reader_setup_fails(self):
+        with patch.object(core_coverage.os, 'open', return_value=79), \
+                patch.object(core_coverage.os, 'fstat', return_value=Mock(st_mode=stat.S_IFREG)), \
+                patch.object(core_coverage.os, 'fdopen', side_effect=OSError('reader setup failed')) as reader, \
+                patch.object(core_coverage.os, 'close') as closed:
+            with self.assertRaisesRegex(OSError, 'reader setup failed'):
+                core_coverage.read_bounded('oc-file.py', 'oc-file.py', 4, 80)
+        reader.assert_called_once_with(79, 'rb', closefd=False)
+        closed.assert_called_once_with(79)
+
     def test_measured_files_refuse_a_link_and_unparsable_source(self):
         for name, make, error in (
             ('link', lambda package: (package / 'link.py').symlink_to(package / 'code.py'), ValueError),
