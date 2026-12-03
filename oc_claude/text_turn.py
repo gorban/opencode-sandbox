@@ -108,7 +108,7 @@ class GrantedText:
     binding: TurnBinding
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _BoundRequest:
     request: GrantedText
     marker: object | None = field(repr=False)
@@ -141,7 +141,7 @@ class HostGrant:
     """
 
     def __init__(self, root, *, route, model, credential_generation, selection_epoch, exposure_digest,
-                 deadline, request_target):
+                 deadline, request_target, prepared_binding=None):
         _require(type(deadline) in (int, float) and math.isfinite(deadline), "grant_authority_unverified")
         _require(type(request_target) is StockRequestTarget, "grant_request_target_unverified")
         self._deadline = deadline
@@ -156,6 +156,9 @@ class HostGrant:
             route, model, secrets.token_hex(16), secrets.token_hex(16),
             credential_generation, selection_epoch, exposure_digest,
         )
+        if prepared_binding is not None:
+            _require_prepared_scope(prepared_binding, self.binding)
+        self._prepared_binding = prepared_binding
         self._delivery_gate = Lock()
         self._delivery = _DELIVERY_WAITING
         self._settled = None
@@ -228,6 +231,7 @@ class HostGrant:
         return self._root, self._directory, self._issuer_pidfd, self._workspace
 
     def authorize_request(self, raw, *, route, model):
+        _require(self._prepared_binding is None, "prepared_turn_required")
         return self._authorize_request(raw, route=route, model=model, marker=None)
 
     def _authorize_request(self, raw, *, route, model, marker):
@@ -485,21 +489,20 @@ class HostGrant:
 
     def cancel_delivery(self):
         """Synchronously revoke the grant for both the forked writer and host delivery."""
-        _require(os.getpid() == self._issuer, "grant_issuer_required")
-        with self._delivery_gate:
-            self._cancel_delivery_locked()
+        self._cancel_delivery(prepared=False, marker=None)
 
     def _cancel_prepared_request(self, marker):
+        self._cancel_delivery(prepared=True, marker=marker)
+
+    def _cancel_delivery(self, *, prepared, marker):
         _require(os.getpid() == self._issuer, "grant_issuer_required")
         with self._delivery_gate:
-            if marker is not None and self._request is not None and self._request.marker is marker:
-                self._cancel_delivery_locked()
-
-    def _cancel_delivery_locked(self):
-        self._shared[_CANCELLED] = 1
-        if self._delivery is _DELIVERY_WAITING:
-            self._delivery = _DELIVERY_CANCELLED
-            self._settled = None
+            if prepared and (marker is None or self._request is None or self._request.marker is not marker):
+                return
+            self._shared[_CANCELLED] = 1
+            if self._delivery is _DELIVERY_WAITING:
+                self._delivery = _DELIVERY_CANCELLED
+                self._settled = None
 
     def _verify_settlement(self, settled):
         self._verify_registry()
@@ -548,10 +551,8 @@ class HostGrant:
             return answer
 
 
-def _require_prepared_binding(binding, grant):
-    _require(type(binding) is PreparedRouteBinding and type(grant) is HostGrant, _PREPARED_BINDING_MISMATCH)
-    scope = grant.binding
-    _require(type(scope) is TurnBinding, _PREPARED_BINDING_MISMATCH)
+def _require_prepared_scope(binding, scope):
+    _require(type(binding) is PreparedRouteBinding and type(scope) is TurnBinding, _PREPARED_BINDING_MISMATCH)
     registration = binding.registration
     _require(registration.provider == "claude" and binding.auth_mode == "subscription"
              and binding.exposure_digest is not None, _PREPARED_BINDING_MISMATCH)
@@ -572,7 +573,9 @@ def _retired_result(outcome):
 
 def run_prepared_text_turn(raw, *, binding, grant, run_holder, checkpoint) -> bytes:
     """Run one prepared fixture turn with an issued grant and a synchronous owner checkpoint."""
-    _require_prepared_binding(binding, grant)
+    _require(type(grant) is HostGrant, _PREPARED_BINDING_MISMATCH)
+    _require_prepared_scope(binding, grant.binding)
+    _require(binding == grant._prepared_binding, _PREPARED_BINDING_MISMATCH)
     _require(os.getpid() == grant._issuer, "grant_issuer_required")
     _require(callable(run_holder) and callable(checkpoint), "prepared_turn_callbacks_invalid")
     marker = object()

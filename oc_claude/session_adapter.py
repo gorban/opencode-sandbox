@@ -120,7 +120,7 @@ class ClaudeTextAdapter:
         return HostGrant(
             root, route=self.scoped_id, model=self.model, credential_generation=credential_generation,
             selection_epoch=selection_epoch, exposure_digest=exposure_digest, deadline=deadline,
-            request_target=request_target,
+            request_target=request_target, prepared_binding=self.prepared_binding,
         )
 
     def lower_request(self, raw, *, grant):
