@@ -176,7 +176,10 @@ Decided by the operator on 2026-11-28.
 ### Order of work
 
 The foundation is built in three parts, which are steps 2 to 4 of
-[Wave 0](prd_m.md#wave-0-prove-and-decide). Step 5 then joins it to the contract.
+[Wave 0](prd_m.md#wave-0-prove-and-decide). Step 5 then joins it to the contract. Gate 1 design
+walkthrough and draft style guide (staged outside `apps/dashboard/` until step 2 seeds the empty
+code home): [WALKTHROUGH.md](spikes/m/frontend-foundation/WALKTHROUGH.md) and
+[STYLE_GUIDE.md](spikes/m/frontend-foundation/STYLE_GUIDE.md).
 
 1. **Seed the common base.** After the toolchain pins are set, generate the project in the
    [code home](#code-home) with only what is settled: the template, `eslint`, `prettier`,
