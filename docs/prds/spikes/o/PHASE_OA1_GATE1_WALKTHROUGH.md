@@ -18,7 +18,7 @@ Parents: [prd_o](../../prd_o.md), [prd_o1](../../prd_o1.md) · [PRD index](../..
 
 ## 1. Motivation & Live Baseline
 
-On `origin/main` (`6c87e9df`), `tools/ci/run.py` runs **131 suites** strictly serially on a single core. Profiling hosted `ubuntu-24.04` run `47076596404` (PR `#302`) shows `400.5 s` total serial suite time (`tests/security.sh`: `138.7 s`, remaining 130 suites combined: `261.8 s`), plus `20 s` serial `quality` (`needs: tests`) and no `concurrency` group to cancel superseded pushes on the same pull request (~`7m 13s` end-to-end). Dispatching `stub_security` first across 4 workers overlaps all remaining suites (`~87 s` across 3 cores) underneath `tests/security.sh` (`138.7 s`) and runs `quality` concurrently, cutting `oc-sandbox PR` wall clock to ~`2m 25s` (~3x speedup).
+On `origin/main` (`6c87e9df`), `tools/ci/run.py` runs **135 suites** strictly serially on a single core (up from `131` in the earlier PR `#302` profile `47076596404`, which showed `400.5 s` total serial suite time: `tests/security.sh` `138.7 s`, remaining `130` suites combined `261.8 s`, plus `20 s` serial `quality` via `needs: tests` and no `concurrency` group to cancel superseded pushes on the same pull request — ~`7m 13s` end-to-end). Dispatching `stub_security` first across 4 workers overlaps all remaining suites (`~87 s` across 3 cores) underneath `tests/security.sh` (`138.7 s`) and runs `quality` concurrently, cutting `oc-sandbox PR` wall clock to ~`2m 25s` (~3x speedup).
 
 ### Empirical Implementation Refinements (Addendum to PR `#302`)
 
@@ -226,14 +226,11 @@ def flush_failure_output(data, exc):
 
 
 def flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc):
-    flushed = set()
     while next_pos < len(parallel_indices) and parallel_indices[next_pos] in completed:
         idx = parallel_indices[next_pos]
         flush_failure_output(completed.pop(idx), exc)
-        flushed.add(idx)
         next_pos += 1
-    if failure.index not in flushed:
-        flush_failure_output(failure.output, exc)
+    flush_failure_output(failure.output, exc)
 
 
 def check_active_worker(worker, now, max_extra):
@@ -284,7 +281,10 @@ def poll_active_workers(active, completed, total_bytes):
     return failure, total_bytes
 
 
-def wait_for_workers(active):
+def wait_for_workers(active, pending, jobs):
+    # Skip waiting whenever an idle slot can immediately spawn the next pending suite.
+    if not active or (pending and len(active) < jobs):
+        return
     # select.poll() avoids FD_SETSIZE=1024 limits and wakes immediately on worker output or EOF.
     poller = select.poll()
     count = 0
@@ -313,7 +313,6 @@ def _signal_or_reap_active(active, signalled):
     for idx in list(active):
         worker = active[idx]
         if worker.proc.poll() is not None:
-            worker.close_pipe()
             active.pop(idx)
         elif worker.proc.pid not in signalled:
             signal_child(worker.proc.pid, signal.SIGTERM)
@@ -322,7 +321,6 @@ def _signal_or_reap_active(active, signalled):
 
 def _finalize_stopped_workers(active, drained):
     for worker in active.values():
-        worker.close_pipe()
         if drained and worker.proc.returncode is None:
             worker.proc.returncode = -signal.SIGKILL
     if drained:
@@ -332,6 +330,11 @@ def _finalize_stopped_workers(active, drained):
 def stop_workers(active, supervisor):
     if not active and supervisor.drained:
         return
+    # Close all active worker pipe read ends BEFORE sending SIGTERM so sibling workers
+    # writing > 64 KiB in run()'s finally: unwind immediately via EPIPE/BrokenPipeError
+    # and delete their /tmp/oc-ci-* scratch directories cleanly rather than blocking.
+    for worker in active.values():
+        worker.close_pipe()
     signalled = set()
     deadline = time.monotonic() + WORKER_STOP_GRACE
     while active and time.monotonic() < deadline:
@@ -379,8 +382,7 @@ def run_parallel_tests(supervisor, jobs):
                 raise CheckError(failure.message, status=failure.status)
             next_pos, freed = flush_ready_logs(completed, parallel_indices, next_pos)
             total_bytes -= freed
-            if active:
-                wait_for_workers(active)
+            wait_for_workers(active, pending, jobs)
         confirm_drained(supervisor)
     except BaseException as exc:
         _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, failure, supervisor, exc)
@@ -409,9 +411,9 @@ def run_parallel_tests(supervisor, jobs):
    - **Per-worker cap (`WORKER_LOG_LIMIT = 1 MiB + 64 KiB` exact):** `drain_worker_pipe` reads non-blocking chunks strictly bounded by `WORKER_LOG_LIMIT + 1 - len(worker.output)`. On hitting `WORKER_LOG_LIMIT + 1` bytes (whether live `code is None` or exited `code == 0`), the coordinator immediately closes `pipe_fd` (so any further write hits `EPIPE`/`SIGPIPE` with zero overshoot), stops all active workers, prints a bounded preview (`<= WORKER_LOG_LIMIT`), and fails closed.
    - **Aggregate coordinator output cap (`TOTAL_LOG_BUDGET = 32 MiB` exact):** `drain_worker_pipe` also bounds reads by `TOTAL_LOG_BUDGET + 1 - total_bytes`, guaranteeing total buffered output across all active and queued-unprinted workers never exceeds `32 MiB + 1 byte` (zero overshoot; freed immediately when `flush_ready_logs` prints ready prefix outputs). Multi-file worker scratch under `/tmp/oc-ci-*` remains outside this counter and is bounded by per-suite timeouts and scratch cleanup, matching serial `tools/ci/run.py`.
    - **Zero pipe-deadlock guarantee on leaked grandchildren:** Whenever `worker.proc.poll() is not None`, `check_active_worker` drains available non-blocking bytes and immediately calls `worker.close_pipe()` without waiting for EOF; any leaked grandchild holding `write_fd` is caught and failed closed by `confirm_drained(supervisor)`.
-   - **Bounded pipe descriptors:** At most `jobs` (`<= DEFAULT_MAX_WORKERS = 4` under `--jobs auto`; `<= MAX_WORKERS = 8` maximum) pipe read descriptors are open at once (`os.pipe()` creates `O_CLOEXEC` descriptors; `write_fd` closes in `finally:` on spawn; `read_fd` closes on spawn error, EOF, limit breach, worker exit, and `stop_workers`'s `finally:`). Using `select.poll()` avoids `FD_SETSIZE = 1024` limits.
+   - **Bounded pipe descriptors & deadlock-free shutdown:** At most `jobs` (`<= DEFAULT_MAX_WORKERS = 4` under `--jobs auto`; `<= MAX_WORKERS = 8` maximum) pipe read descriptors are open at once (`os.pipe()` creates `O_CLOEXEC` descriptors; `write_fd` closes in `finally:` on spawn; `read_fd` closes on spawn error, EOF, limit breach, worker exit, and at the top of `stop_workers` **before** sending `SIGTERM` so sibling workers writing `> 64 KiB` in `run()`'s `finally:` unwind immediately via `EPIPE`/`BrokenPipeError` and delete their `/tmp/oc-ci-*` scratch directories rather than blocking on a full pipe and being `SIGKILL`ed). Using `select.poll()` avoids `FD_SETSIZE = 1024` limits.
 4. **Failure modes handled fail-closed & primary-error preservation:**
-   - **Suite exits non-zero / negative signal / fails unittest count / exceeds `MAX_LOG_BYTES`:** Worker exits non-zero (negative return codes normalized to `128 - code`); coordinator raises `CheckError(failure.message, status=failure.status)` strictly **before** calling `flush_ready_logs`, runs `stop_workers` once in `except BaseException:`, flushes any ready prefix logs and `failure.output` via `flush_pending_on_failure` (deduplicated via `flushed` set), and exits with the failing status (lowest failing `SUITES` index chosen deterministically when multiple fail in one poll).
+   - **Suite exits non-zero / negative signal / fails unittest count / exceeds `MAX_LOG_BYTES`:** Worker exits non-zero (negative return codes normalized to `128 - code`); coordinator raises `CheckError(failure.message, status=failure.status)` strictly **before** calling `flush_ready_logs`, runs `stop_workers` once in `except BaseException:`, flushes any ready prefix logs and `failure.output` via `flush_pending_on_failure`, and exits with the failing status (lowest failing `SUITES` index chosen deterministically when multiple fail in one poll).
    - **Primary failure preservation on stdout I/O errors:** `flush_failure_output` wraps `print(...)` in `try/except OSError` attaching errors via `exc.add_note(...)` without raising, guaranteeing no reporting error can ever replace the primary timeout (`124`), signal (`128 + sig`), or non-zero worker exit status.
    - **Worker hangs beyond outer deadline (`suite_timeout + 30s`):** Coordinator treats it as timeout (`status=124`), stops all active workers once, flushes bounded output, and fails closed.
    - **Coordinator receives `SIGINT`/`SIGTERM`/`SIGHUP`:** Latched by `supervisor.latch`; `supervisor.check_interrupted()` raises `CheckError(status=128+sig)`; `except BaseException:` calls `stop_workers` once (letting workers drain cleanly within `4.0s` before `supervisor.drain(None)`) and exits `128 + sig`.
@@ -429,7 +431,7 @@ def run_parallel_tests(supervisor, jobs):
 
 1. **Workflow contract tests (`tests/test_ci.py` — new `PrWorkflowTests`):**
    - Assert `.github/workflows/pr.yml` has top-level `permissions: {}`, PR-only non-colliding `concurrency` (`group: ci-pr-${{ github.event.pull_request.number || github.run_id }}`, `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), `quality` has NO `needs:` key, `tests` invokes `exec python3 -B tools/ci/run.py tests --jobs auto`, `required` has `needs: [tests, quality]` and `if: ${{ always() }}`, pinned 40-hex action SHAs with `# vX.Y.Z` comments, `persist-credentials: false`, `ref: ${{ github.sha }}`, zero `${{` inside `run:` blocks, zero `secrets.`, `[[ "$checked_sha" == "$GITHUB_SHA" ]]` in both `tests` and `quality`, and `[[ "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]` in `required`.
-2. **Runner unit & edge tests (`tests/test_ci.py` — `ParallelTests` + `tests/test_ci_module_edges.py`):**
+2. **Runner unit & edge tests (`tests/test_ci.py` — `ParallelTests`):**
    - **100.0% statement AND 100.0% branch coverage** of every added line/branch in `tools/ci/run.py` (no `pragma: no cover`), verified via `tools/ci/core_coverage.py` / `coverage_check.py`.
    - CLI argument validation (`tests` default `jobs=1`, `--jobs auto`, `--jobs 1..8`, invalid/0/>`MAX_WORKERS`/`quality --jobs`, `--suite` valid/negative/out-of-range/non-int/`quality --suite`/`--suite --jobs`), plus direct `tests(supervisor, jobs=0)` and `tests(supervisor, jobs=MAX_WORKERS + 1)` calls covering both sides of the range guard.
    - Dispatch order puts `stub_security` first; parallel output flushes strictly in canonical `parallel_indices` order even when workers finish out-of-order; `serial=True` suites run sequentially after `confirm_drained(supervisor)`.
@@ -437,10 +439,11 @@ def run_parallel_tests(supervisor, jobs):
    - **Exact bounded-pipe & write-time cleanup tests:**
      - Live runaway worker exceeding `WORKER_LOG_LIMIT` while still running AND fast-exiting `code == 0` burst worker exceeding `WORKER_LOG_LIMIT`: coordinator closes `pipe_fd` at `WORKER_LOG_LIMIT + 1` bytes, stops all active workers via `stop_workers`, prints bounded preview (`<= WORKER_LOG_LIMIT`), and fails closed.
      - Aggregate `TOTAL_LOG_BUDGET` exceeded across active + queued-unprinted buffers (including two concurrent workers where the second hits `limit <= 0` in the same poll loop): coordinator closes `pipe_fd` immediately at `TOTAL_LOG_BUDGET + 1`, stops active workers, and fails closed.
+     - **Deadlock-free `stop_workers()` regression test (`> 64 KiB` sibling write on `SIGTERM`):** Active sibling worker writing `> 64 KiB` (`128 KiB`) to stdout when `SIGTERM` arrives during `stop_workers()` unblocks immediately because `stop_workers()` closes `pipe_fd` before signalling, completes graceful cleanup (no `SIGKILL` escalation), and deletes its `/tmp/oc-ci-*` scratch directory cleanly.
      - Leaked grandchild holding pipe `write_fd` open after worker exits `0`: `check_active_worker` closes `pipe_fd` without blocking, and `confirm_drained` detects `Children.LIVE`, drains via `stop_workers`, and fails closed.
-     - `wait_for_workers` covers both `count > 0` (`select.poll()`) and `count == 0` (`time.sleep`) paths.
+     - `wait_for_workers` covers empty/refill early return, `count > 0` (`select.poll()`), and `count == 0` (`time.sleep`) paths.
    - **Primary-failure preservation tests:**
-     - Inject `OSError` in `print` during `flush_pending_on_failure` (covering both ready-prefix flushing and `failure.output` flushing, plus deduplication when `failure.index` was already flushed) on worker timeout (`124`), signal (`143`), and non-zero exit (`7`) failures; assert the original `CheckError` message and exit status are preserved verbatim with secondary errors in `__notes__`.
+     - Inject `OSError` in `print` during `flush_pending_on_failure` (covering both ready-prefix flushing and `failure.output` flushing) on worker timeout (`124`), signal (`143`), and non-zero exit (`7`) failures; assert the original `CheckError` message and exit status are preserved verbatim with secondary errors in `__notes__`.
    - `supervisor.drained` explicitly cleared to `False` before `Popen`; happy-path `confirm_drained` loops on `REAP_PENDING`, succeeds on `DRAINED`, and raises `CheckError` on `LIVE`; failed `stop_workers` leaves `supervisor.drained == False` and attaches cleanup note.
    - Fail-fast on non-zero exit AND negative signal (`returncode = -9` -> status `137`), lowest-index deterministic selection, `stop_workers` idempotent and called once, `Popen` returncode synced after `drain(None)`, and `SIGINT`/`SIGTERM` interruption during parallel run returning `128 + sig`.
    - Real subprocess end-to-end test invoking `tools/ci/run.py tests --suite <idx>` and a 2-worker parallel run verifying real `PR_SET_CHILD_SUBREAPER` isolation and zero leftover children or `/tmp/oc-ci-*` dirs.
