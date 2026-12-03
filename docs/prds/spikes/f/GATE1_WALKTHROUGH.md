@@ -19,7 +19,7 @@ Implement [prd_f](../../prd_f.md) as a standalone host-side module under `tools/
 ## Open Implementation Choices & Security Rationale
 
 1. **Exact tool pins (Option A):** `tools/host_tools.py` defines `PINNED_TOOLS = {"conda:nss": "3.118", "conda:openssl": "3.5.9"}` and requires exact `manifest["tools"] == PINNED_TOOLS` plus exact matching `version` and `backend` in `tools/mise.lock` (not merely non-empty strings). Dropping `aqua:FiloSottile/mkcert` removes an unsigned third-party binary and removes GitHub API rate-limit dependency during `mise lock`. `tools/mise.toml` and `tools/mise.lock` remain manual-only outside `.github/renovate.json` (`includePaths` stays unchanged per `tests/test_ci.py:1561`).
-2. **Fixed private `TMPDIR` & validated forwarded `HOME`/`XDG_*_HOME` paths:** Strip every inherited variable starting with `MISE_`, `LD_`, `OPENSSL_`, or `NSS_`. Pin all nine `MISE_*_DIR` directories plus a private `0o700` `$STATE/mise/tmp` directory as BOTH `MISE_TMP_DIR` and `TMPDIR` unconditionally — **`TMPDIR` is NOT in `ALLOWED_EXTRA_ENV` and cannot be overridden**. Allowlist `extra_env` strictly to `{"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}`. Validate every forwarded path in `extra_env` AND every non-empty inherited `HOME`/`XDG_*_HOME` value kept from `base_env` via `validate_forwarded_host_dir(...)` (absolute, no NUL/control bytes, no `..`, `trusted_walk(..., follow_final=False)` outside all sandbox roots and `/etc/pki`, `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `S_ISDIR`, `uid == geteuid()`; omit unset/empty ambient `XDG_*_HOME`). Fold any forwarded `extra_env["HOME"] / "opencode-sandbox"` (lexical + resolved) into `sandbox_roots()` before validating any paths. Pin `empty.toml` (`0o600`, `max_bytes=0`) for `MISE_GLOBAL_CONFIG_FILE` and `MISE_SYSTEM_CONFIG_FILE`, `MISE_CEILING_PATHS = str(tools_dir.parent)`, `MISE_OVERRIDE_CONFIG_FILENAMES="mise.toml"`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=".oc-disabled-tool-versions"`, `MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=""`, `MISE_NO_ENV="1"`, `MISE_NO_HOOKS="1"`, `MISE_AUTO_INSTALL="0"`, `MISE_PARANOID="1"`, `MISE_LOCKED="1"`. Pass `--cd str(tools_dir)` AND `cwd=str(tools_dir)` on every `mise` invocation (`trust`, `config ls --json`, `install --locked`, `which`, `exec`) with `stdin=DEVNULL` and explicit timeouts.
+2. **Fixed private `TMPDIR` & validated forwarded `HOME`/`XDG_*_HOME` paths:** Strip every inherited variable starting with `MISE_`, `LD_`, `OPENSSL_`, or `NSS_`. Pin all nine `MISE_*_DIR` directories (each validated/created `0o700` via `validate_private_dir`) plus a private `0o700` `$STATE/mise/tmp` directory as BOTH `MISE_TMP_DIR` and `TMPDIR` unconditionally — **`TMPDIR` is NOT in `ALLOWED_EXTRA_ENV` and cannot be overridden**. Allowlist `extra_env` strictly to `{"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}`. Validate `HOME` with `validate_forwarded_host_dir(..., allow_missing_tail=False)` (rejecting empty or missing `HOME`), and validate every non-empty `XDG_*_HOME` value (both in `extra_env` and inherited `base_env`) with `validate_forwarded_host_dir(..., allow_missing_tail=True)` (absolute, no NUL/control bytes, no `..`, `trusted_walk(..., follow_final=False, allow_missing_tail=True)` outside all sandbox roots and `/etc/pki`, checking all cumulative tail paths and opening `walk.existing_dir` or `walk.leaf` via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` requiring `S_ISDIR` and `uid == geteuid()`, omitting only unset/empty ambient `XDG_*_HOME`). Fold `extra_env["HOME"]` and explicit `home` arguments (`extra_homes`) into `sandbox_roots()` (lexical + resolved) before validating any paths. Pin `empty.toml` (`0o600`, `max_bytes=0`) for `MISE_GLOBAL_CONFIG_FILE` and `MISE_SYSTEM_CONFIG_FILE`, `MISE_CEILING_PATHS = str(tools_dir.parent)`, `MISE_OVERRIDE_CONFIG_FILENAMES="mise.toml"`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=".oc-disabled-tool-versions"`, `MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=""`, `MISE_NO_ENV="1"`, `MISE_NO_HOOKS="1"`, `MISE_AUTO_INSTALL="0"`, `MISE_PARANOID="1"`, `MISE_LOCKED="1"`. Pass `--cd str(tools_dir)` AND `cwd=str(tools_dir)` on every `mise` invocation (`trust`, `config ls --json`, `install --locked`, `which`, `exec`) with `stdin=DEVNULL` and explicit timeouts.
 3. **Allowlist enforcement at mutation/removal & open-FD directory-identity binding:** Define one canonical `is_allowlisted_nss_db(physical_db, home_real, xdg_data_real)` predicate matching ONLY:
    - `home_real / ".pki/nssdb"`,
    - `(xdg_data_real or home_real / ".local/share") / "pki/nssdb"`,
@@ -134,16 +134,20 @@ PINNED_TOOLS = {
 }
 PINNED_PLATFORMS = ["linux-x64", "linux-arm64"]
 SCRUB_ENV_PREFIXES = ("MISE_", "LD_", "OPENSSL_", "NSS_")
-FORWARDED_HOST_DIR_KEYS = ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+FORWARDED_XDG_DIR_KEYS = ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+FORWARDED_HOST_DIR_KEYS = ("HOME", *FORWARDED_XDG_DIR_KEYS)
 ALLOWED_EXTRA_ENV = frozenset(FORWARDED_HOST_DIR_KEYS)  # TMPDIR is NEVER overridable
 
-sandbox_roots(sandbox_home, base_env, extra_env=None):
+sandbox_roots(sandbox_home, base_env, extra_env=None, *, extra_homes=()):
   candidates = [Path(sandbox_home)]
   pw_home = pwd.getpwuid(os.geteuid()).pw_dir
   if pw_home.startswith("/"): candidates.append(Path(pw_home) / "opencode-sandbox")
   for mapping in (base_env, extra_env or {}):
     env_home = mapping.get("HOME", "")
     if env_home.startswith("/"): candidates.append(Path(env_home) / "opencode-sandbox")
+  for h in extra_homes:
+    if h is not None and str(h).startswith("/"):
+      candidates.append(Path(h) / "opencode-sandbox")
   roots = []
   for c in candidates:
     require no NUL/control bytes
@@ -180,19 +184,21 @@ trusted_walk(path, forbidden_roots, *, follow_final=False, allow_missing_tail=Fa
   #     else require uid in (0, geteuid()) and (private_owner_ancestor or (mode & 0o022) == 0)
   return WalkResult(existing_dir=existing_parent, leaf=leaf_or_resolved, missing_tail=missing_tail)
 
-validate_forwarded_host_dir(raw_path, sb_roots):
+validate_forwarded_host_dir(raw_path, sb_roots, *, allow_missing_tail=False):
   require isinstance(raw_path, str) and raw_path.startswith("/") and no NUL/control bytes
   forbidden = (*sb_roots, Path("/etc/pki"))
-  walk = trusted_walk(Path(raw_path), forbidden, follow_final=False, allow_missing_tail=False, check_ancestor_modes=False)
-  parent_fd = os.open(walk.leaf.parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+  walk = trusted_walk(Path(raw_path), forbidden, follow_final=False, allow_missing_tail=allow_missing_tail, check_ancestor_modes=False)
+  anchor = walk.existing_dir if walk.missing_tail else walk.leaf
+  if anchor == Path("/"): raise UnsafePathError("forwarded host dir cannot anchor at /")
+  parent_fd = os.open(anchor.parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
   try:
-    fd = os.open(walk.leaf.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    fd = os.open(anchor.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
     try:
       st = os.fstat(fd)
       require S_ISDIR(st.st_mode) and st.st_uid == geteuid()
     finally: os.close(fd)
   finally: os.close(parent_fd)
-  return walk.leaf
+  return walk.existing_dir.joinpath(*walk.missing_tail) if walk.missing_tail else walk.leaf
 
 validate_private_dir(path, sb_roots, *, create=False):
   walk = trusted_walk(path, sb_roots, follow_final=False, allow_missing_tail=create, check_ancestor_modes=True)
@@ -281,20 +287,26 @@ build_mise_env(mise_root, tools_dir, base_env, sb_roots, extra_env=None):
     if unknown: raise ValueError(f"disallowed extra_env keys: {sorted(unknown)}")
   effective_sb = sandbox_roots(sb_roots[0], base_env, extra_env)
   env = {k: v for k, v in base_env.items() if not k.startswith(SCRUB_ENV_PREFIXES) and k != "TMPDIR"}
-  # Validate all forwarded HOME and XDG_*_HOME values (from extra_env or inherited base_env):
-  for key in FORWARDED_HOST_DIR_KEYS:
+  # Validate HOME strictly (must exist, never silently dropped when empty) and XDG_*_HOME (allow missing tail; omit empty ambient):
+  if extra_env and "HOME" in extra_env:
+    env["HOME"] = str(validate_forwarded_host_dir(extra_env["HOME"], effective_sb, allow_missing_tail=False))
+  elif "HOME" in env:
+    env["HOME"] = str(validate_forwarded_host_dir(env["HOME"], effective_sb, allow_missing_tail=False))
+  for key in FORWARDED_XDG_DIR_KEYS:
     if extra_env and key in extra_env:
-      env[key] = str(validate_forwarded_host_dir(extra_env[key], effective_sb))
+      env[key] = str(validate_forwarded_host_dir(extra_env[key], effective_sb, allow_missing_tail=True))
     elif key in env:
       if env[key] == "":
         del env[key]
       else:
-        env[key] = str(validate_forwarded_host_dir(env[key], effective_sb))
-  # Always pin private 0o700 tmp_dir for BOTH TMPDIR and MISE_TMP_DIR (never overridable):
+        env[key] = str(validate_forwarded_host_dir(env[key], effective_sb, allow_missing_tail=True))
+  # Validate/create all 9 MISE_*_DIR subdirs + private 0o700 tmp_dir under mise_root (0o700, O_NOFOLLOW) + empty.toml (0o600, max_bytes=0):
+  mise_dirs = {var: str(validate_private_dir(mise_root / sub, effective_sb, create=True)) for var, sub in MISE_DIR_SUBS.items()}
   tmp_dir = validate_private_dir(mise_root / "tmp", effective_sb, create=True)
   validate_private_regular(mise_root / "empty.toml", create_empty=True, max_bytes=0)
   env["TMPDIR"] = str(tmp_dir)
-  set all 9 MISE_*_DIR vars, MISE_TMP_DIR=str(tmp_dir),
+  env.update(mise_dirs)
+  set MISE_TMP_DIR=str(tmp_dir),
       MISE_GLOBAL_CONFIG_FILE=str(mise_root / "empty.toml"),
       MISE_SYSTEM_CONFIG_FILE=str(mise_root / "empty.toml"),
       MISE_OVERRIDE_CONFIG_FILENAMES="mise.toml",
@@ -387,16 +399,7 @@ open_pinned_ca_pem(ca_pem, sb_roots):
 open_pinned_nss_db(raw_db, sb_roots, home_real, xdg_data_real, *, allow_absent=False):
   require raw_db is absolute and no NUL/control bytes
   forbidden = (*sb_roots, Path("/etc/pki"))
-  try:
-    walk = trusted_walk(raw_db, forbidden, follow_final=False, allow_missing_tail=allow_absent, check_ancestor_modes=False)
-  except FileNotFoundError:
-    if allow_absent:
-      # Still enforce allowlist on normalized candidate path before treating as absent
-      if not is_allowlisted_nss_db(raw_db, home_real, xdg_data_real):
-        raise UnsafeDbError(f"non-allowlisted NSS DB target: {raw_db}")
-      yield PinnedDb(status="absent", path=raw_db)
-      return
-    raise
+  walk = trusted_walk(raw_db, forbidden, follow_final=False, allow_missing_tail=allow_absent, check_ancestor_modes=False)
   if walk.missing_tail:
     candidate = walk.existing_dir.joinpath(*walk.missing_tail)
     if not is_allowlisted_nss_db(candidate, home_real, xdg_data_real):
@@ -422,7 +425,7 @@ open_pinned_nss_db(raw_db, sb_roots, home_real, xdg_data_real, *, allow_absent=F
     verify_db_files_in_dir_fd(dir_fd, allow_absent=allow_absent)  # cert9.db O_NOFOLLOW S_ISREG+uid; key4.db/pkcs11.txt lstat S_ISREG+uid
     if cert9_absent:
       yield PinnedDb(status="absent", path=physical); return
-    writable = os.access(physical, os.W_OK) and os.access(physical / "cert9.db", os.W_OK)
+    writable = os.access(".", os.W_OK, dir_fd=dir_fd) and os.access("cert9.db", os.W_OK, dir_fd=dir_fd)
     yield PinnedDb(status="present", path=physical, dir_fd=dir_fd,
                    sql_spec=f"sql:/proc/{os.getpid()}/fd/{dir_fd}", dev_ino=dev_ino, writable=writable)
   finally:
@@ -438,20 +441,26 @@ verify_pinned_db_unchanged(pinned, raw_db, sb_roots, home_real, xdg_data_real):
 
 verified_rollback(runner, pinned, nick, want_fp, *, extra_env=None):
   try:
+    # Always re-verify pinned dir_fd DB files before invoking certutil (never touch tampered/symlinked DB files)
+    verify_db_files_in_dir_fd(pinned.dir_fd, allow_absent=False)
     cur = nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env)
     if cur == []:
+      verify_db_files_in_dir_fd(pinned.dir_fd, allow_absent=False)
       return True
     if cur != [want_fp]:
       return False  # foreign cert or unexpected state; never delete
     res = exec_tool(runner, "certutil", ["-D", "-d", pinned.sql_spec, "-n", nick], extra_env=extra_env)
-    return res.returncode == 0 and nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env) == []
-  except (NssQueryError, subprocess.TimeoutExpired, OSError):
+    if res.returncode != 0:
+      return False
+    verify_db_files_in_dir_fd(pinned.dir_fd, allow_absent=False)
+    return nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env) == []
+  except (UnsafePathError, UnsafeDbError, NssQueryError, subprocess.TimeoutExpired, OSError):
     return False
 
 install_ca(runner, ca_pem, ca_state_dir, targets, sandbox_home, *, home, xdg_data_home=None, extra_env=None):
-  sb_roots = sandbox_roots(sandbox_home, runner.base_env, extra_env)
-  home_real = validate_forwarded_host_dir(str(home), sb_roots)
-  xdg_data_real = validate_forwarded_host_dir(str(xdg_data_home), sb_roots) if xdg_data_home else None
+  sb_roots = sandbox_roots(sandbox_home, runner.base_env, extra_env, extra_homes=(home,))
+  home_real = validate_forwarded_host_dir(str(home), sb_roots, allow_missing_tail=False)
+  xdg_data_real = validate_forwarded_host_dir(str(xdg_data_home), sb_roots, allow_missing_tail=True) if xdg_data_home else None
   ca_dir = validate_private_dir(ca_state_dir, sb_roots, create=True)
   with open_pinned_ca_pem(ca_pem, sb_roots) as pinned_ca, persistent_flock(ca_dir / "trust-record.lock"):
     records = load_and_validate_records(ca_dir / "trust-record.json", sb_roots)
@@ -517,9 +526,9 @@ install_ca(runner, ca_pem, ca_state_dir, targets, sandbox_home, *, home, xdg_dat
         report failed_target  # HostStateError is NOT an OSError subclass and propagates cleanly
 
 uninstall_all(runner, ca_state_dir, sandbox_home, *, home, xdg_data_home=None, extra_env=None):
-  sb_roots = sandbox_roots(sandbox_home, runner.base_env, extra_env)
-  home_real = validate_forwarded_host_dir(str(home), sb_roots)
-  xdg_data_real = validate_forwarded_host_dir(str(xdg_data_home), sb_roots) if xdg_data_home else None
+  sb_roots = sandbox_roots(sandbox_home, runner.base_env, extra_env, extra_homes=(home,))
+  home_real = validate_forwarded_host_dir(str(home), sb_roots, allow_missing_tail=False)
+  xdg_data_real = validate_forwarded_host_dir(str(xdg_data_home), sb_roots, allow_missing_tail=True) if xdg_data_home else None
   walk = trusted_walk(ca_state_dir, sb_roots, follow_final=False, allow_missing_tail=True, check_ancestor_modes=True)
   if walk.missing_tail: return []  # genuine ENOENT under validated ancestors outside sandbox
   ca_dir = validate_private_dir(ca_state_dir, sb_roots, create=False)
@@ -563,5 +572,5 @@ uninstall_all(runner, ca_state_dir, sandbox_home, *, home, xdg_data_home=None, e
      - `test_lockcmp.py`: identical v3/v4 locks, multi-version checksum diff, `--strict` extra top-level/nested/empty-table diffs, unknown `--flag` refusal (exit 2), `--` end-of-options, non-dict TOML shapes (exit 2), symlink/directory `O_NOFOLLOW` + pre-`fdopen` refusal, size-limit refusal, offline validation of committed `tools/mise.toml` + `tools/mise.lock`.
      - `test_host_tools.py`: exact `PINNED_TOOLS` version enforcement (rejecting drifted versions like `"3.119"` or `"3.5.10"` in `mise.toml` or `mise.lock`), `MISE_CEILING_PATHS == str(tools_dir.parent)`, `--cd` + `cwd` on `mise trust` and all subcommands, `--locked`, fixed private `0o700` `TMPDIR` & `MISE_TMP_DIR` (`TMPDIR` rejected in `extra_env` and scrubbed from `base_env`), validated forwarded `HOME`/`XDG_*_HOME` (rejecting relative, symlinked, sandbox-rooted, `/etc/pki`, or non-owner dirs in both `extra_env` and `base_env`), `mise config ls --json` exact-set & duplicate-key verification, `mise which` inside `MISE_INSTALLS_DIR`, `mise_bin` outside sandbox + `O_NONBLOCK` + owner/mode checks, `trusted_walk` root refusal (`/`), `follow_final=False` leaf/dangling symlink refusal, cumulative missing-tail sandbox check, missing-tail `0o700` creation via `dir_fd`, dual lexical+resolved sandbox roots (including forwarded `HOME`), existing & created `0o077 == 0` enforcement, `empty.toml` `max_bytes=0`, `MISE_`/`LD_`/`OPENSSL_`/`NSS_` prefix scrubbing, timeouts, `stderr` install notice, checksum mismatch fatal without retry, lock failure refusal.
      - `test_nss_trust.py`: allowlist enforced in discovery, `install_ca` (explicit non-allowlisted target refused), AND `uninstall_all` (non-allowlisted recorded entry refused and retained in `kept`); `us.zoom.Zoom` excluded; `dir_fd` (`sql:/proc/<pid>/fd/<dir_fd>`) and `ca_fd` (`/proc/<pid>/fd/<ca_fd>`) binding + post-mutation `(st_dev, st_ino)` identity-drift detection triggering rollback/failure; write-ahead `"pending"` persisted before `certutil -A`; mutation/verification failure with verified rollback -> `failed_rolled_back` (removes `"pending"`); rollback failure -> `failed_pending_recovery` (retains `"pending"`); `"pending"` -> `"installed"` promotion failure attempts rollback and propagates while retaining durable `"pending"`; recovery on re-run (`recovered_installed` and `failed_rolled_back`); `uninstall_all` cleans both `"pending"` and `"installed"` records; single-cert PEM validation (multi-cert bundle refused); fresh install + verified `C,,` exact row parsing + idempotent re-install; re-install after manual cert deletion deduplicates `(db, nickname)`; conflicting-fingerprint record refused; pre-existing identical cert not claimed; pre-existing trust-flag mismatch refused; foreign-cert `collision` refused; `certutil` error / timeout in `nick_fps` fails closed; `NotADirectoryError`/`PermissionError`/`ELOOP` retains record on uninstall; `certutil -D` timeout / post-delete `nick_fps` error retains record and persists `kept`; swapped foreign cert `left_untouched`; corrupt/duplicate-key/invalid-state/symlink/oversized `trust-record.json` refused and preserved byte-for-byte before any NSS call; concurrent install vs uninstall serialization (`flock`); lock-open/acquire failure prevents NSS access.
-   - **Live scratch-HOME integration test (`tests/host-tools-mise.sh`):** Registered in `tools/ci/run.py` `SHELL_FILES` and `tests/test_ci.py`, passes `shellcheck --norc --severity=error`, uses `scratch_base_ok` + `remove_run_dir` (no `.git/info/exclude` mutation), `set -u -o pipefail`, `exec </dev/null`, scratch `HOME` + scratch `XDG_*_HOME`, real `mise` install + `lockcmp.py --strict` regeneration check, tamper/unlocked-version failures, CA name-constraint checks (`192.0.2.7` and `example.com` rejected in OpenSSL and NSS), full `nss_trust.py` round trip on scratch SQL NSS DBs (verifying real `certutil` works end-to-end with `sql:/proc/<pid>/fd/<dir_fd>` and `-i /proc/<pid>/fd/<ca_fd>`), and unchanged before/after SHA-256 fingerprint across all real `mise` and host NSS locations.
+   - **Live scratch-HOME integration test (`tests/host-tools-mise.sh`):** Registered in `tools/ci/run.py` `SHELL_FILES` and `tests/test_ci.py`, passes `shellcheck --norc --severity=error`, uses `scratch_base_ok` + `remove_run_dir` (no `.git/info/exclude` mutation), `set -u -o pipefail`, `exec </dev/null`, scratch `HOME` + scratch `XDG_*_HOME`, real `mise` install + `lockcmp.py --strict` regeneration check, tamper/unlocked-version failures, CA name-constraint checks (`192.0.2.7` and `example.com` rejected in OpenSSL and NSS), full `nss_trust.py` round trip on scratch SQL NSS DBs (verifying real `certutil` works end-to-end with `sql:/proc/<pid>/fd/<dir_fd>` and `-i /proc/<pid>/fd/<ca_fd>` and that existing `pkcs11.txt` is not rewritten to a `/proc/...` path), and unchanged before/after SHA-256 fingerprint across all real `mise` and host NSS locations.
    - **Merge gates:** `bash -n`, `shellcheck --norc --severity=error`, `git diff --check`, 100.0% statement+branch coverage (`tools/ci/core_coverage.py`), real-Podman `tests/security.sh`, `tests/host-tools-mise.sh`, hosted CI + CodeQL + SonarCloud `OK` (0 violations, CogC `<= 15`, `<= 13` non-self params), and reciprocal Security + General CLEAR on exact HEAD + Tree SHA.
