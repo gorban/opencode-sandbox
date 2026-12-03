@@ -53,6 +53,8 @@ Parent: [L](prd_l.md) · related: [host settings editor](prd_j.md#later-configur
   Workflow changes require Tier A approval. Use closed security-delta classifications in the
   diff, including privacy or attribution changes, skill-set mappings, and changes to brokered
   MCP tools or model pools. The Tier B Human Inbox has no configuration approval authority.
+  Render authored values as escaped plain text inside the trusted diff so they cannot imitate
+  approval controls or cause executable rendering.
 - [ ] Keep API keys and other secrets out of model-visible config, diffs, errors, history and
   tool results. Show only allowed presence or reference metadata. If the UI offers reveal,
   limit it to a separate operator-only view with explicit action and exclude revealed values
@@ -85,7 +87,7 @@ Parent: [L](prd_l.md) · related: [host settings editor](prd_j.md#later-configur
 - [ ] Support skills, commands, sandbox configuration and MCP declarations through the existing
   compiler and authority boundaries. Resolve folders through trusted host configuration, pin
   their exact resolved bytes and SHA-256 for the reviewed plan, and stage only allowed compiled
-  artifacts. For workflows, apply N's host-state custody rules, including private ownership and
+  artifacts. Apply host-state custody rules at every scope, including private ownership and
   permissions, no symlink traversal, single-link files and refusal of sources in sandbox home.
   Commands stay within the sandbox's existing authority. Credential-bearing MCP declarations
   use broker references and the existing MCP policy. A package cannot grant additional host
