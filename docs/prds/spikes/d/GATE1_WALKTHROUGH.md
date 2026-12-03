@@ -16,8 +16,8 @@ Give every running `oc-sandbox` instance its own loopback IPv4 address (`127.0.1
    - `tests/test_oc_net.py`, `tests/security.sh` (stubbed adversarial + cold legacy `v1` migration + infra-only start + `-x` attach tests), `tests/parallel.sh` (real-host multi-pod acceptance), `tools/ci/run.py`, `tests/test_ci.py`, `README.md` / `docs/operations.md`, `docs/prds/prd_d*.md`.
 4. **PR-D3 (Host DNS responder & `systemd-resolved` split-DNS routing — PRD D2):**
    - `tools/oc_dns.py`: pure-Python stdlib RFC 1035 DNS responder installed to `~/.local/bin/oc-dns` and socket-activated over a private `0700`/`0600` user Unix socket (`%t/oc-sandbox/oc-dns.sock`) via `oc-dns.socket` + `oc-dns.service` (100.0% statement & branch coverage, CogC `<= 15`, 0 pragmas).
-   - Dedicated per-link split-DNS routing via dummy link `oc-dns0` (`DefaultRoute=no`, `DNS=127.0.0.1:15353`, `Domains=~oc-sandbox.internal`), coupled to a system-owned `oc-sandbox-dns-route.socket` (`127.0.0.1:15353`, `ReusePort=no`, `StopWhenUnneeded=yes`) and `/usr/local/bin/oc-sandbox-dns-route` under `oc-sandbox-dns-route.service` (`Requires=`/`After=`/`BindsTo=oc-sandbox-dns-route.socket`, `BindsTo=systemd-resolved.service user@<UID>.service`, exact `ip -j -d` JSON validation, `SO_PEERCRED` + `cmdline`/cgroup verification, zero DNS parsing in root), so `oc-dns0` is guaranteed removed BEFORE `127.0.0.1:15353` is released. Installed with a two-phase write-ahead pending receipt preserving both `previous_artifacts` and `intended_artifacts` + staged verified rollback/recovery, and cleanly removed on `-d -a`.
-   - `tests/test_oc_dns.py`, `tests/security.sh`, `tests/parallel.sh` (host DNS lookup + in-pod Chromium + sibling non-self-redirect + `-d` and killed-pod disappearance + stop/rebind ordering + user-manager loss/restart + staged fresh-install and upgrade interruption recovery), `tools/ci/run.py`, `tests/test_ci.py`, docs.
+   - Dedicated per-link split-DNS routing via dummy link `oc-dns0` (`DefaultRoute=no`, `DNS=127.0.0.1:15353`, `Domains=~oc-sandbox.internal`), managed by `/usr/local/bin/oc-sandbox-dns-route` under `oc-sandbox-dns-route.service` (`BindsTo=systemd-resolved.service user@<UID>.service`, `FileDescriptorStoreMax=2`, `FileDescriptorStorePreserve=yes`, `NotifyAccess=all`, exact `ip -j -d` JSON validation, fd-pinned `O_PATH` `AF_UNIX` `connect()`, `SO_PEERCRED` + `SO_PASSCRED` `SCM_CREDENTIALS` per-connection peer auth, bounded UDP+TCP worker pools, zero DNS parsing in root). Because the bound `127.0.0.1:15353` sockets are stored in PID 1's persistent fdstore (`FDPOLL=0`) before creating `oc-dns0` and released (`FDSTOREREMOVE=1`) **if and only if** `oc-dns0` is verified absent, `127.0.0.1:15353` stays reserved fail-closed even across cleanup failure, stop timeout, or `SIGKILL`. Installed with a two-phase write-ahead pending receipt + verified prior-byte backup snapshots (`$STATE/dns/pending-backup/`) + retained hash tracking across crashes and failed retries, and cleanly removed on `-d -a`.
+   - `tests/test_oc_dns.py`, `tests/security.sh`, `tests/parallel.sh` (host DNS lookup + in-pod Chromium + sibling non-self-redirect + `-d` and killed-pod disappearance + fail-closed stop/cleanup-failure/timeout/rebind ordering + user-manager loss/restart + crash + failed-retry upgrade recovery), `tools/ci/run.py`, `tests/test_ci.py`, docs.
 5. **Out of scope for PR-D2/PR-D3 (separate Gate 1 follow-up / paired with PRD E):** The narrow `CAP_NET_BIND_SERVICE` host forwarder for portless ports `80`/`443` on `127.0.1.0/24` (`prd_d1.md`).
 
 ### Seam Coordination & Recorded Decisions
@@ -277,14 +277,14 @@ Why narrowing `nat_out` to `ip daddr 127.0.1.N` plus `ip daddr 127.0.1.0/24 ip d
 
 ---
 
-### B. `tools/oc_dns.py` — Private Unix Socket Responder & System-Reserved Split-DNS Route (PR-D3)
+### B. `tools/oc_dns.py` — Private Unix Socket Responder & Fail-Closed FDStore Split-DNS Route (PR-D3)
 
 #### 1. Unprivileged User DNS Responder (`oc-dns.socket` + `oc-dns.service`)
 
 Why split the unprivileged user responder from the system loopback port reservation:
 - `oc-dns` MUST run unprivileged as `<UID>` inside `user@<UID>.service` so it can query rootless Podman (`podman pod ls`).
-- If `systemd --user` owned the loopback port `127.0.0.1:15353` directly while a separate system unit owned `oc-dns0`, stopping `oc-dns.socket` or `user@<UID>.service` could release `127.0.0.1:15353` BEFORE `oc-dns0` was removed (creating an unbound-port race window).
-- Instead, the unprivileged user responder listens ONLY on a **private `0700`/`0600` Unix domain socket** (`%t/oc-sandbox/oc-dns.sock` -> `/run/user/<UID>/oc-sandbox/oc-dns.sock`), while the system unit pair (`oc-sandbox-dns-route.socket` + `oc-sandbox-dns-route.service`) exclusively owns BOTH `127.0.0.1:15353` and `oc-dns0` with kernel/systemd-enforced teardown ordering (`oc-dns0` removed and verified absent BEFORE `127.0.0.1:15353` is released!).
+- If `systemd --user` owned `127.0.0.1:15353` directly while a separate system unit owned `oc-dns0`, stopping `oc-dns.socket` or `user@<UID>.service` could release `127.0.0.1:15353` before `oc-dns0` was removed.
+- Instead, the unprivileged user responder listens ONLY on a **private `0700`/`0600` Unix stream socket** (`%t/oc-sandbox/oc-dns.sock` -> `/run/user/<UID>/oc-sandbox/oc-dns.sock`), while the system service `oc-sandbox-dns-route.service` owns BOTH `127.0.0.1:15353` (pinned in PID 1's persistent fdstore with `FileDescriptorStorePreserve=yes` + `FDPOLL=0`) and `oc-dns0`, releasing the fdstore **if and only if** `oc-dns0` is independently verified absent!
 
 User-level artifacts (all outside `~/opencode-sandbox`, validated in `validate_host_paths`):
 - `~/.config/systemd/user/oc-dns.socket` (mode `0644`, via `atomic_host_file`):
@@ -319,92 +319,103 @@ User-level artifacts (all outside `~/opencode-sandbox`, validated in `validate_h
 - `~/.local/bin/oc-dns` (mode `0755`, installed via `atomic_host_file`, outside `~/opencode-sandbox`).
 - `tools/oc_dns.py` startup & socket handling:
   - When socket-activated (`SD_LISTEN_FDS`): verifies `SD_LISTEN_PID == os.getpid()`, `SD_LISTEN_FDS == 1`, `AF_UNIX` `SOCK_STREAM`, `getsockname()` equals `/run/user/<euid>/oc-sandbox/oc-dns.sock`, and immediately calls **`os.set_inheritable(fd, False)` (`FD_CLOEXEC`)** on the adopted listening fd (and on every accepted connection fd) so `podman pod ls` children never inherit the socket!
-  - On each accepted Unix connection: verifies `SO_PEERCRED` `peer_uid in (0, os.geteuid())` (refusing any other UID), enforces `TCP_CLIENT_TIMEOUT` and `MAX_TCP_REQUESTS_PER_CONN`, reads `[2-byte big-endian length (12..512)][RFC 1035 payload]`, runs `handle_packet(payload)`, and writes `[2-byte length][reply]`.
+  - On each accepted Unix connection: verifies `SO_PEERCRED` `peer_uid in (0, os.geteuid())` (refusing any other UID), enforces `UNIX_CLIENT_TIMEOUT` and `MAX_TCP_REQUESTS_PER_CONN`, reads `[2-byte big-endian length (12..512)][RFC 1035 payload]`, runs `handle_packet(payload)`, and writes `[2-byte length][reply]` — OR writes an explicit 2-byte zero-length drop sentinel **`\x00\x00`** when `handle_packet` returns `IgnorePacket()` (`QR=1` / invalid length) so the relay drops silently in `<1ms` without waiting for timeout! (Standalone RFC 1035 TCP test mode does NOT emit `\x00\x00` and simply closes/ignores as before.)
   - Also supports explicit `127.0.0.1:<port>` UDP/TCP bind mode for standalone unit tests (refusing any non-`127.0.0.1` host or port `< 1024`).
 - **Unprivileged pre-routing verification (runs BEFORE privileged route install — never touches non-dumpable `/proc/<mgr_pid>/fd`!):**
   1. Enable and start user `oc-dns.socket` (`systemctl --user enable --now oc-dns.socket`) and require `systemctl --user is-active oc-dns.socket == active`.
-  2. Validate `/run/user/<euid>` (`0o700`, `st_uid == euid`), `/run/user/<euid>/oc-sandbox` (`0o700`, `st_uid == euid`, `O_NOFOLLOW`), and `oc-dns.sock` (`S_ISSOCK`, `0o600`, `st_uid == euid`, `lstat` non-symlink).
-  3. Connect to `/run/user/<euid>/oc-sandbox/oc-dns.sock`, send a length-prefixed RFC 1035 self-check query (triggering socket activation of `oc-dns.service`), and verify the valid RFC 1035 reply.
-  4. Inspect the activated (dumpable) `oc-dns.service` `MainPID` (`> 0`): verify `read_proc_euid == euid`, `/proc/<pid>/cgroup` matches `user@<euid>.service/.../oc-dns.service`, `/proc/<pid>/exe` resolves to a trusted root-owned `/usr/bin/python3*`, exact `/proc/<pid>/cmdline == ["/usr/bin/python3", "-I", f"{pw_dir}/.local/bin/oc-dns"]`, and `f"{pw_dir}/.local/bin/oc-dns"` is owned by `euid`, `(mode & 0o022) == 0`, and outside sandbox roots.
+  2. Walk `/run/user/<euid>` (`O_DIRECTORY|O_NOFOLLOW`, `0o700`, `st_uid == euid`) -> `oc-sandbox` (`O_DIRECTORY|O_NOFOLLOW`, `0o700`, `st_uid == euid`) -> open `oc-dns.sock` with `O_PATH|O_NOFOLLOW|O_CLOEXEC` and verify `fstat` is `S_ISSOCK`, `0o600`, `st_uid == euid`.
+  3. Connect via `f"/proc/self/fd/{path_fd}"` with `SO_PASSCRED = 1`, send a length-prefixed RFC 1035 self-check query (triggering socket activation of `oc-dns.service`), read the reply with `recvmsg` extracting `SCM_CREDENTIALS = (sender_pid, sender_uid, sender_gid)`, and verify BOTH the valid RFC 1035 reply AND the responding `sender_pid` (`sender_uid == euid`, pinned via `os.pidfd_open(sender_pid, 0)`, `/proc/<sender_pid>/cgroup` matching `user@<euid>.service/.../oc-dns.service`, `/proc/<sender_pid>/exe` trusted `/usr/bin/python3*`, exact `/proc/<sender_pid>/cmdline == ["/usr/bin/python3", "-I", f"{pw_dir}/.local/bin/oc-dns"]`, and `f"{pw_dir}/.local/bin/oc-dns"` owner-owned, `(mode & 0o022) == 0`, outside sandbox roots).
 - **Lifecycle across `-d` vs `-d -a`:**
-  - Plain `-d` (removes pods and host bridge, leaves privileged system config intact): keeps `oc-dns.socket` active while `oc-sandbox-dns-route.service` is installed (all names return `NXDOMAIN` because no pods exist; `127.0.0.1:15353` stays owned by `PID 1`).
-  - Global purge `-d -a`: stops `oc-sandbox-dns-route.service` FIRST -> independently verifies `oc-dns0` is absent -> stops/disables `oc-sandbox-dns-route.socket` SECOND (releasing `127.0.0.1:15353` ONLY AFTER `oc-dns0` is verified absent!) -> removes verified privileged artifacts -> and ONLY THEN stops/disables/removes user `oc-dns.socket`, `oc-dns.service`, and `~/.local/bin/oc-dns`.
+  - Plain `-d` (removes pods and host bridge, leaves privileged system config intact): keeps `oc-dns.socket` active while `oc-sandbox-dns-route.service` is installed (all names return `NXDOMAIN` because no pods exist; `127.0.0.1:15353` stays reserved in PID 1's fdstore).
+  - Global purge `-d -a`: stops `oc-sandbox-dns-route.service` FIRST -> independently verifies `oc-dns0` is absent -> **ONLY AFTER `oc-dns0` is verified absent** verifies `NFileDescriptorStore == 0` (running `systemctl clean --what=fdstore oc-sandbox-dns-route.service` if any fail-closed fdstore sockets remained) -> removes verified privileged artifacts -> and ONLY THEN stops/disables/removes user `oc-dns.socket`, `oc-dns.service`, and `~/.local/bin/oc-dns`.
 
-#### 2. System-Reserved `127.0.0.1:15353` & Route-Removed-Before-Release Split-DNS Coupling
+#### 2. Fail-Closed FDStore Port Reservation (`127.0.0.1:15353`) & Fd-Pinned Authenticated Relay
 
 Why per-link `oc-dns0` (`DefaultRoute=no`) instead of global `/etc/systemd/resolved.conf.d/` `DNS=`: On Fedora Atomic / Bazzite (NetworkManager + `systemd-resolved` stub mode), active physical links typically have `Default Route: yes` without `Domains=~.`. Setting global `DNS=127.0.0.1:15353` in `resolved.conf.d` would attract general internet DNS queries and degrade/break host DNS. A dedicated `oc-dns0` dummy link with `DefaultRoute=no` routes **only** `~oc-sandbox.internal` to `127.0.0.1:15353`.
 
-- **Exact privileged artifacts (all root-owned, SHA-256 tracked in the write-ahead transaction receipt):**
+Why PID 1 persistent fdstore (`FileDescriptorStoreMax=2` + `FileDescriptorStorePreserve=yes` + `FDPOLL=0`) instead of a separate `.socket` unit:
+- Empirically verified on host `systemd 262`: a socket stored via `FDSTORE=1\nFDPOLL=0\nFDNAME=...\n` under `FileDescriptorStorePreserve=yes` remains bound and exclusively reserved by PID 1 (`EADDRINUSE` for every process on the host) even when the service stops, fails, hits `TimeoutStopSec` (`SIGKILL`), or its cleanup command fails — with **zero** socket-activation triggers and **zero** `service-start-limit-hit` closure!
+- The port is released **if and only if** `cleanup --release-fdstore` (running in `ExecStopPost` under `NotifyAccess=all`, or `-d -a` calling `systemctl clean --what=fdstore`) has independently verified via `/usr/bin/ip -j -d link show dev oc-dns0` that `oc-dns0` is **ABSENT** before sending `FDSTOREREMOVE=1`!
+
+- **Exact privileged artifacts (only 3 system files, all root-owned, SHA-256 tracked in the write-ahead transaction receipt):**
   1. `/etc/NetworkManager/conf.d/50-oc-sandbox-dns.conf` (`0644`, `root:root`, when `/etc/NetworkManager/conf.d` exists):
      ```ini
      # managed-by: oc-sandbox-dns
      [keyfile]
      unmanaged-devices=interface-name:oc-dns0
      ```
-  2. `/etc/systemd/system/oc-sandbox-dns-route.socket` (`0644`, `root:root`, no `[Install]` section — started exclusively via `oc-sandbox-dns-route.service`):
-     ```ini
-     # managed-by: oc-sandbox-dns
-     [Unit]
-     Description=Reserved loopback DNS port for oc-sandbox.internal
-     BindsTo=user@<UID>.service
-     PartOf=user@<UID>.service
-     After=user@<UID>.service
-     StopWhenUnneeded=yes
-
-     [Socket]
-     ListenDatagram=127.0.0.1:15353
-     ListenStream=127.0.0.1:15353
-     ReusePort=no
-     ```
-  3. `/etc/systemd/system/oc-sandbox-dns-route.service` (`0644`, `root:root`):
+  2. `/etc/systemd/system/oc-sandbox-dns-route.service` (`0644`, `root:root`):
      ```ini
      # managed-by: oc-sandbox-dns
      [Unit]
      Description=Split-DNS routing link and loopback relay for oc-sandbox.internal
-     Requires=oc-sandbox-dns-route.socket
-     BindsTo=oc-sandbox-dns-route.socket systemd-resolved.service user@<UID>.service
+     BindsTo=systemd-resolved.service user@<UID>.service
      PartOf=systemd-resolved.service user@<UID>.service
-     After=oc-sandbox-dns-route.socket systemd-resolved.service user@<UID>.service
+     After=systemd-resolved.service user@<UID>.service
 
      [Service]
      Type=notify
-     ExecStart=/usr/bin/python3 -I /usr/local/bin/oc-sandbox-dns-route run --owner-uid <UID> --bind-addr 127.0.0.1 --bind-port 15353 --upstream-sock /run/user/<UID>/oc-sandbox/oc-dns.sock
-     ExecStopPost=/usr/bin/python3 -I /usr/local/bin/oc-sandbox-dns-route cleanup
-     Restart=no
+     NotifyAccess=all
+     FileDescriptorStoreMax=2
+     FileDescriptorStorePreserve=yes
      TimeoutStartSec=15
+     TimeoutStopSec=15
+     ExecStart=/usr/bin/python3 -I /usr/local/bin/oc-sandbox-dns-route run --owner-uid <UID> --bind-addr 127.0.0.1 --bind-port 15353 --upstream-sock /run/user/<UID>/oc-sandbox/oc-dns.sock
+     ExecStopPost=/usr/bin/python3 -I /usr/local/bin/oc-sandbox-dns-route cleanup --release-fdstore
+     Restart=no
 
      [Install]
      WantedBy=user@<UID>.service
      ```
-  4. `/usr/local/bin/oc-sandbox-dns-route` (`0755`, `root:root`, SELinux `bin_t`, pure-Python stdlib `/usr/bin/python3 -I` helper with `run` and `cleanup` subcommands):
-     - **Zero DNS parsing as root:** Strictly relays bounded `12..512`-byte UDP datagrams and `2`-byte length-prefixed `12..512`-byte TCP frames (`MAX_TCP_WORKERS = 16`, `MAX_TCP_REQUESTS_PER_CONN = 4`, `1.0s` upstream timeout) to the verified user Unix socket (returning a 12-byte `SERVFAIL` header on UDP upstream failure or closing TCP cleanly). All RFC 1035 parsing and `podman` calls remain 100% unprivileged inside `oc-dns`.
+  3. `/usr/local/bin/oc-sandbox-dns-route` (`0755`, `root:root`, SELinux `bin_t`, pure-Python stdlib `/usr/bin/python3 -I` helper with `run` and `cleanup` subcommands):
+     - **Zero DNS parsing as root + non-blocking bounded relay:**
+       - Relays bounded `12..512`-byte UDP datagrams and `2`-byte length-prefixed `12..512`-byte TCP frames over bounded worker pools (`MAX_UDP_WORKERS = 16`, `MAX_TCP_WORKERS = 16`, `MAX_TCP_REQUESTS_PER_CONN = 4`, `UPSTREAM_TIMEOUT = 3.5` aligned with `PODMAN_TIMEOUT = 3.0`), dropping excess UDP datagrams cleanly so slow upstream queries can NEVER block the `select.poll` lifecycle/teardown loop!
+       - When upstream returns the 2-byte zero-length sentinel `\x00\x00` (`IgnorePacket()`), drops silently in `<1ms` (preserving `QR=1` anti-loop!). On UDP upstream error/timeout, guards the 12-byte `SERVFAIL` fallback with `(req[2] & 0x80) == 0` so `QR=1` packets NEVER elicit a reply even when `oc-dns` is unreachable!
      - **Exact JSON link validation (`verify_managed_link_json`):** invokes `/usr/bin/ip -j -d link show dev oc-dns0` (never shell substring `case` matching!) and requires exact JSON schema: `len(data) == 1`, `entry["ifname"] == "oc-dns0"`, `entry["linkinfo"]["info_kind"] == "dummy"`, and `entry["ifalias"] == "oc-sandbox-dns"`. Refuses to modify or delete any interface failing this exact check!
-     - **Upstream Unix socket & peer verification (`verify_upstream_peer`):**
-       - Walks `/run/user/<owner_uid>` (`0o700`, `uid == owner_uid`, `O_NOFOLLOW`) -> `oc-sandbox` (`0o700`, `uid == owner_uid`, `O_NOFOLLOW`) -> `oc-dns.sock` (`S_ISSOCK`, `0o600`, `uid == owner_uid`, `lstat` non-symlink).
-       - Connects to `oc-dns.sock` and checks `SO_PEERCRED`: requires `peer_uid == owner_uid`, `peer_pid > 1`, `/proc/<peer_pid>/cgroup` matching `user@<owner_uid>.service/.../oc-dns.service`, `/proc/<peer_pid>/exe` matching trusted root-owned `/usr/bin/python3*`, exact `/proc/<peer_pid>/cmdline == ["/usr/bin/python3", "-I", f"{pw_dir}/.local/bin/oc-dns"]`, and `f"{pw_dir}/.local/bin/oc-dns"` owned by `owner_uid`, `(mode & 0o022) == 0`, outside sandbox roots.
-     - **`run` strict lifecycle & teardown ordering:**
-       1. Adopts `SD_LISTEN_FDS == 2` (one `SOCK_DGRAM`, one `SOCK_STREAM`, both bound to `127.0.0.1:15353`, `SO_REUSEPORT == 0`) from `oc-sandbox-dns-route.socket` and immediately calls **`os.set_inheritable(fd, False)` (`FD_CLOEXEC`)** on BOTH fds so `/usr/bin/ip` and `/usr/bin/resolvectl` children never inherit them!
-       2. Resolves `user@<owner_uid>.service` `MainPID` (verifying `uid == owner_uid`, cgroup `user@<owner_uid>.service/init.scope`, `/proc/<mgr_pid>/exe == /usr/lib/systemd/systemd`) and pins `mgr_pidfd = os.pidfd_open(mgr_pid, 0)`.
-       3. Waits (bounded up to `10s`, **without creating `oc-dns0` yet**) until `verify_upstream_peer(...)` and a length-prefixed self-check query succeed; exits non-zero without touching network links if verification never succeeds.
-       4. Checks if `oc-dns0` exists: if present, requires `verify_managed_link_json()` (refusing any unrecognized `oc-dns0`!); otherwise creates `dummy` link `oc-dns0` with `alias oc-sandbox-dns`.
-       5. Brings `oc-dns0` up and configures `/usr/bin/resolvectl` in strict order: `default-route oc-dns0 no`, `dnssec oc-dns0 no`, `llmnr oc-dns0 no`, `mdns oc-dns0 no`, `domain oc-dns0 ~oc-sandbox.internal`, and **last** `dns oc-dns0 127.0.0.1:15353`.
-       6. Verifies `resolvectl status oc-dns0`, then sends `READY=1` to `$NOTIFY_SOCKET` (`AF_UNIX` `SOCK_DGRAM`).
-       7. Serves UDP/TCP -> verified Unix socket relay while monitoring `mgr_pidfd`, `SIGTERM`/`SIGINT`, and `0.5s` upstream Unix-socket existence/ownership checks.
-       8. **Route-removed-before-release shutdown:** On `SIGTERM`, `mgr_pidfd` exit, or upstream `oc-dns.sock` loss, **FIRST** runs `cleanup` (JSON-verified `/usr/bin/ip link del dev oc-dns0`) AND independently verifies `oc-dns0` is absent via `ip -j -d` **WHILE `127.0.0.1:15353` IS STILL HELD**, and **ONLY AFTER** `oc-dns0` is verified absent closes its descriptors and exits. Even on `SIGKILL`, `PID 1` continues holding `127.0.0.1:15353` in `oc-sandbox-dns-route.socket` while `ExecStopPost=cleanup` removes `oc-dns0` — and **ONLY AFTER** `oc-sandbox-dns-route.service` is completely inactive does `StopWhenUnneeded=yes` / reverse-`After=` allow `PID 1` to stop `oc-sandbox-dns-route.socket` and release `127.0.0.1:15353`!
-     - **`cleanup` subcommand (`ExecStopPost`):** if `oc-dns0` exists, requires exact `verify_managed_link_json()` before `/usr/bin/ip link del dev oc-dns0` and verifies `oc-dns0` is absent afterward (refusing to delete any unrecognized interface).
-- **Exact behavior across every stop, loss, restart, and rebind scenario:**
-  - **Boot before login:** Neither unit is in `multi-user.target`; `oc-dns0` does not exist until user `<UID>` logs in (`WantedBy=user@<UID>.service`).
-  - **Direct socket stop (`systemctl stop oc-sandbox-dns-route.socket`):** `BindsTo=oc-sandbox-dns-route.socket` + `After=oc-sandbox-dns-route.socket` forces systemd to stop `oc-sandbox-dns-route.service` (deleting & verifying `oc-dns0` is absent) **BEFORE** `PID 1` closes `127.0.0.1:15353`.
-  - **User-manager loss (`user@<UID>.service` stop/crash):** `BindsTo=user@<UID>.service` + `After=oc-sandbox-dns-route.socket` + `mgr_pidfd` tear down and verify `oc-dns0` absent **BEFORE** `PID 1` stops `oc-sandbox-dns-route.socket` and releases `127.0.0.1:15353`.
-  - **User-manager restart while route is active:** Stop phase removes `oc-dns0` FIRST -> releases `127.0.0.1:15353` SECOND. Start phase binds `127.0.0.1:15353` (`oc-sandbox-dns-route.socket`, `ReusePort=no`) FIRST -> verifies upstream `oc-dns.sock` (`SO_PEERCRED` + cgroup + cmdline) SECOND -> creates `oc-dns0` THIRD. If any foreign process grabbed `127.0.0.1:15353` during the restart gap, `oc-sandbox-dns-route.socket` fails to bind, `Requires=oc-sandbox-dns-route.socket` blocks service start, and `oc-dns0` is NEVER created!
-  - **Manual stop and later restart of user `oc-dns.socket`:** When the user stops `oc-dns.socket`, `oc-sandbox-dns-route.service` removes `oc-dns0` (verified absent) FIRST while `PID 1` still holds `127.0.0.1:15353`, then exits (`Restart=no`) and `StopWhenUnneeded=yes` releases `oc-sandbox-dns-route.socket`. When the user later restarts `oc-dns.socket` and runs `oc-sandbox`, `oc-sandbox` detects `oc-sandbox-dns-route.service` is inactive and cleanly prompts/runs `systemctl start oc-sandbox-dns-route.service` to re-enable routing.
-  - **`systemd-resolved.service` restart:** `PartOf=systemd-resolved.service` propagates restart to re-apply `resolvectl` settings on `oc-dns0` without pulling the route in at boot before login.
+     - **Fd-pinned, TOCTOU-free, dual-authenticated upstream connect (`connect_and_exchange_upstream`, run on EVERY startup check AND EVERY runtime relay connection!):**
+       1. Walk `/run/user/<owner_uid>` (`O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, `st_uid == owner_uid`, exact `0o700`) -> `oc-sandbox` (`O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, `st_uid == owner_uid`, exact `0o700`) -> open `oc-dns.sock` via `dir_fd` with `O_PATH | O_NOFOLLOW | O_CLOEXEC`. Verify `fstat(path_fd)` is `S_ISSOCK`, `st_uid == owner_uid`, exact `0o600`.
+       2. Call `sock.connect(f"/proc/self/fd/{path_fd}")` (empirically verified symlink- and TOCTOU-free on host Linux kernel!) and close `path_fd` and dir fds immediately.
+       3. **Before sending ANY bytes**, check `SO_PEERCRED` on `sock`: require `peer_uid == owner_uid` AND `peer_pid == mgr_pid` (authenticating the inherited socket-activation listener `user@<owner_uid>.service` `MainPID`, proven compatible with Linux systemd socket activation!).
+       4. Enable `sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)`, send `[2-byte len][payload]`, and receive the framed reply via `recvmsg(..., CMSG_SPACE(struct.calcsize("3i")))` extracting kernel-supplied `SCM_CREDENTIALS = (sender_pid, sender_uid, sender_gid)`!
+       5. **Authenticate the responding `oc-dns.service` child (`verify_responder_pid`):** require `sender_uid == owner_uid` and `sender_pid > 1`. Pin `responder_pidfd = os.pidfd_open(sender_pid, 0)` (reusing a cached live `(sender_pid, sender_starttime, responder_pidfd)` while `poll(0) == 0` so PID reuse is impossible; on any new `sender_pid`, run full verification):
+          - `/proc/<sender_pid>/status` `euid == owner_uid`,
+          - `/proc/<sender_pid>/cgroup` matches `user@<owner_uid>.service/.../oc-dns.service`,
+          - `/proc/<sender_pid>/exe` resolves to a trusted root-owned `/usr/bin/python3*` binary outside sandbox roots,
+          - exact `/proc/<sender_pid>/cmdline == ["/usr/bin/python3", "-I", f"{pw_dir}/.local/bin/oc-dns"]`,
+          - `f"{pw_dir}/.local/bin/oc-dns"` verified via `O_NOFOLLOW` walk as regular file, `st_uid == owner_uid`, `(mode & 0o022) == 0`, outside sandbox roots,
+          - confirm `responder_pidfd` is still alive after `/proc` inspection!
+          If ANY check fails, discard the reply (never forward unauthenticated data!) and trigger fail-closed teardown if upstream is compromised.
+     - **`run` strict lifecycle & fail-closed FDStore ordering:**
+       1. Check `SD_LISTEN_FDS` / `LISTEN_FDNAMES` (`oc-dns-udp`, `oc-dns-tcp`):
+          - If PID 1's fdstore handed back our previously reserved sockets (e.g., recovering from a prior failed cleanup), validate `getsockname() == (bind_addr, bind_port)` and `SO_REUSEPORT == 0` and call `os.set_inheritable(fd, False)` (`FD_CLOEXEC`) on both. (If stored sockets do not match `(bind_addr, bind_port)`, refuse to proceed without touching `oc-dns0`!)
+          - Otherwise bind fresh UDP + TCP sockets on `(bind_addr, bind_port)` (`SO_REUSEPORT = 0`, `os.set_inheritable(fd, False)` on both!). If any foreign process holds `127.0.0.1:15353`, bind fails immediately — `oc-dns0` is NEVER created!
+       2. **Pin BOTH sockets into PID 1's persistent fdstore BEFORE creating `oc-dns0`:** send `FDSTORE=1\nFDPOLL=0\nFDNAME=oc-dns-udp\n` and `FDSTORE=1\nFDPOLL=0\nFDNAME=oc-dns-tcp\n` with `SCM_RIGHTS` to `$NOTIFY_SOCKET`, and verify via `/usr/bin/systemctl show -p NFileDescriptorStore --value oc-sandbox-dns-route.service` that `NFileDescriptorStore == 2`!
+       3. Resolve `user@<owner_uid>.service` `MainPID` (verifying `uid == owner_uid`, cgroup `user@<owner_uid>.service/init.scope`, `/proc/<mgr_pid>/exe == /usr/lib/systemd/systemd`) and pin `mgr_pidfd = os.pidfd_open(mgr_pid, 0)`.
+       4. Wait (bounded up to `10s`, **WITHOUT creating `oc-dns0` yet**) until `connect_and_exchange_upstream(...)` succeeds with a valid self-check reply and verified `SCM_CREDENTIALS` responder identity. If verification fails, exit non-zero (`ExecStopPost` verifies `oc-dns0` is absent and releases the fdstore cleanly).
+       5. Check if `oc-dns0` exists: if present, require `verify_managed_link_json()` (refusing any unrecognized `oc-dns0`!); otherwise create `dummy` link `oc-dns0` with `alias oc-sandbox-dns`.
+       6. Bring `oc-dns0` up and configure `/usr/bin/resolvectl` in strict order: `default-route oc-dns0 no`, `dnssec oc-dns0 no`, `llmnr oc-dns0 no`, `mdns oc-dns0 no`, `domain oc-dns0 ~oc-sandbox.internal`, and **last** `dns oc-dns0 127.0.0.1:15353`.
+       7. Verify `resolvectl status oc-dns0`, then send `READY=1` to `$NOTIFY_SOCKET`.
+       8. Serve bounded UDP/TCP worker pools while the main `select.poll` loop monitors `mgr_pidfd`, `SIGTERM`/`SIGINT`, and `0.5s` upstream socket existence/ownership checks (non-blocking — never stalled by worker queries).
+       9. On `SIGTERM`, `mgr_pidfd` exit, or upstream `oc-dns.sock` loss: run `cleanup` (JSON-verified `/usr/bin/ip link del dev oc-dns0` + absence check) and exit; `ExecStopPost` runs `cleanup --release-fdstore` unconditionally.
+     - **`cleanup --release-fdstore` (`ExecStopPost`, fail-closed port reservation!):**
+       1. If `oc-dns0` exists: require exact `verify_managed_link_json()` before running `/usr/bin/ip link del dev oc-dns0` (refusing to delete any unrecognized interface!).
+       2. Independently run `/usr/bin/ip -j -d link show dev oc-dns0` and require it to confirm `oc-dns0` is **ABSENT**!
+       3. **IF AND ONLY IF `oc-dns0` is verified absent:** send `FDSTOREREMOVE=1\nFDNAME=oc-dns-udp\n` and `FDSTOREREMOVE=1\nFDNAME=oc-dns-tcp\n` to `$NOTIFY_SOCKET` and exit `0`!
+       4. **On ANY deletion failure, unrecognized interface refusal, post-delete verification failure, OR `TimeoutStopSec` timeout (`SIGKILL`):** `FDSTOREREMOVE=1` is **NEVER SENT** — `FileDescriptorStorePreserve=yes` keeps BOTH `127.0.0.1:15353` sockets pinned inside PID 1 fail-closed indefinitely (`EADDRINUSE`) until `oc-dns0` is verified removed!
+- **Exact behavior across every stop, failure, timeout, restart, and rebind scenario:**
+  - **Boot before login:** NOT in `multi-user.target`; `oc-dns0` does not exist until user `<UID>` logs in (`WantedBy=user@<UID>.service`).
+  - **Normal stop / user-manager loss (`user@<UID>.service` stop or crash) / `oc-dns.socket` stop:** `oc-dns0` is deleted and verified absent **WHILE PID 1 STILL HOLDS `127.0.0.1:15353` IN THE FDSTORE** -> ONLY THEN does `ExecStopPost` send `FDSTOREREMOVE=1` to release `127.0.0.1:15353`.
+  - **Cleanup failure or stop timeout (`TimeoutStopSec` -> `SIGKILL`):** `FDSTOREREMOVE=1` is never sent -> PID 1 keeps `127.0.0.1:15353` reserved fail-closed indefinitely while `oc-dns0` still exists!
+  - **User-manager restart while route is active:** Stop phase removes `oc-dns0` -> releases fdstore. Start phase binds `127.0.0.1:15353` & stores in fdstore FIRST -> verifies upstream `oc-dns.sock` (`O_PATH` + `SO_PEERCRED` + `SO_PASSCRED` `SCM_CREDENTIALS`) SECOND -> creates `oc-dns0` THIRD. If any foreign process grabbed `127.0.0.1:15353` during the restart gap, bind fails and `oc-dns0` is NEVER created!
+  - **Manual stop and later restart of user `oc-dns.socket`:** When the user stops `oc-dns.socket`, `oc-sandbox-dns-route.service` deletes `oc-dns0`, verifies absence, releases the fdstore, and exits (`Restart=no`). When the user later restarts `oc-dns.socket` and runs `oc-sandbox`, `oc-sandbox` detects `oc-sandbox-dns-route.service` is inactive and cleanly prompts/runs `systemctl start oc-sandbox-dns-route.service`.
+  - **`systemd-resolved.service` restart:** `PartOf=systemd-resolved.service` propagates restart cleanly without pulling the route in at boot before login.
 
-#### 3. Two-Phase Write-Ahead Privileged Transaction (Preserving Prior + Intended Ownership) & Receipt-Verified Teardown
+#### 3. Two-Phase Write-Ahead Privileged Transaction (Persisted Prior Bytes + Retained Hashes) & Receipt-Verified Teardown
 
-Matches PRD F's two-phase write-ahead ownership receipt contract (`tools/nss_trust.py`) and preserves **BOTH** prior installed identities AND intended identities (plus per-artifact existence flags) so interrupted fresh installs, cancelled `pkexec` upgrades, and mid-stage upgrade crashes all recover deterministically without stranding retry or `-d -a` or touching foreign files:
+Matches PRD F's two-phase write-ahead ownership receipt contract (`tools/nss_trust.py`) and persists **verified prior artifact bytes** (`$STATE/dns/pending-backup/`) alongside `previous_artifacts`, `intended_artifacts`, and `retained_hashes` so interrupted fresh installs, cancelled `pkexec` upgrades, mid-stage upgrade crashes, AND failed retries after a crash all recover deterministically without stranding retry or `-d -a` or touching foreign files:
 
 - **Receipt path:** `$STATE/dns/route-installed.json` (`version: 2`, `0600`, inside trusted private `0700` `$STATE/dns/`, atomic temp + `fsync` + `os.replace` + `dir_fd` `fsync`, parsed with `unique_json_object`, corrupt receipt refused intact).
+- **Verified prior-byte backup directory:** `$STATE/dns/pending-backup/` (`0700`, files `0600`, written atomically before the first mutation of an update and deleted ONLY after an update either commits `"installed"` or cleanly rolls back to `"installed"`).
 - **Receipt schemas:**
   - **Settled (`"state": "installed"`):**
     ```json
@@ -419,7 +430,6 @@ Matches PRD F's two-phase write-ahead ownership receipt contract (`tools/nss_tru
       "artifacts": {
         "nm_conf": { "path": "/etc/NetworkManager/conf.d/50-oc-sandbox-dns.conf", "sha256": "...", "existed": true },
         "helper":  { "path": "/usr/local/bin/oc-sandbox-dns-route", "sha256": "...", "existed": true },
-        "socket":  { "path": "/etc/systemd/system/oc-sandbox-dns-route.socket", "sha256": "...", "existed": true },
         "unit":    { "path": "/etc/systemd/system/oc-sandbox-dns-route.service", "sha256": "...", "existed": true }
       }
     }
@@ -439,47 +449,52 @@ Matches PRD F's two-phase write-ahead ownership receipt contract (`tools/nss_tru
       "previous_artifacts": null | {
         "nm_conf": { "path": "...", "sha256": "...", "existed": true },
         "helper":  { "path": "...", "sha256": "...", "existed": true },
-        "socket":  { "path": "...", "sha256": "...", "existed": true },
         "unit":    { "path": "...", "sha256": "...", "existed": true }
       },
       "intended_artifacts": {
         "nm_conf": { "path": "...", "sha256": "...", "existed_before": true },
         "helper":  { "path": "...", "sha256": "...", "existed_before": true },
-        "socket":  { "path": "...", "sha256": "...", "existed_before": true },
         "unit":    { "path": "...", "sha256": "...", "existed_before": true }
+      },
+      "retained_hashes": {
+        "nm_conf": ["..."],
+        "helper":  ["..."],
+        "unit":    ["..."]
       }
     }
     ```
+    *(`retained_hashes` accumulates any owned SHA-256 digests from prior interrupted `"pending"` attempts across cross-version retries such as `A -> B (crash) -> C (cancel/crash)` until the transaction commits or cleanly rolls back.)*
 - **Staged privileged install / update sequence:**
-  1. Verify pre-routing user responder (`oc-dns.socket` + `oc-dns.sock` self-check + activated `oc-dns.service` `MainPID`).
-  2. Compute exact deterministic file bytes and SHA-256 digests for `nm_conf`, `helper`, `socket`, and `unit`.
-  3. **Pre-mutation validation & prior-state capture:**
-     - **No existing receipt (`operation = "install"`):** `previous_artifacts = null`; require ALL target paths absent (`existed_before = false` for every artifact) and `oc-dns0` absent (refuse any pre-existing file, symlink, or link!).
-     - **Existing `"installed"` receipt (`operation = "update"`):** `previous_artifacts = existing["artifacts"]`; for every artifact path, check `lstat` (refuse symlinks/non-regular files), verify any existing file matches `previous_artifacts[k].sha256`, and record exact `existed_before` booleans (refusing any tampered or unrecognized file!).
-     - **Existing `"pending"` receipt (resuming after interrupted install or update):** preserve its original `operation` and original `previous_artifacts` (never discarding `previous_artifacts`!); for every artifact path that exists on disk, require regular non-symlink file matching **EITHER** `previous_artifacts[k].sha256` **OR** prior `intended_artifacts[k].sha256` (refusing any tampered/unrecognized file!).
-  4. **Write-ahead pending commit (BEFORE the first privileged system mutation):** Atomically persist `$STATE/dns/route-installed.json` with `"state": "pending"`, `"operation"`, `"previous_artifacts"`, and `"intended_artifacts"` (temp + `fsync` + `os.replace` + `dir_fd` `fsync`).
-  5. **Execute staged privileged transaction (`pkexec` / `sudo`, running a single self-contained privileged Python `-I` script so in-transaction rollback requires no second auth prompt):**
-     - Before overwriting any existing artifact `k`, re-verify its `lstat` + SHA-256 against `previous_artifacts[k]` (or prior `intended_artifacts[k]` on retry) and snapshot its verified prior bytes in memory so rollback can restore exact prior bytes on update failure!
-     - **Stage 1:** Write `nm_conf` atomically (`O_NOFOLLOW`, `0644`, if NM conf.d exists) + `systemctl reload NetworkManager` (if active).
-     - **Stage 2:** Write `helper` (`0755`), `socket` (`0644`), and `unit` (`0644`) atomically (`O_NOFOLLOW`) + `systemctl daemon-reload`.
-     - **Stage 3:** Enable and start/restart `oc-sandbox-dns-route.service` (`systemctl enable --now` on install; `systemctl enable` + `systemctl restart` on update so route + socket cleanly re-bind).
-     - **Stage 4:** Independently verify `oc-sandbox-dns-route.service` is `active`, `oc-sandbox-dns-route.socket` is `active`, exact JSON `ip -j -d link show dev oc-dns0` (`dummy` + `ifalias == "oc-sandbox-dns"`), and `resolvectl status oc-dns0` (`Default Route: no`, `DNS Domain: ~oc-sandbox.internal`, `DNS Servers: 127.0.0.1:15353`).
-  6. **Failure & verified rollback / recovery at ANY stage (cancelled `pkexec`, Stages 1–4, or abrupt mid-transaction kill):**
-     - **Fresh install (`previous_artifacts == null`):** Rollback stops `oc-sandbox-dns-route.service` FIRST -> verifies `oc-dns0` absent -> stops/disables `oc-sandbox-dns-route.socket` SECOND -> removes only `intended_artifacts`-SHA-256-matched files -> `daemon-reload` + NM reload. Host post-check: if ALL recorded paths and `oc-dns0` are verified absent, delete the `"pending"` receipt and surface the error; if ANY artifact or `oc-dns0` remains, **RETAIN** the `"pending"` receipt so retry or `-d -a` recovers deterministically.
+  1. Verify pre-routing user responder (`oc-dns.socket` + fd-pinned `O_PATH` `oc-dns.sock` self-check + `SO_PASSCRED` `SCM_CREDENTIALS` verified `oc-dns.service` responder).
+  2. Compute exact deterministic file bytes and SHA-256 digests for `nm_conf`, `helper`, and `unit`.
+  3. **Pre-mutation validation & durable prior-byte snapshot:**
+     - **No existing receipt (`operation = "install"`):** `previous_artifacts = null`, `retained_hashes = {}`; require ALL target paths absent (`existed_before = false`) and `oc-dns0` absent (refuse any pre-existing file, symlink, or link!).
+     - **Existing `"installed"` receipt (`operation = "update"`):** `previous_artifacts = existing["artifacts"]`; for every artifact path, check `lstat` (refuse symlinks/non-regular files), verify every existing file matches `previous_artifacts[k]["sha256"]`, record exact `existed_before` booleans, and **durably snapshot each existing artifact's verified bytes into `$STATE/dns/pending-backup/<k>` (`0600`, atomic temp + `fsync` + `os.replace` + dir `fsync`, re-verifying SHA-256 == `previous_artifacts[k]["sha256"]`)** BEFORE writing the `"pending"` receipt!
+     - **Existing `"pending"` receipt (resuming after interrupted install/update or cross-version `A -> B -> C`):** preserve original `operation`, original `previous_artifacts`, AND existing `$STATE/dns/pending-backup/` untouched; add prior `intended_artifacts[k]["sha256"]` into `retained_hashes[k]`; verify every currently existing artifact on disk is a regular non-symlink file whose SHA-256 is in the owned set `{previous_artifacts[k], prior intended_artifacts[k], retained_hashes[k]}` (refusing any externally tampered file!).
+  4. **Write-ahead pending commit (BEFORE the first privileged system mutation):** Atomically persist `$STATE/dns/route-installed.json` with `"state": "pending"`, `"operation"`, `"previous_artifacts"`, `"intended_artifacts"`, and `"retained_hashes"`.
+  5. **Execute staged privileged transaction (`pkexec` / `sudo`, running a single self-contained privileged Python `-I` script so in-transaction rollback needs no second auth prompt):**
+     - Pass the target bytes AND (for updates) the verified `$STATE/dns/pending-backup/<k>` bytes (re-checked inside the privileged script against `previous_artifacts[k]["sha256"]` before trusting!).
+     - **Stage 1:** Check `nm_conf` target (`O_NOFOLLOW`, absent or SHA-256 in owned set), write atomically (`0644`, if NM conf.d exists), reload NetworkManager (`systemctl reload NetworkManager` if active).
+     - **Stage 2:** Check `helper` (`0755`) and `unit` (`0644`) targets (`O_NOFOLLOW`, absent or SHA-256 in owned set), write both atomically, run `systemctl daemon-reload`.
+     - **Stage 3:** On fresh install: `systemctl enable --now oc-sandbox-dns-route.service`. On update: explicitly stop old service (`systemctl stop oc-sandbox-dns-route.service`), verify `oc-dns0` is absent (and if `bind_addr`/`bind_port` changed, verify `NFileDescriptorStore == 0` via `systemctl clean --what=fdstore` ONLY after `oc-dns0` is verified absent), then `systemctl enable --now oc-sandbox-dns-route.service`.
+     - **Stage 4:** Independently verify `oc-sandbox-dns-route.service` is `active`, `NFileDescriptorStore == 2`, exact JSON `ip -j -d link show dev oc-dns0` (`dummy` + `ifalias == "oc-sandbox-dns"`), and `resolvectl status oc-dns0` (`Default Route: no`, `DNS Domain: ~oc-sandbox.internal`, `DNS Servers: 127.0.0.1:15353`).
+  6. **Failure & verified rollback / recovery at ANY stage (cancelled `pkexec`, Stages 1–4, mid-transaction crash, OR failed retry after a crash):**
+     - **Fresh install (`previous_artifacts == null`):** Rollback stops `oc-sandbox-dns-route.service` -> verifies `oc-dns0` absent -> verifies `NFileDescriptorStore == 0` (releasing fdstore ONLY after `oc-dns0` is verified absent) -> removes only owned-SHA-256-matched files -> `daemon-reload` + NM reload. Host post-check: if ALL recorded paths and `oc-dns0` are absent (and `NFileDescriptorStore == 0`), remove `"pending"` receipt and surface error; otherwise **RETAIN** `"pending"` receipt for retry or `-d -a`.
      - **Update from prior installed version (`previous_artifacts != null`):**
-       - On Stage 1–4 failure, in-transaction rollback restores every modified artifact whose `existed_before == true` back to its exact verified `previous_artifacts[k]` bytes, deletes any newly added artifact where `existed_before == false` (verifying `intended_artifacts[k].sha256` first), runs `daemon-reload` + NM reload, and restores the prior service state.
-       - Back on the host side (covering cancelled `pkexec` auth, in-transaction rollback, AND abrupt mid-stage kill):
-         - If EVERY artifact on disk is independently verified to match `previous_artifacts` (`existed == true` -> regular non-symlink with exact `previous_artifacts[k].sha256`; `existed == false` -> absent): atomically **restore** `$STATE/dns/route-installed.json` back to `"state": "installed"` with `previous_artifacts` (NEVER deleting the receipt while the prior version remains installed!) and surface the update error.
-         - Otherwise (partial mixed old+new state after crash or failed rollback): **RETAIN** the `"pending"` receipt with BOTH `previous_artifacts` AND `intended_artifacts` intact so BOTH a subsequent install/update retry AND `-d -a` recognize all owned old/new artifacts while still refusing any externally tampered file!
-  7. **Commit on Stage 4 verification success:** Atomically promote `$STATE/dns/route-installed.json` from `"state": "pending"` to `"state": "installed"` with `artifacts` set from the committed `intended_artifacts` (`existed: true` for installed paths). If `dir_fd` `fsync` fails after `os.replace` has committed `"installed"`, the on-disk state is `"installed"` (valid); if `os.replace` fails before commit, `"pending"` (with both `previous_artifacts` + `intended_artifacts`) remains safely recoverable by retry or `-d -a`.
+       - On Stage 1–4 failure (including a failed retry after an earlier crash!), in-transaction rollback uses the verified persisted prior bytes (`$STATE/dns/pending-backup/<k>`, re-verified against `previous_artifacts[k]["sha256"]`) to restore EVERY artifact with `previous_artifacts[k]["existed"] == true` back to its exact prior bytes, deletes EVERY artifact where `previous_artifacts[k]["existed"] == false` (verifying its SHA-256 is in the owned set before unlinking, including a newly created `nm_conf` when `previous_artifacts["nm_conf"]["path"]` is `null`!), runs `daemon-reload` + NM reload, and restores the prior service state.
+       - Back on the host side (covering cancelled `pkexec`, clean rollback, abrupt mid-stage crash, OR failed retry where backup was unavailable/rollback failed):
+         - Verify EVERY artifact in `previous_artifacts` matches on disk (`existed == true` -> regular non-symlink with exact `previous_artifacts[k]["sha256"]`; `existed == false` -> absent) **AND** EVERY path in `intended_artifacts` whose `existed_before == false` (explicitly including `intended_artifacts["nm_conf"]["path"]` when `previous_artifacts["nm_conf"]["path"]` is `null`!) is verified absent!
+         - If ALL match `previous_artifacts`: atomically **restore** `$STATE/dns/route-installed.json` to `"state": "installed"` with `previous_artifacts`, delete `$STATE/dns/pending-backup/`, and surface the update error.
+         - Otherwise (mixed old+new state after crash or failed/unavailable rollback): **RETAIN** `"state": "pending"` (preserving `previous_artifacts`, `intended_artifacts`, and `retained_hashes`) AND retain `$STATE/dns/pending-backup/` so subsequent **roll-forward retry** OR **`-d -a` teardown** both deterministically recognize all owned old/intermediate/new hashes while refusing any externally tampered file!
+  7. **Commit on Stage 4 verification success:** Atomically promote `$STATE/dns/route-installed.json` from `"state": "pending"` to `"state": "installed"` with `artifacts` from committed `intended_artifacts`, and **only after** `"installed"` is durably committed remove `$STATE/dns/pending-backup/`. If `dir_fd` `fsync` fails after `os.replace` has committed `"installed"`, the on-disk state is `"installed"` (valid); if `os.replace` fails before commit, `"pending"` + `pending-backup` remain safely recoverable by retry or `-d -a`.
 - **Receipt-verified teardown on `-d -a`:**
-  1. Load and strictly validate `$STATE/dns/route-installed.json` (accepting BOTH `"installed"` and `"pending"` receipts; if absent, verify all target paths and `oc-dns0` are absent before skipping; refuse if corrupt).
-  2. For every recorded artifact path (union of `artifacts` or `previous_artifacts` + `intended_artifacts`) that exists on disk: verify `lstat` is a regular file (never a symlink) AND its SHA-256 matches an owned hash in the receipt (`artifacts[k]` for `"installed"`, or `{previous_artifacts[k], intended_artifacts[k]}` for `"pending"`); on mismatch, **refuse** to delete the modified file, retain the receipt, and report incomplete cleanup!
-  3. Run privileged teardown (`pkexec` / `sudo`) in strict route-before-release order:
+  1. Load and strictly validate `$STATE/dns/route-installed.json` (accepting BOTH `"installed"` and `"pending"` receipts; if absent, verify all target paths and `oc-dns0` are absent and `NFileDescriptorStore == 0` before skipping; refuse if corrupt).
+  2. For every recorded artifact path (union of `artifacts` or `previous_artifacts` + `intended_artifacts`) that exists on disk: verify `lstat` is a regular file (never a symlink) AND its SHA-256 matches an owned hash in the receipt (`artifacts[k]` for `"installed"`, or `{previous_artifacts[k], intended_artifacts[k], retained_hashes[k]}` for `"pending"`); on mismatch, **refuse** to delete the modified file, retain the receipt + backup, and report incomplete cleanup!
+  3. Run privileged teardown (`pkexec` / `sudo`) in strict fail-closed route-before-release order:
      - Stop `oc-sandbox-dns-route.service` FIRST (with exact JSON `oc-dns0` check) and **independently verify `oc-dns0` is absent**!
-     - ONLY AFTER `oc-dns0` is verified absent: disable & stop `oc-sandbox-dns-route.socket` (releasing `127.0.0.1:15353`), remove the verified system files, run `systemctl daemon-reload`, and reload NetworkManager if active.
-  4. Independently verify `oc-sandbox-dns-route.service`, `oc-sandbox-dns-route.socket`, `/usr/local/bin/oc-sandbox-dns-route`, `50-oc-sandbox-dns.conf`, and `oc-dns0` are ALL absent BEFORE removing `$STATE/dns/route-installed.json` and stopping/removing user `oc-dns.socket`, `oc-dns.service`, and `~/.local/bin/oc-dns`. Retain receipt and fail with incomplete-cleanup diagnostic on any error or mismatch.
-- **SELinux live acceptance verification note:** PR-D3 live acceptance will empirically verify under enforcing SELinux that (a) `systemd_resolved_t` can query `127.0.0.1:15353` (UDP/TCP), and (b) `init_t` executing `/usr/local/bin/oc-sandbox-dns-route` (`bin_t`) can connect to `/run/user/<UID>/oc-sandbox/oc-dns.sock` (`user_tmp_t`), inspect `SO_PEERCRED` peer `/proc/<peer_pid>/{cgroup,exe,cmdline}` and `user@<UID>.service` `MainPID` `/proc/<mgr_pid>/{cgroup,exe}`, and run `/usr/bin/ip` + `/usr/bin/resolvectl` with zero AVC denials (adding a minimal audited CIL policy module only if enforcing SELinux blocks any of these operations).
+     - **ONLY AFTER `oc-dns0` is verified absent:** verify `NFileDescriptorStore == 0` (running `systemctl clean --what=fdstore oc-sandbox-dns-route.service` if any fail-closed fdstore sockets remained, releasing `127.0.0.1:15353`), remove the verified system files, run `systemctl daemon-reload`, and reload NetworkManager if active.
+  4. Independently verify `oc-sandbox-dns-route.service`, `/usr/local/bin/oc-sandbox-dns-route`, `50-oc-sandbox-dns.conf`, and `oc-dns0` are ALL absent AND `NFileDescriptorStore == 0` BEFORE removing `$STATE/dns/route-installed.json`, `$STATE/dns/pending-backup/`, and stopping/removing user `oc-dns.socket`, `oc-dns.service`, and `~/.local/bin/oc-dns`. Retain receipt on any error or mismatch.
+- **SELinux live acceptance verification note:** PR-D3 live acceptance will empirically verify under enforcing SELinux that (a) `systemd_resolved_t` can query `127.0.0.1:15353` (UDP/TCP), and (b) `init_t` executing `/usr/local/bin/oc-sandbox-dns-route` (`bin_t`) can open `/run/user/<UID>/oc-sandbox/oc-dns.sock` (`user_tmp_t`) with `O_PATH` + `connect("/proc/self/fd/...")`, inspect `SO_PASSCRED` `SCM_CREDENTIALS` peer `/proc/<sender_pid>/{cgroup,exe,cmdline}` and `user@<UID>.service` `MainPID` `/proc/<mgr_pid>/{cgroup,exe}`, use `FDSTORE=1`/`FDSTOREREMOVE=1`, and run `/usr/bin/ip` + `/usr/bin/resolvectl` with zero AVC denials (adding a minimal audited CIL policy module only if enforcing SELinux blocks any of these operations).
 
 #### 4. Strict RFC 1035 / EDNS0 / Framing & Fail-Closed Inventory (`tools/oc_dns.py`)
 
@@ -488,12 +503,15 @@ DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_BIND_PORT = 15353
 MAX_DNS_PACKET = 512
 PODMAN_BIN = "/usr/bin/podman"
-PODMAN_TIMEOUT = 5.0
+PODMAN_TIMEOUT = 3.0            # aligned with relay UPSTREAM_TIMEOUT = 3.5s
+UPSTREAM_TIMEOUT = 3.5
 PODMAN_STDOUT_LIMIT = 1_048_576
 CACHE_TTL = 1.0
 MIN_REFRESH_INTERVAL = 0.2
+MAX_UDP_WORKERS = 16
 MAX_TCP_WORKERS = 16
 TCP_CLIENT_TIMEOUT = 2.0
+UNIX_CLIENT_TIMEOUT = 3.5
 MAX_TCP_REQUESTS_PER_CONN = 4
 
 build_header_error(txid: int, req_flags: int, rcode: int) -> bytes:
@@ -530,9 +548,10 @@ parse_query(packet: bytes) -> DnsQuery | IgnorePacket | bytes:
     return build_reply(txid, flags, packet[12:end_q], rcode=5, authoritative=False)  # REFUSED
   return DnsQuery(txid=txid, flags=flags, qname=qname, qtype=qtype, raw_question=packet[12:end_q])
 
-handle_framed_stream(conn):
-  # Used for both AF_UNIX (oc-dns.sock, after SO_PEERCRED check) and standalone TCP test mode
-  conn.settimeout(TCP_CLIENT_TIMEOUT)
+handle_framed_stream(conn, *, emit_drop_sentinel: bool):
+  # emit_drop_sentinel=True on internal AF_UNIX (oc-dns.sock) so IgnorePacket() returns b"\x00\x00" (<1ms drop);
+  # emit_drop_sentinel=False on standalone RFC 1035 TCP test mode.
+  conn.settimeout(UNIX_CLIENT_TIMEOUT if emit_drop_sentinel else TCP_CLIENT_TIMEOUT)
   for _ in range(MAX_TCP_REQUESTS_PER_CONN):
     hdr = recv_exact(conn, 2)                     # EOF -> close cleanly
     frame_len = struct.unpack("!H", hdr)[0]
@@ -542,6 +561,8 @@ handle_framed_stream(conn):
     reply = handle_packet(payload)
     if reply:
       conn.sendall(struct.pack("!H", len(reply)) + reply)
+    elif emit_drop_sentinel:
+      conn.sendall(b"\x00\x00")                   # explicit silent-drop sentinel for relay
 
 resolve_query(query: DnsQuery, inventory: PodInventory) -> bytes:
   # Always clears RA, TC, AD, CD; copies RD only.
@@ -570,7 +591,7 @@ resolve_query(query: DnsQuery, inventory: PodInventory) -> bytes:
 ```
 
 **Fail-Closed Live Pod Inventory (`PodInventory`):**
-- Queries Podman via fixed argv `["/usr/bin/podman", "pod", "ls", "--filter", "label=oc.sandbox=1", "--format", "json"]` with scrubbed env, `stdin=DEVNULL`, `timeout=5.0`, bounded stdout (`<= 1 MiB`), and duplicate-key JSON rejection.
+- Queries Podman via fixed argv `["/usr/bin/podman", "pod", "ls", "--filter", "label=oc.sandbox=1", "--format", "json"]` with scrubbed env, `stdin=DEVNULL`, `timeout=3.0`, bounded stdout (`<= 1 MiB`), and duplicate-key JSON rejection.
 - Inspects Running pods only (`Status.lower() == "running"` and `Labels["oc.sandbox"] == "1"`):
   - Requires canonical pod/instance match (`validate_pod_and_instance(pod_name, inst)` — `oc` <-> `default`, `oc-<inst>` <-> `<inst>`). Any Running `oc.sandbox=1` pod with an invalid or mismatched `oc.instance` raises `InventoryError` (`SERVFAIL`).
   - **Legacy running `v1` pods (explicit reconciliation):** If a Running `oc.sandbox=1` pod has valid canonical `(pod_name, oc.instance)`, `oc.podcfg` absent or starting with `v1|`, and **no** `oc.addr` label yet, skip it cleanly (so that legacy `v1` instance returns `NXDOMAIN` until recreated as `v2`, without taking down DNS for other running `v2` instances).
@@ -581,15 +602,15 @@ resolve_query(query: DnsQuery, inventory: PodInventory) -> bytes:
 
 ## Trust Boundaries, Failure & Recovery Paths
 
-- **Host-trusted vs sandbox-hostile:** `$STATE/net/addrs.json`, `$STATE/net/addr.lock`, `$STATE/net/pasta-<pod>.conf`, `$STATE/dns/route-installed.json`, `~/.local/bin/oc-dns`, and systemd units are validated outside lexical and resolved `~/opencode-sandbox` paths (reusing `tools/host_tools.py` `trusted_walk` / `validate_private_dir` and `oc-sandbox`'s `validate_host_paths`). Corrupt state files are refused and preserved byte-for-byte.
+- **Host-trusted vs sandbox-hostile:** `$STATE/net/addrs.json`, `$STATE/net/addr.lock`, `$STATE/net/pasta-<pod>.conf`, `$STATE/dns/route-installed.json`, `$STATE/dns/pending-backup/`, `~/.local/bin/oc-dns`, and systemd units are validated outside lexical and resolved `~/opencode-sandbox` paths (reusing `tools/host_tools.py` `trusted_walk` / `validate_private_dir` and `oc-sandbox`'s `validate_host_paths`). Corrupt state files are refused and preserved byte-for-byte.
 - **No fail-open forwarding (three independent walls):**
   1. `pasta` layer (`CONTAINERS_CONF_OVERRIDE` scoped via `pm_pod`) excludes `{5432, 9222, 8401..8416}` + configurable host-service exclusions (`{1716, 3389, 5355}` by default), disables pod-to-host TCP (`-T none`) and UDP (`-u none -U none`), and sets `--no-map-gw --host-lo-to-ns-lo`.
   2. `nft` layer (`table ip oc_d1`) redirects only `ip daddr 127.0.1.N` non-excluded TCP ports, rejects excluded ports on `127.0.1.N`, and rejects all sibling `127.0.1.0/24` (`!= 127.0.1.N`) traffic. Applied and verified in one `podman unshare` child pinned by `pidfd` + `netns_fd`, bracketed by host-userns `pasta` & `sandbox_key` trust checks.
   3. Sidecars (Chromium DevTools `9222`, Postgres `5432`, provider relays `8401..8416`) bind `127.0.0.1` only.
   - Only `$INFRA_ID` starts before verification; both layers are verified on EVERY start and `-x` attach; any mismatch stops the pod and refuses to continue.
-- **Route strictly removed BEFORE listener release (zero unbound-port window):** `PID 1` holds `127.0.0.1:15353` (`oc-sandbox-dns-route.socket`, `ReusePort=no`, `StopWhenUnneeded=yes`) from BEFORE `oc-dns0` is created until AFTER `oc-sandbox-dns-route.service` (`After=oc-sandbox-dns-route.socket`, `ExecStopPost=cleanup`) has deleted and verified `oc-dns0` is absent. Neither unit is in `multi-user.target`; both bind to `user@<UID>.service`, and the unprivileged user responder listens ONLY on private `0700`/`0600` `/run/user/<UID>/oc-sandbox/oc-dns.sock` verified via `SO_PEERCRED` + cgroup + exact `cmdline`. Every forwarded port on `127.0.1.N` remains local-loopback reachable by local users (single-user workstation trust boundary noted in `prd_d1.md`).
-- **No host DNS breakage or amplification:** Dedicated `oc-dns0` link sets `DefaultRoute=no`, `DNSSEC=no`, `LLMNR=no`, `MulticastDNS=no`, and `Domains=~oc-sandbox.internal` BEFORE `DNS=127.0.0.1:15353`, after reloading NetworkManager for unmanaged-device exclusion. `oc-dns` ignores `QR=1`, returns 12-byte zero-question `FORMERR`/`NOTIMP`, rejects out-of-zone queries (`REFUSED`, `RA=0`), caps packet size at `512` bytes, and bounds workers & requests per connection; `oc-sandbox-dns-route` does zero DNS parsing as root.
-- **Two-phase write-ahead privileged setup preserving prior + intended ownership:** A `"pending"` receipt recording BOTH `previous_artifacts` AND `intended_artifacts` (plus `existed` / `existed_before` flags) is durably persisted before the first system mutation; cancelled auth or rollback restores `"installed"` with `previous_artifacts` on updates (or clears `"pending"` on fresh install), while mid-stage crash / rollback failure retains `"pending"` so both retry and `-d -a` recover deterministically without overwriting or deleting unrecognized/tampered files or interfaces.
+- **Fail-closed port reservation until verified route removal:** `oc-sandbox-dns-route.service` stores BOTH `127.0.0.1:15353` sockets (`ReusePort=no`) into PID 1's persistent fdstore (`FileDescriptorStorePreserve=yes`, `FDPOLL=0`) BEFORE creating `oc-dns0`, and sends `FDSTOREREMOVE=1` **if and only if** `ip -j -d` verifies `oc-dns0` is absent. Cleanup failure, unrecognized `oc-dns0`, stop timeout (`TimeoutStopSec`), or `SIGKILL` leaves `127.0.0.1:15353` reserved fail-closed in PID 1 indefinitely with zero socket-activation loops. Every upstream connection from root uses fd-pinned `O_PATH` `connect()`, `SO_PEERCRED` (`mgr_pid`), and `SO_PASSCRED` `SCM_CREDENTIALS` (`oc-dns.service` pinned via `pidfd_open`). Every forwarded port on `127.0.1.N` remains local-loopback reachable by local users (single-user workstation trust boundary noted in `prd_d1.md`).
+- **No host DNS breakage, amplification, or relay DoS:** Dedicated `oc-dns0` link sets `DefaultRoute=no`, `DNSSEC=no`, `LLMNR=no`, `MulticastDNS=no`, and `Domains=~oc-sandbox.internal` BEFORE `DNS=127.0.0.1:15353`, after reloading NetworkManager for unmanaged-device exclusion. `oc-dns` ignores `QR=1` (returning `\x00\x00` on internal `AF_UNIX` for `<1ms` silent drop), returns 12-byte zero-question `FORMERR`/`NOTIMP`, rejects out-of-zone queries (`REFUSED`, `RA=0`), caps packet size at `512` bytes; `oc-sandbox-dns-route` does zero DNS parsing as root, guards UDP `SERVFAIL` fallback with `(req[2] & 0x80) == 0`, and isolates upstream I/O in bounded UDP/TCP worker pools so lifecycle monitoring never stalls.
+- **Upgrade-safe two-phase write-ahead transaction:** A `"pending"` receipt (`previous_artifacts`, `intended_artifacts`, `retained_hashes`) PLUS durable verified prior-byte snapshots (`$STATE/dns/pending-backup/`) are persisted before the first system mutation; cancelled auth or clean rollback restores exact prior bytes and `"installed"` (verifying null-to-non-null `nm_conf` absence), while crash / failed rollback retains `"pending"` + `retained_hashes` + backup for deterministic roll-forward retry or `-d -a` cleanup without touching unrecognized/tampered files or interfaces.
 - **Documented limits (`prd_d1.md`):** ports `>= 32768` are not auto-forwarded (use `-P`), `[::1]`-only listeners are not auto-forwarded, and `pasta` takes `~0.4–1.0s` to bind a newly opened pod listener.
 
 ---
@@ -607,21 +628,23 @@ resolve_query(query: DnsQuery, inventory: PodInventory) -> bytes:
      - `release_addr` refusing to release while pod still exists, cleaning `addrs.json` + `pasta-<pod>.conf` once pod is gone.
    - `tests/security.sh` (stubbed): verifies `pm_pod` scopes `CONTAINERS_CONF_OVERRIDE` strictly to agent-pod calls (including final `exec` at `oc-sandbox:3271`, never `safe_run`/builds), infra-only start `pm_pod start "$INFRA_ID"` (verifying sidecars `$CHROME`/`$PGC`/`$DINDC` are NOT started before `ensure_netfilter` + `verify_pasta` or when `-p`/`-D` are omitted!), fail-closed `pod stop` on mismatch, `-x` attach verification refusing mismatch, **cold legacy `v1` pod migration without `-P`** (recreated when stopped; refused when agent or relay is running), host invocation via `"${H[@]}"`, `-l` output formatting, and `-d` cleanup.
    - `tests/parallel.sh` (real host via `python3 tests/parallel-isolated.py --run`): two concurrent pods with `127.0.0.1`-bound apps on the same internal port — each answers ONLY on its own `127.0.1.N` address; `9222`, `5432`, `8401`, and `8416` refused on `127.0.1.N` (with positive control) while reachable in-pod on `127.0.0.1`; nothing answers on host LAN IP or `127.0.0.1`; sibling `127.0.1.M` connection inside pod A is rejected (no self-redirect); `pod stop` + `start` re-applies and verifies `nft` + `pasta` while keeping the pod's `127.0.1.N`; deliberate ruleset mismatch is detected and refused (including on `-x` attach); `127.0.0.1`-only Postgres/Chromium listener invariant checked; `-l` shows address and hostname.
-3. **PR-D3 (DNS Responder + Route-Before-Release Split-DNS Acceptance):**
+3. **PR-D3 (DNS Responder + Fail-Closed FDStore Split-DNS Acceptance):**
    - `tests/test_oc_dns.py` (**100.0% statement & branch coverage**):
-     - Strict RFC 1035 parser: malformed/truncated packets, `ancount`/`nscount != 0`, `arcount > 1`, trailing bytes, query compression pointers -> 12-byte zero-question `FORMERR`; `QR=1` silent drop; `OPCODE != 0` -> 12-byte `NOTIMP`; `QCLASS != IN` -> `REFUSED`; strict single-OPT validation (`NAME=0`, `TYPE=41`, exact `RDLENGTH`, zero trailing bytes, no OPT echo).
+     - Strict RFC 1035 parser: malformed/truncated packets, `ancount`/`nscount != 0`, `arcount > 1`, trailing bytes, query compression pointers -> 12-byte zero-question `FORMERR`; `QR=1` silent drop (emitting `\x00\x00` on internal `AF_UNIX` so relay drops in `<1ms`, zero UDP `SERVFAIL` fallback when `(req[2] & 0x80) != 0`, standalone TCP unchanged); `OPCODE != 0` -> 12-byte `NOTIMP`; `QCLASS != IN` -> `REFUSED`; strict single-OPT validation (`NAME=0`, `TYPE=41`, exact `RDLENGTH`, zero trailing bytes, no OPT echo).
      - Exact `valid_instance()` zone matching (`oc-sandbox.internal` -> default; valid `<inst>.oc-sandbox.internal` case-insensitive; `default.oc-sandbox.internal`, reserved names, `relay-1`, >24 chars, multi-label subdomains -> `NXDOMAIN`; out-of-zone -> `REFUSED` with `RA=0`).
      - `A` answer `TTL=1`, `AAAA`/`HTTPS` `NOERROR` NODATA + SOA for running instance, `NXDOMAIN` for stopped/absent instance.
      - Fail-closed `PodInventory`: legacy running `v1` pod without `oc.addr` skipped cleanly (`NXDOMAIN`, does not break `v2` pods); `v2|` pod missing `oc.addr`, mismatched canonical `(pod_name, oc.instance)`, duplicate `oc.instance`, duplicate `oc.addr`, invalid `oc.addr`, or Podman error/timeout -> `SERVFAIL`.
-     - Cache TTL + `MIN_REFRESH_INTERVAL` rate limiting; `SD_LISTEN_FDS` adoption, `os.set_inheritable(fd, False)` (`FD_CLOEXEC`) enforcement on BOTH `oc_dns.py` and `oc-sandbox-dns-route`; `SO_PEERCRED` + exact `cmdline` + cgroup + script-path trust verification; non-loopback bind refusal; UDP/TCP/Unix framing (`12..512`, `MAX_TCP_REQUESTS_PER_CONN`, bounded concurrency).
+     - Cache TTL + `MIN_REFRESH_INTERVAL` rate limiting; `SD_LISTEN_FDS` adoption, `os.set_inheritable(fd, False)` (`FD_CLOEXEC`) enforcement on BOTH `oc_dns.py` and `oc-sandbox-dns-route`; non-loopback bind refusal; bounded `MAX_UDP_WORKERS` + `MAX_TCP_WORKERS` isolation (verifying slow/stalled upstream does not block lifecycle poll).
+     - **Inherited-listener fd-pinned `AF_UNIX` + `SO_PEERCRED` + `SO_PASSCRED` `SCM_CREDENTIALS` regressions:** verifies symlink swap at `oc-dns.sock` is rejected by `O_PATH|O_NOFOLLOW`, `SO_PEERCRED` authenticates the inherited listener PID (`mgr_pid`), and `SO_PASSCRED` `SCM_CREDENTIALS` authenticates the actual responding child PID (`pidfd_open` + cgroup + exe + exact cmdline + `O_NOFOLLOW` script trust) on BOTH startup AND runtime relay, rejecting any mismatched/spoofed responder.
      - Exact JSON `ip -j -d` verifier (rejecting prefix-spoofed alias `oc-sandbox-dns-other` and non-dummy interface whose alias contains `" dummy "` / `"alias oc-sandbox-dns"`).
-     - **Controlled stop-and-rebind ordering & lifetime regressions (`oc-sandbox-dns-route`):**
-       - Verifies `127.0.0.1:15353` remains reserved (`EADDRINUSE` on bind attempt) throughout stop/shutdown UNTIL AFTER `oc-dns0` is verified absent via `ip -j -d`.
-       - Verifies that if a foreign process binds `127.0.0.1:15353` after teardown and before restart/rebind, `oc-sandbox-dns-route.socket` fails to bind and `oc-dns0` is NEVER created.
-       - Verifies immediate `oc-dns0` teardown before port release on user-manager loss (`mgr_pidfd` exit), user-manager restart while route is active, `oc-dns.socket` stop while user manager is running, and upstream `SO_PEERCRED`/cgroup/cmdline mismatch.
-     - **Two-phase write-ahead privileged transaction regressions (BOTH fresh install AND upgrade from an already-installed prior version):**
-       - Fresh install: failure injected at cancelled `pkexec`, Stage 1, Stage 2, Stage 3, Stage 4, and mid-stage crash; tests BOTH rollback-succeeds (pending receipt cleared after verified absence) AND rollback-fails (pending receipt retained, retry and `-d -a` recover, tampered file refused).
-       - **Upgrade from already-installed prior version (`previous_artifacts != null`):** interruption injected at **EVERY stage** (cancelled `pkexec`, Stage 1 NM conf/reload, Stage 2 helper/socket/unit/daemon-reload, Stage 3 enable/restart, Stage 4 verify, and mid-stage crash leaving mixed old+new files on disk); verifies (a) cancelled auth and clean rollback restore exact `previous_artifacts` bytes and restore `"state": "installed"` with `previous_artifacts`, (b) partial/unrolled-back crash retains `"state": "pending"` with BOTH `previous_artifacts` AND `intended_artifacts` + `existed_before` flags, (c) subsequent retry and `-d -a` both recover cleanly from mixed old+new files, and (d) any externally tampered file matching neither prior nor intended hash is refused intact.
-   - `tests/security.sh` (stubbed): private Unix socket activation unit install outside sandbox (without no-op/conflicting `systemd --user` directives), unprivileged pre-routing self-check + activated `oc-dns.service` `MainPID` verification (never touching `/proc/<mgr_pid>/fd`), refusal on unrecognized `oc-dns0` or modified system files, NetworkManager reload ordering, `-d` keeping `oc-dns.socket` active while route exists, manual `oc-dns.socket` stop/restart route reactivation, and `-d -a` receipt-verified teardown (for both `"installed"` and `"pending"` receipts, fresh and upgrade) stopping service -> verifying `oc-dns0` absent -> stopping socket -> removing verified files -> clearing receipt -> stopping user units, retaining receipt on mismatch/failure.
-   - `tests/parallel.sh` (real host): two pods on the same internal port reached by `http://<inst>.oc-sandbox.internal:<port>` from BOTH host and each pod's Chromium; `default.oc-sandbox.internal` returns `NXDOMAIN`; name disappears (`NXDOMAIN`) after `-d` and after `podman pod kill`; controlled stop/rebind ordering, user-manager loss/restart simulation, and SELinux enforcing AVC-free verification.
+     - **Fail-closed FDStore stop, failure, timeout, and rebind regressions (`oc-sandbox-dns-route`):**
+       - Verifies `127.0.0.1:15353` stays reserved (`EADDRINUSE`, `NFileDescriptorStore == 2`) throughout stop UNTIL AFTER `ip -j -d` confirms `oc-dns0` is absent.
+       - **Cleanup failure & stop-timeout regression:** verifies that if `ip link del` fails, `oc-dns0` fails JSON validation, post-delete verification still sees `oc-dns0`, OR stop hits `TimeoutStopSec` (`SIGKILL`), `FDSTOREREMOVE=1` is NOT sent and PID 1 keeps `127.0.0.1:15353` reserved fail-closed indefinitely (`EADDRINUSE`).
+       - Verifies that after clean release, if a foreign process binds `127.0.0.1:15353` before restart/rebind, bind fails and `oc-dns0` is NEVER created.
+       - Verifies immediate `oc-dns0` teardown before fdstore release on user-manager loss (`mgr_pidfd` exit), user-manager restart while route is active, `oc-dns.socket` stop while user manager is running, and upstream responder auth mismatch.
+     - **Two-phase write-ahead privileged transaction regressions (fresh install + upgrade + crash + failed retry):**
+       - Fresh install: failure injected at cancelled `pkexec`, Stages 1–4, and mid-stage crash; tests BOTH rollback-succeeds (pending receipt cleared after verified absence) AND rollback-fails (pending receipt retained, retry and `-d -a` recover, tampered file refused).
+       - **Upgrade from already-installed prior version (`previous_artifacts != null`) including crash + failed retry together:** interruption injected at cancelled `pkexec`, Stages 1–4, mid-stage crash leaving mixed old+new files, **AND a subsequent retry that ALSO fails** (plus cross-version `A -> B (crash) -> C (cancel/crash)` and null-to-non-null `nm_conf` rollback!). Verifies: (a) clean rollback restores exact prior bytes from verified `$STATE/dns/pending-backup/` (checking null-to-non-null `nm_conf` is absent) and restores `"state": "installed"` with `previous_artifacts`; (b) when a post-crash retry fails or backup/rollback fails, `"state": "pending"` + `retained_hashes` + `pending-backup` are retained so subsequent roll-forward retry OR `-d -a` both succeed cleanly; (c) any externally tampered file matching no owned hash is refused intact.
+   - `tests/security.sh` (stubbed): private Unix socket activation unit install outside sandbox (without no-op/conflicting `systemd --user` directives), unprivileged pre-routing `O_PATH` + `SO_PASSCRED` self-check (never touching `/proc/<mgr_pid>/fd`), refusal on unrecognized `oc-dns0` or modified system files, NetworkManager reload ordering, `-d` keeping `oc-dns.socket` active while route exists, manual `oc-dns.socket` stop/restart route reactivation, and `-d -a` receipt-verified teardown (for both `"installed"` and `"pending"` receipts, fresh and upgrade) stopping service -> verifying `oc-dns0` absent -> verifying/cleaning fdstore -> removing verified files -> clearing receipt + `pending-backup` -> stopping user units, retaining receipt on mismatch/failure.
+   - `tests/parallel.sh` (real host): two pods on the same internal port reached by `http://<inst>.oc-sandbox.internal:<port>` from BOTH host and each pod's Chromium; `default.oc-sandbox.internal` returns `NXDOMAIN`; name disappears (`NXDOMAIN`) after `-d` and after `podman pod kill`; controlled stop/cleanup-failure/rebind ordering, user-manager loss/restart simulation, and SELinux enforcing AVC-free verification.
 4. **Merge Gates for every implementation PR:** `bash -n`, `shellcheck 0.9.0` (`tools/ci/toolchain.py`), `git diff --check`, 100.0% stmt+branch coverage (`tools/ci/core_coverage.py`), real-Podman `tests/security.sh`, real-host `python3 tests/parallel-isolated.py --run`, hosted CI + CodeQL + SonarCloud `OK` (`0` violations, CogC `<= 15`), and reciprocal Security + General CLEAR from both independent reviewers.
