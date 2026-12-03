@@ -131,15 +131,18 @@ The operator asked for one common egress solution for the opencode agent sandbox
 dashboard tool boxes. It adds destination control that pasta does not offer: the untrusted side
 gets no direct route, and a trusted relay resolves names itself and connects only to addresses its
 policy allows. [prd_l1a](prd_l1a.md#part-1-the-egress-relay) holds the plan: policies `none`,
-`registries-only` and `public-internet`, operator permits (including, by decision, named host
-services), and how `interactive` and `managed` use them. If it is adopted, the `interactive` row
-becomes "relayed internet; no host or intranet destination without an operator permit". The
-interactive-tier guarantee above (no credential exfiltration, no unauthorised mutation) is
-unchanged. Nothing in this section changes until the decisions in prd_l1a are made.
+`registries-only` and `public-internet`, operator permits (including named host services via a
+dedicated per-permit forwarder, decided `2026-12-03`), and how `interactive` and `managed` use
+them. Part 1 egress decisions (`1`, `1a`, `4`, `4b`, `5`, `6`–`13`) were recorded on `2026-12-03`
+(Option E); once Slice 2 migrates `interactive` pods, the `interactive` row becomes "relayed
+internet; no host or intranet destination without an operator permit". The interactive-tier
+guarantee above (no credential exfiltration, no unauthorised mutation) is unchanged. Part 2
+credential-broker decisions in `prd_l1a` remain open.
 
-### Invariant changes proposed by prd_l1a (decision needed)
+### Invariant changes from prd_l1a
 
-- **Invariant 2, NAT64:** the library's non-overridable blocks stay. One narrow exception: the
+- **Invariant 2, NAT64 (adopted `2026-12-03`, applied to Invariant 2 below):** the library's
+  non-overridable blocks stay. One narrow exception: the
   relay may dial the well-known prefix `64:ff9b::/96` on an IPv6-only host where NAT64 is
   detected, if the embedded IPv4 address passes the address rules. An address under a
   **network-specific** prefix is not an exception: it must pass the full IPv6 checks (global, the
@@ -147,7 +150,7 @@ unchanged. Nothing in this section changes until the decisions in prd_l1a are ma
   prefix discovery never lifts those blocks. Also new for the relay: refuse prefixes of host
   addresses and destinations whose kernel-selected route (policy routing included) differs in table, gateway
   or output interface from the route to a fixed public reference address.
-- **New requirement R1:** for every brokered upstream identity, the agent must be unable to set,
+- **New requirement R1 (decision needed — Part 2):** for every brokered upstream identity, the agent must be unable to set,
   change, mint or learn a credential that works outside the broker. See
   [prd_l1a](prd_l1a.md#hard-requirement-r1-the-agent-cannot-set-or-learn-a-usable-upstream-credential).
   Invariant 5 (Postgres) is read with it: a read-only role is not enough if it can change its own
@@ -456,10 +459,11 @@ function handle_broker_postgres_conn(client_sock, job_lease, pg_route):
       sockets instead of `pasta -T`, together with the relay itself.
 - [ ] **Common egress relay and credential broker** — planned in [prd_l1a](prd_l1a.md) (operator
       direction, 2026-12-01): relay policies and permits, the placeholder broker options (a), (b1),
-      (b2), (c), requirement R1, and their decisions. Decisions open; first spike open. The
-      dashboard's networked steps wait on it
-      ([prd_m](prd_m.md#wave-0-prove-and-decide)). Position: after the first spike and Gate 1;
-      before credential adapters.
+      (b2), (c), requirement R1, and their decisions. Part 1 egress decisions recorded
+      (`2026-12-03`, Option E) and Linux Part 1 feasibility spike + Slice 1 Gate 1 merged in `#299`;
+      Part 2 credential-broker decisions remain open. The dashboard's networked steps wait on
+      Slice 1 ([prd_m](prd_m.md#wave-0-prove-and-decide)). Position: Slice 1 egress core next
+      (unblocking Wave 0); Slice 2 agent-pod `TUN` router and Part 2 credential adapters follow.
 
 ## Running the offline spike suite
 

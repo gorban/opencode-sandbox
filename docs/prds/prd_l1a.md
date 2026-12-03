@@ -190,8 +190,10 @@ flowchart LR
    request per upstream connection, its own length computation, no forwarded `Transfer-Encoding`,
    no auth injection). For `registries-only`, an absolute-URI `GET`/`HEAD` can instead be upgraded
    to verified HTTPS by the relay. Redirects are never followed by the relay.
-8. **Ports.** `registries-only`: 443 (and 80 where the fetch form needs it). `public-internet`:
-   80 and 443 by default (decision below). Anything else needs a permit. No UDP, ICMP or inbound.
+8. **Ports.** `registries-only` (Slice 1 L7 relay): TCP 443 (and TCP 80 only where the fetch form
+   requires it; no UDP, ICMP, or unsolicited inbound). `public-internet` (Slice 2 L3/L4 `TUN` +
+   userspace netstack router, Decision 10): TCP 80 & 443, UDP 443 (QUIC/HTTP3), and ICMP echo by
+   default; any other port or protocol needs an operator permit; no unsolicited inbound.
 9. **Limits, logs and lifetime.** Hard limits on request line, headers, connections, idle time
    and bytes. Every decision goes to the trusted log (instance, policy, name, reason class), never
    a payload. Connections register in the instance's lease (`oc_controller`) so revoking a lease
@@ -211,10 +213,10 @@ socket in reach.
 
 | Placement | What an exploited relay reaches | Confinement | How rules 4.3 and 4.3b get the real host's view |
 |---|---|---|---|
-| **Linux: relay container on its own network, with a launcher-opened route socket (recommended)** | everything its uplink can dial, which is **everything the host can reach except host loopback**: the LAN, VPN-routed and other routed intranet space, a cloud metadata address, and the host's resolver on port 53; also the host's **address, route and neighbour tables** through the passed netlink socket, which is a target list for an attacker. No host loopback and no host abstract sockets when given the second-layer options. Rules 3 to 5 still bind every honest dial | read-only root, `--cap-drop=ALL`, `no-new-privileges`, no mounts except its socket directory, the socket-family seccomp profile, `-T none -U none`, `--no-map-gw`, `--map-guest-addr none`, no host loopback | the launcher opens a `NETLINK_ROUTE` socket **in the host's namespace** and passes the descriptor to the relay over its socket directory (`SCM_RIGHTS`). A netlink socket keeps the namespace it was created in, so the relay can dump addresses, run `RTM_GETROUTE` (with `RTA_UID` set to the dialling uid) and receive change events for the real host. The passed socket is effectively read-only: changing routes needs `CAP_NET_ADMIN` in the host's user namespace, which neither a rootless launcher nor the relay has. No feed, no host-loopback reach. Spike to confirm, including SELinux |
+| **Linux: relay container on its own network, with a launcher-opened route socket (`4-A`, original default; blocked by stock SELinux Enforcing -> falls back to `4-D` below)** | everything its uplink can dial, which is **everything the host can reach except host loopback**: the LAN, VPN-routed and other routed intranet space, a cloud metadata address, and the host's resolver on port 53; also the host's **address, route and neighbour tables** through the passed netlink socket, which is a target list for an attacker. No host loopback and no host abstract sockets when given the second-layer options. Rules 3 to 5 still bind every honest dial | read-only root, `--cap-drop=ALL`, `no-new-privileges`, no mounts except its socket directory, the socket-family seccomp profile, `-T none -U none`, `--no-map-gw`, `--map-guest-addr none`, no host loopback | the launcher opens a `NETLINK_ROUTE` socket **in the host's namespace** and passes the descriptor to the relay over its socket directory (`SCM_RIGHTS`). Spike `#299` proved stock SELinux Enforcing (`container_t`) denies `RTM_GETADDR`/`RTM_GETROUTE` on the passed host socket with `EACCES`, activating the `4-D` fallback below on Linux |
 | Linux: relay container with `--network host` | **every host loopback service** (a host database that trusts loopback, dev servers, a browser debugging port, any TCP container API), **every instance's published and forwarded ports**, and the host's abstract Unix sockets, plus the host's network identity | as above, and `AF_NETLINK` allowed | reads the real host directly |
 | Linux: confined host process, one per instance | as `--network host`, and anything the unit's confinement leaves | a user unit or `bubblewrap`: no home (`ProtectHome`), own mount namespace and `PrivateTmp`, `ProtectSystem=strict`, Podman and agent sockets inaccessible, empty capability set, `NoNewPrivileges`, `RestrictAddressFamilies` (`AF_UNIX AF_INET AF_INET6 AF_NETLINK`), a syscall filter | reads it directly |
-| Linux: relay container on its own network with a launcher-fed set | as the first row | as the first row | the launcher feeds addresses, prefixes and routes over a trusted channel; stale or missing means refuse; per-destination route decisions need a query channel too |
+| **Linux: relay container on its own network with a launcher-fed control channel (`4-D`, active Linux placement via Decision 4 fallback)** | as the first row (and without exposing a raw host netlink socket to the relay) | as the first row | the host-side `HostViewBackend` connects into the relay's `0600` control UDS (verified by `O_DIRECTORY\|O_NOFOLLOW`, `O_PATH\|O_NOFOLLOW`, `S_ISSOCK`, owner UID, and `SO_PEERCRED` PID matching the relay container) and serves live snapshots, per-destination route lookups, and immediate revocation; stale or missing means fail-closed refuse (proven in `#299`) |
 | macOS Podman machine: relay container inside the VM | as the first row, inside the VM | as the first row | the first row's descriptor gives the VM's view; the Mac-side process supplies the Mac's addresses and prefixes, and answers the per-destination route query. The relay takes the union and refuses if either side is missing |
 
 If the `--network host` or host-process placement is chosen, add two guards: a connect-time check
@@ -233,16 +235,25 @@ a client can ask it to dial.
 | Policy | Who uses it | Destinations | Notes |
 |---|---|---|---|
 | `none` | `managed` opencode sandboxes by default | nothing | Only the brokered channels of prd_l1 exist. |
-| `registries-only` | dashboard boxes; `managed` sandboxes by operator grant | exact names on a per-step list | Verified TLS before forwarding. Shares its list and code with the Tier 1 registry mirror in [prd_l](prd_l.md#2-tier-zero-poisoning-application-package-caching). |
-| `public-internet` | `interactive` opencode sandboxes | any name or literal whose every answer passes rule 4, ports 80 and 443 by default | The agent can search and fetch. |
-| operator permit (adds to any policy except `none`) | the operator, per instance | one of the two forms below | A grant in the [prd_i3](prd_i3.md#credential-access) sense: bound to instance, destination, scope and expiry, revocable, shown in the trusted UI. |
+| `registries-only` | dashboard boxes; `managed` sandboxes by explicit operator grant | exact names on a per-step list | Verified TLS before forwarding (TCP 443; TCP 80 only where the fetch form requires it). Shares its list and code with the Tier 1 registry mirror in [prd_l](prd_l.md#2-tier-zero-poisoning-application-package-caching). |
+| `public-internet` | `interactive` opencode sandboxes (Slice 2); `managed` sandboxes **only** by explicit operator-approved override grant in Slice 2+ (after Slice 2 Gate 1 review; Slice 1 enforces `none` and `registries-only` only) | any name or literal whose every answer passes rule 4; default ports TCP 80 & 443, UDP 443 (QUIC/HTTP3), and ICMP echo (others by permit) | The agent can search and fetch. Any `managed` override follows the override grant contract below; `raw-container-mount` stays permanently forbidden. |
+| operator permit (adds to any policy except `none`) | the operator, per instance | one of the two forms below | A grant in the [prd_i3](prd_i3.md#credential-access) sense: bound to instance, destination, scope and expiry, revocable in `<1s`, shown in the trusted UI. |
+
+**`managed` `public-internet` override grant contract (Slice 2+):**
+
+- **Slice 1 ceiling and Gate 1 precondition:** Slice 1 (`oc_egress/`) enforces `none` and `registries-only` only for `managed` sandboxes and rejects any `managed` `public-internet` configuration. Enabling a `managed` `public-internet` override is deferred to Slice 2+ and requires its own Slice 2 Gate 1 security review before implementation.
+- **Approval:** Requires an explicit, per-instance Tier-A operator approval (never inherited from config defaults, never auto-approved, and never reused across runs). The approval prompt must prominently warn that enabling `public-internet` on a `managed` sandbox allows the agent to exfiltrate broker-read data out of band. `raw-container-mount` remains permanently forbidden even under an active override.
+- **Scope:** Bound to the exact sandbox instance/job incarnation (instance ID, lease/job ID, container/netns identity) and the `public-internet` port/protocol policy (Rule 4 live host-route checks remain non-overridable: host loopback, host interface addresses, on-link prefixes, and non-default routes stay refused).
+- **Expiry:** Mandatory bounded TTL chosen at approval time; expires automatically with zero grace period and cannot self-renew without a fresh operator approval.
+- **Revocation (`<1s`):** Every active TCP/UDP flow opened under the override registers in the instance's `oc_controller` lease and the relay/router `ActiveStreamRegistry`; operator revocation, lease revocation, or override TTL expiry closes all active flows and refuses new ones in `<1s` (Rule 9).
 
 Permit forms:
 
 - **Intranet target:** a name, the address range its answers must fall in, ports and expiry. It
   may cover private and on-link space, since that is where intranet servers are. It never covers
   the non-overridable blocks or an address of the host itself.
-- **Host service** (a dev server or database on the workstation; decision below): the trusted
+- **Host service** (a dev server or database on the workstation; decided `2026-12-03`: dedicated
+  per-permit forwarder, out of Slice 1 scope): the trusted
   side runs a **dedicated forward for that one permit** to one loopback port on the host. The
   sandbox sees a logical name on its own socket. The relay never dials a host address, so rule 4.3
   stays absolute. A service reached this way sees a connection from the host's loopback, so a
@@ -265,14 +276,20 @@ a permit into a path to somewhere else.
 
 ### The sandbox side
 
-- **No resolver and no route.** Name lookups by tools that do not use the proxy fail at once.
-  That is intended. A tool-by-tool matrix of the agent image (curl, git over HTTPS, npm, pip, uv,
-  cargo, go, node, python, Java, `gh`, apt, Chromium) is part of the first spike.
-- **Chromium** takes the same proxy through the managed policy file `oc-sandbox` already writes.
+- **Slice 1 (`registries-only` / dashboard boxes): no resolver and no route.** The sandbox runs with
+  `--network=none` plus the loopback shim to the relay UDS. Name lookups by tools that do not use
+  the proxy fail at once, which is intended. Tool-by-tool matrix verification for registry/package
+  clients (curl, git over HTTPS, npm, pip, uv, cargo, go, node, python, Java, `gh`, apt, Chromium)
+  is tracked under Remaining Part 1 spikes below.
+- **Slice 2 (`interactive` agent pods): transparent L3/L4 routing without `NET_ADMIN` in the
+  sandbox.** Under Decision 1 (Option E), `interactive` pods attach to a confined host-side `TUN`
+  + userspace netstack router (`--network=ns:`), so proxy-unaware tools, UDP/QUIC (port 443), and
+  ICMP echo work without adding proxy env plumbing or `NET_ADMIN` inside the untrusted sandbox.
+- **Chromium** takes the proxy through the managed policy file `oc-sandbox` already writes when
+  running under `registries-only`, or routes transparently through the Slice 2 `TUN` netstack in
+  `interactive` pods.
 - **Non-HTTP tools** (git over SSH, a database client on a public host) go through `CONNECT` with
-  a port permit, or a SOCKS5 front on the shim added later.
-- **A transparent mode** (a userspace TCP redirect, so proxy-unaware tools work) puts more code,
-  and `NET_ADMIN` at setup, on the untrusted side. It is an option, not the first slice.
+  a port permit in Slice 1, or directly via a port permit through the Slice 2 `TUN` router.
 
 ### docker-in-docker
 
@@ -294,19 +311,19 @@ Docker-compatible API, not a Docker daemon. Its model with no uplink needs stati
 Options for nested networking (decision and spike below): make `host` the nested default and
 require Compose `network_mode: host`; or give nested containers `none` networks plus the shim; or
 run an internal nested network with the shim and logical-name entries injected per container. The
-spike includes Compose with a bridge network, and `tests/parallel.sh` gets the same case.
+Slice 2 spike covers Compose with a bridge network, and `tests/parallel.sh` gets the same case.
 
 ### Pod-network features that must keep working
 
 The agent pod's network today supplies inbound publishing (`-P`), the per-instance forwarding of
 [prd_d1](prd_d1.md), host Postgres access ([prd_a](prd_a.md)), Chromium's access to pod apps, and
-the host LLM broker's port ([prd_i4a](prd_i4a.md)). A pod with no interface must keep all of them.
+the host LLM broker's port ([prd_i4a](prd_i4a.md)). Under Option E Slice 2 (`TUN` + userspace
+netstack replacing `pasta`), the pod keeps all of them.
 
-- **Inbound with no uplink.** Candidates, measured in the first spike: `pasta` in splice-only mode
-  (no tap device, inbound forwards only; Podman's own pasta defaults may not combine with it); a
-  host-side forwarder that enters the pod's namespace (prd_d1 proves that entering the namespace
-  and applying rules works, not an inbound forwarder, so this is new code); or a trusted container
-  that joins the pod's namespace and a listener on the host side for it.
+- **Inbound publishing (`-P`) and forwarding (Slice 2 spike).** Under Option E Slice 2, the
+  host-side `TUN` + userspace netstack router handles `-P` inbound splicing and per-instance
+  forwarding without `pasta` (candidates retained for comparison if needed: a host-side forwarder
+  entering the pod's namespace, or a trusted container joining the pod's namespace).
 - **The LLM broker and credential channels** move onto per-instance Unix sockets, as prd_l1
   already does for `managed`.
 
@@ -314,7 +331,7 @@ the host LLM broker's port ([prd_i4a](prd_i4a.md)). A pod with no interface must
 
 | Case | How the design behaves | To prove |
 |---|---|---|
-| Linux, rootless Podman | Relay in its own container with a route socket passed from the host namespace, or another placement (decision 4). Adapters on the workstation. | Canary and preflight. SELinux allows the shim to reach the relay's socket across containers (same level set explicitly if not). |
+| Linux, rootless Podman | Relay in its own container using Placement `4-D` (decided `2026-12-03` after `#299` proved stock SELinux Enforcing blocks `4-A` with `EACCES`). Adapters on the workstation. | Canary and preflight. Per-instance MCS SELinux UDS isolation (`#299` proven for Slice 1; Slice 2 `TUN` + netstack pending). |
 | macOS Podman machine | Relay and trusted forwarder in the VM. **Adapters stay on the workstation** (prd_l1 zero-secrets-on-macOS-worker). Rule 4.3 and 4.3b use the union of the VM's and the Mac's view. | Canary listeners on the VM **and** the Mac. Sockets across the machine boundary. `AF_VSOCK` denied. The Mac-side feed. |
 | IPv4-only, dual-stack | Sandbox unaffected. Relay classifies every answer and dials only passing ones. | Mixed-answer and split-horizon tests. |
 | IPv6-only (DNS64/NAT64) | Sandbox unaffected. Rule 4.4 applies. | An IPv6-only run, with and without NAT64, and with a network-specific prefix. |
@@ -408,10 +425,12 @@ nested containers are covered only in host mode, until each other mode is proven
 change. The managed worker and the orchestrator already run with `--network none` and are not
 affected.
 
-The relay takes weeks (Part 1 estimate). An **interim pod filter** (decision 1a) can close most of
-the gap sooner, with the agent's current tools unchanged.
+> **Status (`2026-12-03`):** Decision `1a` selected **`I-C`** (no throwaway interim `pasta`
+> `nftables` filter; proceed directly to Option E Slice 1 and Slice 2, shipping the permanent
+> socket-family seccomp profile with Option E). The `I-A` design and earlier `A`/`D` comparison
+> table below are retained for historical design context only and will not be implemented.
 
-**I-A, the interim filter, at the planning level** (Gate 1 walks through the details):
+**I-A, the interim filter, at the planning level** *(not selected — retained for design context only)*:
 
 - **Order of start.** The launcher starts the pod's infra container alone, so the namespace exists,
   then applies an nftables table inside it, entering it the way [prd_d1](prd_d1.md) already
@@ -503,13 +522,18 @@ the gap sooner, with the agent's current tools unchanged.
   ([prd_d1](prd_d1.md) row 23). Every member start goes through the order above, so nothing
   started by the launcher or the session broker runs without it. A member restarted by hand outside
   them runs unfiltered until the next start or attach verifies and re-applies.
-- The same table is reused if decision 1 picks option D, and becomes moot under option A.
+- The same table would have been reused if decision 1 had picked option D, and is moot under
+  Option E (and Option A).
 
 Containers outside the instance pods that the launcher runs with a network are not agent code and
 are tracked separately: the OpenCode updater's staging container and the short Chromium
 profile-lock cleanup container. Each should get `--network=none` or its own narrow egress.
 
-**What the agent needs, under each choice:**
+**Historical comparison — what the agent needs under the original draft choices (`I-A`, `A`, `D`):**
+*(Superseded on `2026-12-03` by **Option E**, where Slice 1 serves `registries-only` boxes over
+`--network=none` + L7 relay and Slice 2 serves `interactive` pods transparently over a confined
+host-side `TUN` + userspace netstack with TCP 80/443, UDP 443/QUIC, ICMP echo, `-P`, and Compose
+support.)*
 
 | Need | Today | Interim filter (1a, I-A) | Relay, no-interface pod (1, A) | Relay, pasta kept, loopback-only filter (1, D) |
 |---|---|---|---|---|
@@ -566,7 +590,8 @@ profile-lock cleanup container. Each should get `--network=none` or its own narr
 
 ### Estimate for Part 1
 
-Rough working days for one person who knows the code, **including the first spike** and before
+Original baseline planning estimate (prior to the `2026-12-03` Option E + `I-C` decisions and `#299`
+Linux feasibility spike) for one person who knows the code, including the first spike and before
 review rounds: first spike 2 to 3 (relay, inbound, nested networking, builds, seccomp, tool
 matrix); relay, shim, confinement and shared library 5 to 8; route-table checks (rule 4.3b) and
 change tracking 2 to 3; canary harness 3 to 5; dashboard box migration 2 to 3. That is **14 to 22
@@ -835,8 +860,28 @@ stays the core.
 
 ## Decisions and open items
 
-Ask the operator **one at a time**, in this order. Each decision gives options with pros, cons
-and a rough time, including cons of the recommended one.
+### Part 1 operator decision record (`2026-12-03`)
+
+Recorded directly from the operator on `2026-12-03` after the three-way architecture evaluation and
+verified against the Linux feasibility spike (`#299`). Part 2 credential-broker decisions (`2`, `3`,
+`14`–`19`) and the top-level **Human review** gate remain explicitly open.
+
+| Decision | Recorded choice (`2026-12-03`) |
+|---|---|
+| `1` (Agent-pod egress architecture) | **Option E** — shared live host-route policy engine; Slice 1 `--network=none` + L7 relay for `registries-only`/`managed`, Slice 2 confined host-side `TUN` + userspace netstack for `interactive` pods |
+| `1a` (Interim pod filter) | **`I-C`** — no throwaway interim `pasta` `nftables` filter; proceed directly to Option E (permanent socket-family seccomp ships with Option E) |
+| `4` (Relay placement) | **`4-A` with automatic fallback to `4-D`** (`#299` proved stock SELinux Enforcing blocks `4-A` with `EACCES`, activating `4-D` on Linux; macOS planned as native confined host process) |
+| `4b` (Multi-uplink route comparison) | **Strict comparison first** (`dst_len`, table, gateway, `oif`); multi-uplink equivalence only if a future spike proves it safe |
+| `5` (Host-service permits) | **Allowed via dedicated per-permit forwarder** (relay itself never dials host loopback; out of Slice 1 scope) |
+| `6`, `7`, `8` (`-P`, dind/Compose, transparent mode) | **Subsumed by Option E Slice 2** (`TUN` + userspace netstack router, gated on Slice 2 spike + Gate 1 review) |
+| `9` (`managed` egress policy) | **`none` by default; `registries-only` by explicit grant; `public-internet` only by explicit operator-approved override grant in Slice 2+** (Slice 1 enforces `none`/`registries-only` only; `raw-container-mount` permanently forbidden) |
+| `10` (`public-internet` default ports) | **TCP 80 & 443 + UDP 443 (QUIC/HTTP3) + ICMP echo** by default; other ports by operator permit |
+| `11` (Permit management UX) | **Operator config first + agent-initiated permit requests approved in trusted UI** (Wave 1 Approval Inbox) |
+| `12` (Dashboard boxes) | **Per-step `registries-only` allowlist** |
+| `13` (Relay vs registry mirror) | **One combined component with an opt-in caching mode** (`cache_mode == "disabled"` strictly stateless/read-only in Slice 1) |
+
+Ask the operator **one at a time**, in this order, for the remaining open items below. Each decision
+gives options with pros, cons and a rough time, including cons of the recommended one.
 
 - [x] **1. Agent-pod egress architecture — Decided `2026-12-03`: Option E (Shared Live Host-Route
       Policy Engine with two thin front-ends, staged).**
@@ -1073,16 +1118,22 @@ and a rough time, including cons of the recommended one.
 
 ## Ordering and cross-links
 
-0. Independent of the relay: the agent-pod canary, then decision 1a and, if chosen, the interim
-   pod filter and the socket-family seccomp ([prd_i](prd_i.md)). They do not wait for the spike.
-1. The first spike, then the relay Gate 1, then the relay. Everything networked in the dashboard
-   waits for it: the dependency resolve in [Wave 0](prd_m.md#wave-0-prove-and-decide) steps 2 and
-   4, refresh-install and image builds ([prd_m](prd_m.md), mirrored in [prd_n](prd_n.md)).
-2. The opencode sandbox network moves onto the relay after the inbound and nested-networking
-   spikes ([prd_i](prd_i.md)).
+0. Independent of the relay: the agent-pod canary ([prd_i](prd_i.md)) remains open; Decision `1a`
+   selected `I-C` (`2026-12-03`), skipping any throwaway interim `pasta` `nftables` filter and
+   shipping the permanent socket-family seccomp profile directly with Option E.
+1. Linux Part 1 feasibility spike and Slice 1 Gate 1 walkthrough landed in `#299`; next is
+   implementing Slice 1 (`oc_egress/` shared policy engine + confined `registries-only` L7 relay +
+   socket-family seccomp), which unblocks everything networked in the dashboard: dependency resolve
+   in [Wave 0](prd_m.md#wave-0-prove-and-decide) steps 2 and 4, refresh-install and image builds
+   ([prd_m](prd_m.md), mirrored in [prd_n](prd_n.md)).
+2. The opencode `interactive` sandbox network (and any `managed` `public-internet` override grant)
+   moves onto Option E Slice 2 (`TUN` + userspace netstack) after its inbound (`-P`),
+   nested-networking/Compose, and macOS spikes plus a separate Slice 2 Gate 1 review
+   ([prd_i](prd_i.md)).
 3. Names and certificates for the adapters follow [prd_d](prd_d.md) (instance names, `--add-host`)
    and [prd_e](prd_e.md) (CA, leaves, E1 profile).
-4. Credential adapters follow the relay and the broker decision, in the staged order above.
+4. Credential adapters follow Part 2 broker decisions (`2`, `3`, `14`–`19`), in the staged order
+   above.
 5. Each of [prd_l1](prd_l1.md), [prd_l](prd_l.md), [prd_i](prd_i.md), [prd_i3](prd_i3.md),
    [prd_d](prd_d.md), [prd_e](prd_e.md), [prd_m](prd_m.md) and [prd_n](prd_n.md) carries a checkbox
    or bullet pointing here, with its own position in this order.
