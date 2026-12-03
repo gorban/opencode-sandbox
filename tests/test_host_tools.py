@@ -400,6 +400,17 @@ class HostToolsTests(unittest.TestCase):
         # Missing ambient HOME is allowed (base_env without HOME key).
         built_no_home = ht.build_mise_env(mise_root, self.tools_dir, {"PATH": self.base_env["PATH"]}, sb)
         self.assertNotIn("HOME", built_no_home)
+        # Caller-supplied additional sb_roots[1:] are preserved in build_mise_env.
+        extra_sb = self.root / "extra-sandbox"
+        extra_sb.mkdir(mode=0o700)
+        with self.assertRaises(ht.UnsafePathError):
+            ht.build_mise_env(
+                mise_root,
+                self.tools_dir,
+                self.base_env,
+                (*sb, extra_sb.resolve()),
+                extra_env={"XDG_DATA_HOME": str(extra_sb / "sub")},
+            )
 
     def test_verify_effective_config_and_pinned_tool_path(self) -> None:
         sb = ht.sandbox_roots(self.sandbox, self.base_env)

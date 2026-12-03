@@ -174,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         doc_a, doc_b = load_lock(path_a), load_lock(path_b)
         code, lines = compare_locks(doc_a, doc_b, strict=strict)
-    except (OSError, ValueError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"cannot parse: {exc}", file=sys.stderr)
         return 2
     for line in lines:

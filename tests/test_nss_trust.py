@@ -173,10 +173,15 @@ class NssTrustTests(unittest.TestCase):
         with self.assertRaises(ht.UnsafePathError):
             with nt.open_pinned_ca_pem(big_pem, sb):
                 pass
-        fake_small = mock.Mock(st_mode=stat.S_IFREG | 0o600, st_size=10)
+        fake_small = mock.Mock(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid(), st_size=10)
         with mock.patch("os.fstat", return_value=fake_small):
             with self.assertRaises(ht.UnsafePathError):
                 with nt.open_pinned_ca_pem(big_pem, sb):
+                    pass
+        fake_foreign_pem = mock.Mock(st_mode=stat.S_IFREG | 0o600, st_uid=os.geteuid() + 1, st_size=10)
+        with mock.patch("os.fstat", return_value=fake_foreign_pem):
+            with self.assertRaises(ht.UnsafePathError):
+                with nt.open_pinned_ca_pem(self.ca_pem, sb):
                     pass
         bad_utf8 = self.root / "badutf8.pem"
         bad_utf8.write_bytes(b"\xff\xfe")
@@ -334,6 +339,7 @@ class NssTrustTests(unittest.TestCase):
             json.dumps({"version": 1, "entries": ["bad"]}).encode(),
             json.dumps({"version": 1, "entries": [{**valid_entry, "db": 123}]}).encode(),
             json.dumps({"version": 1, "entries": [{**valid_entry, "db": "relative"}]}).encode(),
+            json.dumps({"version": 1, "entries": [{**valid_entry, "db": "//etc/pki/nssdb"}]}).encode(),
             json.dumps({"version": 1, "entries": [{**valid_entry, "db": str(self.sandbox / "db")}]}).encode(),
             json.dumps({"version": 1, "entries": [{**valid_entry, "nickname": "bad\nnick"}]}).encode(),
             json.dumps({"version": 1, "entries": [{**valid_entry, "fingerprint": "xyz"}]}).encode(),

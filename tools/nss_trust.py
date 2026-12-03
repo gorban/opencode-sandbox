@@ -191,7 +191,7 @@ def open_pinned_ca_pem(ca_pem: Path, sb_roots: Sequence[Path]) -> Iterator[Pinne
     fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > ht.MAX_FILE_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid()) or info.st_size > ht.MAX_FILE_BYTES:
             raise ht.UnsafePathError(f"invalid CA PEM regular file: {leaf}")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             data = stream.read(ht.MAX_FILE_BYTES + 1)
@@ -462,7 +462,7 @@ def _validate_record_entry(entry: Any, sb_roots: Sequence[Path]) -> dict[str, st
     state = entry[_KEY_STATE]
     if not all(isinstance(v, str) for v in (db, nick, fp, state)):
         raise HostStateError("non-string field in trust-record.json")
-    if not db.startswith("/") or ht.has_control_chars(db) or ".." in Path(db).parts:
+    if not db.startswith("/") or db.startswith("//") or ht.has_control_chars(db) or ".." in Path(db).parts:
         raise HostStateError(f"unsafe db path in trust-record.json: {db!r}")
     if ht.is_within_any(Path(db), (*sb_roots, _ETC_PKI)):
         raise HostStateError(f"forbidden db path in trust-record.json: {db!r}")

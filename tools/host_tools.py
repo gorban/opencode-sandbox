@@ -62,6 +62,7 @@ _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _MANIFEST_KEYS = frozenset({"min_version", "tool_config", "settings", "tools"})
 _NOBODY_UID = 65534
+_STICKY_TMP = Path("/tmp")  # NOSONAR(S5443) — checks sticky-bit ancestor during O_NOFOLLOW walk
 _MISE_TOML = "mise.toml"
 _INSTALLS_SUBDIR = "installs"
 _UTF8 = "utf-8"
@@ -159,7 +160,7 @@ def _check_one_ancestor(anc: Path, euid: int, private_owner: bool) -> bool:
     if not stat.S_ISDIR(info.st_mode):
         raise UnsafePathError(f"ancestor is not a directory: {anc}")
     mode = stat.S_IMODE(info.st_mode)
-    if anc == Path("/tmp") and info.st_uid in (0, _NOBODY_UID) and (mode & stat.S_ISVTX):
+    if anc == _STICKY_TMP and info.st_uid in (0, _NOBODY_UID) and (mode & stat.S_ISVTX):
         return private_owner
     if info.st_uid not in (0, euid):
         raise UnsafePathError(f"untrusted ancestor owner: {anc}")
@@ -651,7 +652,7 @@ def build_mise_env(
         unknown = sorted(set(extra_env) - ALLOWED_EXTRA_ENV)
         if unknown:
             raise ValueError(f"disallowed extra_env keys: {unknown}")
-    effective_sb = sandbox_roots(sb_roots[0], base_env, extra_env)
+    effective_sb = tuple(dict.fromkeys((*sb_roots, *sandbox_roots(sb_roots[0], base_env, extra_env))))
     env = {
         k: v
         for k, v in base_env.items()
