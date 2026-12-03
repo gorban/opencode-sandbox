@@ -14,17 +14,22 @@ import os
 from pathlib import Path
 import signal
 import socket
+import stat
+import sys
 import threading
 
-from .control_ipc import (
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oc_egress.control_ipc import (
     get_peer_cred,
     read_control_line,
     read_launch_nonce,
     reject_duplicate_json_keys,
     validate_nonce_hex,
 )
-from .host_view import connect_control_uds_safe
-from .shim import sendall_bounded, splice_streams
+from oc_egress.host_view import connect_control_uds_safe
+from oc_egress.shim import splice_streams
 
 SPLICE_SOCK_NAME = "splice.sock"
 SPLICE_NONCE_FILENAME = "splice.nonce"
@@ -46,6 +51,8 @@ _PORT_MAX = 65535
 _LOOPBACK_V4 = "127.0.0.1"
 _LOOPBACK_V6 = "::1"
 _UTF8 = "utf-8"
+_KEY_NONCE = "nonce"
+_KEY_PORT = "port"
 
 
 def _validate_port(port: object, label: str = "port") -> int:
@@ -100,6 +107,14 @@ class SplicePortPolicy:
             extra_denied_ports=self.extra_denied_ports,
         )
 
+    def is_dynamic_port_allowed(self, port: object) -> bool:
+        """Return True iff port is eligible for PRD D dynamic unprivileged binding."""
+        if not self.allow_dynamic_unprivileged:
+            return False
+        if not isinstance(port, int) or isinstance(port, bool) or port < _UNPRIVILEGED_PORT_MIN or port > _PORT_MAX:
+            return False
+        return port not in self.sensitive_ports
+
     def is_port_allowed(self, port: object) -> bool:
         """Return True iff port is valid, not sensitive, and permitted by static or dynamic rules."""
         if not isinstance(port, int) or isinstance(port, bool) or port < 1 or port > _PORT_MAX:
@@ -108,7 +123,7 @@ class SplicePortPolicy:
             return False
         if port in self.static_ports:
             return True
-        return self.allow_dynamic_unprivileged and port >= _UNPRIVILEGED_PORT_MIN
+        return self.is_dynamic_port_allowed(port)
 
 
 def parse_proc_net_tcp_listening_ports(text: str) -> frozenset[int]:
@@ -155,10 +170,10 @@ def _parse_splice_header(raw_line: bytes) -> tuple[str, int]:
         frame = json.loads(raw_line.decode(_UTF8), object_pairs_hook=reject_duplicate_json_keys)
     except ValueError as exc:
         raise ValueError("invalid_json") from exc
-    if not isinstance(frame, dict) or set(frame.keys()) != {"nonce", "port"}:
+    if not isinstance(frame, dict) or set(frame.keys()) != {_KEY_NONCE, _KEY_PORT}:
         raise ValueError("invalid_header")
-    nonce = frame["nonce"]
-    port = frame["port"]
+    nonce = frame[_KEY_NONCE]
+    port = frame[_KEY_PORT]
     try:
         norm_nonce = validate_nonce_hex(nonce)  # type: ignore[arg-type]
     except ValueError as exc:
@@ -259,21 +274,39 @@ class InPodLoopbackSplicer:
         self._stop = threading.Event()
         self._srv: socket.socket | None = None
         self._thread: threading.Thread | None = None
+        self._owned_sock_id: tuple[int, int] | None = None
         self._active_lock = threading.Lock()
         self._active_socks: set[socket.socket] = set()
+
+    def _unlink_owned_sock(self) -> None:
+        owned_id = self._owned_sock_id
+        self._owned_sock_id = None
+        if owned_id is None:
+            return
+        with suppress(OSError):
+            st = self._sock_path.lstat()
+            if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == owned_id:
+                self._sock_path.unlink()
 
     def start(self) -> Path:
         """Bind 0600 AF_UNIX SOCK_STREAM listener and start accept loop."""
         if self._sock_path.is_symlink():
             raise PermissionError("refusing symlink splice socket path")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
         try:
-            srv.bind(os.fspath(self._sock_path))
+            try:
+                srv.bind(os.fspath(self._sock_path))
+                st = self._sock_path.lstat()
+                self._owned_sock_id = (st.st_dev, st.st_ino)
+            finally:
+                os.umask(old_umask)
             os.chmod(self._sock_path, 0o600)
             srv.listen(self._max_conns)
             srv.settimeout(0.2)
         except BaseException:
             srv.close()
+            self._unlink_owned_sock()
             raise
         self._srv = srv
         self._thread = threading.Thread(
@@ -334,7 +367,7 @@ class InPodLoopbackSplicer:
             buf = bytearray()
             try:
                 port = self._authorize_request(conn, buf)
-            except (OSError, TimeoutError, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 with suppress(OSError):
                     _send_json_line(conn, {"err": str(exc) or "denied", "ok": False})
                 return
@@ -346,9 +379,13 @@ class InPodLoopbackSplicer:
                 return
             self._register(upstream)
             _send_json_line(conn, {"ok": True})
-            if buf and not sendall_bounded(upstream, bytes(buf), self._idle_timeout_s, self._stop):
-                return
-            splice_streams(conn, upstream, self._idle_timeout_s, self._stop)
+            splice_streams(
+                conn,
+                upstream,
+                self._idle_timeout_s,
+                self._stop,
+                initial_a_to_b=bytes(buf),
+            )
         except OSError:
             return
         finally:
@@ -358,7 +395,7 @@ class InPodLoopbackSplicer:
             self._slots.release()
 
     def stop(self) -> None:
-        """Stop accepting and shut down all active spliced streams."""
+        """Stop accepting, shut down active spliced streams, and remove owned socket."""
         self._stop.set()
         if self._srv is not None:
             with suppress(OSError):
@@ -372,6 +409,7 @@ class InPodLoopbackSplicer:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        self._unlink_owned_sock()
 
 
 def _validate_loopback_bind_ip(bind_ip: str) -> str:
@@ -382,6 +420,24 @@ def _validate_loopback_bind_ip(bind_ip: str) -> str:
     if not addr.is_loopback:
         raise ValueError(f"refusing non-loopback host bind IP: {bind_ip!r}")
     return str(addr)
+
+
+@dataclass(frozen=True)
+class ForwarderLimits:
+    """Bounded concurrency, polling, and timeout settings for HostLoopbackForwarder."""
+
+    max_dynamic_ports: int = DEFAULT_MAX_DYNAMIC_PORTS
+    dynamic_poll_interval_s: float = DEFAULT_DYNAMIC_POLL_INTERVAL_S
+    max_conns: int = DEFAULT_SPLICE_MAX_CONNS
+    header_timeout_s: float = DEFAULT_SPLICE_HEADER_TIMEOUT_S
+    idle_timeout_s: float = DEFAULT_SPLICE_IDLE_TIMEOUT_S
+
+    def __post_init__(self) -> None:
+        _validate_positive_count(self.max_dynamic_ports, "max_dynamic_ports")
+        _validate_positive_float(self.dynamic_poll_interval_s, "dynamic_poll_interval_s")
+        _validate_positive_count(self.max_conns, "max_conns")
+        _validate_positive_float(self.header_timeout_s, "header_timeout_s")
+        _validate_positive_float(self.idle_timeout_s, "idle_timeout_s")
 
 
 @dataclass(frozen=True)
@@ -409,16 +465,20 @@ class HostLoopbackForwarder:
         sock_name: str = SPLICE_SOCK_NAME,
         dynamic_bind_ip: str | None = None,
         dynamic_scanner: Callable[[], tuple[int, ...]] | None = None,
-        max_dynamic_ports: int = DEFAULT_MAX_DYNAMIC_PORTS,
-        dynamic_poll_interval_s: float = DEFAULT_DYNAMIC_POLL_INTERVAL_S,
-        max_conns: int = DEFAULT_SPLICE_MAX_CONNS,
-        header_timeout_s: float = DEFAULT_SPLICE_HEADER_TIMEOUT_S,
-        idle_timeout_s: float = DEFAULT_SPLICE_IDLE_TIMEOUT_S,
+        limits: ForwarderLimits | None = None,
         static_bind_ip: str = _LOOPBACK_V4,
     ) -> None:
         self._splice_dir = splice_dir
+        if not sock_name or "/" in sock_name or sock_name in (".", ".."):
+            raise ValueError(f"sock_name must be a single path segment, got {sock_name!r}")
         self._sock_name = sock_name
         self._splicer_pid = _validate_positive_count(splicer_pid, "splicer_pid")
+        if expected_splicer_uid is not None and (
+            not isinstance(expected_splicer_uid, int)
+            or isinstance(expected_splicer_uid, bool)
+            or expected_splicer_uid < 0
+        ):
+            raise ValueError("expected_splicer_uid must be a non-negative integer")
         self._expected_splicer_uid = expected_splicer_uid
         self._nonce = validate_nonce_hex(nonce)
         self._policy = policy
@@ -428,13 +488,16 @@ class HostLoopbackForwarder:
         )
         if (dynamic_bind_ip is None) != (dynamic_scanner is None):
             raise ValueError("dynamic_bind_ip and dynamic_scanner must both be set or both omitted")
+        if dynamic_bind_ip is not None and not self._policy.allow_dynamic_unprivileged:
+            raise ValueError("dynamic forwarding requires SplicePortPolicy(allow_dynamic_unprivileged=True)")
         self._dynamic_bind_ip = None if dynamic_bind_ip is None else _validate_loopback_bind_ip(dynamic_bind_ip)
         self._dynamic_scanner = dynamic_scanner
-        self._max_dynamic_ports = _validate_positive_count(max_dynamic_ports, "max_dynamic_ports")
-        self._dynamic_poll_interval_s = _validate_positive_float(dynamic_poll_interval_s, "dynamic_poll_interval_s")
-        self._max_conns = _validate_positive_count(max_conns, "max_conns")
-        self._header_timeout_s = _validate_positive_float(header_timeout_s, "header_timeout_s")
-        self._idle_timeout_s = _validate_positive_float(idle_timeout_s, "idle_timeout_s")
+        cfg = ForwarderLimits() if limits is None else limits
+        self._max_dynamic_ports = cfg.max_dynamic_ports
+        self._dynamic_poll_interval_s = cfg.dynamic_poll_interval_s
+        self._max_conns = cfg.max_conns
+        self._header_timeout_s = cfg.header_timeout_s
+        self._idle_timeout_s = cfg.idle_timeout_s
         self._slots = threading.BoundedSemaphore(self._max_conns)
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -442,7 +505,13 @@ class HostLoopbackForwarder:
         self._dynamic_listeners: dict[int, _BoundListener] = {}
         self._active_socks: set[socket.socket] = set()
         self._watcher_thread: threading.Thread | None = None
-        self.dynamic_cap_ignored_count = 0
+        self._dynamic_cap_ignored_count = 0
+
+    @property
+    def dynamic_cap_ignored_count(self) -> int:
+        """Cumulative count of eligible dynamic ports ignored due to max_dynamic_ports."""
+        with self._lock:
+            return self._dynamic_cap_ignored_count
 
     def _validate_static_bindings(self, bindings: dict[int, int]) -> dict[int, int]:
         cleaned: dict[int, int] = {}
@@ -514,9 +583,9 @@ class HostLoopbackForwarder:
     def _pop_removed_dynamic(self, desired: set[int]) -> tuple[list[_BoundListener], set[int]]:
         removed: list[_BoundListener] = []
         with self._lock:
-            for port in list(self._dynamic_listeners):
-                if port not in desired:
-                    removed.append(self._dynamic_listeners.pop(port))
+            stale = [port for port in self._dynamic_listeners if port not in desired]
+            for port in stale:
+                removed.append(self._dynamic_listeners.pop(port))
             already_bound = set(self._dynamic_listeners)
         return removed, already_bound
 
@@ -539,11 +608,12 @@ class HostLoopbackForwarder:
         if self._dynamic_bind_ip is None or self._dynamic_scanner is None:
             return ()
         eligible = sorted(
-            port for port in self._dynamic_scanner() if self._policy.is_port_allowed(port)
+            {port for port in self._dynamic_scanner() if self._policy.is_dynamic_port_allowed(port)}
         )
         desired = set(eligible[: self._max_dynamic_ports])
         if len(eligible) > self._max_dynamic_ports:
-            self.dynamic_cap_ignored_count += len(eligible) - self._max_dynamic_ports
+            with self._lock:
+                self._dynamic_cap_ignored_count += len(eligible) - self._max_dynamic_ports
         removed, already_bound = self._pop_removed_dynamic(desired)
         for listener in removed:
             self._close_listener(listener)
@@ -599,13 +669,13 @@ class HostLoopbackForwarder:
             sock_type=socket.SOCK_STREAM,
         )
         try:
-            _send_json_line(uds, {"nonce": self._nonce, "port": pod_port})
+            _send_json_line(uds, {_KEY_NONCE: self._nonce, _KEY_PORT: pod_port})
             buf = bytearray()
             line = read_control_line(uds, buf, timeout_s=self._header_timeout_s)
             if line is None:
                 raise PermissionError("splicer closed before reply")
             reply = json.loads(line.decode(_UTF8), object_pairs_hook=reject_duplicate_json_keys)
-            if reply != {"ok": True}:
+            if not isinstance(reply, dict) or set(reply.keys()) != {"ok"} or reply["ok"] is not True:
                 raise PermissionError("splicer refused port")
             return uds, bytes(buf)
         except BaseException:
@@ -618,10 +688,14 @@ class HostLoopbackForwarder:
         try:
             uds_sock, leftover = self._open_spliced_uds(pod_port)
             self._register(uds_sock)
-            if leftover and not sendall_bounded(client_sock, leftover, self._idle_timeout_s, self._stop):
-                return
-            splice_streams(client_sock, uds_sock, self._idle_timeout_s, self._stop)
-        except (OSError, TimeoutError, ValueError):
+            splice_streams(
+                client_sock,
+                uds_sock,
+                self._idle_timeout_s,
+                self._stop,
+                initial_b_to_a=leftover,
+            )
+        except (OSError, ValueError):
             return
         finally:
             if uds_sock is not None:
@@ -647,11 +721,13 @@ class HostLoopbackForwarder:
                 sock.shutdown(socket.SHUT_RDWR)
 
 
+_DEFAULT_SPLICER_SOCK_PATH = Path("/run/egress-splice") / SPLICE_SOCK_NAME
+_DEFAULT_SPLICER_NONCE_PATH = Path("/run/egress-splice-nonce") / SPLICE_NONCE_FILENAME
+
+
 def parse_splicer_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the trusted in-pod loopback splicer container."""
     parser = argparse.ArgumentParser(prog="oc_egress.loopback_splicer")
-    parser.add_argument("--sock-path", type=Path, required=True)
-    parser.add_argument("--nonce-file", type=Path, required=True)
     parser.add_argument("--expected-peer-uid", type=int, default=None)
     parser.add_argument("--static-port", type=int, action="append", default=[])
     parser.add_argument("--allow-dynamic-unprivileged", action="store_true")
@@ -666,12 +742,14 @@ def parse_splicer_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def run_splicer_cli(
     argv: Sequence[str] | None = None,
     *,
+    sock_path: Path = _DEFAULT_SPLICER_SOCK_PATH,
+    nonce_path: Path = _DEFAULT_SPLICER_NONCE_PATH,
     stop_event: threading.Event | None = None,
     install_signals: bool = True,
 ) -> int:
-    """Run the trusted in-pod loopback splicer until signaled to stop."""
+    """Run the trusted in-pod loopback splicer on fixed container mount paths until signaled."""
     args = parse_splicer_args(argv)
-    nonce = read_launch_nonce(args.nonce_file)
+    nonce = read_launch_nonce(nonce_path)
     policy = SplicePortPolicy(
         static_ports=frozenset(args.static_port),
         allow_dynamic_unprivileged=args.allow_dynamic_unprivileged,
@@ -686,7 +764,7 @@ def run_splicer_cli(
         signal.signal(signal.SIGTERM, _stop_handler)
         signal.signal(signal.SIGINT, _stop_handler)
     splicer = InPodLoopbackSplicer(
-        args.sock_path,
+        sock_path,
         nonce,
         policy,
         expected_peer_uid=args.expected_peer_uid,

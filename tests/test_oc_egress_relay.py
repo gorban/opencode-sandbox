@@ -1745,6 +1745,8 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
                     pipe_cli.close()
 
                 # Host forwarder: static -P + PRD D dynamic 127.0.1.7 binding, cap, and unbinding
+                from oc_egress.loopback_splicer import ForwarderLimits
+
                 live_ports: list[int] = [echo2_port, 9222, 8401, 5432, 60001, 60002]
                 fwd = HostLoopbackForwarder(
                     splice_dir,
@@ -1754,18 +1756,27 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
                     static_bindings={0: echo1_port},
                     dynamic_bind_ip="127.0.1.7",
                     dynamic_scanner=lambda: tuple(live_ports),
-                    max_dynamic_ports=2,
-                    dynamic_poll_interval_s=0.05,
-                    max_conns=4,
-                    header_timeout_s=1.0,
+                    limits=ForwarderLimits(
+                        max_dynamic_ports=2,
+                        dynamic_poll_interval_s=0.05,
+                        max_conns=4,
+                        header_timeout_s=1.0,
+                    ),
                 )
                 fwd.start()
                 try:
-                    # Static -P forwarding round-trip
+                    # Static -P forwarding round-trip AND TCP half-close (HTTP/1.0 SHUT_WR)
                     static_host_port = next(iter(fwd.bound_static_ports.keys()))
                     with socket.create_connection(("127.0.0.1", static_host_port), timeout=2.0) as c1:
                         c1.sendall(b"STATIC-OK")
-                        self.assertEqual(c1.recv(64), b"ECHO:STATIC-OK")
+                        c1.shutdown(socket.SHUT_WR)
+                        chunks: list[bytes] = []
+                        while True:
+                            part = c1.recv(64)
+                            if not part:
+                                break
+                            chunks.append(part)
+                        self.assertEqual(b"".join(chunks), b"ECHO:STATIC-OK")
 
                     # PRD D dynamic binding: sensitive ports skipped, capped at max_dynamic_ports=2
                     self.assertNotIn(9222, fwd.bound_dynamic_ports)
@@ -1820,15 +1831,18 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             echo2_th.join(timeout=2.0)
 
     def test_loopback_splicer_edge_branches_and_cli_entrypoint(self) -> None:
+        import contextlib
+        import io
         import runpy
         import signal
         import sys
         from oc_egress import loopback_splicer as ls
+        from oc_egress import shim as shim_mod
 
         nonce = "56" * 32
         policy = ls.SplicePortPolicy(static_ports=frozenset({3000}), allow_dynamic_unprivileged=True)
 
-        # Float NaN/Inf, dial_host loopback validation, and half-configured dynamic forwarder
+        # Float NaN/Inf, dial_host loopback validation, sock_name/uid validation, and dynamic policy enforcement
         fake_sock_path = Path("/run/oc-egress-test/x.sock")
         fake_dir_path = Path("/run/oc-egress-test")
         with self.assertRaises(ValueError):
@@ -1838,9 +1852,51 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ls.InPodLoopbackSplicer(fake_sock_path, nonce, policy, dial_host="10.0.0.1")
         with self.assertRaises(ValueError):
+            ls.HostLoopbackForwarder(fake_dir_path, os.getpid(), nonce, policy, sock_name="../escape")
+        with self.assertRaises(ValueError):
+            ls.HostLoopbackForwarder(fake_dir_path, os.getpid(), nonce, policy, expected_splicer_uid=-1)
+        with self.assertRaises(ValueError):
             ls.HostLoopbackForwarder(fake_dir_path, os.getpid(), nonce, policy, dynamic_bind_ip="127.0.1.7")
         with self.assertRaises(ValueError):
             ls.HostLoopbackForwarder(fake_dir_path, os.getpid(), nonce, policy, dynamic_scanner=lambda: ())
+
+        # Regression: static-only policy must not allow dynamic forwarding or privileged port 80
+        pol_static_only = ls.SplicePortPolicy(static_ports=frozenset({45123}), allow_dynamic_unprivileged=False)
+        self.assertFalse(pol_static_only.is_dynamic_port_allowed(45123))
+        with self.assertRaises(ValueError):
+            ls.HostLoopbackForwarder(
+                fake_dir_path,
+                os.getpid(),
+                nonce,
+                pol_static_only,
+                dynamic_bind_ip="127.0.1.7",
+                dynamic_scanner=lambda: (45123,),
+            )
+        pol_priv_static = ls.SplicePortPolicy(static_ports=frozenset({80}), allow_dynamic_unprivileged=True)
+        self.assertFalse(pol_priv_static.is_dynamic_port_allowed(80))
+        self.assertFalse(pol_priv_static.is_dynamic_port_allowed(True))
+        self.assertTrue(pol_priv_static.is_dynamic_port_allowed(45124))
+        bound_attempts: list[int] = []
+        fwd_priv = ls.HostLoopbackForwarder(
+            fake_dir_path,
+            os.getpid(),
+            nonce,
+            pol_priv_static,
+            dynamic_bind_ip="127.0.1.9",
+            dynamic_scanner=lambda: (80, 80, 45124, 45124),
+        )
+        try:
+            real_bind_priv = fwd_priv._bind_listener
+
+            def _record_bind(bind_ip: str, host_port: int, pod_port: int) -> ls._BoundListener:
+                bound_attempts.append(host_port)
+                return real_bind_priv(bind_ip, host_port, pod_port)
+
+            with patch.object(fwd_priv, "_bind_listener", side_effect=_record_bind):
+                self.assertEqual(fwd_priv.sync_dynamic_listeners(), (45124,))
+            self.assertEqual(bound_attempts, [45124])
+        finally:
+            fwd_priv.stop()
 
         # _dial_pod_loopback IPv6 fallback + explicit ::1 failure path
         with patch(
@@ -1873,6 +1929,115 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
         self.assertTrue(sem.acquire(blocking=False))
         sem.release()
 
+        # Regression: sendall_bounded BlockingIOError + splice_streams full-duplex 2 MiB + half-close
+        stop_none = threading.Event()
+        fake_nb = MagicMock()
+        fake_nb.gettimeout.return_value = None
+        fake_nb.send.side_effect = [BlockingIOError(), 3]
+        with patch("oc_egress.shim.select.select", return_value=([], [fake_nb], [])):
+            self.assertTrue(shim_mod.sendall_bounded(fake_nb, b"abc", 1.0, stop_none))
+
+        # Direct unit tests for _splice_read/_splice_write BlockingIOError and written<=0
+        ro, wo = [True, True], [True, True]
+        buf_test = bytearray()
+        nb_src = MagicMock()
+        nb_src.recv.side_effect = BlockingIOError()
+        self.assertFalse(shim_mod._splice_read(nb_src, MagicMock(), buf_test, ro, wo, 0))
+        nb_dst = MagicMock()
+        nb_dst.send.side_effect = [BlockingIOError(), 0]
+        buf_w = bytearray(b"xy")
+        self.assertFalse(shim_mod._splice_write(nb_dst, buf_w, ro, wo, 0))
+        self.assertFalse(shim_mod._splice_write(nb_dst, buf_w, ro, wo, 0))
+        self.assertFalse(wo[0])
+
+        # Spurious readiness (BlockingIOError inside splice_streams) does not reset idle timer
+        spurious_stop = threading.Event()
+        sp_a, sp_b = MagicMock(), MagicMock()
+        sp_a.recv.side_effect = BlockingIOError()
+
+        def _spurious_select(*_args: object) -> tuple[list[object], list[object], list[object]]:
+            spurious_stop.set()
+            return ([sp_a], [], [])
+
+        with patch("oc_egress.shim.select.select", side_effect=_spurious_select):
+            shim_mod.splice_streams(sp_a, sp_b, 1.0, spurious_stop)
+
+        # Half-close with pending initial buffer drains before SHUT_WR
+        hc_a, hc_b = socket.socketpair()
+        hc_c, hc_d = socket.socketpair()
+        try:
+            hc_a.shutdown(socket.SHUT_WR)
+            t_hc = threading.Thread(
+                target=shim_mod.splice_streams,
+                args=(hc_b, hc_c, 2.0, threading.Event()),
+                kwargs={"initial_a_to_b": b"PENDING"},
+                daemon=True,
+            )
+            t_hc.start()
+            got_req = bytearray()
+            while True:
+                p = hc_d.recv(64)
+                if not p:
+                    break
+                got_req.extend(p)
+            self.assertEqual(bytes(got_req), b"PENDING")
+            hc_d.sendall(b"HTTP-RESP")
+            hc_d.shutdown(socket.SHUT_WR)
+            got_resp = bytearray()
+            while True:
+                p = hc_a.recv(64)
+                if not p:
+                    break
+                got_resp.extend(p)
+            t_hc.join(timeout=2.0)
+            self.assertEqual(bytes(got_resp), b"HTTP-RESP")
+        finally:
+            for s in (hc_a, hc_b, hc_c, hc_d):
+                s.close()
+
+        # Simultaneous 2 MiB <-> 2 MiB full-duplex transfer completes with zero deadlock
+        payload_a = b"A" * (2 * 1024 * 1024)
+        payload_b = b"B" * (2 * 1024 * 1024)
+        fd_a1, fd_a2 = socket.socketpair()
+        fd_b1, fd_b2 = socket.socketpair()
+        recvd_at_a: list[bytes] = []
+        recvd_at_b: list[bytes] = []
+        try:
+            def _drive_peer(sock: socket.socket, send_data: bytes, out: list[bytes]) -> None:
+                def _sender() -> None:
+                    sock.sendall(send_data)
+                    sock.shutdown(socket.SHUT_WR)
+
+                st_th = threading.Thread(target=_sender, daemon=True)
+                st_th.start()
+                buf = bytearray()
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                st_th.join(timeout=5.0)
+                out.append(bytes(buf))
+
+            t_sp = threading.Thread(
+                target=shim_mod.splice_streams,
+                args=(fd_a2, fd_b1, 5.0, threading.Event()),
+                daemon=True,
+            )
+            t_pa = threading.Thread(target=_drive_peer, args=(fd_a1, payload_a, recvd_at_a), daemon=True)
+            t_pb = threading.Thread(target=_drive_peer, args=(fd_b2, payload_b, recvd_at_b), daemon=True)
+            t_sp.start()
+            t_pa.start()
+            t_pb.start()
+            t_pa.join(timeout=10.0)
+            t_pb.join(timeout=10.0)
+            t_sp.join(timeout=5.0)
+            self.assertEqual(len(recvd_at_a[0]), len(payload_b))
+            self.assertEqual(len(recvd_at_b[0]), len(payload_a))
+        finally:
+            for s in (fd_a1, fd_a2, fd_b1, fd_b2):
+                s.close()
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # Symlink sock_path rejected before bind
@@ -1881,22 +2046,34 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 ls.InPodLoopbackSplicer(sym_sock, nonce, policy).start()
 
-            # InPodLoopbackSplicer leftover sendall_bounded False, splice OSError, active stop, double stop
-            sp = ls.InPodLoopbackSplicer(root / "sp.sock", nonce, policy, max_conns=2)
-            s_a, s_b = socket.socketpair()
-            try:
-                sp._slots.acquire()
-                fake_up = MagicMock()
-                s_b.sendall(f'{{"nonce":"{nonce}","port":3000}}\nEXTRA'.encode())
-                with (
-                    patch("oc_egress.loopback_splicer._dial_pod_loopback", return_value=fake_up),
-                    patch("oc_egress.loopback_splicer.sendall_bounded", return_value=False),
-                ):
-                    sp._handle_conn(s_a)
-                self.assertIn(b'{"ok":true}\n', s_b.recv(1024))
-            finally:
-                s_b.close()
+            # Regression: startup failure after bind unlinks owned socket; stop unlinks owned socket for clean restart; foreign inode preserved
+            fail_sock = root / "fail_after_bind.sock"
+            sp_fail = ls.InPodLoopbackSplicer(fail_sock, nonce, policy)
+            with (
+                patch.object(socket.socket, "listen", side_effect=OSError("listen failed")),
+                self.assertRaises(OSError),
+            ):
+                sp_fail.start()
+            self.assertFalse(fail_sock.exists())
 
+            restart_sock = root / "restart.sock"
+            sp_r1 = ls.InPodLoopbackSplicer(restart_sock, nonce, policy)
+            sp_r1.start()
+            self.assertTrue(restart_sock.exists())
+            sp_r1.stop()
+            self.assertFalse(restart_sock.exists())
+            # Restart on identical path succeeds cleanly
+            sp_r2 = ls.InPodLoopbackSplicer(restart_sock, nonce, policy)
+            sp_r2.start()
+            # Swap in a foreign regular file before stop -> stop MUST NOT unlink foreign inode!
+            restart_sock.unlink()
+            restart_sock.write_text("foreign", encoding="ascii")
+            sp_r2.stop()
+            self.assertTrue(restart_sock.exists())
+            self.assertEqual(restart_sock.read_text(encoding="ascii"), "foreign")
+
+            # InPodLoopbackSplicer splice OSError, active stop, double stop
+            sp = ls.InPodLoopbackSplicer(root / "sp.sock", nonce, policy, max_conns=2)
             s_c, s_d = socket.socketpair()
             try:
                 sp._slots.acquire()
@@ -1924,7 +2101,6 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             try:
                 self.assertEqual(len(fwd_static.bound_static_ports), 1)
                 busy_port = next(iter(fwd_static.bound_static_ports.keys()))
-                # Binding already-used port triggers _bind_listener except + start() rollback
                 fwd_busy = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, static_bindings={busy_port: 3000})
                 with (
                     patch("oc_egress.loopback_splicer.socket.socket.bind", side_effect=OSError("in use")),
@@ -1948,7 +2124,6 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
                 dynamic_scanner=lambda: tuple(dyn_ports),
             )
             try:
-                # 1st sync: 45001 succeeds, 45002 raises OSError (skipped)
                 real_bind = fwd_dyn._bind_listener
 
                 def _selective_bind(bind_ip: str, host_port: int, pod_port: int) -> ls._BoundListener:
@@ -1959,10 +2134,8 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
                 with patch.object(fwd_dyn, "_bind_listener", side_effect=_selective_bind):
                     bound1 = fwd_dyn.sync_dynamic_listeners()
                 self.assertEqual(bound1, (45001,))
-                # 2nd sync with 45001 still desired keeps 45001 bound (hits port in desired branch)
                 dyn_ports[:] = [45001]
                 self.assertEqual(fwd_dyn.sync_dynamic_listeners(), (45001,))
-                # 3rd sync with _stop set aborts newly bound port 45003 and closes it cleanly
                 dyn_ports[:] = [45001, 45003]
                 fwd_dyn._stop.set()
                 fwd_dyn.sync_dynamic_listeners()
@@ -1970,9 +2143,8 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             finally:
                 fwd_dyn.stop()
 
-            # _open_spliced_uds EOF, refused reply, and _handle_client leftover/error branches
-            fwd_cli = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, max_conns=2)
-            # EOF before reply (half-close write side so sendall succeeds and recv gets EOF)
+            # _open_spliced_uds EOF, refused reply, non-bool {"ok": 1} rejection, and _handle_client error branches
+            fwd_cli = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, limits=ls.ForwarderLimits(max_conns=2))
             u1, u2 = socket.socketpair()
             u2.shutdown(socket.SHUT_WR)
             try:
@@ -1984,38 +2156,25 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             finally:
                 u2.close()
 
-            # Refused JSON reply
-            u3, u4 = socket.socketpair()
-            u4.sendall(b'{"ok":false,"err":"port_denied"}\n')
-            with (
-                patch("oc_egress.loopback_splicer.connect_control_uds_safe", return_value=u3),
-                self.assertRaises(PermissionError),
-            ):
-                fwd_cli._open_spliced_uds(3000)
-            u4.close()
+            for bad_reply in (b'{"ok":false,"err":"port_denied"}\n', b'{"ok":1}\n', b'["ok"]\n'):
+                u3, u4 = socket.socketpair()
+                u4.sendall(bad_reply)
+                with (
+                    patch("oc_egress.loopback_splicer.connect_control_uds_safe", return_value=u3),
+                    self.assertRaises(PermissionError),
+                ):
+                    fwd_cli._open_spliced_uds(3000)
+                u4.close()
 
-            # _handle_client with failed _open_spliced_uds (uds_sock is None branch)
             c1, c2 = socket.socketpair()
             fwd_cli._slots.acquire()
             with patch.object(fwd_cli, "_open_spliced_uds", side_effect=PermissionError("denied")):
                 fwd_cli._handle_client(c1, 3000)
             c2.close()
 
-            # _handle_client with leftover bytes + sendall_bounded False
-            c3, c4 = socket.socketpair()
-            u5, u6 = socket.socketpair()
-            fwd_cli._slots.acquire()
-            with (
-                patch.object(fwd_cli, "_open_spliced_uds", return_value=(u5, b"LEFTOVER")),
-                patch("oc_egress.loopback_splicer.sendall_bounded", return_value=False),
-            ):
-                fwd_cli._handle_client(c3, 3000)
-            c4.close()
-            u6.close()
-
             from collections.abc import Callable
 
-            # run_splicer_cli (signal install + stop_event + __main__)
+            # run_splicer_cli (signal install + stop_event + direct script __main__ bootstrap)
             nonce_file = root / "splice.nonce"
             nonce_file.write_text(nonce + "\n", encoding="ascii")
             cli_sock = root / "cli.sock"
@@ -2027,15 +2186,9 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             stop_evt = threading.Event()
             stop_evt.set()
             rc_nosig = ls.run_splicer_cli(
-                [
-                    "--sock-path",
-                    os.fspath(cli_sock),
-                    "--nonce-file",
-                    os.fspath(nonce_file),
-                    "--static-port",
-                    "3000",
-                    "--allow-dynamic-unprivileged",
-                ],
+                ["--static-port", "3000", "--allow-dynamic-unprivileged"],
+                sock_path=cli_sock,
+                nonce_path=nonce_file,
                 stop_event=stop_evt,
                 install_signals=False,
             )
@@ -2053,7 +2206,9 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             t_sig.start()
             with patch("oc_egress.loopback_splicer.signal.signal", side_effect=_capture_sig):
                 rc_sig = ls.run_splicer_cli(
-                    ["--sock-path", os.fspath(cli_sock2), "--nonce-file", os.fspath(nonce_file)],
+                    [],
+                    sock_path=cli_sock2,
+                    nonce_path=nonce_file,
                     stop_event=stopper2,
                     install_signals=True,
                 )
@@ -2061,19 +2216,18 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             self.assertEqual(rc_sig, 0)
             self.assertTrue(stopper2.is_set())
 
-            import contextlib
-            import io
-            import warnings
-
-            with (
-                warnings.catch_warnings(),
-                patch.object(sys, "argv", ["oc_egress.loopback_splicer", "--help"]),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                warnings.simplefilter("ignore", RuntimeWarning)
-                with self.assertRaises(SystemExit) as cm:
-                    runpy.run_module("oc_egress.loopback_splicer", run_name="__main__")
-                self.assertEqual(cm.exception.code, 0)
+            assert ls.__file__ is not None
+            orig_path = list(sys.path)
+            try:
+                with (
+                    patch.object(sys, "argv", [ls.__file__, "--help"]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        runpy.run_path(ls.__file__, run_name="__main__")
+                    self.assertEqual(cm.exception.code, 0)
+            finally:
+                sys.path[:] = orig_path
 
 
 if __name__ == "__main__":

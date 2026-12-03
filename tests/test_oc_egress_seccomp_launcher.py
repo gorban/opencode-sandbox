@@ -643,6 +643,12 @@ class Slice2SeccompAndLauncherTests(unittest.TestCase):
                 build_slice2_splicer_podman_args(
                     Slice2SplicerContainerSpec(name="s", pod_id="p", image="img", launch=state, command=())
                 )
+            # Regression: Podman --pod new:<name> syntax must be rejected so splicer cannot create a pasta pod
+            for bad_pod in ("new:evil", "new:my-pod", "--help", "pod/slash"):
+                with self.assertRaises(ValueError):
+                    build_slice2_splicer_podman_args(
+                        Slice2SplicerContainerSpec(name="s", pod_id=bad_pod, image="img", launch=state, command=("x",))
+                    )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import time
 
 DEFAULT_SHIM_MAX_CONNS = 64
 DEFAULT_SHIM_IDLE_TIMEOUT_S = 60.0
+_SPLICE_BUF_BYTES = 65536
 
 
 def sendall_bounded(
@@ -20,22 +21,77 @@ def sendall_bounded(
     idle_timeout_s: float,
     stop_event: threading.Event,
 ) -> bool:
-    """Write all bytes to dst using select() readiness polling bounded by idle_timeout_s and stop_event."""
+    """Write all bytes to dst non-blockingly using select() bounded by idle_timeout_s and stop_event."""
     view = memoryview(data)
     sent = 0
     deadline = time.monotonic() + idle_timeout_s
-    while sent < len(view) and not stop_event.is_set():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return False
-        _, writable, _ = select.select([], [dst], [], min(0.1, left))
-        if not writable:
-            continue
-        written = dst.send(view[sent:])
-        if written <= 0:
-            return False
-        sent += written
-    return sent == len(view)
+    prev_timeout = dst.gettimeout()
+    dst.setblocking(False)
+    try:
+        while sent < len(view) and not stop_event.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            _, writable, _ = select.select([], [dst], [], min(0.1, left))
+            if not writable:
+                continue
+            try:
+                written = dst.send(view[sent:])
+            except BlockingIOError:
+                continue
+            if written <= 0:
+                return False
+            sent += written
+        return sent == len(view)
+    finally:
+        with suppress(OSError):
+            dst.settimeout(prev_timeout)
+
+
+def _half_close_write(sock: socket.socket) -> None:
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_WR)
+
+
+def _splice_read(
+    src: socket.socket,
+    dst: socket.socket,
+    buf: bytearray,
+    read_open: list[bool],
+    write_open: list[bool],
+    idx: int,
+) -> bool:
+    try:
+        chunk = src.recv(_SPLICE_BUF_BYTES)
+    except BlockingIOError:
+        return False
+    if not chunk:
+        read_open[idx] = False
+        _half_close_write(dst)
+        write_open[idx] = False
+        return True
+    buf.extend(chunk)
+    return True
+
+
+def _splice_write(
+    dst: socket.socket,
+    buf: bytearray,
+    read_open: list[bool],
+    write_open: list[bool],
+    idx: int,
+) -> bool:
+    try:
+        written = dst.send(buf)
+    except BlockingIOError:
+        return False
+    if written <= 0:
+        buf.clear()
+        read_open[idx] = False
+        write_open[idx] = False
+        return False
+    del buf[:written]
+    return True
 
 
 def splice_streams(
@@ -43,21 +99,35 @@ def splice_streams(
     uds_sock: socket.socket,
     idle_timeout_s: float,
     stop_event: threading.Event,
+    *,
+    initial_a_to_b: bytes = b"",
+    initial_b_to_a: bytes = b"",
 ) -> None:
-    """Bidirectionally splice two connected sockets until EOF, idle timeout, or stop_event."""
+    """Full-duplex, half-close-preserving non-blocking splice bounded by idle_timeout_s and stop_event."""
+    client_sock.setblocking(False)
+    uds_sock.setblocking(False)
+    pairs = ((client_sock, uds_sock), (uds_sock, client_sock))
+    bufs = [bytearray(initial_a_to_b), bytearray(initial_b_to_a)]
+    read_open = [True, True]
+    write_open = [True, True]
     last_activity = time.monotonic()
-    sockets = [client_sock, uds_sock]
-    while not stop_event.is_set():
-        if time.monotonic() - last_activity > idle_timeout_s:
+    while not stop_event.is_set() and (write_open[0] or write_open[1]):
+        elapsed = time.monotonic() - last_activity
+        if elapsed > idle_timeout_s:
             return
-        ready, _, _ = select.select(sockets, [], [], 0.1)
-        if not ready:
+        rlist = [pairs[i][0] for i in (0, 1) if read_open[i] and write_open[i] and not bufs[i]]
+        wlist = [pairs[i][1] for i in (0, 1) if write_open[i] and bufs[i]]
+        ready_r, ready_w, _ = select.select(rlist, wlist, [], min(0.1, max(0.0, idle_timeout_s - elapsed)))
+        if not ready_r and not ready_w:
             continue
-        for src in ready:
-            dst = uds_sock if src is client_sock else client_sock
-            data = src.recv(65536)
-            if not data or not sendall_bounded(dst, data, idle_timeout_s, stop_event):
-                return
+        progressed = False
+        for i in (0, 1):
+            src, dst = pairs[i]
+            if src in ready_r:
+                progressed = _splice_read(src, dst, bufs[i], read_open, write_open, i) or progressed
+            if dst in ready_w and bufs[i]:
+                progressed = _splice_write(dst, bufs[i], read_open, write_open, i) or progressed
+        if progressed:
             last_activity = time.monotonic()
 
 

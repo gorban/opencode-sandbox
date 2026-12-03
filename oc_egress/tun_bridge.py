@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import errno
 import fcntl
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -20,15 +21,21 @@ import subprocess
 import sys
 import threading
 
-from .control_ipc import get_peer_cred, read_launch_nonce, reject_duplicate_json_keys, validate_nonce_hex
-from .host_view import MSG_TRUNC_FLAG, connect_control_uds_safe
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oc_egress.control_ipc import get_peer_cred, read_launch_nonce, reject_duplicate_json_keys, validate_nonce_hex
+from oc_egress.host_view import MSG_TRUNC_FLAG, connect_control_uds_safe
 
 DEFAULT_TUN_MTU = 1500
+MIN_TUN_MTU_IPV4 = 68
+MIN_TUN_MTU_IPV6 = 1280
+MAX_TUN_MTU = 65535
 TUN_IFACE_NAME = "tun0"
-TUN_IPV4_CIDR = "100.64.0.2/30"
-TUN_IPV4_GW = "100.64.0.1"
-TUN_IPV6_CIDR = "fd00:c5a::2/126"
-TUN_IPV6_GW = "fd00:c5a::1"
+TUN_IPV4_CIDR = str(ipaddress.IPv4Interface(((100 << 24) | (64 << 16) | 2, 30)))
+TUN_IPV4_GW = str(ipaddress.IPv4Address((100 << 24) | (64 << 16) | 1))
+TUN_IPV6_CIDR = str(ipaddress.IPv6Interface(((0xFD00 << 112) | (0x0C5A << 96) | 2, 126)))
+TUN_IPV6_GW = str(ipaddress.IPv6Address((0xFD00 << 112) | (0x0C5A << 96) | 1))
 TUN_SOCK_NAME = "tun.sock"
 TUN_NONCE_FILENAME = "tun.nonce"
 TUN_PING_GROUP_RANGE = "0 65534"
@@ -48,6 +55,7 @@ TRANSIENT_SEND_ERRNOS: frozenset[int] = frozenset({
 
 _OP_TUN_HELLO = "tun_hello"
 _OP_TUN_HELLO_OK = "tun_hello_ok"
+_KEY_NONCE = "nonce"
 _IP_BIN = "/usr/bin/ip"
 _NSENTER_BIN = "/usr/bin/nsenter"
 _PING_GROUP_SYSCTL = Path("/proc/sys/net/ipv4/ping_group_range")
@@ -70,6 +78,13 @@ def _validate_positive_int(value: int, label: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError(f"{label} must be a positive integer")
     return value
+
+
+def _validate_tun_mtu(mtu: int, *, ipv6: bool = False) -> int:
+    min_mtu = MIN_TUN_MTU_IPV6 if ipv6 else MIN_TUN_MTU_IPV4
+    if not isinstance(mtu, int) or isinstance(mtu, bool) or mtu < min_mtu or mtu > MAX_TUN_MTU:
+        raise ValueError(f"mtu must be an integer in {min_mtu}..{MAX_TUN_MTU}, got {mtu!r}")
+    return mtu
 
 
 def _validate_positive_float(value: float, label: str) -> float:
@@ -101,13 +116,14 @@ def authenticate_tun_client(
     """Complete client-side SOCK_SEQPACKET tun_hello / tun_hello_ok handshake."""
     _validate_positive_float(timeout_s, "timeout_s")
     normalized = validate_nonce_hex(nonce)
-    frame = json.dumps({"nonce": normalized, "op": _OP_TUN_HELLO}, separators=(",", ":"), sort_keys=True).encode(
+    frame = json.dumps({_KEY_NONCE: normalized, "op": _OP_TUN_HELLO}, separators=(",", ":"), sort_keys=True).encode(
         _UTF8
     )
     prev_timeout = sock.gettimeout()
     sock.settimeout(timeout_s)
     try:
-        sock.send(frame)
+        if sock.send(frame) != len(frame):
+            raise OSError("short tun_hello write")
     finally:
         sock.settimeout(prev_timeout)
     raw_reply = _recv_auth_frame(sock, timeout_s)
@@ -135,9 +151,9 @@ def authenticate_tun_server(
         hello = _decode_strict_json_dict(raw_hello, TUN_AUTH_MAX_BYTES)
     except ValueError as exc:
         raise PermissionError(str(exc)) from exc
-    if set(hello.keys()) != {"op", "nonce"} or hello["op"] != _OP_TUN_HELLO:
+    if set(hello.keys()) != {"op", _KEY_NONCE} or hello["op"] != _OP_TUN_HELLO:
         raise PermissionError("invalid tun_hello frame")
-    supplied = hello["nonce"]
+    supplied = hello[_KEY_NONCE]
     try:
         supplied_norm = validate_nonce_hex(supplied)  # type: ignore[arg-type]
     except ValueError as exc:
@@ -148,7 +164,8 @@ def authenticate_tun_server(
     prev_timeout = conn.gettimeout()
     conn.settimeout(timeout_s)
     try:
-        conn.send(reply)
+        if conn.send(reply) != len(reply):
+            raise OSError("short tun_hello_ok write")
     finally:
         conn.settimeout(prev_timeout)
     return peer_pid, peer_uid
@@ -210,11 +227,13 @@ def _forward_tun_to_uds(
         stats.dropped_oversize_tun += 1
         return True
     try:
-        uds_sock.send(pkt)
+        sent = uds_sock.send(pkt)
     except OSError as exc:
         if exc.errno in TRANSIENT_SEND_ERRNOS:
             stats.dropped_backpressure_uds += 1
             return True
+        return False
+    if sent != len(pkt):
         return False
     stats.tun_to_uds_packets += 1
     return True
@@ -239,11 +258,13 @@ def _forward_uds_to_tun(
         stats.dropped_oversize_uds += 1
         return True
     try:
-        write_fn(tun_fd, pkt)
+        written = write_fn(tun_fd, pkt)
     except OSError as exc:
         if exc.errno in TRANSIENT_SEND_ERRNOS:
             stats.dropped_backpressure_tun += 1
             return True
+        return False
+    if written != len(pkt):
         return False
     stats.uds_to_tun_packets += 1
     return True
@@ -281,7 +302,7 @@ def run_tun_seqpacket_pump(
     write_fn: Callable[[int, bytes], int] = os.write,
 ) -> TunPumpStats:
     """Pump raw frames between tun_fd and SOCK_SEQPACKET until stop_event or permanent error."""
-    _validate_positive_int(mtu, "mtu")
+    _validate_tun_mtu(mtu, ipv6=False)
     _validate_positive_float(poll_timeout_s, "poll_timeout_s")
     stats = TunPumpStats()
     while not stop_event.is_set():
@@ -311,10 +332,10 @@ def configure_pod_tun_interface(
     ping_group_path: Path = _PING_GROUP_SYSCTL,
 ) -> int:
     """Open /dev/net/tun inside the pod netns, bring up tun0 + default routes, and set ping_group_range."""
-    _validate_positive_int(mtu, "mtu")
+    _validate_tun_mtu(mtu, ipv6=ipv6)
     tun_fd = open_fn("/dev/net/tun", os.O_RDWR | os.O_CLOEXEC)
     try:
-        ifr = struct.pack("16sH", TUN_IFACE_NAME.encode("ascii"), IFF_TUN | IFF_NO_PI)
+        ifr = struct.pack("16sH22x", TUN_IFACE_NAME.encode("ascii"), IFF_TUN | IFF_NO_PI)
         ioctl_fn(tun_fd, TUNSETIFF, ifr)
         set_blocking_fn(tun_fd, False)
         ip_cmds: list[list[str]] = [
@@ -350,17 +371,21 @@ def build_tun_bridge_nsenter_argv(
     mtu: int = DEFAULT_TUN_MTU,
     podman_cmd: Sequence[str] = ("podman",),
     python_bin: str = sys.executable,
+    script_path: Path | None = None,
 ) -> list[str]:
     """Build hardened podman unshare nsenter argv to launch the host-side TUN byte pump."""
     _validate_positive_int(infra_pid, "infra_pid")
     _validate_positive_int(router_pid, "router_pid")
-    _validate_positive_int(mtu, "mtu")
+    _validate_tun_mtu(mtu, ipv6=ipv6)
     if not isinstance(expected_uid, int) or isinstance(expected_uid, bool) or expected_uid < 0:
         raise ValueError("expected_uid must be a non-negative integer")
     if not tun_dir.is_absolute() or not nonce_path.is_absolute():
         raise ValueError("tun_dir and nonce_path must be absolute paths")
     if not python_bin or not os.path.isabs(python_bin):
         raise ValueError("python_bin must be an absolute path")
+    entry_script = Path(__file__).resolve() if script_path is None else script_path
+    if not entry_script.is_absolute() or os.fspath(entry_script).startswith("-"):
+        raise ValueError("script_path must be an absolute path")
     args = [
         *podman_cmd,
         "unshare",
@@ -371,8 +396,7 @@ def build_tun_bridge_nsenter_argv(
         "--",
         python_bin,
         "-IB",
-        "-m",
-        "oc_egress.tun_bridge",
+        os.fspath(entry_script),
         "--router-pid",
         str(router_pid),
         "--expected-uid",
@@ -401,9 +425,28 @@ def parse_tun_bridge_args(argv: Sequence[str] | None = None) -> argparse.Namespa
     return parser.parse_args(argv)
 
 
+def _resolve_under_root(candidate: Path, allowed_root: Path) -> Path:
+    if not candidate.is_absolute() or ".." in candidate.parts or candidate.is_symlink():
+        raise PermissionError("invalid runtime path")
+    root_real = os.path.realpath(os.fspath(allowed_root))
+    parent_real = os.path.realpath(os.fspath(candidate.parent))
+    resolved = os.path.normpath(os.path.join(parent_real, candidate.name))
+    if not resolved.startswith(root_real + os.sep):
+        raise PermissionError("path escapes allowed runtime root")
+    return Path(resolved)
+
+
+def _default_runtime_root() -> Path:
+    raw = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not raw or not os.path.isabs(raw):
+        raise PermissionError("XDG_RUNTIME_DIR must be an absolute path")
+    return Path(raw)
+
+
 def run_tun_bridge_cli(
     argv: Sequence[str] | None = None,
     *,
+    allowed_root: Path | None = None,
     connect_fn: Callable[..., socket.socket] = connect_and_authenticate_tun,
     configure_fn: Callable[..., int] = configure_pod_tun_interface,
     pump_fn: Callable[..., TunPumpStats] = run_tun_seqpacket_pump,
@@ -412,7 +455,12 @@ def run_tun_bridge_cli(
 ) -> int:
     """Authenticate to router tun.sock first, configure pod tun0, and pump until exit."""
     args = parse_tun_bridge_args(argv)
-    nonce = read_launch_nonce(args.nonce_file)
+    ipv6_enabled = not args.no_ipv6
+    _validate_tun_mtu(args.mtu, ipv6=ipv6_enabled)
+    root = _default_runtime_root() if allowed_root is None else allowed_root
+    safe_tun_dir = _resolve_under_root(args.tun_dir, root)
+    safe_nonce_file = _resolve_under_root(args.nonce_file, root)
+    nonce = read_launch_nonce(safe_nonce_file)
     stop_event = threading.Event()
     if install_signals:
         def _stop_handler(_signum: int, _frame: object) -> None:
@@ -420,11 +468,11 @@ def run_tun_bridge_cli(
 
         signal.signal(signal.SIGTERM, _stop_handler)
         signal.signal(signal.SIGINT, _stop_handler)
-    uds_sock = connect_fn(args.tun_dir, args.router_pid, args.expected_uid, nonce)
+    uds_sock = connect_fn(safe_tun_dir, args.router_pid, args.expected_uid, nonce)
     tun_fd: int | None = None
     try:
         uds_sock.setblocking(False)
-        tun_fd = configure_fn(mtu=args.mtu, ipv6=not args.no_ipv6)
+        tun_fd = configure_fn(mtu=args.mtu, ipv6=ipv6_enabled)
         pump_fn(tun_fd, uds_sock, stop_event, mtu=args.mtu)
     finally:
         if tun_fd is not None:

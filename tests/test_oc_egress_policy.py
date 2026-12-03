@@ -548,12 +548,17 @@ class SharedRule4ConformanceCorpusTests(unittest.TestCase):
                     )
                     for p in case["permits"]
                 )
+                operator_deny = tuple(
+                    ipaddress.ip_network(c, strict=False) for c in case.get("operator_deny_cidrs", ())
+                )
                 policy = EgressPolicy(
                     mode="registries-only",
                     allowlist=StepAllowlist(
                         "conformance", frozenset({case["hostname"]}), frozenset({case["port"]})
                     ),
                     intranet_permits=permits,
+                    operator_deny_cidrs=operator_deny,
+                    max_snapshot_age_s=case.get("max_snapshot_age_s", 120.0),
                 )
                 verdict = classify_ip(
                     case["ip"],

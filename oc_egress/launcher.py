@@ -107,9 +107,9 @@ def write_launch_nonce(nonce_dir: Path, filename: str = "control.nonce") -> str:
         os.close(dir_fd)
 
 
-def _validate_container_name(name: str) -> str:
+def _validate_container_name(name: str, label: str = "container name") -> str:
     if not _SAFE_NAME_RE.match(name):
-        raise ValueError(f"invalid container name: {name!r}")
+        raise ValueError(f"invalid {label}: {name!r}")
     return name
 
 
@@ -413,7 +413,7 @@ class Slice2SplicerContainerSpec:
 def build_slice2_splicer_podman_args(spec: Slice2SplicerContainerSpec) -> list[str]:
     """Build hardened Podman run argv for the trusted in-pod loopback splicer (pod_mcs only)."""
     name = _validate_container_name(spec.name)
-    pod_id = _validate_non_option_token(spec.pod_id, "pod_id")
+    pod_id = _validate_container_name(spec.pod_id, "pod_id")
     image = _validate_non_option_token(spec.image, "splicer image")
     if not isinstance(spec.launch, Slice2LaunchState):
         raise ValueError("splicer spec.launch must be a Slice2LaunchState instance")

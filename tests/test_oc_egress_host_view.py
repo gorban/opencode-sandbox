@@ -1089,6 +1089,22 @@ class Slice2TunBridgeTests(unittest.TestCase):
                 a.close()
                 b.close()
 
+        # Short auth frame writes fail closed on both client and server
+        short_cli = MagicMock()
+        short_cli.gettimeout.return_value = 1.0
+        short_cli.send.return_value = 1
+        with self.assertRaises(OSError):
+            authenticate_tun_client(short_cli, nonce, timeout_s=1.0)
+
+        a_srv, b_srv = _pair()
+        try:
+            b_srv.send(f'{{"nonce":"{nonce}","op":"tun_hello"}}'.encode())
+            with patch.object(socket.socket, "send", return_value=1), self.assertRaises(OSError):
+                authenticate_tun_server(a_srv, nonce, timeout_s=1.0)
+        finally:
+            a_srv.close()
+            b_srv.close()
+
     def test_tun_seqpacket_pump_and_interface_configuration(self) -> None:
         from oc_egress.tun_bridge import (
             DEFAULT_TUN_MTU,
@@ -1267,6 +1283,33 @@ class Slice2TunBridgeTests(unittest.TestCase):
                     write_fn=_write,
                 )
             )
+            # Short write lengths on BOTH pump directions fail closed without incrementing packet counters
+            before_t2u = stats.tun_to_uds_packets
+            before_u2t = stats.uds_to_tun_packets
+            fake_short_send = _FakeUds()
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_short_send,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([99], [], []),
+                    read_fn=lambda _fd, _n: b"abc",
+                )
+            )
+            self.assertEqual(stats.tun_to_uds_packets, before_t2u)
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_short_send,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([fake_short_send], [], []),
+                    write_fn=lambda _fd, _d: 1,
+                )
+            )
+            self.assertEqual(stats.uds_to_tun_packets, before_u2t)
+
             # run_tun_seqpacket_pump loops when keep_going=True, exits on EOF or stop_event
             stop_evt = threading.Event()
             loop_ticks = [0]
@@ -1300,21 +1343,23 @@ class Slice2TunBridgeTests(unittest.TestCase):
             a.close()
             b.close()
 
-        # configure_pod_tun_interface (IPv4+IPv6, IPv4-only, and failure closes FD)
+        # configure_pod_tun_interface (IPv4+IPv6, 40-byte ifreq, MTU bounds, IPv4-only, and failure closes FD)
         with tempfile.TemporaryDirectory() as td:
             pg = Path(td) / "ping_group_range"
             cmds: list[list[str]] = []
+            seen_ifrs: list[bytes] = []
             r_fd, w_fd = os.pipe()
             try:
                 got_fd = configure_pod_tun_interface(
                     ipv6=True,
                     open_fn=lambda _p, _f: r_fd,
-                    ioctl_fn=lambda _fd, _req, _ifr: b"",
+                    ioctl_fn=lambda _fd, _req, ifr: seen_ifrs.append(ifr),
                     set_blocking_fn=lambda _fd, _b: None,
                     run_cmd=lambda cmd, **_kw: cmds.append(cmd),
                     ping_group_path=pg,
                 )
                 self.assertEqual(got_fd, r_fd)
+                self.assertEqual(len(seen_ifrs[0]), 40)
                 self.assertEqual(pg.read_text(encoding="ascii"), f"{TUN_PING_GROUP_RANGE}\n")
                 self.assertTrue(any(TUN_IPV4_CIDR in c for c in cmds))
                 self.assertTrue(any(TUN_IPV6_CIDR in c for c in cmds))
@@ -1322,6 +1367,13 @@ class Slice2TunBridgeTests(unittest.TestCase):
             finally:
                 os.close(r_fd)
                 os.close(w_fd)
+
+            with self.assertRaises(ValueError):
+                configure_pod_tun_interface(mtu=1279, ipv6=True)
+            with self.assertRaises(ValueError):
+                configure_pod_tun_interface(mtu=67, ipv6=False)
+            with self.assertRaises(ValueError):
+                configure_pod_tun_interface(mtu=65536, ipv6=False)
 
             cmds_v4: list[list[str]] = []
             r_fd2, w_fd2 = os.pipe()
@@ -1353,12 +1405,20 @@ class Slice2TunBridgeTests(unittest.TestCase):
             finally:
                 os.close(w_fd3)
 
-        # build_tun_bridge_nsenter_argv validation and output
+        # build_tun_bridge_nsenter_argv validation, -IB script invocation, and subprocess checkout test
+        import subprocess
+        import sys
+
         argv_v6 = build_tun_bridge_nsenter_argv(
             1234, 5678, 0, Path("/run/user/1000/tun"), Path("/run/user/1000/nonce/tun.nonce"), ipv6=True
         )
         self.assertIn("--router-pid", argv_v6)
+        self.assertNotIn("-m", argv_v6)
         self.assertNotIn("--no-ipv6", argv_v6)
+        sep_idx = argv_v6.index("--")
+        py_argv = argv_v6[sep_idx + 1 : sep_idx + 4]
+        proc = subprocess.run([*py_argv, "--help"], cwd="/", env={}, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         argv_v4 = build_tun_bridge_nsenter_argv(
             1234, 5678, 0, Path("/run/user/1000/tun"), Path("/run/user/1000/nonce/tun.nonce"), ipv6=False
         )
@@ -1371,15 +1431,24 @@ class Slice2TunBridgeTests(unittest.TestCase):
             build_tun_bridge_nsenter_argv(1, 2, 0, Path("rel"), Path("/b"))
         with self.assertRaises(ValueError):
             build_tun_bridge_nsenter_argv(1, 2, 0, Path("/a"), Path("/b"), python_bin="python3")
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, 0, Path("/a"), Path("/b"), script_path=Path("rel.py"))
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, 0, Path("/a"), Path("/b"), mtu=1000, ipv6=True)
 
     def test_tun_bridge_cli_and_module_entrypoint(self) -> None:
+        import contextlib
+        import io
         import runpy
         import signal
         import sys
+        from oc_egress import tun_bridge as tb_mod
         from oc_egress.tun_bridge import TunPumpStats, run_tun_bridge_cli
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            tun_dir = root / "tun"
+            tun_dir.mkdir()
             nonce_path = root / "tun.nonce"
             nonce_path.write_text(("ef" * 32) + "\n", encoding="ascii")
             base_argv = [
@@ -1388,7 +1457,7 @@ class Slice2TunBridgeTests(unittest.TestCase):
                 "--expected-uid",
                 "1000",
                 "--tun-dir",
-                os.fspath(root),
+                os.fspath(tun_dir),
                 "--nonce-file",
                 os.fspath(nonce_path),
                 "--mtu",
@@ -1413,7 +1482,11 @@ class Slice2TunBridgeTests(unittest.TestCase):
                 self.assertTrue(stop_event.is_set())
                 return TunPumpStats()
 
-            with patch("oc_egress.tun_bridge.signal.signal", side_effect=_capture_sig):
+            # Uses XDG_RUNTIME_DIR default root when allowed_root is omitted
+            with (
+                patch.dict(os.environ, {"XDG_RUNTIME_DIR": os.fspath(root)}),
+                patch("oc_egress.tun_bridge.signal.signal", side_effect=_capture_sig),
+            ):
                 rc = run_tun_bridge_cli(
                     base_argv,
                     connect_fn=lambda *_a: fake_sock,
@@ -1427,6 +1500,30 @@ class Slice2TunBridgeTests(unittest.TestCase):
             fake_sock.setblocking.assert_called_with(False)
             fake_sock.close.assert_called_once()
 
+            # Pre-connect MTU validation fails before connect_fn is invoked
+            connect_mock = MagicMock()
+            with self.assertRaises(ValueError):
+                run_tun_bridge_cli(
+                    [
+                        "--router-pid", "1234", "--expected-uid", "1000",
+                        "--tun-dir", os.fspath(tun_dir), "--nonce-file", os.fspath(nonce_path),
+                        "--mtu", "1200",
+                    ],
+                    allowed_root=root,
+                    connect_fn=connect_mock,
+                    install_signals=False,
+                )
+            connect_mock.assert_not_called()
+
+            # Runtime-root containment and missing XDG_RUNTIME_DIR fail closed
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}, clear=False), self.assertRaises(PermissionError):
+                run_tun_bridge_cli(base_argv, connect_fn=connect_mock, install_signals=False)
+            sym_nonce = root / "sym.nonce"
+            sym_nonce.symlink_to(nonce_path)
+            for bad_path in (Path("rel"), root / ".." / "etc" / "passwd", sym_nonce, Path("/etc/passwd"), root):
+                with self.assertRaises(PermissionError):
+                    tb_mod._resolve_under_root(bad_path, root)
+
             # Failure during configure_fn closes uds_sock without closing non-existent tun_fd
             fake_sock2 = MagicMock()
 
@@ -1436,6 +1533,7 @@ class Slice2TunBridgeTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 run_tun_bridge_cli(
                     base_argv,
+                    allowed_root=root,
                     connect_fn=lambda *_a: fake_sock2,
                     configure_fn=_fail_cfg,
                     pump_fn=_pump,
@@ -1444,20 +1542,19 @@ class Slice2TunBridgeTests(unittest.TestCase):
                 )
             fake_sock2.close.assert_called_once()
 
-            # __main__ entrypoint exits cleanly when --help is passed
-            import contextlib
-            import io
-            import warnings
-
-            with (
-                warnings.catch_warnings(),
-                patch.object(sys, "argv", ["oc_egress.tun_bridge", "--help"]),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                warnings.simplefilter("ignore", RuntimeWarning)
-                with self.assertRaises(SystemExit) as cm:
-                    runpy.run_module("oc_egress.tun_bridge", run_name="__main__")
-                self.assertEqual(cm.exception.code, 0)
+            # Direct script execution via runpy.run_path exercises __package__ bootstrap + __main__
+            assert tb_mod.__file__ is not None
+            orig_path = list(sys.path)
+            try:
+                with (
+                    patch.object(sys, "argv", [tb_mod.__file__, "--help"]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        runpy.run_path(tb_mod.__file__, run_name="__main__")
+                    self.assertEqual(cm.exception.code, 0)
+            finally:
+                sys.path[:] = orig_path
 
 
 if __name__ == "__main__":
