@@ -141,8 +141,8 @@ Every implementation PR derived from PRD O must satisfy all six invariants and p
 
 ## Phased rollout and open decisions
 
-Implementation starts only after the maintainer resolves the `(decision needed)` items below and
-each slice passes Gate 1 walkthrough review:
+Implementation of each slice starts only after the maintainer resolves its `(decision needed)`
+item below and that slice passes Gate 1 walkthrough review:
 
 - **Phase O-A (Fast reliability & latency wins — 0.5–1 day):**
   - [x] Approve decoupling `quality` from `needs: tests`, adding PR-only
@@ -151,7 +151,17 @@ each slice passes Gate 1 walkthrough review:
     `tools/ci/run.py` ([prd_o1](prd_o1.md#latency-reduction-and-reliability-options)).
     **Decided by the owner on 2026-12-02: Option 1 (`O1-A1 + O1-C1`)**, keeping 100% of suites and
     100% coverage intact; Gate 1 walkthrough in
-    [PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md).
+    [PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md) (`#302`, `#306`);
+    **implemented in PR `#310` (`5bf4fe92`)**. Initial hosted `ubuntu-24.04` observations across
+    all 138 suites (vs `6m 47s` `tests` + `23s` serial `quality` on PR `#306` R5): PR `#310` run
+    `47127063596` attempt 1 (`6c5dcb71`) completed first-pass end-to-end in `2m 48s` (`tests`
+    `2m 43s` overlapped with `quality` `25s`, `oc-sandbox / required` `2s`); final-head run
+    `47144979712` (`bbbb55b9`) passed `quality` (`22s`) in attempt 1 (when `tests` hit the
+    pre-existing `test_openai_session_broker.py:690` race) and passed `tests` (`2m 45s`) +
+    `oc-sandbox / required` (`6s`) on attempt 2; post-merge first-pass PR `#313` run `47154032526`
+    attempt 1 (`4263040f`) completed in `3m 02s` (`tests` `2m 52s` overlapped with `quality`
+    `17s`). Sustained p50/p90 duration and failure-rate measurements remain open until `>= 20`
+    consecutive runs are collected.
   - [ ] `(decision needed)` Choose the `mise` 403 rate-limit remediation + verified toolchain
     caching strategy ([prd_o1](prd_o1.md#option-o1-b-eliminate-mise-403-rate-limit-failures),
     [prd_o3](prd_o3.md#cache-scoping-and-seeding-options)).
