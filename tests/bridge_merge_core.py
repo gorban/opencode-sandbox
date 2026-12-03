@@ -101,6 +101,18 @@ class MergeCoreTest(unittest.TestCase):
         with self.assertRaisesRegex(MergeError, "^Session owner is required$"):
             MergeSession(None, "projects/example.txt", self.inputs)
 
+    def test_unreadable_observed_revision_enters_recovery_and_retains_the_original_inputs(self):
+        prompt = self.session.offer_merge(self.owner, self.preferences, self.adapter)
+        observed = replace(self.inputs.agent, contents=b"\0")
+        with self.assertRaisesRegex(MergeError, "^Reviewed revision could not be verified$"):
+            self.session.open_merge(self.owner, prompt, observed, self.adapter)
+        self.assertIs(self.session.phase, Phase.RECOVERY)
+        recovered = self.session.recovery(self.owner)
+        self.assertEqual(recovered.inputs, self.inputs)
+        self.assertIsNone(recovered.output)
+        with self.assertRaisesRegex(MergeError, "^Action is unavailable in this session phase$"):
+            self.session.open_merge(self.owner, prompt, self.inputs.agent, self.adapter)
+
     def test_typed_stub_and_preference_sources(self):
         settings = merge_preferences()
         self.assertIs(settings.mode, MergeMode.THREE_WAY)
