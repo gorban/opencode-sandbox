@@ -360,13 +360,27 @@ class SafeUntar(Env):
         self.assertEqual((gen_dir / 'launch.mjs').read_text(), gen.launcher_text('26.13.1'))
         self.assertEqual(os.readlink(gen_dir / 'bin' / 'node'), '/opt/node/bin/node')
         self.assertEqual(sorted(os.listdir(gen_dir / 'bin')), ['node'])         # PATH holds node and nothing else: no npm, npx, yarn
-        for directory in (gen_dir, gen_dir / 'bin', gen_dir / 'node_modules/sv'):
+        for directory in (gen_dir, gen_dir / 'bin', gen_dir / 'node_modules', gen_dir / 'node_modules/sv',
+                          gen_dir / 'node_modules/@sveltejs', gen_dir / 'node_modules/@sveltejs/sv-utils'):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
         for file in (gen_dir / 'launch.mjs', gen_dir / 'node_modules/sv/dist/bin.mjs'):
             self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o644)
         with self.assertRaisesRegex(gen.GenError, 'has no'):
             gen.prepare_generator([(self.specs[0][0], make_tgz([('package/package.json', b'{}')])), self.specs[1]],
                                   str(self.tmp / 'gen2'), '26.13.1')
+
+    def test_copy_keeps_an_existing_parent_private(self):
+        src = self.tmp / 'source'
+        src.mkdir()
+        (src / 'file').write_bytes(b'x')
+        parent = self.tmp / 'existing'
+        parent.mkdir(mode=0o700)
+        os.chmod(parent, 0o700)
+        with restrictive_umask():
+            gen.copy_generated(str(src), [('file', gen.sha256_hex(b'x'), 1, '644')], str(parent / 'app'))
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((parent / 'app').stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((parent / 'app' / 'file').stat().st_mode), 0o644)
 
 
 class OutputChecks(unittest.TestCase):
@@ -543,7 +557,7 @@ class FirstRun(Env):
         self.assertEqual(sorted(p.name for p in app.iterdir() if p.is_file()),
                          sorted({r.split('/')[0] for r in gen.EXPECTED_PATHS if '/' not in r} | {'GENERATOR.manifest', 'GENERATOR.md'}))
         self.assertEqual(stat.S_IMODE((app / 'package.json').stat().st_mode), 0o644)
-        for directory in (app, app / 'src', app / 'src' / 'routes'):
+        for directory in (self.repo / 'apps', app, app / 'src', app / 'src' / 'routes'):
             self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
         for record in (app / 'GENERATOR.manifest', app / 'GENERATOR.md'):
             self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o644)

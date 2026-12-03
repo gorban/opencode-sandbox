@@ -347,7 +347,6 @@ def extract_to(members, dest):
 def prepare_generator(tarballs, gen_dir, node_version, env=None):
     """Lay out the generator mount: node_modules/sv, node_modules/@sveltejs/sv-utils, launch.mjs, bin/node (a link into the box)."""
     os.makedirs(gen_dir, mode=0o755, exist_ok=False)
-    os.chmod(gen_dir, 0o755)
     for spec, data in tarballs:
         extract_to(safe_members(data), os.path.join(gen_dir, *spec['dest']))
     launcher = os.path.join(gen_dir, 'launch.mjs')
@@ -357,7 +356,8 @@ def prepare_generator(tarballs, gen_dir, node_version, env=None):
         os.fchmod(fh.fileno(), 0o644)
     bin_dir = os.path.join(gen_dir, 'bin')
     os.mkdir(bin_dir, 0o755)
-    os.chmod(bin_dir, 0o755)
+    for root, dirs, files in os.walk(gen_dir):
+        os.chmod(root, 0o755)
     os.symlink('/opt/node/bin/node', os.path.join(gen_dir, 'bin', 'node'))     # PATH holds node and nothing else
     for rel in ('node_modules/sv/dist/bin.mjs', 'node_modules/@sveltejs/sv-utils/package.json'):
         if not os.path.isfile(os.path.join(gen_dir, rel)):
@@ -699,7 +699,10 @@ def copy_generated(src_root, entries, dest):
     for part in (os.path.dirname(parent), parent):
         if os.path.islink(part):
             raise GenError('a parent of the target is a link')
+    parent_existed = os.path.isdir(parent)
     os.makedirs(parent, mode=0o755, exist_ok=True)
+    if not parent_existed:
+        os.chmod(parent, 0o755)
     os.mkdir(dest, 0o755)
     for rel, sha, size, mode in entries:
         path = os.path.join(dest, *rel.split('/'))
