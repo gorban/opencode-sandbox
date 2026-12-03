@@ -367,6 +367,7 @@ PYTHON_FILES = (
     'oc_providers/exposure_accounting.py',
     'oc_providers/ordinary_composer.py',
     'oc_providers/ordinary_discovery_config.py',
+    'oc_providers/ordinary_entry_codec.py',
     'oc_providers/ordinary_discovery_reader.py',
     'oc_providers/ordinary_selected_route.py',
     'oc_providers/prepared_route.py',
