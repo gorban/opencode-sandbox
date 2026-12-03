@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.ci import core_coverage
 from tools.ci import run as ci
@@ -106,6 +106,59 @@ class CoverageTests(unittest.TestCase):
             required, empty = core_coverage.measured_files(root)
         self.assertEqual(required, {'oc_bridge_merge.py', 'oc_controller.py', 'pkg/code.py', 'pkg/sub/deep.py'})
         self.assertEqual(empty, {'pkg/__init__.py', 'pkg/empty.py'})
+
+    def test_root_script_inventory_reads_only_registered_regular_files(self):
+        scripts = {name: 'test_root.py' for name in ('oc-present.py', 'oc-empty.py', 'oc-absent.py')}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.ROOT_SCRIPTS, scripts, clear=True), \
+                patch.dict(core_coverage.PACKAGES, {}, clear=True):
+            root = Path(directory)
+            present = root / 'oc-present.py'
+            present.write_text('VALUE = 1\n')
+            (root / 'oc-empty.py').write_text('"""Only a docstring."""\n')
+            unlisted = root / 'oc-unlisted.py'
+            unlisted.write_text('unparsable ?\n')
+            self.assertEqual(core_coverage.measured_files(root),
+                             (set(core_coverage.CORES) | {'oc-present.py'}, {'oc-empty.py'}))
+            with patch.object(core_coverage, 'INVENTORY_ENTRY_LIMIT', 1), \
+                    self.assertRaisesRegex(ValueError, 'entry limit'):
+                core_coverage.measured_files(root)
+            with patch.object(core_coverage, 'INVENTORY_BYTE_LIMIT', 1), \
+                    self.assertRaisesRegex(ValueError, 'byte limit'):
+                core_coverage.measured_files(root)
+            present.unlink()
+            present.symlink_to(unlisted)
+            with self.assertRaises(OSError):
+                core_coverage.measured_files(root)
+            present.unlink()
+            os.mkfifo(present)
+            with self.assertRaisesRegex(ValueError, 'not a regular file'):
+                core_coverage.measured_files(root)
+            present.unlink()
+            present.mkdir()
+            with self.assertRaisesRegex(ValueError, 'Measured path oc-present.py is not a regular file'):
+                core_coverage.measured_files(root)
+
+    def test_inventory_closes_an_opened_directory_before_wrapping_it_as_a_file(self):
+        file = Mock(side_effect=AssertionError('wrapped a directory as a file'))
+        closed = Mock()
+        with patch.object(core_coverage.os, 'open', return_value=79), \
+                patch.object(core_coverage.os, 'fstat', return_value=Mock(st_mode=stat.S_IFDIR)), \
+                patch.object(core_coverage.os, 'fdopen', file), patch.object(core_coverage.os, 'close', closed):
+            with self.assertRaisesRegex(ValueError, 'Measured path oc-directory.py is not a regular file'):
+                core_coverage.read_bounded('oc-directory.py', 'oc-directory.py', 4, 80)
+        file.assert_not_called()
+        closed.assert_called_once_with(79)
+
+    def test_inventory_closes_a_regular_file_when_reader_setup_fails(self):
+        with patch.object(core_coverage.os, 'open', return_value=79), \
+                patch.object(core_coverage.os, 'fstat', return_value=Mock(st_mode=stat.S_IFREG)), \
+                patch.object(core_coverage.os, 'fdopen', side_effect=OSError('reader setup failed')) as reader, \
+                patch.object(core_coverage.os, 'close') as closed:
+            with self.assertRaisesRegex(OSError, 'reader setup failed'):
+                core_coverage.read_bounded('oc-file.py', 'oc-file.py', 4, 80)
+        reader.assert_called_once_with(79, 'rb', closefd=False)
+        closed.assert_called_once_with(79)
 
     def test_measured_files_refuse_a_link_and_unparsable_source(self):
         for name, make, error in (
@@ -419,8 +472,7 @@ class CoverageTests(unittest.TestCase):
 
         def record_open(*args, **kwargs):
             descriptor = real_open(*args, **kwargs)
-            if args[1] & os.O_DIRECTORY:
-                opened.append(descriptor)
+            opened.append(descriptor)
             return descriptor
 
         def record_dup(descriptor):
@@ -617,8 +669,8 @@ class CoverageTests(unittest.TestCase):
             reads = []
             real_fdopen = os.fdopen
 
-            def tracked(descriptor, mode):
-                handle = real_fdopen(descriptor, mode)
+            def tracked(descriptor, mode, **kwargs):
+                handle = real_fdopen(descriptor, mode, **kwargs)
                 read = handle.read
                 handle.read = lambda size=-1: reads.append(size) or read(size)
                 return handle
@@ -647,6 +699,22 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
         self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
 
+    def test_every_root_script_is_measured_by_a_portable_suite(self):
+        self.assertEqual(set(core_coverage.ROOT_SCRIPTS), {path.name for path in ci.ROOT.glob('oc-*.py')})
+        self.assertTrue(set(core_coverage.ROOT_SCRIPTS).isdisjoint(core_coverage.CORES | core_coverage.PACKAGES))
+        portable_suites = {item.path: item for item in ci.SUITES}
+        for name, suite in core_coverage.ROOT_SCRIPTS.items():
+            with self.subTest(script=name):
+                self.assertTrue(set(name).isdisjoint('/\\*?[]'))
+                self.assertTrue(core_coverage.within(name))
+                self.assertFalse(core_coverage.within(f'examples/{name}'))
+                self.assertTrue(core_coverage.reported_by('root', name))
+                self.assertFalse(core_coverage.reported_by('own', name))
+                self.assertIn(suite, core_coverage.SUITES)
+                self.assertRegex(suite, r'^[A-Za-z_][A-Za-z_0-9]*\.py$')
+                self.assertTrue(portable_suites[f'tests/{suite}'].unittest)
+        self.assertFalse(core_coverage.within('oc-unregistered.py'))
+
     def report(self, root, files):
         json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'
         summaries = {}
@@ -661,12 +729,15 @@ class CoverageTests(unittest.TestCase):
                               + '</classes></package></packages></coverage>')
         return json_report, xml_report
 
-    def test_report_requires_every_package_file_at_full_coverage(self):
+    def test_report_requires_every_package_file_and_root_script_at_full_coverage(self):
         full = {'oc_bridge_merge.py': (10, 1, 4, 1), 'oc_controller.py': (10, 0, 2, 0),
-                'pkg/code.py': (1, 0, 0, 0), 'pkg/sub/deep.py': (2, 0, 0, 0), 'pkg/__init__.py': (0, 0, 0, 0)}
+                'oc-openai.py': (2, 0, 2, 0), 'pkg/code.py': (1, 0, 0, 0),
+                'pkg/sub/deep.py': (2, 0, 0, 0), 'pkg/__init__.py': (0, 0, 0, 0)}
         cases = {
             'complete, with partial cores': (full, None),
             'missing package file': ({k: v for k, v in full.items() if k != 'pkg/sub/deep.py'}, 'pkg/sub/deep.py'),
+            'missing script': ({k: v for k, v in full.items() if k != 'oc-openai.py'}, 'oc-openai.py'),
+            'uncovered script branch': ({**full, 'oc-openai.py': (2, 0, 2, 1)}, 'fully covered: oc-openai.py'),
             'uncovered line': ({**full, 'pkg/code.py': (1, 1, 0, 0)}, 'fully covered: pkg/code.py'),
             'uncovered branch': ({**full, 'pkg/sub/deep.py': (2, 0, 2, 1)}, 'fully covered: pkg/sub/deep.py'),
             'file outside the measured set': ({**full, 'other.py': (1, 0, 0, 0)}, 'exactly the measured files'),
@@ -679,6 +750,7 @@ class CoverageTests(unittest.TestCase):
                     redirect_stdout(io.StringIO()):
                 root = Path(directory)
                 self.package_tree(root)
+                (root / 'oc-openai.py').write_text('x = 1\n')
                 reports = self.report(root, files)
                 if error is None:
                     core_coverage.report_coverage(*reports, root=root)
@@ -702,6 +774,7 @@ class CoverageTests(unittest.TestCase):
         metrics = {'oc_controller.py': {**full, 'uncovered_lines': 1}, 'oc_claude/a.py': full,
                    'oc_claude/b.py': {**full, 'uncovered_conditions': 1}, 'oc_claude/c.py': {**full, 'uncovered_lines': 2}}
         self.assertEqual(check.incomplete(metrics), ['oc_claude/b.py', 'oc_claude/c.py'])
+        self.assertEqual(check.incomplete({'oc-openai.py': {**full, 'uncovered_lines': 1}}), ['oc-openai.py'])
         report = check.coverage.Coverage(b'', {'oc_controller.py': {**full, 'uncovered_lines': 1},
                                                'oc_claude/a.py': full})
         for name, outcome, status, message in (
