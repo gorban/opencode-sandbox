@@ -1080,9 +1080,11 @@ gives options with pros, cons and a rough time, including cons of the recommende
       under `pasta` + seccomp, IPv6 UDP:443, trusted `--cap-drop=ALL` in-pod loopback splicing for
       `127.0.0.1`-only apps without `route_localnet=1`, nested `dind` Compose bridge networking
       over `tun0` under a dedicated `dind` seccomp profile (+`NETLINK_NETFILTER=12`,
-      `keyring=false`, read-only `/etc/resolv.conf`, directly confirming `AF_VSOCK`, `AF_PACKET`,
-      `NETLINK_AUDIT`, `(1<<32)|9`, `io_uring_setup`, and `keyctl` denied inside the nested
-      container), and 5/5 real cached workloads (`python3`, `node`/`npm`, `golang`,
+      `keyring=false`, read-only `/etc/resolv.conf`, directly confirming via raw 64-bit `syscall()`
+      inside a `--privileged --security-opt seccomp=unconfined` nested container that the outer
+      `dind` seccomp filter denies `AF_VSOCK` [`ENOSYS`], `AF_PACKET` [`ENOSYS`],
+      `NETLINK_AUDIT` [`ENOSYS`], `(1<<32)|9` [`ENOSYS`], `io_uring_setup` [`EPERM`], and
+      `keyctl` [`EPERM`]), and 5/5 real cached workloads (`python3`, `node`/`npm`, `golang`,
       `oc-agent`/`git`, headless Chromium) passing under the `0o600` socket-family seccomp profile
       with zero Podman store drift.)*
 - [ ] **Spike (1 to 2 days)** for the credential broker: the E1 matrix extended to ODBC, JDBC,

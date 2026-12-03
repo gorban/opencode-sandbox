@@ -906,21 +906,29 @@ with open("/run/handoff/router.result.json", "w") as f:
 
         nested_py = """import ctypes, json, os, socket
 l = ctypes.CDLL(None, use_errno=True)
+mach = os.uname().machine
+sys_socket = 41 if mach in ("x86_64", "amd64") else 198
+sys_io_uring_setup = 425
+sys_keyctl = 250 if mach in ("x86_64", "amd64") else 219
+l.syscall.restype = ctypes.c_long
+
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.sendto(b"NESTED-BRIDGE-HELLO", ("1.1.1.1", 443))
 s.close()
 
 def ps(d, t, p):
+    l.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long]
     ctypes.set_errno(0)
-    fd = l.socket(ctypes.c_ulong(d), ctypes.c_ulong(t), ctypes.c_ulong(p))
+    fd = int(l.syscall(sys_socket, d, t, p))
     e = ctypes.get_errno()
     if fd >= 0:
         os.close(fd)
     return {"fd": fd, "errno": e}
 
 def psc(n, *a):
+    l.syscall.argtypes = [ctypes.c_long] * (1 + len(a))
     ctypes.set_errno(0)
-    rc = l.syscall(n, *a)
+    rc = int(l.syscall(n, *a))
     return {"rc": rc, "errno": ctypes.get_errno()}
 
 out = {
@@ -928,8 +936,8 @@ out = {
     "af_packet": ps(17, 3, 0),
     "netlink_audit": ps(16, 3, 9),
     "netlink_audit_high32": ps(16, 3, (1 << 32) | 9),
-    "io_uring_setup": psc(425, 1, 0),
-    "keyctl": psc(250, 0, 0, 0, 0, 0),
+    "io_uring_setup": psc(sys_io_uring_setup, 1, 0),
+    "keyctl": psc(sys_keyctl, 0, 0, 0, 0, 0),
 }
 print(json.dumps(out))
 """
@@ -940,7 +948,7 @@ print(json.dumps(out))
             "set -e\n"
             "podman load -q -i /work/py_alpine.tar >/dev/null\n"
             "podman network create compose-bridge >/dev/null\n"
-            f"podman run --rm --network compose-bridge -v /work/nested_probe.py:/nested_probe.py:ro {PY_ALPINE_IMAGE} python3 /nested_probe.py\n"
+            f"podman run --rm --privileged --security-opt seccomp=unconfined --network compose-bridge -v /work/nested_probe.py:/nested_probe.py:ro {PY_ALPINE_IMAGE} python3 /nested_probe.py\n"
             "podman network rm -f compose-bridge >/dev/null\n"
         )
         dind_proc = subprocess.run(
