@@ -223,8 +223,8 @@ def flush_failure_log(path, exc, *, unlink):
 
 
 def check_active_worker(worker, now):
-    size = os.fstat(worker.log_fd).st_size
     code = worker.proc.poll()
+    size = os.fstat(worker.log_fd).st_size
     if code is None:
         if size > WORKER_LOG_LIMIT:
             return size, None, WorkerFailure(
@@ -239,11 +239,32 @@ def check_active_worker(worker, now):
         return size, None, None
     worker.close_log_fd()
     if code == 0:
+        if size > WORKER_LOG_LIMIT:
+            return size, code, WorkerFailure(
+                worker.index, worker.log_path,
+                f'Worker log exceeded the {WORKER_LOG_LIMIT}-byte limit: {worker.suite.name}', 1,
+            )
         return size, code, None
     status = exit_status(code)
     return size, code, WorkerFailure(
         worker.index, worker.log_path,
         f'Suite {worker.suite.name} failed with status {status}', status,
+    )
+
+
+def check_total_log_budget(active, completed, active_bytes):
+    total_bytes = active_bytes + sum(size for _path, size in completed.values())
+    if total_bytes <= TOTAL_LOG_BUDGET:
+        return None
+    if active:
+        first_idx = min(active)
+        log_path = active[first_idx].log_path
+    else:
+        first_idx = min(completed)
+        log_path = completed[first_idx][0]
+    return WorkerFailure(
+        first_idx, log_path,
+        f'Parallel worker logs exceeded the {TOTAL_LOG_BUDGET}-byte total budget', 1,
     )
 
 
@@ -256,22 +277,13 @@ def poll_active_workers(active, completed):
         size, code, worker_failure = check_active_worker(worker, now)
         if code is not None:
             active.pop(idx)
-            if code == 0:
+            if code == 0 and worker_failure is None:
                 completed[idx] = (worker.log_path, size)
         else:
             active_bytes += size
         if worker_failure is not None and failure is None:
             failure = worker_failure
-    if failure is None:
-        total_bytes = active_bytes + sum(size for _path, size in completed.values())
-        if total_bytes > TOTAL_LOG_BUDGET:
-            first_idx = min(active) if active else min(completed)
-            log_path = active[first_idx].log_path if first_idx in active else completed[first_idx][0]
-            failure = WorkerFailure(
-                first_idx, log_path,
-                f'Parallel worker logs exceeded the {TOTAL_LOG_BUDGET}-byte total budget', 1,
-            )
-    return failure
+    return failure or check_total_log_budget(active, completed, active_bytes)
 
 
 def confirm_drained(supervisor):
@@ -364,8 +376,8 @@ def run_parallel_tests(supervisor, jobs):
    - Happy path requires `confirm_drained(supervisor)` to observe `Children.DRAINED` with zero live children (never silently killing leaked descendants); if `Children.LIVE` is observed, it raises `CheckError` and fails closed after draining via `stop_workers`.
    - If `stop_workers` / `supervisor.drain(None)` fails to prove zero live children, `supervisor.drained` remains `False`, `flush_failure_log` skips unlinking inside the retained `coord_scratch` (`unlink=supervisor.drained`), `remove_scratch()` refuses `shutil.rmtree(coord_scratch)` (preventing live-child symlink races), and `supervise()` keeps `PR_SET_CHILD_SUBREAPER` and signal latches intact.
 3. **Write-time & read-time disk budgets (three-layer defense):**
-   - **Active per-worker write-time cap (`WORKER_LOG_LIMIT = 1 MiB + 64 KiB`):** `spawn_worker` pins `monitor_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)` on the newly created regular file inode; every `25 ms`, `check_active_worker` calls `os.fstat(worker.log_fd).st_size`. As soon as a running worker's log exceeds `WORKER_LOG_LIMIT`, the coordinator immediately raises `CheckError` (entering `except BaseException:` -> `stop_workers` -> `SIGTERM`/drain -> bounded preview -> `coord_scratch` cleanup) without waiting for the worker to exit.
-   - **Coordinator-wide write-time budget (`TOTAL_LOG_BUDGET = 32 MiB`):** `poll_active_workers` sums active log sizes plus queued-unprinted completed log sizes inside `coord_scratch` on every poll cycle; exceeding `TOTAL_LOG_BUDGET` immediately stops all active workers, drains, and cleans up `coord_scratch`.
+   - **Active per-worker write-time cap (`WORKER_LOG_LIMIT = 1 MiB + 64 KiB`):** `spawn_worker` pins `monitor_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)` on the newly created regular file inode; every `25 ms`, `check_active_worker` calls `worker.proc.poll()` first and then `os.fstat(worker.log_fd).st_size` (guaranteeing exact final post-exit size when `code is not None`). Both live workers (`code is None`) and fast-exiting `code == 0` workers exceeding `WORKER_LOG_LIMIT` immediately trigger a `WorkerFailure` on that same poll cycle (`except BaseException:` -> `stop_workers` -> `SIGTERM`/drain -> bounded preview -> `coord_scratch` cleanup) rather than lingering queued in `completed`.
+   - **Coordinator-wide write-time budget (`TOTAL_LOG_BUDGET = 32 MiB`):** `check_total_log_budget` sums active log sizes plus queued-unprinted completed log sizes inside `coord_scratch` on every poll cycle; exceeding `TOTAL_LOG_BUDGET` immediately stops all active workers, drains, and cleans up `coord_scratch`.
    - **Kernel write-time backstop (`WORKER_FSIZE_LIMIT = 16 MiB`):** `apply_worker_fsize_limit()` lowers `RLIMIT_FSIZE` inside `--suite` worker startup without relaxing stricter inherited limits, preventing a tight-loop writer from filling `/tmp` within a single `25 ms` poll interval (`SIGXFSZ` / `EFBIG`).
    - **Bounded FDs:** At most `jobs` (`<= 4`) monitor descriptors are open at once; every monitor descriptor is closed when a worker exits, on `Popen` error, or in `stop_workers`'s `finally:` block.
 4. **Failure modes handled fail-closed & primary-error preservation:**
@@ -395,11 +407,11 @@ def run_parallel_tests(supervisor, jobs):
    - Dispatch order puts `stub_security` first; output flushes strictly in canonical `SUITES` order even when workers finish out-of-order; all `suite-*.log` files and `coord_scratch` are removed.
    - Worker invocation verifies `[python, '-B', script_path, 'tests', '--suite', str(idx)]`, `cwd=ROOT`, `start_new_session=True`, `stdin=DEVNULL`, scrubbed 3-key `worker_environment()`, and both `fd` and `monitor_fd` closed on success and on `Popen`/`fcntl` failure.
    - **Write-time disk budget & cleanup tests:**
-     - Live runaway worker exceeding `WORKER_LOG_LIMIT` while still running (never exiting on its own): coordinator detects `st_size > WORKER_LOG_LIMIT` during `poll_active_workers`, immediately stops all active workers via `stop_workers`, prints bounded preview, removes `coord_scratch`, and fails closed.
-     - Aggregate `TOTAL_LOG_BUDGET` exceeded across active + queued-unprinted logs: coordinator immediately stops active workers, cleans up `coord_scratch`, and fails closed.
-     - `apply_worker_fsize_limit()` preserves stricter inherited soft/hard `RLIMIT_FSIZE` limits and kernel-caps a runaway child write (`SIGXFSZ` / `EFBIG`) with cleanup verified.
+     - Live runaway worker exceeding `WORKER_LOG_LIMIT` while still running (never exiting on its own) AND fast-exiting `code == 0` burst worker exceeding `WORKER_LOG_LIMIT` within one poll cycle: coordinator polls before `fstat`, detects `st_size > WORKER_LOG_LIMIT` on that same poll cycle (without queueing the over-limit log in `completed`), immediately stops all active workers via `stop_workers`, prints bounded preview, removes `coord_scratch`, and fails closed.
+     - Aggregate `TOTAL_LOG_BUDGET` exceeded across active + queued-unprinted logs (covering both `active` non-empty and `active` empty / `completed`-only paths in `check_total_log_budget`): coordinator immediately stops active workers, cleans up `coord_scratch`, and fails closed.
+     - `apply_worker_fsize_limit()` covers both `RLIM_INFINITY` and finite branches for both `soft` and `hard` limits, preserves stricter inherited limits, and kernel-caps a runaway child write (`SIGXFSZ` / `EFBIG`) with cleanup verified.
    - **Primary-failure preservation tests:**
-     - Inject `OSError` (for example `PermissionError` / `EIO`) and `CheckError` during `flush_failure_log` on worker timeout (`124`), signal (`143`), and non-zero exit (`7`) failures; assert the original `CheckError` message and exit status are preserved verbatim with the secondary log error recorded in `__notes__`.
+     - Inject `OSError` (for example `PermissionError` / `EIO`) and `CheckError` in both `read_bounded_log` and `print` during `flush_failure_log` on worker timeout (`124`), signal (`143`), and non-zero exit (`7`) failures; assert the original `CheckError` message and exit status are preserved verbatim with the secondary log error recorded in `__notes__`.
    - `supervisor.drained` explicitly cleared to `False` before `Popen`; happy-path `confirm_drained` loops on `REAP_PENDING`, succeeds on `DRAINED`, and raises `CheckError` (failing closed + draining) on `LIVE`; failed `stop_workers` leaves `supervisor.drained == False` so `flush_failure_log` preserves the failure log without unlinking and `remove_scratch` refuses deletion while attaching its note.
    - Fail-fast on non-zero exit AND negative signal (`returncode = -9` -> status `137`), lowest-index deterministic selection, `stop_workers` called once (idempotent), `Popen` returncode synced after `drain(None)`, `flush_failure_log` handling normal, missing (`FileNotFoundError`), unsafe (`CheckError`), `OSError`, and overlong failure logs.
    - Outer worker timeout (`status=124`), overlong success log (`WORKER_LOG_LIMIT`), `read_bounded_log` closing raw `fd` on directory/wrong-uid before `os.fdopen`, and `SIGINT`/`SIGTERM` interruption during parallel run returning `128 + sig`.
