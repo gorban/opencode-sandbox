@@ -17,7 +17,8 @@ api-agent uses `mise.toml` (`[tool_config] locked = true`), `mise.lock` (checksu
 **All host tools via mise** (`tools/mise.toml` + `tools/mise.lock`): pinned `conda:nss` (`certutil`)
 and `conda:openssl` (`openssl`) directly. The initial 2026-11-15 plan also included `mkcert` from
 aqua (probed in `spike-f`); on 2026-12-02 the operator selected **Option A** (direct OpenSSL +
-`certutil`, dropping `mkcert` from the pins — see Items below).
+`certutil`, dropping `mkcert` from the pins — see Items below). Gate 1 implementation walkthrough:
+[`spikes/f/GATE1_WALKTHROUGH.md`](spikes/f/GATE1_WALKTHROUGH.md).
 
 ## Spike result (branch `spike-f`, 2026-11-15)
 
