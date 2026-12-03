@@ -447,6 +447,17 @@ class OrdinaryFirstWorkerRequestTests(_OrdinarySelectionFixture, unittest.TestCa
                        replace(submission.submitted_at, domain="CLOCK_MONOTONIC")):
             self.assert_refused(raw, replace(submission, submitted_at=moment), approved, observed)
 
+    def test_missing_fields_on_exact_slotted_evidence_have_a_redacted_refusal(self):
+        raw, submission, approved, observed = self.make_turn()
+        for incomplete in (
+            (object.__new__(composer._Submission), approved, observed),
+            (submission, object.__new__(ApprovedFirstWorkerTurn), observed),
+            (submission, approved, object.__new__(ObservedFirstWorkerRequest)),
+            (submission, replace(approved, target=object.__new__(FirstWorkerTextTarget)), observed),
+        ):
+            with self.subTest(evidence=tuple(type(value).__name__ for value in incomplete)):
+                self.assert_refused(raw, *incomplete)
+
     def test_refuses_changed_prompt_even_with_consistent_wire_receipts(self):
         for kind in ("google", "claude"):
             _, submission, approved, observed = self.make_turn(kind)

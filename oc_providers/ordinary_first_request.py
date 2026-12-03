@@ -185,5 +185,5 @@ def verify_ordinary_first_request(
         return VerifiedFirstWorkerRequest(
             observed.request_id, observed.event_id, binding, observed.transfer_id, digest, approved.prompt_sha256,
         )
-    except (LaunchRefusedError, ProviderIntegrityError, ValueError, RecursionError):
+    except (AttributeError, LaunchRefusedError, ProviderIntegrityError, RecursionError, ValueError):
         raise ProviderIntegrityError(_REFUSAL) from None
