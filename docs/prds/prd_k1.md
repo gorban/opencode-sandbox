@@ -473,7 +473,8 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     and contract tests.
   - Recommended: yes. Run the coverage interpreter with `-I -B` so the measured run uses the same
     isolation as the normal one.
-- [ ] Other Python modules join **by package, each at 100%**, decided by the owner on 2026-12-01
+- [x] Other Python modules join **by package, each at 100%** (`codex/sonar-root-cores`),
+  decided by the owner on 2026-12-01
   (also recorded in [prd_o2](prd_o2.md)). One PR per package adds it and its suites to
   `PACKAGES` in `core_coverage.py`, removes its directory from `sonar.coverage.exclusions`, and
   brings every file in it to 100% of lines and branches. The owner merges one at a time, each
@@ -580,7 +581,12 @@ are implemented, with their tests, on `sonar-ci-coverage`.
       - The portable suites exercise the entry points in-process using scratch directories and
         controlled process, descriptor and service observations.
       - The coverage inventory lists the root script names and their suites explicitly.
-    - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).
+    - [x] Require 100% statements and branches in both root cores (`codex/sonar-root-cores`).
+      - `oc_bridge_merge.py` measures 375/375 statements and 94/94 branches. The merge suite
+        checks that a digest failure enters recovery and retains the original inputs.
+      - `oc_controller.py` measures 1,290/1,290 statements and 544/544 branches. The controller suite
+        checks invalid fixture inputs, denial without state changes, and dispatch at the attempt cap.
+      - The local report and hosted coverage baseline both reject an uncovered core line or branch.
   - The measurement container had to match the CI runner first. The first container was a
     minimal Alpine image that ran the suites as root, with a read-only `/tmp` and `/dev/shm`, no
     `git` and no `/usr/bin` coreutils. Three of the six `oc_claude` suites failed in it, and
