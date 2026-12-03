@@ -1,0 +1,17 @@
+# Host-side tools for oc-sandbox (PRD F). Pinned and checksummed: mise.lock is generated, never hand-edited.
+# Regenerate after changing a version:  mise --cd tools lock   (platforms come from lockfile_platforms below)
+# mise.lock generated with mise 2026.10.21 (lockfile_version 3). A newer mise reads it unchanged and
+# regenerates identical content as lockfile_version 4; compare with tools/lockcmp.py, not diff.
+min_version = "2026.10.21"
+
+[tool_config]
+locked = true
+
+[settings]
+lockfile = true
+# Without this, `mise lock` also targets macOS and Windows, and conda:nss cannot be solved for windows-x64.
+lockfile_platforms = ["linux-x64", "linux-arm64"]
+
+[tools]
+"conda:nss" = "3.118"        # certutil, pk12util (conda-forge)
+"conda:openssl" = "3.5.9"    # devbox has no /usr/bin/openssl
