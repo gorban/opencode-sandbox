@@ -393,7 +393,7 @@ interface Walk {
 
 /** `type` is a type, or a non-empty list of distinct types. */
 function typeProblems(walk: Walk, node: JsonObject, path: string): void {
-  if (!('type' in node)) return;
+  if (!(Object.hasOwn(node, 'type'))) return;
   const t = node['type'];
   const list = Array.isArray(t) ? t : [t];
   const ok = list.length > 0 && list.every((x) => SCHEMA_TYPES.has(x as string)) && new Set(list).size === list.length;
@@ -402,12 +402,12 @@ function typeProblems(walk: Walk, node: JsonObject, path: string): void {
 
 /** What stands beside what: a `$ref` alone, a `oneOf` with annotations only, string keywords only with `type: "string"`, and a type, ref, union, enum or const at all. */
 function companionProblems(walk: Walk, node: JsonObject, path: string): void {
-  if ('$ref' in node && Object.keys(node).length > 1) walk.add('S1', 'ref-sibling', path, 'a $ref has no other keyword beside it');
-  if ('oneOf' in node)
+  if (Object.hasOwn(node, '$ref') && Object.keys(node).length > 1) walk.add('S1', 'ref-sibling', path, 'a $ref has no other keyword beside it');
+  if (Object.hasOwn(node, 'oneOf'))
     for (const k of Object.keys(node)) if (!ONEOF_COMPANIONS.has(k) && !k.startsWith('x-oc-')) walk.add('S1', 'oneOf-sibling', path, `keyword ${k} beside oneOf is a second schema the lint does not read`);
-  const stringKeyword = STRING_KEYWORDS.find((k) => k in node);
+  const stringKeyword = STRING_KEYWORDS.find((k) => Object.hasOwn(node, k));
   if (stringKeyword !== undefined && node['type'] !== 'string') walk.add('S1', 'string-type', path, `${stringKeyword} needs type "string" exactly`);
-  if (!TYPING_KEYWORDS.some((k) => k in node)) walk.add('S1', 'untyped', path, 'a schema with no type, $ref, oneOf, enum or const accepts any instance');
+  if (!TYPING_KEYWORDS.some((k) => Object.hasOwn(node, k))) walk.add('S1', 'untyped', path, 'a schema with no type, $ref, oneOf, enum or const accepts any instance');
 }
 
 function nodeKeywordProblems(walk: Walk, node: JsonObject, path: string): void {
@@ -553,7 +553,7 @@ export const ANNOTATION_WHERE: ReadonlyMap<string, string> = new Map([
 
 /** What each `where` means for a schema node `v` (a bound view is L10's). */
 const WHERE_OK: ReadonlyMap<string, (v: Visit, requests: ReadonlySet<string>) => boolean> = new Map([
-  ['string_enum', (v) => v.node['type'] === 'string' && 'enum' in v.node],
+  ['string_enum', (v) => v.node['type'] === 'string' && Object.hasOwn(v.node, 'enum')],
   ['string_def', (v) => v.node['type'] === 'string'],
   ['any_def', (v) => v.path === rootPath(v)],
   ['request_frame', (v, requests) => requests.has(v.path)]
@@ -571,14 +571,14 @@ function ruleAnnotationPlacement(ctx: Ctx): void {
   for (const v of ctx.visits)
     for (const [key, where] of ANNOTATION_WHERE) {
       const ok = WHERE_OK.get(where);
-      if (key in v.node && ok !== undefined && !ok(v, requests)) ctx.add('S1', 'annotation-placement', v.path, `${key} belongs on ${where}`);
+      if (Object.hasOwn(v.node, key) && ok !== undefined && !ok(v, requests)) ctx.add('S1', 'annotation-placement', v.path, `${key} belongs on ${where}`);
     }
 }
 
 function ruleL1(ctx: Ctx): void {
   for (const v of ctx.visits) {
     const n = v.node;
-    if (!hasType(n, 'string') || 'enum' in n || 'const' in n || 'pattern' in n) continue;
+    if (!hasType(n, 'string') || Object.hasOwn(n, 'enum') || Object.hasOwn(n, 'const') || Object.hasOwn(n, 'pattern')) continue;
     if (v.file !== COMMON) {
       ctx.add('L1', 'bare', v.path, 'a bare string outside common.schema.json $defs: use a class of common, an enum, a const or a pattern');
       continue;
@@ -797,7 +797,7 @@ function ruleL2MdPositions(ctx: Ctx): void {
 /** `x-oc-format` takes only the registered value, and sits only on the text of an `_md` Authored class of common. */
 function ruleL2Formats(ctx: Ctx): void {
   for (const v of ctx.visits) {
-    if (!('x-oc-format' in v.node)) continue;
+    if (!(Object.hasOwn(v.node, 'x-oc-format'))) continue;
     const value = v.node['x-oc-format'];
     const onMdText = v.file === COMMON && v.prop === 'text' && v.parentPath === rootPath(v) && isAuthoredName(v.root) && !isWrapperName(v.root) && isMdName(v.root);
     if (typeof value !== 'string' || !FORMATS.has(value) || !onMdText)
@@ -871,9 +871,9 @@ function ruleL3(ctx: Ctx): number {
     const n = v.node;
     if (Array.isArray(n['enum']) && n['enum'].length === 0) ctx.add('L3', 'empty-enum', v.path, 'an enum with no member accepts no instance at all');
     // a string, or an enum that names no type (it would otherwise escape the rule)
-    if (!hasType(n, 'string') && !('enum' in n && typesOf(n).length === 0)) continue;
+    if (!hasType(n, 'string') && !(Object.hasOwn(n, 'enum') && typesOf(n).length === 0)) continue;
     const authority = n['x-oc-authority'];
-    if ('enum' in n) {
+    if (Object.hasOwn(n, 'enum')) {
       codes++;
       if (typeof authority !== 'boolean') ctx.add('L3', 'authority', v.path, 'a HostCode enum declares x-oc-authority as true or false');
       tokenProblem(ctx, v);
@@ -888,7 +888,7 @@ function ruleL3(ctx: Ctx): number {
 function isClosedCode(n: JsonObject): boolean {
   const values = n['enum'];
   if (Array.isArray(values)) return typeof n['x-oc-authority'] === 'boolean' && values.length > 0 && values.every((x) => typeof x === 'string' && TOKEN.test(x));
-  return 'const' in n && (n['const'] === null || (typeof n['const'] === 'string' && TOKEN.test(n['const'])));
+  return Object.hasOwn(n, 'const') && (n['const'] === null || (typeof n['const'] === 'string' && TOKEN.test(n['const'])));
 }
 
 /** What a property named like free text may be: Authored, Withheld, a list of them, or a closed code. */
@@ -937,7 +937,7 @@ function ruleL5(ctx: Ctx): void {
     const n = v.node;
     const props = isObject(n['properties']) ? n['properties'] : null;
     // anything that looks like an object schema, typed or not: an open map has no `properties` at all
-    if (hasType(n, 'object') || props !== null || 'additionalProperties' in n || 'required' in n) objectProblems(ctx, v, props);
+    if (hasType(n, 'object') || props !== null || Object.hasOwn(n, 'additionalProperties') || Object.hasOwn(n, 'required')) objectProblems(ctx, v, props);
   }
 }
 
@@ -1125,7 +1125,7 @@ function tagOf(set: SchemaSet, leaf: Leaf, prop: string): JsonValue | undefined 
   const props = leaf.node['properties'];
   const p = isObject(props) ? props[prop] : undefined;
   const r = Array.isArray(required) && required.includes(prop) && isObject(p) ? deref(set, leaf.file, p) : null;
-  return r !== null && 'const' in r.node ? r.node['const'] : undefined;
+  return r !== null && Object.hasOwn(r.node, 'const') ? r.node['const'] : undefined;
 }
 
 /** Exactly two branches: one Authored class of common (it passes L2: closed, no `placeholder`) and the Withheld of common (it requires the `placeholder` const). */
@@ -1262,12 +1262,12 @@ interface Expansion {
   readonly out: Map<string, string>;
 }
 
-const objectish = (n: JsonObject): boolean => 'properties' in n || 'oneOf' in n || hasType(n, 'object');
+const objectish = (n: JsonObject): boolean => Object.hasOwn(n, 'properties') || Object.hasOwn(n, 'oneOf') || hasType(n, 'object');
 
 /** The label of a leaf field: its class, or what kind of value it is. */
 function leafLabel(n: JsonObject): string {
-  if ('enum' in n) return 'enum';
-  return 'const' in n ? 'const' : typesOf(n).join('|');
+  if (Object.hasOwn(n, 'enum')) return 'enum';
+  return Object.hasOwn(n, 'const') ? 'const' : typesOf(n).join('|');
 }
 
 /** A class is shown whole: an Authored (and its wrappers), the Withheld, and a scalar of common. Any other composite is expanded into the fields it holds. */
@@ -1382,7 +1382,7 @@ function checkEntry(c: ViewCheck, e: JsonValue): void {
   const target = entry['resolves_to'];
   if (reason === 'indirection' && !(typeof target === 'string' && c.shown.has(target)))
     ctx.add('L10', 'indirection', view.path, `the indirection at ${path} must resolve to a field of x-oc-must-display`);
-  if (reason === 'format' && !('const' in (nodeAt(ctx.set, view.file, view.node, path) ?? {})))
+  if (reason === 'format' && !Object.hasOwn(nodeAt(ctx.set, view.file, view.node, path) ?? {}, 'const'))
     ctx.add('L10', 'format', view.path, `the format omission at ${path} must be a schema const`);
 }
 
@@ -1442,7 +1442,7 @@ function ruleL10(ctx: Ctx): number {
   const viewPaths = new Set(views.map((v) => v.path));
   for (const v of ctx.visits)
     for (const k of ['x-oc-must-display', 'x-oc-covered-not-shown', 'x-oc-digest-covers'])
-      if (k in v.node && !viewPaths.has(v.path)) ctx.add('L10', 'placement', v.path, `${k} is allowed only on a bound-view schema`);
+      if (Object.hasOwn(v.node, k) && !viewPaths.has(v.path)) ctx.add('L10', 'placement', v.path, `${k} is allowed only on a bound-view schema`);
   return views.length;
 }
 
@@ -1491,7 +1491,7 @@ class Sizer {
     if (typeof ref === 'string') return this.reference(file, ref);
     const one = node['oneOf'];
     if (Array.isArray(one)) return Math.max(...one.map((b) => (isObject(b) ? this.node(b, file) : Infinity)));
-    if ('const' in node) return bytesOf(node['const'] as JsonValue);
+    if (Object.hasOwn(node, 'const')) return bytesOf(node['const'] as JsonValue);
     const values = node['enum'];
     if (Array.isArray(values)) return Math.max(...values.map(bytesOf));
     // a node that names no type accepts any JSON, and `number` is a float: neither has a worst case
@@ -1647,7 +1647,7 @@ function checkCursor(ctx: Ctx): void {
 function checkNamedDefs(ctx: Ctx): void {
   for (const name of Object.keys(ASCII_IDENT_CLASSES)) {
     const def = commonDef(ctx.set, name);
-    if (!isObject(def) || 'pattern' in def || bound(def, 'maxLength') === Infinity)
+    if (!isObject(def) || Object.hasOwn(def, 'pattern') || bound(def, 'maxLength') === Infinity)
       ctx.add('L9', 'start-def', idOf(name), 'a named identifier def must exist with a maxLength and no schema pattern (its grammar is a semantic rule)');
   }
   for (const name of OPERATOR_TEXT_DEFS) {
@@ -2010,7 +2010,7 @@ function policyRanges(v: JsonValue | undefined): [number, number][] | null {
   if (!Array.isArray(v)) return null;
   const out: [number, number][] = [];
   for (const entry of v) {
-    const exact = isObject(entry) && Object.keys(entry).sort(byCodeUnit).join(',') === 'from,name,to' && POLICY_ENTRY_NAME.test(String(entry['name']));
+    const exact = isObject(entry) && Object.keys(entry).sort(byCodeUnit).join(',') === 'from,name,to' && typeof entry['name'] === 'string' && POLICY_ENTRY_NAME.test(entry['name']);
     const [from, to] = exact ? [policyPoint(entry['from']), policyPoint(entry['to'])] : [null, null];
     if (from === null || to === null || from > to) return null;
     out.push([from, to]);
@@ -2083,15 +2083,27 @@ function jsonType(v: JsonValue | undefined): string {
 
 const withinBounds = (n: number, lo: JsonValue | undefined, hi: JsonValue | undefined): boolean => (typeof lo !== 'number' || n >= lo) && (typeof hi !== 'number' || n <= hi);
 
-/** The one pattern the registry uses: `^[members]{m,n}$` of any members (the class of the portable subset is narrower: it has no `*`). */
-const REGISTRY_CLASS = /^\^\[([^\]\\]+)\]\{\d+(?:,\d+)?\}\$$/;
+/**
+ * The one pattern the registry uses: the class grammar of the portable subset (SINGLE_CLASS: the ranges A-Z, a-z, 0-9 and a-f, a short list of
+ * single characters, a trailing hyphen) with `*` as one more character, for its path class. The registry's patterns are read by `classChars`, which
+ * implements exactly this grammar, so nothing outside it (a negated class, any other range) is a pattern here.
+ */
+const REGISTRY_CLASS = /^\^\[((?:A-Z|a-z|0-9|a-f|[_.:/@*+])+-?)\]\{(\d+)(?:,(\d+))?\}\$$/;
 
-/** A string within the length bounds of a registry schema, and made of the characters of its single-class pattern when it has one. */
-function stringFits(v: string, schema: JsonObject): boolean {
-  const p = schema['pattern'];
+/** A registry pattern as the characters it allows and the count of them (`{m,n}`, in code points); null when it is not the grammar, or m > n, or n < 1. */
+function registryPattern(p: JsonValue | undefined): { chars: Set<string>; lo: number; hi: number } | null {
   const m = typeof p === 'string' ? REGISTRY_CLASS.exec(p) : null;
-  const chars = m === null ? null : classChars(m[1]!);
-  return withinBounds(v.length, schema['minLength'], schema['maxLength']) && (p === undefined || (chars !== null && [...v].every((c) => chars.has(c))));
+  if (m === null) return null;
+  const [lo, hi] = [Number(m[2]), Number(m[3] ?? m[2])];
+  return lo <= hi && hi >= 1 ? { chars: classChars(m[1]!), lo, hi } : null;
+}
+
+/** A string within the length bounds of a registry schema, in code points, and of the characters and the count of its pattern when it has one. */
+function stringFits(v: string, schema: JsonObject): boolean {
+  const points = [...v];
+  const pattern = registryPattern(schema['pattern']);
+  const classOk = schema['pattern'] === undefined || (pattern !== null && points.length >= pattern.lo && points.length <= pattern.hi && points.every((c) => pattern.chars.has(c)));
+  return withinBounds(points.length, schema['minLength'], schema['maxLength']) && classOk;
 }
 
 /** A list within its `maxItems` whose items each fit the registry's `items` schema. */
@@ -2112,7 +2124,7 @@ function objectFits(v: JsonObject, schema: JsonObject): boolean {
   });
 }
 
-const isNumber = (v: JsonValue): boolean => typeof v === 'number';
+const isNumber = (v: JsonValue): boolean => typeof v === 'number' && Number.isFinite(v);
 const isText = (v: JsonValue): boolean => typeof v === 'string';
 
 /**
@@ -2120,10 +2132,10 @@ const isText = (v: JsonValue): boolean => typeof v === 'string';
  * one here whose value is of another shape, makes the schema allow nothing: `fits` fails closed, and never ignores what it does not read.
  */
 const REGISTRY_KEYWORDS: ReadonlyMap<string, (v: JsonValue) => boolean> = new Map([
-  ['type', isText], ['enum', (v) => Array.isArray(v) && v.length > 0], ['const', () => true], ['minimum', isNumber], ['maximum', isNumber],
-  ['minLength', isCount], ['maxLength', isCount], ['maxItems', isCount], ['maxProperties', isCount], ['pattern', isText], ['items', isObject],
+  ['type', (v) => typeof v === 'string' && PRICED_TYPES.has(v)], ['enum', (v) => Array.isArray(v) && v.length > 0], ['const', () => true], ['minimum', isNumber], ['maximum', isNumber],
+  ['minLength', isCount], ['maxLength', isCount], ['maxItems', isCount], ['maxProperties', isCount], ['pattern', (v) => registryPattern(v) !== null], ['items', isObject],
   ['required', (v) => Array.isArray(v) && v.every(isText)], ['properties', (v) => isObject(v) && Object.values(v).every(isObject)],
-  ['additionalProperties', (v) => typeof v === 'boolean' || isObject(v)]
+  ['additionalProperties', (v) => v === false || isObject(v)]
 ]);
 
 /** True when every keyword of a registry schema, and of each schema below it, is one `fits` implements with a value of its shape. */
@@ -2139,7 +2151,7 @@ function fits(v: JsonValue | undefined, schema: JsonObject): boolean {
   const type = schema['type'];
   if (typeof type === 'string' && jsonType(v) !== type) return false;
   if (Array.isArray(schema['enum']) && !schema['enum'].some((e) => same(e, v))) return false;
-  if ('const' in schema && !same(schema['const'], v)) return false;
+  if (Object.hasOwn(schema, 'const') && !same(schema['const'], v)) return false;
   if (typeof v === 'number') return withinBounds(v, schema['minimum'], schema['maximum']);
   if (typeof v === 'string') return stringFits(v, schema);
   if (Array.isArray(v)) return listFits(v, schema);
@@ -2156,7 +2168,7 @@ function ruleAnnotationValues(ctx: Ctx): void {
   for (const v of ctx.visits)
     for (const [key, entry] of Object.entries(registry)) {
       const schema = isObject(entry) ? entry['value'] : undefined;
-      if (key in v.node && !(isObject(schema) && fits(v.node[key], schema))) ctx.add('S1', 'annotation-value', v.path, `${key} is not a value that the registry of index.json allows: ${canon(v.node[key]).slice(0, 80)}`);
+      if (Object.hasOwn(v.node, key) && !(isObject(schema) && fits(v.node[key], schema))) ctx.add('S1', 'annotation-value', v.path, `${key} is not a value that the registry of index.json allows: ${canon(v.node[key]).slice(0, 80)}`);
     }
 }
 

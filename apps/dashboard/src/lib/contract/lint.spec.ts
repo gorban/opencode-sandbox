@@ -2884,6 +2884,60 @@ describe('B1: the live schema is held to the frozen baseline, keyword by keyword
     expect(at(lintWith(deprecated((v) => { v.properties.zz = { type: 'object', additionalProperties: { maxLength: 'x' } }; })), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
     // and what is right is still right: a const of any value, a words keyword, an additionalProperties of true
     expect(hits(lintWith(deprecated((v) => { v.properties.zz = { const: 5, description: 'w' }; v.required = ['since_minor', 'removal']; })), 'S1')).toEqual([]);
+    // a registry pattern is the grammar of the class and no other, and its counts are held: the negated class, a range that is not the grammar's, m above n
+    const path = (mutate: (items: Json) => void) => (s: Mut): void => mutate(s.index.annotations['x-oc-must-display'].value.items);
+    const viewsFound = (mutate: (items: Json) => void): number => at(lintWith(path(mutate)), 'S1.annotation-value').length;
+    expect(viewsFound(() => undefined)).toBe(0);
+    for (const pattern of ['^[^a-z]{1,4}$', '^[0-7]{1,4}$', '^[a-z]{5,2}$', '^[a-z]{0,0}$', '^[a-z]{0}$', '^(a|b)$', '^[a-z]+$', '^[A-Za-z0-9_/*]{2,160}', '[a-z]{1,4}$', '^[a-z]{1,4}\\n$', '^[]{1,4}$', '^[a-z0-9-]{1,4}$x'])
+      expect(viewsFound((items) => { items.pattern = pattern; }), pattern).toBeGreaterThan(0);
+    // with no minLength and no maxLength, the counts of the pattern are the bounds, in code points
+    const counted = (items: Json): void => { delete items.minLength; delete items.maxLength; };
+    expect(viewsFound(counted)).toBe(0);
+    expect(at(lintWith((s) => { path(counted)(s); def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push('/'); }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(at(lintWith((s) => { path(counted)(s); def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push(`/${'a'.repeat(160)}`); }), 'S1.annotation-value')).toEqual([`${QUERIES}#/$defs/approval_head_v1`]);
+    expect(hits(lintWith((s) => { path(counted)(s); def(s, QUERIES, 'approval_head_v1')['x-oc-must-display'].push(`/${'a'.repeat(159)}`, '/a'); }), 'S1')).toEqual([]);
+    // a pattern or a type that no value reaches, in a sub-schema of the registry, is held to the grammar and to the type names
+    for (const bad of [{ type: 'string', pattern: '^(a|b)$' }, { type: 'string', pattern: '^[^a-z]{1,4}$' }, { type: 'bogus' }, { type: 'number' }, { type: 'string', pattern: '^[a-z]{5,2}$' }, { type: ['string'] }, { type: 'string', pattern: 5 }])
+      expect(at(lintWith(deprecatedFirst((v) => { v.properties.zz = bad; })), 'S1.annotation-value'), JSON.stringify(bad)).toEqual([`${COMMON}#/$defs/HostNum`]);
+    expect(hits(lintWith(deprecatedFirst((v) => { v.properties.zz = { type: 'string', pattern: '^[a-z]{1,4}$' }; })), 'S1')).toEqual([]);
+    // a value held to a pattern of the grammar: the hyphen and the exact count are in, the misread range, the negated class and the empty count are out
+    const zz = (schema: Json, value: Json) => (s: Mut): void => {
+      def(s, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 1, removal: 3, zz: value };
+      s.index.annotations['x-oc-deprecated'].value.properties.zz = schema;
+    };
+    const verdict = (schema: Json, value: Json): string[] => at(lintWith(zz(schema, value)), 'S1.annotation-value');
+    const refused = [`${COMMON}#/$defs/HostNum`];
+    expect(verdict({ type: 'string', pattern: '^[a-z0-9_-]{1,4}$' }, 'a-b')).toEqual([]);
+    expect(verdict({ type: 'string', pattern: '^[a-z0-9_-]{1,4}$' }, 'a.b')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{3}$' }, 'abc')).toEqual([]);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{3}$' }, 'ab')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{3}$' }, 'abcd')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[a-f0-9]{1,4}$' }, 'a1f')).toEqual([]);
+    expect(verdict({ type: 'string', pattern: '^[0-7]{1,4}$' }, '0-7')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[0-7]{1,4}$' }, '5')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[^a-z]{1,4}$' }, 'q')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[^a-z]{1,4}$' }, 'Q')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{0}$' }, '')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{0,0}$' }, '')).toEqual(refused);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{0,3}$' }, '')).toEqual([]);
+    expect(verdict({ type: 'string', pattern: '^[a-z]{5,2}$' }, 'abc')).toEqual(refused);
+    // additionalProperties true allows more than the registry ever does, so it fails closed; false and a schema are as they were
+    expect(at(lintWith(deprecatedFirst((v) => { v.additionalProperties = true; })), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // a length is counted in code points: two emoji are two characters of four code units
+    const emoji = (max: number, value: string) => (s: Mut): void => {
+      def(s, COMMON, 'HostNum')['x-oc-deprecated'] = { since_minor: 1, removal: 3, zz: value };
+      const v = s.index.annotations['x-oc-deprecated'].value;
+      v.properties.zz = { type: 'string', maxLength: max };
+    };
+    expect(hits(lintWith(emoji(2, '\u{1F600}\u{1F600}')), 'S1')).toEqual([]);
+    expect(at(lintWith(emoji(2, '\u{1F600}\u{1F600}\u{1F600}')), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    expect(at(lintWith((s) => { emoji(9, '\u{1F600}')(s); s.index.annotations['x-oc-deprecated'].value.properties.zz.minLength = 2; }), 'S1.annotation-value')).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // a number that is not finite is no number, in a bound of the registry
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])
+      expect(at(lintWith(deprecatedFirst((v) => { v.properties.since_minor.maximum = bad; })), 'S1.annotation-value'), String(bad)).toEqual([`${COMMON}#/$defs/HostNum`]);
+    // a registry key that is a name of every object (the prototype's) is no annotation that is on a node: only an own key is
+    for (const key of ['constructor', 'toString', 'hasOwnProperty', '__proto__'])
+      expect(at(lintWith((s) => { Object.defineProperty(s.index.annotations, key, { value: { where: ['any_def'], value: { type: 'string' } }, enumerable: true, configurable: true, writable: true }); }), 'S1.annotation-value'), key).toEqual([]);
     // a registry schema with no type names an enum or a const alone, and holds the value to that
     expect(at(lintWith(registry((v) => { delete v.items.type; })), 'S1.annotation-value')).toEqual([]);
     expect(at(lintWith(registry((v) => { delete v.items.type; v.items.enum = ['header']; })), 'S1.annotation-value').length).toBeGreaterThan(0);
@@ -2900,7 +2954,8 @@ describe('B1: the live schema is held to the frozen baseline, keyword by keyword
     expect(edit((p) => { p.blank.push({ name: 'zz', from: 'U+2800', to: 'U+2800', extra: 1 }); })).toEqual(['unicode-policy.json#/blank']);
     expect(edit((p) => { p.blank.push({ name: 'Zz', from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
     expect(edit((p) => { p.blank.push({ name: 'a'.repeat(65), from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
-    expect(edit((p) => { p.blank.push({ name: 5, from: 'U+2800', to: 'U+2800' }); })).toEqual(['unicode-policy.json#/blank']);
+    for (const name of [5, null, true, false, ['zz'], {}, undefined, ['zz', 'zz']])
+      expect(edit((p) => { p.blank.push({ name, from: 'U+2800', to: 'U+2800' }); }), JSON.stringify(name) ?? 'undefined').toEqual(['unicode-policy.json#/blank']);
     expect(hits(BASELINE, 'S1')).toEqual([]);
   }, 180_000);
 
