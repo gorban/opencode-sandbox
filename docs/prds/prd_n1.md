@@ -619,25 +619,11 @@ step.
       non-deterministic stage selected quota-aware by the host (`host_auto_fallback`) with
       mandatory `QuotaLedger` reservation/settlement. Worker-direct subagent route selection
       remains forbidden in Wave 2C (engine dispatch-loop wiring follows separately).
-- [ ] (decision needed) **Who selects from a pinned stage/subagent route pool at runtime:**
-  - **Option A (Default until decided — Recommended for initial rollout):** Host-only
-    quota-aware selection (`host_auto_fallback`). The host walks the operator-approved coupled
-    pool in order, skipping routes whose `QuotaLedger` lacks headroom and reserving quota
-    atomically before launch.
-    - *Pros:* Smallest trust surface (`-o` cannot steer model/effort selection even within the
-      pool); deterministic, auditable failover; no extra `-o` MCP surface required in Wave 2C.
-    - *Cons:* `-o` cannot override pool order dynamically per task complexity (e.g., picking a
-      cheaper/faster entry on an easy step or a deeper entry on a hard step).
-    - *Effort:* Included in Wave 2C baseline (~0.5 days).
-  - **Option B (Deferred until operator chooses):** Allow opt-in `orchestrator_pick_from_pool`
-    on explicitly marked slots so `-o` may select any `(route_id, reasoning_effort)` inside the
-    approved pool up to `max_reasoning_effort` (still host-clamped against `ModelCatalog` and
-    mandatory `QuotaLedger` reservation, with `workflow.route_selected` event logging).
-    - *Pros:* Lets `-o` adapt cost/speed/reasoning depth per task within operator-approved
-      cost-equivalent bands.
-    - *Cons:* Widens `-o`'s runtime choice surface (can always pick the most expensive entry in
-      the approved pool if compromised or prompt-injected); requires a Gate 1 return when enabled.
-    - *Effort:* ~1–1.5 days including Gate 1 return once decided.
+- [x] **Decided by the operator on 2026-12-02: Option B (`orchestrator_pick_from_pool`).** Operator's words: *"The orchestrator can help change including on-the-fly (necessary to unstuck switching between model families if over quota), the workflow can define the list and the default (human approval required to accept any changes even if orchestrator(s) help write workflow changes); that's the host clamp."*
+  - **Plan:** Follow-up wave; Gate 1 review required before enabling. Wave 2C's host-only `host_auto_fallback` behavior remains active until then.
+  - [ ] Implementation requirement: implement `orchestrator_pick_from_pool` host-clamped to the workflow-approved pool list and default (with human approval required for any change to the list or default), plus host enforcement against `ModelCatalog` and `QuotaLedger` and `workflow.route_selected` audit recording/binding.
+  - **Option A (Initial Wave 2C baseline):** Host-only quota-aware selection (`host_auto_fallback`).
+  - **Option B (Chosen):** `orchestrator_pick_from_pool` clamped by the host to the workflow-defined list and default, with human approval required to accept any changes even if orchestrator(s) help write workflow changes.
 - [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py` —
       library & controller wiring):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
       `git_oid`, `ref_id`), origin-and-chooser provenance tags (`host_verified`, `operator_input`,
@@ -686,5 +672,9 @@ step.
       `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`,
       `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine`
       tick/dispatch execution (deferred from library/controller PR #269).
-  - [ ] Resolve the open Wave 2C Gate 2 parallel-merge hardening follow-ups before any live caller
-        invokes `merge_parallel_branches_deterministic`.
+  - [x] Resolve the open Wave 2C Gate 2 parallel-merge hardening follow-ups before any live caller
+        invokes `merge_parallel_branches_deterministic` (branch `prd-n-wave2c-hardening`: host-owned
+        `dir_fd + O_NOFOLLOW` repo snapshotting, host `git merge-tree --write-tree` tree verification,
+        no-op branch handling, SELinux `relabel=private` confinement without `label=disable`, fixed
+        host Podman/distrobox paths with allowlisted env and digest-pinned image refs, and locked
+        per-merge staging ref delivery).

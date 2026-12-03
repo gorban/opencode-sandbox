@@ -580,7 +580,7 @@ class LateBindingTest(unittest.TestCase):
 
     def test_a_late_bound_baseline_still_measures_only_this_harness(self):
         for name, measures in (
-            ('outside the include list', {name: CORE_COUNTS for name in {*MEASURED, 'oc_openai/client.py'}}),
+            ('outside the include list', {name: CORE_COUNTS for name in {*MEASURED, 'examples/client.py'}}),
             ('missing core', {name: CORE_COUNTS for name in MEASURED if name != 'oc_controller.py'}),
             ('not a mapping', sorted(MEASURED)),
         ):
