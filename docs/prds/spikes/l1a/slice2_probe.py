@@ -36,6 +36,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,10 @@ AGENT_IMAGE = "localhost/oc-agent:latest"
 CHROMIUM_IMAGE = "localhost/oc-chromium:latest"
 DIND_IMAGE = "quay.io/podman/stable:latest"
 PODMAN_BIN = "podman"
+CAP_DROP_ALL = "--cap-drop=ALL"
+NO_NEW_PRIVS = "--security-opt=no-new-privileges"
+TUN_SOCK_NAME = "tun.sock"
+SH_BIN = "/bin/sh"
 
 
 def podman_inventory() -> dict[str, list[str]]:
@@ -287,7 +292,7 @@ def probe_s2_1_selinux_tun_custody(
                 "run",
                 "--rm",
                 SANDBOX_NETWORK_ARG,
-                "--cap-drop=ALL",
+                CAP_DROP_ALL,
                 "--cap-add=NET_ADMIN",
                 f"--security-opt=label=level:{mcs}",
                 "--device=/dev/net/tun",
@@ -339,8 +344,8 @@ with open("/run/scm/res.json", "w") as f:
                 "--name",
                 f"oc-{tag}-recv",
                 "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
+                CAP_DROP_ALL,
+                NO_NEW_PRIVS,
                 f"--security-opt=label=level:{mcs}",
                 f"--security-opt=seccomp={seccomp_path}",
                 SANDBOX_NETWORK_ARG,
@@ -385,7 +390,7 @@ os.close(tun_fd)
                 "-IB",
                 "-c",
                 send_script,
-                os.fspath(scm_dir / "tun.sock"),
+                os.fspath(scm_dir / TUN_SOCK_NAME),
             ],
             timeout=15.0,
         )
@@ -545,8 +550,8 @@ with open("/run/handoff/router.result.json", "w") as f:
                 "--name",
                 f"oc-{tag}-router",
                 "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
+                CAP_DROP_ALL,
+                NO_NEW_PRIVS,
                 f"--security-opt=label=level:{router_mcs}",
                 f"--security-opt=seccomp={seccomp_path}",
                 "--sysctl",
@@ -584,8 +589,8 @@ with open("/run/handoff/router.result.json", "w") as f:
                     "run",
                     "--rm",
                     "--read-only",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
+                    CAP_DROP_ALL,
+                    NO_NEW_PRIVS,
                     f"--security-opt=label=level:{pod_mcs}",
                     f"--security-opt=seccomp={seccomp_path}",
                     SANDBOX_NETWORK_ARG,
@@ -603,7 +608,7 @@ with open("/run/handoff/router.result.json", "w") as f:
         )
 
         # Start host-side unconfined_t TUN <-> SOCK_SEQPACKET dumb byte pump
-        bridge_proc = _start_host_tun_seqpacket_bridge(pod_id, handoff_dir / "tun.sock", bridge_ready, ipv6=True)
+        bridge_proc = _start_host_tun_seqpacket_bridge(pod_id, handoff_dir / TUN_SOCK_NAME, bridge_ready, ipv6=True)
         deadline = time.monotonic() + 10.0
         while not bridge_ready.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -730,8 +735,8 @@ print(json.dumps({
                 "--pod",
                 pod_id,
                 "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
+                CAP_DROP_ALL,
+                NO_NEW_PRIVS,
                 f"--security-opt=label=level:{pod_mcs}",
                 f"--security-opt=seccomp={seccomp_path}",
                 "--entrypoint",
@@ -770,8 +775,8 @@ print(json.dumps({"splicer_127_reply": got}))
                     "--pod",
                     pod_id,
                     "--read-only",
-                    "--cap-drop=ALL",
-                    "--security-opt=no-new-privileges",
+                    CAP_DROP_ALL,
+                    NO_NEW_PRIVS,
                     f"--security-opt=label=level:{pod_mcs}",
                     f"--security-opt=seccomp={seccomp_path}",
                     PY_IMAGE,
@@ -895,8 +900,8 @@ with open("/run/handoff/router.result.json", "w") as f:
                 "--name",
                 f"oc-{tag}-router",
                 "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
+                CAP_DROP_ALL,
+                NO_NEW_PRIVS,
                 f"--security-opt=label=level:{router_mcs}",
                 f"--security-opt=seccomp={seccomp_path}",
                 RELAY_NETWORK_ARG,
@@ -917,7 +922,7 @@ with open("/run/handoff/router.result.json", "w") as f:
         while not router_ready.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
 
-        bridge_proc = _start_host_tun_seqpacket_bridge(pod_id, handoff_dir / "tun.sock", bridge_ready, ipv6=False)
+        bridge_proc = _start_host_tun_seqpacket_bridge(pod_id, handoff_dir / TUN_SOCK_NAME, bridge_ready, ipv6=False)
         deadline = time.monotonic() + 10.0
         while not bridge_ready.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -967,7 +972,7 @@ print(json.dumps({"fd": fd, "errno": e}))
                 "-v",
                 f"{dind_work_dir}:/work:ro",
                 "--entrypoint",
-                "/bin/sh",
+                SH_BIN,
                 DIND_IMAGE,
                 "-c",
                 (
@@ -1062,7 +1067,7 @@ print(json.dumps(out))
                 "-v",
                 f"{dind_work_dir}:/work:ro",
                 "--entrypoint",
-                "/bin/sh",
+                SH_BIN,
                 DIND_IMAGE,
                 "-c",
                 dind_cmd,
@@ -1122,7 +1127,7 @@ def probe_s2_5_workload_seccomp_matrix(
         (
             "oc_agent_git",
             AGENT_IMAGE,
-            "/bin/sh",
+            SH_BIN,
             [
                 "-c",
                 "opencode --version && mkdir -p /tmp/r && cd /tmp/r && git init -q && git config user.email a@b && git config user.name a && touch f && git add f && git commit -qm ok && echo git-ok",
@@ -1131,7 +1136,7 @@ def probe_s2_5_workload_seccomp_matrix(
         (
             "chromium_headless",
             CHROMIUM_IMAGE,
-            "/bin/sh",
+            SH_BIN,
             [
                 "-c",
                 "HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_CACHE_HOME=/tmp chromium-browser --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=/tmp/chrome --dump-dom 'data:text/html,<h1>seccomp-ok</h1>'",
@@ -1149,8 +1154,8 @@ def probe_s2_5_workload_seccomp_matrix(
                 "--name",
                 cname,
                 SANDBOX_NETWORK_ARG,
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
+                CAP_DROP_ALL,
+                NO_NEW_PRIVS,
                 f"--security-opt=seccomp={seccomp_path}",
             ]
             if entrypoint is not None:
@@ -1266,9 +1271,22 @@ def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
     }
 
 
+def _require_private_runtime_base() -> Path:
+    """Require XDG_RUNTIME_DIR to be an existing, non-symlink, owner-only (0700) directory."""
+    raw = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not raw or not os.path.isabs(raw):
+        raise RuntimeError("XDG_RUNTIME_DIR must be set to an absolute private directory path")
+    st = os.lstat(raw)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("XDG_RUNTIME_DIR must be a real non-symlink directory")
+    if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise RuntimeError("XDG_RUNTIME_DIR must be owned by the current UID with mode 0700")
+    return Path(raw)
+
+
 def main() -> int:
+    runtime_base = _require_private_runtime_base()
     before = podman_inventory()
-    runtime_base = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
     runtime_dir = Path(tempfile.mkdtemp(prefix="oc-s2-spike-", dir=runtime_base))
     cleanup_errors: list[dict[str, object]] = []
     out: dict[str, object] = {}
