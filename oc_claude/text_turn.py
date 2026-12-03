@@ -19,6 +19,7 @@ from threading import Lock
 import time
 
 from oc_providers.contracts import RELAY_PORT_MAX, RELAY_PORT_MIN
+from oc_providers.prepared_route import PreparedRouteBinding
 
 from .text_protocol import NativeText, lower_stock_request, native_packet, render_stock_reply
 
@@ -33,6 +34,7 @@ _SHARED_BYTES = _RESULT_OFFSET + sha256().digest_size
 _DELIVERY_WAITING = ("waiting", None)
 _DELIVERY_CANCELLED = ("cancelled", None)
 _DELIVERY_CONSUMED = ("consumed", None)
+_PREPARED_BINDING_MISMATCH = "prepared_turn_binding_mismatch"
 _BINDING_ID = re.compile(r"[a-zA-Z0-9._-]{1,64}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _WRITE = ctypes.CDLL(None, use_errno=True).write
@@ -104,6 +106,12 @@ class StockRequestTarget:
 class GrantedText:
     text: str = field(repr=False)
     binding: TurnBinding
+
+
+@dataclass(frozen=True)
+class _BoundRequest:
+    request: GrantedText
+    marker: object | None = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -220,6 +228,9 @@ class HostGrant:
         return self._root, self._directory, self._issuer_pidfd, self._workspace
 
     def authorize_request(self, raw, *, route, model):
+        return self._authorize_request(raw, route=route, model=model, marker=None)
+
+    def _authorize_request(self, raw, *, route, model, marker):
         _require(os.getpid() == self._issuer, "grant_issuer_required")
         _require((route, model) == (self.binding.route, self.binding.model), "grant_binding_mismatch")
         self._sample_authority()
@@ -231,11 +242,15 @@ class HostGrant:
         with self._delivery_gate:
             _require(self._request is None, "grant_request_already_bound")
             self._sample_authority()
-            self._request = GrantedText(text, self.binding)
-            return self._request
+            request = GrantedText(text, self.binding)
+            # Cleanup can identify this invocation even if publication is interrupted before return.
+            self._request = _BoundRequest(request, marker)
+            return request
 
     def verify_request(self, request):
-        _require(type(request) is GrantedText and request is self._request and request.binding == self.binding,
+        bound = self._request
+        _require(type(request) is GrantedText and bound is not None
+                 and request is bound.request and request.binding == self.binding,
                  "grant_request_mismatch")
         self._sample_authority()
         return request.text
@@ -472,10 +487,19 @@ class HostGrant:
         """Synchronously revoke the grant for both the forked writer and host delivery."""
         _require(os.getpid() == self._issuer, "grant_issuer_required")
         with self._delivery_gate:
-            self._shared[_CANCELLED] = 1
-            if self._delivery is _DELIVERY_WAITING:
-                self._delivery = _DELIVERY_CANCELLED
-                self._settled = None
+            self._cancel_delivery_locked()
+
+    def _cancel_prepared_request(self, marker):
+        _require(os.getpid() == self._issuer, "grant_issuer_required")
+        with self._delivery_gate:
+            if marker is not None and self._request is not None and self._request.marker is marker:
+                self._cancel_delivery_locked()
+
+    def _cancel_delivery_locked(self):
+        self._shared[_CANCELLED] = 1
+        if self._delivery is _DELIVERY_WAITING:
+            self._delivery = _DELIVERY_CANCELLED
+            self._settled = None
 
     def _verify_settlement(self, settled):
         self._verify_registry()
@@ -522,3 +546,49 @@ class HostGrant:
                 return None
             self._delivery = _DELIVERY_CONSUMED
             return answer
+
+
+def _require_prepared_binding(binding, grant):
+    _require(type(binding) is PreparedRouteBinding and type(grant) is HostGrant, _PREPARED_BINDING_MISMATCH)
+    scope = grant.binding
+    _require(type(scope) is TurnBinding, _PREPARED_BINDING_MISMATCH)
+    registration = binding.registration
+    _require(registration.provider == "claude" and binding.auth_mode == "subscription"
+             and binding.exposure_digest is not None, _PREPARED_BINDING_MISMATCH)
+    _require(
+        (binding.scoped_id, binding.model, registration.generation, registration.selection_epoch, binding.exposure_digest)
+        == (scope.route, scope.model, scope.credential_generation, scope.selection_epoch, scope.exposure_digest),
+        _PREPARED_BINDING_MISMATCH,
+    )
+
+
+def _retired_result(outcome):
+    _require(type(outcome) is tuple and len(outcome) == 2, "native_retirement_unverified")
+    reply, retirement = outcome
+    _require(type(reply) is NativeText and type(retirement) is RetirementWitness
+             and type(retirement.write) is WriteWitness, "native_retirement_unverified")
+    return reply, retirement
+
+
+def run_prepared_text_turn(raw, *, binding, grant, run_holder, checkpoint) -> bytes:
+    """Run one prepared fixture turn with an issued grant and a synchronous owner checkpoint."""
+    _require_prepared_binding(binding, grant)
+    _require(os.getpid() == grant._issuer, "grant_issuer_required")
+    _require(callable(run_holder) and callable(checkpoint), "prepared_turn_callbacks_invalid")
+    marker = object()
+    try:
+        checkpoint()
+        request = grant._authorize_request(raw, route=binding.scoped_id, model=binding.model, marker=marker)
+        checkpoint()
+        reply, retirement = _retired_result(run_holder(request, checkpoint))
+        grant.settle(reply, retirement, checkpoint)
+        grant.commit_delivery(checkpoint)
+        answer = grant.receive()
+        _require(answer is not None, "prepared_turn_reply_missing")
+        return answer
+    except BaseException as error:
+        try:
+            grant._cancel_prepared_request(marker)
+        except Exception:
+            error.add_note("prepared_turn_cancellation_failed")
+        raise
