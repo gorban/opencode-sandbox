@@ -195,7 +195,7 @@ def publish(opts, root, state, config):
     from sonar_state import record_baseline
 
     revision = checkout.resolve(cloud.github, opts.head, opts.base, opts.pr)
-    identity = {'publisher': opts.publisher, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
+    identity = {'publisher': opts.publisher, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON, 'python_own': sandbox.PYTHON_OWN,
                 'wheel': wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
                 'cores': sorted(wheel.INCLUDE)}
     if not opts.prepare_only:
