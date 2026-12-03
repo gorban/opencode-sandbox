@@ -947,6 +947,21 @@ class ConnectionTests(unittest.TestCase):
             self.connection.models(binding, cancelled=cancelled)
         self.assertTrue(cancelled.is_set())
 
+    def test_a_pending_refresh_without_cancellation_is_rechecked_after_waiting(self):
+        binding = self.auth()
+        expires = self.now + 60
+        self.edit(lambda record: record.update(refresh_pending={"ticket": "other", "until": expires}))
+        prior_calls = len(self.transport.calls)
+
+        def expire_pending(_pause):
+            self.now = expires
+
+        with patch("oc_openai.connection.time.sleep", side_effect=expire_pending) as wait:
+            self.assertEqual(self.connection.models(binding), (MODEL,))
+
+        wait.assert_called_once()
+        self.assertEqual([call[1] for call in self.transport.calls[prior_calls:]], [MODELS])
+
     def test_a_catalog_without_a_model_list_is_refused(self):
         binding = self.auth()
         self.transport.models_outcome = (200, {"models": "none"})
