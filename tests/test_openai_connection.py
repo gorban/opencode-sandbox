@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from oc_openai.connection import (AUTHORIZE, CONNECT_SECONDS, Binding, Connection, ConnectionError,
-                                  DIRECT_SCOPE, INITIAL_CLIENT, RESOURCE)
+                                  DIRECT_SCOPE, INITIAL_CLIENT, POLL_SECONDS, RESOURCE)
 from oc_openai.profiles import ProfileError
 from oc_openai.responses import API_HOST, AUTH_HOST, DISCOVERY, JWKS, MODELS, TOKEN
 
@@ -952,14 +952,17 @@ class ConnectionTests(unittest.TestCase):
         expires = self.now + 60
         self.edit(lambda record: record.update(refresh_pending={"ticket": "other", "until": expires}))
         prior_calls = len(self.transport.calls)
+        original_sleep = time.sleep
 
         def expire_pending(_pause):
+            self.assertIs(time.sleep, original_sleep)
             self.now = expires
 
-        with patch("oc_openai.connection.time.sleep", side_effect=expire_pending) as wait:
+        with patch("oc_openai.connection.time", wraps=time) as clock:
+            clock.sleep.side_effect = expire_pending
             self.assertEqual(self.connection.models(binding), (MODEL,))
 
-        wait.assert_called_once()
+        clock.sleep.assert_called_once_with(POLL_SECONDS)
         self.assertEqual([call[1] for call in self.transport.calls[prior_calls:]], [MODELS])
 
     def test_a_catalog_without_a_model_list_is_refused(self):
