@@ -1,0 +1,49 @@
+# PRD L1a Part 1 Feasibility Spike Findings
+
+This directory holds the empirical feasibility probe (`probe.py`) and the Gate 1 design walkthrough
+(`SLICE1_GATE1_WALKTHROUGH.md`) for [prd_l1a](../../prd_l1a.md) under the operator's selected
+**Option E** architecture (Shared Live Host-Route Policy Engine: Slice 1 `--network=none` + L7
+`CONNECT`/SNI-verified proxy for per-step `registries-only` dashboard boxes and `managed` grants;
+Slice 2 confined host-side `TUN` + `gVisor netstack` L3/L4 router for transparent IPv4/IPv6
+TCP+UDP/QUIC+ICMP agent pods).
+
+No production files (`oc-sandbox`, `oc-bridge.py`, `oc_controller.py`, `tools/dashboard/box.py`)
+were modified by this spike.
+
+## Measured Environment
+
+- **OS / Kernel:** Fedora 45 Silverblue, Linux `7.3.3-ogc1.1.fc45.x86_64`
+- **Container runtime:** rootless `podman 6.1.3`
+- **SELinux:** `Enforcing`
+- **Unprivileged ICMP:** `/proc/sys/net/ipv4/ping_group_range` = `0 2147483647`
+- **TUN device:** `/dev/net/tun` mode `0666` (`crw-rw-rw-`)
+- **Locally cached probe image:** `docker.io/library/python:3.14-bookworm` (zero network pulls)
+
+## Empirical Probe Results (`python3 docs/prds/spikes/l1a/probe.py`)
+
+All 6 probe groups passed with exact pre/post Podman inventory equality (`containers_delta: []`,
+`images_delta: []`, `clean: true`):
+
+| Probe | Question Tested | Measured Result | Architectural Outcome |
+|---|---|---|---|
+| **1a & 1b. Placement 4-A (`NETLINK_ROUTE` fd passing under SELinux Enforcing)** | Can a confined relay container (`container_t`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--network=pasta:-T,none,-U,none,--no-map-gw,--map-guest-addr,none`) execute `RTM_GETADDR` / `RTM_GETROUTE` on a host-opened `unconfined_t` `NETLINK_ROUTE` fd passed via `SCM_RIGHTS` (1a) or `--preserve-fds=1` (1b)? | Negative control passed: host `127.0.0.1` loopback unreachable (`ECONNREFUSED`, errno 111). Host `unconfined_t` connected cleanly into a container-bound UDS and passed the fd (`received_fds: 1`). **However, SELinux Enforcing denied `RTM_GETADDR` and `RTM_GETROUTE` on the passed `netlink_route_socket` with `EACCES` (errno 13) in BOTH 1a and 1b.** | **Triggers the operator-approved Placement 4-D fallback** with zero custom SELinux policy modules and zero `label=disable`: the confined relay binds an isolated control UDS; the host-view helper (`unconfined_t`) connects in and serves live host-address snapshots and synchronous `check_route` RPCs. Bonus hardening: an exploited relay never holds a raw host netlink socket. |
+| **1c. Placement 4-D Control-UDS RPC** | Does host `unconfined_t` connecting into a confined relay's container-bound control UDS (`/run/l1a-ctrl/hostview.sock`, `0600`) cleanly serve `RTM_GETROUTE` (`RTM_F_FIB_MATCH`) RPCs? | **PASS (`rc: 0`, `rpc_err: []`)**: `1.1.1.1` returned `{type: UNICAST, dst_len: 0, has_gateway: true}`; `127.0.0.1` returned `{type: LOCAL, dst_len: 32, has_gateway: false}`. | Confirms one unified Placement 4-D control-IPC contract works identically on Linux (host netlink helper) and macOS (host `PF_ROUTE` helper). |
+| **2. Cross-Container UDS under SELinux Enforcing** | Can a `--network=none` sandbox (`ifaces == ["lo"]`) connect to its own relay's UDS while another instance's sandbox is blocked by SELinux MCS isolation? | **PASS**: relay (`label=level:s0:c111,c222`, `:rw,Z`) + same-instance sandbox (`label=level:s0:c111,c222`, `:ro`) connected (`PONG`, `ifaces: ["lo"]`); different-instance sandbox (`label=level:s0:c333,c444`, `:ro`) denied with `EACCES` (errno 13). | Per-instance MCS pair + `:rw,Z` on relay only + `:ro` (never `:Z`) on sandbox enforces kernel-level cross-instance isolation without `label=disable`. |
+| **3. Socket-Family Seccomp Profile** | Does a profile derived from `/usr/share/containers/seccomp.json` (removing unconditional `socket`/`socketpair`, allowing only 64-bit `SCMP_CMP_EQ` for `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK`, denying `io_uring_*` and keyring syscalls) block `AF_VSOCK` (including upper-32-bit smuggling), `AF_PACKET`, and `io_uring_setup`? | **PASS (10/10)**: `AF_VSOCK`, `AF_VSOCK\|(1<<32)`, `AF_PACKET`, `AF_PACKET\|(1<<32)`, `AF_INET\|(1<<32)` all denied (`ENOSYS`); `io_uring_setup` denied (`EPERM`); `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK` all succeeded. *(Note: do not append a trailing unconditional `SCMP_ACT_ERRNO` rule for `socket`/`socketpair`, which overrides conditional `SCMP_ACT_ALLOW` rules in `libseccomp`/`crun`; rely on `defaultAction: SCMP_ACT_ERRNO`.)* | Ready for production in Slice 1 (`oc_egress/seccomp.py`). |
+| **4. Rootless `podman build --network=ns:<path>`** | Can a rootless `podman build --pull=never` `RUN` step join a `--network=none` shim container's netns so `RUN` has only `lo` and routes allowed fetches through `127.0.0.1:<port>` while direct connects fail closed? | **PASS (`build_ns_rc: 0`)**: `BUILD_RUN_VERIFIED ['lo'] ALLOWED_OK 403 101` (`errno 101` = `ENETUNREACH` on direct `1.1.1.1:80`). *(Note: `--network=container:<name>` failed rootless with `cannot use networks as rootless`; `--network=ns:<SandboxKey>` succeeded cleanly.)* | Unblocks Wave 0 dashboard image builds on rootless Fedora Silverblue with zero workarounds. |
+| **5. Host `RTM_GETROUTE` + `RTM_F_FIB_MATCH`** | Does `RTM_GETROUTE` with `RTM_F_FIB_MATCH` (`0x2000`) and `RTA_UID` return exact matched FIB prefix lengths alongside `(type, table, gateway, oif)`? | **PASS (`v4_fib_match_default_ok: true`)**: `127.0.0.1` & host self -> `LOCAL` (`dst_len: 32`); `::1` -> `LOCAL` (`dst_len: 128`); on-link LAN neighbour -> `UNICAST` (`dst_len: 24`, `scope: 253`, `has_gateway: false`); `1.1.1.1` & `9.9.9.9` -> identical `UNICAST` (`dst_len: 0`, `table: 254`, `oif: 3`, `has_gateway: true`); IPv6 on IPv4-only host -> `ENETUNREACH`. *(Without `RTM_F_FIB_MATCH`, single-lookup `RTM_GETROUTE` always echoes `dst_len: 32/128`!)* | Slice 1 host-view MUST set `RTM_F_FIB_MATCH` (`0x2000`) and compare `(type == UNICAST, dst_len == 0, table, gateway, oif)` strictly against reference routes (Decision 4b). |
+| **6. Option E Slice 2 Preview (`podman unshare` + `TUN` + `--network=ns:`)** | Can an unprivileged helper inside `podman unshare -- unshare --net` open `/dev/net/tun`, configure synthetic IPv4+IPv6 routes, pass the `tun0` fd to the host via `SCM_RIGHTS`, and attach a `--cap-drop=ALL --read-only` Podman container via `--network=ns:<path>`? | **PASS (`podman_rc: 0`)**: container saw `ifaces: ["lo", "tun0"]`, and BOTH raw IPv4 and IPv6 UDP packets sent from inside the container arrived directly on the host process's `tun0` fd (`host_received_ip_versions: [4, 6]`). *(Note: creating the netns outside `podman unshare` fails `faccessat` permission checks; creating it inside `podman unshare` aligns userns ownership cleanly.)* | De-risks Option E Slice 2 (`TUN` + `gVisor netstack`) on Fedora Silverblue SELinux Enforcing with zero root and zero `nftables`. |
+
+## Re-Running the Spike
+
+```bash
+python3 docs/prds/spikes/l1a/probe.py
+```
+
+Requires local `docker.io/library/python:3.14-bookworm` (no internet access required). Exits `0` only
+if all 6 probe groups pass and the Podman container/image inventory is unchanged afterward.
+
+## Remaining Non-Linux Items (Tracked Separately)
+
+- macOS `podman machine` parity (`PF_ROUTE` / `getifaddrs` host-view helper, `podman build --network=ns:` through the macOS remote client, and Slice 2 macOS host-side TUN tunnel) will be qualified on macOS hardware before claiming macOS support.
+- Multi-uplink / ECMP IPv6 route-comparison tests (Decision 4b) remain gated behind strict comparison by default until verified on an ECMP/dual-uplink fixture.
