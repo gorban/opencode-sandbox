@@ -1,6 +1,5 @@
-"""The four path options that name a file to read or write (`--source`, `--lock`, `--out`, `--manifest-out`): they are opened without following a
-symbolic link at the last component, the outputs are written through a new file that is renamed over the old one, and each is held to the same
-sandbox refusal as `--repo`, `--dir` and `--root`."""
+"""Gate path options: file reads do not follow the last link, outputs replace through a private file, and every path argument is refused
+when it resolves under the sandbox directory."""
 import json
 import os
 import pathlib
@@ -106,7 +105,7 @@ class TheLastComponentIsNotFollowed(Scratch):
         self.assertTrue(manifest['entries'])
 
 
-class TheFourOptionsAreHeldToTheSandboxRefusal(Scratch):
+class ThePathOptionsAreHeldToTheSandboxRefusal(Scratch):
     def setUp(self):
         super().setUp()
         self.home = self.dir / 'home'
@@ -136,6 +135,14 @@ class TheFourOptionsAreHeldToTheSandboxRefusal(Scratch):
         rep, _ = cli('tree-inventory', '--root', str(self.tree), '--lock', str(self.lock), '--manifest-out', str(self.inside / 'inventory.json'))
         self.assertTrue(self.refused(rep))
         self.assertFalse((self.inside / 'inventory.json').exists())
+
+    def test_every_other_file_argument_is_guarded_before_dispatch(self):
+        for flag in ('--base-dir', '--summary', '--output', '--template', '--template-next',
+                     '--trusted-template', '--trusted-template-next'):
+            with self.subTest(flag=flag):
+                rep, _ = cli('workflow-template', '--source', str(self.source), '--out', str(self.dir / 'masked'),
+                             flag, str(self.inside / 'candidate'))
+                self.assertTrue(self.refused(rep), rep.unchecked)
 
     def test_a_link_out_of_the_sandbox_into_it_is_refused_too(self):
         link = self.dir / 'link.template'

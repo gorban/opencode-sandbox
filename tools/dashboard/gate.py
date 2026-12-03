@@ -6253,8 +6253,8 @@ BASE_COMMANDS = ('policy-changed', 'lock-review', 'plan')
 
 def _run_command(args, rep, trees):
     """The command of `args`: returns the exit status of a command that has its own (workflow-template: 0), else None."""
-    guard = [REPO_ROOT, os.getcwd(), args.repo or REPO_ROOT, args.dir or REPO_ROOT, args.root or REPO_ROOT,
-             args.source or REPO_ROOT, args.out or REPO_ROOT, args.lock or REPO_ROOT, args.manifest_out or REPO_ROOT]
+    values = vars(args)
+    guard = [REPO_ROOT, os.getcwd()] + [values[name] for name in PATH_ARGUMENTS if values.get(name)]
     refuse_under_sandbox(guard)
     if args.today is not None and parse_iso_day(args.today) is None:
         raise CannotCheck('--today must be a calendar day YYYY-MM-DD')
