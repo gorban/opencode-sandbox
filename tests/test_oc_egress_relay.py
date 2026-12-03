@@ -1247,7 +1247,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 sub_dns._idle.append(broken_proc)
                 self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_lookup_failed"))
 
-                # Blocked subprocess lookup killed immediately when close() is called (lookup stays blocked past shutdown)
+                # Blocked subprocess lookup killed immediately when close() is called WITHOUT closing active streams cross-thread!
                 blocked_res: list[tuple[list[object], str | None]] = []
                 t_blk = threading.Thread(
                     target=lambda: blocked_res.append(sub_dns.resolve("stalled.example", 443, 30.0, lambda: True)),
@@ -1258,28 +1258,56 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 while not sub_dns._active and time.monotonic() < wait_act:
                     time.sleep(0.01)
                 time.sleep(0.05)
-                sub_dns.close()
-                t_blk.join(timeout=2.0)
+                active_proc = next(iter(sub_dns._active))
+                # Verify close() sends SIGKILL while leaving stream closing & reaping exclusively to resolve()'s owner thread!
+                from oc_egress import relay as _relay_mod
+                real_term = _relay_mod._terminate_dns_proc
+                term_callers: list[tuple[int, object]] = []
+
+                def track_term(p: object) -> None:
+                    term_callers.append((threading.get_ident(), p))
+                    real_term(p)  # type: ignore[arg-type]
+
+                main_tid = threading.get_ident()
+                with patch("oc_egress.relay._terminate_dns_proc", side_effect=track_term):
+                    sub_dns.close()
+                    t_blk.join(timeout=2.0)
                 self.assertFalse(t_blk.is_alive())
                 self.assertEqual(blocked_res, [([], "relay_inactive")])
+                # close() (main_tid) NEVER closed/reaped active_proc; ONLY resolve()'s owner thread (t_blk) did!
+                self.assertFalse(any(tid == main_tid and p is active_proc for tid, p in term_callers))
+                self.assertTrue(any(tid != main_tid and p is active_proc for tid, p in term_callers))
+                # Owner thread (_release_worker) closed streams & reaped active_proc cleanly!
+                assert active_proc.stdout is not None and active_proc.stdin is not None
+                self.assertTrue(active_proc.stdout.closed)
+                self.assertTrue(active_proc.stdin.closed)
+                self.assertIsNotNone(active_proc.returncode)
             finally:
                 sub_dns.close()
             self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_resolver_closed"))
 
-            # Checkout racing with close() terminates spawned worker cleanly
+            # Checkout passes minimal allowlisted env (never leaks parent secrets) & racing close() terminates worker outside lock
             sub_race = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
             real_popen = subprocess.Popen
+            seen_envs: list[dict[str, str]] = []
 
             def popen_then_close(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                seen_envs.append(dict(kwargs.get("env") or {}))  # type: ignore[arg-type]
                 p = real_popen(*args, **kwargs)  # type: ignore[call-overload]
                 sub_race._closed.set()
                 return p
 
-            with patch("oc_egress.relay.subprocess.Popen", side_effect=popen_then_close):
+            with (
+                patch.dict(os.environ, {"OC_TEST_SECRET_TOKEN": "top-secret"}),
+                patch("oc_egress.relay.subprocess.Popen", side_effect=popen_then_close),
+            ):
                 self.assertIsNone(sub_race._checkout_worker())
+            self.assertEqual(len(seen_envs), 1)
+            self.assertEqual(set(seen_envs[0].keys()), {"PATH", "LC_ALL"})
+            self.assertNotIn("OC_TEST_SECRET_TOKEN", seen_envs[0])
             sub_race.close()
 
-            # _read_dns_reply_line multi-chunk, oversized, and inactive paths + _parse_dns_reply_line adversarial JSON edges
+            # _read_dns_reply_line multi-chunk, trailing-bytes, reply-during-revoke, oversized, and inactive paths
             r_fd, w_fd = os.pipe()
             try:
                 os.write(w_fd, b"part1")
@@ -1290,6 +1318,21 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                     (b"part1part2", None),
                 )
                 t_part2.join(timeout=2.0)
+                # Unexpected trailing bytes after '\n' rejected!
+                os.write(w_fd, b'{"ips":["1.1.1.1"]}\nextra')
+                self.assertEqual(
+                    _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                    (None, "dns_lookup_failed"),
+                )
+                # Reply arriving concurrently with revocation fails closed as relay_inactive!
+                os.write(w_fd, b'{"ips":["1.1.1.1"]}\n')
+                active_ticks = [True, False]
+                self.assertEqual(
+                    _read_dns_reply_line(
+                        r_fd, time.monotonic() + 2.0, threading.Event(), lambda: active_ticks.pop(0) if active_ticks else False
+                    ),
+                    (None, "relay_inactive"),
+                )
                 os.write(w_fd, b"x" * 32)
                 with patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16):
                     self.assertEqual(
@@ -1306,6 +1349,8 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             self.assertEqual(_parse_dns_reply_line(b"not-json"), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b"[]"), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":"bad"}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":[2130706433]}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":[true]}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":["not-an-ip"]}'), ([], "dns_lookup_failed", False))
 
             # Relay start chmod failure, unstarted stop, accept timeout + clean stop, _accept_loop None guard

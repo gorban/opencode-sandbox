@@ -446,6 +446,19 @@ def _terminate_dns_proc(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=1.0)
 
 
+def _finish_dns_reply_line(
+    buf: bytearray,
+    nl: int,
+    closed: threading.Event,
+    is_active: Callable[[], bool],
+) -> tuple[bytes | None, str | None]:
+    if nl != len(buf) - 1:
+        return None, _ERR_DNS_FAILED
+    if closed.is_set() or not is_active():
+        return None, _ERR_RELAY_INACTIVE
+    return bytes(buf[:nl]), None
+
+
 def _read_dns_reply_line(
     fd: int,
     deadline: float,
@@ -462,11 +475,11 @@ def _read_dns_reply_line(
             continue
         chunk = os.read(fd, 4096)
         if not chunk:
-            return None, _ERR_DNS_FAILED
+            return None, _ERR_RELAY_INACTIVE if (closed.is_set() or not is_active()) else _ERR_DNS_FAILED
         buf.extend(chunk)
         nl = buf.find(b"\n")
         if nl != -1:
-            return bytes(buf[:nl]), None
+            return _finish_dns_reply_line(buf, nl, closed, is_active)
         if len(buf) > _MAX_DNS_REPLY_BYTES:
             return None, _ERR_DNS_FAILED
     return None, _ERR_RELAY_INACTIVE
@@ -482,7 +495,7 @@ def _parse_dns_reply_line(line: bytes) -> tuple[list[IPAddress], str | None, boo
     if "err" in payload:
         return [], _ERR_DNS_FAILED, True
     raw_ips = payload.get("ips")
-    if not isinstance(raw_ips, list):
+    if not isinstance(raw_ips, list) or not all(isinstance(item, str) for item in raw_ips):
         return [], _ERR_DNS_FAILED, False
     try:
         return [ipaddress.ip_address(item) for item in raw_ips], None, True
@@ -504,35 +517,51 @@ class _SubprocessDnsResolver:
     def close(self) -> None:
         self._closed.set()
         with self._lock:
-            procs = [*self._idle, *self._active]
+            idle_procs = [*self._idle]
             self._idle.clear()
-            self._active.clear()
-        for proc in procs:
+            # Kill active workers while holding _lock (never closing streams or reaping cross-thread!)
+            for proc in self._active:
+                with suppress(OSError):
+                    proc.kill()
+        for proc in idle_procs:
             _terminate_dns_proc(proc)
 
     def _checkout_worker(self) -> subprocess.Popen[bytes] | None:
+        dead_idle: list[subprocess.Popen[bytes]] = []
+        chosen: subprocess.Popen[bytes] | None = None
         with self._lock:
             while self._idle:
                 proc = self._idle.pop()
                 if proc.poll() is None:
                     self._active.add(proc)
-                    return proc
-                _terminate_dns_proc(proc)
+                    chosen = proc
+                    break
+                dead_idle.append(proc)
+        for dead in dead_idle:
+            _terminate_dns_proc(dead)
+        if chosen is not None:
+            return chosen
+        worker_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-IB", "-c", self._worker_script],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                env=worker_env,
                 close_fds=True,
             )
         except OSError:
             return None
         with self._lock:
             if self._closed.is_set():
-                _terminate_dns_proc(proc)
-                return None
-            self._active.add(proc)
+                abort = True
+            else:
+                self._active.add(proc)
+                abort = False
+        if abort:
+            _terminate_dns_proc(proc)
+            return None
         return proc
 
     def _release_worker(self, proc: subprocess.Popen[bytes], healthy: bool) -> None:
