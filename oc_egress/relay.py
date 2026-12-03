@@ -502,7 +502,7 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _parse_dns_reply_line(line: bytes) -> tuple[list[IPAddress], str | None, bool]:
     try:
         payload = json.loads(line.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except ValueError:
         return [], _ERR_DNS_FAILED, False
     if not isinstance(payload, dict):
         return [], _ERR_DNS_FAILED, False
