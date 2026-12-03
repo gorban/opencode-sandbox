@@ -17,15 +17,18 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from oc_google import text_adapter, text_turn
 from oc_google.text_adapter import SyntheticGooglePolicy, SyntheticGoogleProfile, SyntheticGoogleTextAdapter
 from oc_google.text_protocol import PROMPT_ID
 from oc_openai import session_relay
+from oc_providers.catalog import ResolvedLaunchPlan
 from oc_providers.contracts import (
-    ProviderInstanceSpec, ProviderIntegrityError, ReadinessState, SelectionState,
+    ActiveBinding, ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError,
+    ReadinessState, SelectionState,
 )
+from oc_providers.prepared_route import PreparedRouteBinding, project_prepared_route
 from tests import google_tool_continuation_cases
 
 # Collect the cases through the suite that the trusted coverage runner selects from main.
@@ -128,6 +131,170 @@ def _legacy_request(handle, token, body, *, host=None):
         relay.sendall(session_relay.relay.PROOF_PREFIX + handle.job.relay_proof
                       + session_relay.REQUEST_LENGTH.pack(len(request)) + request)
         return _http_response(_read_closed(relay))
+
+
+class _SpoofedText(str):
+    def __eq__(self, other):
+        raise AssertionError("malformed text reached equality")
+
+
+class PreparedGoogleFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.profile = SyntheticGoogleProfile("personal", "generation-1", "selection-1", (MODEL, OTHER))
+        self.config_current = Mock(return_value=True)
+        self.profile_current = Mock(return_value=True)
+        self.peer = Mock(side_effect=AssertionError("prepared preflight opened a peer"))
+        self.policy = SyntheticGooglePolicy(
+            (SCOPED, MODEL), "0" * 64, "1" * 64, LIMIT, self.root, self.config_current,
+            self.profile_current, Mock(return_value=True), self.peer,
+        )
+        self.adapter = SyntheticGoogleTextAdapter((self.profile,), self.policy)
+        self.full = self.adapter.preflight_instance(self.adapter.discover_instances()[0])
+        self.binding = PreparedRouteBinding(
+            registration=ActiveBinding("google", "registration-1", self.profile.generation,
+                                       self.profile.label, self.profile.selection_epoch),
+            auth_mode="subscription", model=MODEL, route_policy=self.full.route_policy,
+            worker_incarnation="worker-1", turn="turn-1", config_digest=self.policy.config_digest,
+            placement_digest="2" * 64, exposure_digest=None,
+        )
+        sibling = InstancePreflight(
+            ProviderInstanceSpec("claude", "work", True, "subscription"),
+            ReadinessState.READY, ("claude-fixture",), route_policy="synthetic Claude",
+        )
+        plan = ResolvedLaunchPlan((self.full, sibling), (), {}, SCOPED, MODEL, "full", "fixture")
+        self.projected = project_prepared_route(plan, self.binding).worker_plan.admitted[0]
+        self.owner = Mock(return_value=None)
+        self.allocate = Mock()
+        self.addCleanup(self.peer.assert_not_called)
+        self.addCleanup(lambda: self.assertEqual(list(self.root.iterdir()), []))
+
+    def prepare(self, **overrides):
+        inputs = {
+            "projected": self.projected, "approved_binding": self.binding,
+            "approved_full": self.full, "require_owner_current": self.owner,
+        }
+        inputs.update(overrides)
+        verified = self.adapter.verify_prepared_fixture_preflight(**inputs)
+        self.allocate(verified)
+        return verified
+
+    def assert_refused(self, **overrides):
+        with self.assertRaisesRegex(ProviderIntegrityError, "google_prepared_fixture_refused") as refused:
+            self.prepare(**overrides)
+        self.allocate.assert_not_called()
+        return refused.exception
+
+    def test_actual_projected_row_reaches_one_inert_allocation(self):
+        self.profile_current.reset_mock()
+        verified = self.prepare()
+        self.assertEqual(verified.models, (MODEL,))
+        self.assertIs(verified.handle, self.profile)
+        self.assertIsNot(verified, self.projected)
+        self.allocate.assert_called_once_with(verified)
+        self.assertEqual(self.owner.call_args_list, [call(self.binding, self.full)] * 2)
+        self.assertEqual(self.profile_current.call_args_list, [call(self.profile)] * 2)
+        self.config_current.assert_called_once_with()
+
+    def test_existing_regular_and_discovery_slots_still_refuse_the_singleton(self):
+        with patch.object(text_adapter, "_SessionJob") as job:
+            for opener in (self.adapter.open_slot, self.adapter.open_discovery_slot):
+                with self.subTest(opener=opener.__name__):
+                    with self.assertRaisesRegex(ProviderIntegrityError, "Synthetic Google slot authority changed"):
+                        with opener(
+                            self.projected, slot_index=0, slot_root=self.root, port=PORT, worker_token=TOKEN,
+                            acknowledged_exposure_digest=None, on_revoke=self.fail,
+                        ):
+                            self.fail("legacy synthetic slot accepted the singleton")
+            job.assert_not_called()
+
+    def test_other_models_and_non_model_projection_changes_refuse(self):
+        changed = {
+            "other model": replace(self.projected, models=(OTHER,)),
+            "extra model": replace(self.projected, models=(MODEL, OTHER)),
+            "missing model": replace(self.projected, models=()),
+            "other spec": replace(self.projected, spec=replace(self.full.spec, credential_ref="other")),
+            "other readiness": replace(self.projected, readiness=ReadinessState.DISCONNECTED),
+            "unexpected hold": replace(self.projected, exposure_hold=ExposureHoldSummary("pool", 1, 0, "3" * 64)),
+            "different policy": replace(self.projected, route_policy="different"),
+            "other profile": replace(self.projected, handle=replace(self.profile, generation="generation-2")),
+        }
+        for case, row in changed.items():
+            with self.subTest(case=case):
+                self.assert_refused(projected=row)
+
+    def test_wrong_binding_scope_or_policy_refuses(self):
+        registration = self.binding.registration
+        changes = (
+            {"registration": replace(registration, provider="claude")}, {"auth_mode": "api_key"},
+            {"registration": replace(registration, label="work")},
+            {"registration": replace(registration, generation="generation-2")},
+            {"registration": replace(registration, selection_epoch="selection-2")},
+            {"config_digest": "f" * 64}, {"route_policy": "different"},
+            {"exposure_digest": "3" * 64}, {"model": "unlisted"}, {"model": OTHER},
+        )
+        for values in changes:
+            with self.subTest(values=values):
+                other = replace(self.binding, **values)
+                self.assert_refused(approved_binding=other)
+
+    def test_malformed_rows_and_selection_do_not_reach_equality(self):
+        spoofed = _SpoofedText("equal fixture values")
+        for case, row in (
+            ("spec", replace(self.full, spec=replace(self.full.spec, default_model=spoofed))),
+            ("policy", replace(self.full, route_policy=spoofed)),
+            ("models", replace(self.full, models=(spoofed,))),
+            ("handle", replace(self.full, handle=replace(self.profile, selection_epoch=spoofed))),
+        ):
+            with self.subTest(case=case):
+                self.assert_refused(approved_full=row)
+        self.owner.assert_not_called()
+        for selection in ((SCOPED,), (spoofed, MODEL)):
+            with self.subTest(length=len(selection)):
+                self.adapter = SyntheticGoogleTextAdapter((self.profile,), replace(self.policy, selected=selection))
+                self.assert_refused()
+
+    def test_full_inventory_drift_and_receipt_or_profile_loss_prevent_allocation(self):
+        self.assert_refused(approved_full=replace(self.full, models=(MODEL,)))
+        changed = replace(self.profile, models=(MODEL,))
+        with patch.dict(self.adapter._profiles, {self.profile.label: changed}):
+            self.assert_refused()
+        self.config_current.return_value = False
+        self.assert_refused()
+        self.config_current.return_value = True
+        original = self.root.stat()
+        replacement = SimpleNamespace(st_dev=original.st_dev, st_ino=original.st_ino + 1)
+        with patch.object(text_adapter, "_receipt_identity", return_value=replacement):
+            self.assert_refused()
+        self.profile_current.side_effect = (True, False)
+        self.assert_refused()
+
+    def test_owner_assertion_is_required_and_rechecked_before_return(self):
+        self.assert_refused(require_owner_current=None)
+        self.owner.return_value = False
+        with patch.object(self.adapter, "preflight_instance") as read:
+            self.assert_refused()
+            read.assert_not_called()
+        self.owner.reset_mock()
+        self.owner.side_effect = (None, False)
+        self.assert_refused()
+        self.assertEqual(self.owner.call_args_list, [call(self.binding, self.full)] * 2)
+
+    def test_owner_exception_is_redacted_and_interrupt_propagates(self):
+        foreign = replace(self.binding.registration, registration_id="foreign")
+
+        def validate_registration(binding, _full):
+            if binding.registration != self.binding.registration:
+                raise RuntimeError("private registration")
+
+        self.owner.side_effect = validate_registration
+        refused = self.assert_refused(approved_binding=replace(self.binding, registration=foreign))
+        self.assertTrue(refused.__suppress_context__)
+        self.assertNotIn("private registration", str(refused))
+        self.owner.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.prepare()
+        self.allocate.assert_not_called()
 
 
 class GoogleTextAdapterTests(unittest.TestCase):
