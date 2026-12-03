@@ -94,6 +94,38 @@ def _splice_write(
     return True
 
 
+def _splice_ready_lists(
+    pairs: tuple[tuple[socket.socket, socket.socket], tuple[socket.socket, socket.socket]],
+    bufs: list[bytearray],
+    read_open: list[bool],
+    write_open: list[bool],
+) -> tuple[list[socket.socket], list[socket.socket]]:
+    rlist = [pairs[i][0] for i in (0, 1) if read_open[i] and write_open[i] and not bufs[i]]
+    wlist = [pairs[i][1] for i in (0, 1) if write_open[i] and bufs[i]]
+    return rlist, wlist
+
+
+def _splice_step(
+    pairs: tuple[tuple[socket.socket, socket.socket], tuple[socket.socket, socket.socket]],
+    bufs: list[bytearray],
+    read_open: list[bool],
+    write_open: list[bool],
+    timeout_s: float,
+) -> bool:
+    rlist, wlist = _splice_ready_lists(pairs, bufs, read_open, write_open)
+    ready_r, ready_w, _ = select.select(rlist, wlist, [], timeout_s)
+    if not ready_r and not ready_w:
+        return False
+    progressed = False
+    for i in (0, 1):
+        src, dst = pairs[i]
+        if src in ready_r and _splice_read(src, dst, bufs[i], read_open, write_open, i):
+            progressed = True
+        if dst in ready_w and bufs[i] and _splice_write(dst, bufs[i], read_open, write_open, i):
+            progressed = True
+    return progressed
+
+
 def splice_streams(
     client_sock: socket.socket,
     uds_sock: socket.socket,
@@ -115,19 +147,8 @@ def splice_streams(
         elapsed = time.monotonic() - last_activity
         if elapsed > idle_timeout_s:
             return
-        rlist = [pairs[i][0] for i in (0, 1) if read_open[i] and write_open[i] and not bufs[i]]
-        wlist = [pairs[i][1] for i in (0, 1) if write_open[i] and bufs[i]]
-        ready_r, ready_w, _ = select.select(rlist, wlist, [], min(0.1, max(0.0, idle_timeout_s - elapsed)))
-        if not ready_r and not ready_w:
-            continue
-        progressed = False
-        for i in (0, 1):
-            src, dst = pairs[i]
-            if src in ready_r:
-                progressed = _splice_read(src, dst, bufs[i], read_open, write_open, i) or progressed
-            if dst in ready_w and bufs[i]:
-                progressed = _splice_write(dst, bufs[i], read_open, write_open, i) or progressed
-        if progressed:
+        step_timeout = min(0.1, max(0.0, idle_timeout_s - elapsed))
+        if _splice_step(pairs, bufs, read_open, write_open, step_timeout):
             last_activity = time.monotonic()
 
 
