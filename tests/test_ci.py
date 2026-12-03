@@ -1,5 +1,6 @@
 """Contract checks for the portable CI runner using scratch fixtures and stubs."""
 
+import ast
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
@@ -1137,6 +1138,63 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('BASELINE_MAIN: ${{ needs.readiness.outputs.main }}', scan_steps)
         self.assertIn('BASELINE_RUN: ${{ needs.readiness.outputs.baseline-run }}', scan_steps)
         self.assertNotIn('sonar_ci.py readiness', scan_steps)
+
+    def condition_result(self, job, values, *, cancelled=False):
+        """Interpret only the boolean operations used by these workflow conditions."""
+        condition = ' '.join(stripped(self.job(job)['if'])[1:])
+
+        def compare(match):
+            key, operation, expected = match.groups()
+            return repr((values[key] == expected) == (operation == '=='))
+
+        condition = re.sub(r"([\w.]+) (==|!=) '([^']*)'", compare, condition)
+        condition = condition.replace('always()', 'True').replace('!cancelled()', repr(not cancelled))
+        condition = condition.replace('&&', 'and').replace('||', 'or')
+
+        def boolean(node):
+            if isinstance(node, ast.Constant) and type(node.value) is bool:
+                return node.value
+            if isinstance(node, ast.BoolOp):
+                operands = [boolean(item) for item in node.values]
+                return all(operands) if isinstance(node.op, ast.And) else any(operands)
+            self.fail(f'Unexpected job condition syntax: {ast.dump(node)}')
+
+        return boolean(ast.parse(condition, mode='eval').body)
+
+    def test_publish_and_retry_need_compatible_successful_predecessors(self):
+        cases = (
+            ('main publishes', {'target': 'main', 'readiness': 'skipped'}, (True, False)),
+            ('failed main readiness', {'target': 'main', 'readiness': 'failure'}, (False, False)),
+            ('ready PR publishes only', {}, (True, False)),
+            ('moving main retries readiness', {'ready': 'false', 'ready_retry': 'true', 'scan': 'skipped'},
+             (False, True)),
+            ('ready and retry contradict', {'ready_retry': 'true', 'scan': 'skipped'}, (False, False)),
+            ('readiness failed', {'readiness': 'failure', 'ready': 'false', 'ready_retry': 'true', 'scan': 'skipped'},
+             (False, False)),
+            ('readiness cancelled', {'readiness': 'cancelled', 'ready_retry': 'true'}, (False, False)),
+            ('unrelated skipped readiness', {'readiness': 'skipped', 'scan': 'skipped', 'validate_retry': 'true'},
+             (False, False)),
+            ('recoverable scan', {'scan_retry': 'true'}, (True, True)),
+            ('failed scan cannot retry', {'scan': 'failure', 'scan_retry': 'true'}, (True, False)),
+            ('cancelled workflow', {'scan_retry': 'true', 'cancelled': True}, (False, False)),
+        )
+        for name, changes, expected in cases:
+            with self.subTest(name=name):
+                values = {
+                    'vars.SONAR_CI_ANALYSIS': 'on',
+                    'needs.validate.result': 'success',
+                    'needs.validate.outputs.skip': 'false',
+                    'needs.validate.outputs.target': changes.get('target', '7'),
+                    'needs.validate.outputs.retry': changes.get('validate_retry', 'false'),
+                    'needs.readiness.result': changes.get('readiness', 'success'),
+                    'needs.readiness.outputs.ready': changes.get('ready', 'true'),
+                    'needs.readiness.outputs.retry': changes.get('ready_retry', 'false'),
+                    'needs.scan.result': changes.get('scan', 'success'),
+                    'needs.scan.outputs.retry': changes.get('scan_retry', 'false'),
+                }
+                results = tuple(self.condition_result(job, values, cancelled=changes.get('cancelled', False))
+                                for job in ('scan', 'retry'))
+                self.assertEqual(results, expected)
 
     def test_only_the_scan_step_holds_the_token_and_only_scan_has_the_environment(self):
         self.assertEqual(list(self.consumer_jobs), ['validate', 'readiness', 'scan', 'retry'])

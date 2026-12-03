@@ -60,6 +60,8 @@ META = 'meta.json'
 RECEIPT = 'receipt.json'
 STATE = 'state.json'
 BASELINE = 'baseline.json'
+BASELINE_RUN_OUTPUT = 'baseline-run'
+REVISION_MISMATCH = 'GitHub no longer matches the validated revision'
 PROPERTIES = 'sonar-project.properties'
 SETTINGS = Path(__file__).resolve().with_name(PROPERTIES)
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -351,7 +353,7 @@ def bound_receipt(opts):
     base = bound if receipt['pr'] is None else checkout.main_at_or_after(cloud.github, bound)
     revision = receipt_revision(receipt, base)
     if revision_for(run, base, receipt['pr']) != revision:
-        fail('GitHub no longer matches the validated revision')
+        fail(REVISION_MISMATCH)
     return run, receipt, revision
 
 
@@ -364,9 +366,9 @@ def readiness(opts):
     if checkout.main_at_or_after(cloud.github, revision.base) != revision.base:
         raise Skip('Main moved during baseline readiness', retry=True)
     if revision_for(run, revision.base, receipt['pr']) != revision:
-        fail('GitHub no longer matches the validated revision')
+        fail(REVISION_MISMATCH)
     output('main', revision.base)
-    output('baseline-run', baseline_run)
+    output(BASELINE_RUN_OUTPUT, baseline_run)
     output('retry', 'false')
     output('ready', 'true')
 
@@ -433,7 +435,7 @@ def prepare(opts):
              'baseline': None}
     write_json(opts.work / STATE, state)
     output('main', base)
-    output('baseline-run', state['baseline_run'] or '')
+    output(BASELINE_RUN_OUTPUT, state['baseline_run'] or '')
 
 
 def baseline(opts):
@@ -527,7 +529,7 @@ def admitted(run, receipt, state, revision):
     does: a retry binds to it. A main run never publishes over a newer main analysis.
     """
     if revision_for(run, state['base'], receipt['pr']) != revision:
-        fail('GitHub no longer matches the validated revision')
+        fail(REVISION_MISMATCH)
     if current_policy() != state['policy']:
         fail('The Sonar gate policy changed during this run')
     if revision.number:
@@ -616,7 +618,7 @@ def main(argv=None):
             if opts.phase == 'readiness':
                 output('ready', 'false')
                 output('main', '')
-                output('baseline-run', '')
+                output(BASELINE_RUN_OUTPUT, '')
         return 0
 
 
