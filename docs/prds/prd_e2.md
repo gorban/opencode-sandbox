@@ -16,6 +16,14 @@ Parent: [prd_e](prd_e.md)
         client rejects the entire certificate if any single SAN violates the CA constraint).
 - [ ] Deliver it to the pod read-only at a fixed path, e.g. `/run/oc-tls/{cert.pem,key.pem,ca.pem}`,
       with env vars `OC_TLS_CERT`/`OC_TLS_KEY`. Document examples for Vite, Next, Node, Python and Caddy.
-- [ ] The key in the pod is readable by the agent (it serves the app). Accept this: it's valid only for
-      that instance's name.
+- [ ] The key in the pod is readable by the agent (it serves the app). Accepted scope depends on the
+      CA profile selected in [prd_e1](prd_e1.md):
+      - **Variant E (recommended):** valid solely for `feat-a.<suffix>` (DNS-only, all IPs excluded).
+      - **Variant C (or `prd_f` variant L):** valid for `feat-a.<suffix>` plus any issued loopback IP
+        SANs (`127.0.0.1`, `::1`), which lets an in-pod agent holding the leaf key impersonate
+        loopback IP-literal HTTPS endpoints on the host.
+      - **Variant D (fallback):** valid for `feat-a.<suffix>`, `localhost`, and loopback IP SANs
+        (`127.0.0.1`, `::1`), which lets an in-pod agent holding the leaf key impersonate
+        `https://localhost` and loopback IP HTTPS services on the host (see [prd_e1](prd_e1.md)
+        finding 4).
 - [ ] Remove the leaf with `-d -i NAME -a`.

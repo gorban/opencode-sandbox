@@ -171,9 +171,9 @@ Recommended setup:
   With `MISE_PARANOID=1`, record trust of `tools/mise.toml` explicitly (`mise trust`) in the isolated
   state dir once (tested: untrusted refused, trusted works). Never run
   `mise use -g` or touch `~/.config/mise`.
-- **Calling**: `mise --cd "$TOOLS_DIR" exec -- mkcert|certutil|openssl ARGS` with absolute paths in
-  ARGS. Not `mise which` (returns a wrapper script, fails for lazy tools). One call costs about
-  20 ms.
+- **Calling**: `mise --cd "$TOOLS_DIR" exec -- certutil|openssl ARGS` with absolute paths in
+  ARGS (Option A drops `mkcert`). Not `mise which` (returns a wrapper script, fails for lazy tools).
+  One call costs about 20 ms.
 - **Lock generator version**: the installer gives users the newest mise (2026.11.8 writes
   `lockfile_version = 4`; the committed lock is 3 from 2026.10.21), so a byte comparison of a
   regenerated lock is not reproducible. Options:
@@ -190,12 +190,12 @@ Recommended setup:
     mise upgrade needs a lock-format commit.
   Do not use a bare `diff` of lock files as a check.
 - **Install**: when a TLS feature is first used, run `mise --cd "$TOOLS_DIR" install` (no-op in 30 ms
-  when everything is present) and print `installing pinned tools (mkcert, nss, openssl) from the
+  when everything is present) and print `installing pinned tools (nss, openssl) from the
   checksummed lock; about 80 MB` before it. Do it once per command, not per call. This gives lazy
   behaviour at feature level and avoids the shim problem.
 - **Failure messages**: `mise` missing: `oc-sandbox: mise is required for local HTTPS (https://mise.jdx.dev); it is not installed automatically`
   (check with `command -v mise` before anything else; never auto-install). Install failure: print mise's
-  own last lines, plus `check network access to github.com and conda.anaconda.org`; a checksum
+  own last lines, plus `check network access to conda.anaconda.org`; a checksum
   mismatch is fatal, never retried with `locked = false`.
 - **Trust handling**: do not use `mkcert -install`/`-uninstall`. Use the pinned certutil directly on
   every existing db in the target list under "Where the browsers keep their NSS dbs" (including the
@@ -222,17 +222,20 @@ Recommended setup:
   DNS-only constrained CA still signs a leaf for `192.0.2.7` (shown), so a leaked key could impersonate
   arbitrary IP endpoints. Two forms, both tested (final choice belongs to [prd_e1](prd_e1.md); never
   ship neither):
-  - **Variant L** (loopback only): `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`
+  - **Variant L** (loopback only; includes both dotted and bare suffix per [prd_e1](prd_e1.md)):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:0:0:0:0:0:0:0:1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`
     Needed if leaves carry `127.0.0.1`/`::1` SANs. Not `IP:::1/128`: OpenSSL 3.5 rejects it.
-  - **Variant E** (no IPs at all, which spike e1 leans towards): `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::`
-    Leaves then carry only DNS names.
-  Issue leaves either with mkcert (`CAROOT=... mkcert -ecdsa -cert-file ... -key-file ...`, names
-  validated first; fixed 2y3m lifetime) or, preferably, with OpenSSL directly (any lifetime, clean
-  subject). OpenSSL issuance requirements (tested in probe section 4b): generate keys under `umask 077`;
+  - **Variant E** (no IPs at all, recommended in [prd_e1](prd_e1.md); includes both dotted and bare suffix):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0`
+    Leaves then carry only DNS names. (The spike-f probe tested the dotted entry alone; production CA
+    profiles must list both `.oc-sandbox.internal` and the bare `oc-sandbox.internal` so the default
+    instance verifies as measured in [prd_e1](prd_e1.md).)
+  Issue leaves with pinned OpenSSL directly (Option A selected 2026-12-02: 30-day validity, clean
+  subject, EC P-256, full control of SANs). OpenSSL issuance requirements (tested in probe section 4b): generate keys under `umask 077`;
   sign with a **script-written** extensions file (`basicConstraints=critical,CA:FALSE`, `keyUsage`,
   `extendedKeyUsage=serverAuth`, the validated SANs only); **never** `-copy_extensions` from a CSR; use a
-  fresh serial (`-CAcreateserial` with a serial file). With OpenSSL + certutil mkcert is **unused** and
-  could be dropped from the pins; see the open decision below.
+  fresh serial (`-CAcreateserial` with a serial file). With OpenSSL + certutil, `mkcert` is **unused**
+  and dropped from `tools/mise.toml` and `tools/mise.lock`.
 - **Tests**: a probe like `probe.sh` in `tests/` with a scratch `HOME` and scratch `XDG_*_HOME`, a
   validated unique scratch directory and a guarded delete (reuse `scratch_base_ok` and `remove_run_dir`),
   `set -u -o pipefail`, explicit checks of every operation and its resulting state, and an expected
@@ -269,10 +272,10 @@ Recommended setup:
 - [x] Spike: `conda:nss` gives a working `certutil` (3.118, no missing libs) that edits NSS SQL
       databases and works with mkcert; tested on scratch dbs only (branch spike-f). Real `~/.pki/nssdb`
       and Firefox profiles were deliberately not edited.
-- [ ] `tools/mise.toml` + `tools/mise.lock` in this repo for host-side tools: mkcert 1.4.4
-      (`aqua:FiloSottile/mkcert`), certutil (`conda:nss` 3.118) and OpenSSL (`conda:openssl` 3.5.9,
-      needed: the devbox has none). Start from `docs/prds/spikes/f/`. The script calls them through
-      `mise --cd "$TOOLS_DIR" exec --`, never from `~/opencode-sandbox`.
+- [ ] `tools/mise.toml` + `tools/mise.lock` in this repo for host-side tools: certutil (`conda:nss`
+      3.118) and OpenSSL (`conda:openssl` 3.5.9, needed: the devbox has none). `mkcert` is dropped per
+      the 2026-12-02 Option A decision below. Start from `docs/prds/spikes/f/`. The script calls them
+      through `mise --cd "$TOOLS_DIR" exec --`, never from `~/opencode-sandbox`.
 - [ ] mise itself is a prerequisite (documented in the README; already installed here at
       `~/.local/bin/mise`). The script fails clearly if it's missing (message above) and never
       auto-installs mise.
@@ -300,19 +303,19 @@ Recommended setup:
 - [ ] Lock check by content (`lockcmp.py`) plus the recorded generator version; do not diff lock files.
 - [ ] Tests run tools with a scratch `HOME` and scratch `XDG_*_HOME` and fingerprint the real NSS
       locations (listed above) before and after.
-- [ ] `mise lock` regeneration procedure in the README (`lockfile_platforms` is set; needs network and
-      possibly `GITHUB_TOKEN`); a CI or test check that `mise.lock` matches `mise.toml`.
-- [ ] (decision needed) Leaf issuance: mkcert or OpenSSL?
-      - **mkcert** (about 0.25 day on top of the common work): one command, but fixed 2y3m lifetime
-        (so no 30-day leaves as in prd_e2), RSA by default (`-ecdsa` for P-256), `user@host (Full
-        Name)` in the subject unless `-csr` is used, no name validation (issues out-of-constraint
-        certs). Keeps the pin on mkcert and matches prd_e1.
-      - **OpenSSL + certutil** (about 0.5 day: extensions file, serial handling, name validation,
-        tests; the issuance path is already probed in section 4b): 30-day leaves, clean subject, P-256,
-        full control of SANs. **mkcert is then unused and can be dropped from the pins** (smaller lock,
-        one less unsigned download). This **overrides prd_e1's decision** "mkcert installs trust and
-        issues leaves", which also needs the trust-by-certutil change above.
-      - Recommendation: OpenSSL + certutil.
+- [ ] `mise lock` regeneration procedure in the README (`lockfile_platforms` is set; needs network
+      access to `conda.anaconda.org`); a CI or test check that `mise.lock` matches `mise.toml`.
+- [x] **Decision (2026-12-02, Option A, `prd-f-reserve`):** Leaf issuance and NSS trust use **OpenSSL +
+      `certutil` directly** (`mkcert` dropped from `tools/mise.toml` and `tools/mise.lock`).
+      - **mkcert** (not chosen; about 0.25 day on top of the common work): one command, but fixed 2y3m
+        lifetime (so no 30-day leaves as in prd_e2), RSA by default (`-ecdsa` for P-256), `user@host
+        (Full Name)` in the subject unless `-csr` is used, no name validation (issues out-of-constraint
+        certs), and keeps an unsigned download in the lock.
+      - **OpenSSL + certutil** (selected; about 0.5 day: extensions file, serial handling, name
+        validation, tests; the issuance path is already probed in section 4b): 30-day leaves, clean
+        subject, P-256, full control of SANs. **mkcert is unused and dropped from the pins** (smaller
+        lock, one less unsigned download), overriding the initial `prd_e1` `mkcert` plan alongside the
+        direct `certutil` trust change above.
 - [x] Update [prd_e2](prd_e2.md) (coordinator, `prd-f-reserve`): `localhost` cannot be in a leaf
       under this CA; leaves carry IP SANs only under variant L (otherwise DNS names only); validate
       names before issuing.

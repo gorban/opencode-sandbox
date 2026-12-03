@@ -2,9 +2,12 @@
 
 Parent: [prd_e](prd_e.md)
 
-**Decision (2026-11-15):** a dedicated CA created with OpenSSL, name-constrained to
-`.oc-sandbox.internal`. mkcert (pinned via mise, [prd_f](prd_f.md)) installs trust and issues leaves
-from that CAROOT. Rejected: a separate unconstrained mkcert CA, and reusing api-agent's mkcert CA.
+**Decision (2026-11-15; updated 2026-12-02 per [prd_f](prd_f.md)):** a dedicated CA created with
+OpenSSL, name-constrained to `.oc-sandbox.internal` (plus bare `oc-sandbox.internal`) with explicit
+IP constraints. Pinned OpenSSL issues leaves directly and pinned `certutil` installs/removes NSS
+trust directly (Option A in [prd_f](prd_f.md); supersedes the initial `mkcert` plan, and `mkcert`
+is dropped from `tools/mise.toml`). Rejected: a separate unconstrained mkcert CA, reusing
+api-agent's mkcert CA, and `mkcert -install` / `mkcert` leaf issuance.
 Note for testing: a few older clients ignore name constraints; list the ones found.
 
 **Spike result (2026-11-15, branch `spike-e1`):** all 9 clients tested (12 test paths) enforce the name
@@ -251,10 +254,10 @@ leaves in the same run; the message and separate control endpoint do not prove t
 
 ### CA (create once; host-only; key 0600)
 
-**Recommended: variant E** (instance names only; every IP SAN denied) with prd_e2 dropping the `localhost`,
-`127.0.0.1` and `::1` SANs. In pods the instance name already maps to `127.0.0.1` through `--add-host`, so
-tools use `https://feat-a.oc-sandbox.internal:PORT`. **Fallback: D** (keeps prd_e2 as it is) with the
-loopback risk in finding 4. C is not recommended: it keeps the `127.0.0.0/8` impersonation reach. Never A, B or F: they leave IP SANs
+**Recommended: variant E** (instance names only; every IP SAN denied) with prd_e2 issuing DNS-only
+SANs (dropping `localhost`, `127.0.0.1` and `::1`). In pods the instance name already maps to `127.0.0.1`
+through `--add-host`, so tools use `https://feat-a.oc-sandbox.internal:PORT`. **Fallback: D** (selects
+`prd_e2`'s optional `localhost` + loopback IP SAN profile) with the loopback risk in finding 4. C is not recommended: it keeps the `127.0.0.0/8` impersonation reach. Never A, B or F: they leave IP SANs
 unconstrained. Changing the constraints later means a new CA and a new trust installation (admin prompt on the host), so decide
 before the first `-i`.
 
@@ -344,8 +347,9 @@ If the suffix changes (prd_d2), change the first two entries and keep both the d
 
 Rules the probes support: EC P-256; `CN` = the primary DNS name (never an IP; `localhost` only under D); every
 SAN inside the constraints; `serverAuth` only; `CA:FALSE`; short validity (30 days). Wildcards are accepted
-by all clients but not needed. The host script should issue leaves directly with OpenSSL (it knows the profile, and
-`mkcert` is then only needed for `-install`, if at all; see the open item on mkcert).
+by all clients but not needed. The host script issues leaves directly with pinned OpenSSL using this profile
+and manages NSS trust directly with pinned `certutil` (Option A in [prd_f](prd_f.md); `mkcert` is not used
+for `-install` or leaf issuance).
 
 ### Risk statement for the PRD
 
@@ -413,7 +417,7 @@ by all clients but not needed. The host script should issue leaves directly with
   |---|---|---|---|---|
   | **E (recommended)** | `*.oc-sandbox.internal` and the bare name only; every IP denied | smallest blast radius: a leaked key cannot touch loopback services or any IP-literal site | prd_e2 drops `localhost`/`127.0.0.1`/`::1` SANs; tools and examples must use the instance name (already `127.0.0.1` in pods via `--add-host`) | CA: same as D; prd_e2 and examples: about 2-3 hours |
   | C | instance names + all of `127.0.0.0/8` and `::1` | IP SANs for loopback possible | a leaked key can still impersonate `https://127.x.y.z:PORT` services on the host; saves little over E | about 1 hour |
-  | D (fallback) | C + `localhost` and every `*.localhost` | prd_e2 unchanged; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
+  | D (fallback) | C + `localhost` and every `*.localhost` | selects `prd_e2`'s `localhost` + loopback IP SAN option; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
 
   The choice is fixed when the CA is created.
 - [x] **Correction for prd_e2** (applied in `prd-f-reserve`): with E, issue the leaf with SAN
@@ -421,9 +425,8 @@ by all clients but not needed. The host script should issue leaves directly with
       by variant D; under A, B, C, E and F every client rejects the whole certificate). Leaf rules:
       `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`, 30 days, EC P-256, never `CN=<IP>`
       (rejected by OpenSSL/curl/Python/Node/libpq).
-- [ ] Issue leaves with OpenSSL from the host script using the leaf profile (rather than `mkcert`): mkcert
-      leaf generation is untested here. If mkcert is kept for `-install`, test that it accepts an EC
-      PKCS#8 `rootCA-key.pem` and that its leaves have no CN outside the constraints.
+- [ ] Issue leaves with pinned OpenSSL from the host script using the leaf profile above (Option A in
+      [prd_f](prd_f.md); `mkcert` is dropped and is not used for leaf issuance or `-install`).
 - [x] Verify on the real host: Firefox and Chrome in throwaway profiles rejected E's out-of-constraint
       DNS and IPv4 leaves, with E's in-constraint and all three X controls accepted (branch `spike-e1`;
       six-case subset and limits above).
