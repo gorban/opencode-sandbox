@@ -199,14 +199,19 @@ isolation** — never `ThreadPoolExecutor` inside one supervised process.
 - [ ] `(decision needed)` Decide whether to adopt Option O1-D (`push` to `main` +
   `$GITHUB_STEP_SUMMARY` suite timings).
 - [x] Implement Phase O-A Item 1 (`O1-A1 + O1-C1`) after Gate 1 walkthrough review (`#302`, `#306`):
-  merged in PR `#310` (`5bf4fe92`), reducing hosted `ubuntu-24.04` `oc-sandbox PR / tests` from
-  `6m 47s` to `2m 45s` across all `138/138` suites (with `quality` overlapped concurrently in
-  `22s`, cutting total `oc-sandbox PR` wall clock from `~7m 14s` to `~2m 51s`, `~2.5x–2.6x`
-  speedup; post-merge `main` Sonar baseline `47150579164` and baselines `47150511197` green).
+  merged in PR `#310` (`5bf4fe92`, post-merge `main` Sonar baseline `47150579164` and baselines
+  `47150511197` green). Initial hosted `ubuntu-24.04` observations across all `138/138` suites
+  (vs `6m 47s` `tests` + `23s` serial `quality` on PR `#306` R5): PR `#310` run `47127063596`
+  attempt 1 (`6c5dcb71`) completed first-pass end-to-end in `2m 48s` (`tests` `2m 43s` overlapped
+  with `quality` `25s`, `oc-sandbox / required` `2s`); final-head run `47144979712` (`bbbb55b9`)
+  passed `quality` (`22s`) in attempt 1 (when `tests` hit `test_openai_session_broker.py:690`) and
+  passed `tests` (`2m 45s`) + `oc-sandbox / required` (`6s`) on attempt 2; post-merge first-pass
+  PR `#313` run `47154032526` attempt 1 (`4263040f`) completed in `3m 02s` (`tests` `2m 52s`
+  overlapped with `quality` `17s`). Sustained p50/p90 and failure-rate conclusions remain open.
 - [ ] Follow-up flake fix: resolve the pre-existing 3-thread exposure-hold shutdown race in
   `oc_openai/session_broker.py` / `tests/test_openai_session_broker.py:690` surfaced once under
   `--jobs auto` (`_watch_revocation` can `shutdown(SHUT_RDWR)` a newly accepted peer before
   `_handle_peer` writes `403 Forbidden`).
-- [ ] Implement remaining selected O1 optimizations (`O1-B` caching / `O1-D` timing summaries) and
-  measure before/after hosted p50/p90 durations, overall failure rate, and `mise` 403 count across
-  >=20 consecutive runs.
+- [ ] Implement any further O1 optimizations selected by the maintainer (proposed `O1-B` caching /
+  `O1-D` timing summaries, currently undecided) and measure sustained before/after hosted p50/p90
+  durations, overall failure rate, and `mise` 403 count across `>= 20` consecutive runs.
