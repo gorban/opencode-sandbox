@@ -60,7 +60,6 @@ jobs:
       pull-requests: read
     outputs:
       skip: ${{ steps.validate.outputs.skip }}
-      retry: ${{ steps.validate.outputs.retry }}
       target: ${{ steps.validate.outputs.target }}
       head: ${{ steps.validate.outputs.head }}
     steps:
@@ -91,19 +90,62 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Wait before entering the shared publisher group, so main can publish the baseline.
+  readiness:
+    name: Find the verified main coverage baseline
+    needs: validate
+    if: >-
+      needs.validate.result == 'success' && !cancelled()
+      && needs.validate.outputs.skip != 'true'
+      && needs.validate.outputs.target != 'main'
+      && needs.validate.outputs.target != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+      retry: ${{ steps.ready.outputs.retry }}
+      main: ${{ steps.ready.outputs.main }}
+      baseline-run: ${{ steps.ready.outputs.baseline-run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-validated
+          path: ${{ runner.temp }}/validated
+      - name: Wait for the baseline without the Sonar token
+        id: ready
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          exec python3 -IB trusted/tools/ci/sonar_ci.py readiness --trusted trusted
+          --input "$RUNNER_TEMP/validated"
+
   # The only job with the environment. Only its last step has the token.
   scan:
     name: Publish coverage to SonarQube Cloud
-    needs: validate
-    if: ${{ needs.validate.result == 'success' && needs.validate.outputs.skip != 'true' }}
+    needs: [validate, readiness]
+    if: >-
+      always() && !cancelled() && needs.validate.result == 'success'
+      && needs.validate.outputs.skip != 'true'
+      && ((needs.validate.outputs.target == 'main' && needs.readiness.result == 'skipped')
+      || (needs.validate.outputs.target != 'main' && needs.validate.outputs.target != ''
+      && needs.readiness.result == 'success' && needs.readiness.outputs.ready == 'true'
+      && needs.readiness.outputs.retry == 'false'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: sonar-analysis
-    # One scan at a time per pull request (or for main), whether a run came from the producer or
-    # from a dispatched retry. `target` is the PR number GitHub resolved in validate, or 'main'.
+    # Sonar's task witness is project-wide, so main, pull requests and retries publish together.
     concurrency:
-      group: sonar-analysis-scan-${{ needs.validate.outputs.target }}
+      group: sonar-analysis-scan-project
       cancel-in-progress: false
+      queue: max
     permissions:
       actions: read
       contents: read
@@ -125,6 +167,8 @@ jobs:
         id: prepare
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          BASELINE_MAIN: ${{ needs.readiness.outputs.main }}
+          BASELINE_RUN: ${{ needs.readiness.outputs.baseline-run }}
         run: >-
           exec python3 -IB trusted/tools/ci/sonar_ci.py prepare --trusted trusted
           --input "$RUNNER_TEMP/validated" --work "$RUNNER_TEMP/work"
@@ -165,10 +209,16 @@ jobs:
   # same producer run, up to twice: three tries in all.
   retry:
     name: Retry against the newer main
-    needs: [validate, scan]
+    needs: [validate, readiness, scan]
     if: >-
-      always() && vars.SONAR_CI_ANALYSIS == 'on'
-      && (needs.validate.outputs.retry == 'true' || needs.scan.outputs.retry == 'true')
+      always() && !cancelled() && vars.SONAR_CI_ANALYSIS == 'on'
+      && needs.validate.result == 'success'
+      && needs.validate.outputs.target != 'main' && needs.validate.outputs.target != ''
+      && ((needs.readiness.result == 'success' && needs.readiness.outputs.ready == 'false'
+      && needs.readiness.outputs.retry == 'true' && needs.scan.result == 'skipped')
+      || (needs.readiness.result == 'success' && needs.readiness.outputs.ready == 'true'
+      && needs.readiness.outputs.retry == 'false' && needs.scan.result == 'success'
+      && needs.scan.outputs.retry == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

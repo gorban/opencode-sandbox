@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -543,6 +544,149 @@ class BaselineTest(unittest.TestCase):
                 cloud.verify_metrics(MAIN_REVISION, {'oc_controller.py': CORE_COUNTS}, {'oc_controller.py'})
 
 
+class ReadinessTest(unittest.TestCase):
+    def test_waits_for_a_completed_main_run_before_exposing_the_candidate(self):
+        name = f'sonar-baseline-{MAIN}'
+        main_run = consumer_run(9, status='in_progress')
+        reads = []
+
+        def read(endpoint):
+            reads.append(endpoint)
+            if endpoint.startswith('actions/workflows/'):
+                return {'workflow_runs': [dict(main_run)]}
+            self.assertEqual(endpoint, f'actions/runs/9/artifacts?name={name}')
+            self.assertEqual(main_run['status'], 'completed')
+            return {'artifacts': [{'name': name, 'expired': False}]}
+
+        def finish_main(_seconds):
+            main_run['status'] = 'completed'
+
+        with actions_env() as root:
+            directory = validated(root)
+            with patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(checkout, 'main_at_or_after', return_value=MAIN), \
+                    patch.object(ci, 'revision_for', return_value=PR_REVISION), \
+                    patch.object(cloud, 'github', side_effect=read), \
+                    patch.object(ci.time, 'sleep', side_effect=finish_main) as slept, \
+                    patch.object(checkout, 'checkout', side_effect=AssertionError('fetched analyzed tree')):
+                self.assertEqual(ci.main(['readiness', '--input', str(directory)]), 0)
+            slept.assert_called_once_with(20)
+            self.assertEqual(sum('/artifacts?' in endpoint for endpoint in reads), 1)
+            self.assertEqual(outputs(root), {'ready': 'true', 'retry': 'false',
+                                             'main': MAIN, 'baseline-run': '9'})
+
+    def test_moved_main_yields_only_a_recoverable_retry(self):
+        with actions_env() as root:
+            directory = validated(root)
+            with patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(checkout, 'main_at_or_after', side_effect=[MAIN, NEWER]), \
+                    patch.object(ci, 'revision_for', return_value=PR_REVISION), \
+                    patch.object(ci, 'find_baseline', return_value=9), redirect_stdout(StringIO()):
+                self.assertEqual(ci.main(['readiness', '--input', str(directory)]), 0)
+            self.assertEqual(outputs(root), {'ready': 'false', 'retry': 'true', 'main': '',
+                                             'baseline-run': '', 'skip': 'true'})
+
+    def test_changed_head_and_baseline_lookup_failure_have_no_retry_authority(self):
+        with actions_env() as root:
+            directory = validated(root)
+            with patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(checkout, 'main_at_or_after', return_value=MAIN), \
+                    patch.object(ci, 'revision_for', return_value=PR_REVISION) as resolved, \
+                    patch.object(ci, 'find_baseline', side_effect=PublishError('unavailable')) as find:
+                with self.assertRaisesRegex(PublishError, 'unavailable'):
+                    ci.main(['readiness', '--input', str(directory)])
+                self.assertEqual(outputs(root), {})
+                find.side_effect = None
+                find.return_value = 9
+                resolved.side_effect = [PR_REVISION, ci.Skip('changed head')]
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(ci.main(['readiness', '--input', str(directory)]), 0)
+            self.assertEqual(outputs(root), {'ready': 'false', 'retry': 'false', 'main': '',
+                                             'baseline-run': '', 'skip': 'true'})
+
+    def test_requires_the_same_resolved_pr_after_waiting(self):
+        with actions_env() as root:
+            directory = validated(root)
+            with patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(checkout, 'main_at_or_after', return_value=MAIN), \
+                    patch.object(ci, 'revision_for', side_effect=[PR_REVISION, MAIN_REVISION]), \
+                    patch.object(ci, 'find_baseline', return_value=9), \
+                    self.assertRaisesRegex(PublishError, 'no longer matches'):
+                ci.main(['readiness', '--input', str(directory)])
+            self.assertEqual(outputs(root), {})
+
+    def test_main_cannot_enter_the_pr_wait(self):
+        bound = (producer_run(event='push'), {'pr': None}, MAIN_REVISION)
+        with patch.object(ci, 'bound_receipt', return_value=bound), \
+                patch.object(ci, 'find_baseline', side_effect=AssertionError('waited')), \
+                self.assertRaisesRegex(PublishError, 'Only a pull request'):
+            ci.readiness(SimpleNamespace())
+
+
+class BaselinePointerTest(unittest.TestCase):
+    name = f'sonar-baseline-{MAIN}'
+
+    def verify(self, run, artifacts, *, base=MAIN, run_id='9', revision=PR_REVISION):
+        with patch.dict(os.environ, {'BASELINE_MAIN': base, 'BASELINE_RUN': run_id}, clear=True), \
+                patch.object(cloud, 'github', side_effect=[run, artifacts]):
+            return ci.verify_baseline_pointer(revision, MAIN)
+
+    @staticmethod
+    def listing(*artifacts):
+        return {'total_count': len(artifacts), 'artifacts': list(artifacts)}
+
+    def test_pointer_format_and_main_refusal_precede_github_reads(self):
+        cases = (('missing base', '', '9', PR_REVISION), ('invalid SHA', 'A' * 40, '9', PR_REVISION),
+                 ('leading zero', MAIN, '09', PR_REVISION), ('unicode digit', MAIN, '9٠', PR_REVISION),
+                 ('too long', MAIN, '9' * 21, PR_REVISION), ('main SHA', MAIN, '', MAIN_REVISION),
+                 ('main run ID', '', '9', MAIN_REVISION))
+        for description, base, run_id, revision in cases:
+            with self.subTest(description=description), \
+                    patch.dict(os.environ, {'BASELINE_MAIN': base, 'BASELINE_RUN': run_id}, clear=True), \
+                    patch.object(cloud, 'github', side_effect=AssertionError('looked up')):
+                with self.assertRaises(PublishError):
+                    ci.verify_baseline_pointer(revision, MAIN)
+
+    def test_unverified_run_and_malformed_artifacts_refuse_without_retry(self):
+        valid = {'name': self.name, 'expired': False}
+        wrong_run = (None, consumer_run(8), consumer_run(9, status='in_progress'), consumer_run(9, head_sha=OLD),
+                     consumer_run(9, repository=None), HTTPError('https://example.invalid', 404, '', {}, None))
+        for run in wrong_run:
+            with self.subTest(run=run), self.assertRaises(PublishError):
+                self.verify(run, self.listing(valid))
+        invalid = (None, {}, {'total_count': True, 'artifacts': [valid]}, {'total_count': 2, 'artifacts': [valid]},
+                   self.listing(None), self.listing({'expired': False}), self.listing({'name': self.name}),
+                   self.listing(valid, valid), HTTPError('https://example.invalid', 404, '', {}, None))
+        for artifacts in invalid:
+            with self.subTest(artifacts=artifacts), self.assertRaises(PublishError):
+                self.verify(consumer_run(9), artifacts)
+
+    def test_only_absence_from_an_authenticated_run_can_retry(self):
+        for artifacts in (self.listing(), self.listing({'name': self.name, 'expired': True})):
+            with self.subTest(artifacts=artifacts), self.assertRaises(ci.Skip) as stopped:
+                self.verify(consumer_run(9), artifacts)
+            self.assertTrue(stopped.exception.retry)
+
+    def test_a_valid_but_superseded_candidate_releases_the_slot_before_checkout(self):
+        run = producer_run()
+        receipt = {'base': MAIN}
+        revision = checkout.Revision(HEAD, NEWER, 7, 'fix/core', FORK)
+        valid = self.listing({'name': self.name, 'expired': False})
+        with actions_env() as root, patch.dict(os.environ, {'BASELINE_MAIN': MAIN, 'BASELINE_RUN': '9'}), \
+                patch.object(ci, 'bound_receipt', return_value=(run, receipt, revision)), \
+                patch.object(cloud, 'github', side_effect=[consumer_run(9), valid]), \
+                patch.object(checkout, 'comparison', side_effect=['identical', 'ahead']), \
+                patch.object(checkout, 'checkout', side_effect=AssertionError('fetched analyzed tree')):
+            with self.assertRaisesRegex(ci.Skip, 'Main moved') as stopped:
+                ci.prepare(SimpleNamespace(work=root / 'work'))
+            self.assertTrue(stopped.exception.retry)
+            self.assertFalse((root / 'work').exists())
+        for comparisons in (['behind'], ['identical', 'diverged']):
+            with patch.object(checkout, 'comparison', side_effect=comparisons), \
+                    self.assertRaisesRegex(PublishError, 'outside the approved history'):
+                self.verify(consumer_run(9), valid, revision=revision)
+
+
 class LateBindingTest(unittest.TestCase):
     """Merges landing during a run: a PR binds to the newest main, and moving main is not an error."""
 
@@ -555,30 +699,36 @@ class LateBindingTest(unittest.TestCase):
             directory = validated(root, **changes)
             run = producer_run() if pr else producer_run(event='push', head_sha=MAIN, head_branch='main')
             bound = self.LATE if pr else MAIN_REVISION
-            with patch.object(ci, 'workflow_run', return_value=run), \
+            pointer = {'BASELINE_MAIN': NEWER, 'BASELINE_RUN': '9'} if pr else {}
+            baseline = {'total_count': 1, 'artifacts': [{'name': f'sonar-baseline-{NEWER}', 'expired': False}]}
+            with patch.dict(os.environ, pointer), patch.object(ci, 'workflow_run', return_value=run), \
                     patch.object(ci, 'bind_main', return_value=MAIN), \
                     patch.object(checkout, 'main_at_or_after', return_value=NEWER) as tip, \
                     patch.object(ci, 'revision_for', return_value=bound) as resolved, \
                     patch.object(checkout, 'checkout', return_value=(root, {}, merge_base)) as fetched, \
                     patch.object(ci, 'current_policy', return_value={'gate': 1}), \
-                    patch.object(ci, 'find_baseline', return_value=9) as found:
+                    patch.object(cloud, 'github', side_effect=[consumer_run(9, head_sha=NEWER), baseline]) as api, \
+                    patch.object(ci, 'find_baseline', side_effect=AssertionError('wait inside the publisher')):
                 ci.prepare(SimpleNamespace(trusted=Path('trusted'), input=directory, work=root / 'work'))
                 state = json.loads((root / 'work/state.json').read_text())
-                return state, outputs(root), tip, resolved, fetched, found
+                return state, outputs(root), tip, resolved, fetched, api
 
     def test_a_pr_binds_to_the_newest_main_that_keeps_its_merge_base(self):
-        state, out, tip, resolved, fetched, found = self.prepare()
-        tip.assert_called_once_with(cloud.github, MAIN)
+        state, out, tip, resolved, fetched, api = self.prepare()
+        tip.assert_called_once_with(api, MAIN)
         resolved.assert_called_once_with(producer_run(), NEWER, 7)
         self.assertEqual(fetched.call_args.args[1], self.LATE)
         self.assertEqual(fetched.call_args.kwargs, {'base_moved_ok': True})
-        found.assert_called_once_with(NEWER)
+        self.assertEqual([call.args[0] for call in api.call_args_list], [
+            'actions/runs/9', f'actions/runs/9/artifacts?name=sonar-baseline-{NEWER}&per_page=100',
+        ])
+        self.assertEqual(state['baseline_run'], 9)
         self.assertEqual((state['base'], state['identity']['trusted'], out['main']), (NEWER, NEWER, NEWER))
 
     def test_a_main_run_analyzes_its_own_commit(self):
-        state, out, tip, _resolved, fetched, found = self.prepare(merge_base=MAIN, pr=None)
+        state, out, tip, _resolved, fetched, api = self.prepare(merge_base=MAIN, pr=None)
         tip.assert_not_called()
-        found.assert_not_called()
+        api.assert_not_called()
         self.assertEqual(fetched.call_args.args[1], MAIN_REVISION)
         self.assertEqual((state['base'], out['main']), (MAIN, MAIN))
 
@@ -843,7 +993,7 @@ class RepositoryTreeTest(unittest.TestCase):
 
 class TokenBoundaryTest(unittest.TestCase):
     def test_phases_without_the_token_refuse_to_start_with_it(self):
-        for phase in ('validate', 'prepare', 'baseline'):
+        for phase in ('validate', 'readiness', 'prepare', 'baseline'):
             argv = [phase, '--input', 'in', '--output', 'out', '--work', 'w', '--baseline', 'b']
             with self.subTest(phase), patch.dict(os.environ, {'SONAR_TOKEN': 'secret'}, clear=True), \
                     patch.object(ci, phase, side_effect=AssertionError('started')), \
@@ -939,7 +1089,7 @@ class TrustedMeasurementTest(unittest.TestCase):
         with self.validating({'meta.json': meta}) as (opts, seen, repo):
             ci.validate(opts)
             receipt = json.loads((opts.output / 'receipt.json').read_text())
-            # The scan job's concurrency group and the retry job use these, not the artifact.
+            # The workflow's job conditions and retry dispatch use these, not the artifact.
             self.assertEqual(outputs(opts.output.parent), {'target': 'main', 'head': MAIN})
         self.assertEqual(seen['source'], repo)
         self.assertIs(seen['module'], wheel)

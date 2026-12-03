@@ -8,8 +8,10 @@ separate processes, and only `scan` ever holds the Sonar token:
   only names the revision. It measures coverage itself: the reviewed harness from this trusted
   checkout runs the PR's suites in a network-less rootless container, with the PR tree mounted
   read-only as data. It writes the canonical report and a receipt.
-- `prepare` (scan job, no token): checks the receipt, fetches the analyzed tree, and finds the
-  `main` baseline receipt for a PR.
+- `readiness` (its own job, no secrets): waits for an exact `main` baseline before a PR
+  joins the project-wide publisher queue.
+- `prepare` (scan job, no token): rechecks the receipt and baseline pointer without
+  waiting for another publisher, then fetches the analyzed tree.
 - `baseline` (scan job, no token): verifies that receipt against SonarQube Cloud.
 - `scan` (scan job, token): the scanner in its rootless container, then `confirm`.
 
@@ -26,6 +28,7 @@ import stat
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -60,6 +63,7 @@ BASELINE = 'baseline.json'
 PROPERTIES = 'sonar-project.properties'
 SETTINGS = Path(__file__).resolve().with_name(PROPERTIES)
 SHA = re.compile(r'[0-9a-f]{40}')
+RUN_ID = re.compile(r'[1-9][0-9]{0,19}')
 HUNK = re.compile(rb'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
 
 
@@ -140,7 +144,7 @@ def workflow_run():
     event = json.loads(read_bytes(Path(os.environ['GITHUB_EVENT_PATH']), 4_000_000))
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
         producer = str((event.get('inputs') or {}).get('producer_run', ''))
-        if not re.fullmatch(r'[1-9]\d{0,19}', producer, re.ASCII):
+        if not RUN_ID.fullmatch(producer):
             fail('A retry must name a producer run')
         run = cloud.github(f'actions/runs/{producer}')
         if run.get('id') != int(producer) or run.get('event') != 'pull_request':
@@ -295,10 +299,13 @@ def current_policy():
 
 def main_consumer_run(item, base):
     """True for a successful run of this workflow on main, for `base`, in this repository."""
+    if type(item) is not dict or type(item.get('repository')) is not dict:
+        return False
     return (type(item.get('id')) is int and item['id'] > 0 and item.get('status') == 'completed'
-            and item['path'] == CONSUMER and item['event'] == 'workflow_run' and item['head_branch'] == 'main'
-            and item['head_sha'] == base and item['conclusion'] == 'success'
-            and item['repository']['full_name'] == checkout.REPOSITORY)
+            and item.get('path') == CONSUMER and item.get('event') == 'workflow_run'
+            and item.get('head_branch') == 'main' and item.get('head_sha') == base
+            and item.get('conclusion') == 'success'
+            and item['repository'].get('full_name') == checkout.REPOSITORY)
 
 
 def baseline_runs(base, deadline):
@@ -334,14 +341,8 @@ def find_baseline(base, wait=BASELINE_WAIT):
         time.sleep(min(20, remaining))
 
 
-def prepare(opts):
-    """Bind the scan to a main. A PR binds to the newest main now, not the one validate saw.
-
-    A PR's coverage does not depend on main, and its new lines are counted from its merge base,
-    so the scan can use any main that contains the validated one and keeps that merge base. That
-    main's own run must have published its baseline (`baseline` checks it was made by the same
-    harness). A main run analyzes exactly its own commit.
-    """
+def bound_receipt(opts):
+    """A PR may bind to a newer main. A main run analyzes its own trusted commit."""
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
     bound = bind_main(opts.trusted)
@@ -351,12 +352,84 @@ def prepare(opts):
     revision = receipt_revision(receipt, base)
     if revision_for(run, base, receipt['pr']) != revision:
         fail('GitHub no longer matches the validated revision')
+    return run, receipt, revision
+
+
+def readiness(opts):
+    """Wait for the PR's baseline without holding the scan concurrency group."""
+    run, receipt, revision = bound_receipt(opts)
+    if revision.number is None:
+        fail('Only a pull request needs baseline readiness')
+    baseline_run = find_baseline(revision.base)
+    if checkout.main_at_or_after(cloud.github, revision.base) != revision.base:
+        raise Skip('Main moved during baseline readiness', retry=True)
+    if revision_for(run, revision.base, receipt['pr']) != revision:
+        fail('GitHub no longer matches the validated revision')
+    output('main', revision.base)
+    output('baseline-run', baseline_run)
+    output('retry', 'false')
+    output('ready', 'true')
+
+
+def candidate_artifacts(run_id, name):
+    result = cloud.github(f'actions/runs/{run_id}/artifacts?name={name}&per_page=100')
+    if type(result) is not dict or type(result.get('artifacts')) is not list:
+        fail('GitHub returned an invalid main baseline artifact list')
+    artifacts = result['artifacts']
+    if type(result.get('total_count')) is not int or result['total_count'] != len(artifacts):
+        fail('GitHub returned an incomplete main baseline artifact list')
+    count = 0
+    for artifact in artifacts:
+        if (type(artifact) is not dict or type(artifact.get('name')) is not str
+                or type(artifact.get('expired')) is not bool):
+            fail('GitHub returned an invalid main baseline artifact')
+        if artifact['name'] == name and not artifact['expired']:
+            count += 1
+    if count > 1:
+        fail('GitHub returned duplicate main baseline artifacts')
+    return count
+
+
+def verify_baseline_pointer(revision, validated_base):
+    """Verify one candidate under the publish group without polling for a baseline."""
+    base = os.environ.get('BASELINE_MAIN', '')
+    raw_id = os.environ.get('BASELINE_RUN', '')
+    if revision.number is None:
+        if base or raw_id:
+            fail('Main cannot use a pull request baseline pointer')
+        return None
+    if not SHA.fullmatch(base) or not RUN_ID.fullmatch(raw_id):
+        fail('Invalid main baseline pointer')
+    run_id = int(raw_id)
+    try:
+        run = cloud.github(f'actions/runs/{run_id}')
+        if not main_consumer_run(run, base) or run['id'] != run_id:
+            fail('The main baseline run does not match its pointer')
+        found = candidate_artifacts(run_id, f'sonar-baseline-{base}')
+    except HTTPError as error:
+        error.close()
+        raise PublishError('GitHub could not verify the main baseline pointer') from None
+    if base != revision.base:
+        if (checkout.comparison(cloud.github, validated_base, base) not in ('identical', 'ahead')
+                or checkout.comparison(cloud.github, base, revision.base) != 'ahead'):
+            fail('The main baseline pointer is outside the approved history')
+        raise Skip('Main moved while the scan was waiting to publish', retry=True)
+    if not found:
+        raise Skip('The verified main baseline artifact is unavailable', retry=True)
+    return run_id
+
+
+def prepare(opts):
+    """Revalidate the queued revision and prepare its measured source for scanning."""
+    run, receipt, revision = bound_receipt(opts)
+    baseline_run = verify_baseline_pointer(revision, receipt['base'])
     opts.work.mkdir(mode=0o700)
     _, _, merge_base = checkout.checkout(opts.work, revision, base_moved_ok=True)
     if merge_base != receipt['merge_base']:
         raise Skip('Main moved into the pull request merge base; a retry measures it again', retry=True)
+    base = revision.base
     state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': identity(base),
-             'policy': current_policy(), 'baseline_run': find_baseline(base) if revision.number else None,
+             'policy': current_policy(), 'baseline_run': baseline_run,
              'baseline': None}
     write_json(opts.work / STATE, state)
     output('main', base)
@@ -511,14 +584,14 @@ def scan(opts):
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.partition('\n')[0])
-    parser.add_argument('phase', choices=('validate', 'prepare', 'baseline', 'scan'))
+    parser.add_argument('phase', choices=('validate', 'readiness', 'prepare', 'baseline', 'scan'))
     parser.add_argument('--trusted', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--work', type=Path)
     parser.add_argument('--baseline', type=Path)
     opts = parser.parse_args(argv)
-    needed = {'validate': ('output',), 'prepare': ('work',), 'baseline': ('work', 'baseline'),
+    needed = {'validate': ('output',), 'readiness': (), 'prepare': ('work',), 'baseline': ('work', 'baseline'),
               'scan': ('work', 'output')}[opts.phase]
     for name in needed:
         if getattr(opts, name) is None:
@@ -533,12 +606,17 @@ def main(argv=None):
     if opts.phase != 'scan' and 'SONAR_TOKEN' in os.environ:
         fail(f'{opts.phase} must run without the Sonar token')
     try:
-        return {'validate': validate, 'prepare': prepare, 'baseline': baseline, 'scan': scan}[opts.phase](opts) or 0
+        return {'validate': validate, 'readiness': readiness, 'prepare': prepare,
+                'baseline': baseline, 'scan': scan}[opts.phase](opts) or 0
     except Skip as skip:
         print(f'::notice::Skipped: {skip}')
         if 'GITHUB_OUTPUT' in os.environ:
             output('skip', 'true')
             output('retry', 'true' if skip.retry else 'false')
+            if opts.phase == 'readiness':
+                output('ready', 'false')
+                output('main', '')
+                output('baseline-run', '')
         return 0
 
 

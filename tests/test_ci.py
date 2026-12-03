@@ -1099,12 +1099,47 @@ class SonarWorkflowTests(unittest.TestCase):
             "&& github.event.workflow_run.path == '.github/workflows/sonar-coverage.yml'",
             "&& (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push'))",
         ])
-        self.assertEqual(self.job('scan')['if'], [
-            "${{ needs.validate.result == 'success' && needs.validate.outputs.skip != 'true' }}"])
-        self.assertEqual(self.job('scan')['needs'], ['validate'])
+        readiness = self.job('readiness')
+        self.assertEqual(readiness['needs'], ['validate'])
+        self.assertEqual(stripped(readiness['if']), [
+            '>-', "needs.validate.result == 'success' && !cancelled()",
+            "&& needs.validate.outputs.skip != 'true'", "&& needs.validate.outputs.target != 'main'",
+            "&& needs.validate.outputs.target != ''",
+        ])
+        scan = self.job('scan')
+        self.assertEqual(scan['needs'], ['[validate, readiness]'])
+        self.assertEqual(stripped(scan['if']), [
+            '>-', "always() && !cancelled() && needs.validate.result == 'success'",
+            "&& needs.validate.outputs.skip != 'true'",
+            "&& ((needs.validate.outputs.target == 'main' && needs.readiness.result == 'skipped')",
+            "|| (needs.validate.outputs.target != 'main' && needs.validate.outputs.target != ''",
+            "&& needs.readiness.result == 'success' && needs.readiness.outputs.ready == 'true'",
+            "&& needs.readiness.outputs.retry == 'false'))",
+        ])
+
+    def test_only_tokenless_readiness_waits_for_the_main_baseline(self):
+        from tools.ci import sonar_ci
+
+        readiness = self.job('readiness')
+        self.assertNotIn('environment', readiness)
+        self.assertNotIn('concurrency', readiness)
+        self.assertNotIn('concurrency', self.job('validate'))
+        self.assertGreater(int(readiness['timeout-minutes'][0]) * 60, sonar_ci.BASELINE_WAIT)
+        self.assertEqual(stripped(readiness['outputs']), [
+            'ready: ${{ steps.ready.outputs.ready }}', 'retry: ${{ steps.ready.outputs.retry }}',
+            'main: ${{ steps.ready.outputs.main }}', 'baseline-run: ${{ steps.ready.outputs.baseline-run }}',
+        ])
+        ready_steps = '\n'.join(readiness['steps'])
+        self.assertIn('sonar_ci.py readiness --trusted trusted', ready_steps)
+        self.assertIn('name: sonar-validated', ready_steps)
+        self.assertNotIn('SONAR_TOKEN', ready_steps)
+        scan_steps = '\n'.join(self.job('scan')['steps'])
+        self.assertIn('BASELINE_MAIN: ${{ needs.readiness.outputs.main }}', scan_steps)
+        self.assertIn('BASELINE_RUN: ${{ needs.readiness.outputs.baseline-run }}', scan_steps)
+        self.assertNotIn('sonar_ci.py readiness', scan_steps)
 
     def test_only_the_scan_step_holds_the_token_and_only_scan_has_the_environment(self):
-        self.assertEqual(list(self.consumer_jobs), ['validate', 'scan', 'retry'])
+        self.assertEqual(list(self.consumer_jobs), ['validate', 'readiness', 'scan', 'retry'])
         self.assertNotIn('environment', self.job('validate'))
         self.assertNotIn('secrets.', '\n'.join(self.consumer_jobs['validate']))
         self.assertEqual(self.job('scan')['environment'], ['sonar-analysis'])
@@ -1114,7 +1149,7 @@ class SonarWorkflowTests(unittest.TestCase):
         holders = [step for step in steps if 'secrets.' in step]
         self.assertEqual(len(holders), 1)
         self.assertIn('sonar_ci.py scan', holders[0])
-        for name in ('validate', 'scan'):
+        for name in ('validate', 'readiness', 'scan'):
             with self.subTest(job=name):
                 self.assertEqual(stripped(self.job(name)['permissions']),
                                  ['actions: read', 'contents: read', 'pull-requests: read'])
@@ -1125,7 +1160,7 @@ class SonarWorkflowTests(unittest.TestCase):
         retry = self.job('retry')
         body = '\n'.join(self.consumer_jobs['retry'])
         self.assertEqual(stripped(retry['permissions']), ['actions: write', 'pull-requests: read'])
-        self.assertEqual(stripped(retry['needs']), ['[validate, scan]'])
+        self.assertEqual(stripped(retry['needs']), ['[validate, readiness, scan]'])
         self.assertNotIn('environment', retry)
         for forbidden in ('actions/checkout', 'download-artifact', 'upload-artifact', 'secrets.', 'trusted/',
                           'sonar_ci.py', 'pull_request.', 'head_branch', 'head_sha'):
@@ -1139,7 +1174,16 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertIn('if [[ "$current" != "open $HEAD" ]]; then', body)
         self.assertLess(body.index('"open $HEAD"'), body.index('exec gh workflow run'))
         self.assertEqual(self.consumer_text.count('actions: write'), 1)
-        self.assertIn("needs.scan.outputs.retry == 'true'", ' '.join(stripped(retry['if'])))
+        self.assertEqual(stripped(retry['if']), [
+            '>-', "always() && !cancelled() && vars.SONAR_CI_ANALYSIS == 'on'",
+            "&& needs.validate.result == 'success'",
+            "&& needs.validate.outputs.target != 'main' && needs.validate.outputs.target != ''",
+            "&& ((needs.readiness.result == 'success' && needs.readiness.outputs.ready == 'false'",
+            "&& needs.readiness.outputs.retry == 'true' && needs.scan.result == 'skipped')",
+            "|| (needs.readiness.result == 'success' && needs.readiness.outputs.ready == 'true'",
+            "&& needs.readiness.outputs.retry == 'false' && needs.scan.result == 'success'",
+            "&& needs.scan.outputs.retry == 'true'))",
+        ])
 
     def test_a_retry_has_its_own_group_and_reads_the_named_producer_run(self):
         group = ' '.join(stripped(self.consumer['concurrency']))
@@ -1149,14 +1193,15 @@ class SonarWorkflowTests(unittest.TestCase):
                       '\n'.join(self.consumer_jobs['validate']))
         scan = '\n'.join(self.consumer_jobs['scan'])
         self.assertIn("if: ${{ steps.prepare.outputs.skip != 'true' && steps.verify.outputs.skip != 'true' }}", scan)
-        # PR #233 review: a dispatched retry and a producer run never scan the same PR at once.
+        # A producer and a dispatched retry share the project-wide publish group with main.
         self.assertEqual(stripped(self.job('scan')['concurrency']), [
-            'group: sonar-analysis-scan-${{ needs.validate.outputs.target }}', 'cancel-in-progress: false'])
+            'group: sonar-analysis-scan-project', 'cancel-in-progress: false', 'queue: max'])
         self.assertIn('target: ${{ steps.validate.outputs.target }}', '\n'.join(self.consumer_jobs['validate']))
 
     def test_baseline_receipts_come_only_from_main_scan_runs(self):
         uploads = [line for line in stripped(self.consumer_text.splitlines()) if line.startswith('name: sonar-')]
         self.assertEqual(uploads, ['name: sonar-request', 'name: sonar-validated', 'name: sonar-validated',
+                                   'name: sonar-validated',
                                    'name: sonar-baseline-${{ steps.prepare.outputs.main }}',
                                    'name: sonar-baseline-${{ github.sha }}'])
         scan = '\n'.join(self.consumer_jobs['scan'])
@@ -1174,11 +1219,11 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertEqual(stripped([upload.splitlines()[0]]), [
             "- if: ${{ github.event.workflow_run.event == 'push' && steps.scan.outputs.baseline == 'written' }}"])
         self.assertNotIn('continue-on-error', scan)
-        self.assertNotIn('always()', scan)
+        self.assertNotIn('always()', upload)
         lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()
         self.assertIn("&branch=main&head_sha={base}&per_page=100", lookup)
         self.assertIn("item.get('status') == 'completed'", lookup)
-        self.assertIn("item['conclusion'] == 'success'", lookup)
+        self.assertIn("item.get('conclusion') == 'success'", lookup)
 
     def test_no_untrusted_text_in_run_lines_and_no_privileged_triggers(self):
         for name, text in (('producer', self.producer_text), ('consumer', self.consumer_text)):
@@ -1194,10 +1239,10 @@ class SonarWorkflowTests(unittest.TestCase):
                 for action, comment in re.findall(r'uses: (\S+)(.*)', text):
                     self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
                     self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
-        self.assertEqual(self.consumer_text.count(self.CHECKOUT), 2)
+        self.assertEqual(self.consumer_text.count(self.CHECKOUT), 3)
         self.assertNotIn('actions/checkout', self.producer_text)
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
-        self.assertEqual(self.consumer_text.count('path: trusted'), 2)
+        self.assertEqual(self.consumer_text.count('path: trusted'), 3)
 
     def test_a_package_test_directory_is_a_test_path_and_neither_a_source_nor_a_measured_file(self):
         settings = {}
