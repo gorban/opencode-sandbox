@@ -13,7 +13,7 @@ import re
 import unicodedata
 
 from oc_openai.connection_state import decode_json
-from oc_openai.session_protocol import RequestRefused, StreamAborted, encode_chunk, sse_frame, sse_response_headers
+from oc_openai.session_protocol import StreamAborted, encode_chunk, sse_frame, sse_response_headers
 
 from .text_protocol import (
     MAX_ACP_REPLY, MAX_ANSWER_BYTES, MAX_DELTAS, MAX_HTTP_BODY, MAX_PROMPT_BYTES,
@@ -27,7 +27,7 @@ _MCP_REPLY_LIMIT = 8192
 _INPUT_TOKENS = 1024
 _MCP_ID_LIMIT = 2_147_483_647
 _CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
-_ITEM_ID = re.compile(r"fc_local_[1-9][0-9]{0,117}", re.ASCII)
+_ITEM_ID = re.compile(r"fc_local_[1-9]\d{0,117}", re.ASCII)
 _READ_REQUEST = {"name": "read", "arguments": {"path": "marker.txt"}}
 _REFUSAL = "Google tool continuation refused."
 
@@ -249,7 +249,7 @@ class ToolContinuation:
             self._require_current()
             _require(self._state is state)
             yield
-        except (ValueError, RecursionError, RequestRefused, StreamAborted):
+        except (ValueError, RecursionError, StreamAborted):
             self._fail()
             raise ContinuationRefused(_REFUSAL) from None
         except BaseException:
