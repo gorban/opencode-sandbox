@@ -417,16 +417,15 @@ graph. These ideas carry over without its Python node functions or its graph run
 - [ ] Generate the workflow diagram on the host from the compiled plan. An agent never supplies
       diagram markup. Labels taken from authored fields stay inert, provenance-labelled text
       ([prd_n3](prd_n3.md#4-workflow-views-and-change-review)).
-- [ ] (decision needed) **Authoring surface.** Time estimates are rough.
-  - **Keep TOML as the one stored form, and generate the tables and diagram as a view
-    (recommended).** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
+- [x] **Authoring surface — Decided by the operator on 2026-12-01: Option A (TOML as the single stored form).**
+  - **Option A (Chosen): Keep TOML as the one stored form, and generate the tables and diagram as a view.** Matches every other config kind in [prd_l](prd_l.md) and the reviewed
     store, journal and approval path. The readable form is always derived from what runs, so
     the two cannot disagree. Agents author TOML rather than tables. ~2–3 days for the generated
     view.
-  - **Markdown tables as the stored form, compiled to the same plan.** The format agents and
+  - **Option B (Not chosen): Markdown tables as the stored form, compiled to the same plan.** The format agents and
     people read is the format that is stored. Needs a second parser with its own hostile-input
     review, and differs from the other config kinds. ~1–2 weeks, and a Gate 1 return.
-  - **Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
+  - **Option C (Not chosen): Both, with a converter.** Flexible. Two forms to keep in step, and the approval must bind
     to one canonical form anyway. ~2 weeks, and a Gate 1 return.
 
 ### Where deterministic work runs
@@ -504,6 +503,15 @@ for the crew pipeline.
       explicitly authorized to implement the `WorkflowRunLease` and batched-resume adapter in
       `oc_controller.py` as a separate, focused follow-up PR after the `oc_workflow/` PRs;
       `oc-sandbox` and `oc-bridge.py` remain untouched.)*
+  - [x] **Wave 1D (`oc_controller.py` + `oc_workflow/`):** add `format_version = 2` `Payload`
+        fields (`kind`, covered wall-clock `expires_at_ms`, and covered kind-specific body /
+        `body_digest` for `workflow_run_lease` and `workflow_resume_batch`), enforce dual-clock
+        `(ticks, ms)` expiry on `CLOCK_BOOTTIME` (zero `time.monotonic`/`CLOCK_MONOTONIC*` in
+        both `oc_controller.py` and `oc_workflow/ports.py` `SystemClock` / `TrustedClock` alias,
+        per UI contract DP-47), and implement the production `WorkflowLeasePort` adapter bridging
+        `oc_workflow` to `oc_controller.Controller` with full V12 material-field and fence-walk
+        coverage. Implemented on branch `prd-n-wave1d`; see
+        [Wave 1D Gate 1 walkthrough](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md).
 - [ ] Implement the event-sourced `WorkflowEngine` in `oc_daemon` (`workflow_runs`,
       `workflow_step_log`, `workflow_timers`, `workflow_awakeables`, `workflow_lane_leases`,
       nonexclusive `workflow_observer_subscriptions`) with the unified migration/restart
@@ -596,3 +604,77 @@ for the crew pipeline.
     - *Cons:* Weakens restart-invalidates-grants unless bounded by short TTL and immutable plan
       digest verification on boot.
     - *Effort:* ~1 day (requires signed durable lease verification & extra Gate 1 review).
+
+### Wave 2C open items
+
+Tracked against the [Wave 2C Gate 1 walkthrough](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)
+(`semantics_version = "wave2-statechart-v1"`). Note: the checked items below deliver the
+compiler, runtime libraries, SQLite schema/queue, containerized merge/delivery, diagram
+renderer, and `oc_controller.py` / `ControllerWorkflowLeasePort` wiring on branch `prd-n-wave2c`;
+live `WorkflowEngine` statechart-v2 dispatch-loop integration is tracked as a separate follow-on
+step.
+
+- [x] **Coupled model/reasoning route pools (library & controller wiring):** workflows may
+      configure pinned coupled `(route_id, reasoning_effort, max_reasoning_effort)` pools per
+      non-deterministic stage selected quota-aware by the host (`host_auto_fallback`) with
+      mandatory `QuotaLedger` reservation/settlement. Worker-direct subagent route selection
+      remains forbidden in Wave 2C (engine dispatch-loop wiring follows separately).
+- [x] **Decided by the operator on 2026-12-02: Option B (`orchestrator_pick_from_pool`).** Operator's words: *"The orchestrator can help change including on-the-fly (necessary to unstuck switching between model families if over quota), the workflow can define the list and the default (human approval required to accept any changes even if orchestrator(s) help write workflow changes); that's the host clamp."*
+  - **Plan:** Follow-up wave; Gate 1 review required before enabling. Wave 2C's host-only `host_auto_fallback` behavior remains active until then.
+  - [ ] Implementation requirement: implement `orchestrator_pick_from_pool` host-clamped to the workflow-approved pool list and default (with human approval required for any change to the list or default), plus host enforcement against `ModelCatalog` and `QuotaLedger` and `workflow.route_selected` audit recording/binding.
+  - **Option A (Initial Wave 2C baseline):** Host-only quota-aware selection (`host_auto_fallback`).
+  - **Option B (Chosen):** `orchestrator_pick_from_pool` clamped by the host to the workflow-defined list and default, with human approval required to accept any changes even if orchestrator(s) help write workflow changes.
+- [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py` —
+      library & controller wiring):** closed value types (`str`, `int`, `bool`, `enum`, `sha256`,
+      `git_oid`, `ref_id`), origin-and-chooser provenance tags (`host_verified`, `operator_input`,
+      `authored_inert`, `worker_derived`), loop/retry epoch invalidation (`workflow_stage_outputs`),
+      4-column default-deny recipient matrix (forbidding `worker_derived` in `verify` profiles,
+      `[templates]`, gate pins, and transition guards), `stage_contracts_digest`, and
+      `workflow_stage_contract_changed` / `workflow_route_pool_changed` security delta triggers
+      (branch `prd-n-wave2c`; engine dispatch-loop integration follows separately).
+- [x] **Host-generated workflow tables & allowlisted Mermaid diagram (`oc_workflow/diagram.py` —
+      library):** pure `render_workflow_view(plan)` from compiled TOML plan with strict
+      printable-ASCII label allowlist, closed 3-production line grammar, `[authored_inert]`
+      trailing labels, zero `%%` or HTML, and fail-closed size ceiling (branch `prd-n-wave2c`;
+      dashboard/engine view wiring follows separately).
+- [x] **Read-only `scout_lane`, isolated-worktree `parallel_lanes` with containerized merge,
+      coupled stage/subagent route pools & `builtin/prd-delivery-pipeline-v2`
+      (`oc_workflow/statechart_v2.py`, `builtin_pipeline.py` — library & controller wiring):**
+      `scout_lane` (`:ro` mount, no push credentials, `network_egress = "none"`), `parallel_lanes`
+      (`2..4` isolated worktrees, `--network=none` container-isolated deterministic fail-closed
+      merge delivering verified bundles to a host-owned repo and producing `host_verified`
+      `(merged_commit_sha, merged_tree_oid)`, `all_succeeded` / `fail_fast`, run-wide cumulative
+      cap enforcement), coupled `(route_id, reasoning_effort, max_reasoning_effort)` pools with
+      mandatory `QuotaLedger` reservation/settlement, stage-bound slot verification, and full v2
+      delivery pipeline asset (branch `prd-n-wave2c`; engine dispatch-loop integration follows
+      separately).
+- [x] **Workflow queue, closed worker registry, per-worker concurrency limits & fail-closed
+      blocker annotations (`oc_workflow/store.py`, `queue.py` — store, queue & admission wiring):**
+      additive STRICT tables (`workflow_worker_concurrency_limits`, `workflow_run_queue`,
+      `workflow_worker_reservations`), closed operator-registered `prd_m2` RFC-1123 worker targets
+      (with `"workstation"` safe defaults and separate supervision run ceiling), single-formula
+      active-run/reserved-lane ceilings, terminal cleanup across
+      `completed | failed | cancelled | revoked`, orchestrator priority/share caps, and structured
+      `WorkflowBlocker` (with `created_by` / `created_by_role` and Jira/GitHub/Linear
+      `external_system`/`external_key` placeholders) enforcing `can_approve_and_start = False` and
+      `WORKFLOW_QUEUE_ENTRY_BLOCKED` (branch `prd-n-wave2c`; engine dispatch-loop integration
+      follows separately).
+- [x] **`oc_controller.py` & `ControllerWorkflowLeasePort` `wave2-statechart-v1` wiring:**
+      `_WAVE2_STATECHART_ALLOWED_EFFECTS`, closed 26-key run-lease covered body (binding
+      `route_pools_digest`, `stage_contracts_digest`, `worker_target`, `task_inputs_provenance`,
+      `display_summary`, and `display_summary_sha256`), `semantics_version`-dispatched 18-key
+      resume entry, `mint_auto_observer_lease` rejection for `"wave2-statechart-v1"`, direct
+      display/digest/worker checks on `OperatorDisplayConfirmation`,
+      `make_wave2_statechart_admit_fn`, and reconciliation, and 100% statement + branch coverage
+      across all `oc_workflow/` files and all new/modified lines in `oc_controller.py` (branch
+      `prd-n-wave2c`).
+- [ ] **Live `WorkflowEngine` statechart-v2 dispatch-loop integration:** wire `StageRouteSelector`,
+      `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`,
+      `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine`
+      tick/dispatch execution (deferred from library/controller PR #269).
+  - [x] Resolve the open Wave 2C Gate 2 parallel-merge hardening follow-ups before any live caller
+        invokes `merge_parallel_branches_deterministic` (branch `prd-n-wave2c-hardening`: host-owned
+        `dir_fd + O_NOFOLLOW` repo snapshotting, host `git merge-tree --write-tree` tree verification,
+        no-op branch handling, SELinux `relabel=private` confinement without `label=disable`, fixed
+        host Podman/distrobox paths with allowlisted env and digest-pinned image refs, and locked
+        per-merge staging ref delivery).

@@ -73,6 +73,14 @@ sequenceDiagram
 
 ## Open choices
 
+- [ ] (decision needed) **Placeholder substitution at protocol-aware proxies** — the operator's
+      2026-12-01 proposal (placeholders in the sandbox, real values supplied by a proxy, certificates
+      installed automatically) is written up beside Path A, with the reflection-oracle risk,
+      requirement R1 (the agent cannot set or learn a usable upstream credential) and options (a),
+      (b1), (b2), (c), in [prd_l1a](prd_l1a.md#part-2-the-credential-broker). **Mirror of
+      [prd_l1a decisions 2 and 3](prd_l1a.md#decisions-and-open-items): decided there; check both
+      together.** The "verify placeholder substitution" step in the next item uses that PRD's
+      whole-value and typed-field rules. Position: after the relay, before any adapter.
 - [ ] (decision needed) **Broker integration** — typed host adapters for CI and model calls
       (recommended, narrow and easy to audit, protocol work per provider, 3–5 days), or
       OpenShell as a worker backend (wider network and credential policies, additional runtime

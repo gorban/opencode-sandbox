@@ -67,6 +67,9 @@ routing, exposure or revocation goes through both reviews before use by another 
    synthetic bytes inside the sandbox and send one continuation through the same binding. Test
    revocation, wrong incarnation and provider failure. Prove the model cannot use host tools or
    read the workstation login. Keep that provider text-only until this gate clears.
+   The Google writer decision in
+   [WRITER_GATE1](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+   keeps this gate for the Google route unless the operator records otherwise.
 
 ### Stock Mini model palette
 
@@ -151,6 +154,12 @@ routing, exposure or revocation goes through both reviews before use by another 
   refusal-counter, and retirement evidence against synthetic fixtures without capture or process
   actions. Physical record provenance, executable custody, guest execution, sealed stock capture,
   and product qualification remain open.
+- [x] Exercise the [offline held-child `/proc` evidence parser](spikes/i4f/stock-text-envelope/PROC_EVIDENCE.md)
+  (`codex/held-proc-evidence`). Strict literal C tests parse independently supplied pidfd-info,
+  stat, status and label byte spans into bounded identity and stopped-child snapshots without
+  performing file, process, socket or guest operations. Physical guest acquisition, procfs and
+  pidfd provenance, exact-kernel formatting, SELinux enforcement evidence, and sealed stock
+  qualification remain open.
 
 ## Offline Google delivery core
 
@@ -217,6 +226,11 @@ routing, exposure or revocation goes through both reviews before use by another 
 - [x] Check the consistency of pretrusted synthetic two-hop tool receipts
   (`codex/stock-tool-receipt-checker`). The [fixture checker](spikes/i4f/stock-tool-coverage/check_receipts.py)
   joins the observed prefix, call, durable handoff, continuation, and request counts.
+- [x] Check the initial patch pilot's full per-hop worker declaration inventories
+  (`codex/stock-tool-pilot-ingress`). The versioned offline checker binds each
+  synthetic observation to a pinned manifest and keeps the model-facing projection
+  to one patch followed by a tool-free continuation. Stock capture and effect
+  observation remain open.
 - [x] Check pretrusted synthetic workspace and visibility receipts for one in-process Add File call
   with the [workspace receipt checker](spikes/i4f/stock-tool-coverage/check_workspace_receipts.py).
   The 58 focused tests cover both transfer windows, exact workspace readback, and matched role and
@@ -307,6 +321,10 @@ routing, exposure or revocation goes through both reviews before use by another 
 
 ## Ordinary GPT and Gemini launch
 
+- [ ] Review the [shared Google relay startup contract](spikes/i4f/google-local-relay/STARTUP_GATE1.md)
+  before implementing held start, identity binding, strict readiness, and one-turn activation.
+  This design covers synthetic prepared turns only; physical custody, public launch and live
+  subscription inference remain open.
 - [ ] Review the inert Google provider-local relay construction staged by
   PR #210 under its
   [R7A plan](spikes/i4f/google-local-relay/CONSTRUCTION_GATE1.md) and
@@ -337,6 +355,11 @@ routing, exposure or revocation goes through both reviews before use by another 
   evidence. It binds the ordered stock TCP request bytes and the three local control records on a
   preconnected owner/relay pair to the same transferred descriptor. Physical producer qualification,
   relay accepted-FD census or reap, stock execution, and Human review remain open.
+- [x] Reconcile the fixture's dynamic local control connection in the versioned offline
+  attempt closure (`codex/full-dynamic-control-closure`). Its synthetic receipt retains both
+  stock TCP attempts and the one relay UNIX connect, validates the original descriptor transfer,
+  and leaves only the two TCP flows in the stock ledger. The independent physical observer
+  and stock-free calibration remain open.
 - [x] Test the [offline capture reader and held snapshot checker](spikes/i4f/ordinary-dual-provider/CAPTURE_ONLY_WIRE_GATE1.md)
   (`codex/capture-only-held-preflight`). The reader checks bounded synthetic input, and the
   snapshot checker verifies scratch bytes and modeled role, barrier, and custody records.
@@ -349,6 +372,9 @@ routing, exposure or revocation goes through both reviews before use by another 
   and Mini separately from the OpenAI-only static capture. Verify duplicate labels, unavailable
   default, and zero automatic probes or fallback. Require an initial discovery-only frontend with
   no grant, bearer or listener. Verify its retirement before the first executable generation.
+  The host service's bounded TTL model lookup in the
+  [writer decisions](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)
+  is a host operation, not a frontend probe, and gives the frontend no grant, bearer or listener.
 - [ ] Obtain separate Gate 1 security and general review of the
   [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md) and resolve
   its [deployment and feasibility gates](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md#open-decisions-and-feasibility-gates)

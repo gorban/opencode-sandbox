@@ -8,6 +8,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import musl_intake as intake
 
@@ -68,7 +69,12 @@ class IntakeChecks(unittest.TestCase):
                 stream.truncate(intake.IMAGE_SIZE)
             with source.open("r+b") as stream:
                 stream.truncate(intake.SOURCE_SIZE)
-            with self.assertRaisesRegex(intake.PreflightError, "digest mismatch"):
+            # This case starts after custody of the historical runtime is established.
+            # The archive refusal must also be tested when the checkout launcher has changed.
+            with (
+                patch.object(intake, "runtime_provenance", return_value={}),
+                self.assertRaisesRegex(intake.PreflightError, "digest mismatch"),
+            ):
                 intake.verify(stage, 1, 1, 8 << 30, 8 << 30)
 
     def test_stale_runtime_pin(self):
@@ -159,7 +165,7 @@ class IntakeChecks(unittest.TestCase):
         large = 8 << 30
         planned = intake.budget(layers, 17, 21, large, large)
         required = planned["required_bytes"]
-        self.assertEqual(planned["expanded_layers_bytes"], 22)
+        self.assertEqual(22, planned["expanded_layers_bytes"])
         self.assertEqual(planned["temporary_import_bytes"], intake.IMAGE_SIZE + 22)
         self.assertEqual(intake.budget(layers, 17, 21, required, required)["required_bytes"], required)
         for free, quota in ((required - 1, large), (large, required - 1)):

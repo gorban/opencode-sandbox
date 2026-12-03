@@ -280,6 +280,11 @@ class LauncherSupplyChainBehaviorTests(unittest.TestCase):
             f"""#!/usr/bin/python3
 import hashlib, json, os, pathlib, sys
 args = sys.argv[1:]
+if args == ["info", "--format", "{{{{.Host.Security.SECCOMPProfilePath}}}}"]:
+    profile = pathlib.Path(sys.argv[0]).with_name("seccomp-default.json")
+    if not profile.exists():
+        profile.write_text('{{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}}', encoding="utf-8")
+    print(profile); sys.exit(0)
 log = pathlib.Path({str(podman_log)!r})
 images = pathlib.Path({str(images)!r})
 with log.open("a", encoding="utf-8") as f:

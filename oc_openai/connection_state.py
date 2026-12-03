@@ -430,7 +430,7 @@ class Store:
         finally:
             os.close(directory)
 
-    def read(self, directory, *, require_existing=False):
+    def read(self, directory, *, require_existing=False, on_read=None):
         if directory is None:
             if require_existing:
                 raise ConnectionError("managed_retirement_incomplete")
@@ -453,9 +453,11 @@ class Store:
                     not self._allow_lease_holds and record.get("version") != _STATE_VERSION
                 ):
                     raise ValueError
-                return record
             except (ValueError, RecursionError):
                 raise ConnectionError("invalid_connection_state") from None
+            if on_read is not None:
+                on_read(stream.fileno(), record)
+            return record
 
     @staticmethod
     def _has_any_leases(record: dict) -> bool:

@@ -3,7 +3,9 @@
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
+import hashlib
 import hmac
+from pathlib import Path
 import secrets
 import sqlite3
 import time
@@ -28,6 +30,10 @@ from oc_workflow.errors import (
 )
 
 SEMANTICS_VERSION_WAVE1 = "wave1-statechart-v1"
+SEMANTICS_VERSION_WAVE2_SUPERVISION = "wave2-supervision-v1"
+SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
+SEMANTICS_VERSION_WAVE3_SUPERVISION = "wave3-supervision-v1"
+SEMANTICS_VERSION_WAVE3_CALIBRATION_REPLAY = "wave3-calibration-replay-v1"
 MAX_ACTIVE_WORKFLOW_RUNS = 16
 MAX_BATCH_CARD_ACTIVE_RUNS = 16
 MAX_STEPS_PER_RUN = 64
@@ -68,12 +74,19 @@ OBSERVE_ONLY_ALLOWED_EFFECTS = frozenset(
         "post_advisory_inbox",
     }
 )
-OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS = OBSERVE_ONLY_ALLOWED_EFFECTS | frozenset(
+    {
+        "call_local_decisions_offline",
+        "call_local_synthetic_verifier",
+    }
+)
+SUPERVISION_METERED_EFFECTS = frozenset(
     {
         "call_decisions_model",
         "call_blind_check_model",
     }
 )
+OBSERVE_ONLY_TIER1_ALLOWED = OBSERVE_ONLY_ALLOWED_EFFECTS | SUPERVISION_METERED_EFFECTS
 WAVE1_STATECHART_EFFECTS = frozenset(
     {
         "run_safe_verify",
@@ -86,7 +99,13 @@ WAVE1_STATECHART_EFFECTS = frozenset(
         "terminal_cancel",
     }
 )
-ALL_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+WAVE1_ALLOWED_EFFECTS = WAVE1_STATECHART_EFFECTS | OBSERVE_ONLY_ALLOWED_EFFECTS
+WAVE2_STATECHART_ALLOWED_EFFECTS = WAVE1_ALLOWED_EFFECTS | frozenset({"spawn_scout_lane"})
+ALL_ALLOWED_EFFECTS = (
+    WAVE2_STATECHART_ALLOWED_EFFECTS
+    | OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+    | SUPERVISION_METERED_EFFECTS
+)
 
 AutonomyMode = Literal["observe_only", "nudge_bounded", "orchestrator_signal"]
 OwnerRoleLiteral = Literal["operator", "orchestrator"]
@@ -136,6 +155,13 @@ class OperatorDisplayConfirmation:
     limits_digest: str
     confirmed_by: str
     confirmed_at_us: int
+    candidate_rubric_digest: str | None = None
+    route_pools_digest: str | None = None
+    supervision_policy_digest: str | None = None
+    display_summary_sha256: str | None = None
+    stage_contracts_digest: str | None = None
+    worker_target: str | None = None
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +198,106 @@ class LaneCaps:
 
 
 @dataclass(frozen=True, slots=True)
+class OrchestratorTarget:
+    """Pinned orchestrator recipient bound into a wave3-supervision-v1 lease."""
+
+    orchestrator_addr: str
+    orchestrator_incarnation_id: str
+
+    def to_canonical_dict(self) -> dict[str, str]:
+        return {
+            "orchestrator_addr": self.orchestrator_addr,
+            "orchestrator_incarnation_id": self.orchestrator_incarnation_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class HumanLeaseCheckResult:
+    """Three-state human InputLease check result with durable monotonic release info."""
+
+    state: Literal["active", "inactive", "unavailable"]
+    last_released_boot_us: int | None = None
+    last_released_boot_id: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowNudgeRequest:
+    """Host-built bounded nudge request (role/trust/badge derived by adapter, never caller)."""
+
+    nudge_id: str
+    run_id: str
+    workflow_id: str
+    target_addr: str
+    target_incarnation_id: str
+    thread_id: str
+    template_id: str
+    body: str
+    grant_generation: int
+    hub_edge_id: str | None = None
+    hub_edge_generation: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestratorWakeRequest:
+    """Host-built incident-dossier wake request (role/trust/badge derived by adapter)."""
+
+    wake_id: str
+    run_id: str
+    workflow_id: str
+    recipient_orchestrator_addr: str
+    recipient_orchestrator_incarnation_id: str
+    thread_id: str
+    reason_code: str
+    dossier_json: str
+    dossier_sha256: str
+    grant_generation: int
+    hub_edge_id: str | None = None
+    hub_edge_generation: int | None = None
+
+
+class DefiniteNudgeDeliveryFailure(RuntimeError):
+    """Definite non-delivery of a workflow nudge (target dead, rotated, or edge revoked)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+class DefiniteWakeDeliveryFailure(RuntimeError):
+    """Definite non-delivery of an orchestrator incident-dossier wake."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+class WorkflowNudgePort(Protocol):
+    def send_nudge(self, request: WorkflowNudgeRequest) -> str: ...
+
+    def revoke_run_edges(self, run_id: str, reason: str = "workflow_lease_revoked") -> list[str]: ...
+
+
+class OrchestratorSignalPort(Protocol):
+    def deliver_incident_dossier(self, request: OrchestratorWakeRequest) -> str: ...
+
+    def revoke_run_signals(
+        self, run_id: str, reason: str = "workflow_lease_revoked"
+    ) -> list[str]: ...
+
+
+class OrchestratorSubtreeAuthorizerPort(Protocol):
+    def verify_recipient_and_subtree(
+        self,
+        *,
+        orchestrator_addr: str,
+        orchestrator_incarnation_id: str,
+        sandbox_addr: str,
+        incarnation_id: str,
+    ) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowRunLeaseRequest:
     workflow_id: str
     spec_digest: str
@@ -192,6 +318,26 @@ class WorkflowRunLeaseRequest:
     is_resume_batch: bool = False
     resume_from_run_id: str | None = None
     limits_digest: str | None = None
+    run_id: str | None = None
+    inputs: Mapping[str, str] | None = None
+    allowed_orchestrator_signals: frozenset[str] = frozenset()
+    nudge_caps_json: str = '{"max_total":0}'
+    max_decisions_calls_per_hour: int = 0
+    supervision_params: Mapping[str, Any] | None = None
+    candidate_rubric_digest: str | None = None
+    route_pools_digest: str | None = None
+    supervision_policy_digest: str | None = None
+    excerpt_disclosure_mode: Literal["none", "error_excerpt"] = "none"
+    auto_resume_metered_observe_only: bool = False
+    is_metered: bool = False
+    display_summary: str = ""
+    stage_contracts_digest: str | None = None
+    worker_target: str = "workstation"
+    task_inputs_provenance: Literal["operator_input", "worker_derived"] = "worker_derived"
+    templates_digest: str | None = None
+    orchestrator_wake_caps_json: str = '{"max_per_hour":0,"max_total":0,"min_interval_s":0}'
+    orchestrator_target: OrchestratorTarget | None = None
+    orchestrator_wake_excerpt_disclosure: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +361,9 @@ class ResumedGrantSpec:
     nudge_caps_json: str = "{}"
     decisions_caps_json: str = "{}"
     blind_check_caps_json: str = "{}"
+    boottime_expires_at_us: int | None = None
+    boot_id: str | None = None
+    allowed_orchestrator_signals: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +391,11 @@ class WorkflowRunLeaseGrant:
     issued_at_us: int
     expires_at_us: int
     revoked: bool = False
+    boottime_expires_at_us: int | None = None
+    boot_id: str | None = None
+    orchestrator_wake_caps_json: str = '{"max_per_hour":0,"max_total":0,"min_interval_s":0}'
+    orchestrator_target: OrchestratorTarget | None = None
+    templates_digest: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,6 +429,11 @@ class WorkflowResumeBatchEntry:
     remaining_limits_json: str
     reserved_grant_generation: int
     fresh_lease_expires_at_us: int
+    instance_name: str = ""
+    reachable_effects: tuple[str, ...] = ()
+    target_scope: EffectiveTargetScope = EffectiveTargetScope(target_selector="launched_targets")
+    allowed_orchestrator_signals: tuple[str, ...] = ()
+    semantics_version: str = SEMANTICS_VERSION_WAVE1
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,35 +476,189 @@ def compute_resume_batch_card_digest(
     return domain_sha256(RESUME_CARD_DIGEST_DOMAIN, canonical_body)
 
 
+_BOOT_ID_PROC_PATH = Path("/proc/sys/kernel/random/boot_id")
+_DEFAULT_FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000001"
+
+
 class ClockPort(Protocol):
     def wall_us(self) -> int:
         """Return trusted UTC wall-clock microseconds."""
         ...
 
+    def boottime_us(self) -> int:
+        """Return CLOCK_BOOTTIME microseconds."""
+        ...
+
+    def read_bracket_us(self) -> tuple[int, int, int]:
+        """Return (boot_before_us, wall_us, boot_after_us) from bracketed CLOCK_BOOTTIME reads."""
+        ...
+
+    def read_pair_us(self) -> tuple[int, int]:
+        """Return (boot_after_us, wall_us) with CLOCK_BOOTTIME sampled after wall time."""
+        ...
+
+    def boot_id(self) -> str:
+        """Return trusted host boot identifier."""
+        ...
+
 
 class SystemClock:
+    """Trusted host clock backed by CLOCK_BOOTTIME, UTC wall time, and kernel boot_id."""
+
+    def __init__(self, *, boot_id_path: Path = _BOOT_ID_PROC_PATH) -> None:
+        self._boot_id_path = boot_id_path
+
     def wall_us(self) -> int:
         return time.time_ns() // 1_000
 
+    def boottime_us(self) -> int:
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000
+
+    def read_bracket_us(self) -> tuple[int, int, int]:
+        boot_before_us = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000
+        wall_us = time.time_ns() // 1_000
+        boot_after_us = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000
+        return boot_before_us, wall_us, boot_after_us
+
+    def read_pair_us(self) -> tuple[int, int]:
+        _, wall_us, boot_after_us = self.read_bracket_us()
+        return boot_after_us, wall_us
+
+    def boot_id(self) -> str:
+        try:
+            raw = self._boot_id_path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LeaseCheckUnavailableError(
+                "BOOT_ID_UNAVAILABLE", f"Failed reading kernel boot_id: {exc}"
+            ) from exc
+        if not raw or len(raw) > 128:
+            raise LeaseCheckUnavailableError("BOOT_ID_UNAVAILABLE", "Invalid kernel boot_id")
+        return raw
+
+
+TrustedClock = SystemClock
+
 
 class FakeClock:
-    """Deterministic monotonic wall clock for offline tests."""
+    """Deterministic non-decreasing dual clock (CLOCK_BOOTTIME + wall) for offline tests."""
 
-    def __init__(self, start_us: int = 1_760_000_000_000_000) -> None:
+    def __init__(
+        self,
+        start_us: int = 1_760_000_000_000_000,
+        *,
+        start_boottime_us: int = 1_000_000_000,
+        boot_id: str = _DEFAULT_FAKE_BOOT_ID,
+    ) -> None:
         self._now_us = start_us
+        self._boottime_us = start_boottime_us
+        self._boot_id = boot_id
+        self._inter_read_pause_us = 0
 
     def wall_us(self) -> int:
         return self._now_us
+
+    def boottime_us(self) -> int:
+        return self._boottime_us
+
+    def read_bracket_us(self) -> tuple[int, int, int]:
+        boot_before = self._boottime_us
+        wall = self._now_us
+        if self._inter_read_pause_us > 0:
+            self._boottime_us += self._inter_read_pause_us
+        boot_after = self._boottime_us
+        return boot_before, wall, boot_after
+
+    def read_pair_us(self) -> tuple[int, int]:
+        _, wall, boot_after = self.read_bracket_us()
+        return boot_after, wall
+
+    def boot_id(self) -> str:
+        return self._boot_id
 
     def advance_us(self, delta_us: int) -> int:
         if delta_us < 0:
             raise ValueError("FakeClock cannot move backwards")
         self._now_us += delta_us
+        self._boottime_us += delta_us
         return self._now_us
+
+    def advance_boottime_us(self, delta_us: int) -> int:
+        if delta_us < 0:
+            raise ValueError("FakeClock boottime cannot move backwards")
+        self._boottime_us += delta_us
+        return self._boottime_us
+
+    def step_wall_us(self, delta_us: int) -> int:
+        self._now_us += delta_us
+        if self._now_us < 0:
+            self._now_us = 0
+        return self._now_us
+
+    def set_inter_read_pause_us(self, pause_us: int) -> None:
+        if pause_us < 0:
+            raise ValueError("inter-read pause cannot be negative")
+        self._inter_read_pause_us = pause_us
+
+    def simulate_reboot(
+        self,
+        *,
+        new_boot_id: str,
+        reset_boottime_us: int = 0,
+    ) -> None:
+        if not new_boot_id or not new_boot_id.isascii():
+            raise ValueError("new_boot_id must be non-empty ASCII")
+        if reset_boottime_us < 0:
+            raise ValueError("reset_boottime_us cannot be negative")
+        self._boot_id = new_boot_id
+        self._boottime_us = reset_boottime_us
 
     def set_us(self, value_us: int) -> int:
         self._now_us = value_us
         return self._now_us
+
+
+def read_clock_bracket(clock: ClockPort) -> tuple[int, int, int, str]:
+    """Sample (boot_before_us, wall_us, boot_after_us, boot_id) from ClockPort."""
+    boot_before_us, wall_us, boot_after_us = clock.read_bracket_us()
+    require_strict_int(boot_before_us, label="boot_before_us", min_value=0)
+    require_strict_int(wall_us, label="wall_us", min_value=0)
+    require_strict_int(boot_after_us, label="boot_after_us", min_value=0)
+    if boot_after_us < boot_before_us:
+        raise LeaseCheckUnavailableError(
+            "CLOCK_SAMPLE_INVALID", "boot_after_us cannot precede boot_before_us"
+        )
+    current_boot_id = clock.boot_id()
+    if type(current_boot_id) is not str or not current_boot_id or not current_boot_id.isascii():
+        raise LeaseCheckUnavailableError("BOOT_ID_UNAVAILABLE", "Invalid boot_id sample")
+    return boot_before_us, wall_us, boot_after_us, current_boot_id
+
+
+def persisted_lease_expiry_reason(
+    run_row: Mapping[str, Any],
+    *,
+    wall_us: int,
+    boottime_us: int | None,
+    boot_id: str | None,
+    require_boottime: bool = False,
+) -> str | None:
+    """Return an expiry/unprovable reason string if a persisted run lease is expired, else None."""
+    if int(run_row["lease_expires_at_us"]) <= wall_us:
+        return "lease_expired"
+    stored_boot_id = run_row.get("lease_boot_id")
+    stored_boottime_exp = run_row.get("lease_boottime_expires_at_us")
+    if stored_boot_id is None and stored_boottime_exp is None:
+        return "lease_boot_id_unprovable" if require_boottime else None
+    if (
+        type(stored_boot_id) is not str
+        or type(stored_boottime_exp) is not int
+        or boottime_us is None
+        or boot_id is None
+        or not _digest_matches(stored_boot_id, boot_id)
+    ):
+        return "lease_boot_id_unprovable"
+    if stored_boottime_exp <= boottime_us:
+        return "lease_boottime_expired"
+    return None
 
 
 class DegradedStatePort(Protocol):
@@ -372,6 +685,8 @@ class WorkflowLeasePort(Protocol):
         *,
         display_confirmation: OperatorDisplayConfirmation,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         ...
 
@@ -381,6 +696,9 @@ class WorkflowLeasePort(Protocol):
         actor: Principal,
         req: WorkflowRunLeaseRequest,
         now_us: int,
+        *,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         ...
 
@@ -397,6 +715,8 @@ class WorkflowLeasePort(Protocol):
         expected_instance_name: str,
         expected_run_parameters_digest: str,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         ...
 
@@ -458,9 +778,11 @@ class InMemoryWorkflowLeasePort:
         self._daemon_incarnation = validate_daemon_incarnation(daemon_incarnation)
         self._snapshot_seq = 0
         self._proposals: dict[str, tuple[Principal, WorkflowRunLeaseRequest]] = {}
+        self._pending_instance_proposals: dict[str, str] = {}
         self._grants: dict[str, WorkflowRunLeaseGrant] = {}
         self._revocations: list[WorkflowLeaseRevocation] = []
         self._human_input_leases: set[tuple[str, str]] = set()
+        self._human_lease_releases: dict[tuple[str, str], tuple[int, str]] = {}
         self.human_input_lease_unavailable: bool = False
 
     @property
@@ -506,7 +828,7 @@ class InMemoryWorkflowLeasePort:
             owner_role=spec.owner_role,
             autonomy=spec.autonomy,
             effective_target_scope=spec.effective_target_scope,
-            allowed_orchestrator_signals=frozenset(),
+            allowed_orchestrator_signals=spec.allowed_orchestrator_signals,
             lane_caps=spec.lane_caps,
             nudge_caps_json=spec.nudge_caps_json,
             decisions_caps_json=spec.decisions_caps_json,
@@ -514,9 +836,22 @@ class InMemoryWorkflowLeasePort:
             issued_at_us=spec.issued_at_us,
             expires_at_us=spec.expires_at_us,
             revoked=False,
+            boottime_expires_at_us=spec.boottime_expires_at_us,
+            boot_id=spec.boot_id,
         )
         self._grants[spec.run_id] = grant
         return grant
+
+    def settle_proposal(self, request_id: str) -> None:
+        """Mark a pending run-lease proposal decided/expired so its instance_name is released."""
+        existing = self._proposals.pop(request_id, None)
+        if existing is not None:
+            _, req = existing
+            if self._pending_instance_proposals.get(req.instance_name) == request_id:
+                del self._pending_instance_proposals[req.instance_name]
+
+    def has_pending_proposal_for_instance(self, instance_name: str) -> bool:
+        return instance_name in self._pending_instance_proposals
 
     def propose_run_lease(
         self,
@@ -529,9 +864,33 @@ class InMemoryWorkflowLeasePort:
         validate_hex_sha256(expected_workflow_plan_digest, label="expected_workflow_plan_digest")
         if not _digest_matches(req.workflow_plan_digest, expected_workflow_plan_digest):
             raise WorkflowLeaseError("PLAN_DIGEST_MISMATCH", "proposal digest mismatch")
+        existing_req_id = self._pending_instance_proposals.get(req.instance_name)
+        if existing_req_id is not None:
+            existing_pair = self._proposals.get(existing_req_id)
+            if existing_pair is not None:
+                prev_actor, prev_req = existing_pair
+                same_op = req.run_id == prev_req.run_id
+                same_start = (
+                    same_op
+                    and prev_actor.identifier == actor.identifier
+                    and prev_req.workflow_id == req.workflow_id
+                    and _digest_matches(prev_req.workflow_plan_digest, req.workflow_plan_digest)
+                    and _digest_matches(prev_req.run_parameters_digest, req.run_parameters_digest)
+                )
+                if same_start:
+                    return WorkflowLeaseProposalReceipt(
+                        request_id=existing_req_id,
+                        workflow_plan_digest=prev_req.workflow_plan_digest,
+                        snapshot_seq=self._snapshot_seq,
+                    )
+                raise WorkflowLeaseError(
+                    "START_ALREADY_PENDING",
+                    f"A start proposal is already pending for instance_name={req.instance_name!r}",
+                )
         self._snapshot_seq += 1
         request_id = f"wfprop_{secrets.token_hex(16)}"
         self._proposals[request_id] = (actor, req)
+        self._pending_instance_proposals[req.instance_name] = request_id
         return WorkflowLeaseProposalReceipt(
             request_id=request_id,
             workflow_plan_digest=req.workflow_plan_digest,
@@ -546,6 +905,8 @@ class InMemoryWorkflowLeasePort:
         *,
         display_confirmation: OperatorDisplayConfirmation,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         if actor.role != Role.OPERATOR:
             raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "mint_operator_lease requires OPERATOR")
@@ -556,7 +917,12 @@ class InMemoryWorkflowLeasePort:
                 "Direct mint_operator_lease requires local_cli_attended channel",
             )
         self._verify_display_confirmation(actor, req, display_confirmation)
-        return self._mint_grant_in_tx(txn, req, now_us=now_us)
+        pending_req_id = self._pending_instance_proposals.get(req.instance_name)
+        if pending_req_id is not None:
+            self.settle_proposal(pending_req_id)
+        return self._mint_grant_in_tx(
+            txn, req, now_us=now_us, boottime_us=boottime_us, boot_id=boot_id
+        )
 
     def mint_auto_observer_lease(
         self,
@@ -564,17 +930,40 @@ class InMemoryWorkflowLeasePort:
         actor: Principal,
         req: WorkflowRunLeaseRequest,
         now_us: int,
+        *,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         if actor.role not in (Role.OPERATOR, Role.ORCHESTRATOR):
             raise WorkflowAuthError(ERR_UNSUPPORTED_ROLE, "unsupported auto-observer role")
         validate_opaque_id(actor.identifier, label=_LABEL_ACTOR_IDENTIFIER)
         if req.autonomy != "observe_only":
             raise WorkflowLeaseError("OBSERVE_ONLY_REQUIRED", "auto-observer requires observe_only")
-        if not req.reachable_effects <= OBSERVE_ONLY_ALLOWED_EFFECTS:
+        if req.is_metered:
+            raise WorkflowLeaseError(
+                "METERED_AUTO_ADMIT_FORBIDDEN",
+                "metered supervision plans require explicit operator Tier-A approval",
+            )
+        if req.excerpt_disclosure_mode != "none":
+            raise WorkflowLeaseError(
+                "EXCERPT_DISCLOSURE_FORBIDDEN",
+                "auto-observer requires excerpt_disclosure_mode == 'none'",
+            )
+        allowed_effects = (
+            OBSERVE_ONLY_OFFLINE_ALLOWED_EFFECTS
+            if req.semantics_version == SEMANTICS_VERSION_WAVE2_SUPERVISION
+            else OBSERVE_ONLY_ALLOWED_EFFECTS
+        )
+        if not req.reachable_effects <= allowed_effects:
             raise WorkflowLeaseError("OBSERVE_ONLY_EFFECT_FORBIDDEN", "disallowed auto-observer effect")
         if req.max_decisions_spend_microusd != 0 or req.max_blind_check_spend_microusd != 0:
             raise WorkflowLeaseError("ZERO_SPEND_REQUIRED", "auto-observer requires $0 spend caps")
-        return self._mint_grant_in_tx(txn, req, now_us=now_us)
+        pending_req_id = self._pending_instance_proposals.get(req.instance_name)
+        if pending_req_id is not None:
+            self.settle_proposal(pending_req_id)
+        return self._mint_grant_in_tx(
+            txn, req, now_us=now_us, boottime_us=boottime_us, boot_id=boot_id
+        )
 
     def _verify_display_confirmation(
         self,
@@ -608,6 +997,25 @@ class InMemoryWorkflowLeasePort:
                 ERR_OPERATOR_RECONFIRM_REQUIRED,
                 "OperatorDisplayConfirmation does not match WorkflowRunLeaseRequest",
             )
+        if req.semantics_version in (
+            SEMANTICS_VERSION_WAVE2_SUPERVISION,
+            SEMANTICS_VERSION_WAVE3_SUPERVISION,
+        ):
+            expected_summary_sha = hashlib.sha256(req.display_summary.encode("utf-8")).hexdigest()
+            sup_pairs = (
+                (conf.candidate_rubric_digest, req.candidate_rubric_digest),
+                (conf.route_pools_digest, req.route_pools_digest),
+                (conf.supervision_policy_digest, req.supervision_policy_digest),
+                (conf.display_summary_sha256, expected_summary_sha),
+            )
+            if any(
+                actual is None or expected is None or not _digest_matches(actual, expected)
+                for actual, expected in sup_pairs
+            ):
+                raise WorkflowAuthError(
+                    ERR_OPERATOR_RECONFIRM_REQUIRED,
+                    "OperatorDisplayConfirmation supervision digests/display_summary do not match request",
+                )
 
     def _mint_grant_in_tx(
         self,
@@ -615,11 +1023,26 @@ class InMemoryWorkflowLeasePort:
         req: WorkflowRunLeaseRequest,
         *,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         if req.requested_ttl_us <= 0:
             raise WorkflowSchemaError("INVALID_TTL", "requested_ttl_us must be > 0")
+        boottime_expires: int | None = None
+        if boottime_us is not None:
+            require_strict_int(boottime_us, label="boottime_us", min_value=0)
+            boottime_expires = boottime_us + req.requested_ttl_us
         gen = _allocate_single_generation_in_tx(txn)
         run_id = req.resume_from_run_id or f"wfrun_{secrets.token_hex(16)}"
+        decisions_caps = (
+            {
+                "max_calls_per_hour": req.max_decisions_calls_per_hour,
+                "max_spend_microusd": req.max_decisions_spend_microusd,
+            }
+            if req.semantics_version
+            in (SEMANTICS_VERSION_WAVE2_SUPERVISION, SEMANTICS_VERSION_WAVE3_SUPERVISION)
+            else {"max_spend_microusd": req.max_decisions_spend_microusd}
+        )
         grant = WorkflowRunLeaseGrant(
             lease_request_id=f"wflr_{secrets.token_hex(12)}",
             run_id=run_id,
@@ -636,21 +1059,45 @@ class InMemoryWorkflowLeasePort:
             owner_role=req.owner_role,
             autonomy=req.autonomy,
             effective_target_scope=req.requested_target_scope,
-            allowed_orchestrator_signals=frozenset(),
+            allowed_orchestrator_signals=req.allowed_orchestrator_signals,
             lane_caps=req.lane_caps,
-            nudge_caps_json=canonical_json_str({"max_total": 0}),
-            decisions_caps_json=canonical_json_str(
-                {"max_spend_microusd": req.max_decisions_spend_microusd}
-            ),
+            nudge_caps_json=req.nudge_caps_json,
+            decisions_caps_json=canonical_json_str(decisions_caps),
             blind_check_caps_json=canonical_json_str(
                 {"max_spend_microusd": req.max_blind_check_spend_microusd}
             ),
             issued_at_us=now_us,
             expires_at_us=now_us + req.requested_ttl_us,
             revoked=False,
+            boottime_expires_at_us=boottime_expires,
+            boot_id=boot_id,
+            orchestrator_wake_caps_json=req.orchestrator_wake_caps_json,
+            orchestrator_target=req.orchestrator_target,
+            templates_digest=req.templates_digest,
         )
         self._grants[run_id] = grant
         return grant
+
+    def _verify_dual_clock_grant(
+        self,
+        grant: WorkflowRunLeaseGrant,
+        *,
+        run_id: str,
+        boottime_us: int | None,
+        boot_id: str | None,
+    ) -> None:
+        if grant.boottime_expires_at_us is None and grant.boot_id is None:
+            return
+        if boottime_us is None or boot_id is None:
+            raise LeaseCheckUnavailableError(
+                "BOOTTIME_SAMPLE_REQUIRED",
+                f"Dual-clock lease for {run_id} requires boottime_us and boot_id",
+            )
+        require_strict_int(boottime_us, label="boottime_us", min_value=0)
+        if grant.boot_id is None or not _digest_matches(grant.boot_id, boot_id):
+            raise WorkflowLeaseError("BOOT_ID_MISMATCH", f"Boot identity mismatch for {run_id}")
+        if grant.boottime_expires_at_us is None or grant.boottime_expires_at_us <= boottime_us:
+            raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease boottime expired for {run_id}")
 
     def verify_active_lease(
         self,
@@ -665,6 +1112,8 @@ class InMemoryWorkflowLeasePort:
         expected_instance_name: str,
         expected_run_parameters_digest: str,
         now_us: int,
+        boottime_us: int | None = None,
+        boot_id: str | None = None,
     ) -> WorkflowRunLeaseGrant:
         del txn
         grant = self._grants.get(run_id)
@@ -672,6 +1121,9 @@ class InMemoryWorkflowLeasePort:
             raise WorkflowLeaseError("LEASE_REVOKED_OR_MISSING", f"No active lease for {run_id}")
         if grant.expires_at_us <= now_us:
             raise WorkflowLeaseError("LEASE_EXPIRED", f"Lease expired for {run_id}")
+        self._verify_dual_clock_grant(
+            grant, run_id=run_id, boottime_us=boottime_us, boot_id=boot_id
+        )
         if grant.grant_generation != grant_generation:
             raise WorkflowLeaseError("GRANT_GENERATION_MISMATCH", f"Stale generation for {run_id}")
         if not _digest_matches(grant.daemon_incarnation, self._daemon_incarnation):
@@ -742,3 +1194,32 @@ class InMemoryWorkflowLeasePort:
                 "INPUT_LEASE_CHECK_UNAVAILABLE", "Human input lease store unavailable"
             )
         return (sandbox_addr, incarnation_id) in self._human_input_leases
+
+    def record_human_input_lease_release(
+        self,
+        sandbox_addr: str,
+        incarnation_id: str,
+        *,
+        released_boot_us: int,
+        boot_id: str,
+    ) -> None:
+        self._human_input_leases.discard((sandbox_addr, incarnation_id))
+        self._human_lease_releases[(sandbox_addr, incarnation_id)] = (released_boot_us, boot_id)
+
+    def check_human_input_lease(
+        self, sandbox_addr: str, incarnation_id: str
+    ) -> HumanLeaseCheckResult:
+        if self.human_input_lease_unavailable:
+            return HumanLeaseCheckResult(
+                state="unavailable", reason="human_input_lease_store_unavailable"
+            )
+        if (sandbox_addr, incarnation_id) in self._human_input_leases:
+            return HumanLeaseCheckResult(state="active")
+        rel = self._human_lease_releases.get((sandbox_addr, incarnation_id))
+        if rel is not None:
+            return HumanLeaseCheckResult(
+                state="inactive",
+                last_released_boot_us=rel[0],
+                last_released_boot_id=rel[1],
+            )
+        return HumanLeaseCheckResult(state="inactive")

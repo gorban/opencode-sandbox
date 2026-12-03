@@ -7,6 +7,7 @@ import sys
 from .cli import ConnectionStatus, Reason, RouteUnavailable, SavedProfile
 from .connection import Connection, ConnectionError
 from .exposure import ExposureError, ExposureLedger
+from .historical_catalog import CatalogCapture, _UNAVAILABLE
 from .live import WorkstationBackend, _mapped_connection_error, _mapped_exposure_error
 from .profiles import ProfileError, Profiles
 
@@ -111,8 +112,43 @@ class ProfileBackend:
     def verify(self):
         if not self._reviewed:
             raise RouteUnavailable(Reason.QUALIFICATION)
-        with self.profiles.foreground():
-            return self._require_selected().verify()
+        with self.profiles.foreground(), CatalogCapture() as capture:
+            profile = self.profiles.selected()
+            if profile is None or profile.retiring:
+                raise RouteUnavailable(Reason.CONNECTION_CHANGED)
+            backend = self._backend(profile)
+            result = backend.verify(catalog_capture=capture)
+            if capture.completed:
+                self._retain_historical_catalog(profile, backend.connection_state, capture)
+            return result
+
+    def _retain_historical_catalog(self, profile, conn, capture):
+        try:
+            with self.profiles.selected_fence(profile.label, profile.epoch, require_settled=True) as current:
+                if current == profile:
+                    conn.publish_historical_catalog(current, capture)
+        except (ConnectionError, ProfileError, OSError):
+            # Historical evidence is optional; Verify reports the original provider result.
+            return
+
+    def read_historical_catalog(self, label):
+        """Read redacted historical evidence for one published named registration."""
+        try:
+            if not self._reviewed or type(label) is not str:
+                raise ConnectionError(_UNAVAILABLE)
+            view = self.profiles.snapshot()
+            profile = next((item for item in view.saved if item.label == label), None)
+            if profile is None or profile.retiring:
+                raise ConnectionError(_UNAVAILABLE)
+            with self.profiles.profile_fence(
+                profile.label, profile.epoch, directory=profile.directory, client_id=profile.client_id,
+                require_settled=True,
+            ) as current:
+                if current != profile:
+                    raise ConnectionError(_UNAVAILABLE)
+                return self._connection(current.directory).read_historical_catalog(current)
+        except (ConnectionError, ProfileError, OSError):
+            raise ConnectionError(_UNAVAILABLE) from None
 
     def active_connection(self):
         """Return (label, selection_epoch, Connection, Binding) for the active registration."""
@@ -371,15 +407,13 @@ class ProfileBackend:
         errors = []
         confirmed = True
         try:
-            for attempt in range(2):
-                physical_hosts = self._collect_retirement_hosts()
-                try:
-                    self._begin_disconnect_pass(physical_hosts, retired_dirs, retirements, label=label)
-                    break
-                except RouteUnavailable as error:
-                    if error.reason is Reason.MANAGED_RETIREMENT and attempt == 0:
-                        continue
+            try:
+                self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
+            except RouteUnavailable as error:
+                if error.reason is not Reason.MANAGED_RETIREMENT:
                     raise
+                # One retry with fresh host proofs. Directories retired by the first pass stay retired.
+                self._begin_disconnect_pass(self._collect_retirement_hosts(), retired_dirs, retirements, label=label)
         finally:
             for connection, retirement in retirements:
                 try:

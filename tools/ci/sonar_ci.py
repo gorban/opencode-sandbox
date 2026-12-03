@@ -44,11 +44,14 @@ EVENTS = ('pull_request', 'push')
 META_KEYS = {'schema', 'event', 'head_sha', 'pr'}
 RECEIPT_KEYS = {'schema', 'run_id', 'event', 'head', 'base', 'pr', 'branch', 'repository',
                 'merge_base', 'report_sha256', 'counts', 'required', 'new_coverable'}
-STATE_KEYS = {'schema', 'run_id', 'identity', 'policy', 'baseline_run', 'baseline'}
+STATE_KEYS = {'schema', 'run_id', 'base', 'identity', 'policy', 'baseline_run', 'baseline'}
 BASELINE_KEYS = {'schema', 'main', 'identity', 'policy', 'task', 'analysis', 'date', 'measures'}
 META_LIMIT = 1024
-RECEIPT_LIMIT = 16_384
-BASELINE_WAIT = 600
+# A receipt and a main baseline record name every measured file with its counters. The plan holds
+# every production Python file to 100%, so size them for all of those, with room to grow.
+RECEIPT_LIMIT = 65_536
+# Long enough for the bound main's own run, queued behind the previous main's run, to publish.
+BASELINE_WAIT = 900
 REPORT = 'report.xml'
 META = 'meta.json'
 RECEIPT = 'receipt.json'
@@ -61,7 +64,11 @@ HUNK = re.compile(rb'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
 
 
 class Skip(Exception):
-    """A newer run publishes instead. Not an error."""
+    """Not an error. A newer run publishes instead, or, with `retry`, a dispatched retry does."""
+
+    def __init__(self, message, *, retry=False):
+        super().__init__(message)
+        self.retry = retry
 
 
 def fail(message):
@@ -124,9 +131,22 @@ def output(name, value):
 
 
 def workflow_run():
-    """The triggering producer run, from the event GitHub wrote for this trusted workflow."""
+    """The producer run this run serves.
+
+    Normally the event GitHub wrote for this trusted workflow. A retry is a `workflow_dispatch` of
+    this workflow on main that names a pull request producer run; that run is read from GitHub and
+    held to the same checks.
+    """
     event = json.loads(read_bytes(Path(os.environ['GITHUB_EVENT_PATH']), 4_000_000))
-    run = event['workflow_run']
+    if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+        producer = str((event.get('inputs') or {}).get('producer_run', ''))
+        if not re.fullmatch(r'[1-9]\d{0,19}', producer, re.ASCII):
+            fail('A retry must name a producer run')
+        run = cloud.github(f'actions/runs/{producer}')
+        if run.get('id') != int(producer) or run.get('event') != 'pull_request':
+            fail('A retry is only for a pull request producer run')
+    else:
+        run = event['workflow_run']
     if (run['path'] != PRODUCER or run['event'] not in EVENTS or run['conclusion'] != 'success'
             or not SHA.fullmatch(run['head_sha']) or not isinstance(run['id'], int)
             or run['repository']['full_name'] != checkout.REPOSITORY):
@@ -135,25 +155,38 @@ def workflow_run():
 
 
 def bind_main(trusted):
-    """Bind this run to one exact `main`, and require the trusted code to be that same commit."""
-    tip = cloud.github('git/ref/heads/main')['object']['sha']
+    """The main commit this run's trusted code is, which upstream main must still contain.
+
+    Main may have moved on by merges since GitHub created this run. Its own run is queued in the
+    same concurrency group, so runs for main publish in order; a rewritten main is refused.
+    """
     head = subprocess.run(['/usr/bin/git', '-C', str(trusted), 'rev-parse', '--verify', 'HEAD^{commit}'],
                           capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-    if os.environ['GITHUB_SHA'] != tip or head != tip:
-        raise Skip('main moved before this run bound it; the run for the newer main publishes')
-    return tip
+    if os.environ['GITHUB_SHA'] != head or not SHA.fullmatch(head):
+        fail('The trusted checkout is not the commit GitHub ran this workflow from')
+    checkout.main_at_or_after(cloud.github, head)
+    return head
 
 
 def revision_for(run, base, number):
     if run['event'] == 'push':
         if run['head_branch'] != 'main' or number is not None:
             fail('A push run must be for main and name no pull request')
-        if run['head_sha'] != base:
-            raise Skip('This main commit is no longer the tip; a newer run publishes')
-        return checkout.resolve(cloud.github, base, base)
+        # Every main run analyzes the main its trusted code is, the newest when GitHub created it,
+        # whichever push's producer finished last. A late producer for an older push then still
+        # publishes the current main, even when it displaced that main's own waiting run.
+        if checkout.comparison(cloud.github, run['head_sha'], base) not in ('identical', 'ahead'):
+            fail('The push is not in the history of the main this run binds')
+        return checkout.resolve(cloud.github, base, base, base_moved_ok=True)
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         fail('A pull request run must name a pull request')
-    revision = checkout.resolve(cloud.github, run['head_sha'], base, number)
+    # The PR is analyzed against a main that upstream main still contains, the one Sonar compares
+    # it with, through their merge base. It need not be updated to that main first.
+    try:
+        revision = checkout.resolve(cloud.github, run['head_sha'], base, number, pr_base_current=False,
+                                    base_moved_ok=True)
+    except checkout.Moved as moved:
+        raise Skip(f'{moved}; the run for its newer head publishes, if it is still open') from None
     if revision.repository != run['head_repository']['full_name']:
         fail('The pull request head repository differs from the producer run')
     return revision
@@ -182,18 +215,28 @@ def scratch(name):
     return path
 
 
+def measured_files(tree):
+    """The files the trusted harness requires in a report of this tree."""
+    try:
+        return wheel.measured_files(tree)
+    except (OSError, RecursionError, SyntaxError, ValueError) as error:
+        fail(f'Could not list the measured files: {error}')
+
+
 def measure(repo):
     """Coverage of the PR tree, measured by this trusted checkout's pinned harness.
 
     The PR supplies its code and suites only. The harness (`core_coverage.COVERAGE_ENTRY`, the
-    hash-pinned Coverage.py wheel and the include list) comes from main, and the PR tree is mounted
-    read-only in a container with no network. A report in the producer's artifact is never read.
+    hash-pinned Coverage.py wheel, the suites and the include list) comes from main, and the PR
+    tree is mounted read-only in a container with no network. A report in the producer's artifact
+    is never read.
     """
+    measured = measured_files(repo)
     tooling = scratch('sonar-measure')
     sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
     with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-measure-store') as store:
         raw = sandbox.measure(store, repo, tooling, wheel)
-    return coverage.canonical_report(raw, repo, wheel.CORES)
+    return coverage.canonical_report(raw, repo, measured, wheel.CORES)
 
 
 def validate(opts):
@@ -204,7 +247,7 @@ def validate(opts):
     if meta['event'] != run['event'] or meta['head_sha'] != run['head_sha']:
         fail('Request metadata does not match the producer run')
     revision = revision_for(run, base, meta['pr'])
-    repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision)
+    repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision, base_moved_ok=True)
     if (repo / PROPERTIES).exists():
         fail('The analyzed tree has its own sonar-project.properties')
     report = measure(repo)
@@ -215,9 +258,11 @@ def validate(opts):
         'base': revision.base, 'pr': revision.number, 'branch': revision.branch,
         'repository': revision.repository, 'merge_base': merge_base,
         'report_sha256': sha256(report.xml).hexdigest(), 'counts': report.metrics,
-        'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, wheel.CORES)),
+        'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, report.metrics)),
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml),
     })
+    output('target', revision.number or 'main')
+    output('head', revision.head)
     print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
 
 
@@ -230,15 +275,15 @@ def load_receipt(directory, run):
     return receipt
 
 
-def receipt_revision(receipt):
-    return checkout.Revision(receipt['head'], receipt['base'], receipt['pr'], receipt['branch'],
+def receipt_revision(receipt, base=None):
+    return checkout.Revision(receipt['head'], base or receipt['base'], receipt['pr'], receipt['branch'],
                              receipt['repository'])
 
 
 def identity(base):
-    return {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
+    return {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON, 'python_own': sandbox.PYTHON_OWN,
             'wheel': wheel.WHEEL_HASH, 'properties': sha256(SETTINGS.read_bytes()).hexdigest(),
-            'cores': sorted(wheel.CORES)}
+            'cores': sorted(wheel.INCLUDE)}
 
 
 def current_policy():
@@ -248,44 +293,64 @@ def current_policy():
     return policy
 
 
+def main_consumer_run(item, base):
+    """True for a successful run of this workflow on main, for `base`, in this repository."""
+    return (item['path'] == CONSUMER and item['event'] == 'workflow_run' and item['head_branch'] == 'main'
+            and item['head_sha'] == base and item['conclusion'] == 'success'
+            and item['repository']['full_name'] == checkout.REPOSITORY)
+
+
+def baseline_runs(base):
+    """Main consumer runs at `base` that still hold an unexpired baseline receipt."""
+    name = f'sonar-baseline-{base}'
+    runs = cloud.github(f'actions/workflows/sonar-analysis.yml/runs?event=workflow_run'
+                        f'&branch=main&status=success&head_sha={base}&per_page=20')['workflow_runs']
+    found = []
+    for item in (item for item in runs if main_consumer_run(item, base)):
+        artifacts = cloud.github(f'actions/runs/{item["id"]}/artifacts?name={name}')['artifacts']
+        if any(a['name'] == name and not a['expired'] for a in artifacts):
+            found.append(item['id'])
+    return found
+
+
 def find_baseline(base, wait=BASELINE_WAIT):
     """The newest successful main consumer run at `base` that kept a baseline receipt."""
-    name = f'sonar-baseline-{base}'
     deadline = time.monotonic() + wait
     while True:
-        runs = cloud.github(f'actions/workflows/sonar-analysis.yml/runs?event=workflow_run'
-                            f'&branch=main&status=success&head_sha={base}&per_page=20')['workflow_runs']
-        found = []
-        for item in runs:
-            if (item['path'] != CONSUMER or item['event'] != 'workflow_run' or item['head_branch'] != 'main'
-                    or item['head_sha'] != base or item['conclusion'] != 'success'
-                    or item['repository']['full_name'] != checkout.REPOSITORY):
-                continue
-            artifacts = cloud.github(f'actions/runs/{item["id"]}/artifacts?name={name}')['artifacts']
-            if any(a['name'] == name and not a['expired'] for a in artifacts):
-                found.append(item['id'])
+        found = baseline_runs(base)
         if found:
             return max(found)
         if time.monotonic() >= deadline:
+            if checkout.main_at_or_after(cloud.github, base) != base:
+                raise Skip(f'No baseline was published for main {base} before main moved on', retry=True)
             fail(f'No verified K1-A baseline for main {base}: run the main producer, then re-run this')
         time.sleep(20)
 
 
 def prepare(opts):
+    """Bind the scan to a main. A PR binds to the newest main now, not the one validate saw.
+
+    A PR's coverage does not depend on main, and its new lines are counted from its merge base,
+    so the scan can use any main that contains the validated one and keeps that merge base. That
+    main's own run must have published its baseline (`baseline` checks it was made by the same
+    harness). A main run analyzes exactly its own commit.
+    """
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
-    base = bind_main(opts.trusted)
-    if receipt['base'] != base:
-        raise Skip('main moved after validation; the run for the newer main publishes')
-    revision = receipt_revision(receipt)
+    bound = bind_main(opts.trusted)
+    if receipt['base'] != bound:
+        fail('The receipt was validated against another main')
+    base = bound if receipt['pr'] is None else checkout.main_at_or_after(cloud.github, bound)
+    revision = receipt_revision(receipt, base)
     if revision_for(run, base, receipt['pr']) != revision:
         fail('GitHub no longer matches the validated revision')
     opts.work.mkdir(mode=0o700)
-    _, _, merge_base = checkout.checkout(opts.work, revision)
+    _, _, merge_base = checkout.checkout(opts.work, revision, base_moved_ok=True)
     if merge_base != receipt['merge_base']:
-        fail('The merge base changed after validation')
-    state = {'schema': 1, 'run_id': run['id'], 'identity': identity(base), 'policy': current_policy(),
-             'baseline_run': find_baseline(base) if revision.number else None, 'baseline': None}
+        raise Skip('Main moved into the pull request merge base; a retry measures it again', retry=True)
+    state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': identity(base),
+             'policy': current_policy(), 'baseline_run': find_baseline(base) if revision.number else None,
+             'baseline': None}
     write_json(opts.work / STATE, state)
     output('main', base)
     output('baseline-run', state['baseline_run'] or '')
@@ -300,17 +365,39 @@ def baseline(opts):
         fail('No pull request baseline is expected for this run')
     exact_files(opts.baseline, (BASELINE,))
     record = read_json(opts.baseline / BASELINE, RECEIPT_LIMIT, BASELINE_KEYS)
-    base = receipt['base']
-    if (record['main'] != base or record['identity'] != state['identity']
-            or record['policy'] != state['policy'] or set(record['measures']) != set(wheel.CORES)):
+    base = state['base']
+    if (record['main'] != base or record['policy'] != state['policy']
+            or not isinstance(record['measures'], dict) or not set(wheel.CORES) <= set(record['measures'])):
         fail('The main baseline was not published by this trusted code and policy')
-    if cloud.latest_main()[:2] != (record['analysis'], base):
-        fail('Sonar latest main analysis is not the recorded K1-A baseline')
+    if record['identity'] != state['identity']:
+        claimed = record['identity'] if isinstance(record['identity'], dict) else {}
+        if base != receipt['base'] and claimed.get('trusted') == base:
+            # Bound late to a newer main whose harness differs from this run's trusted code. A
+            # retry dispatched now runs that main's code.
+            raise Skip(f'Main {base} changed the coverage harness; a retry runs its code', retry=True)
+        fail('The main baseline was not published by this trusted code and policy')
+    baseline_measures(opts.trusted, base == receipt['base'], record['measures'])
+    published_is_bound(base, record['analysis'])
     cloud.verify_metrics(checkout.Revision(base, base), record['measures'], set(record['measures']))
-    if cloud.latest_main()[:2] != (record['analysis'], base):
-        fail('The main analysis changed during verification')
+    published_is_bound(base, record['analysis'])
     state['baseline'] = record['analysis']
     write_json(opts.work / STATE, state)
+
+
+def baseline_measures(trusted, same_tree, measures):
+    """Require the files a main baseline measured to be the ones this harness measures there.
+
+    The trusted checkout is the bound main's tree only when the run did not bind late. A newer
+    main may add or remove measured files, so then every file must be within the include list,
+    which the harness identity has already proved is this one. Every core is checked earlier.
+    """
+    names = set(measures)
+    if same_tree:
+        expected = names == measured_files(trusted)[0]
+    else:
+        expected = all(wheel.within(name) for name in names)
+    if not expected:
+        fail('The main baseline did not measure the files this harness measures')
 
 
 def scanner_properties(revision):
@@ -319,14 +406,54 @@ def scanner_properties(revision):
     return properties(revision, cloud)
 
 
+def published_is_bound(base, analysis):
+    """Require Sonar's latest main analysis to be `analysis` at the bound `base`.
+
+    A newer main, one that descends from `base` and that upstream main still contains, means
+    merges moved on during the run: skip, and a retry binds to it. Anything else fails: another
+    analysis at `base`, or an older, unrelated or rewritten revision.
+    """
+    latest_analysis, revision = cloud.latest_main()[:2]
+    if revision == base:
+        if latest_analysis != analysis:
+            fail('Sonar latest main analysis is not the recorded K1-A baseline')
+        return
+    if checkout.comparison(cloud.github, base, revision) == 'ahead':
+        checkout.main_at_or_after(cloud.github, revision)
+        raise Skip('A newer main was published during this run; a retry binds to it', retry=True)
+    fail('Sonar latest main analysis is neither the bound main nor a newer one')
+
+
+def main_not_superseded(base):
+    """A main run publishes only a main newer than Sonar's latest, or the same one again.
+
+    The main concurrency group queues runs, but GitHub does not order them by commit, so a delayed
+    older run must not publish after a newer analysis.
+    """
+    published = cloud.latest_main(allow_none=True)
+    if published is None or published[1] == base:
+        return
+    relation = checkout.comparison(cloud.github, published[1], base)
+    if relation == 'behind':
+        raise Skip('Sonar already has a newer main analysis; this older main is superseded')
+    if relation != 'ahead':
+        fail('Sonar latest main analysis is not in the history of this main')
+
+
 def admitted(run, receipt, state, revision):
-    """Everything the scan depends on is still exactly what was validated."""
-    if revision_for(run, receipt['base'], receipt['pr']) != revision:
-        raise Skip('The pull request head or main moved; the run for the newer revision publishes')
+    """Everything the scan depends on is still what was validated and bound.
+
+    Main moving on by merges does not matter by itself. For a PR, a newer main analysis in Sonar
+    does: a retry binds to it. A main run never publishes over a newer main analysis.
+    """
+    if revision_for(run, state['base'], receipt['pr']) != revision:
+        fail('GitHub no longer matches the validated revision')
     if current_policy() != state['policy']:
         fail('The Sonar gate policy changed during this run')
-    if revision.number and cloud.latest_main()[:2] != (state['baseline'], revision.base):
-        fail('Sonar latest main analysis changed during this run')
+    if revision.number:
+        published_is_bound(revision.base, state['baseline'])
+    else:
+        main_not_superseded(revision.base)
 
 
 def scan(opts):
@@ -337,7 +464,7 @@ def scan(opts):
         run = workflow_run()
         receipt = load_receipt(opts.input, run)
         state = read_json(opts.work / STATE, RECEIPT_LIMIT, STATE_KEYS)
-        revision = receipt_revision(receipt)
+        revision = receipt_revision(receipt, state['base'])
         if state['run_id'] != run['id'] or (revision.number and not state['baseline']):
             fail('This run has no verified main baseline')
         inputs = scratch('sonar-inputs')
@@ -365,6 +492,13 @@ def scan(opts):
             'task': outcome['task'], 'analysis': outcome['analysis'], 'date': outcome['date'],
             'measures': outcome['measures']})
         output('baseline', 'written')
+        # The baseline proves which analysis is main's latest and what it imported, not that
+        # main's gate passed. A failing main gate must not stop every PR from publishing; Sonar's
+        # own check on the main commit still shows it.
+        if outcome['gate'] != 'OK':
+            print(f"::warning::Main quality gate is {outcome['gate']}. Coverage was published and the "
+                  'baseline kept. See the Sonar check on this commit.')
+        return 0
     return int(outcome['gate'] != 'OK')
 
 
@@ -397,6 +531,7 @@ def main(argv=None):
         print(f'::notice::Skipped: {skip}')
         if 'GITHUB_OUTPUT' in os.environ:
             output('skip', 'true')
+            output('retry', 'true' if skip.retry else 'false')
         return 0
 
 

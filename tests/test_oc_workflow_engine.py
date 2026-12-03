@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
+from oc_workflow import engine as engine_mod
 from oc_workflow.builtin_pipeline import stage_successor_step_inputs_from_store
 from oc_workflow.canonical import (
     canonical_json_str,
@@ -457,10 +459,19 @@ class _EngineTestBase(unittest.TestCase):
                 """
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
-                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us
-                ) VALUES (?, ?, 'main', ?, ?, 'OPERATOR_ONLY', ?, ?, ?)
+                    allowed_resolver_role, on_timeout, created_at_us, expires_at_us, item_id
+                ) VALUES (?, ?, 'main', ?, ?, 'OPERATOR_ONLY', ?, ?, ?, ?)
                 """,
-                (token_hash, run_id, gate_step_id, lane_seq, on_timeout, now_us, now_us + ttl_us),
+                (
+                    token_hash,
+                    run_id,
+                    gate_step_id,
+                    lane_seq,
+                    on_timeout,
+                    now_us,
+                    now_us + ttl_us,
+                    item_id,
+                ),
             )
             conn.execute(
                 """
@@ -479,13 +490,13 @@ class _EngineTestBase(unittest.TestCase):
                     priority_rank, owner_scope, source_kind, source_id, source_label,
                     lane_paused, awakeable_ref, status, workflow_run_id, lane_key,
                     step_id, title, summary_md, actions_json, expected_lane_seq,
-                    spool_relpath, created_at_us, updated_at_us
+                    spool_relpath, created_at_us, updated_at_us, gate_kind, audience_role
                 ) VALUES (
                     ?, ?, ?, 'human_gate_async', 'normal',
                     50, 'operator', 'host_workflow_engine', ?, 'built-in',
                     1, ?, 'open', ?, 'main',
                     ?, 'Review PRD Gate', 'Review diff', '["approve","request_changes","reject"]', ?,
-                    'gates/item/manifest.json', ?, ?
+                    'gates/item/manifest.json', ?, ?, 'code_review', 'operator_only'
                 )
                 """,
                 (
@@ -1198,6 +1209,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                     awakeable_token_hash=tok,
                     action_id="approve",
                     now_us=now_us,
+                    expected_gate_kind="code_review",
+                    verified_snapshot_pin=True,
                 )
         # Consume awakeable (Section 3 inbox_resolve responsibility), then call consume_gate_in_tx
         with self.store.write_tx() as conn:
@@ -1214,6 +1227,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                 action_id="approve",
                 now_us=now_us,
                 receipt_digest="f" * 64,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=True,
             )
         self.assertTrue(tr.terminal)
         self.assertEqual(tr.run_status, "completed")
@@ -1235,6 +1250,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                 awakeable_token_hash=tok_rc,
                 action_id="request_changes",
                 now_us=now_us,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=False,
             )
         self.assertFalse(tr_rc.terminal)
         self.assertEqual(tr_rc.next_state_name, "implement_and_review")
@@ -1256,6 +1273,8 @@ class TestAwakeablesTimeoutsAndStop(_EngineTestBase):
                 awakeable_token_hash=tok_rej,
                 action_id="reject",
                 now_us=now_us,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=False,
             )
         self.assertTrue(tr_rej.terminal)
         self.assertEqual(tr_rej.run_status, "cancelled")
@@ -1601,8 +1620,10 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                     awakeable_token_hash=tok,
                     action_id="request_changes",
                     now_us=now_us,
+                    expected_gate_kind="code_review",
+                    verified_snapshot_pin=False,
                 )
-            self.assertEqual(ctx_act.exception.code, "GATE_ACTION_NOT_DECLARED")
+            self.assertEqual(ctx_act.exception.code, "INVALID_ACTION_FOR_REVISION")
 
         # Expired awakeable rejected with ERR_AWAKEABLE_EXPIRED
         with self.store.write_tx() as conn:
@@ -1619,6 +1640,8 @@ class TestAdversarialAuditRegressions(_EngineTestBase):
                     awakeable_token_hash=tok,
                     action_id="approve",
                     now_us=now_us + 120_000_000,
+                    expected_gate_kind="code_review",
+                    verified_snapshot_pin=True,
                 )
             self.assertEqual(ctx_exp.exception.code, ERR_AWAKEABLE_EXPIRED)
 
@@ -1902,10 +1925,28 @@ class TestGate2Regressions(_EngineTestBase):
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
                     allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
-                    paused_remaining_ttl_us
-                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                    paused_remaining_ttl_us, item_id
+                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?, 'gate_g1_susp')
                 """,
                 (tok_hash, run_res, dr.step_id, pause_us, pause_us + 10_000_000, 45_000_000),
+            )
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, content_digest, review_pin_v2_sha256, kind, severity,
+                    priority_rank, owner_scope, source_kind, source_id, source_label,
+                    lane_paused, awakeable_ref, status, workflow_run_id, lane_key,
+                    step_id, title, summary_md, actions_json, expected_lane_seq,
+                    spool_relpath, created_at_us, updated_at_us, gate_kind, audience_role
+                ) VALUES (
+                    'gate_g1_susp', ?, ?, 'human_gate_async', 'normal',
+                    50, 'operator', 'host_workflow_engine', ?, 'built-in',
+                    1, ?, 'open', ?, 'main',
+                    ?, 'Gate', 'Summary', '[]', 1,
+                    'gates/gate_g1_susp', ?, ?, 'code_review', 'operator_only'
+                )
+                """,
+                ("a" * 64, "b" * 64, run_res, tok_hash, run_res, dr.step_id, pause_us, pause_us),
             )
             conn.execute(
                 """
@@ -2138,6 +2179,8 @@ class TestGate2Regressions(_EngineTestBase):
                 awakeable_token_hash=tok_crit,
                 action_id="approve",
                 now_us=now_us,
+                expected_gate_kind="code_review",
+                verified_snapshot_pin=True,
             )
         self.assertEqual(ctx_cg.exception.code, "TRANSACTION_REQUIRED")
 
@@ -2335,13 +2378,41 @@ class TestGate2Regressions(_EngineTestBase):
             )
             conn.execute(
                 """
+                INSERT INTO workflow_steps (
+                    run_id, step_id, lane_key, step_order, state_name, step_kind,
+                    effects_json, side_effecting, status, updated_at_us
+                ) VALUES (?, 'main.s99', 'main', 99, 'prd_human_review', 'await_human_gate',
+                          '["post_human_gate"]', 0, 'awaiting_gate', ?)
+                """,
+                (run_rc, pause_us),
+            )
+            conn.execute(
+                """
                 INSERT INTO workflow_awakeables (
                     token_hash, run_id, lane_key, step_id, expected_lane_seq,
                     allowed_resolver_role, on_timeout, created_at_us, expires_at_us,
-                    paused_remaining_ttl_us
-                ) VALUES (?, ?, 'main', ?, 1, 'OPERATOR_ONLY', 'fail', ?, ?, ?)
+                    paused_remaining_ttl_us, item_id
+                ) VALUES (?, ?, 'main', 'main.s99', 99, 'OPERATOR_ONLY', 'fail', ?, ?, ?, 'gate_rec_comp')
                 """,
-                (tok_hash, run_rc, d1.step_id, pause_us, pause_us + 10_000_000, 30_000_000),
+                (tok_hash, run_rc, pause_us, pause_us + 10_000_000, 30_000_000),
+            )
+            conn.execute(
+                """
+                INSERT INTO human_inbox_items (
+                    item_id, content_digest, review_pin_v2_sha256, kind, severity,
+                    priority_rank, owner_scope, source_kind, source_id, source_label,
+                    lane_paused, awakeable_ref, status, workflow_run_id, lane_key,
+                    step_id, title, summary_md, actions_json, expected_lane_seq,
+                    spool_relpath, created_at_us, updated_at_us, gate_kind, audience_role
+                ) VALUES (
+                    'gate_rec_comp', ?, ?, 'human_gate_async', 'normal',
+                    50, 'operator', 'host_workflow_engine', ?, 'built-in',
+                    1, ?, 'open', ?, 'main',
+                    'main.s99', 'Gate', 'Summary', '[]', 99,
+                    'gates/gate_rec_comp', ?, ?, 'code_review', 'operator_only'
+                )
+                """,
+                ("a" * 64, "b" * 64, run_rc, tok_hash, run_rc, pause_us, pause_us),
             )
             conn.execute(
                 """
@@ -2410,6 +2481,349 @@ class TestGate2Regressions(_EngineTestBase):
         self.assertIsNotNone(d_ok2)
         assert d_ok2 is not None
         self.assertEqual(d_ok2.run_id, run_ok2)
+
+
+class TestEngineRefusalEdges(_EngineTestBase):
+    """Refusals and races that the flow tests above do not reach."""
+
+    def code(self, error_type, call, *args, **kwargs):
+        with self.assertRaises(error_type) as raised:
+            call(*args, **kwargs)
+        return raised.exception.code
+
+    def admit(self, actor=None, **changes):
+        params = self._make_params(changes.pop("instance_name", "crew-edge"))
+        values = {"plan": self.plan, "skill_bytes": SKILL_BYTES, "run_parameters": params,
+                  "requested_ttl_us": 3_600_000_000, "display_confirmation": self._make_confirmation(self.plan, params)}
+        values.update(changes)
+        return self.engine.admit_run_operator_cli(actor or self.operator, **values)
+
+    def test_admission_checks_role_autonomy_and_skill_before_any_write(self) -> None:
+        self.assertEqual(self.code(WorkflowAuthError, self.admit, self.orchestrator), ERR_UNSUPPORTED_ROLE)
+        self.assertEqual(self.code(WorkflowSchemaError, self.admit, autonomy="free"), "INVALID_AUTONOMY")
+        self.assertEqual(self.code(WorkflowStoreError, self.admit, skill_bytes=b"other"),
+                         "STAGED_SKILL_SHA256_MISMATCH")
+        self.assertEqual(self.code(WorkflowAuthError, self.admit, display_confirmation=None),
+                         ERR_OPERATOR_RECONFIRM_REQUIRED)
+        with self.store.read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) AS cnt FROM workflow_runs").fetchone()["cnt"], 0)
+
+    def staging_hook(self, during):
+        original = self.staging.materialize_and_verify
+
+        def hooked(*args, **kwargs):
+            result = original(*args, **kwargs)
+            during()
+            return result
+
+        self.staging.materialize_and_verify = hooked  # type: ignore[method-assign]
+        self.addCleanup(setattr, self.staging, "materialize_and_verify", original)
+
+    def test_promotion_refuses_a_run_that_left_staging_meanwhile(self) -> None:
+        self.staging_hook(lambda: self.store.conn.execute(
+            "UPDATE workflow_runs SET status = 'cancelled' WHERE status = 'admitted_staging'"))
+        self.assertEqual(self.code(WorkflowStoreError, self.admit), "RUN_NOT_IN_ADMITTED_STAGING")
+        with self.store.read_conn() as conn:
+            run = conn.execute("SELECT run_id, status FROM workflow_runs").fetchone()
+        self.assertEqual(run["status"], "cancelled")
+        # The run was not in staging any more, so the failure path left its lease alone.
+        self.assertFalse(self.lease_port.get_grant(run["run_id"]).revoked)  # type: ignore[union-attr]
+
+    def test_promotion_refuses_when_the_compare_and_set_changes_nothing(self) -> None:
+        self.staging_hook(lambda: self.store.conn.execute(
+            "CREATE TEMP TRIGGER hold_staging BEFORE UPDATE OF status ON main.workflow_runs "
+            "WHEN NEW.status = 'running' BEGIN SELECT RAISE(IGNORE); END"))
+        try:
+            self.assertEqual(self.code(WorkflowStoreError, self.admit), "PROMOTE_RUNNING_CAS_FAILED")
+        finally:
+            self.store.conn.execute("DROP TRIGGER IF EXISTS temp.hold_staging")
+
+    def test_ship_lane_input_prechecks_decide_whether_a_step_may_lease(self) -> None:
+        verify = self.engine._verify_ship_lane_inputs_for_lease_in_tx
+        later = {"step_id": "s2", "step_order": 2}
+        first = {"step_id": "s1", "step_order": 1}
+        self.assertEqual(verify(None, run_id="r", lane_key="main", step=later, explicit_run_id=None, prechecks={}),
+                         (False, None))
+        with self.assertRaises(MaterializationError):
+            verify(None, run_id="r", lane_key="main", step=later, explicit_run_id="r", prechecks={})
+        failure = WorkflowStoreError("SPOOL_UNREADABLE", "no")
+        with self.assertRaises(WorkflowStoreError):
+            verify(None, run_id="r", lane_key="main", step=first, explicit_run_id=None,
+                   prechecks={("r", "main", "s1"): (None, failure)})
+        stamp = object()
+        with mock.patch.object(engine_mod, "verify_step_inputs_unchanged_in_tx") as unchanged:
+            self.assertEqual(verify("conn", run_id="r", lane_key="main", step=first, explicit_run_id=None,
+                                    prechecks={("r", "main", "s1"): (stamp, None)}), (True, stamp))
+        unchanged.assert_called_once_with("conn", stamp)
+
+    def uncertain_step(self, instance_name, *, run_status="running", clear_idempotency=False):
+        run_id = self._admit_default_run(instance_name=instance_name)
+        dispatch = self.engine.schedule_next_step(run_id=run_id)
+        assert dispatch is not None
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_steps SET status = 'uncertain_needs_reconcile' WHERE run_id = ? AND step_id = ?",
+                         (run_id, dispatch.step_id))
+            conn.execute("UPDATE workflow_runs SET status = ? WHERE run_id = ?", (run_status, run_id))
+            if clear_idempotency:
+                conn.execute("UPDATE workflow_steps SET idempotency_key = NULL WHERE run_id = ? AND step_id = ?",
+                             (run_id, dispatch.step_id))
+        return run_id, dispatch.step_id
+
+    def reconcile(self, run_id, step_id, resolution, **extra):
+        self.engine.reconcile_step(self.operator, run_id=run_id, step_id=step_id, resolution_outcome=resolution,
+                                   evidence_digest=EVIDENCE_SHA, **extra)
+
+    def step_status(self, run_id, step_id):
+        with self.store.read_conn() as conn:
+            return conn.execute("SELECT status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+                                (run_id, step_id)).fetchone()["status"]
+
+    def test_reconcile_refuses_unknown_resolutions_codes_steps_and_lanes(self) -> None:
+        run_id, step_id = self.uncertain_step("inst-rec-refuse")
+        self.assertEqual(self.code(WorkflowSchemaError, self.reconcile, run_id, step_id, "forget"),
+                         "INVALID_RECONCILE_RESOLUTION")
+        self.assertEqual(self.code(WorkflowSchemaError, self.reconcile, run_id, step_id, "completed",
+                                   outcome_code="1-not-a-field"), "INVALID_RECONCILE_OUTCOME_CODE")
+        self.assertEqual(self.code(WorkflowPolicyError, self.reconcile, run_id, "main.s9", "cancelled"),
+                         "STEP_NOT_UNCERTAIN")
+        conn = self.store.conn
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("UPDATE workflow_steps SET lane_key = 'ghost' WHERE run_id = ? AND step_id = ?",
+                         (run_id, step_id))
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+        self.assertEqual(self.code(WorkflowStoreError, self.reconcile, run_id, step_id, "cancelled"),
+                         "LANE_NOT_FOUND")
+
+    def test_reconciling_a_step_of_a_finished_run_records_it_without_moving_the_run(self) -> None:
+        for resolution in ("completed", "cancelled"):
+            run_id, step_id = self.uncertain_step(f"inst-rec-done-{resolution}", run_status="cancelled")
+            self.reconcile(run_id, step_id, resolution, outcome_code="lane_completed")
+            self.assertNotEqual(self.step_status(run_id, step_id), "uncertain_needs_reconcile")
+        run_id, step_id = self.uncertain_step("inst-rec-done-requeue", run_status="cancelled")
+        self.assertEqual(self.code(WorkflowPolicyError, self.reconcile, run_id, step_id, "requeue_pending"),
+                         "REQUEUE_DISALLOWED")
+
+    def test_reconciled_completion_may_settle_the_run_or_leave_it_running(self) -> None:
+        run_id, step_id = self.uncertain_step("inst-rec-terminal")
+        self.reconcile(run_id, step_id, "completed", outcome_code="lane_error")
+        with self.store.read_conn() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM workflow_runs WHERE run_id = ?",
+                                          (run_id,)).fetchone()["status"], "failed")
+        # A step that never got an idempotency key is still reconciled; the run keeps going.
+        run_id, step_id = self.uncertain_step("inst-rec-nokey", clear_idempotency=True)
+        self.reconcile(run_id, step_id, "completed", outcome_code="lane_completed")
+        self.assertEqual(self.step_status(run_id, step_id), "completed")
+
+    def test_results_are_fenced_to_the_live_lease_step_and_lane(self) -> None:
+        run_id = self._admit_default_run(instance_name="inst-fence")
+        dispatch = self.engine.schedule_next_step(run_id=run_id)
+        assert dispatch is not None
+
+        def apply(**changes):
+            values = {"run_id": run_id, "step_id": dispatch.step_id, "lease_epoch": dispatch.lease_epoch,
+                      "grant_generation": dispatch.grant_generation, "outcome_code": "lane_completed"}
+            values.update(changes)
+            return self.engine.apply_step_or_tool_result(**values)
+
+        stale = ERR_STALE_GRANT_GENERATION_OR_LEASE
+        self.assertEqual(self.code(WorkflowStaleError, apply, run_id="wfrun_absent"), stale)
+        self.assertEqual(self.code(WorkflowStaleError, apply, step_id="main.s9"), stale)
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_lane_state SET active_step_id = 'main.s9' WHERE run_id = ?", (run_id,))
+        self.assertEqual(self.code(WorkflowStaleError, apply), stale)
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_lane_state SET active_step_id = ? WHERE run_id = ?",
+                         (dispatch.step_id, run_id))
+            conn.execute("UPDATE workflow_steps SET idempotency_key = NULL WHERE run_id = ? AND step_id = ?",
+                         (run_id, dispatch.step_id))
+        # A leased step without an idempotency key still records its result.
+        self.assertEqual(apply().next_state_name, "safe_run_verify")
+        later = self.engine.schedule_next_step(run_id=run_id)
+        assert later is not None
+        self.lease_port.revoke_lease(self.operator, run_id, "operator stop")
+        self.assertEqual(self.code(WorkflowStaleError, apply, step_id=later.step_id, outcome_code="verify_passed"),
+                         stale)
+
+    def test_gate_actions_must_match_the_stored_plan(self) -> None:
+        verify = self.engine.verify_gate_plan_and_state_in_tx
+        gate = {"name": "gate", "shape": "human_gate_async", "require_commit_pin": True,
+                "actions": ["approve", "reject"]}
+        body = {"states": [gate, {"name": "lane", "shape": "ship_lane"},
+                           {"name": "rework", "shape": "ship_lane", "terminal": False}],
+                "transitions": [{"src": "gate", "when": "gate_reject", "dst": "rework"}]}
+        changed, invalid = engine_mod.ERR_TARGET_CHANGED, engine_mod.ERR_INVALID_ACTION_FOR_REVISION
+
+        def call(state="gate", action="reject", kind="code_review", pin=True):
+            with mock.patch.object(engine_mod, "_load_plan_body_in_tx", return_value=body):
+                return verify(None, run={}, step={"state_name": state}, action_id=action, expected_gate_kind=kind,
+                              verified_snapshot_pin=pin)
+
+        for kwargs, error_type, code in (({"kind": "other"}, WorkflowPolicyError, changed),
+                                         ({"pin": 1}, WorkflowPolicyError, changed),
+                                         ({"state": "absent"}, WorkflowStoreError, ERR_SNAPSHOT_INTEGRITY_FAILED),
+                                         ({"state": "lane"}, WorkflowPolicyError, changed),
+                                         ({"action": "approve"}, WorkflowPolicyError, invalid),
+                                         ({}, WorkflowPolicyError, invalid)):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.code(error_type, call, **kwargs), code)
+
+    def test_gate_consumption_refuses_an_unknown_action(self) -> None:
+        conn = mock.Mock(in_transaction=True)
+        self.assertEqual(self.code(WorkflowSchemaError, self.engine.consume_gate_in_tx, conn, run_id="r", lane_key="main", step_id="s",
+                                   awakeable_token_hash="a" * 64, action_id="merge", now_us=1,
+                                   expected_gate_kind="code_review", verified_snapshot_pin=True),
+                         "INVALID_GATE_ACTION")
+
+    def test_scheduling_skips_candidates_that_cannot_be_leased(self) -> None:
+        run_id = self._admit_default_run(instance_name="inst-sched")
+        none_conn = mock.Mock()
+        none_conn.execute.return_value = mock.Mock(fetchone=lambda: None)
+        self.assertEqual(self.engine._try_schedule_single_candidate_in_tx(
+            none_conn, candidate={"run_id": run_id, "lane_key": "main", "step_id": "main.s1"},
+            explicit_run_id=None, decision_now_us=1, prechecks={}), (None, None))
+        conn = self.store.conn
+        conn.execute("CREATE TEMP TRIGGER hold_lease BEFORE UPDATE OF status ON main.workflow_steps "
+                     "WHEN NEW.status = 'leased' BEGIN SELECT RAISE(IGNORE); END")
+        try:
+            self.assertIsNone(self.engine.schedule_next_step(run_id=run_id))
+        finally:
+            conn.execute("DROP TRIGGER IF EXISTS temp.hold_lease")
+        with self.store.read_conn() as read:
+            run = read.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+            self.engine._verify_run_lease_in_tx(read, run, now_us=self.clock.wall_us(),
+                                                boottime_us=self.clock.boottime_us(), boot_id=self.clock.boot_id())
+
+    def test_a_lease_without_reviewer_feedback_records_only_the_task_inputs(self) -> None:
+        run_id = self._admit_default_run(instance_name="inst-nofeedback")
+        stamp = mock.Mock(spool_relpath="steps/in.json", task_brief_sha256="b" * 64, feedback_sha256=None)
+        with mock.patch.object(self.engine, "_verify_ship_lane_inputs_for_lease_in_tx", return_value=(True, stamp)), \
+                mock.patch.object(engine_mod, "close_step_input_stamp"):
+            dispatch = self.engine.schedule_next_step(run_id=run_id)
+        assert dispatch is not None
+        with self.store.read_conn() as conn:
+            payload = json.loads(conn.execute(
+                "SELECT payload_json FROM workflow_event_log WHERE event_type = 'step_leased' AND run_id = ?",
+                (run_id,)).fetchone()["payload_json"])
+        self.assertEqual(payload["task_brief_sha256"], "b" * 64)
+        self.assertNotIn("feedback_sha256", payload)
+
+    def test_prechecks_skip_unreadable_plans_and_close_stamps_on_failure(self) -> None:
+        first = self._admit_default_run(instance_name="inst-pre-1")
+        self._admit_default_run(instance_name="inst-pre-2")
+        stamp = object()
+        with mock.patch.object(engine_mod, "precheck_step_inputs_for_dispatch",
+                               side_effect=[stamp, RuntimeError("probe crashed")]), \
+                mock.patch.object(engine_mod, "close_step_input_stamp") as close:
+            with self.assertRaises(RuntimeError):
+                self.engine._precheck_schedule_candidates(run_id=None)
+        close.assert_called_once_with(stamp)
+        # A step whose state the stored plan does not declare is skipped, not prechecked.
+        with self.store.write_tx() as conn:
+            conn.execute("UPDATE workflow_steps SET state_name = 'ghost' WHERE run_id = ?", (first,))
+        self.assertEqual(self.engine._precheck_schedule_candidates(run_id=first), {})
+
+    def test_an_outcome_without_a_transition_fails_the_run(self) -> None:
+        body = {"states": [], "transitions": []}
+        with mock.patch.object(engine_mod, "_load_plan_body_in_tx", return_value=body), \
+                mock.patch.object(self.engine, "_settle_terminal_run_in_tx", return_value="settled") as settle:
+            result = self.engine._advance_statechart_in_tx(
+                None, run={"run_id": "r"}, lane={"lane_key": "main", "iteration_counts_json": "{}"},
+                completed_step_id="s", state_name="gate", outcome_code="unknown", now_us=1)
+        self.assertEqual(result, "settled")
+        self.assertEqual(settle.call_args.kwargs["terminal_status"], "failed")
+
+    def test_timeouts_skip_awakeables_whose_run_lane_or_plan_moved_on(self) -> None:
+        process = self.engine._process_expired_awakeable_in_tx
+        aw = {"run_id": "r", "token_hash": "t", "lane_key": "main", "step_id": "s"}
+
+        def rows(*answers):
+            conn = mock.Mock()
+            conn.execute.side_effect = [mock.Mock(fetchone=lambda value=value: value) for value in answers]
+            return conn
+
+        running = {"status": "running"}
+        self.assertIsNone(process(rows(None), aw, now_us=1))
+        with mock.patch.object(self.engine, "_is_run_lease_active_in_tx", return_value=True):
+            self.assertIsNone(process(rows(running, None, None), aw, now_us=1))
+            with mock.patch.object(engine_mod, "_awakeable_lane_step_matches", return_value=True), \
+                    mock.patch.object(engine_mod, "_load_plan_body_in_tx",
+                                      side_effect=WorkflowStoreError("SNAPSHOT_INTEGRITY_FAILED", "x")):
+                self.assertIsNone(process(rows(running, {}, {}), aw, now_us=1))
+
+    def test_timeout_writes_report_nothing_when_their_compare_and_set_misses(self) -> None:
+        missed = mock.Mock()
+        missed.execute.return_value = mock.Mock(rowcount=0)
+        with mock.patch.object(engine_mod, "_load_plan_body_in_tx",
+                               return_value={"states": [{"name": "gate", "ttl_s": 60}]}):
+            self.assertFalse(self.engine._escalate_awakeable_in_tx(
+                missed, run={}, aw={"token_hash": "t", "run_id": "r", "lane_key": "main", "step_id": "s"},
+                step={"state_name": "gate"}, now_us=1))
+        self.assertFalse(self.engine._expire_awakeable_in_tx(
+            missed, run={"run_id": "r"}, lane={}, step={"step_id": "s"}, token_hash="t",
+            outcome_code="gate_timeout_fail", step_status="failed_terminal", reason="gate_timeout", now_us=1))
+
+    def test_escalation_without_a_changed_item_does_not_bump_the_inbox(self) -> None:
+        item = {"item_id": "i", "item_revision": 1}
+
+        def execute(sql, *_):
+            if "UPDATE workflow_awakeables" in sql:
+                return mock.Mock(rowcount=1)
+            if "SELECT * FROM human_inbox_items" in sql:
+                return mock.Mock(fetchall=lambda: [item])
+            return mock.Mock(rowcount=0)
+
+        conn = mock.Mock()
+        conn.execute.side_effect = execute
+        with mock.patch.object(engine_mod, "_load_plan_body_in_tx",
+                               return_value={"states": [{"name": "gate", "ttl_s": 60}]}), \
+                mock.patch.object(engine_mod, "compute_repinned_v2_if_valid_in_tx", return_value="p" * 64), \
+                mock.patch.object(engine_mod, "append_workflow_event_in_tx"), \
+                mock.patch.object(engine_mod, "append_audit_log_in_tx"):
+            self.assertTrue(self.engine._escalate_awakeable_in_tx(
+                conn, run={}, aw={"token_hash": "t", "run_id": "r", "lane_key": "main", "step_id": "s"},
+                step={"state_name": "gate"}, now_us=1))
+        statements = [call.args[0] for call in conn.execute.call_args_list]
+        self.assertFalse(any("human_inbox_seq" in sql for sql in statements))
+
+    def test_the_timeout_sweep_lists_only_processed_awakeables(self) -> None:
+        run_id = self._admit_default_run(instance_name="inst-sweep")
+        self._advance_to_human_gate(run_id, ttl_us=1_000)
+        self.clock.advance_us(2_000)
+        with mock.patch.object(self.engine, "_process_expired_awakeable_in_tx", return_value=None) as process:
+            self.assertEqual(self.engine.check_gate_timeouts(), [])
+        process.assert_called_once()
+
+    def test_only_a_paused_run_can_be_stopped_this_way(self) -> None:
+        run_id = self._admit_default_run(instance_name="inst-stop")
+        session = OperatorSession(session_id="sess-1", principal_id=self.operator.identifier)
+        self.assertEqual(self.code(WorkflowPolicyError, self.engine.stop_paused_run, session, run_id=run_id),
+                         "RUN_NOT_PAUSED")
+
+    def test_the_fence_needs_the_supervisor_row(self) -> None:
+        class NoMeta:
+            def execute(self, *_):
+                return mock.Mock(fetchone=lambda: None)
+
+        self.assertEqual(self.code(WorkflowStoreError, self.engine._verify_result_fence_in_tx, NoMeta(), run_id="r",
+                                   step_id="s", lease_epoch=1, grant_generation=1, decision_now_us=1),
+                         "SUPERVISOR_META_MISSING")
+
+    def test_verify_evidence_is_checked_against_the_run_parameters(self) -> None:
+        check = self.engine._check_verify_evidence_against_run
+        evidence = mock.Mock(passed=True)
+        self.assertEqual(self.code(WorkflowStoreError, check, run={"run_parameters_json": "{bad"},
+                                   outcome_code="verify_passed", output_digest=None, verify_evidence=evidence),
+                         "RUN_PARAMETERS_JSON_INVALID")
+        run = {"run_parameters_json": json.dumps({"base_commit_sha": BASE_SHA})}
+        for code, error_type in (("VERIFY_BASE_COMMIT_MISMATCH", WorkflowPolicyError),
+                                 ("INVALID_VERIFY_EVIDENCE", WorkflowSchemaError)):
+            failure = engine_mod.WorkspaceProbeError(code, "refused")
+            with self.subTest(code=code), mock.patch.object(engine_mod, "canonicalize_verify_evidence",
+                                                            side_effect=failure):
+                self.assertEqual(self.code(error_type, check, run=run, outcome_code="verify_passed",
+                                           output_digest=None, verify_evidence=evidence), code)
 
 
 if __name__ == "__main__":

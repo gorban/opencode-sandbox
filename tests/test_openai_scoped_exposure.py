@@ -13,8 +13,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_openai.exposure import ExposureError, ExposureLedger, Phase, Slot
-from oc_openai.scoped_exposure import ScopedClaim, ScopedExposure, VerifiedUsage, _ANCHOR, _JOURNAL, _USAGE_MAX
+from oc_openai.exposure import ExposureError, ExposureHold, ExposureLedger, Phase, Slot
+from oc_openai.scoped_exposure import (
+    ScopedClaim, ScopedExposure, VerifiedUsage, _ANCHOR, _JOURNAL, _MAX_SLOTS, _USAGE_MAX,
+)
 
 
 COHORT = "f" * 64
@@ -72,6 +74,152 @@ class ScopedExposureTest(unittest.TestCase):
 
     def journal(self):
         return json.loads((self.root / _JOURNAL).read_bytes())
+
+    @contextlib.contextmanager
+    def serving(self, name, transform, *, call=None):
+        """Hand the scope a journal or anchor the ledger's own reader accepted, changed after that check.
+
+        With `call`, only that read of `name` (counted from 1) is changed.
+        """
+        real = self.legacy._read_verified_hold_file
+        count = [0]
+
+        def read(directory, loaded):
+            value = real(directory, loaded)
+            if loaded != name:
+                return value
+            count[0] += 1
+            return transform(value) if call is None or count[0] == call else value
+
+        with patch.object(self.legacy, "_read_verified_hold_file", side_effect=read):
+            yield
+
+    @staticmethod
+    def entry(claim, usage=None):
+        return {"claim": asdict(claim), "usage": None if usage is None else asdict(usage)}
+
+    def test_a_journal_outside_its_exact_shape_is_refused(self):
+        self.scope.activate()
+        self.first()
+        self.scope.settle(CLAIM, TERMINAL)
+        settled = self.entry(CLAIM, TERMINAL)
+        other_usage = VerifiedUsage(OTHER.operation, "9" * 64, 1, 1)
+        payloads = (
+            lambda payload: [payload],
+            lambda payload: {**payload, "version": True},
+            lambda payload: {**payload, "cohort": "e" * 64},
+            lambda payload: {**payload, "extra": 1},
+            lambda payload: {**payload, "claims": "none"},
+            lambda payload: {**payload, "claims": [settled] * (_MAX_SLOTS + 1)},
+            lambda payload: {**payload, "claims": ["entry"]},
+            lambda payload: {**payload, "claims": [{**settled, "extra": 1}]},
+            lambda payload: {**payload, "claims": [{**settled, "claim": {**settled["claim"], "model": "Bad Model"}}]},
+            lambda payload: {**payload, "claims": [{**settled, "claim": {"launch": CLAIM.launch}}]},
+            lambda payload: {**payload, "claims": [settled, settled]},
+            lambda payload: {**payload, "claims": [settled, self.entry(replace(OTHER, slot=CLAIM.slot), other_usage)]},
+            lambda payload: {**payload, "claims": [self.entry(CLAIM), self.entry(OTHER, other_usage)]},
+            lambda payload: {**payload, "claims": [{**settled, "usage": {**settled["usage"], "operation": OTHER.operation}}]},
+            lambda payload: {**payload, "claims": [
+                self.entry(CLAIM, replace(TERMINAL, input_tokens=CLAIM.max_input + 1)), self.entry(OTHER, other_usage),
+            ]},
+            lambda payload: {**payload, "claims": [{**settled, "usage": {"operation": CLAIM.operation}}]},
+        )
+        for index, change in enumerate(payloads):
+            with self.subTest(case=index), self.serving(_JOURNAL, lambda value: (value[0], change(value[1]))):
+                with self.assertRaisesRegex(ExposureError, "invalid_shared_exposure"):
+                    self.scope.settle(CLAIM, TERMINAL)
+        # An over-budget usage is accepted only on the last entry, where it stays as durable evidence.
+        over = self.entry(OTHER, replace(other_usage, output_tokens=OTHER.max_output + 1))
+        with self.serving(_JOURNAL, lambda value: (value[0], {**value[1], "claims": [settled, over]})):
+            with self.assertRaisesRegex(ExposureError, "exposure_bound_exceeded"):
+                self.first(replace(OTHER, slot="f" * 32, operation="f" * 32))
+
+    def test_an_anchor_for_another_cohort_or_journal_is_refused(self):
+        self.scope.activate()
+        self.first()
+        for change in ({"cohort": "e" * 64}, {"journal_sha256": "0" * 64}, {"version": 2}, {"extra": 1}):
+            with self.subTest(change=change), self.serving(_ANCHOR, lambda value: (value[0], {**value[1], **change})):
+                with self.assertRaisesRegex(ExposureError, "invalid_shared_exposure"):
+                    self.scope.settle(CLAIM, TERMINAL)
+        self.assertIsNone(self.journal()["claims"][-1]["usage"])
+
+    def test_an_active_scope_is_never_activated_again(self):
+        self.scope.activate()
+        before = (self.root / _JOURNAL).read_bytes(), (self.root / _ANCHOR).read_bytes()
+        with self.assertRaisesRegex(ExposureError, "shared_exposure_already_active"):
+            self.scope.activate()
+        self.assertEqual(((self.root / _JOURNAL).read_bytes(), (self.root / _ANCHOR).read_bytes()), before)
+
+    def test_a_journal_that_does_not_read_back_exactly_is_refused(self):
+        # The second journal read in activate() is the read-back after writing it.
+        with self.serving(_JOURNAL, lambda value: None, call=2):
+            with self.assertRaisesRegex(ExposureError, "invalid_shared_exposure"):
+                self.scope.activate()
+        self.assertFalse((self.root / _ANCHOR).exists())
+        # A journal without its anchor is never repaired or trusted.
+        with self.assertRaisesRegex(ExposureError, "invalid_shared_exposure"):
+            self.scope.activate()
+
+    def test_an_anchored_pair_that_does_not_read_back_is_refused_before_writing(self):
+        self.scope.activate()
+        # In first_write the third journal read checks the anchored pair after the claim is written.
+        write = Mock()
+        with self.serving(_JOURNAL, lambda value: (value[0], {**value[1], "claims": []}), call=3):
+            with self.assertRaisesRegex(ExposureError, "invalid_shared_exposure"):
+                self.first(write=write)
+        write.assert_not_called()
+
+    def test_the_legacy_hold_must_be_settled_and_exactly_acknowledged(self):
+        clear = ExposureHold(blocked=False, file_count=0, unsettled_count=0, digest="")
+        held = ExposureHold(blocked=True, file_count=1, unsettled_count=0, digest="a" * 64)
+        unsettled = ExposureHold(blocked=True, file_count=1, unsettled_count=1, digest="a" * 64)
+        ScopedExposure._require_hold(clear, None)
+        ScopedExposure._require_hold(held, "a" * 64)
+        cases = (
+            (unsettled, "a" * 64, "unsettled_exposure"),
+            (held, None, "exposure_hold_active"),
+            (held, "A" * 64, "exposure_hold_active"),
+            (held, "b" * 64, "exposure_hold_changed"),
+            (clear, "a" * 64, "exposure_hold_changed"),
+        )
+        for hold, digest, code in cases:
+            with self.subTest(code=code, digest=digest):
+                with self.assertRaisesRegex(ExposureError, code):
+                    ScopedExposure._require_hold(hold, digest)
+        self.scope.activate()
+        self.legacy.reserve(Slot("0" * 32, "a" * 64, Phase.ORCHESTRATOR))
+        write = Mock()
+        with self.assertRaisesRegex(ExposureError, "unsettled_exposure"):
+            self.first(write=write)
+        write.assert_not_called()
+
+    def test_an_invalid_claim_or_a_full_journal_never_writes(self):
+        self.scope.activate()
+        write = Mock()
+        with self.assertRaisesRegex(ExposureError, "invalid_shared_exposure_claim"):
+            self.first(replace(CLAIM, max_input=0), write=write)
+        full = [
+            self.entry(replace(CLAIM, slot=f"{index:032x}", operation=f"{index:032x}"),
+                       VerifiedUsage(f"{index:032x}", "9" * 64, 1, 1))
+            for index in range(_MAX_SLOTS)
+        ]
+        with self.serving(_JOURNAL, lambda value: (value[0], {**value[1], "claims": full})):
+            with self.assertRaisesRegex(ExposureError, "exposure_record_full"):
+                self.first(OTHER, write=write)
+        write.assert_not_called()
+        self.assertEqual(self.journal()["claims"], [])
+
+    def test_a_failed_check_before_or_after_the_claim_never_writes(self):
+        self.scope.activate()
+        write = Mock()
+        with self.assertRaisesRegex(ExposureError, "shared_exposure_write_unverified"):
+            self.first(check=Mock(return_value=False), write=write)
+        self.assertEqual(self.journal()["claims"], [])
+        with self.assertRaisesRegex(ExposureError, "shared_exposure_write_unverified"):
+            self.first(check=Mock(side_effect=[None, "changed"]), write=write)
+        write.assert_not_called()
+        # The claim was persisted before the second check, so it stays unresolved until settled.
+        self.assertEqual(self.journal()["claims"], [self.entry(CLAIM)])
 
     def test_primitive_is_unreachable_from_production_call_sites(self):
         for root in (ROOT / "oc_openai", ROOT / "oc_providers", ROOT / "oc_orchestrator"):

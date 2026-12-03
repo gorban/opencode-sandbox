@@ -128,6 +128,35 @@ configuration and policy. One provider can reach this milestone while the others
     Security and general review of the existing-code gap found no blocking projector change.
     Stock measurement, canonical protected evidence, and public launch custody remain
     separate prerequisites to wiring.
+  - [x] Expose the shared observation target resolver and test exact scope agreement with the
+    projector on `codex/ordinary-observation-target-resolver`. Security and General Gate 1
+    cleared for R1
+    (`a290938297b0327ff2281fefa7a728a3a21ab782e96533edd49e5ed03ab19715`).
+    The offline implementation validates the complete config and terminal policy before
+    narrowing. Protected evidence deployment and public wiring remain open.
+  - [x] Implement the [read-only ordinary discovery reader](../../oc_providers/ordinary_discovery_reader.py)
+    on `codex/ordinary-protected-discovery-reader`. Bind the protected config and terminal
+    policy samples, attest each target's canonical scopes before reading billing or exposure,
+    and require continuity through the final readbacks. Temporary protected stores and synthetic
+    authorities cover successful reads and refusals. Deployment of the independent evidence
+    sources, launcher wiring, and live qualification remain open.
+  - [x] Project the verified catalog to bounded, keyless
+    [stock discovery configuration](../../oc_providers/ordinary_discovery_config.py) on
+    `codex/ordinary-stock-discovery-config` (Gate 1 R1 `372aad27`). The in-memory
+    stage reads once, retains each scoped model and redacted suggestion, and carries no
+    launch or dispatch authority. Full and Mini stock rendering, verified isolation and
+    foreground ownership remain open.
+  - [x] Exercise the [managed admission handoff](../../oc_openai/session_admission.py) with
+    an injected foreground owner on `codex/ordinary-foreground-admission`. Synthetic
+    OpenAI, Google and Claude profiles go through the protected reader and keyless
+    builder. Tests preserve the original request and deadline and refuse stale evidence
+    before delivery. Public owner deployment, stock execution and provider turns remain open.
+  - [x] Implement the [request-scoped foreground owner](../../oc_openai/ordinary_foreground_owner.py)
+    on `codex/ordinary-foreground-owner` (Gate 1 R2 `b6aeb970`, fence amendment R5
+    `5f7b0010`). The owner consumes a host-established read loan and returns one inert
+    result after normal admission cleanup. Synthetic tests cover exact binding, logical
+    revocation, interrupted fence entry and exit, and discard after uncertain completion.
+    Independent reservation establishment, public wiring and stock custody remain open.
 - [ ] Review the [production writer walkthrough](spikes/i4f/ordinary-dual-provider/WRITER_GATE1.md)
   at a separate Gate 1 before wiring. Verify the config, approval, observation, lease and
   canonical exposure participants, permit and lock order, bounded claim and readback, and
@@ -266,6 +295,12 @@ canonical exposure lock. Its private anchor binds the exact journal bytes, and c
 reserves space for maximum supported terminal usage, including overage. Scratch tests cover
 contention, interruption, stale and partial publications, and exact settlement.
 
+- [x] Project one attested ordinary pool window into a shared
+  [exposure observation](../../oc_providers/exposure_accounting.py)
+  (`codex/ordinary-exposure-accounting`). Synthetic checks cover retained attempt and usage
+  debits, cross-window holds, and the same bounded headroom across aliases in the protected
+  reader. The protected ledger source, continuity, and shared enforcement for named-set and
+  ordinary sends remain open.
 - [ ] Qualify independent deployment evidence for writer compatibility and scope continuity across
   rollback or loss of both files before wiring any public dispatch path. Require separate review
   of shared enforcement across existing and named sends.

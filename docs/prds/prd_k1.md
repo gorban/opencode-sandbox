@@ -330,9 +330,125 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     runs `parse_tree` over the repository's own tree, so a PR that would break the consumer
     fails its own tests. A dry run of the real checkout passed for `main` at `370d940`
     (718 files) and for PR #211.
-- [ ] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
+  - Second attempt, 2026-12-01 (#213 merged as `d60b800`): `validate` measured `main`, and
+    the scanner ran in the rootless sandbox and published analysis `1645c21a…` (task
+    `AaIwLy5g…`). Sonar imported coverage for the first time: 862 lines to cover with 17
+    uncovered, and 230 conditions with 16 uncovered, equal to the trusted measurement. Then
+    `confirm` refused the task: for the main branch SonarQube Cloud leaves the task's `branch`
+    empty, and `task_snapshot` required `'main'`. So no baseline receipt was kept, PR runs had
+    nothing to compare against, and the owner rolled back after about 13 minutes. PRs pushed in
+    that window (#185, #212, #215, #216) were left without a Sonar check until a new push.
+  - The fix (`sonar-ci-main-task`) accepts an empty `branch` on a `main` task, still with no
+    `pullRequest`. The exact task ID and its analysis ID remain the binding. A replay of the
+    whole `main` `confirm` against the published analysis, with Sonar's token-free reads,
+    passed with this change: task, analysis identity, gate (`ERROR`) and imported counters.
+  - Observed during that replay: `api/ce/component` ignores `branch` and `pullRequest` and
+    returns the project's latest task and the whole queue. So `task_snapshot` fails closed if
+    any other analysis is queued, or finishes first, while a run confirms. With automatic
+    analysis off, only K1-A scans compete. Under heavy PR traffic, watch how often runs fail
+    this way and need a re-run.
+  - `main`'s gate is `ERROR` under both methods. Automatic analysis already counted 1 new
+    issue (a C const cast). The scanner adds 3 S3415 issues in spike scripts, and 97.2%
+    coverage on new code, because the new-code definition is "previous version" and no
+    version was ever set. PR gates use only the PR's own changes.
+  - The PR #217 review found that a red `main` gate still blocked every PR. `scan` exited 1 for
+    any gate other than `OK`, so the receipt upload (GitHub's default `success()` condition)
+    was skipped, and PR runs accept only successful `main` runs. Now a verified `main` analysis
+    exits 0 and keeps its receipt whatever its gate says, with a warning naming the gate. The
+    receipt proves which analysis is `main`'s latest and what it imported, not that it passed.
+    Sonar's own check on the `main` commit still shows the failing gate. A PR's gate still
+    decides its run.
+  - Third attempt, 2026-12-01 (#217 merged as `8c059b8`): the `main` run succeeded end to end.
+    It confirmed analysis `6d645d1c…`, warned that `main`'s gate is `ERROR`, and kept
+    `sonar-baseline-8c059b8…`. The first PR, #211, failed in `validate` with "The open pull
+    request does not match the approved head and base". `resolve` required GitHub's
+    `base.sha` to equal the current `main`, but that field is `main` as of the PR's last push.
+    So every PR not pushed since the latest merge was refused, which was stricter than
+    "Require branches to be up to date", the rule the owner had deferred. Rolled back after
+    about 8 minutes.
+  - The fix (`sonar-ci-pr-base`), as the owner asked: a PR runs against the **latest** `main`,
+    without being updated to it. The consumer still binds each run to the current `main` tip,
+    whose analysis is the verified baseline that Sonar compares the PR with. It no longer
+    requires the PR's own `base.sha` to be that tip. The PR's changes are computed from the
+    merge base of the PR head and the current `main`, which is how Sonar's scanner finds the
+    PR's new lines, so the two counts still agree. The PR head is measured and checked,
+    because GitHub and Sonar attach the check to the head commit. The maintainer publisher
+    keeps the stricter rule.
+  - Fixed after the fourth attempt (`sonar-ci-moving-main`): merges landing every few minutes made
+    almost every run fail. A run that bound one `main` failed at its next check with "The approved
+    base is no longer the current upstream main", or waited ten minutes for a baseline that a
+    superseded `main` never published, and a pushed PR failed instead of skipping. Now:
+    - Runs for `main` queue in one concurrency group and each publishes its own commit, even after
+      later merges. Upstream `main` must still contain it; a rewritten `main` fails. GitHub does
+      not order queued runs by commit, so before the scanner a `main` run checks Sonar's latest
+      `main` analysis: a newer one makes this run skip, and one outside its history fails
+      (PR #233 review, P2).
+    - A PR binds to the newest `main` in `prepare`, not the one `validate` saw. Its coverage does
+      not depend on `main`, and its new lines are counted from its merge base, which must be
+      unchanged. That `main`'s own run must have published a baseline with the same harness.
+      Merges during the scan alone do not stop it.
+    - A pushed or closed PR skips: its newer head has its own run.
+    - When a PR still cannot use the newest `main` (its merge base changed, the newer `main`
+      changed the harness, its baseline never appeared, or a newer `main` analysis was published
+      during the run), the run skips and the `retry` job dispatches the workflow again for the same
+      producer run, up to twice (three tries in all). `retry` holds `actions: write`, checks
+      out nothing and reads no artifact, and does not dispatch once the PR's head has moved.
+    - A published `main` analysis counts as newer only if its revision descends from the bound
+      commit and upstream `main` still contains it. Another analysis at the bound commit, or an
+      older or unrelated revision, fails at every check. A harness change is retried only after
+      the baseline's `main` and policy match and it measured every core (PR #233 review). With
+      the same harness, a baseline for the bound commit must measure exactly the files the
+      trusted tree's inventory lists. A baseline for a newer `main` may add or drop package
+      files, so each one must only be within the include list.
+    - The scan job holds a concurrency group per PR (or `main`), so a dispatched retry and a
+      producer run never scan the same PR at once (PR #233 review, P3).
+  - Fourth attempt, 2026-12-01 (#219 merged as `9a53a0b`): **succeeded, and left on.** The owner
+    turned off automatic analysis and paused merges, and the variable was set at 14:19 UTC.
+    - `main` at `9a53a0b`: consumer run 46666058018, task `AaIx_BD4KruWrccPC2FP`, analysis
+      `6bda10b1…`. Imported `oc_bridge_merge.py` 375 lines (3 uncovered) and 94 conditions
+      (1 uncovered), and `oc_controller.py` 487 lines (14 uncovered) and 136 conditions
+      (15 uncovered), which match the trusted measurement. `main`'s own gate is `ERROR`, with
+      new coverage 97.2. The run warned and kept `sonar-baseline-9a53a0b…`, as designed.
+    - All 13 open PRs with a producer run were analyzed against `main` `9a53a0b`, although
+      GitHub's `base.sha` for each was an older `main` (`8c059b8`, `d60b800` or `370d940`).
+      Every run measured the PR head and confirmed a newer App 12526 check whose conclusion
+      matched the gate:
+
+      | PR | Kind | Head | Task | App 12526 check | Gate |
+      |---|---|---|---|---|---|
+      | #225 | excluded Python only | `71fea63` | `AaIx_4JV3lhZu1riqttx` | 142712670997 | OK |
+      | #224 | excluded Python and docs | `c2c9108` | `AaIyAwAWqzqFiCtChj9a` | 142715299546 | OK |
+      | #223 | excluded Python and docs | `0fc01b9` | `AaIyBfJlMcTcds9bIXE7` | 142717544036 | OK |
+      | #222 | excluded Python and docs | `c51aa58` | `AaIyCSfj3lhZu1riqvfW` | 142719939472 | OK |
+      | #221 | excluded Python and docs | `6a70e55` | `AaIyDDpbTWBbTSWRTjak` | 142722251301 | OK |
+      | #220 | excluded Python and docs | `3de456a` | `AaIyD4xaUxbtMMkbmyvY` | 142725310449 | ERROR (its own new issues) |
+      | #218 | no Python | `c4a316b` | `AaIyE0WXUxbtMMkbmzFa` | 142727822557 | ERROR (its own new issues) |
+      | #218 | no Python, fresh push | `ceb601a` | `AaIyF26l-CGfbgM8_m3P` | 142731074452 | OK |
+      | #216 | excluded Python only | `df56354` | `AaIyFluEzDuw0DNKIR8s` | 142730239562 | OK |
+      | #215 | excluded Python and docs | `fba4f9a` | `AaIyGgBr-CGfbgM8_nIX` | 142732647947 | OK |
+      | #214 | no Python | `354b47e` | `AaIyHNSNRbu_2x0vkDWq` | 142734787809 | OK |
+      | #212 | excluded Python and docs | `63e41f3` | `AaIyH8B3umCXnVJ8ej5r` | 142737016517 | ERROR (its own new issues) |
+      | #211 | documentation only | `2df1e90` | `AaIyIxnhGyTn6M6tkUSY` | 142739589419 | OK |
+      | #185 | Renovate | `7ae8ab1` | `AaIyJj6_Cu0js6MxSE_2` | 142742069333 | OK |
+
+      No PR changes a measured file, so each had 0 new coverable lines, and Sonar omitted
+      `new_coverage`, as predicted. The three `ERROR` gates fail on new issues and ratings,
+      which match what automatic analysis reported for those PRs before the switch. #218's
+      fresh push at 14:48 ran unattended: its producer and consumer started from the push,
+      with no re-run.
+    - Not yet qualified, because no open PR is of these kinds: a fork PR, a Dependabot PR, a
+      comment-only change to a measured file, and a PR with new coverable lines in a measured
+      file. The last is the path that enforces 100% coverage on new code. The Renovate run was
+      a maintainer re-run, not one started by Renovate's own push.
+- [x] **Required check names.** Record which contexts CI-based analysis posts. The ruleset requires
   both `SonarCloud Code Analysis` and `SonarCloud`. If one stops appearing, every PR blocks, so the
   owner updates the ruleset in the same cutover window. Agents never change it.
+  Recorded in the fourth attempt: CI-based analysis posts both. `SonarCloud Code Analysis`
+  (App 12526) is posted for every analysis. `SonarCloud` (App 57789) reports new alerts in the
+  PR's changed code. It is posted once per commit, so a re-run on a commit that automatic
+  analysis already checked keeps the earlier one. #218's fresh push `ceb601a` received both from
+  CI-based analysis (14:52 UTC), as did #185, which had neither before. The ruleset needs no
+  change.
 - [ ] Keep the publisher as the documented break-glass path, or retire it after a stable period
   `(decision needed)`. If it is kept, it stays unused until it passes its own qualification in
   [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud). Update `docs/ci-baselines.md`,
@@ -357,11 +473,146 @@ are implemented, with their tests, on `sonar-ci-coverage`.
     and contract tests.
   - Recommended: yes. Run the coverage interpreter with `-I -B` so the measured run uses the same
     isolation as the normal one.
-- [ ] Other Python modules (`oc-bridge.py`, `oc-opencode-*.py`, the OpenAI and provider modules)
-  follow the existing decision in [prd_o2](prd_o2.md) on expanding `core_coverage.py`. Keep the
-  two lists in step. Add each module to the measured-file allowlist in the same PR that adds it
-  to the measured suites.
-- [ ] `(decision needed)` How Sonar treats Python files that are in scope but not yet measured.
+- [ ] Other Python modules join **by package, each at 100%**, decided by the owner on 2026-12-01
+  (also recorded in [prd_o2](prd_o2.md)). One PR per package adds it and its suites to
+  `PACKAGES` in `core_coverage.py`, removes its directory from `sonar.coverage.exclusions`, and
+  brings every file in it to 100% of lines and branches. The owner merges one at a time, each
+  with green CI.
+  - Measured locally on 2026-12-01, with the CI suites under Coverage.py (lines and branches
+    combined, a lower bound because subprocesses are not traced): about 38,000 statements of
+    production Python, about 79% covered. Sonar then imported 761 statements, from the two cores.
+  - Order, smallest gap first. Coverage at the start is in brackets:
+    - [x] `oc_claude` [94%] (`sonar-coverage-oc-claude`).
+    - [x] `oc_providers` [92.5%] (`sonar-coverage-oc-providers`). The measurement now sets
+      `TMPDIR=/tmp`. With the earlier `TMPDIR=/measure`, a world-writable tmpfs that is not
+      `/tmp`, the config directory walk refused every scratch directory as unprotected. That walk
+      trusts a world-writable parent only at the sticky `/tmp`, as on the runner. One unreachable
+      check was removed: no two canonical labels normalize alike, and TOML keys are unique.
+      In the container, the member refusals in the profile set parser showed as uncovered,
+      although the tests passed. Coverage.py's Python tracer on Python 3.12 drops the last arc of a
+      raising function called from a generator expression. A direct test of the member parser
+      covers them. A lock race in the standing approval writer was covered only by timing, so a
+      direct test now covers it.
+    - [x] `oc_google` [88.7%] (`sonar-coverage-oc-google`). Three changes to the measurement:
+      - The suites run from a write-protected copy of the tree, owned by the measuring user,
+        under `/measure/home`. The relay builder pins its own checkout, and it trusts only a parent
+        that the user owns. The read-only mount at `/work` sits under the root-owned `/`. On the
+        runner the checkout's parent belongs to the user.
+      - `REPORT_LIMIT` rose from 500,000 to 4,000,000 bytes. With oc_google the report was 515 KB,
+        about 42 bytes per statement.
+      - The native CLI verifier test patched `os.fspath` before resolving `builtins.open`. The
+        tracer then called the patched function on new code. It now patches its own targets
+        first.
+
+      An in-process peer runs the offline ACP dialogue, because the fixture's namespace tests
+      need Bubblewrap, which the container lacks. Two checks that no input could reach were
+      removed, the relay's argv delta and a cleanup branch in registration.
+    - [x] `oc_workflow` [85.6%] (`sonar-coverage-oc-workflow`). No change to the measurement.
+      The probe suite needs `git`, which the Debian image has. The measurement copy leaves out
+      `.git`, and the probe tests build their own repositories.
+      - Most of the change is new tests: `tests/test_oc_workflow_module_edges.py` for the
+        smaller modules, and new classes in the existing suites, which reuse their fixtures.
+      - The six Wave 2A supervision modules that PRD N brought in are included. Their four
+        suites joined the package's measured suites.
+      - One real fix: a kernel boot id that is not ASCII now maps to `BOOT_ID_UNAVAILABLE`
+        instead of escaping as `UnicodeDecodeError`.
+      - Checks that an earlier step already guarantees were removed, or became asserts that keep
+        the type narrowing. Each is justified in its commit. Compare-and-set misses are forced in
+        tests with SQLite TEMP triggers.
+      - The measurement receipt grew to about 13.5 KB of the 16 KB `RECEIPT_LIMIT`.
+    - [x] `RECEIPT_LIMIT` rose from 16 KiB to 64 KiB (`sonar-receipt-limit`), before the next
+      package. The receipt and the main baseline record name every measured file with its
+      counters. Naming all 150 production Python files, with wide counters and the longest
+      branch and repository names, takes about 27 KB. A test sizes both records for twice the
+      tree's current production files, so a limit that is too small fails at the change.
+    - [x] `oc_orchestrator` [68%] (`sonar-coverage-oc-orchestrator`). No change to the
+      measurement.
+      - The proof drives real Podman through `host-spawn` and runs parts of itself inside
+        namespaces. The new `tests/test_orchestrator_module_edges.py` therefore runs those parts
+        in process:
+        - `runtime` runs against an in-memory fake host that answers its Podman calls;
+        - the Claude fixture's entry points run through `runpy`, the shim through a symlink
+          named `claude-shim`;
+        - owner and relay run with patched descriptors, paths and sockets.
+      - One check is removed, with its proof in the commit: `reply_bytes` limited the size of a
+        body built from two fixed frames.
+      - `claude.seed` reads its size bound from a new `OPENCODE_SIZE_LIMIT` constant, so a test
+        can lower it.
+    - [x] `tools` [80%] (`sonar-coverage-tools`). The CI and Sonar tooling in `tools/ci` is now
+      measured like any package, by its seven suites.
+      - Most paths drive Git, Podman, Sonar, GitHub or signals, so the new
+        `tests/test_ci_module_edges.py` and edge classes in `test_sonar_ci.py` and
+        `test_ci_toolchain.py` run them in process against fakes. Nothing reaches a real
+        engine, network or terminal.
+      - The script entry points run through `runpy`. The attended publisher's handler is reached
+        through a `sys.flags` whose `isolated` raises, so `main()` never clears the test
+        process's environment.
+      - Two checks no input could reach are restructured, each with its proof in the commit:
+        the supervisor's `drained` guard in `execute`, and the publisher's parent walk in
+        `trusted_directory`.
+    - [x] `oc_openai` [74%] (`sonar-coverage-register-oc-openai`), after six test PRs: #275
+      (`managed`), #278 (the canary modules), #281 (session broker and protocol), #282 (worker and
+      shell cleanup owner), #283 (the remaining 19 modules) and #284 (owner-check pins), each
+      reviewed and merged on its own.
+      - Most of the new tests drive the package's refusals directly, against scratch directories,
+        loopback and socket pairs, scripted Podman and provider fakes, `runpy` for the pod-side
+        script entry points, and a stand-in JWT module for the checks around signature
+        verification. Each PR checked a set of one-line weakenings of its security checks.
+      - Production changes are limited to unreachable branches written plainly, each with its
+        proof: an atomic grant state, `run_worker`'s post-cleanup checks, two retry loops and a
+        few guards in the session broker.
+      - Three admission tests inject an interruption from their own `sys.settrace` hook. Under
+        the pure-Python tracer a hook that raises corrupts the tracer's frame stack, and on
+        Python 3.12 the suite crashed at exit. They skip only when a tracer is installed, and
+        direct-injection tests reach the same recovery code under coverage.
+      - The measurement changed in two ways. The measured copy of the tree moved from
+        `/measure/home/work` to a private, user-owned tmpfs at `/src`: `oc-sandbox` refuses a
+        source tree with a group- or world-writable ancestor unless a private ancestor of the
+        user's comes first, so the proof harness and session broker suites refused to run under
+        the world-writable `/measure`. The passwd home tmpfs is now `noexec`.
+      - The measurement now takes about 520 s of its 600 s `MEASURE_TIMEOUT` on a workstation,
+        up from about 340 s without oc_openai. The hosted coverage job ran about 15% faster than the
+        workstation before this change, so the hosted margin is about a quarter of the limit. The
+        harness change that measures a package's own suites in a second container
+        (`ci/measure-dashboard-tools`) raises the limit to 1200 s per container.
+    - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
+      in-process tests first.
+    - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).
+  - The measurement container had to match the CI runner first. The first container was a
+    minimal Alpine image that ran the suites as root, with a read-only `/tmp` and `/dev/shm`, no
+    `git` and no `/usr/bin` coreutils. Three of the six `oc_claude` suites failed in it, and
+    `oc_providers` and `oc_workflow` had a failing suite each. It is now the pinned
+    `python:3.12-bookworm` image. The suites run as an unprivileged user mapped from the runner
+    user (`--userns=keep-id`), with private tmpfs `/tmp` and `/dev/shm`, still with no network,
+    no capabilities and a read-only tree and inputs. Limits rose to 256 processes, 2 GB and
+    10 minutes.
+  - The `Python coverage baseline` job now runs this same container on every PR, with no token
+    (`tools/ci/coverage_check.py`). It fails below 100% on a measured package, or when the
+    consumer could not measure the PR. So each package PR proves the measurement before merge,
+    on the runner's own Podman. The job stays advisory unless the owner makes it required.
+  - The report must hold every module of a measured package. A module that no measured suite
+    imports is missing, and the run fails. A module that holds no statements, such as a
+    docstring-only `__init__.py`, is accepted without lines and left out of the counters. Each
+    root core must still have its own branch data (PR #229 review, P2).
+  - The inventory of measured files refuses a link anywhere in a measured package, including a
+    linked package directory, and anything but regular files and directories. One budget is
+    shared by all measured packages: 5,000 entries of any kind, charged as each entry streams in
+    so a very wide directory is refused without being listed whole, and 32 MB of Python source.
+    Other files count as entries but not as bytes. The inventory opens the checkout once, each
+    package as one component relative to it, and every directory below through its open parent.
+    Each listed name is looked up again relative to that pinned parent when it is opened, with
+    `O_NOFOLLOW`, and its type is checked on the opened descriptor, so a link or special file
+    swapped in after the listing is refused, not followed. The consumer's checkout is already a
+    bounded regular-file tree, but `coverage_check.py` reads an ordinary checkout (PR #229
+    review, P3s).
+  - Two lines of unreachable code were restructured, not excluded: the trailing `raise` in
+    `fixture_protocol.read_answer` and the `parent is None` check in
+    `PinnedProfile.verify_directory`. A contract test rejects `pragma: no cover` in measured files.
+- [x] How Sonar treats Python files that are in scope but not yet measured: **(a)**. It follows
+  from the owner's by-package decision on 2026-12-01: unmeasured packages stay excluded, so
+  they do not fail PRs. The exclusions now list directories, not files, so a new top-level
+  directory counts as unmeasured until it is measured or listed. The C helper in `oc_claude` stays
+  excluded until C coverage is planned.
   - (a) List them in `sonar.coverage.exclusions` in the trusted scanner settings, and remove entries
     as modules join the report. Recommended: the gate stays meaningful on measured code and does
     not fail PRs because of unmeasured files. Each removal is a reviewed scope change. About 1 hour
@@ -491,6 +742,12 @@ Revision 3 (`sonar-ci-coverage`) answers the PR #209 implementation review:
 - Switching on needs "Require branches to be up to date", or a revised Gate 1 verdict that
   accepts the owner's deferral.
 
+Revision 5 (`sonar-ci-pr-base`, after the third switch-on attempt):
+
+- A PR run compares the PR with the current `main` through their merge base, and no longer
+  requires the PR's `base.sha` to be the current `main`. Every other binding is unchanged: the
+  trusted code and the baseline are the current `main` tip, and the PR head is what is measured.
+
 Revision 4 answers the PR #209 re-review of `92e4c75` (security CLEAR, two P3s):
 
 - The trust claim is narrowed. PR tests and measured source can affect the in-process coverage
@@ -546,14 +803,15 @@ consumer checks against GitHub.
 
 ```text
 on: workflow_run (workflows ["oc-sandbox sonar coverage"]; types [completed])
+    workflow_dispatch (inputs producer_run, attempt)   # retries; a maintainer may dispatch too
 permissions: {}
-concurrency: sonar-analysis-<"main" for push, else head_repository/head_branch>,
-             cancel-in-progress false
-both jobs:
+concurrency: sonar-analysis-<retry-<producer_run> for a dispatch, "main" for push,
+             else head_repository/head_branch>, cancel-in-progress false
+validate and scan:
   if: vars.SONAR_CI_ANALYSIS == 'on'
-      && workflow_run.conclusion == 'success'
-      && workflow_run.path == '.github/workflows/sonar-coverage.yml'
-      && workflow_run.event in (pull_request, push)
+      && (dispatch || workflow_run.conclusion == 'success'
+          && workflow_run.path == '.github/workflows/sonar-coverage.yml'
+          && workflow_run.event in (pull_request, push))
   permissions: actions: read, contents: read, pull-requests: read
   first step: checkout github.sha into trusted/, persist-credentials false
 
@@ -568,33 +826,45 @@ job validate:                  # no environment, no secrets; timeout 20 min
 job scan:
   needs: validate
   environment: sonar-analysis  # deployment branches: main only; secret SONAR_TOKEN
+  concurrency: sonar-analysis-scan-<validate's target: PR number or main>   # one scan per PR
   timeout 25 min
   download-artifact (pinned SHA) name sonar-validated from this run, into an empty directory
   python3 -IB trusted/tools/ci/sonar_ci.py prepare ...      # no token in this step
   python3 -IB trusted/tools/ci/sonar_ci.py scan ...         # env SONAR_TOKEN only on this step
   push only: upload-artifact (pinned SHA) name sonar-baseline-<M>: baseline.json only,
       retention-days 90, if-no-files-found error
+
+job retry:                     # runs no repository code, reads no artifact
+  needs: validate, scan; if: always() && a PR run skipped with retry
+  permissions: actions: write, pull-requests: read
+  require producer_run, attempt, PR number and head to match strict patterns
+  stop if the PR is closed or its head moved, or after attempt 3
+  gh workflow run sonar-analysis.yml --ref main -f producer_run -f attempt+1
 ```
 
 `sonar_ci.py validate` runs without a token, and is the only code that reads the producer's bytes:
 
 ```text
-run = event.workflow_run
+run = event.workflow_run, or for a dispatch GitHub's actions/runs/<producer_run>, which must
+      be a pull request run
 require run.head_sha is 40 hex; run.path and run.event as above
-M = GitHub main tip (git/ref/heads/main)                   # the bound base
-require github.sha == M and trusted/ HEAD == M              # else stop: main moved, and the
-                                                           # run for the newer main publishes
+M = github.sha, which trusted/ HEAD must equal             # the bound main
+require GitHub main tip == M or descends from M            # merges since are fine; a
+                                                           # rewritten main fails
 files = input dir: exactly {meta.json}, a regular file, no link, <= 1 KiB
 meta = strict JSON with exactly the four keys; meta.event == run.event;
        meta.head_sha == run.head_sha
 if run.event == 'push':
-    require run.head_branch == 'main', meta.pr is null, run.head_sha == M; else stop
-    revision = sonar_checkout.resolve(github, head=M, base=M)
+    require run.head_branch == 'main', meta.pr is null, and run.head_sha in M's history
+    revision = sonar_checkout.resolve(github, head=M, base=M)   # always M: a late producer
+                                                                # for an older push publishes M
 else:
     n = meta.pr (a claim: run.pull_requests is empty for fork PRs)
     revision = sonar_checkout.resolve(github, head=run.head_sha, base=M, number=n)
-        # existing check: PR n is open, targets main of this repository, base.sha == M,
-        # head.sha == run.head_sha, branch name matches a strict pattern
+        # a closed PR or a moved head skips (checkout.Moved): the newer head has its own run
+        # PR n is open, targets main of this repository, head.sha == run.head_sha, and its
+        # branch name matches a strict pattern. Its base.sha need not be M: the PR is compared
+        # with M through their merge base (pr_base_current=False; the publisher keeps base.sha == M)
     require revision.repository == run.head_repository.full_name
 source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
         # fetches main and the PR head into a private repo with object and size limits,
@@ -602,8 +872,8 @@ source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
 raw = sonar_sandbox.measure(private rootless store, source, trusted tooling, core_coverage)
         # trusted tooling: main's COVERAGE_ENTRY, hash-checked wheel, include list;
         # PYTHON image by digest, --network=none, cap-drop all, source mounted read-only
-coverage = canonical_report(raw, source, CORES)            # rewrites the measured data
-required = changed_cores(source, git_env, merge_base, revision, CORES)   # all cores on main
+coverage = canonical_report(raw, source, measured_files(source))  # rewrites the measured data
+required = changed_cores(source, git_env, merge_base, revision, coverage.metrics)  # all on main
 new_coverable = per measured file, lines added or changed in
         git diff -U0 --no-ext-diff --no-textconv --no-renames merge_base head
         that the canonical report marks coverable           # 0 for documentation-only PRs
@@ -617,23 +887,29 @@ write receipt.json = {schema, workflow_run id, event, head, base M, pr, branch, 
 ```text
 receipt = strict JSON <= 16 KiB with exactly the schema keys; its workflow_run id is this
           run's; sha256(report.xml) == receipt.report_sha256 (the XML is not parsed)
-require github.sha == receipt.base == GitHub main tip, and trusted/ HEAD == receipt.base
-revision = sonar_checkout.resolve(... as in validate ...), equal to the receipt's fields
-source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)
-require merge_base == receipt.merge_base
+require github.sha == trusted/ HEAD == receipt.base == M, which GitHub main still contains
+B = M for push; for a PR, B = GitHub main tip now                      # late binding
+revision = sonar_checkout.resolve(... as in validate, base B ...), equal to the receipt's
+           fields with base B
+source, git_env, merge_base = sonar_checkout.checkout(scratch, revision)   # main ref reset to B
+require merge_base == receipt.merge_base, else skip with retry     # so new_coverable holds
 automatic, policy = sonar_cloud.mode_policy()
 require automatic is false   # small-change ignoring is caught as ignoredConditions in confirm
-identity = {trusted: M, scanner and python image digests, wheel hash,
+identity = {trusted: B, scanner and python image digests, wheel hash,
             sha256 of trusted/tools/ci/sonar-project.properties, measured files}
-if PR: baseline = wait_for_baseline(M, identity, policy, limit 10 min)
-    # the artifact sonar-baseline-<M> whose run is a successful workflow_run run of
-    # .github/workflows/sonar-analysis.yml on main with head_sha M, and whose analysis is
-    # Sonar's latest main analysis (exactly one); strict JSON <= 16 KiB in an empty directory;
-    # baseline.identity == identity; baseline.policy == policy;
-    # latest_main() == (baseline.analysis, M, ...);
-    # verify_metrics(Revision(M, M), baseline.measures, all measured files)
-    # else fail "no verified K1-A baseline for main M"
-write state.json for the next step (revision, identity, policy, baseline analysis)
+if PR: baseline = wait_for_baseline(B, limit 15 min)
+    # the artifact sonar-baseline-<B> whose run is a successful workflow_run run of
+    # .github/workflows/sonar-analysis.yml on main with head_sha B; strict JSON <= 16 KiB in an
+    # empty directory; baseline.main == B, policy == policy, every core measured;
+    # then baseline.identity == identity, except that a late-bound B whose harness differs
+    # skips with retry; then the measured files are the trusted tree's inventory, or for a
+    # late-bound B (a newer tree) all within the include list;
+    # latest_main() == (baseline.analysis, B), before and after
+    # verify_metrics(Revision(B, B), baseline.measures, all measured files); a proven newer
+    # main (it descends from B and upstream main contains it) skips with retry, and any
+    # other revision or analysis fails
+    # no baseline by the limit: skip with retry if main moved past B, else fail
+write state.json for the next step (base B, identity, policy, baseline analysis)
 ```
 
 `sonar_ci.py scan` is the only process with the token:
@@ -641,8 +917,9 @@ write state.json for the next step (revision, identity, policy, baseline analysi
 ```text
 token = pop SONAR_TOKEN from os.environ; fail if empty      # never in argv or child env
 read state.json and receipt.json (both written by trusted code); check report.xml's hash again
-recheck: PR head and M still current (push: M still the tip); mode_policy() unchanged;
-         PR: latest_main() still the baseline's analysis; else skip without scanning
+recheck: the PR still open at its head, and B still in upstream main; mode_policy() unchanged;
+         PR: latest_main() still the baseline's analysis (a proven newer main: skip with retry);
+         push: Sonar's latest main is not newer than M (newer: skip; outside M's history: fail)
 previous_check_id = sonar_cloud.native_check_id(revision) if PR
 since = sonar_cloud.now()
 result = sonar_sandbox.scanner(image pinned by digest, read-only tree, trusted properties,
@@ -680,13 +957,15 @@ scanner in its container, as with the publisher.
 | Artifact missing, extra, oversized or malformed, or holding a report | `validate` fails. `scan`, the only job with the Environment, never starts | Re-run the producer |
 | The PR's core suites fail, or are missing, in the measurement container | `validate` fails | Fix the tests |
 | PR claim mismatch (number, head, base, repository) | `validate` fails | Investigate; possible spoofing |
-| PR's `base.sha` is not the current `main` (the existing `resolve` check) | Fails | Update the branch; required anyway under (b) |
-| `main` moved before the run bound it (`github.sha` is not the tip) | Stops without publishing | A PR updates, which (b) requires anyway, or re-runs the producer. On `main`, the newer run publishes |
-| PR head or `main` moved before the scan | Skips with a notice | The newer run publishes |
+| PR's `base.sha` is older than the current `main` | Accepted. The PR is compared with the current `main` through their merge base | None needed |
+| `main` moved on by merges after GitHub created the run | The run keeps the `main` it was created for, which upstream `main` must still contain. A rewritten `main` fails | None needed. The branch need not be updated |
+| PR head moved, or the PR closed, during the run | Skips with a notice | The push started a newer producer run, which publishes |
+| `main` moved before the scan | A PR binds to the newest `main` if its merge base is unchanged and that `main` has a baseline from the same harness. Otherwise it skips | `retry` dispatches the workflow again, up to twice. After that, re-run the producer when merges are quiet |
 | No verified baseline for `M`: no receipt, a receipt from another workflow, event or commit, Sonar's latest `main` analysis is not the receipt's, or its imported counters differ | Waits 10 minutes, then fails naming the missing baseline | Re-run the `main` producer, so its consumer publishes a baseline, then re-run this one |
-| Overlapping `main` runs finish out of order | An older run skips, because it is no longer the tip | None needed |
+| Several merges in quick succession | `main` runs queue in one group and publish in order. GitHub cancels a waiting run when a newer one queues, so only a superseded `main` goes without a baseline | None needed |
 | Automatic analysis on, or the gate policy changed | Fails before the scanner | The owner restores the reviewed settings |
 | Small-change ignoring on (`ignoredConditions`) | Fails after the scan, so the check is not accepted | The owner turns the setting off |
+| `main`'s own gate is `ERROR` | The `main` run succeeds, keeps its baseline and warns. Sonar's check on the `main` commit shows the failure | Fix `main`'s issues or coverage. PRs are not blocked |
 | No newer App 12526 check after the scan, or one that disagrees with the gate | Fails | Re-run |
 | Documentation-only PR, or no new coverable lines | Published. The coverage condition is accepted without a value only if both counts are 0 | None needed |
 | Scanner, network or Sonar error | Fails. A partial task is not confirmed | Re-run |

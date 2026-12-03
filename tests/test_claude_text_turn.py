@@ -1,6 +1,7 @@
 """Exercise the private Claude adapter with real pipes and the pinned #112 child."""
 
 import ast
+import fcntl
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -737,3 +738,93 @@ class PrivateClaudeTextTests(unittest.TestCase):
         self.assertIsNone(grant.receive())
         with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
             self.commit(grant, checkpoint)
+
+
+class ClaudeTextAdapterTests(unittest.TestCase):
+    def test_route_and_relay_metadata_are_validated_before_use(self):
+        for label, model in (("", "claude-fixture"), ("personal", ""), ("Bad Label", "claude-fixture"),
+                             ("personal", "bad model")):
+            with self.subTest(label=label, model=model), self.assertRaisesRegex(ValueError, "^Invalid Claude text route$"):
+                ClaudeTextAdapter(label, model)
+        route = ClaudeTextAdapter("personal", "claude-fixture")
+        for port, token in ((8400, "token"), (True, "token"), ("8401", "token"), (8401, ""),
+                            (8401, b"token"), (8401, "t\N{LATIN SMALL LETTER E WITH ACUTE}ken")):
+            with self.subTest(port=port, token=token), \
+                    self.assertRaisesRegex(ValueError, "^Invalid Claude fixture relay metadata$"):
+                route.provider_entry(port=port, worker_token=token)
+
+
+class HostGrantEdgeTests(unittest.TestCase):
+    # Borrow the grant helpers without inheriting, and so re-running, every PrivateClaudeTextTests test.
+    setUp = PrivateClaudeTextTests.setUp
+    issue = PrivateClaudeTextTests.issue
+    grant = PrivateClaudeTextTests.grant
+    record = PrivateClaudeTextTests.record
+    open_stdin_child = PrivateClaudeTextTests.open_stdin_child
+    pipe_send = PrivateClaudeTextTests.pipe_send
+    stock_request = staticmethod(PrivateClaudeTextTests.stock_request)
+
+    def test_binding_and_request_target_refuse_malformed_values(self):
+        grant = self.grant()
+        for field, value in (("job", "not an id"), ("route", 7), ("lease", "")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "grant binding"):
+                replace(grant.binding, **{field: value})
+        for value in ("a" * 63, "A" * 64, None):
+            with self.subTest(exposure=value), self.assertRaisesRegex(ValueError, "exposure binding"):
+                replace(grant.binding, exposure_digest=value)
+        valid = {"port": 8401, "token": "fixture-only-token", "instructions_digest": "0" * 64, "output_limit": 1}
+        for field, value in (("port", 8400), ("port", True), ("token", ""), ("token", "t\N{LATIN SMALL LETTER E WITH ACUTE}"),
+                             ("instructions_digest", "0" * 63), ("output_limit", 0), ("output_limit", 1.0)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "request target"):
+                StockRequestTarget(**{**valid, field: value})
+
+    def test_unverified_registry_releases_every_descriptor(self):
+        before = set(os.listdir("/proc/self/fd"))
+        os.chmod(self.root, 0o755)
+        with self.assertRaisesRegex(TurnRefused, "grant_registry_unverified"):
+            self.issue()
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+    def test_close_is_idempotent_and_writer_pins_are_the_open_descriptors(self):
+        grant = self.issue()
+        pins = grant.writer_descriptors()
+        self.assertEqual(len(set(pins)), 4)
+        for descriptor in pins:
+            os.fstat(descriptor)
+        grant.close()
+        grant.close()
+        for descriptor in pins:
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+    def test_send_lowers_the_bound_request_into_one_native_packet(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        request = self.route.lower_request(self.stock_request("Summarize this sentence"), grant=grant)
+        written = grant.send(request=request, session="1" * 32, challenge="2" * 32, fd=child.stdin.fileno(),
+                             pid=child.pid, pidfd=pidfd, verify=checkpoint, checkpoint=checkpoint,
+                             local_cancelled=lambda: False)
+        child.stdin.close()
+        frame = json.loads(child.stdout.read())
+        self.assertEqual(frame, {"type": "user", "session": "1" * 32, "challenge": "2" * 32, "role": "user",
+                                 "text": "Summarize this sentence"})
+        self.assertEqual(written.child_pid, child.pid)
+
+    def test_local_lifeline_and_held_fence_refuse_before_any_claim(self):
+        grant = self.grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        request = self.route.lower_request(self.stock_request("Summarize this sentence"), grant=grant)
+        with self.assertRaisesRegex(TurnRefused, "grant_authority_cancelled"):
+            grant.send(request=request, session="1" * 32, challenge="2" * 32, fd=child.stdin.fileno(),
+                       pid=child.pid, pidfd=pidfd, verify=checkpoint, checkpoint=checkpoint,
+                       local_cancelled=lambda: True)
+        holder = os.open(self.record(grant, grant.lock_name), os.O_RDWR | os.O_CLOEXEC)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaisesRegex(TurnRefused, "grant_busy"):
+            self.pipe_send(grant, child, pidfd)
+        self.assertFalse(self.record(grant, grant.claim_name).exists())
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        self.pipe_send(grant, child, pidfd)
+        child.stdin.close()
+        self.assertEqual(child.stdout.read(), b"one physical prompt\n")

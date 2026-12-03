@@ -1,0 +1,90 @@
+{
+  "_fixture_marker": "OC-FIXTURE-DO-NOT-SHIP-6c1d",
+  "contract": "oc.dashboard@1",
+  "scenario": "negative",
+  "_origin": "neutral",
+  "now": "2026-11-25T15:30:00-06:00",
+  "frames": {
+    "query.inbox.get:hi-pl-03": {
+      "kind": "response",
+      "contract": "oc.dashboard@1",
+      "minor": 0,
+      "id": "fx6c1djpdbdo4jl6ebqo626qtbx62dnm",
+      "ok": true,
+      "session": {
+        "read_session_id": "sssssssssssssssssssssssssssssss1",
+        "session_generation": 1
+      },
+      "snapshot_seq": 200,
+      "data": {
+        "item_id": "hi-pl-03",
+        "item_revision": 1,
+        "kind": "human_gate_async",
+        "severity": "normal",
+        "status": "pending",
+        "source_kind": "host_workflow_engine",
+        "lane_paused": true,
+        "workflow_run_id": "run-pl-06",
+        "target_addr": "crew-decide",
+        "target_incarnation_id": "inc-pl-dec-01",
+        "owner_role": "operator",
+        "expected_lane_seq": 1,
+        "title": {
+          "text": "Choose the review order",
+          "source": "builtin",
+          "truncated": false
+        },
+        "summary_md": {
+          "text": "Pick which part of the change to review first.",
+          "source": "builtin",
+          "truncated": false
+        },
+        "evidence": [],
+        "actions": [
+          {
+            "kind": "choose_option",
+            "action_id": "opt-1",
+            "ordinal": 1,
+            "label": {
+              "text": "Review tests first",
+              "source": "builtin",
+              "truncated": false
+            }
+          },
+          {
+            "kind": "choose_option",
+            "action_id": "opt-2",
+            "ordinal": 2,
+            "label": {
+              "text": "Review code first",
+              "source": "builtin",
+              "truncated": false
+            }
+          }
+        ],
+        "gate_kind": "decision",
+        "content_digest": "000000000000000050ec285d610081d6f596ed75c2d589712d0d27260c819412",
+        "expected_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  "expect": {
+    "error": "FRAME_INVALID",
+    "path": "/data/expected_commit_sha",
+    "stage": "schema",
+    "keyword": "additionalProperties"
+  },
+  "defect": "a decision view carries no pins",
+  "repair": [
+    {
+      "op": "delete",
+      "path": "/data/expected_commit_sha"
+    }
+  ],
+  "_placeholders": [
+    {
+      "path": "/frames/query.inbox.get:hi-pl-03/data/content_digest",
+      "label": "crew/inbox/hi-pl-03/r1/content_digest"
+    }
+  ]
+}

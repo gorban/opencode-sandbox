@@ -260,10 +260,18 @@ class StandingPolicyStore:
         self._config = ProtectedConfig(config_root, config_dir, self._sandbox)
 
     @contextmanager
-    def _operation(self) -> Iterator[_Operation]:
+    def _operation(self, *, expected_binding: StoreIdentity | None = None) -> Iterator[_Operation]:
         try:
             with PinnedStore.open(self._root, self._sandbox, self._continuity.measure) as files:
                 files.verify()
+                if expected_binding is not None:
+                    require(
+                        type(expected_binding) is StoreIdentity
+                        and type(expected_binding.root) is ObjectIdentity
+                        and type(expected_binding.lock) is ObjectIdentity
+                        and files.binding == expected_binding,
+                        "policy_store_identity_changed",
+                    )
                 with self._continuity.enter(files.binding) as permit:
                     operation = _Operation(files, permit)
                     operation.check()
@@ -351,9 +359,12 @@ class StandingPolicyStore:
         require(operation.state() == state, "policy_state_changed")
         return PolicySnapshot(state.head, decode_rules(raw.data))
 
-    def snapshot(self) -> PolicySnapshot:
-        """Read protected policy for outside-lock setup. This grants no admission."""
-        with self._operation() as operation:
+    def snapshot(self, *, expected_binding: StoreIdentity | None = None) -> PolicySnapshot:
+        """Read terminal policy for outside-lock setup, optionally requiring the exact store.
+
+        This grants no admission.
+        """
+        with self._operation(expected_binding=expected_binding) as operation:
             return self._snapshot(operation)
 
     def _bind(self, operation: _Operation, transaction: Transaction, item: Preparation) -> None:

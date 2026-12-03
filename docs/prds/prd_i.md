@@ -2,7 +2,7 @@
 
 [Index](README.md) · children: [orchestrator and dashboard](prd_i1.md),
 [worker fleet](prd_i2.md), [credential broker](prd_i3.md), [LLM gateway](prd_i4.md),
-[warm worker starts](prd_i5.md)
+[warm worker starts](prd_i5.md) · related: [common egress relay](prd_l1a.md)
 
 ## Executive summary
 
@@ -38,6 +38,17 @@ flowchart LR
       **host-only Claude subscription feasibility spike** ([prd_i4](prd_i4.md)).
 - [ ] **Warm worker starts** — pinned images, restricted package bootstrap, reusable layers and
       Git checkout seeding ([prd_i5](prd_i5.md)).
+- [ ] **Sandbox network egress** — agent pods lose their direct pasta route and use the common
+      egress relay: internet for the agent, no unapproved intranet or host access, operator
+      permits for named targets, and the same channel for brokered credentials
+      ([prd_l1a](prd_l1a.md)). Decisions open, starting with whether agent pods use this
+      architecture at all ([decision 1](prd_l1a.md#decisions-and-open-items)). An interim pod
+      filter (decision 1a) and socket-family seccomp on every pod member come first and do not wait
+      for the relay. The relay itself changes pod
+      creation in `oc-sandbox`, `-P` publishing, per-instance forwarding ([prd_d](prd_d.md)) and
+      nested Compose networks, so it needs its own Gate 1 walkthrough. Position: after the relay's
+      first spike and Gate 1 and after the inbound and nested-networking spikes; before the
+      credential adapters and before managed jobs make live upstream calls.
 - [ ] **Shared experience** — launch preview with feature name, task description for orchestrator
       launches, pinned profile, worker, requested grants and estimated cost. Fleet view, approval
       inbox, searchable job timeline, reconnect and resume, expiring cloud capacity, and one

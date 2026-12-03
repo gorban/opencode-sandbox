@@ -55,11 +55,66 @@ reservation explicitly in this index.
     resolve path, and the Wave 1 restart path with its batched Tier A resume approval
     ([prd_n1](prd_n1.md#concrete-checkboxes-and-open-decisions)) — **PRD N workflows &
     supervision**. Module home decided 2026-11-28: root package `oc_workflow/` (registered in
-    `tools/ci/run.py`, relocating into `src/oc_sandbox/` later under `prd_k`). **Maintainer
-    exception (2026-11-28):** PRD N leaves `oc_controller.py` untouched during the `oc_workflow/`
-    PRs (defining `WorkflowLeasePort` and `WorkflowResumeBatchCard`), and is explicitly authorized
-    to implement the `WorkflowRunLease` and batched-resume adapter in `oc_controller.py` as a
-    separate, focused follow-up PR (`oc-sandbox` and `oc-bridge.py` remain untouched).
+    `tools/ci/run.py`, relocating into `src/oc_sandbox/` later under `prd_k`). Wave 1A (`#118`),
+    Wave 1B (`#126`), Wave 1C (`#215`, `fec47160`), and Wave 1D (`#242`, `oc_controller.py`
+    `format_version = 2` covered bodies + DP-47 `CLOCK_BOOTTIME` dual-clock expiry + production
+    `ControllerWorkflowLeasePort`, Gate 1 design in
+    [WAVE1D_GATE1_WALKTHROUGH.md](spikes/n/WAVE1D_GATE1_WALKTHROUGH.md)) are merged on `main`.
+  - [x] **Wave 2A (observe-only fleet supervisor backend in `oc_workflow/`):** merged on `main` in
+    PR `#251` (`80162757`, Gate 1 design in
+    [WAVE2A_GATE1_WALKTHROUGH.md](spikes/n/WAVE2A_GATE1_WALKTHROUGH.md)). Shipped
+    host-authoritative metrics aggregator & `metrics_rollups`, `mode = "supervision"` compiler with
+    coupled `(route_id, reasoning_effort)` route pools and `[supervision.excerpt_disclosure]`,
+    closed `"decisions-typed"` & `"blind-check-typed"` policy builders/parsers + offline
+    `decisions:local-rules-v1` + final-payload `OverlapCanaryScanner`, coalesced throttler + audit
+    fairness, `ObserveOnlySupervisor` runtime + `restart.py` supervision reconciliation, and
+    `builtin/firstmate-supervisor.toml`.
+  - [x] **Wave 2B (production `oc_controller.py` supervision lease wiring, Tier-A display binding
+    & supervision runtime hardening):** merged on `main` in PR `#263` (`44c60666`, Gate 1 design in
+    [WAVE2B_GATE1_WALKTHROUGH.md](spikes/n/WAVE2B_GATE1_WALKTHROUGH.md)). Shipped 26-key
+    supervision `workflow_run_lease` and 18-key `workflow_resume_batch` covered bodies in
+    `oc_controller.py`, full `ControllerWorkflowLeasePort` supervision admission/reconcile/resume
+    wiring, anti-forgery host-first `display_summary` binding, 1-token-per-byte worst-case spend
+    reserves + overage audit, `budget_exhausted` vs. `ledger_unavailable` lifecycle,
+    `ObserveOnlySupervisor.for_production(...)`, and out-of-scope / headroom / upsert hardening.
+  - [x] **Wave 2C (typed stage contracts & bindings, host-generated diagram, `scout_lane` /
+    `parallel_lanes`, coupled stage/subagent route pools & workflow queue with concurrency limits
+    and blocker annotations):** merged on `main` in PR `#269` (`dae1c5ee`, Gate 1 design in
+    [WAVE2C_GATE1_WALKTHROUGH.md](spikes/n/WAVE2C_GATE1_WALKTHROUGH.md)). Shipped
+    `semantics_version = "wave2-statechart-v1"` (25-key covered run-lease body with anti-forgery
+    `display_summary` and `worker_target` binding + 18-key `semantics_version`-dispatched resume
+    entry), typed stage input/output contracts with origin-and-chooser provenance bindings and
+    `workflow_stage_contract_changed` delta trigger, host-generated tables + allowlisted Mermaid
+    diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`,
+    coupled per-stage/subagent `(route_id, reasoning_effort)` pools (`host_auto_fallback` with
+    mandatory `QuotaLedger` reservation; `orchestrator_pick_from_pool` remains `(decision needed)`
+    in [prd_n1](prd_n1.md)),
+    `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed worker
+    registry, workstation/remote concurrency caps and fail-closed blocker annotations
+    (`oc_workflow/queue.py`), plus a containerized parallel-merge helper (merged, not yet wired
+    into live engine dispatch; follow-up hardening tracked in [prd_n1](prd_n1.md)).
+  - [*] **Wave 3A (live `nudge_bounded` & `orchestrator_signal` supervision actions, `FP` / `FN` /
+    `FN_hat` drift alerts, per-record `calibration_examples_query`, and Tier-A
+    `CalibrationReplayGrant` replay):** coordinated `docs/prds/spikes/m/` extensions
+    (`oc_address.py`, `oc_coord_contract.py`, `oc_registry.py`, `oc_hub.py`,
+    `projection/oc_projection.py`, `projection/oc_projection_decode.py`) for `CoordRole.WORKFLOW`
+    -> `TrustClass.SYSTEM_ALERT` / `ProvenanceBadge.WORKFLOW`, role-bound `WORKFLOW_MSG_KINDS`,
+    and verified hub-backed dispatch; extend `oc_workflow/` and `oc_controller.py` for
+    `semantics_version = "wave3-supervision-v1"` (28-key covered run-lease body with pinned
+    `orchestrator_target` and 6-key `nudge_caps` + 18-key resume entry) and
+    `calibration_replay_grant` (`semantics_version = "wave3-calibration-replay-v1"`, 23-key
+    single-use short-TTL Tier-A grant with controller-recomputed `candidate_rubric_digest` from
+    `outbound_rubric_params`, `display_summary_sha256`, active-policy excerpt bounds, and
+    `authorized_sample_scope`), printable-ASCII host-static `[templates]` with
+    `workflow_template_changed` delta, three-state human `InputLease` auto-suspend + durable
+    monotonic release grace window + suspension ceiling, recipient/subtree-verified nonce-framed
+    canary-scanned `IncidentDossier` wakes (separate `"orchestrator_wake"` disclosure switch),
+    rolling 24h `FP` / `FN` / Horvitz-Thompson `FN_hat` drift advisories with durable cooldown,
+    host-derived per-record authorized `calibration_examples_query` & scorecard, and offline-first
+    `workflow_calibration_replay` — **PRD N workflows & supervision** (Gate 1 design in
+    [WAVE3A_GATE1_WALKTHROUGH.md](spikes/n/WAVE3A_GATE1_WALKTHROUGH.md)). Untouched seams:
+    `oc-sandbox`, `oc-bridge.py`, `oc_claude/`, `oc_openai/`, `oc_google/`, `oc_providers/`,
+    `oc_orchestrator/`, and `apps/dashboard/` remain untouched.
   - [ ] The rest of N3 stays open until a workstream reserves it here: the workflow list,
     definition and run views, the Tier B Human Inbox drawer, `oc-ui@1` surfaces, `-o` MCP tools,
     and workflow change review. Their visual design stays with **Dashboard design**.
@@ -83,6 +138,10 @@ reservation explicitly in this index.
   dashboard design, and the Outside-in integrations. Epics that no entry above reserves stay
   open `[ ]` until a workstream reserves them here. The additions to PRDs reserved above were
   made at the operator's direction and wait for those owners' reciprocal review.
+  The "Common egress relay" item and the critical-path note in Wave 0 of `prd_m`, its networked-step
+  notes in steps 2 and 4, and the matching dependency bullet in `prd_n` were added at the operator's
+  direction on 2026-12-01 ([prd_l1a](prd_l1a.md)). They wait for the same acknowledgments, and
+  they reserve nothing.
   Acknowledgments still open: **Dashboard design**, **PRD M coordination**.
   Acknowledged with challenges: **PRD N workflows & supervision** (N0 reciprocal review,
   `agy/prd-n-wave0-gate1`; commit recorded when it lands). The challenges below are for one
@@ -178,9 +237,9 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_i](prd_i.md) | OpenCode orchestrator and sandbox fleet | proposed; host-only Claude routing spike open |
 | [prd_j](prd_j.md) | Host configuration and bridge merge tool preferences | proposed; TOML and editor design deferred |
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
-| [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), production port, and final review open |
-| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
-| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | proposed; Rank #1 direction selected; initial Gate 1 external security & PR-style review cleared (`e155caf2`); [delivery order](prd_n.md#delivery-order) proposed with a minimal crew pipeline first; N0 reciprocal review recorded with challenges ([README](#workstream-reservations)); [Wave 1 Gate 1 walkthrough](spikes/n/WAVE1_GATE1_WALKTHROUGH.md) external security & PR-style review cleared (`beaae65`); `oc_workflow/` module home, `oc_controller.py` follow-up exception, and Wave 2+ metered `observe_only` auto-resume with cost warning decided (2026-11-28); Codex reciprocal review, open Wave 2/3 decisions & human review pending |
+| [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |
+| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) (about 4 to 7 calendar weeks); a recorded trusted-fetcher exception for the lockfile resolve, refusing non-registry specs, with an integrity-checked tarball prefetch (operator decision, waiting for the relay's `registries-only` slice is the alternative) would let the lockfile review and offline installs start, but not the generator, browser downloads or image builds; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
+| [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Wave 1A (`#118`), Wave 1B (`#126`), and Wave 1C (`#215`) merged on `main`; Wave 1D (`oc_controller.py` Tier-A adapter + DP-47 `CLOCK_BOOTTIME` expiry) reserved under the 2026-11-28 maintainer exception; open Wave 2/3 decisions & human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | proposed; empirical CI baseline measured (`9b608f43`); open decisions & human review pending |
 
 The imported findings are evidence, not production implementation:

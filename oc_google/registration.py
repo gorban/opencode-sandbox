@@ -9,6 +9,7 @@ import fcntl
 from hashlib import sha256
 from hmac import compare_digest
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -38,9 +39,12 @@ _LIMIT = 4096
 _CREDENTIAL_LIMIT = 65536
 _LOCK_TIME = .5
 _RUNTIME_PARENT = Path("/run/user")
+_CATALOG_MODEL = "gemini-2.5-flash"
+_CATALOG_FIELD = "historical_catalog_models"
 
 
 _STORAGE_UNAVAILABLE = "Google registration storage is unavailable"
+_HISTORICAL_CATALOG_UNAVAILABLE = "Google historical catalog is unavailable"
 _TEMP_CLEANUP_INSPECTION = "Google registration temporary cleanup requires inspection"
 _COLD_STAGE_CLEANUP_INSPECTION = "Google cold replica staging cleanup requires inspection"
 
@@ -131,6 +135,13 @@ class RegistrationStatus:
     phase: Phase
 
 
+@dataclass(frozen=True, slots=True)
+class HistoricalGoogleCatalog:
+    """Model projection at native cold retirement for one published registration."""
+
+    models: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class PinnedProfile:
     path: Path
@@ -162,6 +173,7 @@ class _Record:
     enrollment_metadata_spent: int = 0
     cold_metadata_spent: int = 0
     metadata_pending: bool = False
+    historical_catalog_models: tuple[str, ...] | None = None
 
     def status(self):
         return RegistrationStatus(self.enrollment.label, self.enrollment.registration_id,
@@ -294,6 +306,10 @@ def _unique(pairs):
     return values
 
 
+def _reject_json_constant(_):
+    raise ValueError
+
+
 def _file_identity(values):
     identity = FileIdentity(**values)
     if (type(identity.device) is not int or identity.device < 0
@@ -333,11 +349,38 @@ def _validate_stored_admission(values, phase):
     return enroll_spent, cold_spent, pending
 
 
+def _record_version(values):
+    if type(values) is not dict or type(values.get("version")) is not int:
+        raise ValueError
+    version = values["version"]
+    fields = _Record.__dataclass_fields__.keys()
+    if version == 1 and values.keys() == fields - {_CATALOG_FIELD}:
+        return version
+    if version == 2 and values.keys() == fields:
+        return version
+    raise ValueError
+
+
+def _terminal_catalog(values, phase, enroll_spent, cold_spent, pending):
+    models = values[_CATALOG_FIELD]
+    if (phase is not Phase.COLD_RETIREMENT_OBSERVED or enroll_spent != len(_ENROLLMENT_ROUTES)
+            or cold_spent != len(_COLD_ROUTES) or pending
+            or type(models) is not list or models not in ([], [_CATALOG_MODEL])):
+        raise ValueError
+    return tuple(models)
+
+
+def _encode(record):
+    values = asdict(record)
+    if record.version == 1:
+        del values[_CATALOG_FIELD]
+    return values
+
+
 def _decode(raw):
     try:
-        values = json.loads(raw, object_pairs_hook=_unique)
-        if set(values) != set(_Record.__dataclass_fields__) or type(values["version"]) is not int or values["version"] != 1:
-            raise ValueError
+        values = json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_json_constant)
+        version = _record_version(values)
         stored = values["enrollment"]
         enrollment = Enrollment(**(stored | {
             "profile_identity": _file_identity(stored["profile_identity"]),
@@ -351,9 +394,14 @@ def _decode(raw):
             raise ValueError
         digest, observed = _validate_stored_credential(values, phase, nonce, credential)
         enroll_spent, cold_spent, pending = _validate_stored_admission(values, phase)
-        return _Record(1, enrollment, _file_identity(values["lock_identity"]), phase, nonce,
+        models = None
+        if version == 2:
+            if not raw.isascii() or b"\0" in raw:
+                raise ValueError
+            models = _terminal_catalog(values, phase, enroll_spent, cold_spent, pending)
+        return _Record(version, enrollment, _file_identity(values["lock_identity"]), phase, nonce,
                        None if credential is None else _file_identity(credential), digest, observed,
-                       enroll_spent, cold_spent, pending)
+                       enroll_spent, cold_spent, pending, models)
     except (KeyError, TypeError, ValueError, RecursionError):
         raise RegistrationUnavailable("invalid Google registration receipt") from None
 
@@ -361,6 +409,12 @@ def _decode(raw):
 def _private_file(info):
     return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
             and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+
+
+def _same_private_sample(before, after):
+    return (_private_file(after) and os.path.samestat(before, after)
+            and (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            == (after.st_size, after.st_mtime_ns, after.st_ctime_ns))
 
 
 @dataclass(frozen=True)
@@ -436,6 +490,7 @@ class _Slot:
         entry = os.stat(_LOCK, dir_fd=self.directory.fd, follow_symlinks=False)
         if not _private_file(info) or not os.path.samestat(entry, info):
             raise RegistrationUnavailable("Google registration lock changed")
+        return info
 
     def fetch(self):
         self.verify()
@@ -448,10 +503,34 @@ class _Slot:
             raw = stream.read(_LIMIT + 1)
         if len(raw) > _LIMIT:
             raise RegistrationUnavailable("oversized Google registration receipt")
+        return self._decode_record(raw)
+
+    def _decode_record(self, raw):
         record = _decode(raw)
         if (record.enrollment.label != self.directory.path.name
                 or record.lock_identity != FileIdentity.of(os.fstat(self.lock))):
             raise RegistrationUnavailable("Google registration identity changed")
+        return record
+
+    def fetch_historical(self, pins):
+        lock_before = self.verify()
+        if os.pread(self.lock, 2, 0) != _LOCK_READY:
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        fd = os.open(_RECORD, os.O_RDONLY | _FILE, dir_fd=self.directory.fd)
+        pins.callback(os.close, fd)
+        before = os.fstat(fd)
+        entry = os.stat(_RECORD, dir_fd=self.directory.fd, follow_symlinks=False)
+        if not 0 < before.st_size <= _LIMIT or not _same_private_sample(before, entry):
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        raw = os.pread(fd, _LIMIT + 1, 0)
+        if len(raw) != before.st_size:
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        record = self._decode_record(raw)
+        entry = os.stat(_RECORD, dir_fd=self.directory.fd, follow_symlinks=False)
+        if not all(_same_private_sample(before, current) for current in (entry, os.fstat(fd))):
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        if os.pread(self.lock, 2, 0) != _LOCK_READY or not _same_private_sample(lock_before, self.verify()):
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
         return record
 
     def latch(self):
@@ -508,7 +587,7 @@ class _Slot:
         try:
             with os.fdopen(fd, "w", encoding="ascii") as out:
                 os.fchmod(fd, 0o600)
-                json.dump(asdict(value), out, sort_keys=True, separators=(",", ":"))
+                json.dump(_encode(value), out, sort_keys=True, separators=(",", ":"))
                 out.write("\n")
                 out.flush()
                 os.fsync(out.fileno())
@@ -536,21 +615,25 @@ class _Slot:
                         cleanup, cleanup, _TEMP_CLEANUP_INSPECTION)
                     raise
                 except Exception as cleanup:
-                    if primary is None:
-                        raise
+                    # The temporary is still in place only after a failure, so a primary exists.
+                    assert primary is not None, 'temporary-record cleanup ran without a failure'
                     _retain_cleanup_uncertainty(
                         primary, cleanup, _TEMP_CLEANUP_INSPECTION)
 
 
-def _acquire(fd, *, authorized=None):
+def _acquire(fd, *, authorized=None, shared_deadline=None):
     deadline = time.monotonic() + _LOCK_TIME
+    operation = fcntl.LOCK_EX
+    if shared_deadline is not None:
+        deadline = min(deadline, shared_deadline)
+        operation = fcntl.LOCK_SH
     while True:
         if authorized is not None and authorized() is not True:
             raise RegistrationUnavailable("Google registration owner is unavailable")
         if time.monotonic() >= deadline:
             raise RegistrationUnavailable("Google registration is busy")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
             return
         except OSError as error:
             if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
@@ -647,6 +730,15 @@ def _verify_binding(slot, record, profile, key_fd):
     if record.credential_identity is not None:
         with ExitStack() as pins:
             _check_credential(pins, profile, record)
+
+
+def _historical_catalog_models(models):
+    from .enrollment import _valid_identifier
+
+    if (type(models) is not tuple or len(models) > 128 or not all(map(_valid_identifier, models))
+            or len(set(models)) != len(models)):
+        raise RegistrationUnavailable("invalid Google cold catalog observation")
+    return (_CATALOG_MODEL,) if _CATALOG_MODEL in models else ()
 
 
 class _HeldProfile:
@@ -877,23 +969,28 @@ class _HeldProfile:
             self._record = retired
             return retired.status()
 
-    def complete_cold_custody(self, observation, *, completion, service, acp, authorized):
+    def complete_cold_custody(self, observation, *, observed, completion, service, acp, authorized):
         """Publish the exact observation only after the owner confirms retirement."""
+        from .enrollment_session import ColdMetadataObservation
         with self._lock, _metadata_storage_errors():
             self.verify_cold_source()
             self._check_authority(authorized)
             _require_cold_observation(self._record, observation)
             retired = self._phase_retirement(completion, service, acp, cold=True)
+            if type(observed) is not ColdMetadataObservation or observed.completion is not completion:
+                raise RegistrationUnavailable("Google cold catalog completion changed")
+            models = _historical_catalog_models(observed.gemini_models)
             custody = _custody_record(self._slot, self._record)
             invocation = _custody_invocation(self._slot, custody)
             if (retired.unit != invocation["unit"] or retired.invocation_id != invocation["invocation"]
                     or self._replica is None or str(self._replica.root) != custody["root"] or not self._replica.removed()
+                    or self._record.enrollment_metadata_spent != len(_ENROLLMENT_ROUTES)
                     or self._record.cold_metadata_spent != len(_COLD_ROUTES)):
                 raise RegistrationUnavailable("Google cold custody retirement is incomplete")
-            observed = replace(self._record, phase=Phase.COLD_RETIREMENT_OBSERVED,
-                               check_nonce=None, cold_subject_observed=False)
-            self._save(observed, authorized=authorized)
-            return observed.status()
+            record = replace(self._record, version=2, phase=Phase.COLD_RETIREMENT_OBSERVED,
+                             check_nonce=None, cold_subject_observed=False, historical_catalog_models=models)
+            self._save(record, authorized=authorized)
+            return record.status()
 
     def _check_current(self, *, pending=False):
         self._verify()
@@ -1092,6 +1189,54 @@ def _absent(path, *, directory=None):
     return False
 
 
+class _HistoricalPins(ExitStack):
+    """Close every sampled descriptor, giving the first control exception priority."""
+
+    def __init__(self):
+        super().__init__()
+        self._control = None
+        self._close_error = None
+
+    def callback(self, callback, /, *args, **kwargs):
+        super().callback(self._close, callback, *args, **kwargs)
+        return callback
+
+    def _close(self, callback, *args, **kwargs):
+        try:
+            callback(*args, **kwargs)
+        except (KeyboardInterrupt, SystemExit) as interruption:
+            if self._control is None:
+                self._control = interruption
+            raise
+        except OSError as error:
+            if self._close_error is None:
+                self._close_error = error
+
+    def __exit__(self, exc_type, primary, traceback):
+        try:
+            super().__exit__(exc_type, primary, traceback)
+        except (KeyboardInterrupt, SystemExit) as unwind:
+            # ExitStack attempted every close and may have raised a later interruption.
+            selected = primary if isinstance(primary, (KeyboardInterrupt, SystemExit)) else self._control
+            if selected is None:
+                raise
+            if self._close_error is not None:
+                selected.add_note("Google historical catalog descriptor cleanup is unavailable")
+            if selected is primary:
+                return False
+            if selected is unwind:
+                raise
+            if primary is not None:
+                raise selected from primary
+            raise selected
+        if self._close_error is None:
+            return False
+        if primary is None:
+            raise self._close_error
+        primary.add_note("Google historical catalog descriptor cleanup is unavailable")
+        return False
+
+
 class RegistrationJournal:
     """Serialize one enrollment against a canonical owner-only registration."""
 
@@ -1149,6 +1294,34 @@ class RegistrationJournal:
                 if record.credential_identity is not None:
                     _check_credential(pins, profile, record)
             return record.status()
+
+    def read_historical_catalog(self, *, expected_build_digest: str, deadline: float) -> HistoricalGoogleCatalog:
+        """Sample the historical receipt under the journal lock using read-only descriptors."""
+        label = self.label
+        if (not _hex(expected_build_digest, 64) or not is_valid_instance_label(label)
+                or type(deadline) not in (int, float)
+                or (type(deadline) is float and not math.isfinite(deadline)) or deadline <= time.monotonic()):
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        try:
+            record = self._sample_historical_record(label, deadline)
+        except (RegistrationUnavailable, OSError, ProviderConfigError):
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE) from None
+        if (record.historical_catalog_models is None or record.enrollment.build_digest != expected_build_digest
+                or time.monotonic() >= deadline):
+            raise RegistrationUnavailable(_HISTORICAL_CATALOG_UNAVAILABLE)
+        return HistoricalGoogleCatalog(record.historical_catalog_models)
+
+    def _sample_historical_record(self, label, deadline):
+        with _HistoricalPins() as pins:
+            root = self._registration_root(pins, False)
+            registrations, _ = _child(pins, root, "registrations", private=True)
+            directory, _ = _child(pins, registrations, label, private=True)
+            fd = os.open(_LOCK, os.O_RDONLY | _FILE, dir_fd=directory.fd)
+            pins.callback(os.close, fd)
+            slot = _Slot(root, directory, fd, False)
+            slot.verify()
+            _acquire(fd, shared_deadline=deadline)
+            return slot.fetch_historical(pins)
 
     def begin(self, build_digest):
         """Persist the exact pending generation before a profile can be opened for launch."""

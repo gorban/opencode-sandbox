@@ -1,0 +1,613 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oc-sandbox.invalid/contract/oc.dashboard/1/common.schema.json",
+  "$defs": {
+    "LeafKindNumber1": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_1"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber2": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_2"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber3": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_3"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber4": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_4"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber5": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_5"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber6": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_6"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber7": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_7"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "LeafKindNumber8": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kind_8"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "Tag": {
+      "type": "string",
+      "enum": [
+        "a",
+        "b"
+      ]
+    },
+    "Id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8,
+      "pattern": "^[a-z]{1,8}$",
+      "x-oc-max-bytes": 32
+    },
+    "Num": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 99
+    },
+    "Flag": {
+      "type": "boolean"
+    },
+    "Nothing": {
+      "type": "null"
+    },
+    "LongEnum": {
+      "type": "string",
+      "enum": [
+        "member_00",
+        "member_01",
+        "member_02",
+        "member_03",
+        "member_04",
+        "member_05",
+        "member_06",
+        "member_07",
+        "member_08",
+        "member_09",
+        "member_10",
+        "member_11",
+        "member_12",
+        "member_13",
+        "member_14",
+        "member_15",
+        "member_16",
+        "member_17",
+        "member_18",
+        "member_19",
+        "member_20",
+        "member_21",
+        "member_22",
+        "member_23",
+        "member_24",
+        "member_25",
+        "member_26",
+        "member_27",
+        "member_28",
+        "member_29"
+      ]
+    },
+    "Leaf1": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "one"
+        },
+        "v": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "kind",
+        "v"
+      ],
+      "additionalProperties": false
+    },
+    "Leaf2": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "two"
+        },
+        "w": {
+          "type": "string",
+          "maxLength": 6
+        }
+      },
+      "required": [
+        "kind",
+        "w"
+      ],
+      "additionalProperties": false
+    },
+    "Leaf3": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "three"
+        },
+        "flag": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "Nullable": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        }
+      },
+      "required": [
+        "x"
+      ],
+      "additionalProperties": false
+    },
+    "Leaves": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/Leaf1"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Leaf2"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Leaf3"
+        }
+      ]
+    },
+    "Wrapped": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/Leaves"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Nullable"
+        }
+      ]
+    },
+    "Open": {
+      "type": "object",
+      "properties": {
+        "k": {
+          "type": "string",
+          "maxLength": 3
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "Mixed": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/Open"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Leaf1"
+        }
+      ]
+    },
+    "DeepThree": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "a1"
+            },
+            "p1": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p2": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p3": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p4": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p5": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p6": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p7": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p8": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            },
+            "p9": {
+              "type": "string",
+              "pattern": "^[a-z]{1,5}$",
+              "maxLength": 5
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "b"
+            },
+            "sub": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "c1"
+                    },
+                    "p1": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p2": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p3": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p4": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p5": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p6": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p7": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p8": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    },
+                    "p9": {
+                      "type": "string",
+                      "pattern": "^[a-z]{1,5}$",
+                      "maxLength": 5
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "d"
+                    },
+                    "deep": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "const": "e1"
+                            },
+                            "p1": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p2": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p3": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p4": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p5": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p6": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p7": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p8": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p9": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "const": "e2"
+                            },
+                            "p1": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p2": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p3": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p4": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p5": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p6": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p7": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p8": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            },
+                            "p9": {
+                              "type": "string",
+                              "pattern": "^[a-z]{1,5}$",
+                              "maxLength": 5
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "deep"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "sub"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ManyLeaves": {
+      "oneOf": [
+        {
+          "$ref": "common.schema.json#/$defs/Leaf1"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Leaf2"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Leaf3"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Nullable"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Tag"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Id"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Num"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Flag"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/Nothing"
+        },
+        {
+          "$ref": "common.schema.json#/$defs/LongEnum"
+        }
+      ]
+    }
+  }
+}

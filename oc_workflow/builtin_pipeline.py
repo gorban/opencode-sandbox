@@ -2862,3 +2862,206 @@ def verify_step_inputs_unchanged_in_tx(
                 _ERR_STEP_INPUT_CHANGED,
                 f"Step input file {filename} metadata changed before lease commit",
             )
+
+
+BUILTIN_PRD_DELIVERY_PIPELINE_V2_ID = "builtin/prd-delivery-pipeline-v2"
+
+BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML = """\
+schema = "workflow@1"
+workflow_id = "builtin/prd-delivery-pipeline-v2"
+workflow_rev = 1
+description = "Wave 2C delivery pipeline with read-only scout, isolated parallel build lanes, verify, and async human gate"
+mode = "statechart"
+autonomy = "nudge_bounded"
+initial_state = "scout"
+survives_restart = true
+
+[scope]
+target_selector = "launched_targets"
+bound_targets = []
+allow_remote_workers = false
+
+[limits]
+max_turns_per_run = 32
+max_review_rounds_per_run = 3
+max_spawns_per_run = 8
+max_decisions_spend_microusd = 0
+max_blind_check_spend_microusd = 0
+
+[states.scout]
+kind = "scout_lane"
+description = "Read-only repository reconnaissance"
+max_turns = 6
+
+[states.scout.inputs.task_brief]
+value_type = "str"
+max_bytes = 4096
+
+[states.scout.bindings]
+task_brief = "run_inputs.task_brief_md"
+
+[states.scout.outputs.scout_notes]
+value_type = "str"
+max_bytes = 2048
+
+[states.scout.route_pool]
+selection_policy = "host_auto_fallback"
+
+[[states.scout.route_pool.entries]]
+route_id = "synthetic:scout-v2"
+reasoning_effort = "low"
+max_reasoning_effort = "low"
+
+[states.scout.transitions]
+ok = "parallel_build"
+failed = "failed"
+
+[states.parallel_build]
+kind = "parallel_lanes"
+description = "Isolated parallel implementation and test authoring"
+join_policy = "fail_fast"
+
+[[states.parallel_build.branches]]
+branch_id = "implement"
+kind = "ship_lane"
+max_turns = 12
+max_subagent_spawns = 1
+
+[states.parallel_build.branches.inputs.scout_notes]
+value_type = "str"
+max_bytes = 2048
+
+[states.parallel_build.branches.bindings]
+scout_notes = "stages.scout.scout_notes"
+
+[states.parallel_build.branches.outputs.impl_summary]
+value_type = "str"
+max_bytes = 1024
+
+[states.parallel_build.branches.route_pool]
+selection_policy = "host_auto_fallback"
+
+[[states.parallel_build.branches.route_pool.entries]]
+route_id = "synthetic:code-lane-v2"
+reasoning_effort = "medium"
+max_reasoning_effort = "medium"
+
+[states.parallel_build.branches.subagent_pools.code_search]
+selection_policy = "host_auto_fallback"
+
+[[states.parallel_build.branches.subagent_pools.code_search.entries]]
+route_id = "synthetic:subagent-v2"
+reasoning_effort = "low"
+max_reasoning_effort = "low"
+
+[[states.parallel_build.branches]]
+branch_id = "test_author"
+kind = "ship_lane"
+max_turns = 10
+
+[states.parallel_build.branches.inputs.scout_notes]
+value_type = "str"
+max_bytes = 2048
+
+[states.parallel_build.branches.bindings]
+scout_notes = "stages.scout.scout_notes"
+
+[states.parallel_build.branches.outputs.test_summary]
+value_type = "str"
+max_bytes = 1024
+
+[states.parallel_build.branches.route_pool]
+selection_policy = "host_auto_fallback"
+
+[[states.parallel_build.branches.route_pool.entries]]
+route_id = "synthetic:code-lane-v2"
+reasoning_effort = "low"
+max_reasoning_effort = "low"
+
+[states.parallel_build.transitions]
+ok = "verify"
+failed = "failed"
+
+[states.verify]
+kind = "deterministic"
+description = "Host safe_run verification on merged commit"
+verify_profile = "pytest_unit"
+
+[states.verify.inputs.merged_commit_sha]
+value_type = "git_oid"
+
+[states.verify.inputs.merged_tree_oid]
+value_type = "git_oid"
+
+[states.verify.bindings]
+merged_commit_sha = "stages.parallel_build.merged_commit_sha"
+merged_tree_oid = "stages.parallel_build.merged_tree_oid"
+
+[states.verify.outputs.verify_digest]
+value_type = "sha256"
+workspace_read = false
+
+[states.verify.outputs.verdict]
+value_type = "enum"
+enum_values = ["passed", "failed"]
+workspace_read = false
+
+[states.verify.transitions]
+passed = "review_gate"
+failed = "failed"
+
+[states.review_gate]
+kind = "human_gate_async"
+description = "Operator sign-off on verified merged tree"
+evidence_inputs = ["impl_summary"]
+
+[states.review_gate.inputs.expected_commit_sha]
+value_type = "git_oid"
+
+[states.review_gate.inputs.expected_tree_oid]
+value_type = "git_oid"
+
+[states.review_gate.inputs.expected_verify_digest]
+value_type = "sha256"
+
+[states.review_gate.inputs.impl_summary]
+value_type = "str"
+max_bytes = 1024
+
+[states.review_gate.bindings]
+expected_commit_sha = "stages.parallel_build.merged_commit_sha"
+expected_tree_oid = "stages.parallel_build.merged_tree_oid"
+expected_verify_digest = "stages.verify.verify_digest"
+impl_summary = "parallel.parallel_build.implement.impl_summary"
+
+[states.review_gate.transitions]
+approved = "done"
+rejected = "rejected"
+
+[states.done]
+kind = "terminal"
+terminal_outcome = "complete"
+
+[states.rejected]
+kind = "terminal"
+terminal_outcome = "reject"
+
+[states.failed]
+kind = "terminal"
+terminal_outcome = "fail"
+"""
+
+BUILTIN_PRD_DELIVERY_PIPELINE_V2_SHA256 = hashlib.sha256(
+    BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.encode("utf-8")
+).hexdigest()
+
+
+def compile_builtin_prd_delivery_pipeline_v2(
+    catalog: Any = None,
+) -> Any:
+    """Compile the built-in Wave 2C PRD delivery pipeline (v2) with default offline catalog."""
+    from oc_workflow.statechart_v2 import compile_wave2_statechart_plan
+
+    return compile_wave2_statechart_plan(
+        BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML, catalog=catalog
+    )

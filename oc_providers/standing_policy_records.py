@@ -37,6 +37,10 @@ def _matches(pattern: re.Pattern[str], value: object) -> bool:
     return type(value) is str and pattern.fullmatch(value) is not None
 
 
+def valid_scope(value: object) -> bool:
+    return _matches(_LINEAGE, value)
+
+
 def digest(data: bytes) -> str:
     return sha256(data).hexdigest()
 
@@ -99,7 +103,7 @@ class Billing:
     overage: ChargeTerms | None
 
     def __post_init__(self) -> None:
-        require(_matches(_LINEAGE, self.scope) and number(self.epoch)
+        require(valid_scope(self.scope) and number(self.epoch)
                 and all(term is None or type(term) is ChargeTerms for term in (self.credit, self.overage)),
                 "policy_invalid_billing")
 
@@ -141,7 +145,7 @@ class ExposureLimits:
     upstream_attempts: int
 
     def __post_init__(self) -> None:
-        require(_matches(_LINEAGE, self.scope) and _matches(_TOKEN, self.units) and _matches(_TOKEN, self.window)
+        require(valid_scope(self.scope) and _matches(_TOKEN, self.units) and _matches(_TOKEN, self.window)
                 and all(number(value) for value in (self.requests, self.concurrency, self.usage,
                                                      self.delegated_units, self.upstream_attempts))
                 and self.upstream_attempts <= self.requests

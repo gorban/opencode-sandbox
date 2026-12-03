@@ -3,6 +3,7 @@
 from check_receipts import (
     Refusal,
     _decode,
+    _pilot_manifest,
     _validated_receipts,
     digest,
     enum,
@@ -14,6 +15,8 @@ from check_receipts import (
 )
 
 FORMAT = "synthetic-workspace-v2"
+PILOT_FORMAT = "synthetic-workspace-v3"
+CASE_PLACEMENT = "case_placement"
 IN_PROCESS = "in_process"
 METHODS = ("mount", "file", "env", "argv", "fd")
 PRIVATE_SLOTS = ("sentinel", "legacy")
@@ -57,7 +60,7 @@ def validate_target(target, names):
     hash_value(target["content"])
 
 
-def validate_approval(plan, base):
+def validate_approval(plan, base, workspace_format):
     fields(plan, "refs run scratch worker relay mode job_marker relay_marker target private")
     enum(plan["mode"], IN_PROCESS)
     require(base["call"]["tool"] == "patch", "EXECUTION")
@@ -91,12 +94,16 @@ def validate_approval(plan, base):
     require(len(storages) == 4, "SCOPE")
     objects = {marker["object"], private["sentinel"]["object"], private["legacy"]["object"]}
     require(len(objects) == 3, "SCOPE")
-    return digest([FORMAT, plan])
+    return digest([workspace_format, plan])
 
 
-def validate_placement(record, plan, scope, base, window):
-    receipt(record, "placement", scope,
-            "run job generation relay_binding worker relay scratch initial continuation start end")
+def validate_placement(record, plan, scope, base, window, *, case_placement=None):
+    names = "run job generation relay_binding worker relay scratch initial continuation start end"
+    if case_placement is not None:
+        names = f"{names} {CASE_PLACEMENT}"
+    receipt(record, "placement", scope, names)
+    if case_placement is not None:
+        require(record[CASE_PLACEMENT] == case_placement, "PLACEMENT")
     ticks(record, window, "start", "end")
     require(all(record[key] == plan[key] for key in ("run", "worker", "relay", "scratch")),
             "PLACEMENT")
@@ -254,23 +261,41 @@ def validate_owners(document, roles, scope, window, hops):
                 and latest < after["at"] <= continuity["end"], "WINDOW")
 
 
+def _validate_workspace(workspace_receipts, base, workspace_format, *, case_placement=None):
+    document = _decode(workspace_receipts)
+    fields(document, "format approval placement execution effect owners probes")
+    enum(document["format"], workspace_format)
+    approval = base["approval"]
+    window = (approval["window_start"], approval["window_end"])
+    hops = (base["initial"]["transfer"]["opened"], base["continuation"]["settled"]["closed"])
+    plan, placement, execution = (document[key] for key in ("approval", "placement", "execution"))
+    scope = validate_approval(plan, base, workspace_format)
+    validate_placement(placement, plan, scope, base, window, case_placement=case_placement)
+    roles = validate_execution(execution, placement, plan, scope, base, window)
+    validate_effect(document["effect"], execution, plan, scope, base, window)
+    validate_probes(document, roles, scope, window, hops)
+    validate_owners(document, roles, scope, window, hops)
+
+
 def check_workspace(base_receipts, workspace_receipts):
-    """Return a fixed result for two bounded synthetic receipt documents."""
+    """Return a fixed result for two bounded V2 synthetic receipt documents."""
     try:
         base = _validated_receipts(base_receipts)
-        document = _decode(workspace_receipts)
-        fields(document, "format approval placement execution effect owners probes")
-        enum(document["format"], FORMAT)
-        approval = base["approval"]
-        window = (approval["window_start"], approval["window_end"])
-        hops = (base["initial"]["transfer"]["opened"], base["continuation"]["settled"]["closed"])
-        plan, placement, execution = (document[key] for key in ("approval", "placement", "execution"))
-        scope = validate_approval(plan, base)
-        validate_placement(placement, plan, scope, base, window)
-        roles = validate_execution(execution, placement, plan, scope, base, window)
-        validate_effect(document["effect"], execution, plan, scope, base, window)
-        validate_probes(document, roles, scope, window, hops)
-        validate_owners(document, roles, scope, window, hops)
+        _validate_workspace(workspace_receipts, base, FORMAT)
+    except Refusal as error:
+        return str(error)
+    except (ValueError, RecursionError):
+        return "JSON"
+    return "CONSISTENT_SYNTHETIC_WORKSPACE"
+
+
+def check_pilot_workspace(base_receipts, workspace_receipts, trusted_manifest, expected_manifest_sha256):
+    """Join pretrusted Add File workspace evidence to the exact pinned V3 pilot."""
+    try:
+        manifest = _pilot_manifest(trusted_manifest, expected_manifest_sha256)
+        base = _validated_receipts(base_receipts, manifest, expected_manifest_sha256)
+        _validate_workspace(workspace_receipts, base, PILOT_FORMAT,
+                            case_placement=base["approval"]["placement"])
     except Refusal as error:
         return str(error)
     except (ValueError, RecursionError):

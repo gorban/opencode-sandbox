@@ -23,7 +23,7 @@ jobs:
     name: Python coverage baseline
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -31,7 +31,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - run: python3 -IB tools/ci/core_coverage.py
+      # The K1-A consumer's own measurement container, with no token. It fails when a measured
+      # package is below 100%, or when the consumer could not measure this pull request.
+      - run: python3 -IB tools/ci/coverage_check.py
 
   # Keep this job in this file with these categories. Code scanning matches a pull request's
   # results to main's by workflow path, job and category.
