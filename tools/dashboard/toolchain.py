@@ -230,7 +230,7 @@ Request RunSpec SHELLCHECK_VERSION STEPS SUPPRESS SYSTEM_PATH S_IFDIR S_IFLNK S_
 Set SetComp Store Subscript TOMLDecodeError TOOL_TIMEOUT TarError TemporaryFile X_OK __name__ __notes__ abspath access add
 add_argument add_mutually_exclusive_group add_note add_parser add_subparsers app append arg asname attr avoids_symlink_attacks b64encode
 body build_opener cache check_interrupted chmod ci_pin_notice close command count ctx decode default_persistent detect_encoding digest
-dirname drained dump dumps encode endswith env environ escape execute exists exit expected_env extend extractfile fdopen fetch file_digest
+dirname drained dump dumps encode endswith env environ escape execute exists exit expected_env extend extractfile fchmod fdopen fetch file_digest
 fileno finish finish_session flock flush fsdecode fsencode fstat fsync fullmatch func get getcwd getmembers getpid getpwuid getuid git_command
 git_subject github_path glob group hexdigest hosted hostname id image_id into is_absolute is_dir is_file is_relative_to is_symlink isdir
 isfile islink isreg issparse items iter_child_nodes join keyring keys keyword kwd_attrs level lexists listdir ljust loads local_record

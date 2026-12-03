@@ -1,6 +1,7 @@
 """generate.py: pins, the verified fetch, the safe untar, the in-box argv, the output and tree checks, the manifest, the first run
 and the later runs, commit-check against a real git repository, and the register format gate.py reads. The box is a fake that
 writes a canned generated tree; the real-Podman probe is in test_generate_podman.py."""
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
@@ -23,6 +24,17 @@ from tools.dashboard import box, generate as gen  # noqa: E402
 from tools.dashboard.tests.box_support import quiet_fake_host
 
 CLEAR = 'ht' + 'tp://'      # a clear-text scheme, built from fragments for the negative fixture
+
+
+@contextmanager
+def restrictive_umask():
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
 GOOD_OUTPUT = '\n'.join([
     'OC-GEN node=26.13.1 lts=Lithium',
     '┌  Welcome to the Svelte CLI! (v1.7.1)',
@@ -282,10 +294,13 @@ class SafeUntar(Env):
     def test_good_members_are_extracted_with_normalised_modes(self):
         data = self.tgz(('package/', None), ('package/a.txt', b'a'), ('package/d/', None), ('package/d/b.txt', b'b'))
         dest = self.tmp / 'out'
-        gen.extract_to(gen.safe_members(data), str(dest))
+        with restrictive_umask():
+            gen.extract_to(gen.safe_members(data), str(dest))
         self.assertEqual((dest / 'a.txt').read_bytes(), b'a')
         self.assertEqual((dest / 'd' / 'b.txt').read_bytes(), b'b')
         self.assertEqual(stat.S_IMODE((dest / 'a.txt').stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((dest / 'd' / 'b.txt').stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o755)
         self.assertEqual(stat.S_IMODE((dest / 'd').stat().st_mode), 0o755)
 
     def test_every_member_that_is_not_a_plain_file_or_directory_under_package_is_refused(self):
@@ -338,12 +353,17 @@ class SafeUntar(Env):
 
     def test_the_generator_mount_layout(self):
         gen_dir = self.tmp / 'gen'
-        gen.prepare_generator(self.specs, str(gen_dir), '26.13.1')
+        with restrictive_umask():
+            gen.prepare_generator(self.specs, str(gen_dir), '26.13.1')
         self.assertTrue((gen_dir / 'node_modules/sv/dist/bin.mjs').is_file())
         self.assertTrue((gen_dir / 'node_modules/@sveltejs/sv-utils/package.json').is_file())
         self.assertEqual((gen_dir / 'launch.mjs').read_text(), gen.launcher_text('26.13.1'))
         self.assertEqual(os.readlink(gen_dir / 'bin' / 'node'), '/opt/node/bin/node')
         self.assertEqual(sorted(os.listdir(gen_dir / 'bin')), ['node'])         # PATH holds node and nothing else: no npm, npx, yarn
+        for directory in (gen_dir, gen_dir / 'bin', gen_dir / 'node_modules/sv'):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+        for file in (gen_dir / 'launch.mjs', gen_dir / 'node_modules/sv/dist/bin.mjs'):
+            self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o644)
         with self.assertRaisesRegex(gen.GenError, 'has no'):
             gen.prepare_generator([(self.specs[0][0], make_tgz([('package/package.json', b'{}')])), self.specs[1]],
                                   str(self.tmp / 'gen2'), '26.13.1')
@@ -509,7 +529,8 @@ class ManifestFormat(unittest.TestCase):
 class FirstRun(Env):
     def test_two_equal_runs_write_the_tree_and_the_records(self):
         box = FakeBox()
-        code, out = self.run_gen(box)
+        with restrictive_umask():
+            code, out = self.run_gen(box)
         self.assertEqual(code, 0, out)
         self.assertEqual(len(box.specs), 2)
         app = self.repo / 'apps' / 'dashboard'
@@ -522,6 +543,10 @@ class FirstRun(Env):
         self.assertEqual(sorted(p.name for p in app.iterdir() if p.is_file()),
                          sorted({r.split('/')[0] for r in gen.EXPECTED_PATHS if '/' not in r} | {'GENERATOR.manifest', 'GENERATOR.md'}))
         self.assertEqual(stat.S_IMODE((app / 'package.json').stat().st_mode), 0o644)
+        for directory in (app, app / 'src', app / 'src' / 'routes'):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+        for record in (app / 'GENERATOR.manifest', app / 'GENERATOR.md'):
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o644)
         self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith('oc-dashboard-gen-')], [])     # the scratch is removed
 
     def test_two_runs_that_differ_write_nothing(self):

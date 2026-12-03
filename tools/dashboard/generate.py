@@ -339,6 +339,7 @@ def extract_to(members, dest):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
         with os.fdopen(fd, 'wb') as fh:
             fh.write(body)
+            os.fchmod(fh.fileno(), 0o644)
     for root, dirs, files in os.walk(dest):
         os.chmod(root, 0o755)
 
@@ -346,13 +347,17 @@ def extract_to(members, dest):
 def prepare_generator(tarballs, gen_dir, node_version, env=None):
     """Lay out the generator mount: node_modules/sv, node_modules/@sveltejs/sv-utils, launch.mjs, bin/node (a link into the box)."""
     os.makedirs(gen_dir, mode=0o755, exist_ok=False)
+    os.chmod(gen_dir, 0o755)
     for spec, data in tarballs:
         extract_to(safe_members(data), os.path.join(gen_dir, *spec['dest']))
     launcher = os.path.join(gen_dir, 'launch.mjs')
     fd = os.open(launcher, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
     with os.fdopen(fd, 'wb') as fh:
         fh.write(launcher_text(node_version, env).encode())
-    os.mkdir(os.path.join(gen_dir, 'bin'), 0o755)
+        os.fchmod(fh.fileno(), 0o644)
+    bin_dir = os.path.join(gen_dir, 'bin')
+    os.mkdir(bin_dir, 0o755)
+    os.chmod(bin_dir, 0o755)
     os.symlink('/opt/node/bin/node', os.path.join(gen_dir, 'bin', 'node'))     # PATH holds node and nothing else
     for rel in ('node_modules/sv/dist/bin.mjs', 'node_modules/@sveltejs/sv-utils/package.json'):
         if not os.path.isfile(os.path.join(gen_dir, rel)):
@@ -705,13 +710,16 @@ def copy_generated(src_root, entries, dest):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, int(mode, 8))
         with os.fdopen(fd, 'wb') as fh:
             fh.write(data)
-        os.chmod(path, int(mode, 8))
+            os.fchmod(fh.fileno(), int(mode, 8))
+    for root, dirs, files in os.walk(dest):
+        os.chmod(root, 0o755)
 
 
 def write_new(path, data, mode=0o644):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
     with os.fdopen(fd, 'wb') as fh:
         fh.write(data)
+        os.fchmod(fh.fileno(), mode)
 
 
 def run_generator(repo, ctx, out):
