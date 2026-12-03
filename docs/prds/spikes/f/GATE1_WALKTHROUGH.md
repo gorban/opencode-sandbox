@@ -6,10 +6,10 @@ Parent: [prd_f](../../prd_f.md) · Index: [docs/prds/README.md](../../README.md)
 
 Implement [prd_f](../../prd_f.md) as a standalone host-side module under `tools/` without editing `oc-sandbox`, `tools/ci/mise.toml`, `tools/dashboard/`, or `.github/renovate.json`:
 
-- `tools/mise.toml` + `tools/mise.lock` — pinned, checksummed host tools under the 2026-12-02 **Option A** decision: `"conda:nss" = "3.118"` (`certutil`, `pk12util`) and `"conda:openssl" = "3.5.9"` (`openssl`), for `lockfile_platforms = ["linux-x64", "linux-arm64"]`, `min_version = "2026.10.21"`, `[tool_config] locked = true`, `[settings] lockfile = true`, and a generator-version comment (`# mise.lock generated with mise 2026.10.21 ...`). `mkcert` is dropped. No `lazy = true`.
+- `tools/mise.toml` + `tools/mise.lock` — pinned, checksummed host tools under the 2026-12-02 **Option A** decision: exact pins `"conda:nss" = "3.118"` (`certutil`, `pk12util`) and `"conda:openssl" = "3.5.9"` (`openssl`), for `lockfile_platforms = ["linux-x64", "linux-arm64"]`, `min_version = "2026.10.21"`, `[tool_config] locked = true`, `[settings] lockfile = true`, and a generator-version comment (`# mise.lock generated with mise 2026.10.21 ...`). `mkcert` is dropped. No `lazy = true`.
 - `tools/lockcmp.py` — content-based lockfile comparator (promoted from [`spikes/f/lockcmp.py`](lockcmp.py), hardened with bounded `O_NOFOLLOW` regular-file reads and strict CLI/shape validation).
-- `tools/host_tools.py` — trusted-path/ancestor validator, strict `mise.toml`/`mise.lock` schema and checksum validator, full `MISE_`/`LD_`/`OPENSSL_`/`NSS_` environment scrubbing, isolated directory execution, persistent `install.lock`, verified `config ls --json` + `mise which` + once-per-command `mise install --locked`, and allowlisted `exec_tool` (`certutil`, `openssl`).
-- `tools/nss_trust.py` — direct pinned-`certutil` NSS trust install/uninstall with allowlisted existing-DB discovery (no blind `~/.var/app/*`, no `/etc/pki`, no `sudo`), persistent exclusive `trust-record.lock`, atomic JSON ownership record (`trust-record.json`, `version: 1`), strict `nick_fps` / `has_ca_trust_flag`, collision refusal, pre-existing unowned cert non-claiming, swapped-cert `LEFT UNTOUCHED`, deduplicated re-install after manual deletion, and per-target error isolation.
+- `tools/host_tools.py` — trusted-path/ancestor validator, exact-pin `mise.toml`/`mise.lock` schema and checksum validator, full `MISE_`/`LD_`/`OPENSSL_`/`NSS_` environment scrubbing, fixed private `0o700` `TMPDIR`/`MISE_TMP_DIR`, validated forwarded `HOME`/`XDG_*_HOME` host paths, persistent `install.lock`, verified `config ls --json` + `mise which` + once-per-command `mise install --locked`, and allowlisted `exec_tool` (`certutil`, `openssl`).
+- `tools/nss_trust.py` — direct pinned-`certutil` NSS trust install/uninstall with allowlist enforcement at discovery AND mutation/removal time (no blind `~/.var/app/*`, no `/etc/pki`, no `sudo`), open-`dir_fd` (`/proc/<pid>/fd/<dir_fd>`) directory-identity binding across `certutil` calls with before/after `(st_dev, st_ino)` checks, persistent exclusive `trust-record.lock`, write-ahead durable `"pending"` -> `"installed"` JSON ownership record (`trust-record.json`, `version: 1`) with verified rollback and defined recovery outcomes, strict `nick_fps` / `has_ca_trust_flag`, collision refusal, pre-existing unowned cert non-claiming, swapped-cert `left_untouched`, deduplicated re-install after manual deletion, and per-target error isolation.
 - `tests/test_lockcmp.py`, `tests/test_host_tools.py`, `tests/test_nss_trust.py` — offline unit suites reaching **100.0% statement and branch coverage** across all three Python modules under `tools/` (SonarCloud Cognitive Complexity `<= 15`, `<= 13` non-self parameters).
 - `tests/host-tools-mise.sh` — scratch-`HOME` + scratch-`XDG_*_HOME` live `mise`/`openssl`/`certutil` integration test reusing `scratch_base_ok` and `remove_run_dir` (without mutating `.git/info/exclude`), registered in `tools/ci/run.py` `SHELL_FILES` and `tests/test_ci.py`, asserting unchanged before/after SHA-256 fingerprints across all real `mise` and host NSS locations.
 - `README.md` (`mise` prerequisite + `mise lock` regeneration procedure) and `docs/prds/prd_f.md` (checkbox updates).
@@ -18,14 +18,29 @@ Implement [prd_f](../../prd_f.md) as a standalone host-side module under `tools/
 
 ## Open Implementation Choices & Security Rationale
 
-1. **Tool pins (Option A):** `tools/mise.toml` pins only `conda:nss` (`3.118`) and `conda:openssl` (`3.5.9`), dropping `aqua:FiloSottile/mkcert` (removes an unsigned third-party binary and removes GitHub API rate-limit dependency during `mise lock`). `tools/mise.toml` and `tools/mise.lock` remain manual-only outside `.github/renovate.json` (`includePaths` stays unchanged per `tests/test_ci.py:1561`).
-2. **Full `MISE_*` + loader/TLS environment isolation:** Strip every inherited variable starting with `MISE_`, `LD_`, `OPENSSL_`, or `NSS_`. Pin all nine `MISE_*_DIR` directories plus a private `0o700` `MISE_TMP_DIR` (`$STATE/mise/tmp`, also used as default `TMPDIR`) and an empty `0o600` regular file `empty.toml` (`max_bytes=0`) for `MISE_GLOBAL_CONFIG_FILE` and `MISE_SYSTEM_CONFIG_FILE`. Set `MISE_CEILING_PATHS = str(tools_dir.parent)` (because `MISE_CEILING_PATHS` is an exclusive boundary in `mise 2026.10.21`: setting `str(tools_dir)` hides `tools/mise.toml`, whereas `str(tools_dir.parent)` loads only `tools/mise.toml` + `empty.toml`), `MISE_OVERRIDE_CONFIG_FILENAMES="mise.toml"`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=".oc-disabled-tool-versions"`, `MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=""`, `MISE_NO_ENV="1"`, `MISE_NO_HOOKS="1"`, `MISE_AUTO_INSTALL="0"`, `MISE_PARANOID="1"`, `MISE_LOCKED="1"`. Pass `--cd str(tools_dir)` AND `cwd=str(tools_dir)` on every `mise` invocation (`trust`, `config ls --json`, `install --locked`, `which`, `exec`) with `stdin=DEVNULL` and explicit timeouts.
-3. **Unambiguous JSON ownership record (`$STATE/ca/trust-record.json`):** Per [prd_f](../../prd_f.md), store `{"version": 1, "entries": [{"db": "<abs>", "nickname": "<nick>", "fingerprint": "<64-lower-hex>"}]}` (`0o600`, bounded `O_NOFOLLOW` regular-file read `<= 1 MiB`, duplicate-key rejection via `object_pairs_hook`, rejecting NUL/control bytes, rejecting non-absolute or `/etc/pki`-rooted or sandbox-rooted `db` paths, rejecting duplicate `(db, nickname)` entries). Corrupt records fail closed and are preserved byte-for-byte for manual recovery.
-4. **Per-DB atomic ownership commit & deduplication during `install_ca`:** After each verified `certutil -A`, build `next_records` (deduplicating if `(db, nickname)` already exists with the same fingerprint after a manual cert deletion, or refusing `RECORD_CONFLICT` before `-A` if an existing record has a different fingerprint), atomically persist `next_records` (`mkstemp` `0o600` -> write -> `flush` + `fsync` -> `os.replace` -> `fsync` parent dir), and update in-memory `records` only after persistence succeeds. Host-state write errors propagate outside the per-target error handler so an unpersisted record never leaks into subsequent loop iterations.
-5. **Pre-existing identical cert policy:** If a target DB already has a single cert under `nickname` with matching SHA-256 DER fingerprint:
-   - If trust flags equal `C,,`, leave the DB unchanged and preserve existing ownership records without claiming an unowned pre-existing cert.
-   - If trust flags do not equal `C,,`, refuse with `trust_mismatch` without modifying or claiming it.
-6. **Swapped foreign cert & uninstall resilience:** If a recorded DB's cert under `nickname` now has a different fingerprint (or multiple certs), refuse to delete (`left_untouched`) and drop the stale ownership claim from `trust-record.json`. On `certutil -D` failure, timeout, query error, or unsafe/inaccessible DB (`EACCES`, `ELOOP`, `ENOTDIR`), retain the entry in `kept` and always persist `kept` after the loop. Only genuine `ENOENT` on a non-symlink leaf under validated ancestors maps to `already_gone`.
+1. **Exact tool pins (Option A):** `tools/host_tools.py` defines `PINNED_TOOLS = {"conda:nss": "3.118", "conda:openssl": "3.5.9"}` and requires exact `manifest["tools"] == PINNED_TOOLS` plus exact matching `version` and `backend` in `tools/mise.lock` (not merely non-empty strings). Dropping `aqua:FiloSottile/mkcert` removes an unsigned third-party binary and removes GitHub API rate-limit dependency during `mise lock`. `tools/mise.toml` and `tools/mise.lock` remain manual-only outside `.github/renovate.json` (`includePaths` stays unchanged per `tests/test_ci.py:1561`).
+2. **Fixed private `TMPDIR` & validated forwarded `HOME`/`XDG_*_HOME` paths:** Strip every inherited variable starting with `MISE_`, `LD_`, `OPENSSL_`, or `NSS_`. Pin all nine `MISE_*_DIR` directories plus a private `0o700` `$STATE/mise/tmp` directory as BOTH `MISE_TMP_DIR` and `TMPDIR` unconditionally — **`TMPDIR` is NOT in `ALLOWED_EXTRA_ENV` and cannot be overridden**. Allowlist `extra_env` strictly to `{"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}`. Validate every forwarded path in `extra_env` AND every non-empty inherited `HOME`/`XDG_*_HOME` value kept from `base_env` via `validate_forwarded_host_dir(...)` (absolute, no NUL/control bytes, no `..`, `trusted_walk(..., follow_final=False)` outside all sandbox roots and `/etc/pki`, `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `S_ISDIR`, `uid == geteuid()`; omit unset/empty ambient `XDG_*_HOME`). Fold any forwarded `extra_env["HOME"] / "opencode-sandbox"` (lexical + resolved) into `sandbox_roots()` before validating any paths. Pin `empty.toml` (`0o600`, `max_bytes=0`) for `MISE_GLOBAL_CONFIG_FILE` and `MISE_SYSTEM_CONFIG_FILE`, `MISE_CEILING_PATHS = str(tools_dir.parent)`, `MISE_OVERRIDE_CONFIG_FILENAMES="mise.toml"`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES=".oc-disabled-tool-versions"`, `MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=""`, `MISE_NO_ENV="1"`, `MISE_NO_HOOKS="1"`, `MISE_AUTO_INSTALL="0"`, `MISE_PARANOID="1"`, `MISE_LOCKED="1"`. Pass `--cd str(tools_dir)` AND `cwd=str(tools_dir)` on every `mise` invocation (`trust`, `config ls --json`, `install --locked`, `which`, `exec`) with `stdin=DEVNULL` and explicit timeouts.
+3. **Allowlist enforcement at mutation/removal & open-FD directory-identity binding:** Define one canonical `is_allowlisted_nss_db(physical_db, home_real, xdg_data_real)` predicate matching ONLY:
+   - `home_real / ".pki/nssdb"`,
+   - `(xdg_data_real or home_real / ".local/share") / "pki/nssdb"`,
+   - `home_real / ".var/app" / app_id / "data/pki/nssdb"` for `app_id in ALLOWED_FLATPAK_CHROMIUM_IDS`,
+   - an immediate single-segment child directory under `home_real / ".var/app/org.mozilla.firefox/config/mozilla/firefox"`, `home_real / ".var/app/org.mozilla.firefox/.mozilla/firefox"`, `home_real / ".mozilla/firefox"`, or `home_real / ".config/mozilla/firefox"`.
+   Enforce `is_allowlisted_nss_db(...)` in `discover_nss_dbs`, at mutation time in `install_ca` (even when callers pass explicit `targets`), AND at removal time in `uninstall_all` (refusing and retaining non-allowlisted entries). Bind the validated directory identity to every `certutil` invocation by holding `dir_fd = os.open(physical.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)` open across the entire per-target lifecycle and passing `-d f"sql:/proc/{os.getpid()}/fd/{dir_fd}"` (and similarly pinning `ca_fd` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and passing `-i f"/proc/{os.getpid()}/fd/{ca_fd}"` for `certutil -A`). Verify `fstat(dir_fd)` `(st_dev, st_ino)`, `dir_fd`-anchored `cert9.db`/`key4.db`/`pkcs11.txt` (`O_NOFOLLOW` `S_ISREG` + `uid == geteuid()`), and live allowlisted path identity before AND after mutation; treat any identity drift as a hard failure.
+4. **Write-ahead durable `"pending"` ownership, verified rollback, and defined recovery (`$STATE/ca/trust-record.json`):** Store `{"version": 1, "entries": [{"db": "<abs>", "nickname": "<nick>", "fingerprint": "<64-lower-hex>", "state": "pending" | "installed"}]}` (`0o600`, bounded `O_NOFOLLOW` regular-file read `<= 1 MiB`, duplicate-key rejection via `object_pairs_hook`, strict schema/field validation, rejecting duplicate `(db, nickname)` entries). Corrupt records fail closed and are preserved byte-for-byte for manual recovery.
+   - **Write-ahead before `-A`:** Before calling `certutil -A` on a clean target, atomically persist an entry with `"state": "pending"` (`mkstemp` `0o600` -> write -> `flush` + `fsync` -> `os.replace` -> `fsync` parent dir). If persisting `"pending"` fails, abort immediately with zero NSS mutation.
+   - **Verified rollback on mutation/verification failure:** If `certutil -A`, post-add verification (`nick_fps == [want_fp]`, `has_ca_trust_flag == True`, DB identity unchanged), or `"pending"` -> `"installed"` promotion fails, attempt verified rollback on the same pinned `dir_fd` (if `nick_fps` returns `[want_fp]`, run `certutil -D` and re-verify `nick_fps == []`).
+     - If rollback is verified clean (`nick_fps == []`): atomically remove `"pending"` from `trust-record.json` -> defined outcome `failed_rolled_back` (if removing `"pending"` fails, keep `"pending"` on disk and propagate `HostStateError`).
+     - If rollback fails or cannot be verified, OR `"pending"` -> `"installed"` promotion failed: **keep the durable `"pending"` entry** on disk -> defined outcome `failed_pending_recovery` (for host-state promotion failure, propagate `HostStateError` after the rollback attempt so later targets do not mutate against a broken state dir).
+   - **Recovery on re-run:** If `install_ca` sees an existing `"pending"` entry with matching `want_fp`:
+     - `nick_fps == [want_fp]` and `has_ca_trust_flag == True` -> atomically promote `"pending"` -> `"installed"` -> outcome `recovered_installed`.
+     - `nick_fps == []` -> proceed through `certutil -A` -> verify -> promote `"pending"` -> `"installed"` -> outcome `installed`.
+     - `nick_fps == [want_fp]` with wrong trust flags -> run verified rollback (`-D` + verify absent); if cleaned, remove `"pending"` -> `failed_rolled_back`, else keep `"pending"` -> `failed_pending_recovery`.
+   - **Uninstall covers both `"installed"` and `"pending"`:** `uninstall_all` processes both states identically (fingerprint-pinned before `-D`), eliminating any crash or failure window that could leave an unrecorded trusted CA behind.
+5. **Pre-existing identical cert policy:** If a target DB has NO ownership record for `(db, nick)` and already contains a single cert under `nick` with matching SHA-256 DER fingerprint:
+   - If trust flags equal `C,,`, leave the DB unchanged and do NOT add an ownership entry (never claim an unowned pre-existing cert) -> outcome `already_present`.
+   - If trust flags do not equal `C,,`, refuse without modifying or claiming -> outcome `trust_mismatch`.
+   If an `"installed"` ownership record already exists for `(db, nick)` with matching `want_fp` and the cert was manually deleted from the DB (`nick_fps == []`), transition the existing record to `"pending"`, re-install, verify, and promote back to `"installed"` (keeping a single deduplicated entry).
+6. **Swapped foreign cert & uninstall resilience:** If a recorded DB's cert under `nick` now has a different fingerprint (or multiple certs), refuse to delete (`left_untouched`) and drop the stale ownership claim from `trust-record.json`. On `certutil -D` failure, timeout, query error, or non-allowlisted/unsafe/inaccessible DB (`EACCES`, `ELOOP`, `ENOTDIR`), retain the entry in `kept` and always persist `kept` after the loop. Only genuine `ENOENT` on a non-symlink allowlisted leaf under validated ancestors maps to `already_gone`.
 7. **Deadlock-free K1-A two-PR landing sequence:** On `main`, `oc-sandbox sonar analysis` runs `main`'s `tools/ci/core_coverage.py`, which measures every `.py` file under `tools/` using `main`'s `PACKAGES['tools']`.
    - **PR-F0 (Preparatory Registration PR — zero new `tools/*.py` files):** Adds minimal passing placeholder suites `tests/test_lockcmp.py`, `tests/test_host_tools.py`, and `tests/test_nss_trust.py` (each containing a passing `unittest.TestCase` method, clean under normal and `-I -B` Python) and registers them in `tools/ci/core_coverage.py` (`PACKAGES['tools']`), `tools/ci/run.py` (`SUITES` + `PYTHON_FILES`), and `tests/test_ci.py` (incorporating any merged `main` inventory updates cleanly). Merges to `main` and confirms post-merge `main` SonarCloud `OK`.
    - **PR-F1 (PRD F Implementation PR — based on post-PR-F0 `main`):** Lands `tools/mise.toml`, `tools/mise.lock`, `tools/lockcmp.py`, `tools/host_tools.py`, `tools/nss_trust.py` (`PYTHON_FILES`), `tests/host-tools-mise.sh` (`SHELL_FILES` + `tests/test_ci.py`), full 100.0% statement+branch test suites in `tests/test_{lockcmp,host_tools,nss_trust}.py`, `README.md`, and `docs/prds/prd_f.md`. Because `main`'s `PACKAGES['tools']` already runs all three suites, SonarCloud measures all three new `tools/*.py` files on PR-F1 with zero `FILES_MISMATCH` deadlock and no `.sonarcloud.properties` / `sonar-project.properties` changes.
@@ -113,12 +128,22 @@ main(argv):
 ### B. `tools/host_tools.py`
 
 ```text
-sandbox_roots(sandbox_home, base_env):
+PINNED_TOOLS = {
+  "conda:nss": "3.118",
+  "conda:openssl": "3.5.9",
+}
+PINNED_PLATFORMS = ["linux-x64", "linux-arm64"]
+SCRUB_ENV_PREFIXES = ("MISE_", "LD_", "OPENSSL_", "NSS_")
+FORWARDED_HOST_DIR_KEYS = ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+ALLOWED_EXTRA_ENV = frozenset(FORWARDED_HOST_DIR_KEYS)  # TMPDIR is NEVER overridable
+
+sandbox_roots(sandbox_home, base_env, extra_env=None):
   candidates = [Path(sandbox_home)]
   pw_home = pwd.getpwuid(os.geteuid()).pw_dir
   if pw_home.startswith("/"): candidates.append(Path(pw_home) / "opencode-sandbox")
-  env_home = base_env.get("HOME", "")
-  if env_home.startswith("/"): candidates.append(Path(env_home) / "opencode-sandbox")
+  for mapping in (base_env, extra_env or {}):
+    env_home = mapping.get("HOME", "")
+    if env_home.startswith("/"): candidates.append(Path(env_home) / "opencode-sandbox")
   roots = []
   for c in candidates:
     require no NUL/control bytes
@@ -154,6 +179,20 @@ trusted_walk(path, forbidden_roots, *, follow_final=False, allow_missing_tail=Fa
   #     allow /tmp iff uid in (0, 65534) and (mode & S_ISVTX) != 0
   #     else require uid in (0, geteuid()) and (private_owner_ancestor or (mode & 0o022) == 0)
   return WalkResult(existing_dir=existing_parent, leaf=leaf_or_resolved, missing_tail=missing_tail)
+
+validate_forwarded_host_dir(raw_path, sb_roots):
+  require isinstance(raw_path, str) and raw_path.startswith("/") and no NUL/control bytes
+  forbidden = (*sb_roots, Path("/etc/pki"))
+  walk = trusted_walk(Path(raw_path), forbidden, follow_final=False, allow_missing_tail=False, check_ancestor_modes=False)
+  parent_fd = os.open(walk.leaf.parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+  try:
+    fd = os.open(walk.leaf.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    try:
+      st = os.fstat(fd)
+      require S_ISDIR(st.st_mode) and st.st_uid == geteuid()
+    finally: os.close(fd)
+  finally: os.close(parent_fd)
+  return walk.leaf
 
 validate_private_dir(path, sb_roots, *, create=False):
   walk = trusted_walk(path, sb_roots, follow_final=False, allow_missing_tail=create, check_ancestor_modes=True)
@@ -205,12 +244,22 @@ validate_tools_dir(tools_dir, sb_roots):
       read via dir_fd O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, fstat BEFORE fdopen(closefd=False):
         require S_ISREG, uid in (0, geteuid()), (mode & 0o022) == 0, st_size <= 1 MiB
   finally: os.close(dir_fd)
-  validate exact mise.toml schema (keys == {min_version, tool_config, settings, tools},
-    min_version matches ^\d+\.\d+\.\d+$, tool_config == {locked: True},
-    settings == {lockfile: True, lockfile_platforms: [linux-x64, linux-arm64]},
-    tools keys == {conda:nss, conda:openssl} with non-empty pinned strings, no lazy)
-  validate mise.lock schema (int lockfile_version >= 3, exact tools keys, linux-x64 & linux-arm64
-    https:// URLs & ^sha256:[0-9a-f]{64}$ checksums, every conda_deps entry checksummed under conda-packages)
+  validate exact mise.toml schema:
+    set(manifest) == {"min_version", "tool_config", "settings", "tools"}
+    re.fullmatch(r"\d+\.\d+\.\d+", manifest["min_version"])
+    manifest["tool_config"] == {"locked": True} and manifest["tool_config"]["locked"] is True
+    manifest["settings"] == {"lockfile": True, "lockfile_platforms": PINNED_PLATFORMS}
+      and manifest["settings"]["lockfile"] is True
+    manifest["tools"] == PINNED_TOOLS and all(type(v) is str for v in manifest["tools"].values())
+  validate exact mise.lock schema:
+    type(lock.get("lockfile_version")) is int and lock["lockfile_version"] >= 3
+    set(lock.get("tools", {})) == set(PINNED_TOOLS)
+    for tool_name, expected_ver in PINNED_TOOLS.items():
+      entries = lock["tools"][tool_name] (list of length 1)
+      require entry["version"] == expected_ver and entry["backend"] == tool_name
+      for plat in PINNED_PLATFORMS:
+        verify platforms.<plat> has https:// url and ^sha256:[0-9a-f]{64}$ checksum
+        verify every conda_deps item exists in lock["conda-packages"][plat] with https:// url & ^sha256:[0-9a-f]{64}$
   return physical
 
 validate_mise_bin(base_env, sb_roots):
@@ -226,20 +275,25 @@ validate_mise_bin(base_env, sb_roots):
   require os.access(walk.leaf, os.X_OK)
   return walk.leaf
 
-SCRUB_ENV_PREFIXES = ("MISE_", "LD_", "OPENSSL_", "NSS_")
-ALLOWED_EXTRA_ENV = frozenset({"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
-                               "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"})
-
 build_mise_env(mise_root, tools_dir, base_env, sb_roots, extra_env=None):
-  env = {k: v for k, v in base_env.items() if not k.startswith(SCRUB_ENV_PREFIXES)}
-  # validate/create 9 subdirs + tmp dir under mise_root (0o700, O_NOFOLLOW) + empty.toml (0o600, max_bytes=0)
-  tmp_dir = validate_private_dir(mise_root / "tmp", sb_roots, create=True)
-  validate_private_regular(mise_root / "empty.toml", create_empty=True, max_bytes=0)
-  env["TMPDIR"] = str(tmp_dir)
   if extra_env:
     unknown = set(extra_env) - ALLOWED_EXTRA_ENV
     if unknown: raise ValueError(f"disallowed extra_env keys: {sorted(unknown)}")
-    env.update(extra_env)
+  effective_sb = sandbox_roots(sb_roots[0], base_env, extra_env)
+  env = {k: v for k, v in base_env.items() if not k.startswith(SCRUB_ENV_PREFIXES) and k != "TMPDIR"}
+  # Validate all forwarded HOME and XDG_*_HOME values (from extra_env or inherited base_env):
+  for key in FORWARDED_HOST_DIR_KEYS:
+    if extra_env and key in extra_env:
+      env[key] = str(validate_forwarded_host_dir(extra_env[key], effective_sb))
+    elif key in env:
+      if env[key] == "":
+        del env[key]
+      else:
+        env[key] = str(validate_forwarded_host_dir(env[key], effective_sb))
+  # Always pin private 0o700 tmp_dir for BOTH TMPDIR and MISE_TMP_DIR (never overridable):
+  tmp_dir = validate_private_dir(mise_root / "tmp", effective_sb, create=True)
+  validate_private_regular(mise_root / "empty.toml", create_empty=True, max_bytes=0)
+  env["TMPDIR"] = str(tmp_dir)
   set all 9 MISE_*_DIR vars, MISE_TMP_DIR=str(tmp_dir),
       MISE_GLOBAL_CONFIG_FILE=str(mise_root / "empty.toml"),
       MISE_SYSTEM_CONFIG_FILE=str(mise_root / "empty.toml"),
@@ -296,128 +350,209 @@ ALLOWED_FLATPAK_CHROMIUM_IDS = (
 )
 CERT_NOT_FOUND_RE = re.compile(r"could not find cert|sec_error_unknown_cert", re.IGNORECASE)
 TRUST_ROW_RE = re.compile(r"^(.*\S)\s{2,}(\S+)$")
+VALID_RECORD_STATES = frozenset({"pending", "installed"})
 
-validate_ca_pem(ca_pem, sb_roots):
+is_allowlisted_nss_db(physical_db, home_real, xdg_data_real):
+  exact_targets = {
+    home_real / ".pki/nssdb",
+    (xdg_data_real or (home_real / ".local/share")) / "pki/nssdb",
+    *(home_real / ".var/app" / app_id / "data/pki/nssdb" for app_id in ALLOWED_FLATPAK_CHROMIUM_IDS),
+  }
+  if physical_db in exact_targets:
+    return True
+  firefox_roots = (
+    home_real / ".var/app/org.mozilla.firefox/config/mozilla/firefox",
+    home_real / ".var/app/org.mozilla.firefox/.mozilla/firefox",
+    home_real / ".mozilla/firefox",
+    home_real / ".config/mozilla/firefox",
+  )
+  return physical_db.parent in firefox_roots and bool(physical_db.name) and physical_db.name not in (".", "..")
+
+@contextmanager
+open_pinned_ca_pem(ca_pem, sb_roots):
   walk = trusted_walk(ca_pem, sb_roots, follow_final=False, allow_missing_tail=False, check_ancestor_modes=True)
-  data = read_bounded_regular(walk.leaf, limit=1 MiB)  # O_NOFOLLOW, fstat S_ISREG before fdopen(closefd=False)
-  extract_strict_pem_blocks(data.decode("utf-8"), require_single=True)  # exact count == 1, no trailing garbage
-  return walk.leaf
+  fd = os.open(walk.leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+  try:
+    st = os.fstat(fd)
+    require S_ISREG(st.st_mode) and st.st_size <= 1 MiB
+    with os.fdopen(fd, "rb", closefd=False) as f:
+      data = f.read(1 MiB + 1)
+    require len(data) <= 1 MiB
+    extract_strict_pem_blocks(data.decode("utf-8"), require_single=True)
+    yield PinnedPem(path=walk.leaf, proc_path=f"/proc/{os.getpid()}/fd/{fd}", data=data)
+  finally:
+    os.close(fd)
 
-validate_nss_db(db_path, sb_roots, *, allow_absent=False):
-  require db_path is absolute and no NUL/control bytes
+@contextmanager
+open_pinned_nss_db(raw_db, sb_roots, home_real, xdg_data_real, *, allow_absent=False):
+  require raw_db is absolute and no NUL/control bytes
   forbidden = (*sb_roots, Path("/etc/pki"))
   try:
-    walk = trusted_walk(db_path, forbidden, follow_final=False, allow_missing_tail=allow_absent, check_ancestor_modes=False)
+    walk = trusted_walk(raw_db, forbidden, follow_final=False, allow_missing_tail=allow_absent, check_ancestor_modes=False)
   except FileNotFoundError:
-    if allow_absent: return DbCheck(status="absent", path=db_path)
+    if allow_absent:
+      # Still enforce allowlist on normalized candidate path before treating as absent
+      if not is_allowlisted_nss_db(raw_db, home_real, xdg_data_real):
+        raise UnsafeDbError(f"non-allowlisted NSS DB target: {raw_db}")
+      yield PinnedDb(status="absent", path=raw_db)
+      return
     raise
   if walk.missing_tail:
-    return DbCheck(status="absent", path=db_path)
+    candidate = walk.existing_dir.joinpath(*walk.missing_tail)
+    if not is_allowlisted_nss_db(candidate, home_real, xdg_data_real):
+      raise UnsafeDbError(f"non-allowlisted NSS DB target: {candidate}")
+    yield PinnedDb(status="absent", path=candidate)
+    return
   physical = walk.leaf
+  if not is_allowlisted_nss_db(physical, home_real, xdg_data_real):
+    raise UnsafeDbError(f"non-allowlisted NSS DB target: {physical}")
   parent_fd = os.open(physical.parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
   try:
     try:
       dir_fd = os.open(physical.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
     except FileNotFoundError:
-      if allow_absent: return DbCheck(status="absent", path=physical)
+      if allow_absent: yield PinnedDb(status="absent", path=physical); return
       raise
   finally:
     os.close(parent_fd)
   try:
     st = os.fstat(dir_fd)
     require S_ISDIR(st.st_mode) and st.st_uid == geteuid()
-    try:
-      cert_fd = os.open("cert9.db", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
-    except FileNotFoundError:
-      if allow_absent: return DbCheck(status="absent", path=physical)
-      raise
-    try:
-      cst = os.fstat(cert_fd)
-      require S_ISREG(cst.st_mode) and cst.st_uid == geteuid()
-    finally: os.close(cert_fd)
-    for companion in ("key4.db", "pkcs11.txt"):
-      try: mst = os.lstat(companion, dir_fd=dir_fd)
-      except FileNotFoundError: continue
-      require S_ISREG(mst.st_mode) and mst.st_uid == geteuid()
+    dev_ino = (st.st_dev, st.st_ino)
+    verify_db_files_in_dir_fd(dir_fd, allow_absent=allow_absent)  # cert9.db O_NOFOLLOW S_ISREG+uid; key4.db/pkcs11.txt lstat S_ISREG+uid
+    if cert9_absent:
+      yield PinnedDb(status="absent", path=physical); return
     writable = os.access(physical, os.W_OK) and os.access(physical / "cert9.db", os.W_OK)
-    return DbCheck(status="present", path=physical, dev_ino=(st.st_dev, st.st_ino), writable=writable)
+    yield PinnedDb(status="present", path=physical, dir_fd=dir_fd,
+                   sql_spec=f"sql:/proc/{os.getpid()}/fd/{dir_fd}", dev_ino=dev_ino, writable=writable)
   finally:
     os.close(dir_fd)
 
-install_ca(runner, ca_pem, ca_state_dir, targets, sandbox_home, *, extra_env=None):
-  sb_roots = sandbox_roots(sandbox_home, runner.base_env)
-  ca_pem_real = validate_ca_pem(ca_pem, sb_roots)
+verify_pinned_db_unchanged(pinned, raw_db, sb_roots, home_real, xdg_data_real):
+  st = os.fstat(pinned.dir_fd)
+  require (st.st_dev, st.st_ino) == pinned.dev_ino
+  verify_db_files_in_dir_fd(pinned.dir_fd, allow_absent=False)
+  # Re-check live allowlisted path still points to the same (st_dev, st_ino)
+  with open_pinned_nss_db(raw_db, sb_roots, home_real, xdg_data_real, allow_absent=False) as live:
+    require live.dev_ino == pinned.dev_ino
+
+verified_rollback(runner, pinned, nick, want_fp, *, extra_env=None):
+  try:
+    cur = nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env)
+    if cur == []:
+      return True
+    if cur != [want_fp]:
+      return False  # foreign cert or unexpected state; never delete
+    res = exec_tool(runner, "certutil", ["-D", "-d", pinned.sql_spec, "-n", nick], extra_env=extra_env)
+    return res.returncode == 0 and nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env) == []
+  except (NssQueryError, subprocess.TimeoutExpired, OSError):
+    return False
+
+install_ca(runner, ca_pem, ca_state_dir, targets, sandbox_home, *, home, xdg_data_home=None, extra_env=None):
+  sb_roots = sandbox_roots(sandbox_home, runner.base_env, extra_env)
+  home_real = validate_forwarded_host_dir(str(home), sb_roots)
+  xdg_data_real = validate_forwarded_host_dir(str(xdg_data_home), sb_roots) if xdg_data_home else None
   ca_dir = validate_private_dir(ca_state_dir, sb_roots, create=True)
-  with persistent_flock(ca_dir / "trust-record.lock"):
+  with open_pinned_ca_pem(ca_pem, sb_roots) as pinned_ca, persistent_flock(ca_dir / "trust-record.lock"):
     records = load_and_validate_records(ca_dir / "trust-record.json", sb_roots)
-    want_fp = fp_of_pem_file(runner, ca_pem_real, extra_env=extra_env)
+    want_fp = fp_of_pem_bytes(runner, pinned_ca.data, extra_env=extra_env)
     nick = f"oc-sandbox-CA-{want_fp[:12]}"
     for raw_db in targets:
       try:
-        check = validate_nss_db(raw_db, sb_roots, allow_absent=True)
-        if check.status == "absent": report skipped_missing; continue
-        if not check.writable: report skipped_unwritable; continue
-        existing_rec = find_record(records, str(check.path), nick)
-        if existing_rec and existing_rec["fingerprint"] != want_fp:
-          report record_conflict; continue
-        fps = nick_fps(runner, check.path, nick, extra_env=extra_env)
-        if fps:
-          if fps == [want_fp]:
-            if has_ca_trust_flag(runner, check.path, nick, extra_env=extra_env):
-              report already_present  # preserve existing records; never claim unowned pre-existing cert
+        with open_pinned_nss_db(raw_db, sb_roots, home_real, xdg_data_real, allow_absent=True) as pinned:
+          if pinned.status == "absent": report skipped_missing; continue
+          if not pinned.writable: report skipped_unwritable; continue
+          existing = find_record(records, str(pinned.path), nick)
+          if existing and existing["fingerprint"] != want_fp:
+            report record_conflict; continue
+          fps = nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env)
+          if fps:
+            if fps == [want_fp]:
+              if has_ca_trust_flag(runner, pinned.sql_spec, nick, extra_env=extra_env):
+                if existing and existing["state"] == "pending":
+                  records = commit_record_state(ca_dir, records, str(pinned.path), nick, want_fp, "installed")
+                  report recovered_installed
+                else:
+                  report already_present  # preserve records; never claim unowned pre-existing cert
+              else:
+                if existing and existing["state"] == "pending":
+                  if verified_rollback(runner, pinned, nick, want_fp, extra_env=extra_env):
+                    records = remove_record(ca_dir, records, str(pinned.path), nick)
+                    report failed_rolled_back
+                  else:
+                    report failed_pending_recovery
+                else:
+                  report trust_mismatch
             else:
-              report trust_mismatch
-          else:
-            report collision
-          continue
-        res = exec_tool(runner, "certutil", ["-A", "-d", f"sql:{check.path}", "-t", "C,,", "-n", nick, "-i", str(ca_pem_real)], extra_env=extra_env)
-        if res.returncode != 0 or nick_fps(runner, check.path, nick, extra_env=extra_env) != [want_fp] or not has_ca_trust_flag(runner, check.path, nick, extra_env=extra_env):
-          report failed_install; continue
+              report collision
+            continue
+          # Step 1: write-ahead durable "pending" record BEFORE certutil -A (raises HostStateError on write failure)
+          records = commit_record_state(ca_dir, records, str(pinned.path), nick, want_fp, "pending")
+          # Step 2 + 3: mutate and verify on pinned dir_fd + pinned ca_fd
+          mutated_ok = False
+          try:
+            res = exec_tool(runner, "certutil", ["-A", "-d", pinned.sql_spec, "-t", "C,,", "-n", nick, "-i", pinned_ca.proc_path], extra_env=extra_env)
+            if (res.returncode == 0
+                and nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env) == [want_fp]
+                and has_ca_trust_flag(runner, pinned.sql_spec, nick, extra_env=extra_env)):
+              verify_pinned_db_unchanged(pinned, raw_db, sb_roots, home_real, xdg_data_real)
+              mutated_ok = True
+          except (UnsafePathError, UnsafeDbError, NssQueryError, subprocess.TimeoutExpired, OSError):
+            mutated_ok = False
+          if not mutated_ok:
+            if verified_rollback(runner, pinned, nick, want_fp, extra_env=extra_env):
+              records = remove_record(ca_dir, records, str(pinned.path), nick)  # raises HostStateError on write failure
+              report failed_rolled_back
+            else:
+              report failed_pending_recovery
+            continue
+          # Step 4: promote "pending" -> "installed" (on HostStateError, rollback while durable "pending" remains on disk!)
+          try:
+            records = commit_record_state(ca_dir, records, str(pinned.path), nick, want_fp, "installed")
+          except HostStateError:
+            verified_rollback(runner, pinned, nick, want_fp, extra_env=extra_env)
+            raise  # durable "pending" remains on disk for recovery / uninstall_all
+          report installed
       except (UnsafePathError, UnsafeDbError, NssQueryError, subprocess.TimeoutExpired, OSError):
-        report failed_target
-        continue
-      next_records = records if existing_rec else [*records, {"db": str(check.path), "nickname": nick, "fingerprint": want_fp}]
-      atomic_write_records(ca_dir / "trust-record.json", next_records)  # host-state write error propagates cleanly
-      records = next_records
-      report installed
+        report failed_target  # HostStateError is NOT an OSError subclass and propagates cleanly
 
-uninstall_all(runner, ca_state_dir, sandbox_home, *, extra_env=None):
-  sb_roots = sandbox_roots(sandbox_home, runner.base_env)
+uninstall_all(runner, ca_state_dir, sandbox_home, *, home, xdg_data_home=None, extra_env=None):
+  sb_roots = sandbox_roots(sandbox_home, runner.base_env, extra_env)
+  home_real = validate_forwarded_host_dir(str(home), sb_roots)
+  xdg_data_real = validate_forwarded_host_dir(str(xdg_data_home), sb_roots) if xdg_data_home else None
   walk = trusted_walk(ca_state_dir, sb_roots, follow_final=False, allow_missing_tail=True, check_ancestor_modes=True)
   if walk.missing_tail: return []  # genuine ENOENT under validated ancestors outside sandbox
   ca_dir = validate_private_dir(ca_state_dir, sb_roots, create=False)
   with persistent_flock(ca_dir / "trust-record.lock"):
     records = load_and_validate_records(ca_dir / "trust-record.json", sb_roots)
     kept = []
-    for entry in records:
+    for entry in records:  # handles BOTH "installed" and "pending" entries identically
       db, nick, fp = Path(entry["db"]), entry["nickname"], entry["fingerprint"]
       try:
-        check = validate_nss_db(db, sb_roots, allow_absent=True)
-      except (UnsafePathError, UnsafeDbError, PermissionError, NotADirectoryError, OSError):
-        kept.append(entry); report failed_unsafe; continue
-      if check.status == "absent": report already_gone; continue
-      try:
-        fps = nick_fps(runner, check.path, nick, extra_env=extra_env)
-        if not fps: report already_gone; continue
-        if fps == [fp]:
-          res = exec_tool(runner, "certutil", ["-D", "-d", f"sql:{check.path}", "-n", nick], extra_env=extra_env)
-          if res.returncode == 0 and nick_fps(runner, check.path, nick, extra_env=extra_env) == []:
-            report removed
+        with open_pinned_nss_db(db, sb_roots, home_real, xdg_data_real, allow_absent=True) as pinned:
+          if pinned.status == "absent": report already_gone; continue
+          fps = nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env)
+          if not fps: report already_gone; continue
+          if fps == [fp]:
+            res = exec_tool(runner, "certutil", ["-D", "-d", pinned.sql_spec, "-n", nick], extra_env=extra_env)
+            if res.returncode == 0 and nick_fps(runner, pinned.sql_spec, nick, extra_env=extra_env) == []:
+              verify_pinned_db_unchanged(pinned, db, sb_roots, home_real, xdg_data_real)
+              report removed
+            else:
+              kept.append(entry); report failed_remove
           else:
-            kept.append(entry); report failed_remove
-        else:
-          report left_untouched  # foreign cert swapped in: never delete; drop stale ownership claim
-      except (NssQueryError, subprocess.TimeoutExpired, OSError):
+            report left_untouched  # foreign cert swapped in: never delete; drop stale ownership claim
+      except (UnsafePathError, UnsafeDbError, NssQueryError, subprocess.TimeoutExpired, PermissionError, NotADirectoryError, OSError):
         kept.append(entry); report failed_remove
     atomic_write_records(ca_dir / "trust-record.json", kept)
 ```
 
 ## Trust Boundaries, Failure & Recovery Paths
 
-- **Host-trusted vs sandbox-hostile:** `$STATE/mise`, `$STATE/ca`, `tools/`, `mise_bin`, `ca_pem`, and all NSS DBs must never resolve through any lexical or resolved sandbox path (caller `sandbox_home`, system account `pw_dir/opencode-sandbox`, or `base_env["HOME"]/opencode-sandbox`). Leaf symlinks (including dangling symlinks) are rejected by `trusted_walk(..., follow_final=False)` and `dir_fd` + `O_NOFOLLOW`.
-- **No `sudo`, no `/etc/pki`, no blind `~/.var/app/*` glob:** Only existing, user-owned, allowlisted Flatpak Chromium-family app IDs, Flatpak Firefox profiles, and non-Flatpak NSS DBs are touched; `/etc/pki` and `us.zoom.Zoom` are excluded; unwritable DBs are skipped with a diagnostic message.
-- **Tamper & missing-tool failure modes:** Missing `mise` prints exact guidance and never auto-installs; checksum mismatch is fatal and never retried unlocked; `mise config ls --json` and `mise which` prevent silent fallback to ambient host binaries.
-- **Concurrency & crash recovery:** Persistent `install.lock` and `trust-record.lock` (never unlinked); lock-open/acquire failure aborts before any NSS read/write or record mutation; corrupt `trust-record.json` is refused and preserved byte-for-byte; a crash between `certutil -A` and `atomic_write_records` leaves an unrecorded cert that uninstall leaves untouched and surfaces for manual recovery.
+- **Host-trusted vs sandbox-hostile:** `$STATE/mise`, `$STATE/ca`, `tools/`, `mise_bin`, `ca_pem`, forwarded `HOME`/`XDG_*_HOME` dirs, and all NSS DBs must never resolve through any lexical or resolved sandbox path (caller `sandbox_home`, system account `pw_dir/opencode-sandbox`, `base_env["HOME"]/opencode-sandbox`, or forwarded `extra_env["HOME"]/opencode-sandbox`). Leaf symlinks (including dangling symlinks) are rejected by `trusted_walk(..., follow_final=False)` and `dir_fd` + `O_NOFOLLOW`.
+- **Allowlist + open-FD binding, no `sudo`, no `/etc/pki`, no blind `~/.var/app/*` glob:** Only existing, user-owned, allowlisted Flatpak Chromium-family app IDs, Flatpak Firefox profiles, and non-Flatpak NSS DBs pass `is_allowlisted_nss_db(...)` at discovery, install, AND uninstall time; `/etc/pki` and `us.zoom.Zoom` are excluded; `dir_fd` (`sql:/proc/<pid>/fd/<dir_fd>`) and `ca_fd` (`/proc/<pid>/fd/<ca_fd>`) bind validated inodes across `certutil` calls with before/after `(st_dev, st_ino)` checks; unwritable DBs are skipped without `sudo`.
+- **Tamper & missing-tool failure modes:** Missing `mise` prints exact guidance and never auto-installs; `validate_tools_dir` enforces exact `PINNED_TOOLS` versions (`conda:nss = 3.118`, `conda:openssl = 3.5.9`); checksum mismatch is fatal and never retried unlocked; `mise config ls --json` and `mise which` prevent silent fallback to ambient host binaries.
+- **Two-phase durable ownership, concurrency & crash recovery:** Persistent `install.lock` and `trust-record.lock` (never unlinked); lock-open/acquire failure aborts before any NSS read/write or record mutation; corrupt `trust-record.json` is refused and preserved byte-for-byte; write-ahead `"pending"` record written before `certutil -A` + verified rollback on mutation/verification/promotion failure ensures no failure or crash leaves an unrecorded trusted CA (`uninstall_all` cleans both `"pending"` and `"installed"` entries; re-run recovers `"pending"` entries cleanly).
 - **Attended browser verification:** Real Flatpak Firefox and Chrome acceptance (verifying the Flatpak sandbox honours a host-added CA in its own NSS DB) remains explicitly tracked as an interactive verification step; automated tests never touch real host NSS DBs.
 
 ## Test & Verification Plan
@@ -426,7 +561,7 @@ uninstall_all(runner, ca_state_dir, sandbox_home, *, extra_env=None):
 2. **PR-F1 (Implementation PR):**
    - **Offline unit suites (`tests/test_lockcmp.py`, `tests/test_host_tools.py`, `tests/test_nss_trust.py`) — 100.0% statement & branch coverage in pinned Python 3.12 (`tools/ci/core_coverage.py`):**
      - `test_lockcmp.py`: identical v3/v4 locks, multi-version checksum diff, `--strict` extra top-level/nested/empty-table diffs, unknown `--flag` refusal (exit 2), `--` end-of-options, non-dict TOML shapes (exit 2), symlink/directory `O_NOFOLLOW` + pre-`fdopen` refusal, size-limit refusal, offline validation of committed `tools/mise.toml` + `tools/mise.lock`.
-     - `test_host_tools.py`: `MISE_CEILING_PATHS == str(tools_dir.parent)`, `--cd` + `cwd` on `mise trust` and all subcommands, `--locked`, `MISE_TMP_DIR` + `TMPDIR` default, `mise config ls --json` exact-set & duplicate-key verification, `mise which` inside `MISE_INSTALLS_DIR`, `mise_bin` outside sandbox + `O_NONBLOCK` + owner/mode checks, `trusted_walk` root refusal (`/`), `follow_final=False` leaf/dangling symlink refusal, cumulative missing-tail sandbox check, missing-tail `0o700` creation via `dir_fd`, dual lexical+resolved sandbox roots, existing & created `0o077 == 0` enforcement, `empty.toml` `max_bytes=0`, strict `mise.toml`/`mise.lock` validation, `extra_env` allowlist + `MISE_`/`LD_`/`OPENSSL_`/`NSS_` prefix scrubbing, timeouts, `stderr` install notice, checksum mismatch fatal without retry, lock failure refusal.
-     - `test_nss_trust.py`: allowlisted Flatpak discovery (`us.zoom.Zoom` excluded, intermediate symlink traversal refused, `/etc/pki` and sandbox paths refused, `cert9.db`/`key4.db`/`pkcs11.txt` symlink refusal, dev:ino dedup, unwritable DB skipped), single-cert PEM validation (multi-cert bundle refused), fresh install + verified `C,,` exact row parsing + idempotent re-install, re-install after manual cert deletion deduplicates `(db, nickname)`, conflicting-fingerprint record refused, pre-existing identical cert not claimed, pre-existing trust-flag mismatch refused, foreign-cert `COLLISION` refused, `certutil` error / timeout in `nick_fps` fails closed, `NotADirectoryError`/`PermissionError`/`ELOOP` retains record on uninstall, `certutil -D` timeout / post-delete `nick_fps` error retains record and persists `kept`, per-target error isolation in `install_ca` with host-state write errors propagating cleanly without mutating in-memory `records`, swapped foreign cert `left_untouched`, corrupt/duplicate-key/symlink/oversized `trust-record.json` refused and preserved byte-for-byte before any NSS call, concurrent install vs uninstall serialization (`flock`), lock-open/acquire failure prevents NSS access.
-   - **Live scratch-HOME integration test (`tests/host-tools-mise.sh`):** Registered in `tools/ci/run.py` `SHELL_FILES` and `tests/test_ci.py`, passes `shellcheck --norc --severity=error`, uses `scratch_base_ok` + `remove_run_dir` (no `.git/info/exclude` mutation), `set -u -o pipefail`, `exec </dev/null`, scratch `HOME` + scratch `XDG_*_HOME`, real `mise` install + `lockcmp.py --strict` regeneration check, tamper/unlocked-version failures, CA name-constraint checks (`192.0.2.7` and `example.com` rejected in OpenSSL and NSS), full `nss_trust.py` round trip on scratch SQL NSS DBs, and unchanged before/after SHA-256 fingerprint across all real `mise` and host NSS locations.
+     - `test_host_tools.py`: exact `PINNED_TOOLS` version enforcement (rejecting drifted versions like `"3.119"` or `"3.5.10"` in `mise.toml` or `mise.lock`), `MISE_CEILING_PATHS == str(tools_dir.parent)`, `--cd` + `cwd` on `mise trust` and all subcommands, `--locked`, fixed private `0o700` `TMPDIR` & `MISE_TMP_DIR` (`TMPDIR` rejected in `extra_env` and scrubbed from `base_env`), validated forwarded `HOME`/`XDG_*_HOME` (rejecting relative, symlinked, sandbox-rooted, `/etc/pki`, or non-owner dirs in both `extra_env` and `base_env`), `mise config ls --json` exact-set & duplicate-key verification, `mise which` inside `MISE_INSTALLS_DIR`, `mise_bin` outside sandbox + `O_NONBLOCK` + owner/mode checks, `trusted_walk` root refusal (`/`), `follow_final=False` leaf/dangling symlink refusal, cumulative missing-tail sandbox check, missing-tail `0o700` creation via `dir_fd`, dual lexical+resolved sandbox roots (including forwarded `HOME`), existing & created `0o077 == 0` enforcement, `empty.toml` `max_bytes=0`, `MISE_`/`LD_`/`OPENSSL_`/`NSS_` prefix scrubbing, timeouts, `stderr` install notice, checksum mismatch fatal without retry, lock failure refusal.
+     - `test_nss_trust.py`: allowlist enforced in discovery, `install_ca` (explicit non-allowlisted target refused), AND `uninstall_all` (non-allowlisted recorded entry refused and retained in `kept`); `us.zoom.Zoom` excluded; `dir_fd` (`sql:/proc/<pid>/fd/<dir_fd>`) and `ca_fd` (`/proc/<pid>/fd/<ca_fd>`) binding + post-mutation `(st_dev, st_ino)` identity-drift detection triggering rollback/failure; write-ahead `"pending"` persisted before `certutil -A`; mutation/verification failure with verified rollback -> `failed_rolled_back` (removes `"pending"`); rollback failure -> `failed_pending_recovery` (retains `"pending"`); `"pending"` -> `"installed"` promotion failure attempts rollback and propagates while retaining durable `"pending"`; recovery on re-run (`recovered_installed` and `failed_rolled_back`); `uninstall_all` cleans both `"pending"` and `"installed"` records; single-cert PEM validation (multi-cert bundle refused); fresh install + verified `C,,` exact row parsing + idempotent re-install; re-install after manual cert deletion deduplicates `(db, nickname)`; conflicting-fingerprint record refused; pre-existing identical cert not claimed; pre-existing trust-flag mismatch refused; foreign-cert `collision` refused; `certutil` error / timeout in `nick_fps` fails closed; `NotADirectoryError`/`PermissionError`/`ELOOP` retains record on uninstall; `certutil -D` timeout / post-delete `nick_fps` error retains record and persists `kept`; swapped foreign cert `left_untouched`; corrupt/duplicate-key/invalid-state/symlink/oversized `trust-record.json` refused and preserved byte-for-byte before any NSS call; concurrent install vs uninstall serialization (`flock`); lock-open/acquire failure prevents NSS access.
+   - **Live scratch-HOME integration test (`tests/host-tools-mise.sh`):** Registered in `tools/ci/run.py` `SHELL_FILES` and `tests/test_ci.py`, passes `shellcheck --norc --severity=error`, uses `scratch_base_ok` + `remove_run_dir` (no `.git/info/exclude` mutation), `set -u -o pipefail`, `exec </dev/null`, scratch `HOME` + scratch `XDG_*_HOME`, real `mise` install + `lockcmp.py --strict` regeneration check, tamper/unlocked-version failures, CA name-constraint checks (`192.0.2.7` and `example.com` rejected in OpenSSL and NSS), full `nss_trust.py` round trip on scratch SQL NSS DBs (verifying real `certutil` works end-to-end with `sql:/proc/<pid>/fd/<dir_fd>` and `-i /proc/<pid>/fd/<ca_fd>`), and unchanged before/after SHA-256 fingerprint across all real `mise` and host NSS locations.
    - **Merge gates:** `bash -n`, `shellcheck --norc --severity=error`, `git diff --check`, 100.0% statement+branch coverage (`tools/ci/core_coverage.py`), real-Podman `tests/security.sh`, `tests/host-tools-mise.sh`, hosted CI + CodeQL + SonarCloud `OK` (0 violations, CogC `<= 15`, `<= 13` non-self params), and reciprocal Security + General CLEAR on exact HEAD + Tree SHA.
