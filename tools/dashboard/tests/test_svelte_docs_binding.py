@@ -246,9 +246,19 @@ class Client(unittest.TestCase):
         # ProxyHandler({}) registers no hook, and the default ProxyHandler (environment proxies) is not added
         self.assertFalse([h for h in net.opener.handlers if isinstance(h, urllib.request.ProxyHandler)])
         net.opener = mock.Mock()
-        net.opener.open.side_effect = urllib.error.HTTPError('https://api.github.com/x', 301, 'moved', {},
-                                                             io.BytesIO(b'moved'))
+        body = io.BytesIO(b'moved')
+        net.opener.open.side_effect = urllib.error.HTTPError('https://api.github.com/x', 301, 'moved', {}, body)
         self.assertEqual(net.fetch('https://api.github.com/x'), (301, b'moved'))
+        self.assertTrue(body.closed)
+
+    def test_http_error_body_is_closed_when_the_response_is_too_large(self):
+        net = sd.Net()
+        net.opener = mock.Mock()
+        body = io.BytesIO(b'too large')
+        net.opener.open.side_effect = urllib.error.HTTPError('https://api.github.com/x', 404, 'missing', {}, body)
+        with self.assertRaises(sd.CannotCheck):
+            net.fetch('https://api.github.com/x', limit=2)
+        self.assertTrue(body.closed)
 
     def test_a_response_over_the_limit_cannot_be_checked(self):
         with self.assertRaises(sd.CannotCheck):

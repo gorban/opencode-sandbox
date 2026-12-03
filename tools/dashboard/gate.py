@@ -637,12 +637,16 @@ class GitTree(Tree):
 
     def close(self):
         if self._batch is not None:
-            try:
-                self._batch.stdin.close()
-                self._batch.wait(timeout=10)
-            except (OSError, _box().SubprocessError):
-                self._batch.kill()
+            batch = self._batch
             self._batch = None
+            try:
+                batch.stdin.close()
+                batch.wait(timeout=10)
+            except (OSError, _box().SubprocessError):
+                batch.kill()
+                batch.wait()
+            finally:
+                batch.stdout.close()
 
 
 def account_home():
@@ -5409,7 +5413,7 @@ def _pinned_meaning(kind, how, b, h):
     if h is not None and h.mode != '100644':
         return ('its mode is %s: the gate refuses a pinned %s that is not a regular file of mode 100644 (SA-PIN)'
                 % (ascii(h.mode), 'workflow' if kind == 'workflow' else 'copy'))
-    if how == HOW_MODE_CHANGED and b is not None:
+    if how == HOW_MODE_CHANGED and b is not None and h is not None:
         return ('its mode changed from %s to %s and its content did not: %s'
                 % (ascii(b.mode), ascii(h.mode), 'the workflow is the same text' if kind == 'workflow'
                    else 'the versions of the Sonar consumer workflow that main\'s gate will accept do not change'))

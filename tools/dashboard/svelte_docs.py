@@ -202,7 +202,7 @@ LLM_IGNORE_RE = re.compile(r'<!--\s*llm-ignore-start\s*-->[\s\S]*?<!--\s*llm-ign
 LINE_END_RE = re.compile('[\n\r  ]')           # the four characters JavaScript's `.` does not match
 PLAYGROUND_HOST = 'https://svelte.dev'
 PLAYGROUND_WORD = '/playground'
-INCLUDE_RE = re.compile(r'^@include[ \t]+([^\n]*?)[ \t]*$', re.M)
+INCLUDE_RE = re.compile(r'^@include[ \t]+([^\n]*)$', re.M)
 MAX_INCLUDE_DEPTH = 3
 
 
@@ -341,7 +341,7 @@ def resolve_includes(text, doc_rel, files, depth=0):
         raise DocsError('@include nesting is too deep in %s' % clean(doc_rel))
 
     def replace(m):
-        target = m.group(1)
+        target = m.group(1).rstrip(' \t')
         if not safe_relpath(target):
             raise DocsError('@include path refused in %s: %s' % (clean(doc_rel), clean(target)))
         base = doc_rel.rsplit('/', 1)[0] if '/' in doc_rel else ''
@@ -1248,9 +1248,12 @@ class Net:
                 with self.opener.open(req, timeout=self.timeout) as resp:
                     return resp.status, self._read(resp, limit)
             except urllib.error.HTTPError as exc:
-                if exc.code < 500:
-                    return exc.code, self._read(exc, limit)
-                last = exc
+                try:
+                    if exc.code < 500:
+                        return exc.code, self._read(exc, limit)
+                    last = exc
+                finally:
+                    exc.close()
             except OSError as exc:                  # URLError and TimeoutError are OSErrors
                 last = exc
             time.sleep(1.0 + attempt)

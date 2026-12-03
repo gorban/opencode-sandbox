@@ -52,7 +52,7 @@ if str(REPO_ROOT) not in sys.path:
 # Integrity and accident guards, not anchors: the anchor is the reviewed commit and main's gate.py.
 CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
-PRELOAD_SHA256 = 'a8481ebb8431049382023ee11af9638b1af4008837c1f34bf07e5abc96ce208f'
+PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
 CANARY_LISTENER_SHA256 = 'a0242889c42e849bb712142cae78119b235575322e4ced069467bf51b93f071f'
 TREEHASH_SHA256 = 'aa96563f3b881f3d9ee85aac4ae6d40dbd1eae32a8b70d9143ccb8056322ac60'
 
@@ -3482,15 +3482,16 @@ def run_program(argv, *, env=None, cwd=None, input=None, timeout=None, capture_o
         stdin = PIPE
     proc = start(argv, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr, text=text, encoding=encoding,
                  start_new_session=start_new_session)
-    try:
-        out, err = proc.communicate(input, timeout=timeout)
-    except TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        raise
-    except BaseException:
-        proc.kill()
-        raise
+    with proc:
+        try:
+            out, err = proc.communicate(input, timeout=timeout)
+        except TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        except BaseException:
+            proc.kill()
+            raise
     if check and proc.returncode:
         raise CalledProcessError(proc.returncode, list(argv), out, err)
     return CompletedProcess(list(argv), proc.returncode, out, err)
@@ -3888,7 +3889,7 @@ def _step(step):
     return step.name, step
 
 
-STEPS = {name: step for name, step in [
+STEPS = dict([
     # the MCP server of decision 3 (r11 step 2a, item 6) and the skill CLI of decision 3b
     _step(Step('mcp', 'userspace', 'none', interactive=True,
                slots=(Slot(SVELTE_DOCS_DESTINATION, ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT))),
@@ -3908,7 +3909,7 @@ STEPS = {name: step for name, step in [
                       Slot(OUT_DIR, ('rw,Z',), 'scratch')))),
     # the canary of `box.py canary`: a scratch directory stands in for the app (the networked canary box is gone, NETWORKED_STEPS)
     _step(Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),))),
-]}
+])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6378,7 +6379,7 @@ def find_app_repo():
     refuse_in_sandbox(REPO_ROOT, pathlib.Path(__file__).resolve(), os.getcwd())
 
 
-def cmd_refresh_docs(argv):
+def cmd_refresh_docs():
     refuse_networked('refresh-docs: its install box has a network')                 # before anything is looked at or started; there is no part of the refresh that runs without it
 
 
@@ -6417,7 +6418,7 @@ def main(argv=None):
         if command == 'canary':
             return cmd_canary(rest)
         if command == 'refresh-docs':
-            return cmd_refresh_docs(rest)
+            return cmd_refresh_docs()
         if command == 'clean-scratch':
             return cmd_clean_scratch(rest)
         usage(f'unknown command {ascii(command)}')

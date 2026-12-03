@@ -280,16 +280,20 @@ def _run_flag_problem(kind, whole):
     return None
 
 
+def _step_text_problems(kind, keyword, whole, problems):
+    if keyword not in ALLOWED_KEYWORDS[kind]:
+        problems.append(f'{keyword} is not allowed')
+    if keyword == 'COPY' and whole.strip() not in ALLOWED_COPY:
+        problems.append(f'COPY is limited to {ALLOWED_COPY}: {whole.strip()!r}')
+    if keyword == 'ENV' and whole.strip() != ALLOWED_ENV[kind]:
+        problems.append(f'ENV must be exactly {ALLOWED_ENV[kind]!r}')
+    if keyword == 'LABEL' and whole.strip() != f'LABEL oc-dashboard-image={kind}':
+        problems.append(f'LABEL must be exactly oc-dashboard-image={kind}')
+
+
 def _step_problems(kind, steps, problems):
     for keyword, whole in steps:
-        if keyword not in ALLOWED_KEYWORDS[kind]:
-            problems.append(f'{keyword} is not allowed')
-        if keyword == 'COPY' and whole.strip() not in ALLOWED_COPY:
-            problems.append(f'COPY is limited to {ALLOWED_COPY}: {whole.strip()!r}')
-        if keyword == 'ENV' and whole.strip() != ALLOWED_ENV[kind]:
-            problems.append(f'ENV must be exactly {ALLOWED_ENV[kind]!r}')
-        if keyword == 'LABEL' and whole.strip() != f'LABEL oc-dashboard-image={kind}':
-            problems.append(f'LABEL must be exactly oc-dashboard-image={kind}')
+        _step_text_problems(kind, keyword, whole, problems)
         if keyword == 'RUN':
             problem = _run_flag_problem(kind, whole)
             if problem:
@@ -1158,6 +1162,36 @@ COPY_LIMIT = 2 * 1024 * 1024 * 1024
 COPY_DEPTH = 64
 
 
+def _copy_subdirectory(source_fd, name, target, path, info, allowed_links, budget, depth):
+    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=source_fd)
+    try:
+        again = os.fstat(child)
+        if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+            raise CheckError(f'A directory was replaced during the copy: {ascii(path)}')
+        target.mkdir(mode=0o700)
+        _copy_directory(child, target, path + '/', allowed_links, budget, depth + 1)
+        target.chmod(stat.S_IMODE(info.st_mode))
+    finally:
+        os.close(child)
+
+
+def _copy_regular_file(source_fd, name, target, path, info, budget):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source_fd)
+    try:
+        again = os.fstat(fd)
+        if not stat.S_ISREG(again.st_mode) or (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+            raise CheckError(f'A file stopped being a regular file during the copy: {ascii(path)}')
+        with open(target, 'xb') as out:
+            while block := os.read(fd, 1024 * 1024):
+                budget[0] -= len(block)
+                if budget[0] < 0:
+                    raise CheckError('A tree to copy is larger than the copy limit')
+                out.write(block)
+    finally:
+        os.close(fd)
+    target.chmod(stat.S_IMODE(info.st_mode))
+
+
 def _copy_directory(source_fd, destination, prefix, allowed_links, budget, depth):
     if depth > COPY_DEPTH:
         raise CheckError(f'A tree to copy is deeper than {COPY_DEPTH} levels: {ascii(prefix)}')
@@ -1167,31 +1201,9 @@ def _copy_directory(source_fd, destination, prefix, allowed_links, budget, depth
         kind = stat.S_IFMT(info.st_mode)
         target = destination / name
         if kind == stat.S_IFDIR:
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=source_fd)
-            try:
-                again = os.fstat(child)
-                if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
-                    raise CheckError(f'A directory was replaced during the copy: {ascii(path)}')
-                target.mkdir(mode=0o700)
-                _copy_directory(child, target, path + '/', allowed_links, budget, depth + 1)
-                target.chmod(stat.S_IMODE(info.st_mode))
-            finally:
-                os.close(child)
+            _copy_subdirectory(source_fd, name, target, path, info, allowed_links, budget, depth)
         elif kind == stat.S_IFREG:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source_fd)
-            try:
-                again = os.fstat(fd)
-                if not stat.S_ISREG(again.st_mode) or (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
-                    raise CheckError(f'A file stopped being a regular file during the copy: {ascii(path)}')
-                with open(target, 'xb') as out:
-                    while block := os.read(fd, 1024 * 1024):
-                        budget[0] -= len(block)
-                        if budget[0] < 0:
-                            raise CheckError('A tree to copy is larger than the copy limit')
-                        out.write(block)
-            finally:
-                os.close(fd)
-            target.chmod(stat.S_IMODE(info.st_mode))
+            _copy_regular_file(source_fd, name, target, path, info, budget)
         elif kind == stat.S_IFLNK:
             link = os.fsdecode(os.readlink(name, dir_fd=source_fd))
             if path not in allowed_links or not toolchain._safe_link(path, link):

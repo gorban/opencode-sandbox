@@ -116,6 +116,11 @@ class Includes(unittest.TestCase):
         _, texts = sd.render_docs(files, sd.ALL_TOPICS, include_from=files)
         self.assertIn('before\nincluded text\n\nafter', texts['docs/svelte/overview'])
 
+    def test_trailing_horizontal_space_is_not_part_of_an_include_path(self):
+        files = self.raw('@include .generated/part.md \t \n')
+        _, texts = sd.render_docs(files, sd.ALL_TOPICS, include_from=files)
+        self.assertIn('included text', texts['docs/svelte/overview'])
+
     def test_parent_directory_absolute_nul_and_backslash_includes_fail(self):
         for target in ('../../etc/hostname', '/etc/hostname', 'a\0b', '.generated\\part.md', '', '.', 'a/../b'):
             files = self.raw('@include %s\n' % target)
@@ -785,7 +790,7 @@ class GateWiring(unittest.TestCase):
                         mock.patch.object(box, 'find_app_repo', side_effect=AssertionError('the checkout was looked at first')), \
                         mock.patch.object(sd, 'main', side_effect=AssertionError('main was reached')):
                     with self.assertRaises(box.BoxError) as caught:
-                        box.cmd_refresh_docs(argv)
+                        box.cmd_refresh_docs()
                     self.assertEqual((str(caught.exception), caught.exception.code), (expected, 1))
                     out, err = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out), mock.patch.object(sys, 'stderr', err):

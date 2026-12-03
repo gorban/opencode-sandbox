@@ -5,6 +5,7 @@ import json
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -13,6 +14,26 @@ if str(ROOT) not in sys.path:
 from tools.dashboard import box, gate  # noqa: E402
 from tools.dashboard.tests import gate_support  # noqa: E402
 from tools.dashboard.tests.gate_support import agent, neg, paths_only  # noqa: E402
+
+
+class BatchCleanup(unittest.TestCase):
+    def test_timeout_reaps_the_child_and_closes_the_output_pipe(self):
+        tree = gate.GitTree('/unused', 'HEAD')
+        batch = mock.Mock()
+        batch.wait.side_effect = [box.TimeoutExpired('git', 10), 0]
+        tree._batch = batch
+        tree.close()
+        batch.kill.assert_called_once_with()
+        self.assertEqual(batch.wait.call_count, 2)
+        batch.stdout.close.assert_called_once_with()
+        self.assertIsNone(tree._batch)
+
+
+class PinnedMeaning(unittest.TestCase):
+    def test_a_missing_head_file_does_not_dereference_its_mode(self):
+        base = mock.Mock(mode='100644')
+        message = gate._pinned_meaning('workflow', gate.HOW_MODE_CHANGED, base, None)
+        self.assertEqual(message, 'the Sonar consumer workflow changes after merge')
 
 APP = gate.APP
 SKILL = APP + '/.claude/skills/svelte-code-writer/SKILL.md'

@@ -570,9 +570,12 @@ class HttpNetwork:
             with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
                 raw = resp.read(limit + 1)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise Unreachable('http status %d' % exc.code)
+            try:
+                if exc.code == 404:
+                    return None
+                raise Unreachable('http status %d' % exc.code)
+            finally:
+                exc.close()
         except (OSError, ValueError) as exc:               # URLError is an OSError
             raise Unreachable('request failed: %s' % type(exc).__name__)
         if len(raw) > limit:

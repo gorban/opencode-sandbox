@@ -77,9 +77,19 @@ class Requests(unittest.TestCase):
         self.assertEqual({k.lower() for k, _ in post.header_items()}, {'user-agent', 'accept', 'content-type'})
 
     def test_a_404_is_none_and_every_other_failure_is_unreachable(self):
-        http_error = lambda code: urllib.error.HTTPError('https://registry.npmjs.org/x', code, 'x', {}, None)
-        self.assertIsNone(client(Opener(error=http_error(404))).packument('ms'))
-        for error in (http_error(500), http_error(302), http_error(429), urllib.error.URLError('down'), OSError('reset'), TimeoutError()):
+        def http_error(code):
+            body = io.BytesIO(b'failure')
+            return urllib.error.HTTPError('https://registry.npmjs.org/x', code, 'x', {}, body), body
+
+        missing, missing_body = http_error(404)
+        self.assertIsNone(client(Opener(error=missing)).packument('ms'))
+        self.assertTrue(missing_body.closed)
+        for code in (500, 302, 429):
+            error, body = http_error(code)
+            with self.assertRaises(lr.Unreachable, msg=repr(error)):
+                client(Opener(error=error)).packument('ms')
+            self.assertTrue(body.closed)
+        for error in (urllib.error.URLError('down'), OSError('reset'), TimeoutError()):
             with self.assertRaises(lr.Unreachable, msg=repr(error)):
                 client(Opener(error=error)).packument('ms')
 

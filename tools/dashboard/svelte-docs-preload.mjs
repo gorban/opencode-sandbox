@@ -136,7 +136,7 @@ function requestOf(input, init) {
     raw = input.url;
     if (typeof input.method === 'string') method = input.method;
   }
-  if (init && init.method !== undefined) method = String(init.method);
+  if (init?.method !== undefined) method = String(init.method);
   return { raw, method: method.toUpperCase() };
 }
 

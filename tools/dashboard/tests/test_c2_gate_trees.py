@@ -215,12 +215,12 @@ class TheGitReaderReadsBlobs(unittest.TestCase):
             raise OSError('broken pipe')
         tree = gate.GitTree('/nonexistent-dir-for-gate-test', 'HEAD')
         tree._batch = types.SimpleNamespace(stdin=types.SimpleNamespace(close=refuse_to_close), wait=lambda timeout=None: events.append('wait'),
-                                            kill=lambda: events.append('kill'))
+                                            kill=lambda: events.append('kill'), stdout=types.SimpleNamespace(close=lambda: events.append('close output')))
         tree.close()
-        self.assertEqual(events, ['kill'])
+        self.assertEqual(events, ['kill', 'wait', 'close output'])
         self.assertIsNone(tree._batch)
         tree.close()
-        self.assertEqual(events, ['kill'])
+        self.assertEqual(events, ['kill', 'wait', 'close output'])
 
 
 class TheSandboxRefusal(unittest.TestCase):

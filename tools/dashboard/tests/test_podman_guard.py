@@ -4202,8 +4202,20 @@ class RunnersAndReaders(Base):
             box.run_program(list(command.argv), env=command.env, capture_output=True, timeout=30, check=True)
         self.assertEqual(raised.exception.returncode, 3)
         self.answer('')
-        with mock.patch.object(subprocess.Popen, 'communicate', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        original_exit = subprocess.Popen.__exit__
+        reaped = []
+
+        def exit_child(child, *args, **kwargs):
+            reaped.append(child)
+            return original_exit(child, *args, **kwargs)
+
+        with mock.patch.object(subprocess.Popen, 'communicate', side_effect=KeyboardInterrupt), \
+                mock.patch.object(subprocess.Popen, '__exit__', exit_child), self.assertRaises(KeyboardInterrupt):
             box.run_program(list(command.argv), env=command.env, capture_output=True, timeout=30)
+        self.assertEqual(len(reaped), 1)
+        self.assertIsNotNone(reaped[0].returncode)
+        self.assertTrue(reaped[0].stdout.closed)
+        self.assertTrue(reaped[0].stderr.closed)
 
     def test_a_tree_hash_takes_its_directory_from_the_first_extra_word_of_under(self):
         pathlib.Path(self.top + '/sub').mkdir()
