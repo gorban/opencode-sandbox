@@ -302,9 +302,13 @@ try:
     for name in ("Containerfile.agent", "Containerfile.chromium", "Containerfile.relay", "opencode-sandbox.json", "zshrc", "bridge-open", "gitconfig", "gitignore_global", "oc-opencode-update.py", "oc-opencode-run.py", "oh-my-zsh-pinned.receipt", "oh-my-zsh-host.receipt"):
         leaf(os.path.join(build, name))
     for name in ("oc_chromium.cil", "installed"): leaf(os.path.join(policy, name))
-    for name in ("oc-bridge.service", "oc-bridge.path", "oc-bridge.timer"): leaf(os.path.join(units, name))
+    for name in ("oc-bridge.service", "oc-bridge.path", "oc-bridge.timer", "oc-dns.socket", "oc-dns.service"): leaf(os.path.join(units, name))
     leaf(os.path.join(install, "binding"), private=True)
-    leaf(os.path.join(binary, "oc-bridge"))
+    for name in ("oc-bridge", "oc-dns"): leaf(os.path.join(binary, name))
+    dns_dir = os.path.join(state, "dns")
+    if os.path.lexists(dns_dir):
+        directory(dns_dir, True)
+        leaf(os.path.join(dns_dir, "route-installed.json"), private=True)
 except (OSError, ValueError) as exc:
     print("unsafe host state: " + str(exc), file=sys.stderr); sys.exit(2)
 PYCODE
@@ -529,6 +533,20 @@ oc_net_helper() {
 oc_net_run() {
   local helper
   helper=$(oc_net_helper) || die "missing or unsafe tools/oc_net.py"
+  host_python "$helper" "$@"
+}
+
+oc_dns_helper() {
+  trusted_file "$SCRIPT_DIR/tools/oc_dns.py"
+}
+
+oc_dns_route_helper() {
+  trusted_file "$SCRIPT_DIR/tools/oc_dns_route.py"
+}
+
+oc_dns_run() {
+  local helper
+  helper=$(oc_dns_helper) || die "missing or unsafe tools/oc_dns.py"
   host_python "$helper" "$@"
 }
 
@@ -2039,6 +2057,13 @@ remove_chromium_policy() {
     return 1
   fi
 }
+remove_dns_route() {
+  if ! oc_dns_run teardown-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" >/dev/null; then
+    echo "error: could not remove split-DNS route or user DNS responder" >&2
+    return 1
+  fi
+}
+
 if (( DELETE )); then
   verify_bridge_stage
   bind_installation
@@ -2107,6 +2132,7 @@ if (( DELETE )); then
     purge_global_volumes || teardown_status=1
     purge_global_secrets || teardown_status=1
     remove_chromium_policy || teardown_status=1
+    remove_dns_route || teardown_status=1
     # We verified that the pods are gone and stopped the bridge path and service above.
     # GNU rm -r unlinks symlinks instead of traversing their targets.
     if (( teardown_status == 0 )); then
@@ -2711,6 +2737,18 @@ install_bridge() (
   sc enable --now oc-bridge.timer >/dev/null
 )
 install_bridge || die "could not install the host bridge"
+
+install_dns() {
+  local dns_src route_src
+  dns_src=$(oc_dns_helper) || return 1
+  route_src=$(oc_dns_route_helper) || return 1
+  oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" || return 1
+  sc daemon-reload >/dev/null || return 1
+  sc reset-failed oc-dns.socket oc-dns.service >/dev/null 2>&1 || true
+  sc enable --now oc-dns.socket >/dev/null || return 1
+  oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" >/dev/null || return 1
+}
+install_dns || die "could not configure per-instance host DNS"
 
 # ---- SELinux policy: dedicated type so ONLY the Chromium containers may use the Wayland socket ----
 TPL=/usr/share/udica/templates

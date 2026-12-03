@@ -24,7 +24,7 @@ before relying on the isolation.
   session and SELinux. Desktop Chromium also needs a Wayland socket at
   `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`. See [headless Chromium](docs/operations.md#parallel-instances).
 - Host `udica` with templates under `/usr/share/udica/templates`, and `pkexec` or `sudo` to install
-  the Chromium SELinux module on first setup.
+  the Chromium SELinux module and the `~oc-sandbox.internal` split-DNS route on first setup.
 - Python 3.11 or later on the host for the bridge. Optional editors and their paths are listed in the
   [bridge guide](docs/services.md#host-bridge). Docker-in-Docker also needs `/dev/fuse` and
   `/dev/net/tun` on the host.

@@ -124,6 +124,16 @@ check "ptest1 --add-host works in pod"   [ "$(agent_shell ptest1 'curl -s http:/
 check "ptest2 --add-host works in pod"   [ "$(agent_shell ptest2 'curl -s http://ptest2.oc-sandbox.internal:3000' | sed 's|.*>||')" = ptest2 ]
 check "host $addr1:3000 -> ptest1 (no -P)" [ "$("${H[@]}" curl -s -m 3 "http://$addr1:3000" | sed 's|.*>||')" = ptest1 ]
 check "host $addr2:3000 -> ptest2 (no -P)" [ "$("${H[@]}" curl -s -m 3 "http://$addr2:3000" | sed 's|.*>||')" = ptest2 ]
+if "${H[@]}" systemctl is-active -q oc-sandbox-dns-route.service 2>/dev/null; then
+  check "host DNS resolves ptest1.oc-sandbox.internal -> $addr1" \
+    sh -c "${H[*]} getent ahostsv4 ptest1.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr1'"
+  check "host DNS resolves ptest2.oc-sandbox.internal -> $addr2" \
+    sh -c "${H[*]} getent ahostsv4 ptest2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  check "host curl reaches http://ptest1.oc-sandbox.internal:3000" \
+    [ "$("${H[@]}" curl -s -m 3 "http://ptest1.oc-sandbox.internal:3000" | sed 's|.*>||')" = ptest1 ]
+  check "oc-dns0 has Default Route: no and ~oc-sandbox.internal" \
+    sh -c "${H[*]} resolvectl status oc-dns0 | grep -q 'Default Route: no' && ${H[*]} resolvectl status oc-dns0 | grep -q '~oc-sandbox.internal'"
+fi
 check "in-pod sibling $addr2:3000 rejected from ptest1 (no self-redirect)" ! agent_shell ptest1 "curl -s -m 2 http://$addr2:3000"
 check "host :18181 -> ptest1"            [ "$("${H[@]}" curl -s -m 3 127.0.0.1:18181 | sed 's|.*>||')" = ptest1 ]
 check "host :18182 -> ptest2"            [ "$("${H[@]}" curl -s -m 3 127.0.0.1:18182 | sed 's|.*>||')" = ptest2 ]
@@ -244,6 +254,10 @@ check "...keeps docker-in-docker"        [ "$(host_podman container inspect -f '
 check "...old host port gone"            ! "${H[@]}" curl -s -m 2 127.0.0.1:18181
 "$OCS" -d -i ptest1 > /dev/null 2>&1
 check "-d -i removes only that instance" sh -c "! ${H[*]} podman pod exists oc-ptest1 && ${H[*]} podman pod exists oc-ptest2 && ${H[*]} podman pod exists oc"
+if "${H[@]}" systemctl is-active -q oc-sandbox-dns-route.service 2>/dev/null; then
+  sleep 2
+  check "removed ptest1.oc-sandbox.internal stops resolving" sh -c "! ${H[*]} getent ahostsv4 ptest1.oc-sandbox.internal >/dev/null 2>&1"
+fi
 check "...and cleans ptest1 pasta override" [ ! -e "${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox/net/pasta-oc-ptest1.conf" ]
 check "...and keeps its volumes"         host_podman volume exists oc-ptest1-pg
 

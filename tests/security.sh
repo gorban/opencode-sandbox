@@ -1667,7 +1667,34 @@ case $1 in
 esac
 EOF
 chmod +x "$T/stub/distrobox-host-exec"
-stubbed() { env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/stub:$PATH" "$SCRIPT" "$@"; }
+write_dns_stub() {
+  local dst_tools=$1
+  mkdir -p "$dst_tools"
+  cat > "$dst_tools/oc_dns.py" <<PYEOF
+import os, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
+with open(${T@Q} + "/stub.log", "a", encoding="utf-8") as fh:
+    fh.write("oc-dns " + " ".join(sys.argv[1:]) + "\n")
+if cmd == "ensure-route" and os.environ.get("STUB_DNS_ENSURE_FAIL") == "1":
+    raise SystemExit(1)
+if cmd == "teardown-route" and os.environ.get("STUB_DNS_TEARDOWN_FAIL") == "1":
+    raise SystemExit(1)
+if cmd == "ensure-route":
+    print("already-active")
+elif cmd == "teardown-route":
+    print("removed")
+PYEOF
+  chmod 0644 "$dst_tools/oc_dns.py"
+  printf '# stub route helper\n' > "$dst_tools/oc_dns_route.py"
+  chmod 0644 "$dst_tools/oc_dns_route.py"
+}
+mkdir -p "$T/stub-repo"
+cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/stub-repo/"
+cp "$SCRIPT" "$T/stub-repo/oc-sandbox"
+chmod +x "$T/stub-repo/oc-sandbox"
+write_dns_stub "$T/stub-repo/tools"
+STUB_SCRIPT="$T/stub-repo/oc-sandbox"
+stubbed() { env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/stub:$PATH" "$STUB_SCRIPT" "$@"; }
 seed_default_binding() {  # known fake installation used by deletion tests
   local state="$T/dhome/.local/share/oc-sandbox" directory="$T/dhome/.config/systemd/user/.oc-sandbox"
   (umask 077; mkdir -p "$directory"; printf '%s\n%s\n' "$state" "$state/bridge-stage" > "$directory/binding")
@@ -1713,14 +1740,15 @@ echo "host state outside the sandbox (stubbed)"
 # PATH cannot replace it. Runs that model a distrobox use a scratch copy of the launcher that differs
 # only in that one binding, which points at the stand-in dispatcher.
 mkdir "$T/fixture-launcher"
-cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$T/fixture-launcher/"
+cp -r "$REPO"/oc-*.py "$REPO"/oc_*/ "$REPO/README.md" "$REPO/tools" "$T/fixture-launcher/"
+write_dns_stub "$T/fixture-launcher/tools"
 sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISPATCH=$T/stub/distrobox-host-exec|" \
   "$SCRIPT" > "$T/fixture-launcher/oc-sandbox"
 chmod +x "$T/fixture-launcher/oc-sandbox"
 check "distrobox fixture launcher differs from the launcher only in the dispatcher binding" \
   test "$(diff "$SCRIPT" "$T/fixture-launcher/oc-sandbox" | grep -c '^[<>]')" = 2
 pathrun() {  # VAR=value... -- script-args...: stderr+rc of a stubbed run with these variables
-  local envs=() rc=0 out next_setting=$1 default_binding=1 option launcher=$SCRIPT
+  local envs=() rc=0 out next_setting=$1 default_binding=1 option launcher=$STUB_SCRIPT
   while [[ $next_setting != -- ]]; do
     envs+=("$next_setting")
     case $next_setting in HOME=*|XDG_DATA_HOME=*) default_binding=0 ;; esac
@@ -2139,6 +2167,7 @@ chmod +x "$LIFE_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$LIFE_REPO/"
 mkdir -p "$LIFE_REPO/tools"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$LIFE_REPO/tools/"
+write_dns_stub "$LIFE_REPO/tools"
 python3 -B - "$LIFE_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
 from pathlib import Path
 import sys
@@ -2232,6 +2261,7 @@ chmod +x "$MANAGED_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$MANAGED_REPO/"
 mkdir -p "$MANAGED_REPO/tools"
 cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$MANAGED_REPO/tools/"
+write_dns_stub "$MANAGED_REPO/tools"
 python3 -B - "$MANAGED_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
 from pathlib import Path
 import sys
@@ -2828,17 +2858,18 @@ echo "per-instance loopback networking and infra-only start (podman stubbed)"
 NET_REPO=$(mktemp -d /tmp/oc-net-sec.XXXXXX) || exit 2
 NET_HOME=$T/net-bad-home
 NET_STATE=$NET_HOME/.local/share/oc-sandbox
-mkdir -p "$NET_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$NET_STATE/policy" "$NET_HOME/opencode-sandbox"
+mkdir -p "$NET_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$NET_STATE/policy" "$NET_HOME/opencode-sandbox" "$T/net-lifecycle/images"
 sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$NET_STATE/policy/installed"
 cp "$SCRIPT" "$NET_REPO/oc-sandbox"
 chmod +x "$NET_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$NET_REPO/"
 mkdir -p "$NET_REPO/tools"
+write_dns_stub "$NET_REPO/tools"
 ln -s "$NET_HOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
 : > "$NET_HOME/opencode-sandbox/oc_net.py"
 net_sandbox_rc=0
 net_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$NET_HOME" PATH="$T/stub:$PATH" \
-  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 STUB_SETUP_DIR="$T/net-lifecycle" \
   "$NET_REPO/oc-sandbox" -n -K -i netbad 2>&1 </dev/null) || net_sandbox_rc=$?
 check "sandbox-linked tools/oc_net.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "missing or unsafe tools/oc_net.py" <<<"$2"' _ "$net_sandbox_rc" "$net_sandbox_out"
 rm -f "$NET_REPO/tools/oc_net.py"
@@ -3069,6 +3100,83 @@ EOF
   check "real: ...and removed once it is unused"    ! has "$ours3"
   "${H[@]}" podman rmi "$IT" "$IT-backup" "$foreign" "$derived" "$dangling" >/dev/null 2>&1 || true
 fi
+
+echo "per-instance host DNS responder and teardown (stubbed; scratch HOME)"
+# 1. validate_host_state refuses symlinked or unsafe DNS artifacts
+dns_h=$T/dns-host-home
+mkdir -p "$dns_h/.local/bin" "$dns_h/.config/systemd/user" "$dns_h/.local/share/oc-sandbox/dns"
+chmod 700 "$dns_h/.local/share/oc-sandbox" "$dns_h/.local/share/oc-sandbox/dns"
+ln -s /bin/true "$dns_h/.local/bin/oc-dns"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses symlinked ~/.local/bin/oc-dns" grep -q 'unsafe host state' <<<"$out"
+rm -f "$dns_h/.local/bin/oc-dns"
+ln -s /etc/hosts "$dns_h/.config/systemd/user/oc-dns.socket"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses symlinked oc-dns.socket" grep -q 'unsafe host state' <<<"$out"
+rm -f "$dns_h/.config/systemd/user/oc-dns.socket"
+printf '{}\n' > "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+chmod 644 "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses non-0600 route-installed.json" grep -q 'unsafe host state' <<<"$out"
+chmod 600 "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+
+# 2. Sandbox-linked tools/oc_dns.py and tools/oc_dns_route.py refused
+DNS_REPO=$(mktemp -d /tmp/oc-dns-sec.XXXXXX) || exit 2
+DNS_BAD_HOME=$T/dns-bad-home
+DNS_BAD_STATE=$DNS_BAD_HOME/.local/share/oc-sandbox
+mkdir -p "$DNS_BAD_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$DNS_BAD_STATE/policy" "$DNS_BAD_HOME/opencode-sandbox" "$T/dns-lifecycle/images"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$DNS_BAD_STATE/policy/installed"
+cp "$SCRIPT" "$DNS_REPO/oc-sandbox"
+chmod +x "$DNS_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$DNS_REPO/"
+mkdir -p "$DNS_REPO/tools"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$DNS_REPO/tools/"
+: > "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py"
+ln -s "$DNS_BAD_HOME/opencode-sandbox/oc_dns.py" "$DNS_REPO/tools/oc_dns.py"
+dns_sb_rc=0
+dns_sb_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$DNS_BAD_HOME" PATH="$T/stub:$PATH" \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 STUB_SETUP_DIR="$T/dns-lifecycle" \
+  "$DNS_REPO/oc-sandbox" -n -K -i dnsbad 2>&1 </dev/null) || dns_sb_rc=$?
+check "sandbox-linked tools/oc_dns.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "could not configure per-instance host DNS" <<<"$2"' _ "$dns_sb_rc" "$dns_sb_out"
+rm -f "$DNS_REPO/tools/oc_dns.py"
+cp "$REPO/tools/oc_dns.py" "$DNS_REPO/tools/"
+dns_ctrl_out=$(bash -c '
+  set -euo pipefail
+  SCRIPT_DIR=$1 SB=$2
+  sb_real=$(/usr/bin/realpath -m -- "$SB")
+  '"$(fn in_sb)"'
+  '"$(fn trusted_path)"'
+  '"$(fn trusted_file)"'
+  '"$(fn oc_dns_helper)"'
+  oc_dns_helper
+' _ "$DNS_REPO" "$DNS_BAD_HOME/opencode-sandbox" 2>&1)
+check "regular tools/oc_dns.py accepted by helper resolver" test "$dns_ctrl_out" = "$(/usr/bin/realpath -e -- "$DNS_REPO/tools/oc_dns.py")"
+rm -rf "$DNS_REPO"
+
+# 3. Plain -d preserves DNS route; -d -a runs teardown-route and retains $STATE on failure
+plain_del_log=$(del -d)
+check "plain -d does not run teardown-route" bash -c '! grep -q "oc-dns teardown-route" <<<"$1"' _ "$plain_del_log"
+all_del_log=$(del -d -a -y)
+check "-d -a invokes teardown-route" grep -q 'oc-dns teardown-route' <<<"$all_del_log"
+seed_default_binding
+mkdir -p "$T/dhome/.local/share/oc-sandbox/dns"
+chmod 700 "$T/dhome/.local/share/oc-sandbox" "$T/dhome/.local/share/oc-sandbox/dns"
+printf '{"version":2}\n' > "$T/dhome/.local/share/oc-sandbox/dns/route-installed.json"
+chmod 600 "$T/dhome/.local/share/oc-sandbox/dns/route-installed.json"
+out=$(pathrun "STUB_DNS_TEARDOWN_FAIL=1" -- -d -a -y)
+check "-d -a teardown-route failure exits non-zero" grep -q 'Cleanup incomplete; state retained' <<<"$out"
+check "-d -a teardown-route failure retains route-installed.json" test -f "$T/dhome/.local/share/oc-sandbox/dns/route-installed.json"
+
+# 4. Real tools/oc_dns.py install-user-units in scratch HOME writes hardened user units
+real_dns_h=$T/real-dns-home
+mkdir -p "$real_dns_h/opencode-sandbox"
+chmod 700 "$real_dns_h" "$real_dns_h/opencode-sandbox"
+python3 -IB "$REPO/tools/oc_dns.py" install-user-units \
+  --home "$real_dns_h" --sandbox-home "$real_dns_h/opencode-sandbox" --script-src "$REPO/tools/oc_dns.py"
+check "real oc_dns.py installs 0755 ~/.local/bin/oc-dns" test "$(stat -c %a "$real_dns_h/.local/bin/oc-dns")" = 755
+check "real oc_dns.py installs hardened oc-dns.socket" grep -q 'SocketMode=0600' "$real_dns_h/.config/systemd/user/oc-dns.socket"
+check "real oc_dns.py installs hardened oc-dns.service without [Install]" \
+  sh -c "grep -q 'TimeoutStopSec=5' '$real_dns_h/.config/systemd/user/oc-dns.service' && ! grep -q '^\[Install\]' '$real_dns_h/.config/systemd/user/oc-dns.service'"
 
 echo; echo "$pass passed, $fail failed"
 (( fail == 0 ))

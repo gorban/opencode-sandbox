@@ -978,6 +978,10 @@ class PublicCliConfigEntryTests(unittest.TestCase):
             encoding="utf-8",
         )
         oc_net_stub.chmod(0o644)
+        for name, body in (("oc_dns.py", "print('already-active')\n"), ("oc_dns_route.py", "# stub\n")):
+            stub_p = checkout / "tools" / name
+            stub_p.write_text(body, encoding="utf-8")
+            stub_p.chmod(0o644)
         recovery.write_text(
             """import json
 import pathlib

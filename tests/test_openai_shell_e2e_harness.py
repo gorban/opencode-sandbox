@@ -592,6 +592,10 @@ class TestAmbientFdImmunity(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(launcher_dir / "tools" / "oc_net.py", 0o644)
+            (launcher_dir / "tools" / "oc_dns.py").write_text("print('already-active')\n", encoding="utf-8")
+            os.chmod(launcher_dir / "tools" / "oc_dns.py", 0o644)
+            (launcher_dir / "tools" / "oc_dns_route.py").write_text("# stub\n", encoding="utf-8")
+            os.chmod(launcher_dir / "tools" / "oc_dns_route.py", 0o644)
 
             # Capture both framed launcher requests without using a real supervisor or provider.
             spec_out = td / "emitted_spec.json"

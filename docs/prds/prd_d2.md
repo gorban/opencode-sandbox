@@ -35,7 +35,7 @@ doesn't exist yet. No `mkcert`/`certutil` on the host; `openssl` and `trust` are
 ## Items
 
 - [x] Choose the suffix and resolver (see Decision).
-- [ ] Inside pods: `--add-host` for the instance's own name (see [prd_d](prd_d.md)).
-- [ ] Cleanup: with the responder, nothing persists. With `/etc/hosts`, mark lines and sweep the ones
-      not matching a live pod on every start and on `-d`.
-- [ ] `-d -a` removes the resolved drop-in (with an admin prompt, like the SELinux module).
+- [x] Inside pods: `--add-host` for the instance's own name (see [prd_d](prd_d.md); PR #362).
+- [x] Cleanup: with the responder, nothing persists. With `/etc/hosts`, mark lines and sweep the ones
+      not matching a live pod on every start and on `-d` (branch `prd-d3-dns`).
+- [x] `-d -a` removes the resolved drop-in (with an admin prompt, like the SELinux module; branch `prd-d3-dns`).
