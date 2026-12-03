@@ -446,6 +446,10 @@ def _terminate_dns_proc(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=1.0)
 
 
+def _dns_eof_error(closed: threading.Event, is_active: Callable[[], bool]) -> str:
+    return _ERR_RELAY_INACTIVE if (closed.is_set() or not is_active()) else _ERR_DNS_FAILED
+
+
 def _finish_dns_reply_line(
     buf: bytearray,
     nl: int,
@@ -475,7 +479,7 @@ def _read_dns_reply_line(
             continue
         chunk = os.read(fd, 4096)
         if not chunk:
-            return None, _ERR_RELAY_INACTIVE if (closed.is_set() or not is_active()) else _ERR_DNS_FAILED
+            return None, _dns_eof_error(closed, is_active)
         buf.extend(chunk)
         nl = buf.find(b"\n")
         if nl != -1:
@@ -857,7 +861,7 @@ class RelayServer:
         try:
             client_sock.settimeout(self._limits.head_timeout_s)
             if not self.is_active():
-                self._send_uniform_refusal(client_sock, started_at, reason="relay_inactive")
+                self._send_uniform_refusal(client_sock, started_at, reason=_ERR_RELAY_INACTIVE)
                 return
             req = parse_strict_http11_head(client_sock, self._limits)
             if req.error is not None:
@@ -959,7 +963,7 @@ class RelayServer:
             )
             return
         if not self.is_active():
-            self._send_uniform_refusal(client_sock, started_at, reason="relay_inactive", host=host, port=port)
+            self._send_uniform_refusal(client_sock, started_at, reason=_ERR_RELAY_INACTIVE, host=host, port=port)
             return
         up_sock = connect_pinned_ip(selected_ip, port, timeout_s=self._limits.upstream_timeout_s)
         if up_sock is None:
