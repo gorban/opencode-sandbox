@@ -75,6 +75,7 @@ SUITES = (
     discover('Google registration storage', 'test_google_registration.py'),
     discover('Google synthetic ACP text adapter', 'test_google_text_adapter.py'),
     discover('Google inert text relay construction', 'test_google_text_relay.py'),
+    discover('Google synthetic tool continuation', 'test_google_tool_continuation.py'),
     Suite(
         'Google native holder evidence offline',
         'docs/prds/spikes/i4c/native-holder/test_evidence.py',
@@ -319,6 +320,7 @@ PYTHON_FILES = (
     'oc_google/google_relay_entry.py',
     'oc_google/text_protocol.py',
     'oc_google/text_turn.py',
+    'oc_google/tool_continuation.py',
     'oc_google/token_diagnostic.py',
     'oc_google/workstation_io.py',
     'oc_orchestrator/__init__.py',
@@ -544,6 +546,7 @@ PYTHON_FILES = (
     'tests/test_google_registration.py',
     'tests/test_google_text_adapter.py',
     'tests/test_google_text_relay.py',
+    'tests/test_google_tool_continuation.py',
     'tests/google_connect_driver.py',
     'tests/google_home_controller.py',
     'tests/google_registration_fixture.py',

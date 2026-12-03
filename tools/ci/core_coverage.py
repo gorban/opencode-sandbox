@@ -107,6 +107,7 @@ PACKAGES = {
         'test_google_registration.py',
         'test_google_text_adapter.py',
         'test_google_text_relay.py',
+        'test_google_tool_continuation.py',
     ),
     'oc_workflow': (
         'test_oc_workflow_module_edges.py',

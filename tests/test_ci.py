@@ -1230,6 +1230,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_registration.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_adapter.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_text_relay.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_google_tool_continuation.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/i4c/native-holder',
              '-p', 'test_evidence.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/i4c/native-holder',
