@@ -184,7 +184,8 @@ isolation** — never `ThreadPoolExecutor` inside one supervised process.
   (`2026-11-21..2026-11-23`, `origin/main` `9b608f43`).
 - [x] Select Option O1-A1 vs O1-A2 (decouple `quality` + add PR `concurrency`).
   **Decided by the owner on 2026-12-02: Option O1-A1**
-  ([PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md)).
+  ([PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md), `#302`, `#306`;
+  implemented in PR `#310` / `5bf4fe92`).
 - [ ] `(decision needed)` Select Option O1-B1 vs O1-B3 (`mise` 403 rate-limit elimination without
   exposing `GITHUB_TOKEN` on PR jobs). The remaining choice covers verified caching and seeding.
 - [x] Remove the GitHub API dependency from the normal locked ShellCheck 0.9.0 install
@@ -193,8 +194,19 @@ isolation** — never `ThreadPoolExecutor` inside one supervised process.
   parallelism / `security.sh` sharding). **Decided by the owner on 2026-12-02: Option O1-C1**
   (keeping 100% of suites and 100% coverage intact; sharding deferred until post-parallelism tail
   timings are measured;
-  [PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md)).
+  [PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md), `#302`, `#306`;
+  implemented in PR `#310` / `5bf4fe92`).
 - [ ] `(decision needed)` Decide whether to adopt Option O1-D (`push` to `main` +
   `$GITHUB_STEP_SUMMARY` suite timings).
-- [ ] Implement selected O1 optimizations after Gate 1 walkthrough review and measure before/after
-  hosted p50/p90 durations, overall failure rate, and `mise` 403 count across >=20 consecutive runs.
+- [x] Implement Phase O-A Item 1 (`O1-A1 + O1-C1`) after Gate 1 walkthrough review (`#302`, `#306`):
+  merged in PR `#310` (`5bf4fe92`), reducing hosted `ubuntu-24.04` `oc-sandbox PR / tests` from
+  `6m 47s` to `2m 45s` across all `138/138` suites (with `quality` overlapped concurrently in
+  `22s`, cutting total `oc-sandbox PR` wall clock from `~7m 14s` to `~2m 51s`, `~2.5x–2.6x`
+  speedup; post-merge `main` Sonar baseline `47150579164` and baselines `47150511197` green).
+- [ ] Follow-up flake fix: resolve the pre-existing 3-thread exposure-hold shutdown race in
+  `oc_openai/session_broker.py` / `tests/test_openai_session_broker.py:690` surfaced once under
+  `--jobs auto` (`_watch_revocation` can `shutdown(SHUT_RDWR)` a newly accepted peer before
+  `_handle_peer` writes `403 Forbidden`).
+- [ ] Implement remaining selected O1 optimizations (`O1-B` caching / `O1-D` timing summaries) and
+  measure before/after hosted p50/p90 durations, overall failure rate, and `mise` 403 count across
+  >=20 consecutive runs.

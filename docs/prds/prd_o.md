@@ -151,7 +151,10 @@ each slice passes Gate 1 walkthrough review:
     `tools/ci/run.py` ([prd_o1](prd_o1.md#latency-reduction-and-reliability-options)).
     **Decided by the owner on 2026-12-02: Option 1 (`O1-A1 + O1-C1`)**, keeping 100% of suites and
     100% coverage intact; Gate 1 walkthrough in
-    [PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md).
+    [PHASE_OA1_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA1_GATE1_WALKTHROUGH.md) (`#302`, `#306`);
+    **implemented in PR `#310` (`5bf4fe92`)** — hosted `oc-sandbox PR` dropped from `~7m 14s`
+    (`tests` `6m 47s` + `quality` `23s`) to `~2m 51s` (`tests` `2m 45s` across all 138 suites +
+    `quality` `22s` concurrently).
   - [ ] `(decision needed)` Choose the `mise` 403 rate-limit remediation + verified toolchain
     caching strategy ([prd_o1](prd_o1.md#option-o1-b-eliminate-mise-403-rate-limit-failures),
     [prd_o3](prd_o3.md#cache-scoping-and-seeding-options)).
