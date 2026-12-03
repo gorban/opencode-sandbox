@@ -30,12 +30,12 @@ Tests on the real rootless Podman host (SELinux enforcing) using locally cached 
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import errno
 import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import signal
 import stat
 import subprocess
@@ -54,7 +54,6 @@ from oc_egress.seccomp import (  # noqa: E402
     AF_NETLINK,
     build_socket_family_seccomp,
     load_base_seccomp,
-    write_seccomp_profile,
 )
 
 PY_IMAGE = "docker.io/library/python:3.14-bookworm"
@@ -68,7 +67,176 @@ PODMAN_BIN = "podman"
 CAP_DROP_ALL = "--cap-drop=ALL"
 NO_NEW_PRIVS = "--security-opt=no-new-privileges"
 TUN_SOCK_NAME = "tun.sock"
+ROUTER_READY_NAME = "router.ready"
+BRIDGE_READY_NAME = "bridge.ready.json"
 SH_BIN = "/bin/sh"
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _write_file_at(dir_fd: int, parent_path: Path, name: str, text: str, mode: int) -> tuple[Path, os.stat_result]:
+    fd = os.open(name, _FILE_CREATE_FLAGS, mode, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, mode)
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return parent_path / name, st
+
+
+def _read_text_at(dir_fd: int, name: str) -> str | None:
+    try:
+        fd = os.open(name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def _clear_dir_fd(dir_fd: int) -> None:
+    for entry in os.listdir(dir_fd):
+        st = os.lstat(entry, dir_fd=dir_fd)
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(entry, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            try:
+                _clear_dir_fd(sub_fd)
+            finally:
+                os.close(sub_fd)
+            os.rmdir(entry, dir_fd=dir_fd)
+        else:
+            os.unlink(entry, dir_fd=dir_fd)
+
+
+@dataclass(frozen=True)
+class _PinnedFile:
+    runtime: _PinnedRuntimeDir
+    parent_fd: int
+    name: str
+    path: Path
+    st: os.stat_result
+
+    def verified_path(self) -> Path:
+        self.runtime.assert_pinned()
+        entry_st = os.lstat(self.name, dir_fd=self.parent_fd)
+        path_st = os.lstat(self.path)
+        if not _same_inode(entry_st, self.st) or not _same_inode(path_st, self.st):
+            raise OSError(f"pinned file changed: {self.path}")
+        return self.path
+
+
+@dataclass(frozen=True)
+class _PinnedSubDir:
+    runtime: _PinnedRuntimeDir
+    name: str
+    path: Path
+    fd: int
+    st: os.stat_result
+
+    def verified_path(self) -> Path:
+        self.runtime.assert_pinned()
+        entry_st = os.lstat(self.name, dir_fd=self.runtime.child_fd)
+        path_st = os.lstat(self.path)
+        if not _same_inode(entry_st, self.st) or not _same_inode(path_st, self.st):
+            raise OSError(f"pinned subdirectory changed: {self.path}")
+        return self.path
+
+    def write_file(self, name: str, text: str, mode: int = 0o600) -> _PinnedFile:
+        self.verified_path()
+        file_path, file_st = _write_file_at(self.fd, self.path, name, text, mode)
+        return _PinnedFile(self.runtime, self.fd, name, file_path, file_st)
+
+    def exists(self, name: str) -> bool:
+        self.verified_path()
+        try:
+            os.lstat(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def read_json_if_exists(self, name: str) -> dict[str, object]:
+        self.verified_path()
+        raw = _read_text_at(self.fd, name)
+        return json.loads(raw) if raw is not None else {"missing": True}
+
+
+@dataclass
+class _PinnedRuntimeDir:
+    path: Path
+    base_path: Path
+    child_name: str
+    base_fd: int
+    child_fd: int
+    base_st: os.stat_result
+    child_st: os.stat_result
+    owner_uid: int
+    _sub_fds: list[int] = field(default_factory=list)
+    _closed: bool = False
+
+    def assert_pinned(self) -> None:
+        if self._closed:
+            raise OSError("pinned runtime directory is closed")
+        entry_st = os.lstat(self.child_name, dir_fd=self.base_fd)
+        base_path_st = os.lstat(self.base_path)
+        child_path_st = os.lstat(self.path)
+        if (
+            not _same_inode(entry_st, self.child_st)
+            or not _same_inode(base_path_st, self.base_st)
+            or not _same_inode(child_path_st, self.child_st)
+        ):
+            raise OSError(f"pinned runtime directory changed: {self.path}")
+
+    def mkdir_sub(self, name: str, mode: int = 0o700) -> _PinnedSubDir:
+        self.assert_pinned()
+        os.mkdir(name, mode, dir_fd=self.child_fd)
+        sub_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=self.child_fd)
+        try:
+            sub_st = os.fstat(sub_fd)
+            if sub_st.st_uid != self.owner_uid or stat.S_IMODE(sub_st.st_mode) != mode:
+                raise RuntimeError(f"subdirectory {name!r} failed mode/owner verification")
+        except BaseException:
+            os.close(sub_fd)
+            raise
+        self._sub_fds.append(sub_fd)
+        return _PinnedSubDir(self, name, self.path / name, sub_fd, sub_st)
+
+    def write_file(self, name: str, text: str, mode: int = 0o600) -> _PinnedFile:
+        self.assert_pinned()
+        file_path, file_st = _write_file_at(self.child_fd, self.path, name, text, mode)
+        return _PinnedFile(self, self.child_fd, name, file_path, file_st)
+
+    def remove_pinned(self) -> None:
+        self.assert_pinned()
+        _clear_dir_fd(self.child_fd)
+        self.assert_pinned()
+        os.rmdir(self.child_name, dir_fd=self.base_fd)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for fd in reversed(self._sub_fds):
+            os.close(fd)
+        self._sub_fds.clear()
+        os.close(self.child_fd)
+        os.close(self.base_fd)
 
 
 def podman_inventory() -> dict[str, list[str]]:
@@ -271,16 +439,13 @@ def _stop_bridge_proc(
 
 
 def probe_s2_1_selinux_tun_custody(
-    seccomp_path: Path,
-    runtime_dir: Path,
+    seccomp_file: _PinnedFile,
+    runtime: _PinnedRuntimeDir,
     cleanup_errors: list[dict[str, object]],
 ) -> dict[str, object]:
     """Empirically verify SELinux blocks direct container_t /dev/net/tun open AND SCM_RIGHTS tun FD passing."""
     mcs = allocate_mcs_pair(430, 840)
-    scm_dir = runtime_dir / "scm-test"
-    scm_dir.mkdir(mode=0o700)
-    ready_file = scm_dir / "ready"
-    res_file = scm_dir / "res.json"
+    scm_dir = runtime.mkdir_sub("scm-test", mode=0o700)
     created_cids: list[str] = []
     created_pods: list[str] = []
     tag = f"s2scm-{os.getpid()}"
@@ -347,10 +512,10 @@ with open("/run/scm/res.json", "w") as f:
                 CAP_DROP_ALL,
                 NO_NEW_PRIVS,
                 f"--security-opt=label=level:{mcs}",
-                f"--security-opt=seccomp={seccomp_path}",
+                f"--security-opt=seccomp={seccomp_file.verified_path()}",
                 SANDBOX_NETWORK_ARG,
                 "-v",
-                f"{scm_dir}:/run/scm:rw,Z",
+                f"{scm_dir.verified_path()}:/run/scm:rw,Z",
                 PY_IMAGE,
                 "python3",
                 "-IB",
@@ -363,7 +528,7 @@ with open("/run/scm/res.json", "w") as f:
         created_cids.append(cid)
 
         deadline = time.monotonic() + 10.0
-        while not ready_file.exists() and time.monotonic() < deadline:
+        while not scm_dir.exists("ready") and time.monotonic() < deadline:
             time.sleep(0.05)
 
         infra_pid = _pod_infra_pid(pod_id)
@@ -390,12 +555,12 @@ os.close(tun_fd)
                 "-IB",
                 "-c",
                 send_script,
-                os.fspath(scm_dir / TUN_SOCK_NAME),
+                os.fspath(scm_dir.verified_path() / TUN_SOCK_NAME),
             ],
             timeout=15.0,
         )
         subprocess.run([PODMAN_BIN, "wait", cid], check=False, timeout=10.0, capture_output=True)
-        scm_res = json.loads(res_file.read_text()) if res_file.exists() else {"missing": True}
+        scm_res = scm_dir.read_json_if_exists("res.json")
         return {"direct_open_in_container_t": direct_res, "scm_rights_tun_fd_to_container_t": scm_res}
     finally:
         _cleanup_containers(created_cids, cleanup_errors)
@@ -403,8 +568,8 @@ os.close(tun_fd)
 
 
 def probe_s2_2_and_s2_3_seqpacket_bridge(
-    seccomp_path: Path,
-    runtime_dir: Path,
+    seccomp_file: _PinnedFile,
+    runtime: _PinnedRuntimeDir,
     cleanup_errors: list[dict[str, object]],
 ) -> dict[str, object]:
     """Run S2-1c/S2-2 (distinct router_mcs != pod_mcs, SOCK_SEQPACKET bridge, router ICMP, TCP/UDP/ICMP/DNS) and S2-3."""
@@ -412,11 +577,7 @@ def probe_s2_2_and_s2_3_seqpacket_bridge(
     created_pods: list[str] = []
     router_mcs = allocate_mcs_pair(431, 841)
     pod_mcs = allocate_mcs_pair(432, 842)
-    handoff_dir = runtime_dir / "handoff"
-    handoff_dir.mkdir(mode=0o700)
-    router_ready = handoff_dir / "router.ready"
-    bridge_ready = handoff_dir / "bridge.ready.json"
-    result_file = handoff_dir / "router.result.json"
+    handoff_dir = runtime.mkdir_sub("handoff", mode=0o700)
     tag = f"s2p2-{os.getpid()}"
     bridge_proc: subprocess.Popen[str] | None = None
     agent_proc: subprocess.Popen[str] | None = None
@@ -553,12 +714,12 @@ with open("/run/handoff/router.result.json", "w") as f:
                 CAP_DROP_ALL,
                 NO_NEW_PRIVS,
                 f"--security-opt=label=level:{router_mcs}",
-                f"--security-opt=seccomp={seccomp_path}",
+                f"--security-opt=seccomp={seccomp_file.verified_path()}",
                 "--sysctl",
                 "net.ipv4.ping_group_range=0 65534",
                 RELAY_NETWORK_ARG,
                 "-v",
-                f"{handoff_dir}:/run/handoff:rw,Z",
+                f"{handoff_dir.verified_path()}:/run/handoff:rw,Z",
                 PY_IMAGE,
                 "python3",
                 "-IB",
@@ -571,9 +732,10 @@ with open("/run/handoff/router.result.json", "w") as f:
         created_cids.append(router_cid)
 
         deadline = time.monotonic() + 10.0
-        while not router_ready.exists() and time.monotonic() < deadline:
+        while not handoff_dir.exists(ROUTER_READY_NAME) and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert router_ready.exists(), "router did not start listening"
+        if not handoff_dir.exists(ROUTER_READY_NAME):
+            raise RuntimeError("router did not start listening")
 
         # Pod-MCS container MUST get EACCES on router's distinct-MCS /run/handoff/tun.sock!
         cross_script = (
@@ -592,10 +754,10 @@ with open("/run/handoff/router.result.json", "w") as f:
                     CAP_DROP_ALL,
                     NO_NEW_PRIVS,
                     f"--security-opt=label=level:{pod_mcs}",
-                    f"--security-opt=seccomp={seccomp_path}",
+                    f"--security-opt=seccomp={seccomp_file.verified_path()}",
                     SANDBOX_NETWORK_ARG,
                     "-v",
-                    f"{handoff_dir}:/run/handoff:ro",
+                    f"{handoff_dir.verified_path()}:/run/handoff:ro",
                     PY_IMAGE,
                     "python3",
                     "-IB",
@@ -608,12 +770,16 @@ with open("/run/handoff/router.result.json", "w") as f:
         )
 
         # Start host-side unconfined_t TUN <-> SOCK_SEQPACKET dumb byte pump
-        bridge_proc = _start_host_tun_seqpacket_bridge(pod_id, handoff_dir / TUN_SOCK_NAME, bridge_ready, ipv6=True)
+        verified_handoff = handoff_dir.verified_path()
+        bridge_proc = _start_host_tun_seqpacket_bridge(
+            pod_id, verified_handoff / TUN_SOCK_NAME, verified_handoff / BRIDGE_READY_NAME, ipv6=True
+        )
         deadline = time.monotonic() + 10.0
-        while not bridge_ready.exists() and time.monotonic() < deadline:
+        while not handoff_dir.exists(BRIDGE_READY_NAME) and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert bridge_ready.exists(), f"bridge failed: {bridge_proc.stderr.read() if bridge_proc.stderr else ''}"
-        bridge_res = json.loads(bridge_ready.read_text())
+        if not handoff_dir.exists(BRIDGE_READY_NAME):
+            raise RuntimeError(f"bridge failed: {bridge_proc.stderr.read() if bridge_proc.stderr else ''}")
+        bridge_res = handoff_dir.read_json_if_exists(BRIDGE_READY_NAME)
 
         agent_script = r"""
 import json, os, socket, struct, subprocess, threading
@@ -738,7 +904,7 @@ print(json.dumps({
                 CAP_DROP_ALL,
                 NO_NEW_PRIVS,
                 f"--security-opt=label=level:{pod_mcs}",
-                f"--security-opt=seccomp={seccomp_path}",
+                f"--security-opt=seccomp={seccomp_file.verified_path()}",
                 "--entrypoint",
                 "/usr/bin/python3",
                 AGENT_IMAGE,
@@ -778,7 +944,7 @@ print(json.dumps({"splicer_127_reply": got}))
                     CAP_DROP_ALL,
                     NO_NEW_PRIVS,
                     f"--security-opt=label=level:{pod_mcs}",
-                    f"--security-opt=seccomp={seccomp_path}",
+                    f"--security-opt=seccomp={seccomp_file.verified_path()}",
                     PY_IMAGE,
                     "python3",
                     "-IB",
@@ -791,14 +957,15 @@ print(json.dumps({"splicer_127_reply": got}))
         )
 
         agent_stdout, agent_stderr = agent_proc.communicate(timeout=15.0)
-        assert agent_proc.returncode == 0, f"agent failed: {agent_stderr}"
+        if agent_proc.returncode != 0:
+            raise RuntimeError(f"agent failed: {agent_stderr}")
         agent_res = json.loads(agent_stdout.strip())
         agent_proc = None
 
         _stop_bridge_proc(bridge_proc, cleanup_errors)
         bridge_proc = None
         subprocess.run([PODMAN_BIN, "wait", router_cid], check=False, timeout=15.0, capture_output=True)
-        router_res = json.loads(result_file.read_text()) if result_file.exists() else {"missing": True}
+        router_res = handoff_dir.read_json_if_exists("router.result.json")
 
         return {
             "s2_1_bridge_setup": bridge_res,
@@ -820,22 +987,17 @@ print(json.dumps({"splicer_127_reply": got}))
 
 
 def probe_s2_4_dind_bridge_over_tun(
-    seccomp_path: Path,
-    runtime_dir: Path,
+    seccomp_file: _PinnedFile,
+    runtime: _PinnedRuntimeDir,
     cleanup_errors: list[dict[str, object]],
 ) -> dict[str, object]:
     """Verify nested Compose-style bridge network + nested seccomp denials inside quay.io/podman/stable over tun0."""
     created_cids: list[str] = []
     created_pods: list[str] = []
     router_mcs = allocate_mcs_pair(441, 851)
-    handoff_dir = runtime_dir / "dind-handoff"
-    handoff_dir.mkdir(mode=0o700)
-    # Dedicated sibling staging dir so dind NEVER mounts runtime_dir / tun.sock / seccomp*.json!
-    dind_work_dir = runtime_dir / "dind-work"
-    dind_work_dir.mkdir(mode=0o755)
-    router_ready = handoff_dir / "router.ready"
-    bridge_ready = handoff_dir / "bridge.ready.json"
-    result_file = handoff_dir / "router.result.json"
+    handoff_dir = runtime.mkdir_sub("dind-handoff", mode=0o700)
+    # Dedicated sibling staging dir so dind NEVER mounts runtime / tun.sock / seccomp*.json!
+    dind_work_dir = runtime.mkdir_sub("dind-work", mode=0o700)
     tag = f"s2p4-{os.getpid()}"
     bridge_proc: subprocess.Popen[str] | None = None
 
@@ -903,10 +1065,10 @@ with open("/run/handoff/router.result.json", "w") as f:
                 CAP_DROP_ALL,
                 NO_NEW_PRIVS,
                 f"--security-opt=label=level:{router_mcs}",
-                f"--security-opt=seccomp={seccomp_path}",
+                f"--security-opt=seccomp={seccomp_file.verified_path()}",
                 RELAY_NETWORK_ARG,
                 "-v",
-                f"{handoff_dir}:/run/handoff:rw,Z",
+                f"{handoff_dir.verified_path()}:/run/handoff:rw,Z",
                 PY_IMAGE,
                 "python3",
                 "-IB",
@@ -919,25 +1081,27 @@ with open("/run/handoff/router.result.json", "w") as f:
         created_cids.append(router_cid)
 
         deadline = time.monotonic() + 10.0
-        while not router_ready.exists() and time.monotonic() < deadline:
+        while not handoff_dir.exists(ROUTER_READY_NAME) and time.monotonic() < deadline:
             time.sleep(0.05)
 
-        bridge_proc = _start_host_tun_seqpacket_bridge(pod_id, handoff_dir / TUN_SOCK_NAME, bridge_ready, ipv6=False)
+        verified_handoff = handoff_dir.verified_path()
+        bridge_proc = _start_host_tun_seqpacket_bridge(
+            pod_id, verified_handoff / TUN_SOCK_NAME, verified_handoff / BRIDGE_READY_NAME, ipv6=False
+        )
         deadline = time.monotonic() + 10.0
-        while not bridge_ready.exists() and time.monotonic() < deadline:
+        while not handoff_dir.exists(BRIDGE_READY_NAME) and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert bridge_ready.exists(), "dind bridge failed to start"
+        if not handoff_dir.exists(BRIDGE_READY_NAME):
+            raise RuntimeError("dind bridge failed to start")
 
-        py_alpine_tar = dind_work_dir / "py_alpine.tar"
+        py_alpine_tar = dind_work_dir.verified_path() / "py_alpine.tar"
         subprocess.check_call(
             [PODMAN_BIN, "save", "-o", os.fspath(py_alpine_tar), PY_ALPINE_IMAGE],
             stdout=subprocess.DEVNULL,
             timeout=30.0,
         )
-        resolv_conf = dind_work_dir / "resolv.conf"
-        resolv_conf.write_text("nameserver 100.64.0.1\n", encoding="ascii")
-        dind_conf = dind_work_dir / "dind-containers.conf"
-        dind_conf.write_text("[containers]\nkeyring = false\n", encoding="ascii")
+        resolv_conf = dind_work_dir.write_file("resolv.conf", "nameserver 100.64.0.1\n", mode=0o600)
+        dind_work_dir.write_file("dind-containers.conf", "[containers]\nkeyring = false\n", mode=0o600)
 
         nf_probe_py = """import ctypes, json, os
 l = ctypes.CDLL(None, use_errno=True)
@@ -951,8 +1115,7 @@ if fd >= 0:
     os.close(fd)
 print(json.dumps({"fd": fd, "errno": e}))
 """
-        nf_probe_script = dind_work_dir / "netfilter_probe.py"
-        nf_probe_script.write_text(nf_probe_py, encoding="ascii")
+        dind_work_dir.write_file("netfilter_probe.py", nf_probe_py, mode=0o600)
 
         # 1. Standard sandbox seccomp (NETLINK_ROUTE=0 only) -> direct NETLINK_NETFILTER ENOSYS + netavark/nft ENOSYS
         dind_std_proc = subprocess.run(
@@ -964,13 +1127,13 @@ print(json.dumps({"fd": fd, "errno": e}))
                 pod_id,
                 "--privileged",
                 "--security-opt=label=disable",
-                f"--security-opt=seccomp={seccomp_path}",
+                f"--security-opt=seccomp={seccomp_file.verified_path()}",
                 "-e",
                 "CONTAINERS_CONF_OVERRIDE=/work/dind-containers.conf",
                 "-v",
-                f"{resolv_conf}:/etc/resolv.conf:ro",
+                f"{resolv_conf.verified_path()}:/etc/resolv.conf:ro",
                 "-v",
-                f"{dind_work_dir}:/work:ro",
+                f"{dind_work_dir.verified_path()}:/work:ro",
                 "--entrypoint",
                 SH_BIN,
                 DIND_IMAGE,
@@ -999,9 +1162,9 @@ print(json.dumps({"fd": fd, "errno": e}))
                 ],
             },
         )
-        dind_seccomp_path = runtime_dir / "seccomp-dind.json"
-        dind_seccomp_path.write_text(json.dumps(dind_seccomp, indent=2) + "\n", encoding="utf-8")
-        os.chmod(dind_seccomp_path, 0o600)
+        dind_seccomp_file = runtime.write_file(
+            "seccomp-dind.json", json.dumps(dind_seccomp, indent=2) + "\n", mode=0o600
+        )
 
         nested_py = """import ctypes, json, os, socket
 l = ctypes.CDLL(None, use_errno=True)
@@ -1040,8 +1203,7 @@ out = {
 }
 print(json.dumps(out))
 """
-        nested_script = dind_work_dir / "nested_probe.py"
-        nested_script.write_text(nested_py, encoding="ascii")
+        dind_work_dir.write_file("nested_probe.py", nested_py, mode=0o600)
 
         dind_cmd = (
             "set -e\n"
@@ -1059,13 +1221,13 @@ print(json.dumps(out))
                 pod_id,
                 "--privileged",
                 "--security-opt=label=disable",
-                f"--security-opt=seccomp={dind_seccomp_path}",
+                f"--security-opt=seccomp={dind_seccomp_file.verified_path()}",
                 "-e",
                 "CONTAINERS_CONF_OVERRIDE=/work/dind-containers.conf",
                 "-v",
-                f"{resolv_conf}:/etc/resolv.conf:ro",
+                f"{resolv_conf.verified_path()}:/etc/resolv.conf:ro",
                 "-v",
-                f"{dind_work_dir}:/work:ro",
+                f"{dind_work_dir.verified_path()}:/work:ro",
                 "--entrypoint",
                 SH_BIN,
                 DIND_IMAGE,
@@ -1079,7 +1241,7 @@ print(json.dumps(out))
         _stop_bridge_proc(bridge_proc, cleanup_errors)
         bridge_proc = None
         subprocess.run([PODMAN_BIN, "wait", router_cid], check=False, timeout=10.0, capture_output=True)
-        router_res = json.loads(result_file.read_text()) if result_file.exists() else {"missing": True}
+        router_res = handoff_dir.read_json_if_exists("router.result.json")
         std_nf_raw = dind_std_proc.stdout.strip().splitlines()[-1] if dind_std_proc.stdout.strip() else ""
         std_nf_sock = json.loads(std_nf_raw) if std_nf_raw.startswith("{") else {"raw": std_nf_raw}
         nested_denials = json.loads(dind_proc.stdout.strip()) if dind_proc.returncode == 0 and dind_proc.stdout.strip().startswith("{") else {"raw": dind_proc.stdout.strip()}
@@ -1099,7 +1261,7 @@ print(json.dumps(out))
 
 
 def probe_s2_5_workload_seccomp_matrix(
-    seccomp_path: Path,
+    seccomp_file: _PinnedFile,
     cleanup_errors: list[dict[str, object]],
 ) -> dict[str, object]:
     """Run real cached workloads under the generated 0600 socket-family seccomp profile."""
@@ -1156,7 +1318,7 @@ def probe_s2_5_workload_seccomp_matrix(
                 SANDBOX_NETWORK_ARG,
                 CAP_DROP_ALL,
                 NO_NEW_PRIVS,
-                f"--security-opt=seccomp={seccomp_path}",
+                f"--security-opt=seccomp={seccomp_file.verified_path()}",
             ]
             if entrypoint is not None:
                 argv.extend(["--entrypoint", entrypoint])
@@ -1271,7 +1433,9 @@ def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
     }
 
 
-_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
 
 
 def _parse_runtime_parts(raw: str) -> list[str]:
@@ -1291,24 +1455,60 @@ def _verify_ancestor_fd(fd: int, owner_uid: int) -> None:
         raise RuntimeError("runtime ancestor must be owned by root or current UID without group/other write bits")
 
 
-def _open_pinned_runtime_base_fd(raw: str, *, euid: int | None = None) -> tuple[int, Path, os.stat_result]:
+def _verify_final_dir_fd(fd: int, owner_uid: int) -> os.stat_result:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("XDG_RUNTIME_DIR is not a directory")
+    if st.st_uid != owner_uid:
+        raise RuntimeError("XDG_RUNTIME_DIR owner mismatch")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        raise RuntimeError("XDG_RUNTIME_DIR mode must be 0700")
+    return st
+
+
+def _open_pinned_runtime_base_fd(
+    raw: str,
+    *,
+    euid: int | None = None,
+    ancestor_euid: int | None = None,
+) -> tuple[int, Path, os.stat_result]:
     """Walk every component of raw with O_DIRECTORY|O_NOFOLLOW and verify private 0700 ownership."""
-    owner_uid = os.geteuid() if euid is None else euid
+    final_uid = os.geteuid() if euid is None else euid
+    anc_uid = final_uid if ancestor_euid is None else ancestor_euid
     parts = _parse_runtime_parts(raw)
     cur_fd = os.open("/", _DIR_OPEN_FLAGS)
     try:
         for part in parts:
-            _verify_ancestor_fd(cur_fd, owner_uid)
+            _verify_ancestor_fd(cur_fd, anc_uid)
             nxt_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = nxt_fd
-        st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner_uid or stat.S_IMODE(st.st_mode) != 0o700:
-            raise RuntimeError("XDG_RUNTIME_DIR must be owned by current UID with exact mode 0700")
+        st = _verify_final_dir_fd(cur_fd, final_uid)
         return cur_fd, Path("/" + "/".join(parts)), st
     except BaseException:
         os.close(cur_fd)
         raise
+
+
+def _rollback_created_child(
+    base_fd: int,
+    base_path: Path,
+    child_name: str,
+    owner_uid: int,
+    child_st: os.stat_result | None,
+    cause: BaseException,
+) -> None:
+    try:
+        entry_st = os.lstat(child_name, dir_fd=base_fd)
+        if not stat.S_ISDIR(entry_st.st_mode) or entry_st.st_uid != owner_uid:
+            raise OSError("created child entry changed before rollback")
+        if child_st is not None and not _same_inode(entry_st, child_st):
+            raise OSError("created child inode changed before rollback")
+        os.rmdir(child_name, dir_fd=base_fd)
+    except OSError as rm_exc:
+        raise RuntimeError(
+            f"runtime directory creation failed ({cause}); child preserved at {base_path / child_name} ({rm_exc})"
+        ) from cause
 
 
 def _create_pinned_runtime_dir(
@@ -1316,134 +1516,221 @@ def _create_pinned_runtime_dir(
     *,
     prefix: str = "oc-s2-spike-",
     euid: int | None = None,
-) -> tuple[Path, int, int, os.stat_result]:
+    ancestor_euid: int | None = None,
+    _after_mkdir_hook: object = None,
+) -> _PinnedRuntimeDir:
     """Create a 0700 child directory bound to the verified base dir_fd and pin its (dev, ino)."""
     owner_uid = os.geteuid() if euid is None else euid
-    base_fd, base_path, base_st = _open_pinned_runtime_base_fd(raw, euid=owner_uid)
+    base_fd, base_path, base_st = _open_pinned_runtime_base_fd(raw, euid=owner_uid, ancestor_euid=ancestor_euid)
     child_fd = -1
+    created_name: str | None = None
+    child_st: os.stat_result | None = None
     try:
         child_name = f"{prefix}{secrets.token_hex(8)}"
         os.mkdir(child_name, 0o700, dir_fd=base_fd)
+        created_name = child_name
+        if callable(_after_mkdir_hook):
+            _after_mkdir_hook(base_path / child_name)
         child_fd = os.open(child_name, _DIR_OPEN_FLAGS, dir_fd=base_fd)
         child_st = os.fstat(child_fd)
         if child_st.st_uid != owner_uid or stat.S_IMODE(child_st.st_mode) != 0o700:
             raise RuntimeError("created runtime directory failed mode/owner verification")
-        runtime_dir = base_path / child_name
-        base_path_st = os.lstat(base_path)
-        child_path_st = os.lstat(runtime_dir)
-        if (base_path_st.st_dev, base_path_st.st_ino) != (base_st.st_dev, base_st.st_ino):
-            raise RuntimeError("runtime base path changed during creation")
-        if (child_path_st.st_dev, child_path_st.st_ino) != (child_st.st_dev, child_st.st_ino):
-            raise RuntimeError("runtime child path changed during creation")
-        return runtime_dir, base_fd, child_fd, child_st
-    except BaseException:
+        runtime = _PinnedRuntimeDir(
+            path=base_path / child_name,
+            base_path=base_path,
+            child_name=child_name,
+            base_fd=base_fd,
+            child_fd=child_fd,
+            base_st=base_st,
+            child_st=child_st,
+            owner_uid=owner_uid,
+        )
+        runtime.assert_pinned()
+        return runtime
+    except BaseException as exc:
         if child_fd >= 0:
             os.close(child_fd)
-        os.close(base_fd)
+        try:
+            if created_name is not None:
+                _rollback_created_child(base_fd, base_path, created_name, owner_uid, child_st, exc)
+        finally:
+            os.close(base_fd)
         raise
 
 
-def _remove_pinned_runtime_dir(runtime_dir: Path, expected_st: os.stat_result) -> None:
-    cur_st = os.lstat(runtime_dir)
-    if (cur_st.st_dev, cur_st.st_ino) != (expected_st.st_dev, expected_st.st_ino):
-        raise OSError("runtime directory device/inode changed before removal")
-    shutil.rmtree(runtime_dir)
-
-
-def _expect_runtime_refused(raw: str, *, euid: int | None = None) -> None:
+def _expect_runtime_refused(
+    raw: str,
+    *,
+    euid: int | None = None,
+    ancestor_euid: int | None = None,
+    match: str | None = None,
+) -> None:
     try:
-        runtime_dir, base_fd, child_fd, child_st = _create_pinned_runtime_dir(raw, euid=euid)
-    except (OSError, RuntimeError):
+        runtime = _create_pinned_runtime_dir(raw, euid=euid, ancestor_euid=ancestor_euid)
+    except (OSError, RuntimeError) as exc:
+        if match is not None and match not in str(exc):
+            raise AssertionError(f"expected {match!r} in error {exc!r} for {raw!r}") from exc
         return
     try:
-        _remove_pinned_runtime_dir(runtime_dir, child_st)
+        runtime.remove_pinned()
     finally:
-        os.close(child_fd)
-        os.close(base_fd)
+        runtime.close()
     raise AssertionError(f"expected refusal for runtime path {raw!r}")
 
 
-def run_offline_self_test() -> int:
-    """Offline regression test for runtime-dir custody and observation gates (zero Podman calls)."""
-    raw_base = os.environ.get("XDG_RUNTIME_DIR", "")
-    root_dir, root_base_fd, root_child_fd, root_st = _create_pinned_runtime_dir(
-        raw_base, prefix="oc-s2-selftest-"
-    )
+def _expect_oserror(fn: object, label: str) -> None:
     try:
-        # 1. Accepted: real 0700 owner-matched directory
-        ok_dir = root_dir / "ok-dir"
-        os.mkdir(ok_dir, 0o700)
-        created, c_base_fd, c_child_fd, c_st = _create_pinned_runtime_dir(os.fspath(ok_dir))
+        fn()  # type: ignore[operator]
+    except OSError:
+        return
+    raise AssertionError(f"expected OSError for {label}")
+
+
+def _selftest_post_create_swap(root: _PinnedRuntimeDir) -> None:
+    swap_base = root.mkdir_sub("swap-base", mode=0o700)
+    pinned = _create_pinned_runtime_dir(os.fspath(swap_base.verified_path()))
+    moved = swap_base.path / "moved-pinned"
+    decoy_marker = "decoy-intact"
+    try:
+        sec_file = pinned.write_file("probe.txt", "ok\n", mode=0o600)
+        sub = pinned.mkdir_sub("sub", mode=0o700)
+        _require(sec_file.verified_path() == pinned.path / "probe.txt", "pinned file path mismatch")
+        _require(sub.verified_path() == pinned.path / "sub", "pinned subdir path mismatch")
+
+        # Swap pinned path with an unrelated decoy directory after creation
+        os.rename(pinned.path, moved)
+        os.mkdir(pinned.path, 0o700)
+        decoy_file = pinned.path / "keep.txt"
+        decoy_file.write_text(decoy_marker, encoding="ascii")
+
+        _expect_oserror(pinned.assert_pinned, "assert_pinned after swap")
+        _expect_oserror(sec_file.verified_path, "file verified_path after swap")
+        _expect_oserror(sub.verified_path, "subdir verified_path after swap")
+        _expect_oserror(lambda: pinned.write_file("late.txt", "no\n"), "write_file after swap")
+        _expect_oserror(pinned.remove_pinned, "remove_pinned after swap")
+        _require(decoy_file.read_text(encoding="ascii") == decoy_marker, "decoy was modified")
+
+        # Restore original pinned entry and verify clean dir_fd removal
+        os.unlink(decoy_file)
+        os.rmdir(pinned.path)
+        os.rename(moved, pinned.path)
+        pinned.remove_pinned()
+        _require(not pinned.path.exists(), "restored pinned dir was not removed")
+    finally:
+        pinned.close()
+
+
+def _selftest_creation_rollback(root: _PinnedRuntimeDir) -> None:
+    rb_base = root.mkdir_sub("rollback-base", mode=0o700)
+    before_entries = sorted(os.listdir(rb_base.fd))
+    try:
+        _create_pinned_runtime_dir(
+            os.fspath(rb_base.verified_path()),
+            _after_mkdir_hook=lambda _p: (_ for _ in ()).throw(RuntimeError("injected post-mkdir failure")),
+        )
+    except RuntimeError as exc:
+        _require("injected post-mkdir failure" in str(exc), f"unexpected rollback error: {exc}")
+    else:
+        raise AssertionError("expected injected creation failure")
+    _require(sorted(os.listdir(rb_base.fd)) == before_entries, "rollback left untracked child behind")
+
+    # Also test when rollback cannot remove non-empty child -> must report child preserved!
+    def _populate_and_fail(child_path: Path) -> None:
+        (child_path / "blocker").write_text("x", encoding="ascii")
+        raise RuntimeError("injected non-empty failure")
+
+    try:
+        _create_pinned_runtime_dir(os.fspath(rb_base.verified_path()), _after_mkdir_hook=_populate_and_fail)
+    except RuntimeError as exc:
+        _require("child preserved at" in str(exc), f"expected preserved child report, got: {exc}")
+    else:
+        raise AssertionError("expected preserved child error")
+
+
+def _selftest_runtime_refusals(root: _PinnedRuntimeDir) -> None:
+    ok_dir = root.mkdir_sub("ok-dir", mode=0o700)
+    created = _create_pinned_runtime_dir(os.fspath(ok_dir.verified_path()))
+    try:
+        _require(created.path.parent == ok_dir.path, "created parent mismatch")
+        _require(stat.S_IMODE(created.child_st.st_mode) == 0o700, "created mode mismatch")
+        created.remove_pinned()
+    finally:
+        created.close()
+
+    reg_file = root.write_file("regular-file", "x", mode=0o600)
+    for bad in ("", "relative/dir", "/", "/var/../run", os.fspath(root.path / "missing"), os.fspath(reg_file.path)):
+        _expect_runtime_refused(bad)
+
+    sym = root.path / "sym"
+    sym.symlink_to(ok_dir.path)
+    nested_ok = ok_dir.path / "nested"
+    os.mkdir(nested_ok, 0o700)
+    _expect_runtime_refused(os.fspath(sym))
+    _expect_runtime_refused(os.fspath(sym) + "/")
+    _expect_runtime_refused(os.fspath(sym / "nested"))
+
+    for mode in (stat.S_IRWXU | stat.S_IRGRP, stat.S_IRWXU | stat.S_ISGID, stat.S_IRUSR | stat.S_IWUSR):
+        bad_mode_dir = root.path / f"mode-{oct(mode)}"
+        os.mkdir(bad_mode_dir, 0o700)
+        os.chmod(bad_mode_dir, mode)
         try:
-            assert created.parent == ok_dir
-            assert stat.S_IMODE(c_st.st_mode) == 0o700
-            _remove_pinned_runtime_dir(created, c_st)
+            _expect_runtime_refused(os.fspath(bad_mode_dir), match="mode must be 0700")
         finally:
-            os.close(c_child_fd)
-            os.close(c_base_fd)
+            os.chmod(bad_mode_dir, 0o700)
 
-        # 2. Refused: unset, relative, root, dot-segment, missing, regular file
-        reg_file = root_dir / "regular-file"
-        reg_file.write_text("x", encoding="ascii")
-        for bad in ("", "relative/dir", "/", "/var/../run", os.fspath(root_dir / "missing"), os.fspath(reg_file)):
-            _expect_runtime_refused(bad)
+    # Ancestor ownership refusal vs final directory ownership refusal (reaching _verify_final_dir_fd)
+    _expect_runtime_refused(os.fspath(ok_dir.path), euid=os.geteuid() + 1, match="runtime ancestor")
+    _expect_runtime_refused(
+        os.fspath(ok_dir.path),
+        euid=os.geteuid() + 1,
+        ancestor_euid=os.geteuid(),
+        match="XDG_RUNTIME_DIR owner mismatch",
+    )
 
-        # 3. Refused: final symlink, trailing-slash symlink, and intermediate symlink
-        sym = root_dir / "sym"
-        sym.symlink_to(ok_dir)
-        nested_ok = ok_dir / "nested"
-        os.mkdir(nested_ok, 0o700)
-        _expect_runtime_refused(os.fspath(sym))
-        _expect_runtime_refused(os.fspath(sym) + "/")
-        _expect_runtime_refused(os.fspath(sym / "nested"))
 
-        # 4. Refused: wrong modes (group-read 0740, setgid 02700, missing-exec 0600) and wrong owner
-        for mode in (stat.S_IRWXU | stat.S_IRGRP, stat.S_IRWXU | stat.S_ISGID, stat.S_IRUSR | stat.S_IWUSR):
-            bad_mode_dir = root_dir / f"mode-{oct(mode)}"
-            os.mkdir(bad_mode_dir, 0o700)
-            os.chmod(bad_mode_dir, mode)
-            try:
-                _expect_runtime_refused(os.fspath(bad_mode_dir))
-            finally:
-                os.chmod(bad_mode_dir, 0o700)
-        _expect_runtime_refused(os.fspath(ok_dir), euid=os.geteuid() + 1)
+def run_offline_self_test() -> int:
+    """Offline regression test for runtime-dir custody, path swaps, rollback, and check gates."""
+    root = _create_pinned_runtime_dir(os.environ.get("XDG_RUNTIME_DIR", ""), prefix="oc-s2-selftest-")
+    try:
+        _selftest_runtime_refusals(root)
+        _selftest_post_create_swap(root)
+        _selftest_creation_rollback(root)
 
-        # 5. Refused: unobserved checks and generic nonzero exits without kernel errnos
         empty = _evaluate_checks({})
-        assert len(empty) == 25 and not any(empty.values())
+        _require(len(empty) == 25 and not any(empty.values()), "empty checks must all be False")
         fake = _evaluate_checks(
             {
                 "s2_2_and_s2_3_seqpacket_bridge": {"s2_2_agent": {"route_mod_rc": 2, "route_mod_stderr": "not found"}},
                 "s2_4_dind_bridge": {"standard_seccomp_dind_rc": 126, "standard_seccomp_dind_err": "unrelated"},
             }
         )
-        assert fake["s2_2_agent_route_mod_eperm"] is False
-        assert fake["s2_4_standard_seccomp_blocks_dind_nft_enosys"] is False
+        _require(fake["s2_2_agent_route_mod_eperm"] is False, "generic route rc must fail")
+        _require(fake["s2_4_standard_seccomp_blocks_dind_nft_enosys"] is False, "generic dind rc must fail")
     finally:
         try:
-            _remove_pinned_runtime_dir(root_dir, root_st)
+            root.remove_pinned()
         finally:
-            os.close(root_child_fd)
-            os.close(root_base_fd)
+            root.close()
     print(json.dumps({"self_test_passed": True}))
     return 0
 
 
 def main() -> int:
-    runtime_dir, base_fd, child_fd, runtime_st = _create_pinned_runtime_dir(os.environ.get("XDG_RUNTIME_DIR", ""))
+    runtime = _create_pinned_runtime_dir(os.environ.get("XDG_RUNTIME_DIR", ""))
     before: dict[str, list[str]] | None = None
     cleanup_errors: list[dict[str, object]] = []
     out: dict[str, object] = {}
     probe_exception: str | None = None
     try:
         before = podman_inventory()
-        seccomp_path = write_seccomp_profile(runtime_dir / "seccomp.json")
-        out["s2_1_selinux_tun_custody"] = probe_s2_1_selinux_tun_custody(seccomp_path, runtime_dir, cleanup_errors)
+        seccomp_profile = build_socket_family_seccomp(load_base_seccomp())
+        seccomp_file = runtime.write_file("seccomp.json", json.dumps(seccomp_profile, indent=2) + "\n", mode=0o600)
+        out["s2_1_selinux_tun_custody"] = probe_s2_1_selinux_tun_custody(seccomp_file, runtime, cleanup_errors)
         out["s2_2_and_s2_3_seqpacket_bridge"] = probe_s2_2_and_s2_3_seqpacket_bridge(
-            seccomp_path, runtime_dir, cleanup_errors
+            seccomp_file, runtime, cleanup_errors
         )
-        out["s2_4_dind_bridge"] = probe_s2_4_dind_bridge_over_tun(seccomp_path, runtime_dir, cleanup_errors)
-        out["s2_5_seccomp_workloads"] = probe_s2_5_workload_seccomp_matrix(seccomp_path, cleanup_errors)
+        out["s2_4_dind_bridge"] = probe_s2_4_dind_bridge_over_tun(seccomp_file, runtime, cleanup_errors)
+        out["s2_5_seccomp_workloads"] = probe_s2_5_workload_seccomp_matrix(seccomp_file, cleanup_errors)
     except Exception as exc:  # noqa: BLE001 - capture exception so final inventory and custody checks always run
         probe_exception = f"{type(exc).__name__}: {exc}"
     finally:
@@ -1462,16 +1749,15 @@ def main() -> int:
         try:
             if all(checks.values()):
                 try:
-                    _remove_pinned_runtime_dir(runtime_dir, runtime_st)
+                    runtime.remove_pinned()
                 except OSError as exc:
-                    cleanup_errors.append({"target": os.fspath(runtime_dir), "op": "rmtree", "error": repr(exc)})
-                    out["preserved_runtime_dir"] = os.fspath(runtime_dir)
+                    cleanup_errors.append({"target": os.fspath(runtime.path), "op": "remove_pinned", "error": repr(exc)})
+                    out["preserved_runtime_dir"] = os.fspath(runtime.path)
                     checks = _evaluate_checks(out)
             else:
-                out["preserved_runtime_dir"] = os.fspath(runtime_dir)
+                out["preserved_runtime_dir"] = os.fspath(runtime.path)
         finally:
-            os.close(child_fd)
-            os.close(base_fd)
+            runtime.close()
     out["checks"] = checks
     out["failed_checks"] = [name for name, passed in checks.items() if not passed]
     out["all_passed"] = all(checks.values())
