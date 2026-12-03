@@ -41,6 +41,19 @@ CORES = {
     'oc_bridge_merge.py': 'bridge_merge_core.py',
     'oc_controller.py': 'test_controller_core.py',
 }
+# Root entry points must reach 100%, like the files in measured packages.
+ROOT_SCRIPTS = {
+    'oc-bridge-unit.py': 'test_bridge_unit_and_setup_lock.py',
+    'oc-bridge.py': 'test_bridge_script.py',
+    'oc-launch-recovery.py': 'test_launch_recovery_and_opencode_run.py',
+    'oc-openai-session.py': 'test_root_entry_points.py',
+    'oc-openai.py': 'test_root_entry_points.py',
+    'oc-opencode-run.py': 'test_launch_recovery_and_opencode_run.py',
+    'oc-opencode-supervisor.py': 'test_opencode_supervisor.py',
+    'oc-opencode-update.py': 'test_opencode_update.py',
+    'oc-orchestrate.py': 'test_root_entry_points.py',
+    'oc-setup-lock.py': 'test_bridge_unit_and_setup_lock.py',
+}
 # Packages measured in full, with the suites that exercise them. Every Python file under each
 # directory must be in the report, and each must reach 100% of its statements and branches.
 # Remove the package from `sonar.coverage.exclusions` (tools/ci/sonar-project.properties) in the
@@ -176,8 +189,11 @@ OWN_SUITE_TIMEOUT = 3600
 # checkout is already a bounded regular-file tree; coverage_check.py reads an ordinary checkout.
 INVENTORY_ENTRY_LIMIT = 5_000
 INVENTORY_BYTE_LIMIT = 32_000_000
-SUITES = tuple(dict.fromkeys([*CORES.values(), *(suite for suites in PACKAGES.values() for suite in suites)]))
-INCLUDE = (*CORES, *(f'{package}/*' for package in PACKAGES))
+SUITES = tuple(dict.fromkeys([
+    *CORES.values(), *ROOT_SCRIPTS.values(),
+    *(suite for suites in PACKAGES.values() for suite in suites),
+]))
+INCLUDE = (*CORES, *ROOT_SCRIPTS, *(f'{package}/*' for package in PACKAGES))
 OMIT = tuple(f'{start}/*' for _, start, _ in OWN_SUITES)
 OWN_INCLUDE = tuple(f'{package}/*' for package, _, _ in OWN_SUITES)
 TEST_DIRECTORIES = frozenset(start for _, start, _ in OWN_SUITES)
@@ -301,10 +317,13 @@ def statement_free(source, name):
 def read_bounded(item, name, budget, directory):
     """Read a regular file in an open directory, without following a link, refusing more than `budget` bytes."""
     descriptor = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
-    with os.fdopen(descriptor, 'rb') as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError(f'Measured path {name} is not a regular file')
-        source = handle.read(budget + 1)
+        with os.fdopen(descriptor, 'rb', closefd=False) as handle:
+            source = handle.read(budget + 1)
+    finally:
+        os.close(descriptor)
     if len(source) > budget:
         raise ValueError('Measured packages exceed the inventory byte limit')
     return source
@@ -398,21 +417,22 @@ def package_sources(root, package, inventory):
 def measured_files(root):
     """The files a report must hold: those with coverable lines, and the statement-free ones.
 
-    Refuses a link anywhere in a measured package, including the package itself, and an inventory
-    beyond the fixed entry and byte limits, which all packages share. A package that does not
-    exist contributes no file.
+    Refuses links at measured paths and an inventory beyond the shared entry or byte limit.
+    An absent root script or package contributes no file. The two cores are always required.
     """
     required, empty = set(CORES), set()
     inventory = Inventory()
     checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        for core in CORES:
+        for name in (*CORES, *ROOT_SCRIPTS):
             try:
-                source = inventory.read(core, core, checkout)
+                source = inventory.read(name, name, checkout)
             except FileNotFoundError:
                 continue
             inventory.count(1)
-            refuse_test_imports(source, core)
+            refuse_test_imports(source, name)
+            if name in ROOT_SCRIPTS:
+                (empty if statement_free(source, name) else required).add(name)
         for package in PACKAGES:
             for name, source in package_sources(checkout, package, inventory):
                 refuse_test_imports(source, name)
