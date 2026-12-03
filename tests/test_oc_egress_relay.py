@@ -2046,7 +2046,7 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 ls.InPodLoopbackSplicer(sym_sock, nonce, policy).start()
 
-            # Regression: startup failure after bind unlinks owned socket; stop unlinks owned socket for clean restart; foreign inode preserved
+            # Regression: startup failure after bind (listen or Thread.start) closes listener and unlinks owned socket
             fail_sock = root / "fail_after_bind.sock"
             sp_fail = ls.InPodLoopbackSplicer(fail_sock, nonce, policy)
             with (
@@ -2055,6 +2055,70 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
             ):
                 sp_fail.start()
             self.assertFalse(fail_sock.exists())
+
+            thread_fail_sock = root / "fail_thread_start.sock"
+            sp_tfail = ls.InPodLoopbackSplicer(thread_fail_sock, nonce, policy)
+            created_socks: list[socket.socket] = []
+            real_sock_cls = socket.socket
+
+            def _track_sock(*args: object, **kwargs: object) -> socket.socket:
+                s = real_sock_cls(*args, **kwargs)  # type: ignore[arg-type]
+                created_socks.append(s)
+                return s
+
+            with (
+                patch("oc_egress.loopback_splicer.socket.socket", side_effect=_track_sock),
+                patch("oc_egress.loopback_splicer.threading.Thread.start", side_effect=RuntimeError("no thread")),
+                self.assertRaises(RuntimeError),
+            ):
+                sp_tfail.start()
+            self.assertFalse(thread_fail_sock.exists())
+            self.assertIsNone(sp_tfail._srv)
+            self.assertIsNone(sp_tfail._thread)
+            self.assertEqual(created_socks[-1].fileno(), -1)
+
+            # HostLoopbackForwarder _bind_listener and watcher Thread.start failure close sockets cleanly
+            fwd_tfail = ls.HostLoopbackForwarder(root, os.getpid(), nonce, policy, static_bindings={0: 3000})
+            fwd_socks: list[socket.socket] = []
+
+            def _track_fwd_sock(*args: object, **kwargs: object) -> socket.socket:
+                s = real_sock_cls(*args, **kwargs)  # type: ignore[arg-type]
+                fwd_socks.append(s)
+                return s
+
+            with (
+                patch("oc_egress.loopback_splicer.socket.socket", side_effect=_track_fwd_sock),
+                patch("oc_egress.loopback_splicer.threading.Thread.start", side_effect=RuntimeError("no thread")),
+                self.assertRaises(RuntimeError),
+            ):
+                fwd_tfail.start()
+            self.assertEqual(fwd_socks[-1].fileno(), -1)
+            self.assertEqual(fwd_tfail.bound_static_ports, {})
+
+            # Watcher thread start failure rolls back static listener without joining an unstarted watcher thread
+            fwd_wfail = ls.HostLoopbackForwarder(
+                root,
+                os.getpid(),
+                nonce,
+                policy,
+                static_bindings={0: 3000},
+                dynamic_bind_ip="127.0.1.9",
+                dynamic_scanner=lambda: (),
+            )
+            real_tstart = threading.Thread.start
+
+            def _fail_watcher_start(self_t: threading.Thread) -> None:
+                if self_t.name == "oc-egress-dyn-watch":
+                    raise RuntimeError("watcher thread failed")
+                real_tstart(self_t)
+
+            with (
+                patch.object(threading.Thread, "start", _fail_watcher_start),
+                self.assertRaises(RuntimeError),
+            ):
+                fwd_wfail.start()
+            self.assertEqual(fwd_wfail.bound_static_ports, {})
+            self.assertIsNone(fwd_wfail._watcher_thread)
 
             restart_sock = root / "restart.sock"
             sp_r1 = ls.InPodLoopbackSplicer(restart_sock, nonce, policy)

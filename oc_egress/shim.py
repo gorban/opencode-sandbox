@@ -15,6 +15,38 @@ DEFAULT_SHIM_IDLE_TIMEOUT_S = 60.0
 _SPLICE_BUF_BYTES = 65536
 
 
+def _send_chunk_nonblocking(dst: socket.socket, chunk: memoryview) -> int | None:
+    try:
+        return dst.send(chunk)
+    except BlockingIOError:
+        return None
+
+
+def _sendall_nonblocking(
+    dst: socket.socket,
+    data: bytes,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
+) -> bool:
+    view = memoryview(data)
+    sent = 0
+    deadline = time.monotonic() + idle_timeout_s
+    while sent < len(view) and not stop_event.is_set():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        _, writable, _ = select.select([], [dst], [], min(0.1, left))
+        if not writable:
+            continue
+        written = _send_chunk_nonblocking(dst, view[sent:])
+        if written is None:
+            continue
+        if written <= 0:
+            return False
+        sent += written
+    return sent == len(view)
+
+
 def sendall_bounded(
     dst: socket.socket,
     data: bytes,
@@ -22,27 +54,10 @@ def sendall_bounded(
     stop_event: threading.Event,
 ) -> bool:
     """Write all bytes to dst non-blockingly using select() bounded by idle_timeout_s and stop_event."""
-    view = memoryview(data)
-    sent = 0
-    deadline = time.monotonic() + idle_timeout_s
     prev_timeout = dst.gettimeout()
     dst.setblocking(False)
     try:
-        while sent < len(view) and not stop_event.is_set():
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return False
-            _, writable, _ = select.select([], [dst], [], min(0.1, left))
-            if not writable:
-                continue
-            try:
-                written = dst.send(view[sent:])
-            except BlockingIOError:
-                continue
-            if written <= 0:
-                return False
-            sent += written
-        return sent == len(view)
+        return _sendall_nonblocking(dst, data, idle_timeout_s, stop_event)
     finally:
         with suppress(OSError):
             dst.settimeout(prev_timeout)

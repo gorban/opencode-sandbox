@@ -304,18 +304,19 @@ class InPodLoopbackSplicer:
             os.chmod(self._sock_path, 0o600)
             srv.listen(self._max_conns)
             srv.settimeout(0.2)
+            thread = threading.Thread(
+                target=self._accept_loop,
+                args=(srv,),
+                name="oc-egress-splicer",
+                daemon=True,
+            )
+            thread.start()
         except BaseException:
             srv.close()
             self._unlink_owned_sock()
             raise
         self._srv = srv
-        self._thread = threading.Thread(
-            target=self._accept_loop,
-            args=(srv,),
-            name="oc-egress-splicer",
-            daemon=True,
-        )
-        self._thread.start()
+        self._thread = thread
         return self._sock_path
 
     def _accept_loop(self, srv: socket.socket) -> None:
@@ -544,17 +545,17 @@ class HostLoopbackForwarder:
             srv.listen(self._max_conns)
             srv.settimeout(0.2)
             actual_port = int(srv.getsockname()[1])
+            stop_evt = threading.Event()
+            thread = threading.Thread(
+                target=self._accept_loop,
+                args=(srv, pod_port, stop_evt),
+                name=f"oc-egress-fwd-{actual_port}",
+                daemon=True,
+            )
+            thread.start()
         except BaseException:
             srv.close()
             raise
-        stop_evt = threading.Event()
-        thread = threading.Thread(
-            target=self._accept_loop,
-            args=(srv, pod_port, stop_evt),
-            name=f"oc-egress-fwd-{actual_port}",
-            daemon=True,
-        )
-        thread.start()
         return _BoundListener(bind_ip, actual_port, pod_port, srv, thread, stop_evt)
 
     def _close_listener(self, listener: _BoundListener) -> None:
@@ -572,10 +573,11 @@ class HostLoopbackForwarder:
                     self._static_listeners[listener.host_port] = listener
             if self._dynamic_bind_ip is not None and self._dynamic_scanner is not None:
                 self.sync_dynamic_listeners()
-                self._watcher_thread = threading.Thread(
+                watcher = threading.Thread(
                     target=self._watcher_loop, name="oc-egress-dyn-watch", daemon=True
                 )
-                self._watcher_thread.start()
+                watcher.start()
+                self._watcher_thread = watcher
         except BaseException:
             self.stop()
             raise
