@@ -534,6 +534,30 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                     accept_ack(case.owner, ack)
                 self.assert_closed(case)
 
+    def test_queued_edit_predating_initial_arming_sample_cannot_change_draft(self):
+        case = self.make_composer()
+        case.session = case.open()
+        display = case.session.display(case.owner)
+        initial = composer._DisplayAck(case.observe(), display.render_generation, display.draft.digest)
+        queued_edit = composer._Replace(case.observe(), display.draft.revision, b"queued input")
+        case.observe()
+        case.session.arm(case.owner, initial)
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.session.edit(case.owner, queued_edit)
+        self.assert_closed(case)
+
+    def test_queued_enter_predating_draft_arming_sample_cannot_submit(self):
+        case = self.make_composer()
+        case.arm()
+        draft = case.session.edit(case.owner, composer._Replace(case.observe(), 0, b"visible draft"))
+        acknowledged = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest)
+        queued_enter = composer._Enter(case.observe(), 2, draft.revision, draft.digest)
+        case.observe()
+        case.session.ack_draft(case.owner, acknowledged)
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.session.enter(case.owner, queued_enter)
+        self.assert_closed(case)
+
     def test_literal_rejections_keep_the_prior_draft_and_advance_event_time(self):
         case = self.make_composer()
         case.arm()

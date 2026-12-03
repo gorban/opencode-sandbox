@@ -260,7 +260,7 @@ class _Composer:
         self._display_offered = False
         self._render_generation = pins.initial_render_generation
         self._draft = _DraftRender(b"", 0, sha256(b"").hexdigest())
-        self._last_event = opened
+        self._event_floor = opened
         self._last_current = current
         self._displayed_at = None
         self._draft_displayed_at = None
@@ -296,9 +296,16 @@ class _Composer:
 
     def _observe(self, observation: _Observation, *, after: int = -1) -> None:
         timestamp = _observed_time(observation, self._selection, self._pins)
-        _require(timestamp > max(self._last_event, after))
+        _require(timestamp > max(self._event_floor, after))
         _require(timestamp <= self._current())
-        self._last_event = timestamp
+        self._event_floor = timestamp
+
+    def _arm_visible_draft(self, moment: _BootMoment, generation: int) -> None:
+        # Input must follow the owner's currentness check that reopens delivery.
+        self._event_floor = self._last_current
+        self._draft_displayed_at = moment
+        self._render_generation = generation
+        self._state = _State.ARMED
 
     def display(self, owner: _Owner) -> _Display:
         with self._operation(owner):
@@ -314,8 +321,7 @@ class _Composer:
             _require((ack.render_generation, ack.digest) == (self._render_generation, self._draft.digest))
             self._observe(ack.observation, after=self._last_current)
             self._displayed_at = ack.observation.moment
-            self._draft_displayed_at = self._displayed_at
-            self._state = _State.ARMED
+            self._arm_visible_draft(self._displayed_at, ack.render_generation)
 
     def edit(self, owner: _Owner, event: _Replace | _Paste) -> _DraftRender:
         with self._operation(owner):
@@ -335,9 +341,7 @@ class _Composer:
             _require(type(ack.render_generation) is int and ack.render_generation > self._render_generation)
             self._match_draft(ack.revision, ack.digest)
             self._observe(ack.observation, after=self._last_current)
-            self._render_generation = ack.render_generation
-            self._draft_displayed_at = ack.observation.moment
-            self._state = _State.ARMED
+            self._arm_visible_draft(ack.observation.moment, ack.render_generation)
 
     def enter(self, owner: _Owner, event: _Enter) -> None:
         with self._operation(owner):
