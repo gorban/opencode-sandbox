@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from dataclasses import dataclass
 import ipaddress
@@ -418,6 +417,79 @@ def _default_audit_sink(record: dict[str, Any]) -> None:
     sys.stderr.flush()
 
 
+class _BoundedDnsResolver:
+    """Isolated per-lookup DNS runner with bounded worker retirement so stalls cannot starve healthy lookups."""
+
+    def __init__(
+        self,
+        resolver: Callable[[str, int], list[IPAddress]],
+        max_workers: int,
+    ) -> None:
+        self._resolver = resolver
+        self._worker_slots = threading.BoundedSemaphore(max_workers)
+        self._closed = threading.Event()
+
+    def close(self) -> None:
+        self._closed.set()
+
+    def _run_lookup(
+        self,
+        host: str,
+        port: int,
+        outcome: list[object],
+        done: threading.Event,
+    ) -> None:
+        try:
+            outcome[0] = self._resolver(host, port)
+        except Exception:
+            outcome[1] = "dns_lookup_failed"
+        finally:
+            done.set()
+            self._worker_slots.release()
+
+    def resolve(
+        self,
+        host: str,
+        port: int,
+        timeout_s: float,
+        is_active: Callable[[], bool],
+    ) -> tuple[list[IPAddress], str | None]:
+        if self._closed.is_set():
+            return [], "dns_resolver_closed"
+        if not self._worker_slots.acquire(blocking=False):
+            return [], "dns_resolver_saturated"
+        outcome: list[object] = [[], None]
+        done = threading.Event()
+        worker = threading.Thread(
+            target=self._run_lookup,
+            args=(host, port, outcome, done),
+            name="oc-egress-dns",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except BaseException:
+            self._worker_slots.release()
+            raise
+        return self._wait_for_outcome(outcome, done, timeout_s, is_active)
+
+    def _wait_for_outcome(
+        self,
+        outcome: list[object],
+        done: threading.Event,
+        timeout_s: float,
+        is_active: Callable[[], bool],
+    ) -> tuple[list[IPAddress], str | None]:
+        deadline = time.monotonic() + timeout_s
+        while not self._closed.is_set() and is_active():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return [], "dns_lookup_timeout"
+            if done.wait(timeout=min(0.1, left)):
+                return outcome[0], outcome[1]  # type: ignore[return-value]
+        return [], "relay_inactive"
+
+
 class RelayServer:
     """Confined L7 registries-only proxy server bound to a Unix domain socket."""
 
@@ -450,9 +522,9 @@ class RelayServer:
         self._sleeper = sleeper
         self._slots = threading.BoundedSemaphore(self._limits.max_concurrent_conns)
         self._streams = ActiveStreamRegistry()
-        self._dns_pool = ThreadPoolExecutor(
-            max_workers=min(16, self._limits.max_concurrent_conns),
-            thread_name_prefix="oc-egress-dns",
+        self._dns_runner = _BoundedDnsResolver(
+            lambda host, port: self._resolver(host, port),
+            max_workers=max(4, min(32, self._limits.max_concurrent_conns * 2)),
         )
         self._srv: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -523,7 +595,7 @@ class RelayServer:
                 self._srv.close()
             self._srv = None
         self._streams.revoke_all()
-        self._dns_pool.shutdown(wait=False, cancel_futures=True)
+        self._dns_runner.close()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -604,26 +676,7 @@ class RelayServer:
             self._slots.release()
 
     def _resolve_with_deadline(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
-        try:
-            future = self._dns_pool.submit(self._resolver, host, port)
-        except RuntimeError:
-            return [], "dns_resolver_closed"
-        deadline = time.monotonic() + self._limits.upstream_timeout_s
-        while self.is_active():
-            left = deadline - time.monotonic()
-            if left <= 0:
-                future.cancel()
-                return [], "dns_lookup_timeout"
-            try:
-                return future.result(timeout=min(0.1, left)), None
-            except FutureTimeoutError:
-                continue
-            except CancelledError:
-                return [], "relay_inactive"
-            except OSError:
-                return [], "dns_lookup_failed"
-        future.cancel()
-        return [], "relay_inactive"
+        return self._dns_runner.resolve(host, port, self._limits.upstream_timeout_s, self.is_active)
 
     def _resolve_and_filter(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
         snap = self._get_snapshot()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import CancelledError
 import ipaddress
 import os
 from pathlib import Path
@@ -1071,12 +1070,15 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 s1.close()
                 s2.close()
 
-            # Bounded DNS resolution: slow resolver times out cleanly, revocation aborts DNS, closed pool fails closed
+            # Bounded isolated DNS resolution: stalled lookup retires without starving healthy lookups,
+            # hard retirement cap fails closed (dns_resolver_saturated), worker.start() failure releases slot,
+            # revocation aborts wait, and closed resolver fails closed!
             revoked.clear()
             dns_release = threading.Event()
 
-            def slow_resolver(_h: str, _p: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-                dns_release.wait(timeout=2.0)
+            def mixed_resolver(host: str, _p: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+                if host == "registry.npmjs.org":
+                    dns_release.wait(timeout=2.0)
                 return [ipaddress.IPv4Address("1.1.1.1")]
 
             relay_dns = RelayServer(
@@ -1086,37 +1088,67 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 get_snapshot=lambda: snap[0],
                 route_checker=_AllowRouteChecker(),
                 revoked_event=revoked,
-                limits=RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.0, upstream_timeout_s=0.15),
-                resolver=slow_resolver,
+                limits=RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.0, upstream_timeout_s=0.12),
+                resolver=mixed_resolver,
                 audit_sink=audits.append,
                 clock=lambda: 101.0,
             )
             try:
+                # 1. Stalled lookup times out and releases client connection slot
                 s_d1, s_d2 = socket.socketpair()
                 s_d2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
                 relay_dns.handle_client_conn(s_d1)
                 self.assertEqual(s_d2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
                 self.assertEqual(audits[-1]["reason"], "dns_lookup_timeout")
                 s_d2.close()
-                # Connection slot was released cleanly!
                 self.assertTrue(relay_dns._slots.acquire(blocking=False))
                 relay_dns._slots.release()
 
-                # Cancelled future during stop() fails closed without raising CancelledError
-                fake_fut = MagicMock()
-                fake_fut.result.side_effect = CancelledError()
-                with patch.object(relay_dns._dns_pool, "submit", return_value=fake_fut):
-                    self.assertEqual(relay_dns._resolve_with_deadline("registry.npmjs.org", 443), ([], "relay_inactive"))
+                # 2. Healthy lookup STILL SUCCEEDS immediately even while stalled worker #1 is still blocked!
+                self.assertEqual(
+                    relay_dns._resolve_with_deadline("healthy.example", 443),
+                    ([ipaddress.IPv4Address("1.1.1.1")], None),
+                )
 
-                # Revocation aborts in-flight DNS lookup immediately
+                # 3. Exhaust remaining retired worker slots (4 total for max_concurrent_conns=1) -> dns_resolver_saturated!
+                for _ in range(3):
+                    self.assertEqual(
+                        relay_dns._resolve_with_deadline("registry.npmjs.org", 443),
+                        ([], "dns_lookup_timeout"),
+                    )
+                self.assertEqual(
+                    relay_dns._resolve_with_deadline("healthy.example", 443),
+                    ([], "dns_resolver_saturated"),
+                )
+
+                # Release stalled workers and wait for worker slots to be reclaimed
+                dns_release.set()
+                reclaim_deadline = time.monotonic() + 2.0
+                while time.monotonic() < reclaim_deadline:
+                    ips_ok, err_ok = relay_dns._resolve_with_deadline("healthy.example", 443)
+                    if err_ok is None:
+                        self.assertEqual(ips_ok, [ipaddress.IPv4Address("1.1.1.1")])
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("DNS worker slots were not reclaimed after stalled lookups finished")
+
+                # 4. Thread.start failure inside _BoundedDnsResolver releases worker slot cleanly
+                with (
+                    patch("oc_egress.relay.threading.Thread.start", side_effect=RuntimeError("no threads")),
+                    self.assertRaises(RuntimeError),
+                ):
+                    relay_dns._resolve_with_deadline("healthy.example", 443)
+
+                # 5. Revocation aborts in-flight DNS wait immediately
                 revoked.set()
-                ips_rev, err_rev = relay_dns._resolve_with_deadline("registry.npmjs.org", 443)
+                ips_rev, err_rev = relay_dns._resolve_with_deadline("healthy.example", 443)
                 self.assertEqual((ips_rev, err_rev), ([], "relay_inactive"))
                 revoked.clear()
             finally:
                 dns_release.set()
                 relay_dns.stop()
-            # Closed DNS pool fails closed without raising
+            # 6. Closed DNS runner fails closed without raising
             self.assertEqual(relay_dns._resolve_with_deadline("registry.npmjs.org", 443), ([], "dns_resolver_closed"))
             revoked.clear()
 

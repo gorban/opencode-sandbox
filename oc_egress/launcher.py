@@ -167,13 +167,15 @@ def _resolve_trusted_mount_source(source: Path, expected_uid: int) -> str:
 
 def _render_validated_sandbox_mounts(
     extra_mounts: tuple[SandboxMount, ...],
-    egress: str,
-    protected_sources: tuple[Path, ...],
+    mandatory_protected: tuple[Path, ...],
+    extra_protected: tuple[Path, ...],
     expected_uid: int,
 ) -> list[str]:
-    protected_norm = [_norm_abs_posix(os.path.realpath(egress))]
-    for p in protected_sources:
-        protected_norm.append(_norm_abs_posix(os.path.realpath(os.fspath(p))))
+    protected_norm: list[str] = []
+    for p in (*mandatory_protected, *extra_protected):
+        raw_p = _validate_abs_path(p, "protected_source")
+        protected_norm.append(_norm_abs_posix(raw_p))
+        protected_norm.append(_norm_abs_posix(os.path.realpath(raw_p)))
     rendered: list[str] = []
     for mount in extra_mounts:
         if not isinstance(mount, SandboxMount):
@@ -197,16 +199,47 @@ def _validate_abs_path(path: Path, label: str) -> str:
 
 
 @dataclass(frozen=True)
-class RelayContainerSpec:
-    """Validated launch specification for the confined Placement 4-D relay container."""
+class EgressLaunchState:
+    """Authoritative per-instance launch custody shared between relay and sandbox containers."""
 
-    name: str
-    image: str
     mcs_level: str
     seccomp_profile: Path
     egress_dir: Path
     ctrl_dir: Path
     nonce_dir: Path
+
+    def __post_init__(self) -> None:
+        normalized_mcs = validate_mcs_level(self.mcs_level)
+        object.__setattr__(self, "mcs_level", normalized_mcs)
+        seccomp = _validate_abs_path(self.seccomp_profile, _SECCOMP_LABEL)
+        egress = _validate_abs_path(self.egress_dir, "egress_dir")
+        ctrl = _validate_abs_path(self.ctrl_dir, "ctrl_dir")
+        nonce = _validate_abs_path(self.nonce_dir, "nonce_dir")
+        resolved_dirs = [_norm_abs_posix(os.path.realpath(p)) for p in (egress, ctrl, nonce)]
+        if any(d == "/" for d in resolved_dirs):
+            raise ValueError("egress_dir, ctrl_dir, and nonce_dir cannot resolve to filesystem root")
+        if (
+            _paths_overlap(resolved_dirs[0], resolved_dirs[1])
+            or _paths_overlap(resolved_dirs[0], resolved_dirs[2])
+            or _paths_overlap(resolved_dirs[1], resolved_dirs[2])
+        ):
+            raise ValueError("egress_dir, ctrl_dir, and nonce_dir must resolve to non-overlapping paths")
+        resolved_seccomp = _norm_abs_posix(os.path.realpath(seccomp))
+        if resolved_seccomp == "/" or any(_paths_overlap(resolved_seccomp, d) for d in resolved_dirs):
+            raise ValueError("seccomp_profile must not resolve to '/' or overlap egress, ctrl, or nonce directories")
+
+    def mandatory_protected_sources(self) -> tuple[Path, ...]:
+        """Authoritative host paths intrinsically excluded from sandbox extra_mounts."""
+        return (self.egress_dir, self.ctrl_dir, self.nonce_dir, self.seccomp_profile)
+
+
+@dataclass(frozen=True)
+class RelayContainerSpec:
+    """Validated launch specification for the confined Placement 4-D relay container."""
+
+    name: str
+    image: str
+    launch: EgressLaunchState
     command: tuple[str, ...]
     podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
 
@@ -214,16 +247,15 @@ class RelayContainerSpec:
 def build_relay_podman_args(spec: RelayContainerSpec) -> list[str]:
     """Build hardened Podman run argv for the confined Placement 4-D relay container."""
     name = _validate_container_name(spec.name)
-    mcs = validate_mcs_level(spec.mcs_level)
     image = _validate_non_option_token(spec.image, "relay image")
+    if not isinstance(spec.launch, EgressLaunchState):
+        raise ValueError("relay spec.launch must be an EgressLaunchState instance")
     if not spec.command:
         raise ValueError("relay spec requires non-empty command")
-    seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
-    egress = _validate_abs_path(spec.egress_dir, "egress_dir")
-    ctrl = _validate_abs_path(spec.ctrl_dir, "ctrl_dir")
-    nonce = _validate_abs_path(spec.nonce_dir, "nonce_dir")
-    if len({egress, ctrl, nonce}) != 3:
-        raise ValueError("egress_dir, ctrl_dir, and nonce_dir must be distinct paths")
+    seccomp = os.fspath(spec.launch.seccomp_profile)
+    egress = os.fspath(spec.launch.egress_dir)
+    ctrl = os.fspath(spec.launch.ctrl_dir)
+    nonce = os.fspath(spec.launch.nonce_dir)
     return [
         *spec.podman_cmd,
         "run",
@@ -233,7 +265,7 @@ def build_relay_podman_args(spec: RelayContainerSpec) -> list[str]:
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        f"{_LABEL_LEVEL_OPT}{mcs}",
+        f"{_LABEL_LEVEL_OPT}{spec.launch.mcs_level}",
         f"{_SECCOMP_OPT}{seccomp}",
         RELAY_NETWORK_ARG,
         "-v",
@@ -253,9 +285,7 @@ class SandboxContainerSpec:
 
     name: str
     image: str
-    mcs_level: str
-    seccomp_profile: Path
-    egress_dir: Path
+    launch: EgressLaunchState
     command: tuple[str, ...]
     podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
     extra_mounts: tuple[SandboxMount, ...] = ()
@@ -267,16 +297,17 @@ class SandboxContainerSpec:
 def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
     """Build hardened Podman run argv for a --network=none sandbox (never mounts ctrl/nonce or :Z)."""
     name = _validate_container_name(spec.name)
-    mcs = validate_mcs_level(spec.mcs_level)
     image = _validate_non_option_token(spec.image, "sandbox image")
+    if not isinstance(spec.launch, EgressLaunchState):
+        raise ValueError("sandbox spec.launch must be an EgressLaunchState instance")
     if not spec.command:
         raise ValueError("sandbox spec requires non-empty command")
-    seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
-    egress = _validate_abs_path(spec.egress_dir, "egress_dir")
+    seccomp = os.fspath(spec.launch.seccomp_profile)
+    egress = os.fspath(spec.launch.egress_dir)
     owner_uid = os.getuid() if spec.expected_source_uid is None else spec.expected_source_uid
     validated_mounts = _render_validated_sandbox_mounts(
         spec.extra_mounts,
-        egress,
+        spec.launch.mandatory_protected_sources(),
         spec.protected_sources,
         owner_uid,
     )
@@ -289,7 +320,7 @@ def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        f"{_LABEL_LEVEL_OPT}{mcs}",
+        f"{_LABEL_LEVEL_OPT}{spec.launch.mcs_level}",
         f"{_SECCOMP_OPT}{seccomp}",
         SANDBOX_NETWORK_ARG,
         # Sandbox mounts egress dir :ro ONLY (never :Z, which would relabel away from relay MCS)

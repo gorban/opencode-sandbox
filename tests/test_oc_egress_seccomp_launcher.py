@@ -16,6 +16,7 @@ from oc_egress.launcher import (
     RELAY_NETWORK_ARG,
     RELAY_NONCE_MOUNT_TARGET,
     SANDBOX_NETWORK_ARG,
+    EgressLaunchState,
     RelayContainerSpec,
     SandboxContainerSpec,
     SandboxMount,
@@ -204,23 +205,41 @@ class LauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
             root = Path(tmp)
             seccomp = root / "seccomp.json"
+            seccomp.write_text("{}", encoding="ascii")
             egress = root / "egress"
             ctrl = root / "ctrl"
             nonce = root / "nonce"
             work = root / "work"
-            for d in (egress, ctrl, nonce, work):
+            extra_secret = root / "extra_secret"
+            for d in (egress, ctrl, nonce, work, extra_secret):
                 d.mkdir()
             work_resolved = os.path.realpath(os.fspath(work))
+            launch = EgressLaunchState(
+                mcs_level="s0:c20,c10",
+                seccomp_profile=seccomp,
+                egress_dir=egress,
+                ctrl_dir=ctrl,
+                nonce_dir=nonce,
+            )
+            self.assertEqual(launch.mcs_level, "s0:c10,c20")
+
+            # EgressLaunchState rejects root, duplicate, overlapping dirs, or overlapping seccomp_profile
+            with self.assertRaises(ValueError):
+                EgressLaunchState("s0:c1,c2", Path("rel/seccomp.json"), egress, ctrl, nonce)
+            with self.assertRaises(ValueError):
+                EgressLaunchState("s0:c1,c2", seccomp, Path("/"), ctrl, nonce)
+            with self.assertRaises(ValueError):
+                EgressLaunchState("s0:c1,c2", seccomp, egress, egress, nonce)
+            with self.assertRaises(ValueError):
+                EgressLaunchState("s0:c1,c2", seccomp, egress, egress / "nested", nonce)
+            with self.assertRaises(ValueError):
+                EgressLaunchState("s0:c1,c2", egress / "seccomp.json", egress, ctrl, nonce)
 
             relay_args = build_relay_podman_args(
                 RelayContainerSpec(
                     name="oc-egress-relay-1",
                     image="registry.example/relay:latest",
-                    mcs_level="s0:c10,c20",
-                    seccomp_profile=seccomp,
-                    egress_dir=egress,
-                    ctrl_dir=ctrl,
-                    nonce_dir=nonce,
+                    launch=launch,
                     command=("python3", "-m", "oc_egress.relay"),
                 )
             )
@@ -237,12 +256,9 @@ class LauncherTests(unittest.TestCase):
                 SandboxContainerSpec(
                     name="oc-box-1",
                     image="registry.example/box:latest",
-                    mcs_level="s0:c10,c20",
-                    seccomp_profile=seccomp,
-                    egress_dir=egress,
+                    launch=launch,
                     command=("npm", "ci"),
                     extra_mounts=(SandboxMount(work, Path("/work"), frozenset({"ro", "noexec"})),),
-                    protected_sources=(ctrl, nonce),
                     env=(("HTTPS_PROXY", "http://127.0.0.1:8080"),),
                 )
             )
@@ -270,39 +286,23 @@ class LauncherTests(unittest.TestCase):
 
             # Validation failures
             with self.assertRaises(ValueError):
-                build_relay_podman_args(
-                    RelayContainerSpec("bad/name", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
-                )
+                build_relay_podman_args(RelayContainerSpec("bad/name", "img", launch, ("cmd",)))
             with self.assertRaises(ValueError):
-                build_relay_podman_args(
-                    RelayContainerSpec("ok", "", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
-                )
+                build_relay_podman_args(RelayContainerSpec("ok", "", launch, ("cmd",)))
             with self.assertRaises(ValueError):
-                build_relay_podman_args(
-                    RelayContainerSpec("ok", "--privileged", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
-                )
+                build_relay_podman_args(RelayContainerSpec("ok", "--privileged", launch, ("cmd",)))
             with self.assertRaises(ValueError):
-                build_relay_podman_args(
-                    RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ())
-                )
+                build_relay_podman_args(RelayContainerSpec("ok", "img", launch, ()))
             with self.assertRaises(ValueError):
-                build_relay_podman_args(
-                    RelayContainerSpec("ok", "img", "s0:c1,c2", Path("rel/seccomp.json"), egress, ctrl, nonce, ("cmd",))
-                )
+                build_relay_podman_args(RelayContainerSpec("ok", "img", "not-launch", ("cmd",)))  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                build_relay_podman_args(
-                    RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, egress, nonce, ("cmd",))
-                )
+                build_sandbox_podman_args(SandboxContainerSpec("ok", "", launch, ("cmd",)))
             with self.assertRaises(ValueError):
-                build_sandbox_podman_args(
-                    SandboxContainerSpec("ok", "", "s0:c1,c2", seccomp, egress, ("cmd",))
-                )
+                build_sandbox_podman_args(SandboxContainerSpec("ok", "img", launch, ()))
             with self.assertRaises(ValueError):
-                build_sandbox_podman_args(
-                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ())
-                )
+                build_sandbox_podman_args(SandboxContainerSpec("ok", "img", "not-launch", ("cmd",)))  # type: ignore[arg-type]
 
-            # Typed SandboxMount validation rejects non-Path, relative, '..', ':', ',', control chars, bad/conflicting opts
+            # Typed SandboxMount validation rejects non-Path, relative, '..', ':', ',', control chars, bad/conflicting/implicit opts
             with self.assertRaises(ValueError):
                 SandboxMount("/work", Path("/work"))  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
@@ -326,7 +326,7 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_sandbox_podman_args(
                     SandboxContainerSpec(
-                        "ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), extra_mounts=("/work:/work:ro",)  # type: ignore[arg-type]
+                        "ok", "img", launch, ("cmd",), extra_mounts=("/work:/work:ro",)  # type: ignore[arg-type]
                     )
                 )
 
@@ -350,47 +350,55 @@ class LauncherTests(unittest.TestCase):
                         SandboxContainerSpec(
                             "ok",
                             "img",
-                            "s0:c1,c2",
-                            seccomp,
-                            egress,
+                            launch,
                             ("cmd",),
                             extra_mounts=(SandboxMount(work, bad_dst),),
                         )
                     )
 
-            # Protected host sources (egress, child, ancestor, symlink to ctrl/root/colon-dir, protected '/') rejected
+            # Mandatory launch custody protects egress, ctrl, nonce, seccomp (and symlinks/ancestors) EVEN WHEN protected_sources=()!
             egress_sub = egress / "sub"
             egress_sub.mkdir()
             link_to_ctrl = root / "link_ctrl"
             link_to_ctrl.symlink_to(ctrl)
+            link_to_nonce = root / "link_nonce"
+            link_to_nonce.symlink_to(nonce)
             link_to_root = root / "link_root"
             link_to_root.symlink_to(Path("/"))
             colon_dir = root / "bad:dir"
             colon_dir.mkdir()
             link_to_colon = root / "link_colon"
             link_to_colon.symlink_to(colon_dir)
-            for bad_src in (egress, egress_sub, root, link_to_ctrl, link_to_root, link_to_colon):
+            for bad_src in (egress, egress_sub, ctrl, nonce, seccomp, root, link_to_ctrl, link_to_nonce, link_to_root, link_to_colon):
                 with self.assertRaises(ValueError):
                     build_sandbox_podman_args(
                         SandboxContainerSpec(
                             "ok",
                             "img",
-                            "s0:c1,c2",
-                            seccomp,
-                            egress,
+                            launch,
                             ("cmd",),
                             extra_mounts=(SandboxMount(bad_src, Path("/alt")),),
-                            protected_sources=(ctrl, nonce),
                         )
                     )
+
+            # Optional protected_sources remains strictly additive on top of mandatory launch exclusions
             with self.assertRaises(ValueError):
                 build_sandbox_podman_args(
                     SandboxContainerSpec(
                         "ok",
                         "img",
-                        "s0:c1,c2",
-                        seccomp,
-                        egress,
+                        launch,
+                        ("cmd",),
+                        extra_mounts=(SandboxMount(extra_secret, Path("/alt")),),
+                        protected_sources=(extra_secret,),
+                    )
+                )
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec(
+                        "ok",
+                        "img",
+                        launch,
                         ("cmd",),
                         extra_mounts=(SandboxMount(work, Path("/alt")),),
                         protected_sources=(Path("/"),),
@@ -403,9 +411,7 @@ class LauncherTests(unittest.TestCase):
                     SandboxContainerSpec(
                         "ok",
                         "img",
-                        "s0:c1,c2",
-                        seccomp,
-                        egress,
+                        launch,
                         ("cmd",),
                         extra_mounts=(SandboxMount(work, Path("/alt")),),
                         expected_source_uid=os.getuid() + 9999,
@@ -419,9 +425,7 @@ class LauncherTests(unittest.TestCase):
                     SandboxContainerSpec(
                         "ok",
                         "img",
-                        "s0:c1,c2",
-                        seccomp,
-                        egress,
+                        launch,
                         ("cmd",),
                         extra_mounts=(SandboxMount(work, Path("/alt")),),
                     )
@@ -430,11 +434,11 @@ class LauncherTests(unittest.TestCase):
             # CLI option injection via env keys/values or build tag/build_args rejected
             with self.assertRaises(ValueError):
                 build_sandbox_podman_args(
-                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("-BAD", "1"),))
+                    SandboxContainerSpec("ok", "img", launch, ("cmd",), env=(("-BAD", "1"),))
                 )
             with self.assertRaises(ValueError):
                 build_sandbox_podman_args(
-                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("A=B", "1"),))
+                    SandboxContainerSpec("ok", "img", launch, ("cmd",), env=(("A=B", "1"),))
                 )
             with self.assertRaises(ValueError):
                 build_image_podman_args("relative", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "t:1")
