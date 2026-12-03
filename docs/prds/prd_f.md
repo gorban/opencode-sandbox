@@ -249,11 +249,18 @@ Recommended setup:
          promotes a verified `C,,` cert (`recovered_installed`) or performs verified rollback on
          trust mismatch, and `uninstall_all` removes only a fingerprint-matching cert.
        - Promotion failed **after** `os.replace` (post-replacement directory `fsync` error, leaving
-         on-disk `"installed"`): if rollback removed the cert, next `install_ca` sees the cert
-         absent with a matching-fingerprint record, deduplicates `(db, nickname)`, and re-installs
-         cleanly, while `uninstall_all` sees the cert absent (`already_gone`) and drops the record;
-         if rollback did not remove the cert, next `install_ca` sees it valid (`already_present`)
-         and `uninstall_all` removes it by matching fingerprint.
+         on-disk `"installed"`):
+         - If rollback removed the cert: next `install_ca` sees the cert absent with a
+           matching-fingerprint record, deduplicates `(db, nickname)`, and re-installs cleanly;
+           `uninstall_all` sees the cert absent (`already_gone`) and drops the record.
+         - If rollback failed (leaving the cert or an unverified DB state): next `install_ca`
+           reports `already_present` **only** when the DB verifies with a matching fingerprint and
+           `C,,` trust, and otherwise refuses while preserving the record (`trust_mismatch` if `C,,`
+           is missing, `collision` if another cert is present, or `failed_target` if the DB or
+           query cannot be verified). `uninstall_all` removes the cert (`removed`) only when the DB
+           verifies and the fingerprint still matches, leaves a swapped foreign cert untouched
+           (`left_untouched`), and retains the record (`failed_remove`) whenever the DB, removal,
+           or post-delete check cannot be verified.
   4. *Before `-D`*: for each recorded db only (both `"installed"` and `"pending"` entries, checked
      against the canonical allowlist), read the cert currently under that nickname. Fingerprint
      equals the recorded one: re-verify live path == pinned `dir_fd` inode, run `certutil -D`,

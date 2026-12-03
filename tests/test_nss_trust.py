@@ -637,6 +637,47 @@ class NssTrustTests(unittest.TestCase):
         self.assertEqual(self._read_records()[0]["state"], "installed")
         self.assertIn(NICK_A, json.loads((db / "cert9.db").read_text()))
         nt.atomic_write_records(ca_dir, [])
+        (db / "cert9.db").write_text("{}", encoding="utf-8")
+
+        # 9c) Promotion failure AFTER os.replace when verified_rollback ALSO fails (cert remains in DB with on-disk
+        # "installed" record): verify refusal/record retention when trust or DB cannot be verified, already_present
+        # only when verified matching cert+C,, trust, and clean uninstall_all removal once DB is healthy.
+        self.runner.hooks["exec"] = (
+            lambda t, a, s: subprocess.CompletedProcess(a, 1, b"", b"rollback -D fail")
+            if (t == "certutil" and a[0] == "-D")
+            else None
+        )
+        run_post_replace_dir_fsync_fail()
+        self.runner.hooks.clear()
+        self.assertEqual(self._read_records()[0]["state"], "installed")
+        self.assertIn(NICK_A, json.loads((db / "cert9.db").read_text()))
+
+        # Missing C,, trust refuses with trust_mismatch and preserves record.
+        (db / "cert9.db").write_text(json.dumps({NICK_A: {"trust": ",,", "pems": [PEM_A]}}), encoding="utf-8")
+        r_tm = nt.install_ca(self.runner, self.ca_pem, self.ca_state, [db], home=self.home)
+        self.assertEqual([x.outcome for x in r_tm], ["trust_mismatch"])
+        self.assertEqual(len(self._read_records()), 1)
+
+        # Unverifiable DB query refuses install (failed_target) and retains record on uninstall (failed_remove).
+        self.runner.hooks["exec"] = lambda t, a, s: (
+            subprocess.CompletedProcess(a, 1, b"", b"db err") if t == "certutil" else None
+        )
+        r_ft = nt.install_ca(self.runner, self.ca_pem, self.ca_state, [db], home=self.home)
+        self.assertEqual([x.outcome for x in r_ft], ["failed_target"])
+        u_fr = nt.uninstall_all(self.runner, self.ca_state, home=self.home)
+        self.assertEqual([x.outcome for x in u_fr], ["failed_remove"])
+        self.assertEqual(len(self._read_records()), 1)
+        self.runner.hooks.clear()
+
+        # Once cert+C,, trust verifies cleanly, install_ca reports already_present and uninstall_all removes cleanly.
+        (db / "cert9.db").write_text(json.dumps({NICK_A: {"trust": "C,,", "pems": [PEM_A]}}), encoding="utf-8")
+        r_ap = nt.install_ca(self.runner, self.ca_pem, self.ca_state, [db], home=self.home)
+        self.assertEqual([x.outcome for x in r_ap], ["already_present"])
+        self.assertEqual(len(self._read_records()), 1)
+        u_ok = nt.uninstall_all(self.runner, self.ca_state, home=self.home)
+        self.assertEqual([x.outcome for x in u_ok], ["removed"])
+        self.assertEqual(self._read_records(), [])
+        self.assertEqual(json.loads((db / "cert9.db").read_text()), {})
 
         # 10) verified_rollback failure branches (-D rc!=0, tamper exception).
         ctx = nt.TrustContext(self.runner, ht.sandbox_roots(self.sandbox, self.base_env), self.home.resolve(), None, None)
