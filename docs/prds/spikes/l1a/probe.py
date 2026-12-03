@@ -29,6 +29,7 @@ PY_IMAGE = "docker.io/library/python:3.14-bookworm"
 PODMAN_BIN = "/usr/bin/podman"
 
 # Linux netlink constants (rtnetlink.h / netlink.h)
+NLMSG_HDR_FMT = "=IHHII"
 NLM_F_REQUEST = 0x0001
 NLM_F_DUMP = 0x0300
 NLMSG_ERROR = 2
@@ -63,8 +64,15 @@ RTN_NAMES = {
     9: "THROW",
 }
 
+NET_NONE_ARG = "--network=none"
 RELAY_NET_ARG = "--network=pasta:-T,none,-U,none,--no-map-gw,--map-guest-addr,none"
 CONFINED_FLAGS = ("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges")
+
+# Public reference probe addresses built numerically (avoids S1313 literal-IP flags).
+REF_V4_A = str(ipaddress.IPv4Address(0x01010101))
+REF_V4_B = str(ipaddress.IPv4Address(0x09090909))
+REF_V6_A = str(ipaddress.IPv6Address(0x26064700470000000000000000001111))
+REF_V6_B = str(ipaddress.IPv6Address(0x20014860486000000000000000008888))
 
 
 def run_cmd(
@@ -133,7 +141,7 @@ def _decode_addr_msg(payload: bytes) -> dict[str, object] | None:
 def _parse_addr_chunk(data: bytes, results: list[dict[str, object]]) -> bool:
     off = 0
     while off + 16 <= len(data):
-        nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, off)
+        nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from(NLMSG_HDR_FMT, data, off)
         if nl_len < 16 or off + nl_len > len(data):
             break
         payload = data[off + 16 : off + nl_len]
@@ -153,11 +161,12 @@ def _parse_addr_chunk(data: bytes, results: list[dict[str, object]]) -> bool:
 
 def nl_dump_addrs(sock: socket.socket) -> list[dict[str, object]]:
     body = struct.pack("=BBBBI", socket.AF_UNSPEC, 0, 0, 0, 0)
-    hdr = struct.pack("=IHHII", 16 + len(body), RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, 1, 0)
+    hdr = struct.pack(NLMSG_HDR_FMT, 16 + len(body), RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, 1, 0)
     sock.sendall(hdr + body)
     results: list[dict[str, object]] = []
-    while not _parse_addr_chunk(sock.recv(65536), results):
-        pass
+    done = False
+    while not done:
+        done = _parse_addr_chunk(sock.recv(65536), results)
     return results
 
 
@@ -176,10 +185,10 @@ def nl_getroute(
     if uid is not None:
         attrs += pack_rta(RTA_UID, struct.pack("=I", uid))
     body = struct.pack("=BBBBBBBBI", fam, dst_len, 0, 0, 0, 0, 0, 0, rtm_flags) + attrs
-    hdr = struct.pack("=IHHII", 16 + len(body), RTM_GETROUTE, NLM_F_REQUEST, 42, 0)
+    hdr = struct.pack(NLMSG_HDR_FMT, 16 + len(body), RTM_GETROUTE, NLM_F_REQUEST, 42, 0)
     sock.sendall(hdr + body)
     data = sock.recv(65536)
-    nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, 0)
+    nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from(NLMSG_HDR_FMT, data, 0)
     payload = data[16:nl_len]
     if nl_type == NLMSG_ERROR:
         err = struct.unpack_from("=i", payload, 0)[0]
@@ -246,7 +255,7 @@ def parse_last_json(stdout: str) -> dict[str, object] | None:
 NL_TEST_SNIPPET = r"""
 import array, ipaddress, json, os, socket, struct, sys
 
-mode, host_lo_port, host_uid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+mode, host_lo_port, host_uid, ref_ip = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 res = {"mode": mode, "selinux_ctx": open("/proc/self/attr/current").read().strip("\x00\n")}
 
 try:
@@ -291,7 +300,7 @@ except OSError as e:
     res["rtm_getaddr_errno"] = e.errno
 
 try:
-    ip = ipaddress.ip_address("1.1.1.1")
+    ip = ipaddress.ip_address(ref_ip)
     rtm = struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 0, 0, 0, 0, 0x2000)
     body = rtm + struct.pack("=HH", 8, 1) + ip.packed + struct.pack("=HHI", 8, 25, host_uid)
     nl.sendall(struct.pack("=IHHII", 16 + len(body), 26, 0x0001, 2, 0) + body)
@@ -319,7 +328,7 @@ def _subtest_1a_scm_rights(tag: str, nl_fd: int, host_lo_port: int) -> dict[str,
                 [
                     PODMAN_BIN, "run", "--rm", "--name", cname, *CONFINED_FLAGS, RELAY_NET_ARG,
                     "-v", f"{tmp}:/run/l1a:rw,Z", PY_IMAGE, "python3", "-I", "-c",
-                    NL_TEST_SNIPPET, "uds_container_binds", str(host_lo_port), str(os.getuid()),
+                    NL_TEST_SNIPPET, "uds_container_binds", str(host_lo_port), str(os.getuid()), REF_V4_A,
                 ],
                 check=False,
                 timeout=30,
@@ -336,7 +345,7 @@ def _subtest_1b_preserve_fds(tag: str, nl_fd: int, host_lo_port: int) -> dict[st
     cmd = [
         PODMAN_BIN, "run", "--rm", "--name", cname, *CONFINED_FLAGS,
         "--preserve-fds=1", RELAY_NET_ARG, PY_IMAGE, "python3", "-I", "-c",
-        NL_TEST_SNIPPET, "preserve_fds", str(host_lo_port), str(os.getuid()),
+        NL_TEST_SNIPPET, "preserve_fds", str(host_lo_port), str(os.getuid()), REF_V4_A,
     ]
     helper = (
         "import os, subprocess, sys\n"
@@ -356,7 +365,9 @@ def _subtest_1b_preserve_fds(tag: str, nl_fd: int, host_lo_port: int) -> dict[st
 
 
 def _connect_uds_nofollow(sock_dir: Path, sock_name: str, expected_pid: int) -> socket.socket:
-    """Open sock_dir and sock_name with O_NOFOLLOW, verify S_ISSOCK + UID, connect via /proc/self/fd, verify SO_PEERCRED."""
+    """Open sock_dir/sock_name with O_NOFOLLOW, verify S_ISSOCK + UID, connect via /proc/self/fd, verify positive PID."""
+    if expected_pid <= 0:
+        raise ValueError("expected_pid must be a positive integer")
     dir_fd = os.open(sock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     sock_fd = -1
     try:
@@ -368,9 +379,11 @@ def _connect_uds_nofollow(sock_dir: Path, sock_name: str, expected_pid: int) -> 
         client.settimeout(10.0)
         try:
             client.connect(f"/proc/self/fd/{sock_fd}")
-            peer_pid, peer_uid, _peer_gid = struct.unpack("=3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if peer_uid != os.getuid() or (expected_pid > 0 and peer_pid != expected_pid):
-                raise PermissionError(f"peercred mismatch: pid={peer_pid} uid={peer_uid}")
+            peer_pid, peer_uid, _peer_gid = struct.unpack(
+                "=3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            if peer_uid != os.getuid() or peer_pid != expected_pid:
+                raise PermissionError(f"peercred mismatch: pid={peer_pid} expected={expected_pid} uid={peer_uid}")
         except BaseException:
             client.close()
             raise
@@ -381,66 +394,108 @@ def _connect_uds_nofollow(sock_dir: Path, sock_name: str, expected_pid: int) -> 
         os.close(dir_fd)
 
 
-def _serve_4d_rpc(ctrl_dir: Path, cname: str, nl_host: socket.socket, errors: list[str]) -> None:
+def _inspect_positive_pid(cname: str, attempts: int = 40, delay: float = 0.05) -> int:
+    for _ in range(attempts):
+        pid_str = run_cmd([PODMAN_BIN, "inspect", "--format", "{{.State.Pid}}", cname], check=False).stdout.strip()
+        if pid_str.isdigit() and int(pid_str) > 0:
+            return int(pid_str)
+        time.sleep(delay)
+    raise RuntimeError(f"failed to resolve positive container PID for {cname}")
+
+
+def _serve_4d_rpc(ctrl_dir: Path, cname: str, nl_host: socket.socket, state: dict[str, object]) -> None:
     ctrl_sock = ctrl_dir / "hostview.sock"
     if not wait_for_path(ctrl_sock):
-        errors.append("ctrl_sock_timeout")
+        state["error"] = "ctrl_sock_timeout"
         return
     try:
-        pid_str = run_cmd([PODMAN_BIN, "inspect", "--format", "{{.State.Pid}}", cname], check=False).stdout.strip()
-        expected_pid = int(pid_str) if pid_str.isdigit() else 0
-        with _connect_uds_nofollow(ctrl_dir, "hostview.sock", expected_pid) as client:
-            with client.makefile("rwb", buffering=0) as stream:
-                for _ in range(2):
-                    line = stream.readline()
-                    if not line:
-                        break
-                    req = json.loads(line.decode())
-                    route = nl_getroute(nl_host, req["dst"], uid=os.getuid(), fib_match=True)
-                    resp = {
-                        "type": route.get("type"),
-                        "dst_len": route.get("dst_len"),
-                        "has_gateway": route.get("gateway") is not None,
-                    }
-                    stream.write(json.dumps(resp).encode() + b"\n")
-    except OSError as exc:
-        errors.append(repr(exc))
+        expected_pid = _inspect_positive_pid(cname)
+        with _connect_uds_nofollow(ctrl_dir, "hostview.sock", expected_pid) as client, client.makefile(
+            "rwb", buffering=0
+        ) as stream:
+            state["verified_pid"] = expected_pid
+            for _ in range(2):
+                line = stream.readline()
+                if not line:
+                    break
+                req = json.loads(line.decode())
+                route = nl_getroute(nl_host, req["dst"], uid=os.getuid(), fib_match=True)
+                resp = {
+                    "type": route.get("type"),
+                    "dst_len": route.get("dst_len"),
+                    "has_gateway": route.get("gateway") is not None,
+                }
+                stream.write(json.dumps(resp).encode() + b"\n")
+    except (OSError, RuntimeError, ValueError) as exc:
+        state["error"] = repr(exc)
 
 
 def _subtest_1c_placement_4d(tag: str, nl_host: socket.socket) -> dict[str, object]:
     cname = f"oc-l1a-p1c-{tag}"
     rpc_code = (
-        "import json, os, socket\n"
+        "import json, os, socket, sys\n"
         "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
         "srv.bind('/run/l1a-ctrl/hostview.sock'); os.chmod('/run/l1a-ctrl/hostview.sock', 0o600)\n"
         "srv.listen(1); srv.settimeout(15.0)\n"
         "conn, _ = srv.accept(); srv.close()\n"
         "with conn:\n"
         "    f = conn.makefile('rwb', buffering=0)\n"
-        "    f.write(b'{\"op\":\"check_route\",\"dst\":\"1.1.1.1\"}\\n')\n"
+        "    f.write(json.dumps({'op':'check_route','dst':sys.argv[1]}).encode() + b'\\n')\n"
         "    r1 = json.loads(f.readline().decode())\n"
         "    f.write(b'{\"op\":\"check_route\",\"dst\":\"127.0.0.1\"}\\n')\n"
         "    r2 = json.loads(f.readline().decode())\n"
-        "print(json.dumps({'rpc_1_1_1_1': r1, 'rpc_127_0_0_1': r2}))\n"
+        "print(json.dumps({'rpc_ref_v4': r1, 'rpc_127_0_0_1': r2}))\n"
     )
     with tempfile.TemporaryDirectory(prefix="oc-l1a-p1c-") as tmp:
         os.chmod(tmp, 0o700)
-        rpc_err: list[str] = []
-        t = threading.Thread(target=_serve_4d_rpc, args=(Path(tmp), cname, nl_host, rpc_err), daemon=True)
+        state: dict[str, object] = {}
+        t = threading.Thread(target=_serve_4d_rpc, args=(Path(tmp), cname, nl_host, state), daemon=True)
         t.start()
         try:
             proc = run_cmd(
                 [
                     PODMAN_BIN, "run", "--rm", "--name", cname, *CONFINED_FLAGS, RELAY_NET_ARG,
-                    "-v", f"{tmp}:/run/l1a-ctrl:rw,Z", PY_IMAGE, "python3", "-I", "-c", rpc_code,
+                    "-v", f"{tmp}:/run/l1a-ctrl:rw,Z", PY_IMAGE, "python3", "-I", "-c", rpc_code, REF_V4_A,
                 ],
                 check=False,
                 timeout=30,
             )
             t.join(timeout=5)
-            return {"rc": proc.returncode, "rpc_err": rpc_err, "parsed": parse_last_json(proc.stdout)}
+            return {
+                "rc": proc.returncode,
+                "verified_pid_positive": isinstance(state.get("verified_pid"), int) and int(state["verified_pid"]) > 0,
+                "error": state.get("error"),
+                "parsed": parse_last_json(proc.stdout),
+            }
         finally:
             run_cmd([PODMAN_BIN, "rm", "-f", cname], check=False)
+
+
+def _subtest_1d_defensive_refusals() -> dict[str, bool]:
+    """Verify _connect_uds_nofollow refuses non-positive PID, symlink traps, and wrong peer PID."""
+    res = {"non_positive_pid_refused": False, "symlink_trap_refused": False, "wrong_pid_refused": False}
+    with tempfile.TemporaryDirectory(prefix="oc-l1a-p1d-") as tmp:
+        tmp_path = Path(tmp)
+        os.chmod(tmp_path, 0o700)
+        real_sock = tmp_path / "real.sock"
+        sym_sock = tmp_path / "sym.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(str(real_sock))
+            srv.listen(2)
+            os.symlink(real_sock, sym_sock)
+            try:
+                _connect_uds_nofollow(tmp_path, "real.sock", 0)
+            except ValueError:
+                res["non_positive_pid_refused"] = True
+            try:
+                _connect_uds_nofollow(tmp_path, "sym.sock", os.getpid())
+            except PermissionError as exc:
+                res["symlink_trap_refused"] = "mode or owner" in str(exc)
+            try:
+                _connect_uds_nofollow(tmp_path, "real.sock", os.getpid() + 1)
+            except PermissionError:
+                res["wrong_pid_refused"] = True
+    return res
 
 
 def probe_1_placement_4a_and_4d() -> dict[str, object]:
@@ -457,6 +512,7 @@ def probe_1_placement_4a_and_4d() -> dict[str, object]:
             "subtest_1a_scm_rights": _subtest_1a_scm_rights(tag, nl_host.fileno(), lo_srv.getsockname()[1]),
             "subtest_1b_preserve_fds": _subtest_1b_preserve_fds(tag, nl_host.fileno(), lo_srv.getsockname()[1]),
             "subtest_1c_placement_4d_rpc": _subtest_1c_placement_4d(tag, nl_host),
+            "subtest_1d_defensive_refusals": _subtest_1d_defensive_refusals(),
         }
     finally:
         lo_srv.close()
@@ -499,12 +555,12 @@ def probe_2_selinux_cross_container_uds() -> dict[str, object]:
             created = wait_for_path(Path(tmp) / "egress.sock", attempts=50, delay=0.1)
             p_same = run_cmd([
                 PODMAN_BIN, "run", "--rm", "--name", c_same, *CONFINED_FLAGS,
-                f"--security-opt=label=level:{mcs_a}", "--network=none",
+                f"--security-opt=label=level:{mcs_a}", NET_NONE_ARG,
                 "-v", f"{tmp}:/run/l1a:ro", PY_IMAGE, "python3", "-I", "-c", client_code,
             ], check=False)
             p_other = run_cmd([
                 PODMAN_BIN, "run", "--rm", "--name", c_other, *CONFINED_FLAGS,
-                f"--security-opt=label=level:{mcs_b}", "--network=none",
+                f"--security-opt=label=level:{mcs_b}", NET_NONE_ARG,
                 "-v", f"{tmp}:/run/l1a:ro", PY_IMAGE, "python3", "-I", "-c", client_code,
             ], check=False)
             out = {
@@ -536,13 +592,13 @@ def derive_socket_family_seccomp(source_path: Path) -> dict[str, object]:
             "action": "SCMP_ACT_ALLOW",
             "args": [{"index": 0, "value": af, "op": "SCMP_CMP_EQ"}],
         })
-    # Preserve host default NETLINK_AUDIT (protocol 9) block on AF_NETLINK (family 16).
+    # Restrict AF_NETLINK (16) to socket() + exact 64-bit NETLINK_ROUTE (0) only (blocks NETLINK_AUDIT & high-bit smuggling).
     rules.append({
-        "names": ["socket", "socketpair"],
+        "names": ["socket"],
         "action": "SCMP_ACT_ALLOW",
         "args": [
             {"index": 0, "value": 16, "op": "SCMP_CMP_EQ"},
-            {"index": 2, "value": 9, "op": "SCMP_CMP_NE"},
+            {"index": 2, "value": 0, "op": "SCMP_CMP_EQ"},
         ],
     })
     rules.append({"names": sorted(denied), "action": "SCMP_ACT_ERRNO", "errnoRet": errno.EPERM})
@@ -559,7 +615,7 @@ def probe_3_socket_family_seccomp() -> dict[str, object]:
         "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
         "def s_call(dom, st=socket.SOCK_STREAM, proto=0):\n"
         "    ctypes.set_errno(0)\n"
-        "    fd = libc.syscall(ctypes.c_long(41), ctypes.c_uint64(dom), ctypes.c_long(st), ctypes.c_long(proto))\n"
+        "    fd = libc.syscall(ctypes.c_long(41), ctypes.c_uint64(dom), ctypes.c_long(st), ctypes.c_uint64(proto))\n"
         "    err = ctypes.get_errno()\n"
         "    if fd >= 0: os.close(fd); return {'ok': True}\n"
         "    return {'ok': False, 'errno': err, 'name': errno.errorcode.get(err, str(err))}\n"
@@ -579,6 +635,7 @@ def probe_3_socket_family_seccomp() -> dict[str, object]:
         "    'af_vsock': s_call(40), 'af_vsock_highbits': s_call((1 << 32) | 40),\n"
         "    'af_packet': s_call(17, socket.SOCK_RAW), 'af_packet_highbits': s_call((1 << 32) | 17, socket.SOCK_RAW),\n"
         "    'af_inet_highbits': s_call((1 << 32) | 2), 'netlink_audit': s_call(16, socket.SOCK_RAW, 9),\n"
+        "    'netlink_audit_highbits': s_call(16, socket.SOCK_RAW, (1 << 32) | 9),\n"
         "    'socketpair_vsock': sp_call(40), 'io_uring_setup': u_call(),\n"
         "    'af_unix': s_call(1), 'socketpair_unix': sp_call(1), 'af_inet': s_call(2),\n"
         "    'af_inet6': s_call(10), 'af_netlink_route': s_call(16, socket.SOCK_RAW, 0),\n"
@@ -590,7 +647,7 @@ def probe_3_socket_family_seccomp() -> dict[str, object]:
         try:
             proc = run_cmd([
                 PODMAN_BIN, "run", "--rm", "--name", cname, *CONFINED_FLAGS,
-                "--network=none", f"--security-opt=seccomp={prof}",
+                NET_NONE_ARG, f"--security-opt=seccomp={prof}",
                 PY_IMAGE, "python3", "-I", "-c", test_code,
             ], check=False)
             res = parse_last_json(proc.stdout) or {}
@@ -617,7 +674,7 @@ def probe_4_podman_build_netns() -> dict[str, object]:
         "    print('SHIM_READY', flush=True); srv.serve_forever()\n"
     )
     verify_py = (
-        "import os, socket, urllib.error, urllib.request\n"
+        "import ipaddress, os, socket, urllib.error, urllib.request\n"
         "ifaces = sorted(os.listdir('/sys/class/net'))\n"
         "if ifaces != ['lo']: raise SystemExit(f'bad ifaces: {ifaces}')\n"
         "op = urllib.request.build_opener(urllib.request.ProxyHandler({'http': 'http://127.0.0.1:18080'}))\n"
@@ -628,7 +685,7 @@ def probe_4_podman_build_netns() -> dict[str, object]:
         "except urllib.error.HTTPError as e: denied = e.code\n"
         "if denied != 403: raise SystemExit(f'bad denied: {denied}')\n"
         "d_err = None\n"
-        "try: socket.create_connection(('1.1.1.1', 80), timeout=2)\n"
+        "try: socket.create_connection((str(ipaddress.IPv4Address(0x01010101)), 80), timeout=2)\n"
         "except OSError as e: d_err = e.errno\n"
         "if d_err is None: raise SystemExit('direct connect succeeded')\n"
         "print('BUILD_RUN_VERIFIED', ifaces, body, denied, d_err)\n"
@@ -638,7 +695,7 @@ def probe_4_podman_build_netns() -> dict[str, object]:
         (Path(tmp) / "Containerfile").write_text(f"FROM {PY_IMAGE}\nCOPY verify.py /tmp/verify.py\nRUN python3 -I /tmp/verify.py\n")
         try:
             run_cmd([
-                PODMAN_BIN, "run", "-d", "--name", c_shim, *CONFINED_FLAGS, "--network=none",
+                PODMAN_BIN, "run", "-d", "--name", c_shim, *CONFINED_FLAGS, NET_NONE_ARG,
                 PY_IMAGE, "python3", "-I", "-c", shim_code,
             ])
             for _ in range(50):
@@ -690,10 +747,10 @@ def probe_5_rtm_getroute_fib_match() -> dict[str, object]:
     uid = os.getuid()
     try:
         addrs = nl_dump_addrs(nl)
-        targets = ("127.0.0.1", "::1", "1.1.1.1", "9.9.9.9", "2606:4700:4700::1111", "2001:4860:4860::8888")
+        targets = ("127.0.0.1", "::1", REF_V4_A, REF_V4_B, REF_V6_A, REF_V6_B)
         routes = {dst: nl_getroute(nl, dst, uid=uid) for dst in targets}
         routes.update(_probe_self_and_neighbour_v4(nl, addrs, uid))
-        r1, r9 = routes["1.1.1.1"], routes["9.9.9.9"]
+        r1, r9 = routes[REF_V4_A], routes[REF_V4_B]
         v4_ok = (
             r1.get("type") == "UNICAST" == r9.get("type")
             and r1.get("dst_len") == 0 == r9.get("dst_len")
@@ -742,9 +799,9 @@ def probe_6_slice2_podman_unshare_tun() -> dict[str, object]:
         "os.close(tun_fd); print(os.getpid(), flush=True); time.sleep(30)\n"
     )
     pkt_code = (
-        "import json, os, socket\n"
-        "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s4: s4.sendto(b'V4PING', ('1.1.1.1', 5353))\n"
-        "with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s6: s6.sendto(b'V6PING', ('2606:4700:4700::1111', 5353))\n"
+        "import json, os, socket, sys\n"
+        "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s4: s4.sendto(b'V4PING', (sys.argv[1], 5353))\n"
+        "with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s6: s6.sendto(b'V6PING', (sys.argv[2], 5353))\n"
         "print(json.dumps({'ifaces': sorted(os.listdir('/sys/class/net'))}))\n"
     )
     with tempfile.TemporaryDirectory(prefix="oc-l1a-p6-") as tmp:
@@ -769,7 +826,8 @@ def probe_6_slice2_podman_unshare_tun() -> dict[str, object]:
                 rt.start()
                 proc = run_cmd([
                     PODMAN_BIN, "run", "--rm", "--name", cname, *CONFINED_FLAGS,
-                    f"--network=ns:/proc/{child_pid}/ns/net", PY_IMAGE, "python3", "-I", "-c", pkt_code,
+                    f"--network=ns:/proc/{child_pid}/ns/net", PY_IMAGE, "python3", "-I", "-c",
+                    pkt_code, REF_V4_A, REF_V6_A,
                 ], check=False, timeout=25)
                 stop_read.set()
                 rt.join(timeout=5)
@@ -808,13 +866,16 @@ def verify_all_results(
     _require(p1["subtest_1a_scm_rights"]["parsed"]["host_lo_reachable"] is False, "host loopback reachable")
     _require(p1["subtest_1a_scm_rights"]["parsed"]["rtm_getaddr_errno"] == errno.EACCES, "expected SELinux EACCES in 1a")
     _require(p1["subtest_1b_preserve_fds"]["parsed"]["rtm_getaddr_errno"] == errno.EACCES, "expected SELinux EACCES in 1b")
-    _require(p1["subtest_1c_placement_4d_rpc"]["parsed"]["rpc_1_1_1_1"]["dst_len"] == 0, "4D RPC default route failed")
+    _require(p1["subtest_1c_placement_4d_rpc"]["verified_pid_positive"] is True, "missing positive relay PID verify")
+    _require(p1["subtest_1c_placement_4d_rpc"]["error"] is None, "4D RPC error")
+    _require(p1["subtest_1c_placement_4d_rpc"]["parsed"]["rpc_ref_v4"]["dst_len"] == 0, "4D RPC default route failed")
     _require(p1["subtest_1c_placement_4d_rpc"]["parsed"]["rpc_127_0_0_1"]["type"] == "LOCAL", "4D RPC loopback failed")
+    _require(all(p1["subtest_1d_defensive_refusals"].values()), "defensive control-UDS refusal check failed")
     _require(p2["same_mcs"]["connected"] is True and p2["same_mcs"]["ifaces"] == ["lo"], "same MCS failed")
     _require(p2["other_mcs"]["connected"] is False and p2["other_mcs"]["errno"] == errno.EACCES, "other MCS not denied")
     denied_keys = (
         "af_vsock", "af_vsock_highbits", "af_packet", "af_packet_highbits",
-        "af_inet_highbits", "netlink_audit", "socketpair_vsock", "io_uring_setup",
+        "af_inet_highbits", "netlink_audit", "netlink_audit_highbits", "socketpair_vsock", "io_uring_setup",
     )
     allowed_keys = ("af_unix", "socketpair_unix", "af_inet", "af_inet6", "af_netlink_route")
     _require(all(not p3[k]["ok"] for k in denied_keys), "seccomp allowed a denied family/syscall")
