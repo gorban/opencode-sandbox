@@ -5439,16 +5439,16 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (('fe33709c54d4a9c2e4c41f95505b2afb488357c0047e68abaa535790ee85fb3e', '100644'), None),
-    'tools/ci/sonar-project.properties': (('4e3e131032e59dd3df2452abb34677031064b3fbad15daeeca562807ce44cb64', '100644'), None),
+    'tools/ci/core_coverage.py': (('ab2b00255267b9162a29d6a3efc5c9ae5be1899b5d3807c2ca6204aa7cc467a3', '100644'), None),
+    'tools/ci/sonar-project.properties': (('6cd21e9458e7899e3fecfebc9ef7f8e2cf5115e4741be5ed8e72dac29975c075', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
-    'tools/ci/sonar_ci.py': (('4e990037b913e1760f23d00cd98c2053ef529b13657c179692dfecd5cb17e0ab', '100644'), None),
+    'tools/ci/sonar_ci.py': (('fc367f24782657329613aa331579b9cb15f7a3004f5d49f283948206adbc80f2', '100644'), None),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
-    'tools/ci/sonar_coverage.py': (('4d1fea1613a38ad37babb5b01c5161072d2d460aa44d5908bd7ebe2be3d07c44', '100644'), None),
+    'tools/ci/sonar_coverage.py': (('17042ec53a1578a62fc597ccf9d69ae7780e7649c21545ddaf3532d9d119e906', '100644'), None),
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
     'tools/ci/sonar_http.py': (('18b04a1f68fba0f9e8923b6240c33b9aaeb923457242c904cfd4660a62bbce49', '100644'), None),
-    'tools/ci/sonar_publish.py': (('afa98ae781ed27822341e0ab5b61dd5f1d1715a51308c2642eee0980f881d6a4', '100644'), None),
-    'tools/ci/sonar_sandbox.py': (('fe620a9675ec4d1c212e8845116b988433eae6dad74d31bbd6b3d5823c201118', '100644'), None),
+    'tools/ci/sonar_publish.py': (('8b2e7f11ae8280d601fee088e780944ffd64ce24ed0e995a02de024d822b17fc', '100644'), None),
+    'tools/ci/sonar_sandbox.py': (('307d06bf07b2848cf6202fcde3e70254c2a8bf8c58e9781583a27c1e6c73db0b', '100644'), None),
     'tools/ci/sonar_state.py': (('33f8758f5de81dad12e96b6886c79e15d905d5b779c4680e18dc7095a3e6e418', '100644'), None),
 }
 # String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar

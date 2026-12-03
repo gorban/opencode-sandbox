@@ -550,7 +550,31 @@ are implemented, with their tests, on `sonar-ci-coverage`.
       - Two checks no input could reach are restructured, each with its proof in the commit:
         the supervisor's `drained` guard in `execute`, and the publisher's parent walk in
         `trusted_directory`.
-    - [ ] `oc_openai` [74%], which needs the most new tests: `oc_openai/managed/*` is at 17–47%.
+    - [x] `oc_openai` [74%] (`sonar-coverage-register-oc-openai`), after six test PRs: #275
+      (`managed`), #278 (the canary modules), #281 (session broker and protocol), #282 (worker and
+      shell cleanup owner), #283 (the remaining 19 modules) and #284 (owner-check pins), each
+      reviewed and merged on its own.
+      - Most of the new tests drive the package's refusals directly, against scratch directories,
+        loopback and socket pairs, scripted Podman and provider fakes, `runpy` for the pod-side
+        script entry points, and a stand-in JWT module for the checks around signature
+        verification. Each PR checked a set of one-line weakenings of its security checks.
+      - Production changes are limited to unreachable branches written plainly, each with its
+        proof: an atomic grant state, `run_worker`'s post-cleanup checks, two retry loops and a
+        few guards in the session broker.
+      - Three admission tests inject an interruption from their own `sys.settrace` hook. Under
+        the pure-Python tracer a hook that raises corrupts the tracer's frame stack, and on
+        Python 3.12 the suite crashed at exit. They skip only when a tracer is installed, and
+        direct-injection tests reach the same recovery code under coverage.
+      - The measurement changed in two ways. The measured copy of the tree moved from
+        `/measure/home/work` to a private, user-owned tmpfs at `/src`: `oc-sandbox` refuses a
+        source tree with a group- or world-writable ancestor unless a private ancestor of the
+        user's comes first, so the proof harness and session broker suites refused to run under
+        the world-writable `/measure`. The passwd home tmpfs is now `noexec`.
+      - The measurement now takes about 520 s of its 600 s `MEASURE_TIMEOUT` on a workstation,
+        up from about 340 s without oc_openai. The hosted coverage job ran about 15% faster than the
+        workstation before this change, so the hosted margin is about a quarter of the limit. The
+        harness change that measures a package's own suites in a second container
+        (`ci/measure-dashboard-tools`) raises the limit to 1200 s per container.
     - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
       in-process tests first.
     - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).

@@ -2,11 +2,13 @@
 
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 import secrets
+import sqlite3
 from typing import Any, Literal
 
 from oc_workflow.builtin_supervisor import (
@@ -33,20 +35,31 @@ from oc_workflow.ports import (
     EffectiveTargetScope,
     OperatorDisplayConfirmation,
     OperatorSession,
+    OrchestratorSignalPort,
+    OrchestratorSubtreeAuthorizerPort,
+    OrchestratorTarget,
     OwnerRoleLiteral,
     Principal,
     Role,
     SEMANTICS_VERSION_WAVE2_SUPERVISION,
     WorkflowLeasePort,
+    WorkflowNudgePort,
     WorkflowRunLeaseGrant,
     persisted_lease_expiry_reason,
     read_clock_bracket,
 )
+from oc_workflow.calibration import evaluate_and_emit_drift_alerts
 from oc_workflow.staging import degraded_marker_present_or_unsafe
 from oc_workflow.store import (
     WorkflowStore,
     append_audit_log_in_tx,
     append_workflow_event_in_tx,
+)
+from oc_workflow.supervision_actions import (
+    evaluate_human_lease_with_grace,
+    execute_bounded_nudge,
+    OrchestratorWakeRuntime,
+    execute_orchestrator_wake,
 )
 from oc_workflow.supervision_policy import (
     BlindCheckVerdict,
@@ -231,7 +244,7 @@ def _persist_supervision_run_in_tx(
         ) VALUES (
             ?, ?, ?, ?, ?,
             'fleet_supervisor', ?, ?, 'running', '[]',
-            ?, 0, 1, '{}', '{}',
+            ?, ?, 1, '{}', '{}',
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, '{}',
@@ -249,6 +262,7 @@ def _persist_supervision_run_in_tx(
             plan.route_kind,
             plan.semantics_version,
             plan.spec.autonomy,
+            1 if plan.spec.autonomy != "observe_only" else 0,
             grant.run_parameters_digest,
             grant.lease_request_id,
             grant.grant_generation,
@@ -303,10 +317,11 @@ def admit_supervision_run(
     owner_role: OwnerRoleLiteral,
     requested_ttl_us: int,
     target_scope: EffectiveTargetScope | None = None,
+    orchestrator_target: OrchestratorTarget | None = None,
     operator_session: OperatorSession | None = None,
     display_confirmation: OperatorDisplayConfirmation | None = None,
 ) -> AdmittedSupervisionRun:
-    """Admit a Wave 2A mode='supervision' run with strict $0 auto vs metered Tier-A lease enforcement."""
+    """Admit a Wave 2A/3A mode='supervision' run with strict $0 auto vs Tier-A lease enforcement."""
     if degraded_marker_present_or_unsafe(store.state_dir, _DEGRADED_MARKER):
         raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
     validate_opaque_id(run_id, label="run_id")
@@ -321,9 +336,14 @@ def admit_supervision_run(
         owner_role=owner_role,
         requested_ttl_us=requested_ttl_us,
         target_scope=scope,
+        orchestrator_target=orchestrator_target,
     )
     boot_before_us, now_wall_us, _, current_boot_id = read_clock_bracket(clock)
-    requires_tier_a = plan.is_metered or plan.spec.excerpt_disclosure.mode != "none"
+    requires_tier_a = (
+        plan.spec.autonomy != "observe_only"
+        or plan.is_metered
+        or plan.spec.excerpt_disclosure.mode != "none"
+    )
     if requires_tier_a and (operator_session is None or display_confirmation is None):
         raise WorkflowAuthError(
             ERR_METERED_AUTO_ADMIT_FORBIDDEN,
@@ -337,7 +357,7 @@ def admit_supervision_run(
         ),
         channel="local_cli_attended" if operator_session is not None else "host_internal",
     )
-    lease_caps = {
+    lease_caps: dict[str, Any] = {
         "blind_check_caps": {"max_spend_microusd": plan.spec.limits.max_blind_check_spend_microusd},
         "decisions_caps": {
             "max_calls_per_hour": plan.spec.limits.max_decisions_calls_per_hour,
@@ -346,6 +366,8 @@ def admit_supervision_run(
         "lane_caps": {"max_review_rounds": 0, "max_spawns": 0, "max_turns": 0},
         "nudge_caps": json.loads(lease_req.nudge_caps_json),
     }
+    if plan.semantics_version == "wave3-supervision-v1":
+        lease_caps["orchestrator_wake_caps"] = json.loads(lease_req.orchestrator_wake_caps_json)
     with store.write_tx() as conn:
         if operator_session is not None and display_confirmation is not None:
             operator_session.require_operator()
@@ -588,6 +610,13 @@ class ObserveOnlySupervisor:
             (lambda _lane: False) if human_input_lease_checker is None else human_input_lease_checker
         )
         self._excerpt_provider = lane_excerpt_provider
+        self._nudge_port: WorkflowNudgePort | None = None
+        self._signal_port: OrchestratorSignalPort | None = None
+        self._subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None
+        self._orchestrator_target: OrchestratorTarget | None = None
+        self._enable_drift_alerts = plan.spec.autonomy != "observe_only"
+        self._fenced_local = False
+        self._human_lease_suspend_start_boot_us: dict[str, int] = {}
         _, init_wall_us, init_boot_us, init_boot_id = read_clock_bracket(clock)
         self._throttler = CoalescedThrottler(
             plan=plan,
@@ -609,6 +638,65 @@ class ObserveOnlySupervisor:
         self._notified_ledger_unavailable: set[str] = set()
         self._dropped_inbox_dedupe_keys: set[str] = set()
         self._audited_out_of_scope_lanes: set[tuple[str, str]] = set()
+
+    def configure_wave3_live_actions(
+        self,
+        *,
+        nudge_port: WorkflowNudgePort | None = None,
+        signal_port: OrchestratorSignalPort | None = None,
+        subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None,
+        orchestrator_target: OrchestratorTarget | None = None,
+        enable_drift_alerts: bool = False,
+    ) -> "ObserveOnlySupervisor":
+        """Bind Wave 3A live nudge/wake ports, subtree authorizer, local-first revoke hook, and drift alerts."""
+        self._nudge_port = nudge_port
+        self._signal_port = signal_port
+        self._subtree_authorizer = subtree_authorizer
+        self._orchestrator_target = orchestrator_target
+        self._enable_drift_alerts = enable_drift_alerts or self._plan.spec.autonomy != "observe_only"
+        register_hook = getattr(self._lease_port, "register_supervision_revocation_hook", None)
+        if callable(register_hook):
+            try:
+                register_hook(self._run_id, self._handle_local_first_revocation, accepts_conn=True)
+            except TypeError:
+                register_hook(self._run_id, self._handle_local_first_revocation)
+        return self
+
+    def _handle_local_first_revocation(
+        self, run_id: str, reason: str, conn: sqlite3.Connection | None = None
+    ) -> None:
+        self.fence_local()
+        errors: list[str] = []
+        if self._nudge_port is not None:
+            try:
+                self._nudge_port.revoke_run_edges(run_id, reason=reason)
+            except Exception as exc:
+                errors.append(f"nudge_port_revoke_failed:{type(exc).__name__}")
+        if self._signal_port is not None:
+            try:
+                self._signal_port.revoke_run_signals(run_id, reason=reason)
+            except Exception as exc:
+                errors.append(f"signal_port_revoke_failed:{type(exc).__name__}")
+        if errors:
+            with suppress(Exception):
+                self._upsert_tier_b_item(
+                    kind="advisory",
+                    severity="high",
+                    dedupe_key=f"incomplete_revocation:{run_id}",
+                    lane_key="run",
+                    target_addr="run",
+                    target_incarnation_id="run",
+                    title=f"Incomplete revocation on {run_id}",
+                    summary_md=f"Local-first revocation failed on port cancel: {', '.join(errors)}.",
+                    evidence={"errors": errors, "reason": reason, "run_id": run_id},
+                    now_wall_us=self._clock.wall_us(),
+                    allow_displace_lower_severity=True,
+                    conn=conn,
+                )
+
+    def fence_local(self) -> None:
+        """Immediately latch the in-memory local deny fence for this supervisor instance."""
+        self._fenced_local = True
 
     @classmethod
     def for_production(
@@ -654,6 +742,10 @@ class ObserveOnlySupervisor:
         return self._fault_coalescer
 
     def _verify_active_run_lease(self) -> dict[str, Any]:
+        if self._fenced_local:
+            raise WorkflowLeaseError(
+                "SUPERVISION_LOCAL_FENCE", f"Supervision run {self._run_id!r} is locally fenced"
+            )
         if degraded_marker_present_or_unsafe(self._store.state_dir, _DEGRADED_MARKER):
             raise WorkflowDegradedError(_ERR_DEGRADED_HALT, _MSG_STORE_DEGRADED)
         _, now_wall_us, now_boot_us, current_boot_id = read_clock_bracket(self._clock)
@@ -1020,6 +1112,7 @@ class ObserveOnlySupervisor:
         evidence: Mapping[str, Any],
         now_wall_us: int,
         allow_displace_lower_severity: bool = False,
+        conn: sqlite3.Connection | None = None,
     ) -> str | None:
         evidence_json = canonical_json_str(dict(evidence))
         actions_json = canonical_json_str(["acknowledge", "dismiss"])
@@ -1031,7 +1124,9 @@ class ObserveOnlySupervisor:
         review_pin = hashlib.sha256(
             f"supervision:{self._run_id}:{dedupe_key}:{content_digest}".encode("utf-8")
         ).hexdigest()
-        with self._store.write_tx() as conn:
+        tx_cm = nullcontext(conn) if conn is not None else self._store.write_tx()
+        with tx_cm as tx_conn:
+            conn = tx_conn
             existing = conn.execute(
                 """
                 SELECT item_id, content_digest, severity FROM human_inbox_items
@@ -1418,6 +1513,21 @@ class ObserveOnlySupervisor:
             )
         return True, False, "workspace_delta_deferred"
 
+    def _capture_replay_excerpt(self, lane_key: str) -> tuple[str | None, str | None]:
+        disc = self._plan.spec.excerpt_disclosure
+        if (
+            disc.mode != "error_excerpt"
+            or "replay" not in disc.permitted_uses
+            or self._excerpt_provider is None
+        ):
+            return None, None
+        provided = self._excerpt_provider(lane_key)
+        if provided is None or provided[1] not in disc.sources:
+            return None, None
+        raw_text = provided[0].encode("utf-8")[: disc.max_bytes].decode("utf-8", errors="ignore")
+        ex_json = canonical_json_str({"source": provided[1], "text": raw_text})
+        return ex_json, hashlib.sha256(ex_json.encode("utf-8")).hexdigest()
+
     def _persist_calibration_row(
         self,
         *,
@@ -1439,6 +1549,8 @@ class ObserveOnlySupervisor:
         nom_rate = inclusion.nominal_inclusion_rate if inclusion is not None else 1.0
         real_rate = inclusion.realized_inclusion_rate if inclusion is not None else 1.0
         wide_rate = inclusion.widened_slot_completion_rate if inclusion is not None else 1.0
+        snapshot_payload_json = canonical_json_str(snapshot.to_canonical_metrics_dict())
+        replay_excerpt_json, replay_excerpt_sha256 = self._capture_replay_excerpt(snapshot.lane_key)
         with self._store.write_tx() as conn:
             conn.execute(
                 """
@@ -1450,7 +1562,9 @@ class ObserveOnlySupervisor:
                     system1_label, system1_class, canary_tripped,
                     blind_route_id, blind_reasoning_effort, blind_verdict_kind,
                     blind_tool, blind_class, confusion_outcome,
-                    freshness_suppressed, freshness_reason, created_at_us
+                    freshness_suppressed, freshness_reason,
+                    snapshot_payload_json, replay_excerpt_json, replay_excerpt_sha256,
+                    created_at_us
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -1459,7 +1573,9 @@ class ObserveOnlySupervisor:
                     ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?, ?
+                    ?, ?,
+                    ?, ?, ?,
+                    ?
                 )
                 """,
                 (
@@ -1490,6 +1606,9 @@ class ObserveOnlySupervisor:
                     outcome,
                     1 if freshness_suppressed else 0,
                     freshness_reason,
+                    snapshot_payload_json,
+                    replay_excerpt_json,
+                    replay_excerpt_sha256,
                     now_wall_us,
                 ),
             )
@@ -1509,7 +1628,120 @@ class ObserveOnlySupervisor:
                 """,
                 (self._run_id, _CALIBRATION_MAX_ROWS_PER_RUN),
             )
+        if self._enable_drift_alerts:
+            evaluate_and_emit_drift_alerts(
+                store=self._store,
+                run_id=self._run_id,
+                workflow_id=self._plan.workflow_id,
+                config=self._plan.spec.calibration,
+                now_wall_us=now_wall_us,
+                emit_tier_b_fn=lambda kind, sev, dkey, title, summary, ev: self._upsert_tier_b_item(
+                    kind=kind,
+                    severity=sev,
+                    dedupe_key=dkey,
+                    lane_key=snapshot.lane_key,
+                    target_addr=snapshot.sandbox_addr,
+                    target_incarnation_id=snapshot.incarnation_id,
+                    title=title,
+                    summary_md=summary,
+                    evidence=ev,
+                    now_wall_us=now_wall_us,
+                ),
+            )
         return outcome
+
+    def _dispatch_wave3_blind_action(
+        self,
+        snapshot: TrustedLaneMetrics,
+        blind_verdict: BlindCheckVerdict,
+        *,
+        now_wall_us: int,
+    ) -> tuple[str, str | None] | None:
+        if (
+            blind_verdict.tool == "health_nudge_lane"
+            and self._plan.spec.autonomy in ("nudge_bounded", "orchestrator_signal")
+            and self._plan.spec.limits.max_total_nudges_per_run > 0
+            and self._nudge_port is not None
+        ):
+            run_row = self._verify_active_run_lease()
+            return execute_bounded_nudge(
+                store=self._store,
+                plan=self._plan,
+                run_id=self._run_id,
+                grant_generation=int(run_row["grant_generation"]),
+                snapshot=snapshot,
+                template_id=blind_verdict.tool_arg or "",
+                nudge_port=self._nudge_port,
+                lease_port=self._lease_port,
+                clock=self._clock,
+                verify_active_lease_fn=lambda: (self._verify_active_run_lease(), None)[1],
+                emit_tier_b_fn=lambda kind, sev, dkey, ev: self._upsert_tier_b_item(
+                    kind=kind,
+                    severity=sev,
+                    dedupe_key=dkey,
+                    lane_key=snapshot.lane_key,
+                    target_addr=snapshot.sandbox_addr,
+                    target_incarnation_id=snapshot.incarnation_id,
+                    title=f"Supervisor nudge notice ({dkey}) on {snapshot.lane_key}",
+                    summary_md=f"Bounded nudge policy event `{dkey}` on `{snapshot.lane_key}`.",
+                    evidence=ev,
+                    now_wall_us=now_wall_us,
+                ),
+            )
+        if (
+            blind_verdict.tool == "health_wake_orchestrator"
+            and self._plan.spec.autonomy == "orchestrator_signal"
+            and self._signal_port is not None
+            and self._subtree_authorizer is not None
+            and self._orchestrator_target is not None
+        ):
+            run_row = self._verify_active_run_lease()
+            raw_ex = (
+                (provided[1], provided[0])
+                if self._excerpt_provider is not None
+                and (provided := self._excerpt_provider(snapshot.lane_key)) is not None
+                else None
+            )
+            return execute_orchestrator_wake(
+                store=self._store,
+                plan=self._plan,
+                run_id=self._run_id,
+                grant_generation=int(run_row["grant_generation"]),
+                orchestrator_target=self._orchestrator_target,
+                allowed_signals=frozenset(self._plan.spec.allowed_orchestrator_signals),
+                snapshot=snapshot,
+                reason_code=blind_verdict.tool_arg or "",
+                raw_excerpt=raw_ex,
+                runtime=OrchestratorWakeRuntime(
+                    signal_port=self._signal_port,
+                    subtree_authorizer=self._subtree_authorizer,
+                    lease_port=self._lease_port,
+                    canary_scanner=self._canary_scanner,
+                    canary_suppressed_incarnations=self._canary_suppressed_incarnations,
+                    clock=self._clock,
+                    verify_active_lease_fn=lambda: (self._verify_active_run_lease(), None)[1],
+                    emit_tier_b_fn=lambda kind, sev, dkey, ev: self._upsert_tier_b_item(
+                        kind=kind,
+                        severity=sev,
+                        dedupe_key=dkey,
+                        lane_key=snapshot.lane_key,
+                        target_addr=snapshot.sandbox_addr,
+                        target_incarnation_id=snapshot.incarnation_id,
+                        title=f"Supervisor wake notice ({dkey}) on {snapshot.lane_key}",
+                        summary_md=f"Orchestrator wake policy event `{dkey}` on `{snapshot.lane_key}`.",
+                        evidence=ev,
+                        now_wall_us=now_wall_us,
+                    ),
+                ),
+            )
+        return None
+
+    def _classify_blind_abstain(self, blind_verdict: BlindCheckVerdict) -> str:
+        if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
+            return "blind_check_budget_exhausted"
+        if blind_verdict.abstain_reason in _LEDGER_ERROR_REASONS:
+            return "blind_check_ledger_unavailable"
+        return "blind_check_abstained"
 
     def _apply_observe_only_blind_action(
         self,
@@ -1520,11 +1752,7 @@ class ObserveOnlySupervisor:
         now_wall_us: int,
     ) -> tuple[str, str | None]:
         if blind_verdict.kind is VerdictKind.ABSTAIN:
-            if blind_verdict.abstain_reason == _REASON_QUOTA_EXHAUSTED:
-                return "blind_check_budget_exhausted", None
-            if blind_verdict.abstain_reason in _LEDGER_ERROR_REASONS:
-                return "blind_check_ledger_unavailable", None
-            return "blind_check_abstained", None
+            return self._classify_blind_abstain(blind_verdict), None
         if blind_verdict.kind is not VerdictKind.EVALUATED or blind_verdict.tool == "health_record_ok":
             return "noop", None
         if forced_churn_escalate:
@@ -1564,6 +1792,11 @@ class ObserveOnlySupervisor:
                 if item_id is not None
                 else "escalated_human_inbox_cap_dropped"
             ), item_id
+        wave3_res = self._dispatch_wave3_blind_action(
+            snapshot, blind_verdict, now_wall_us=now_wall_us
+        )
+        if wave3_res is not None:
+            return wave3_res
         # Disallowed mutating/waking tool under autonomy='observe_only': downgrade deterministically to Tier-B advisory.
         self._metrics.increment_rollup(snapshot.lane_key, "autonomy_downgrade_count")
         item_id = self._upsert_tier_b_item(
@@ -1868,6 +2101,72 @@ class ObserveOnlySupervisor:
             )
         return outcomes
 
+    def _check_wave3_human_lease_suspension(
+        self,
+        snap: TrustedLaneMetrics,
+        *,
+        now_boot_us: int,
+        now_wall_us: int,
+    ) -> LaneTickOutcome | None:
+        if self._plan.spec.autonomy == "observe_only":
+            return None
+        hl_state, _ = evaluate_human_lease_with_grace(
+            self._lease_port,
+            sandbox_addr=snap.sandbox_addr,
+            incarnation_id=snap.incarnation_id,
+            grace_s=self._plan.spec.limits.human_lease_release_grace_s,
+            clock=self._clock,
+        )
+        if hl_state == "unavailable":
+            item_id = self._upsert_tier_b_item(
+                kind="advisory",
+                severity="high",
+                dedupe_key=f"human_lease_check_unavailable:{snap.lane_key}",
+                lane_key=snap.lane_key,
+                target_addr=snap.sandbox_addr,
+                target_incarnation_id=snap.incarnation_id,
+                title=f"Human InputLease check unavailable on {snap.lane_key}",
+                summary_md="Supervisor failed closed because human InputLease check was unavailable.",
+                evidence={"lane_key": snap.lane_key, "reason": "human_lease_check_unavailable"},
+                now_wall_us=now_wall_us,
+            )
+            return LaneTickOutcome(
+                lane_key=snap.lane_key,
+                stage="suppressed",
+                action="human_lease_check_unavailable",
+                inbox_item_id=item_id,
+            )
+        if hl_state == "active":
+            start_us = self._human_lease_suspend_start_boot_us.setdefault(snap.lane_key, now_boot_us)
+            if (now_boot_us - start_us) >= self._plan.spec.limits.max_human_lease_suspend_s * 1_000_000:
+                item_id = self._upsert_tier_b_item(
+                    kind="advisory",
+                    severity="normal",
+                    dedupe_key=f"human_lease_prolonged_suspend:{snap.lane_key}",
+                    lane_key=snap.lane_key,
+                    target_addr=snap.sandbox_addr,
+                    target_incarnation_id=snap.incarnation_id,
+                    title=f"Prolonged human InputLease suspension on {snap.lane_key}",
+                    summary_md="Lane has been suspended under human InputLease past max_human_lease_suspend_s.",
+                    evidence={"lane_key": snap.lane_key, "suspended_s": (now_boot_us - start_us) // 1_000_000},
+                    now_wall_us=now_wall_us,
+                )
+                return LaneTickOutcome(
+                    lane_key=snap.lane_key,
+                    stage="suppressed",
+                    action="human_lease_prolonged_suspend",
+                    inbox_item_id=item_id,
+                )
+            return LaneTickOutcome(
+                lane_key=snap.lane_key, stage="suppressed", action="human_input_lease_active"
+            )
+        self._human_lease_suspend_start_boot_us.pop(snap.lane_key, None)
+        if hl_state == "in_grace":
+            return LaneTickOutcome(
+                lane_key=snap.lane_key, stage="suppressed", action="human_lease_release_grace"
+            )
+        return None
+
     def _tick_non_hard_lane(
         self,
         snap: TrustedLaneMetrics,
@@ -1875,6 +2174,11 @@ class ObserveOnlySupervisor:
         now_boot_us: int,
         now_wall_us: int,
     ) -> LaneTickOutcome:
+        wave3_hl = self._check_wave3_human_lease_suspension(
+            snap, now_boot_us=now_boot_us, now_wall_us=now_wall_us
+        )
+        if wave3_hl is not None:
+            return wave3_hl
         if snap.human_input_lease_active:
             return LaneTickOutcome(lane_key=snap.lane_key, stage="suppressed", action="human_input_lease_active")
         # Poll trailing throttler edge first.
@@ -2023,6 +2327,10 @@ class ObserveOnlySupervisor:
 
     def run_tick(self) -> list[LaneTickOutcome]:
         """Execute one supervision tick: Pass 1 Tier-0 hard across all lanes, Pass 2 metered/audits."""
+        if self._fenced_local:
+            raise WorkflowLeaseError(
+                "SUPERVISION_LOCAL_FENCE", f"Supervision run {self._run_id!r} is locally fenced"
+            )
         run_row = self._verify_active_run_lease()
         scope = _parse_run_target_scope(run_row)
         _, now_wall_us, now_boot_us, _ = read_clock_bracket(self._clock)

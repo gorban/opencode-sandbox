@@ -162,6 +162,45 @@ class SessionLeaseTests(unittest.TestCase):
         self.assertEqual(calls["before_send"], 1)
         self.assertTrue(any(e.get("type") == "response.completed" for e in received))
 
+    def test_interactive_responses_retries_a_token_rotation_only_once(self):
+        body = {"model": "gpt-6.2-sol", "store": False, "stream": True, "input": [{"role": "user", "content": "hi"}]}
+        calls = []
+
+        @contextlib.contextmanager
+        def always_rotating(req_body, bearer, cancellation, dispatch, **kwargs):
+            calls.append(bearer)
+            if len(calls) > 2:
+                # Fail at once rather than loop if the retry limit is ever lost.
+                raise AssertionError("token rotation retried more than once")
+            raise ConnectionError("openai_access_token_changed")
+            yield
+
+        self.transport.responses = always_rotating
+        with self.assertRaises(ConnectionError) as caught:
+            with self.connection.interactive_responses(self.binding, body):
+                self.fail("a stream opened after two token rotations")
+        self.assertEqual(caught.exception.code, "openai_access_token_changed")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_token_rotation_after_the_first_write_is_never_retried(self):
+        body = {"model": "gpt-6.2-sol", "store": False, "stream": True, "input": [{"role": "user", "content": "hi"}]}
+        calls = []
+        sent = []
+
+        @contextlib.contextmanager
+        def written_then_rotated(req_body, bearer, cancellation, dispatch, **kwargs):
+            calls.append(bearer)
+            dispatch(lambda: sent.append(bearer))
+            raise ConnectionError("openai_access_token_changed")
+            yield
+
+        self.transport.responses = written_then_rotated
+        with self.assertRaises(ConnectionError) as caught:
+            with self.connection.interactive_responses(self.binding, body, lambda: None):
+                self.fail("a stream opened after the request was written")
+        self.assertEqual(caught.exception.code, "openai_access_token_changed")
+        self.assertEqual((len(calls), len(sent)), (1, 1))
+
     def test_stream_limits_and_sse_id_retry_under_missing_content_type(self):
         payload = (
             b'event: response.created\nid: evt_1\nretry: 1000\ndata: {"type":"response.created","response":{"id":"resp_1"}}\n\n'

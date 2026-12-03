@@ -1,6 +1,7 @@
 # prd_l1: External secret isolation for unrestricted sandboxes (Path A: Host L7 Reverse Proxy & Protocol Adapters)
 
-Parent: [prd_l](prd_l.md) · [Index](README.md) · related: [credential broker](prd_i3.md),
+Parent: [prd_l](prd_l.md) · [Index](README.md) · child: [common egress relay and credential
+broker](prd_l1a.md) · related: [credential broker](prd_i3.md),
 [outside-in broker and subscriptions](prd_i4a.md), [SSH onboarding](prd_i2a.md),
 [Postgres host access](prd_a.md), [per-instance networking](prd_d.md), [local HTTPS](prd_e.md)
 
@@ -73,6 +74,9 @@ placeholder substitution, and (3) short-lived/dynamic credentials inside the con
   - **Placeholder-substitution MITM + binary-identity rules (rejected for core):** Placeholder
     substitution in queries/bodies suffers reflection-oracle exfiltration on allowed hosts, and
     binary-path rules collapse inside an unrestricted shell (`LD_PRELOAD`, `python3 -c`, `ptrace`).
+    The operator's 2026-12-01 placeholder proposal is written up next to Path A in
+    [prd_l1a](prd_l1a.md#part-2-the-credential-broker) as a decision that needs the operator.
+    This rejection stands until the operator chooses.
   - **Optional future extension (Path B, deferred):** A narrow, opt-in host `CONNECT` proxy
     (header/SigV4 injection only, zero body placeholders) remains deferred unless unmodified
     hardcoded-host HTTPS CLIs (`gh` targeting `https://api.github.com`, multi-service `aws`) later
@@ -120,6 +124,34 @@ flowchart LR
 | **`podman-linux` (`tier == "managed"`)** | **Default-deny egress:** `--network=none` + bind-mounted per-job `0o700` host UDS (`$XDG_RUNTIME_DIR/oc-sandbox/jobs/<id>/broker.sock`, paired with an explicit `oc_broker.cil` SELinux type/rule allowing only that job's container label to `connectto` its UDS, plus a minimal unprivileged container-side loopback TCP->UDS forwarder on `127.0.0.1:<port>` for CLIs requiring TCP) — **or** `pasta:--no-map-gw,-T,<port>` paired with an explicit egress-denying netns firewall (`nftables` dropping all non-loopback egress). Exact mechanism must pass Fedora Silverblue SELinux qualification before enabling `managed` external grants. | **Default-deny:** zero unbrokered internet, LAN, or DNS egress. |
 | **`podman-macos-vm` + `ssh-pinned` (`prd_i2a`)** | Workstation runs broker on `0o700` UDS; `ssh -R 127.0.0.1:0:<local_uds>` (with `GatewayPorts no` preflight) forwards to macOS loopback; container connects via `host.containers.internal:<remote_port>` strictly when lowered for `podman-macos-vm` (zero secrets on the macOS worker). | Interactive egress (or managed VM-level egress block when qualified). |
 | **`cloud-render` + `cloud-https`** | **Fails closed:** `compile_plan()` refuses any `"host-brokered"` route because `cloud-https` lacks `open_reverse_channel`. | N/A (refused at compile time). |
+
+### Planned change: one egress relay for every untrusted workload (operator direction, 2026-12-01)
+
+The operator asked for one common egress solution for the opencode agent sandboxes and the
+dashboard tool boxes. It adds destination control that pasta does not offer: the untrusted side
+gets no direct route, and a trusted relay resolves names itself and connects only to addresses its
+policy allows. [prd_l1a](prd_l1a.md#part-1-the-egress-relay) holds the plan: policies `none`,
+`registries-only` and `public-internet`, operator permits (including, by decision, named host
+services), and how `interactive` and `managed` use them. If it is adopted, the `interactive` row
+becomes "relayed internet; no host or intranet destination without an operator permit". The
+interactive-tier guarantee above (no credential exfiltration, no unauthorised mutation) is
+unchanged. Nothing in this section changes until the decisions in prd_l1a are made.
+
+### Invariant changes proposed by prd_l1a (decision needed)
+
+- **Invariant 2, NAT64:** the library's non-overridable blocks stay. One narrow exception: the
+  relay may dial the well-known prefix `64:ff9b::/96` on an IPv6-only host where NAT64 is
+  detected, if the embedded IPv4 address passes the address rules. An address under a
+  **network-specific** prefix is not an exception: it must pass the full IPv6 checks (global, the
+  non-overridable blocks, host and on-link prefixes, routes) **and** the embedded-IPv4 check, and
+  prefix discovery never lifts those blocks. Also new for the relay: refuse prefixes of host
+  addresses and destinations whose kernel-selected route (policy routing included) differs in table, gateway
+  or output interface from the route to a fixed public reference address.
+- **New requirement R1:** for every brokered upstream identity, the agent must be unable to set,
+  change, mint or learn a credential that works outside the broker. See
+  [prd_l1a](prd_l1a.md#hard-requirement-r1-the-agent-cannot-set-or-learn-a-usable-upstream-credential).
+  Invariant 5 (Postgres) is read with it: a read-only role is not enough if it can change its own
+  password.
 
 ## Plan IR Split (`broker_routes` vs. Container `/run/oc-config/`)
 
@@ -247,6 +279,11 @@ One generic host HTTP policy engine handles all HTTP-based systems via declarati
    - Enforce RO via an actual upstream least-privilege read-only PostgreSQL role (`SELECT`-only,
      zero `COPY TO PROGRAM`/`dblink`/`postgres_fdw`/superuser grants); treat
      `default_transaction_read_only=on` strictly as defense-in-depth.
+   - Meet requirement R1 (proposed in [prd_l1a](prd_l1a.md#hard-requirement-r1-the-agent-cannot-set-or-learn-a-usable-upstream-credential)):
+     a read-only role must not be able to change or create credentials, or any credential it could
+     set must be unusable except through the broker. Postgres has no privilege that stops a role
+     changing its own password, so prefer non-password upstream authentication or a server-side
+     hook; source-address binding only where the address is used by nothing else.
 6. **Mandatory `isolated-sidecars` topology in `managed` tier:** Prevent Chromium (`--no-sandbox`)
    and `dind` (`label=disable`) from sharing `127.0.0.1:<broker_port>` or `/run/secrets/` with the
    agent container.
@@ -409,7 +446,14 @@ function handle_broker_postgres_conn(client_sock, job_lease, pg_route):
       separate qualification gates.
 - [ ] **Live host transport & SELinux qualification** — live Linux (`pasta -T` / `managed` UDS
       SELinux relabeling) and macOS (`ssh -R`) host qualification pending prior to production
-      promotion.
+      promotion. If the common egress relay is chosen, this qualifies the relay's per-instance Unix
+      sockets instead of `pasta -T`, together with the relay itself.
+- [ ] **Common egress relay and credential broker** — planned in [prd_l1a](prd_l1a.md) (operator
+      direction, 2026-12-01): relay policies and permits, the placeholder broker options (a), (b1),
+      (b2), (c), requirement R1, and their decisions. Decisions open; first spike open. The
+      dashboard's networked steps wait on it
+      ([prd_m](prd_m.md#wave-0-prove-and-decide)). Position: after the first spike and Gate 1;
+      before credential adapters.
 
 ## Running the offline spike suite
 

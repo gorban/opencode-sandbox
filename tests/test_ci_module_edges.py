@@ -295,7 +295,7 @@ class SandboxEdgeTests(unittest.TestCase):
         store = Mock()
         store.run.return_value = (5, b'', b'')
         with self.assertRaisesRegex(PublishError, r'Coverage measurement failed \(container exit 5\)'):
-            sandbox.measure(store, Path('/src'), Path('/in'), SimpleNamespace(SUITES=('test_x.py',)))
+            sandbox.measure(store, Path('/src'), Path('/in'), SimpleNamespace(suite_jobs=lambda _source: [('tests', 'tests', 'test_x.py')]))
 
     def test_scanner_exit_codes_are_named(self):
         store = Mock()

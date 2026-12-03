@@ -190,7 +190,7 @@ class TheRetryCommands(unittest.TestCase):
     def test_the_environment_and_the_secrets_belong_to_scan_alone(self):
         env = '    environment: sonar-analysis\n'
         cases = {
-            'an environment on validate': ('    timeout-minutes: 20\n', '    timeout-minutes: 20\n' + env),
+            'an environment on validate': ('    timeout-minutes: 75\n', '    timeout-minutes: 75\n' + env),
             'an environment on retry': ('    timeout-minutes: 5\n    permissions:\n      actions: write', '    timeout-minutes: 5\n' + env + '    permissions:\n      actions: write'),
             'another environment name on scan': (env, '    environment: other\n'),
             'scan without the environment': (env, ''),

@@ -12,8 +12,8 @@ import oc_controller
 from oc_controller import (
     Attempt, Capability, CapacityExceeded, Conflict, Controller, Decision, Denied,
     Intent, InvalidRequest, Job, Operation, Outcome, Payload, Principal, ProbeResult,
-    Proposal, Reason, Reference, Role, State, Subject, TYPED_KIND_RESUME_BATCH,
-    TYPED_KIND_RUN_LEASE, TypedPayload, Unavailable, Worker,
+    Proposal, Reason, Reference, Role, State, Subject, TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+    TYPED_KIND_RESUME_BATCH, TYPED_KIND_RUN_LEASE, TypedPayload, Unavailable, Worker,
     compute_controller_body_digest, default_boottime_wall_bracket_clock,
     default_boottime_wall_clock,
 )
@@ -2037,6 +2037,730 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                         kind=TYPED_KIND_RESUME_BATCH,
                         body={**base_res, "card_id": f"card_sc2_bad_{idx}", "eligible_entries": [entry]},
                         ttl_ms=100,
+                    )
+
+    @staticmethod
+    def _make_wave3_supervision_run_lease_body(
+        *,
+        run_id: str = "sup3_run_1",
+        autonomy: str = "nudge_bounded",
+        route_kind: str = "synthetic",
+        include_nudge: bool = True,
+        excerpt_wake: bool = False,
+    ) -> dict:
+        is_metered = route_kind == "live"
+        is_wake = autonomy == "orchestrator_signal"
+        orch_target = (
+            {"orchestrator_addr": "orch:main", "orchestrator_incarnation_id": "inc_orch_1"}
+            if is_wake
+            else None
+        )
+        effects = ["post_advisory_inbox", "read_metrics", "update_health_projection"]
+        effects.append("call_decisions_model" if is_metered else "call_local_decisions_offline")
+        effects.append("call_blind_check_model" if is_metered else "call_local_synthetic_verifier")
+        if include_nudge:
+            effects.append("nudge_lane")
+        if is_wake:
+            effects.append("wake_orchestrator")
+        effects.sort()
+        nudge_caps = (
+            {
+                "defer_during_human_lease": True,
+                "human_lease_release_grace_s": 120,
+                "max_per_incident": 2,
+                "max_per_target_per_hour": 2,
+                "max_total": 12,
+                "min_interval_s": 300,
+            }
+            if include_nudge
+            else {
+                "defer_during_human_lease": False,
+                "human_lease_release_grace_s": 120,
+                "max_per_incident": 0,
+                "max_per_target_per_hour": 0,
+                "max_total": 0,
+                "min_interval_s": 0,
+            }
+        )
+        wake_caps = (
+            {"max_per_hour": 6, "max_total": 20, "min_interval_s": 300}
+            if is_wake
+            else {"max_per_hour": 0, "max_total": 0, "min_interval_s": 0}
+        )
+        signals = ["wake_lane_stalled"] if is_wake else []
+        params = {
+            "allow_remote_workers": False,
+            "auto_resume_metered_observe_only": False,
+            "bound_targets": [],
+            "schema": "supervision_run_parameters@1",
+            "target_selector": "launched_targets",
+        }
+        if is_wake:
+            params["orchestrator_target"] = orch_target
+        digests = {
+            "candidate_rubric_digest": "a" * 64,
+            "limits_digest": "b" * 64,
+            "route_pools_digest": "c" * 64,
+            "supervision_policy_digest": "d" * 64,
+            "templates_digest": "e" * 64,
+        }
+        dec_caps = (
+            {"max_calls_per_hour": 60, "max_spend_microusd": 50_000}
+            if is_metered
+            else {"max_calls_per_hour": 60, "max_spend_microusd": 0}
+        )
+        bc_caps = {"max_spend_microusd": 25_000 if is_metered else 0}
+        target_str = (
+            f"{orch_target['orchestrator_addr']}@{orch_target['orchestrator_incarnation_id']}"
+            if orch_target
+            else "none"
+        )
+        disc_mode = "error_excerpt" if excerpt_wake else "none"
+        disc_line = (
+            'excerpt_disclosure: mode=error_excerpt routes=["local/s1"] sources=["broker_error_body"] uses=["orchestrator_wake"] max_bytes=256'
+            if excerpt_wake
+            else "excerpt_disclosure: mode=none routes=[] sources=[] uses=[] max_bytes=0"
+        )
+        lines = [
+            f"workflow=user/sup-w3 mode=supervision autonomy={autonomy} route_kind={route_kind} "
+            f"is_metered={'true' if is_metered else 'false'}",
+            f"limits: decisions_calls_per_hour={dec_caps['max_calls_per_hour']} "
+            f"decisions_spend_microusd={dec_caps['max_spend_microusd']} "
+            "fleet_checks_per_hour=12 audit_checks_per_hour=6 "
+            f"blind_spend_microusd={bc_caps['max_spend_microusd']}",
+            disc_line,
+            "system1_pool: [local/s1@low]",
+            "blind_check_pool: [local/bc@low]",
+            "system1_policy: decision_type=choice abstain_policy=fail_closed_abstain",
+            'system1_choices: {"healthy":"none","stalled":"check"}',
+            f"nudge_caps: max_total={nudge_caps['max_total']} "
+            f"max_per_target_per_hour={nudge_caps['max_per_target_per_hour']} "
+            f"min_interval_s={nudge_caps['min_interval_s']} "
+            f"max_per_incident={nudge_caps['max_per_incident']} "
+            f"defer_during_human_lease={'true' if nudge_caps['defer_during_human_lease'] else 'false'} "
+            f"human_lease_release_grace_s={nudge_caps['human_lease_release_grace_s']}",
+            f"orchestrator_wake: max_total={wake_caps['max_total']} "
+            f"max_per_hour={wake_caps['max_per_hour']} min_interval_s={wake_caps['min_interval_s']} "
+            f"signals={json.dumps(signals, separators=(',', ':'))} "
+            f"excerpt_disclosure={'true' if excerpt_wake else 'false'}",
+            f"wave3_pins: orchestrator_target={target_str} "
+            f"templates_digest={digests['templates_digest']} auto_resume=false",
+            'rubric_json="Check lane health."',
+        ]
+        summary = "\n".join(lines)
+        return {
+            "allowed_orchestrator_signals": signals,
+            "autonomy": autonomy,
+            "blind_check_caps": bc_caps,
+            "decisions_caps": dec_caps,
+            "display_summary": summary,
+            "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
+            "excerpt_disclosure_mode": disc_mode,
+            "expires_at_ms": 1_750_000_060_000,
+            "instance_name": "dev-a",
+            "is_metered": is_metered,
+            "is_resume_batch": False,
+            "lane_caps": {"max_review_rounds": 0, "max_spawns": 0, "max_turns": 0},
+            "nudge_caps": nudge_caps,
+            "orchestrator_target": orch_target,
+            "orchestrator_wake_caps": wake_caps,
+            "orchestrator_wake_excerpt_disclosure": excerpt_wake,
+            "owner_role": "operator",
+            "reachable_effects": effects,
+            "requested_by": "operator-session",
+            "resume_from_run_id": None,
+            "route_kind": route_kind,
+            "run_id": run_id,
+            "semantics_version": "wave3-supervision-v1",
+            "spec_digest": "1" * 64,
+            "supervision_digests": digests,
+            "supervision_params": params,
+            "target_scope": {
+                "allow_remote_workers": False,
+                "bound_targets": [],
+                "target_selector": "launched_targets",
+            },
+            "workflow_id": "user/sup-w3",
+            "workflow_plan_digest": "2" * 64,
+        }
+
+    def test_wave3a_supervision_run_lease_valid_and_rejected(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+
+        nudge_body = self._make_wave3_supervision_run_lease_body(
+            run_id="sup3_nudge", autonomy="nudge_bounded", route_kind="synthetic", include_nudge=True
+        )
+        wake_body = self._make_wave3_supervision_run_lease_body(
+            run_id="sup3_wake",
+            autonomy="orchestrator_signal",
+            route_kind="live",
+            include_nudge=False,
+            excerpt_wake=True,
+        )
+        for cand in (nudge_body, wake_body):
+            st = core.propose_typed(
+                JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=cand, ttl_ms=100
+            )
+            self.assertEqual(st.state, State.PENDING)
+
+        def _with_summary(body: dict, summary: str) -> dict:
+            return {
+                **body,
+                "display_summary": summary,
+                "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
+            }
+
+        nudge_lines = str(nudge_body["display_summary"]).splitlines()
+        bad_bodies = [
+            # Extra/missing keys & invalid top-level fields
+            {**nudge_body, "extra": 1},
+            {**nudge_body, "owner_role": "orchestrator"},
+            {**nudge_body, "autonomy": "observe_only"},
+            # allowed_orchestrator_signals mismatches
+            {**nudge_body, "allowed_orchestrator_signals": ["wake_lane_stalled"]},
+            {**wake_body, "allowed_orchestrator_signals": []},
+            {**wake_body, "allowed_orchestrator_signals": ["unknown_sig"]},
+            # orchestrator_target & params/digests mismatches
+            {**nudge_body, "orchestrator_target": {"orchestrator_addr": "orch:main", "orchestrator_incarnation_id": "inc_1"}},
+            {**wake_body, "orchestrator_target": "not-dict"},
+            {**wake_body, "orchestrator_target": {"orchestrator_addr": "bad addr!", "orchestrator_incarnation_id": "inc_1"}},
+            {
+                **wake_body,
+                "orchestrator_target": {
+                    "orchestrator_addr": "orch:other",
+                    "orchestrator_incarnation_id": "inc_orch_1",
+                },
+            },
+            {**nudge_body, "supervision_params": "not-dict"},
+            {
+                **nudge_body,
+                "supervision_params": {
+                    **nudge_body["supervision_params"],
+                    "auto_resume_metered_observe_only": True,
+                },
+            },
+            {
+                **nudge_body,
+                "supervision_params": {
+                    **nudge_body["supervision_params"],
+                    "allow_remote_workers": True,
+                },
+            },
+            {**nudge_body, "supervision_digests": "not-dict"},
+            {
+                **nudge_body,
+                "supervision_digests": {**nudge_body["supervision_digests"], "templates_digest": "bad"},
+            },
+            # lane_caps / decisions_caps / blind_check_caps / reachable_effects
+            {**nudge_body, "lane_caps": {"max_turns": 1, "max_review_rounds": 0, "max_spawns": 0}},
+            {**nudge_body, "decisions_caps": {"max_calls_per_hour": -1, "max_spend_microusd": 0}},
+            {**nudge_body, "reachable_effects": ["spawn_lane"]},
+            # nudge_caps & wake_caps checks
+            {**nudge_body, "nudge_caps": "not-dict"},
+            {
+                **nudge_body,
+                "nudge_caps": {**nudge_body["nudge_caps"], "human_lease_release_grace_s": 5},
+            },
+            {
+                **nudge_body,
+                "reachable_effects": [e for e in nudge_body["reachable_effects"] if e != "nudge_lane"],
+            },
+            {
+                **nudge_body,
+                "nudge_caps": {**nudge_body["nudge_caps"], "defer_during_human_lease": False},
+            },
+            {
+                **wake_body,
+                "nudge_caps": {**wake_body["nudge_caps"], "max_total": 1},
+            },
+            {**wake_body, "orchestrator_wake_caps": "not-dict"},
+            {
+                **wake_body,
+                "orchestrator_wake_caps": {**wake_body["orchestrator_wake_caps"], "max_total": -1},
+            },
+            {
+                **wake_body,
+                "reachable_effects": [e for e in wake_body["reachable_effects"] if e != "wake_orchestrator"],
+            },
+            {
+                **wake_body,
+                "orchestrator_wake_caps": {**wake_body["orchestrator_wake_caps"], "max_total": 999},
+            },
+            {
+                **nudge_body,
+                "orchestrator_wake_caps": {**nudge_body["orchestrator_wake_caps"], "max_total": 1},
+            },
+            # S-P1-1: orchestrator_wake_excerpt_disclosure binding & forged line-8 disclosure mismatch
+            {**nudge_body, "orchestrator_wake_excerpt_disclosure": True},
+            {**wake_body, "excerpt_disclosure_mode": "none", "orchestrator_wake_excerpt_disclosure": True},
+            _with_summary(
+                wake_body,
+                str(wake_body["display_summary"]).replace("excerpt_disclosure=true", "excerpt_disclosure=false"),
+            ),
+            # display_summary checks
+            _with_summary(nudge_body, "\n".join(nudge_lines[:-1])),
+            _with_summary(nudge_body, "\n".join(["workflow=other", *nudge_lines[1:]])),
+            _with_summary(nudge_body, "\n".join([*nudge_lines[:7], "nudge_caps: wrong", *nudge_lines[8:]])),
+            _with_summary(nudge_body, "\n".join([*nudge_lines, "extra_line=1"])),
+        ]
+        for idx, cand in enumerate(bad_bodies):
+            with self.subTest(case=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=cand, ttl_ms=100
+                    )
+
+    def test_wave3a_supervision_resume_batch_entries_valid_and_rejected(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base_res = self._make_resume_batch_body()
+        w3_nudge = {
+            **self._make_supervision_resume_entry(run_id="sup3_r1", route_kind="synthetic"),
+            "semantics_version": "wave3-supervision-v1",
+            "autonomy": "nudge_bounded",
+            "allowed_orchestrator_signals": [],
+            "reachable_effects": [
+                "call_local_decisions_offline",
+                "call_local_synthetic_verifier",
+                "nudge_lane",
+                "post_advisory_inbox",
+                "read_metrics",
+                "update_health_projection",
+            ],
+            "remaining_limits_json": json.dumps(
+                {
+                    "remaining": {
+                        "max_blind_check_spend_microusd": 0,
+                        "max_decisions_spend_microusd": 0,
+                        "max_review_rounds": 0,
+                        "max_spawns": 0,
+                        "max_total_nudges_per_run": 8,
+                        "max_total_orchestrator_wakes_per_run": 0,
+                        "max_turns": 0,
+                    }
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        }
+        w3_wake = {
+            **w3_nudge,
+            "run_id": "sup3_r2",
+            "autonomy": "orchestrator_signal",
+            "route_kind": "live",
+            "allowed_orchestrator_signals": ["wake_lane_stalled"],
+            "reachable_effects": [
+                "call_blind_check_model",
+                "call_decisions_model",
+                "post_advisory_inbox",
+                "read_metrics",
+                "update_health_projection",
+                "wake_orchestrator",
+            ],
+            "remaining_limits_json": json.dumps(
+                {
+                    "remaining": {
+                        "max_blind_check_spend_microusd": 1000,
+                        "max_decisions_spend_microusd": 1000,
+                        "max_review_rounds": 0,
+                        "max_spawns": 0,
+                        "max_total_nudges_per_run": 0,
+                        "max_total_orchestrator_wakes_per_run": 5,
+                        "max_turns": 0,
+                    }
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        }
+        st = core.propose_typed(
+            JOB,
+            APPLY,
+            kind=TYPED_KIND_RESUME_BATCH,
+            body={**base_res, "card_id": "card_w3_ok", "eligible_entries": [w3_nudge, w3_wake]},
+            ttl_ms=100,
+        )
+        self.assertEqual(st.state, State.PENDING)
+
+        bad_entries = [
+            {**w3_nudge, "autonomy": "observe_only"},
+            {**w3_nudge, "started_by_role": "orchestrator"},
+            {**w3_nudge, "allowed_orchestrator_signals": ["wake_lane_stalled"]},
+            {**w3_wake, "allowed_orchestrator_signals": []},
+            {**w3_wake, "allowed_orchestrator_signals": ["bad_sig"]},
+            {**w3_nudge, "reachable_effects": ["spawn_lane"]},
+            {**w3_wake, "reachable_effects": [e for e in w3_wake["reachable_effects"] if e != "wake_orchestrator"]},
+            {**w3_nudge, "reachable_effects": [e for e in w3_nudge["reachable_effects"] if e != "nudge_lane"]},
+            {
+                **w3_nudge,
+                "reachable_effects": ["call_decisions_model", "nudge_lane", "post_advisory_inbox", "read_metrics"],
+            },
+            {
+                **w3_wake,
+                "reachable_effects": ["call_local_decisions_offline", "post_advisory_inbox", "read_metrics", "wake_orchestrator"],
+            },
+            {**w3_nudge, "remaining_limits_json": json.dumps({"remaining": "bad"})},
+            {
+                **w3_nudge,
+                "remaining_limits_json": json.dumps(
+                    {"remaining": {"max_turns": 1, "max_review_rounds": 0, "max_spawns": 0}}
+                ),
+            },
+            {
+                **w3_nudge,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": -1,
+                        }
+                    }
+                ),
+            },
+            # S-P1-1: non-zero remaining nudges/wakes rejected when capability is absent
+            {
+                **w3_wake,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                            "max_total_orchestrator_wakes_per_run": 5,
+                        }
+                    }
+                ),
+            },
+            {
+                **w3_nudge,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                            "max_total_orchestrator_wakes_per_run": 3,
+                        }
+                    }
+                ),
+            },
+            {
+                **w3_nudge,
+                "remaining_limits_json": json.dumps(
+                    {
+                        "remaining": {
+                            "max_turns": 0,
+                            "max_review_rounds": 0,
+                            "max_spawns": 0,
+                            "max_total_nudges_per_run": 2,
+                            "max_total_orchestrator_wakes_per_run": 0,
+                            "max_decisions_spend_microusd": -1,
+                        }
+                    }
+                ),
+            },
+        ]
+        for idx, entry in enumerate(bad_entries):
+            with self.subTest(case=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB,
+                        APPLY,
+                        kind=TYPED_KIND_RESUME_BATCH,
+                        body={**base_res, "card_id": f"card_w3_bad_{idx}", "eligible_entries": [entry]},
+                        ttl_ms=100,
+                    )
+
+    @staticmethod
+    def _make_calibration_replay_grant_body(
+        *,
+        grant_id: str = "crg_1234567890abcdef",
+        requesting_principal: str = "operator-session",
+        owner_role: str = "operator",
+        route_kind: str = "synthetic",
+        disclosure_mode: str = "none",
+        expires_at_ms: int = 1_750_000_060_000,
+    ) -> dict:
+        ob = {
+            "canary_enabled": disclosure_mode != "none",
+            "choice_class": {"healthy": "none", "stalled": "check"},
+            "choices": ["healthy", "stalled"],
+            "decision_type": "choice",
+            "framing_template_id": "system1_lane_health_v1",
+            "healthy_choice": "healthy",
+            "max_output_tokens": 16,
+            "rubric": "Check lane health.",
+        }
+        ob_bytes = json.dumps(ob, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        cand_rubric_digest = sha256(b"oc-workflow:supervision-rubric:v1:" + ob_bytes).hexdigest()
+        sample_ids = ["supcal_a", "supcal_b"]
+        sample_bytes = json.dumps(sample_ids, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        sample_digest = sha256(b"oc-workflow:replay-samples:v1:" + sample_bytes).hexdigest()
+        disc = (
+            {
+                "allowed_routes": ["decisions:local-s1"],
+                "max_bytes": 256,
+                "mode": "error_excerpt",
+                "permitted_uses": ["live", "replay"],
+                "sources": ["broker_error_body"],
+            }
+            if disclosure_mode == "error_excerpt"
+            else {
+                "allowed_routes": [],
+                "max_bytes": 0,
+                "mode": "none",
+                "permitted_uses": [],
+                "sources": [],
+            }
+        )
+        max_calls = 2 * len(sample_ids) if disclosure_mode == "error_excerpt" else len(sample_ids)
+        max_spend = 5_000 if route_kind == "live" else 0
+        flags = {
+            "canary_changed": False,
+            "choice_class_changed": False,
+            "choices_changed": False,
+            "excerpt_disclosure_changed": False,
+            "healthy_choice_changed": False,
+            "rubric_changed": True,
+        }
+        lines = [
+            f"grant_id={grant_id} run_id=sup_r1 workflow=user/sup-w3 "
+            f"requester={requesting_principal} owner_role={owner_role}",
+            f"digests: active_rubric={'a' * 64} candidate_spec={'b' * 64} "
+            f"candidate_rubric={cand_rubric_digest}",
+            f"route: decisions=decisions:local-s1 effort=low route_kind={route_kind}",
+            f"samples: count={len(sample_ids)} max_calls={max_calls} "
+            f"max_spend_microusd={max_spend} sample_set_digest={sample_digest} "
+            f"expires_at_ms={expires_at_ms}",
+            f"excerpt_disclosure: mode={disc['mode']} "
+            f"sources={json.dumps(disc['sources'], separators=(',', ':'))} "
+            f"routes={json.dumps(disc['allowed_routes'], separators=(',', ':'))} "
+            f"uses={json.dumps(disc['permitted_uses'], separators=(',', ':'))} "
+            f"max_bytes={disc['max_bytes']}",
+            f"diff_flags: {json.dumps(flags, sort_keys=True, separators=(',', ':'))}",
+            f"outbound_policy: decision_type={ob['decision_type']} "
+            f"healthy_choice={ob['healthy_choice']} "
+            f"canary={'true' if ob['canary_enabled'] else 'false'} "
+            f"framing={ob['framing_template_id']} max_output_tokens={ob['max_output_tokens']}",
+            f"outbound_choices: {json.dumps(ob['choice_class'], sort_keys=True, separators=(',', ':'))}",
+            f"outbound_rubric_json={json.dumps(ob['rubric'], ensure_ascii=True)}",
+        ]
+        summary = "\n".join(lines)
+        return {
+            "active_rubric_digest": "a" * 64,
+            "active_spec_digest": "c" * 64,
+            "approved_decisions_route": "decisions:local-s1",
+            "approved_model_effort": "low",
+            "authorized_sample_scope": {"sample_ids": sample_ids, "sample_set_digest": sample_digest},
+            "candidate_rubric_digest": cand_rubric_digest,
+            "candidate_spec_digest": "b" * 64,
+            "diff_flags": flags,
+            "display_summary": summary,
+            "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
+            "excerpt_disclosure": disc,
+            "expires_at_ms": expires_at_ms,
+            "grant_id": grant_id,
+            "max_replay_calls": max_calls,
+            "max_replay_samples": len(sample_ids),
+            "max_replay_spend_microusd": max_spend,
+            "outbound_rubric_params": ob,
+            "owner_role": owner_role,
+            "requesting_principal": requesting_principal,
+            "route_kind": route_kind,
+            "run_id": "sup_r1",
+            "semantics_version": "wave3-calibration-replay-v1",
+            "workflow_id": "user/sup-w3",
+        }
+
+    def test_wave3a_calibration_replay_grant_valid_rejected_and_approval_expiry(self):
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+
+        synth = self._make_calibration_replay_grant_body(
+            grant_id="crg_synth_0001",
+            requesting_principal=OPERATOR.identifier,
+            owner_role="operator",
+            route_kind="synthetic",
+            disclosure_mode="none",
+        )
+        live_ex = self._make_calibration_replay_grant_body(
+            grant_id="crg_live_0002",
+            requesting_principal=ORCHESTRATOR.identifier,
+            owner_role="orchestrator",
+            route_kind="live",
+            disclosure_mode="error_excerpt",
+        )
+        st_ok = core.propose_typed(
+            JOB,
+            APPLY,
+            kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+            body=synth,
+            ttl_ms=1_000,
+            requester=OPERATOR,
+        )
+        self.assertEqual(st_ok.state, State.PENDING)
+        view_ok = core.view(OPERATOR, st_ok.request_id)
+        approved = core.decide(OPERATOR, st_ok.request_id, 1, view_ok.digest, Decision.APPROVE)
+        self.assertEqual(approved.state, State.APPROVED)
+        invoked = core.invoke(JOB, st_ok.request_id)
+        self.assertEqual(invoked.state, State.SUCCEEDED)
+        with self.assertRaises(Conflict):
+            core.invoke(JOB, st_ok.request_id)
+
+        st_live = core.propose_typed(
+            JOB,
+            APPLY,
+            kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+            body=live_ex,
+            ttl_ms=1_000,
+            requester=ORCHESTRATOR,
+        )
+        self.assertEqual(st_live.state, State.PENDING)
+
+        # Approval-time expiry re-check when wall clock crosses body.expires_at_ms before ttl_ms expires
+        short_exp = self._make_calibration_replay_grant_body(
+            grant_id="crg_exp_0003",
+            requesting_principal=OPERATOR.identifier,
+            owner_role="operator",
+            expires_at_ms=1_750_000_000_500,
+        )
+        st_exp = core.propose_typed(
+            JOB,
+            APPLY,
+            kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+            body=short_exp,
+            ttl_ms=2_000,
+            requester=OPERATOR,
+        )
+        view_exp = core.view(OPERATOR, st_exp.request_id)
+        # S-P1-1: boottime expiry MUST ALSO be clamped to effective_ttl_ms (500ms, not 2000ms)!
+        self.assertEqual(view_exp.payload.expires_at, 1_500)
+        self.assertEqual(view_exp.payload.expires_at_ms, 1_750_000_000_500)
+        sample_box[0] = (1_600, 1_750_000_000_600, 1_600)
+        expired = core.decide(OPERATOR, st_exp.request_id, 1, view_exp.digest, Decision.APPROVE)
+        self.assertEqual(expired.state, State.EXPIRED)
+        sample_box[0] = (1_000, 1_750_000_000_000, 1_000)
+
+        # S-P1-1: Spoofed unregistered operator / orchestrator requester rejected even when body matches!
+        for spoofed_req in (
+            OTHER_OPERATOR,
+            Principal(Role.ORCHESTRATOR, "unregistered-orch"),
+        ):
+            spoof_body = self._make_calibration_replay_grant_body(
+                grant_id="crg_spoof_0004",
+                requesting_principal=spoofed_req.identifier,
+                owner_role=spoofed_req.role.value,
+            )
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(
+                    JOB,
+                    APPLY,
+                    kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+                    body=spoof_body,
+                    ttl_ms=100,
+                    requester=spoofed_req,
+                )
+
+        # Requester & TTL binding rejections in propose_typed
+        for bad_req in (None, JOB, OTHER_OPERATOR):
+            with self.assertRaises(InvalidRequest):
+                core.propose_typed(
+                    JOB,
+                    APPLY,
+                    kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+                    body=synth,
+                    ttl_ms=100,
+                    requester=bad_req,
+                )
+        with self.assertRaises(InvalidRequest):
+            core.propose_typed(
+                JOB,
+                APPLY,
+                kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+                body=self._make_calibration_replay_grant_body(
+                    grant_id="crg_badttl_0005",
+                    expires_at_ms=1_750_000_000_000 + 7_200_000,
+                ),
+                ttl_ms=100,
+                requester=OPERATOR,
+            )
+
+        def _with_summary(body: dict, summary: str) -> dict:
+            return {
+                **body,
+                "display_summary": summary,
+                "display_summary_sha256": sha256(summary.encode("utf-8")).hexdigest(),
+            }
+
+        bad_grants = [
+            {**synth, "extra": 1},
+            {**synth, "semantics_version": "wave9-bad"},
+            {**synth, "diff_flags": "not-dict"},
+            {**synth, "outbound_rubric_params": "not-dict"},
+            {**synth, "outbound_rubric_params": {**synth["outbound_rubric_params"], "rubric": "   "}},
+            {
+                **synth,
+                "outbound_rubric_params": {
+                    **synth["outbound_rubric_params"],
+                    "choice_class": {"healthy": "none", "stalled": "bogus_class"},
+                },
+            },
+            {
+                **synth,
+                "outbound_rubric_params": {
+                    **synth["outbound_rubric_params"],
+                    "choice_class": {"healthy": "check", "stalled": "check"},
+                },
+            },
+            {**synth, "candidate_rubric_digest": "f" * 64},
+            {**synth, "authorized_sample_scope": "not-dict"},
+            {
+                **synth,
+                "authorized_sample_scope": {
+                    **synth["authorized_sample_scope"],
+                    "sample_ids": [],
+                },
+            },
+            {
+                **synth,
+                "authorized_sample_scope": {
+                    **synth["authorized_sample_scope"],
+                    "sample_set_digest": "f" * 64,
+                },
+            },
+            {**synth, "excerpt_disclosure": "not-dict"},
+            {
+                **synth,
+                "excerpt_disclosure": {**synth["excerpt_disclosure"], "mode": "bogus"},
+            },
+            {
+                **synth,
+                "excerpt_disclosure": {**synth["excerpt_disclosure"], "max_bytes": 10},
+            },
+            {
+                **live_ex,
+                "excerpt_disclosure": {**live_ex["excerpt_disclosure"], "permitted_uses": ["live"]},
+            },
+            {**synth, "max_replay_spend_microusd": 100},
+            _with_summary(synth, str(synth["display_summary"]) + "\u00e9"),
+            _with_summary(synth, str(synth["display_summary"]) + "\n"),
+            _with_summary(synth, "wrong summary"),
+        ]
+        for idx, cand in enumerate(bad_grants):
+            with self.subTest(case=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(
+                        JOB,
+                        APPLY,
+                        kind=TYPED_KIND_CALIBRATION_REPLAY_GRANT,
+                        body=cand,
+                        ttl_ms=100,
+                        requester=ORCHESTRATOR if cand["owner_role"] == "orchestrator" else OPERATOR,
                     )
 
 

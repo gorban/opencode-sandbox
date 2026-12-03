@@ -12,12 +12,55 @@ REPORT_LIMIT = 4_000_000
 REPORT_HEADER = b'OC-COVERAGE-XML\n'
 CONDITION = re.compile(r'\d{1,3}% \((\d{1,3})/(\d{1,3})\)', re.ASCII)
 LINE_NUMBER = re.compile(r'\d{1,8}', re.ASCII)
+CLASSES_PATH = './packages/package/classes/class'
+FILES_MISMATCH = 'Coverage XML does not contain exactly the measured files'
 
 
 @dataclass(frozen=True)
 class Coverage:
     xml: bytes
     metrics: dict
+
+
+def parse_report(output):
+    """The root element of one container's report, after the framing, size and declaration checks."""
+    if not output.startswith(REPORT_HEADER) or len(output) > REPORT_LIMIT:
+        raise PublishError('Coverage output has missing framing or exceeds the report limit')
+    raw = output[len(REPORT_HEADER):].decode('utf-8')
+    if '<!DOCTYPE' in raw or '<!ENTITY' in raw:
+        raise PublishError('Coverage XML contains a forbidden declaration')
+    try:
+        root = XML.fromstring(raw)
+    except XML.ParseError as error:
+        raise PublishError('Coverage XML is malformed') from error
+    if root.tag != 'coverage':
+        raise PublishError('Coverage XML root is not coverage')
+    return root
+
+
+def merge_reports(outputs, accepts):
+    """One report holding every class of the reports of several containers, in the same framing.
+
+    Each report passes the checks of `parse_report`, and each class of report `i` must satisfy
+    `accepts[i]`, so a container reports only the files that are its own and a test cannot choose,
+    by adding data for another file, which container measures it. The classes of the later reports
+    are appended to the first one's, so `canonical_report` judges the whole as before, and refuses a
+    file that two containers both report.
+    """
+    roots = [parse_report(output) for output in outputs]
+    for index, (root, accept) in enumerate(zip(roots, accepts, strict=True)):
+        for entry in root.findall(CLASSES_PATH):
+            if not accept(entry.get('filename', '')):
+                raise PublishError(f'Coverage container {index + 1} reported a file that is not its own')
+    classes = roots[0].find('./packages/package/classes')
+    if classes is None:
+        raise PublishError(FILES_MISMATCH)
+    for root in roots[1:]:
+        classes.extend(root.findall(CLASSES_PATH))
+    merged = REPORT_HEADER + XML.tostring(roots[0], encoding='unicode').encode('utf-8')
+    if len(merged) > REPORT_LIMIT:
+        raise PublishError('Coverage output has missing framing or exceeds the report limit')
+    return merged
 
 
 def canonical_report(output, source, measured, branched):
@@ -30,23 +73,15 @@ def canonical_report(output, source, measured, branched):
     required, empty = measured
     if not set(branched) <= set(required):
         raise PublishError('A file that must have branch data is not measured')
-    if not output.startswith(REPORT_HEADER) or len(output) > REPORT_LIMIT:
-        raise PublishError('Coverage output has missing framing or exceeds the report limit')
-    raw = output[len(REPORT_HEADER):].decode('utf-8')
-    if '<!DOCTYPE' in raw or '<!ENTITY' in raw:
-        raise PublishError('Coverage XML contains a forbidden declaration')
-    try:
-        tree = XML.fromstring(raw)
-    except XML.ParseError as error:
-        raise PublishError('Coverage XML is malformed') from error
-    entries = tree.findall('./packages/package/classes/class')
+    tree = parse_report(output)
+    entries = tree.findall(CLASSES_PATH)
     names = [entry.get('filename') for entry in entries]
-    if tree.tag != 'coverage' or len(names) != len(set(names)):
-        raise PublishError('Coverage XML does not contain exactly the measured files')
+    if len(names) != len(set(names)):
+        raise PublishError(FILES_MISMATCH)
     covered = [entry for entry in entries if entry.find('./lines/line') is not None]
     if ({entry.get('filename') for entry in covered} != set(required)
             or not set(names) - set(required) <= set(empty)):
-        raise PublishError('Coverage XML does not contain exactly the measured files')
+        raise PublishError(FILES_MISMATCH)
     entries = covered
     report = XML.Element('coverage')
     XML.SubElement(XML.SubElement(report, 'sources'), 'source').text = '.'

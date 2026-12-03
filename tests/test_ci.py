@@ -60,6 +60,32 @@ class CoverageTests(unittest.TestCase):
                              ['run'] * len(core_coverage.SUITES) + ['json', 'xml'])
 
 
+    def test_main_runs_a_present_package_suite_from_its_own_directory_with_its_own_timeout(self):
+        calls = []
+
+        def record(command, **kwargs):
+            calls.append((command[4:], kwargs['timeout']))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'tools/dashboard/tests').mkdir(parents=True)
+            (root / 'tools/dashboard/tests/test_box.py').write_text('')
+            with patch.object(core_coverage, 'ROOT', root), \
+                    patch.object(core_coverage, 'install_coverage', return_value='python'), \
+                    patch.object(core_coverage, 'report_coverage'), \
+                    patch.object(core_coverage.subprocess, 'run', side_effect=record):
+                core_coverage.main()
+        runs = [(args, timeout) for args, timeout in calls if args[0] == 'run']
+        self.assertEqual(len(runs), len(core_coverage.SUITES) + 1)
+        self.assertEqual(runs[0][0], ['run', '--append', '-m', 'unittest', 'discover',
+                                      '-s', 'tests', '-t', 'tests', '-p', core_coverage.SUITES[0]])
+        self.assertEqual(runs[-1][0], ['run', '--append', '-m', 'unittest', 'discover',
+                                       '-s', 'tools/dashboard/tests', '-t', '.', '-p', 'test_*.py'])
+        self.assertEqual({timeout for _, timeout in runs[:-1]}, {60})
+        self.assertEqual(runs[-1][1], core_coverage.OWN_SUITE_TIMEOUT)
+        self.assertGreater(core_coverage.OWN_SUITE_TIMEOUT, 60)
+        self.assertEqual([args[0] for args, _ in calls[-2:]], ['json', 'xml'])
+
     def package_tree(self, root):
         (root / 'oc_bridge_merge.py').write_text('x = 1\n')
         (root / 'oc_controller.py').write_text('x = 1\n')
@@ -92,6 +118,350 @@ class CoverageTests(unittest.TestCase):
                 make(self.package_tree(root))
                 with self.assertRaises(error):
                     core_coverage.measured_files(root)
+
+    def test_a_package_test_directory_is_not_walked_or_measured(self):
+        # Its files are tests: a link, a special file or unparsable source there changes nothing.
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
+                patch.object(core_coverage, 'TEST_DIRECTORIES', frozenset({'pkg/sub/tests'})):
+            root = Path(directory)
+            package = self.package_tree(root)
+            tests = package / 'sub/tests'
+            (tests / 'helpers').mkdir(parents=True)
+            (tests / 'test_a.py').write_text('x = 1\n')
+            (tests / 'helpers/bad.py').write_text('def (:\n')
+            (tests / 'link.py').symlink_to(tests / 'test_a.py')
+            os.mkfifo(tests / 'pipe')
+            required, empty = core_coverage.measured_files(root)
+            self.assertEqual(required, {'oc_bridge_merge.py', 'oc_controller.py', 'pkg/code.py', 'pkg/sub/deep.py'})
+            self.assertEqual(empty, {'pkg/__init__.py', 'pkg/empty.py'})
+            # A directory of the same name elsewhere is measured as usual.
+            (package / 'tests').mkdir()
+            (package / 'tests/bad.py').write_text('def (:\n')
+            with self.assertRaises(SyntaxError):
+                core_coverage.measured_files(root)
+
+    def test_the_scope_omits_package_test_directories(self):
+        self.assertEqual(core_coverage.OMIT, ('tools/dashboard/tests/*',))
+        self.assertTrue(core_coverage.within('tools/dashboard/box.py'))
+        self.assertTrue(core_coverage.within('tools/dashboard/tests_support.py'))
+        self.assertFalse(core_coverage.within('tools/dashboard/tests/test_box.py'))
+        self.assertFalse(core_coverage.within('tools/dashboard/tests/helpers/print_text.py'))
+        config = core_coverage.coverage_config()
+        head, _, tail = config.partition('\nomit =\n')
+        self.assertEqual(head.split('include =\n')[1].split(), list(core_coverage.INCLUDE))
+        self.assertEqual(tail.split(), list(core_coverage.OMIT))
+        self.assertTrue(head.startswith('[run]\nbranch = true\nrelative_files = true\n'))
+        # Two containers: the files of a package of own suites belong to exactly one of them.
+        self.assertEqual(core_coverage.OWN_INCLUDE, ('tools/dashboard/*',))
+        root, own = core_coverage.coverage_config('root'), core_coverage.coverage_config('own')
+        self.assertEqual(root.partition('\nomit =\n')[2].split(), [*core_coverage.OMIT, *core_coverage.OWN_INCLUDE])
+        self.assertEqual(own.split('include =\n')[1].partition('\nomit =\n')[0].split(), list(core_coverage.OWN_INCLUDE))
+        self.assertEqual(own.partition('\nomit =\n')[2].split(), list(core_coverage.OMIT))
+
+    def test_the_measurement_and_its_hosted_jobs_allow_the_longest_suite_run(self):
+        # The whole measurement was one container and 10 minutes before a package kept its own suites.
+        from tools.ci import sonar_sandbox
+        containers = 1 + len(core_coverage.OWN_SUITES)
+        for workflow, job in (('sonar-analysis.yml', 'validate'), ('ci-baselines.yml', 'coverage')):
+            text = (ci.ROOT / '.github/workflows' / workflow).read_text()
+            block = re.search(rf'(?m)^  {job}:\n(.*?)(?=^  \S)', text + '\n  end:', re.DOTALL).group(1)
+            minutes = int(re.search(r'(?m)^    timeout-minutes: (\d+)$', block).group(1))
+            with self.subTest(workflow=workflow, job=job):
+                # The worst case: every container's pull and run at their limits, then the steps around
+                # them (checkout, the wheel, cleanup) in ten minutes. The job still fails closed at its limit.
+                worst = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
+                self.assertGreaterEqual(minutes * 60, worst)
+                self.assertLessEqual(worst, minutes * 60 - 300, 'a margin of five minutes')
+
+    def test_a_measured_file_may_not_import_code_from_a_package_test_directory(self):
+        # Code there is omitted from every report and from the analysis: logic moved into it would count
+        # for nothing while the importing file reaches 100% through it.
+        refused = {
+            'absolute from': 'from tools.dashboard.tests.sub.impl import decide\n\n\ndef gate(x):\n    return decide(x)\n',
+            'absolute import': 'import tools.dashboard.tests.sub.impl\n',
+            'import as': 'import tools.dashboard.tests.sub.impl as impl\n',
+            'the package itself': 'import tools.dashboard.tests\n',
+            'a name that is a module': 'from tools.dashboard import tests\n',
+            'inside a function': 'def late():\n    from tools.dashboard.tests.sub import impl\n    return impl\n',
+            'relative': 'from .tests.sub import impl\n',
+            'relative name': 'from . import tests\n',
+            'root tests': 'import tests.helper\n',
+            'importlib': 'import importlib\nimpl = importlib.import_module("tools.dashboard.tests.sub.impl")\n',
+            'importlib keyword': 'import importlib\nimpl = importlib.import_module(name="tools.dashboard.tests.sub.impl")\n',
+            'importlib relative': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", package="tools.dashboard")\n',
+            'importlib relative positional': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", "tools.dashboard")\n',
+            'importlib relative module package': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", __package__)\n',
+            'importlib relative package': 'import importlib\nimpl = importlib.import_module(".sub.impl", "tools.dashboard.tests")\n',
+            'importlib unknown package': 'import importlib\nimpl = importlib.import_module(".tests.sub.impl", package=chosen)\n',
+            'importlib above package': 'import importlib\nimpl = importlib.import_module("....tests.impl", package="tools.dashboard")\n',
+            'dunder import': 'impl = __import__("tools.dashboard.tests.sub.impl")\n',
+            'dunder import keyword': 'impl = __import__(name="tools.dashboard.tests.sub.impl")\n',
+            'dunder relative': 'impl = __import__("tests.sub.impl", globals(), {}, (), 1)\n',
+            'dunder relative keyword': 'impl = __import__(name="tests.sub.impl", level=1)\n',
+            'dunder dynamic level': 'impl = __import__("tests.sub.impl", globals(), {}, (), depth)\n',
+            'dunder explicit zero level': 'impl = __import__("tools.dashboard.tests.impl", level=0)\n',
+            'dunder fromlist': 'impl = __import__("tools.dashboard", fromlist=["tests"])\n',
+            'dunder tuple fromlist': 'impl = __import__("tools.dashboard", fromlist=("tests",))\n',
+            'dunder set fromlist': 'impl = __import__("tools.dashboard", fromlist={"tests"})\n',
+            'dunder relative set fromlist': 'impl = __import__("", globals(), {}, {"tests"}, 1)\n',
+            'dunder mixed fromlist': 'impl = __import__("tools.dashboard", fromlist=[42, "tests"])\n',
+            'module attribute': 'from importlib import import_module\nimpl = import_module("tools.dashboard.tests")\n',
+        }
+        allowed = {
+            'a sibling whose name starts alike': 'from tools.dashboard import tests_support\nfrom .testsuite import x\n',
+            'another package': 'from tools.ci import tests\nimport os\n',
+            'a dynamic name': 'import importlib\nimpl = importlib.import_module(name)\nother = __import__(name + "x")\n',
+            'a dynamic fromlist': 'impl = __import__("tools.dashboard", fromlist=selected)\n',
+            'a call with no name': 'import importlib\nimportlib.import_module()\nprint("tools.dashboard.tests")\n',
+            'a relative import above the package': 'from ... import x\nfrom .. import y\n',
+            'importlib relative sibling': 'import importlib\nimpl = importlib.import_module(".sibling", package="tools.dashboard")\n',
+            'dunder relative sibling': 'impl = __import__("sibling", globals(), {}, (), 1)\n',
+        }
+        for name, source in {**refused, **allowed}.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(core_coverage.PACKAGES, {'tools': ()}, clear=True):
+                root = Path(directory)
+                self.suite_tree(root, {'tools/dashboard/gate.py': source, 'tools/dashboard/tests/sub/impl.py': 'x = 1\n'})
+                if name in refused:
+                    with self.assertRaisesRegex(ValueError, r'tools/dashboard/gate\.py imports (tools\.dashboard\.tests|tests\.|\.)'):
+                        core_coverage.measured_files(root)
+                else:
+                    self.assertEqual(core_coverage.measured_files(root)[0] - set(core_coverage.CORES),
+                                     {'tools/dashboard/gate.py'})
+        # The same rule for a module of a nested package, whose relative imports start from its own directory.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(core_coverage.PACKAGES, {'tools': ()}, clear=True):
+            root = Path(directory)
+            self.suite_tree(root, {'tools/dashboard/sub/deep.py': 'from ..tests import helper\n'})
+            with self.assertRaisesRegex(ValueError, r'tools/dashboard/sub/deep\.py imports tools\.dashboard\.tests'):
+                core_coverage.measured_files(root)
+            self.suite_tree(root, {'tools/dashboard/sub/deep.py': 'from . import tests\n'})
+            self.assertEqual(core_coverage.measured_files(root)[0] - set(core_coverage.CORES),
+                             {'tools/dashboard/sub/deep.py'})
+        with tempfile.TemporaryDirectory() as directory, patch.dict(core_coverage.PACKAGES, {}, clear=True):
+            root = Path(directory)
+            self.suite_tree(root, {'oc_bridge_merge.py': 'import tools.dashboard.tests.impl\n'})
+            with self.assertRaisesRegex(ValueError, r'oc_bridge_merge\.py imports tools\.dashboard\.tests'):
+                core_coverage.measured_files(root)
+
+    def test_each_container_reports_only_its_own_files(self):
+        for name, root, own in (
+            ('a root package file', True, False), ('a core', True, False),
+            ('a file of the own suites package', False, True),
+            ('a test file of the own suites', False, False), ('a nested test file', False, False),
+            ('a file nothing measures', False, False),
+        ):
+            path = {'a root package file': 'oc_claude/text_turn.py', 'a core': 'oc_controller.py',
+                    'a file of the own suites package': 'tools/dashboard/box.py',
+                    'a test file of the own suites': 'tools/dashboard/tests/test_box.py',
+                    'a nested test file': 'tools/dashboard/tests/helpers/x.py',
+                    'a file nothing measures': 'docs/x.py'}[name]
+            with self.subTest(name):
+                self.assertEqual((core_coverage.reported_by('root', path), core_coverage.reported_by('own', path)),
+                                 (root, own))
+        # tools/ci is a root file and tools/dashboard is not, though both are under `tools`.
+        self.assertTrue(core_coverage.reported_by('root', 'tools/ci/run.py'))
+        self.assertFalse(core_coverage.reported_by('own', 'tools/ci/run.py'))
+        with patch.object(core_coverage, 'INCLUDE', ('tools/ci/*',)):
+            self.assertFalse(core_coverage.reported_by('own', 'tools/dashboard/new.py'))
+
+    def suite_tree(self, root, files):
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+
+    def test_suite_jobs_run_the_root_suites_and_a_present_package_suite(self):
+        root_jobs = [('tests', 'tests', suite) for suite in core_coverage.SUITES]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # No package at all, then a package without the test directory's first component, with
+            # the parent present: nothing is added, and nothing fails.
+            self.assertEqual(core_coverage.suite_jobs(root), root_jobs)
+            self.suite_tree(root, {'tools/ci/x.py': ''})
+            self.assertEqual(core_coverage.suite_jobs(root), root_jobs)
+            self.suite_tree(root, {'tools/dashboard/box.py': 'x = 1\n'})
+            self.assertEqual(core_coverage.suite_jobs(root), root_jobs)
+            self.suite_tree(root, {'tools/dashboard/tests/__init__.py': '', 'tools/dashboard/tests/helper.py': '',
+                                   'tools/dashboard/tests/test_box.py': ''})
+            self.assertEqual(core_coverage.suite_jobs(root),
+                             [*root_jobs, ('tools/dashboard/tests', '.', 'test_*.py')])
+            # A new test file in the directory needs no change to the harness.
+            self.suite_tree(root, {'tools/dashboard/tests/test_new.py': ''})
+            self.assertEqual(core_coverage.suite_jobs(root)[-1], ('tools/dashboard/tests', '.', 'test_*.py'))
+
+    def test_a_present_suite_directory_must_hold_a_test_file(self):
+        for name, files in (
+            ('empty', {}),
+            ('support files only', {'tools/dashboard/tests/__init__.py': '', 'tools/dashboard/tests/run.py': '',
+                                   'tools/dashboard/tests/test_.txt': ''}),
+            ('only a nested support file', {'tools/dashboard/tests/sub/helper.py': ''}),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'tools/dashboard/tests').mkdir(parents=True)
+                self.suite_tree(root, files)
+                with self.assertRaisesRegex(ValueError, 'tools/dashboard/tests has no file matching test_'):
+                    core_coverage.suite_jobs(root)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {'tools/dashboard/tests/sub/__init__.py': '',
+                                   'tools/dashboard/tests/sub/test_x.py': ''})
+            self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+
+    def test_nested_suite_test_requires_a_discoverable_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {
+                'tools/__init__.py': '',
+                'tools/dashboard/__init__.py': '',
+                'tools/dashboard/tests/__init__.py': '',
+                'tools/dashboard/tests/test_pass.py':
+                    'import unittest\nclass Pass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n',
+                'tools/dashboard/tests/sub/test_fail.py':
+                    'import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self):\n        self.fail("nested test ran")\n',
+            })
+            def discover():
+                return subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover',
+                                       '-s', 'tools/dashboard/tests', '-p', 'test_*.py', '-t', '.'],
+                                      cwd=root, env={**os.environ, 'PYTHONPATH': str(root)},
+                                      capture_output=True, text=True, timeout=10)
+
+            skipped = discover()
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            self.assertIn('Ran 1 test', skipped.stderr)
+            with self.assertRaisesRegex(ValueError, 'tools/dashboard/tests/sub has tests but is not a discoverable package'):
+                core_coverage.suite_jobs(root)
+            self.suite_tree(root, {'tools/dashboard/tests/sub/__init__.py': ''})
+            self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+            discovered = discover()
+            self.assertNotEqual(discovered.returncode, 0)
+            self.assertIn('Ran 2 tests', discovered.stderr)
+            self.assertIn('nested test ran', discovered.stderr)
+
+    def test_suite_file_name_must_be_discoverable(self):
+        for invalid in ('test_fail-bad.py', 'test_e\u0301.py'):
+            with self.subTest(invalid), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.suite_tree(root, {
+                    'tools/__init__.py': '',
+                    'tools/dashboard/__init__.py': '',
+                    'tools/dashboard/tests/__init__.py': '',
+                    'tools/dashboard/tests/test_pass.py':
+                        'import unittest\nclass Pass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n',
+                    f'tools/dashboard/tests/{invalid}':
+                        'import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self):\n        self.fail("unlisted test ran")\n',
+                })
+                command = [sys.executable, '-B', '-m', 'unittest', 'discover',
+                           '-s', 'tools/dashboard/tests', '-p', 'test_*.py', '-t', '.']
+                env = {**os.environ, 'PYTHONPATH': str(root)}
+                skipped = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(skipped.returncode, 0, skipped.stderr)
+                self.assertIn('Ran 1 test', skipped.stderr)
+                with self.assertRaisesRegex(ValueError, 'is not a discoverable test module'):
+                    core_coverage.suite_jobs(root)
+                (root / 'tools/dashboard/tests' / invalid).rename(root / 'tools/dashboard/tests/test_fail.py')
+                self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+                discovered = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(discovered.returncode, 0)
+                self.assertIn('Ran 2 tests', discovered.stderr)
+                self.assertIn('unlisted test ran', discovered.stderr)
+
+    def test_suite_jobs_refuse_a_link_a_special_file_or_a_non_directory(self):
+        def link(root):
+            (root / 'tools/dashboard').mkdir(parents=True)
+            (root / 'elsewhere').mkdir()
+            (root / 'elsewhere/test_x.py').write_text('')
+            (root / 'tools/dashboard/tests').symlink_to(root / 'elsewhere', target_is_directory=True)
+
+        def parent_link(root):
+            (root / 'elsewhere/dashboard/tests').mkdir(parents=True)
+            (root / 'elsewhere/dashboard/tests/test_x.py').write_text('')
+            (root / 'tools').symlink_to(root / 'elsewhere', target_is_directory=True)
+
+        def file_parent(root):
+            (root / 'tools').write_text('')
+
+        def linked_entry(root):
+            (root / 'tools/dashboard/tests').mkdir(parents=True)
+            (root / 'tools/dashboard/tests/test_x.py').write_text('')
+            (root / 'tools/dashboard/tests/test_link.py').symlink_to(root / 'tools/dashboard/tests/test_x.py')
+
+        def nested_link(root):
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': '', 'tools/dashboard/tests/sub/__init__.py': ''})
+            (root / 'tools/dashboard/tests/sub/test_link.py').symlink_to(root / 'tools/dashboard/tests/test_x.py')
+
+        def nested_directory_link(root):
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': ''})
+            (root / 'tools/dashboard/tests/sub').symlink_to(root / 'tools/dashboard/tests', target_is_directory=True)
+
+        def nested_fifo(root):
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': '', 'tools/dashboard/tests/sub/__init__.py': ''})
+            os.mkfifo(root / 'tools/dashboard/tests/sub/pipe')
+
+        for name, make, error in (
+            ('linked test directory', link, 'is not a directory'),
+            ('linked parent', parent_link, 'is not a directory'),
+            ('file in place of a directory', file_parent, 'is not a directory'),
+            ('linked entry', linked_entry, 'is not a regular file'),
+            ('nested linked file', nested_link, 'is not a regular file'),
+            ('nested linked directory', nested_directory_link, 'is not a regular file'),
+            ('nested named pipe', nested_fifo, 'is not a regular file'),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                make(root)
+                with self.assertRaisesRegex(ValueError, error):
+                    core_coverage.suite_jobs(root)
+
+    def test_suite_jobs_close_every_descriptor_and_pass_other_errors_on(self):
+        opened, closed = [], []
+        real_open, real_dup, real_close = os.open, os.dup, os.close
+
+        def record_open(*args, **kwargs):
+            descriptor = real_open(*args, **kwargs)
+            if args[1] & os.O_DIRECTORY:
+                opened.append(descriptor)
+            return descriptor
+
+        def record_dup(descriptor):
+            duplicate = real_dup(descriptor)
+            opened.append(duplicate)
+            return duplicate
+
+        def record_close(descriptor):
+            closed.append(descriptor)
+            real_close(descriptor)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for files in ({}, {'tools/dashboard/tests/test_x.py': ''}, {'tools/dashboard/x.py': ''}):
+                self.suite_tree(root, files)
+                with patch.object(core_coverage.os, 'open', record_open), \
+                        patch.object(core_coverage.os, 'dup', record_dup), \
+                        patch.object(core_coverage.os, 'close', record_close):
+                    core_coverage.suite_jobs(root)
+            denied = PermissionError(13, 'denied')
+            with patch.object(core_coverage, 'open_directory', side_effect=denied), \
+                    patch.object(core_coverage.os, 'open', record_open), \
+                    patch.object(core_coverage.os, 'dup', record_dup), \
+                    patch.object(core_coverage.os, 'close', record_close), \
+                    self.assertRaises(PermissionError):
+                core_coverage.suite_jobs(root)
+        self.assertTrue(opened)
+        self.assertEqual(sorted(opened), sorted(closed))
+
+    def test_suite_inventory_limits_include_nested_entries_and_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {'tools/dashboard/tests/test_x.py': '',
+                                   'tools/dashboard/tests/sub/__init__.py': '',
+                                   'tools/dashboard/tests/sub/test_y.py': 'x = 1\n'})
+            with patch.object(core_coverage, 'INVENTORY_ENTRY_LIMIT', 3), \
+                    self.assertRaisesRegex(ValueError, 'entry limit'):
+                core_coverage.suite_jobs(root)
+            with patch.object(core_coverage, 'INVENTORY_BYTE_LIMIT', 4), \
+                    self.assertRaisesRegex(ValueError, 'byte limit'):
+                core_coverage.suite_jobs(root)
 
     def test_measured_inventory_refuses_links_special_files_and_oversized_trees(self):
         # PR #229 review: coverage_check.py reads an ordinary checkout, so the inventory itself
@@ -159,9 +529,10 @@ class CoverageTests(unittest.TestCase):
         real_open = os.open
 
         def record(path, flags, *args, dir_fd=None, **kwargs):
+            descriptor = real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
             if dir_fd is not None or str(path).endswith('.py'):
                 opened.append((str(path), dir_fd, flags))
-            return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+            return descriptor
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(core_coverage.PACKAGES, {'pkg': ()}, clear=True), \
@@ -171,7 +542,7 @@ class CoverageTests(unittest.TestCase):
             core_coverage.measured_files(root)
         reads = [(path, fd) for path, fd, flags in opened if path.endswith('.py')]
         self.assertEqual(sorted(path for path, _fd in reads),
-                         ['__init__.py', 'code.py', 'deep.py', 'empty.py'])
+                         ['__init__.py', 'code.py', 'deep.py', 'empty.py', 'oc_bridge_merge.py', 'oc_controller.py'])
         for path, fd, flags in opened:
             if path.endswith('.py'):
                 self.assertIsInstance(fd, int)
@@ -273,7 +644,8 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
         self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
-        self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
+        self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
+        self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
 
     def report(self, root, files):
         json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'
@@ -694,6 +1066,21 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotRegex(self.consumer_text, r'(?m)^\s+ref:')
         self.assertEqual(self.consumer_text.count('path: trusted'), 2)
 
+    def test_a_package_test_directory_is_a_test_path_and_neither_a_source_nor_a_measured_file(self):
+        settings = {}
+        for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
+            if line and not line.startswith('#'):
+                key, _, value = line.partition('=')
+                settings[key] = value
+        for name in ('sonar.coverage.exclusions', 'sonar.exclusions'):
+            patterns = [sonar_pattern(item) for item in settings[name].split(',')]
+            for _, start, pattern in core_coverage.OWN_SUITES:
+                with self.subTest(setting=name, directory=start):
+                    # Sonar sees the directory's files, nested ones included, as excluded.
+                    for path in (f'{start}/{pattern.replace("*", "x")}', f'{start}/helpers/support.py'):
+                        self.assertTrue(any(item.fullmatch(path) for item in patterns), path)
+                    self.assertFalse(core_coverage.within(f'{start}/helpers/support.py'))
+
     @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
     def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
         settings = {}
@@ -797,6 +1184,11 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_profiles.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_worker.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_managed_edges.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_canary_edges.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_edges.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_connection_edges.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_admission_edges.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_owner_edges.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_provider_contracts.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_provider_config.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_provider_profile_sets.py'),
@@ -817,6 +1209,7 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_protocol.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_broker.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_openai_session_admission.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_launcher_seccomp.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_named_text_protocol.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_text_turn.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_claude_named_text_launcher.py'),

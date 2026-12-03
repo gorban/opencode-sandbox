@@ -116,7 +116,7 @@ class TheRealFiles(unittest.TestCase):
                                                    '    name: oc-sandbox dashboard-trusted / required\n'),
                 'a dynamic job name': edit(text, '    name: %s\n' % ('Sonar analysis request' if job_id == 'record' else 'Measure coverage'),
                                            '    name: ${{ github.actor }}\n'),
-                'a reusable-workflow caller': edit(text, '    timeout-minutes: %d\n' % (5 if job_id == 'record' else 20),
+                'a reusable-workflow caller': edit(text, '    timeout-minutes: %d\n' % (5 if job_id == 'record' else 75),
                                                    '    uses: owner/repo/.github/workflows/x.yml@main\n    timeout-minutes: 5\n'),
             }
             for label, changed in bad.items():

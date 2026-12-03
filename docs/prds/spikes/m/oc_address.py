@@ -22,6 +22,8 @@ VALID_MSG_KINDS: frozenset[str] = frozenset(
         "answer",
         "status_report",
         "cancel",
+        "nudge",
+        "incident_dossier",
     }
 )
 

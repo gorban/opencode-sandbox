@@ -40,7 +40,7 @@ def keep(base_files, head_files):
 # the five probes of re-review 13, each built from the real file
 def probes():
     return {
-        'an environment on validate': edit(ANALYSIS, '    timeout-minutes: 20\n', '    timeout-minutes: 20\n    environment: sonar-analysis\n'),
+        'an environment on validate': edit(ANALYSIS, '    timeout-minutes: 75\n', '    timeout-minutes: 75\n    environment: sonar-analysis\n'),
         'the token handed to validate': edit(
             ANALYSIS,
             '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n        run: >-\n          exec python3 -IB trusted/tools/ci/sonar_ci.py validate',
@@ -97,7 +97,7 @@ class Probes(unittest.TestCase):
 
     def test_any_change_is_red_whitespace_a_comment_and_one_byte_too(self):
         for label, text in (('a comment', ANALYSIS + '# note\n'), ('a blank line', ANALYSIS + '\n'), ('no final newline', ANALYSIS.rstrip('\n')),
-                            ('a byte', ANALYSIS.replace('timeout-minutes: 20', 'timeout-minutes: 21')), ('crlf', ANALYSIS.replace('\n', '\r\n')),
+                            ('a byte', ANALYSIS.replace('timeout-minutes: 75', 'timeout-minutes: 76')), ('crlf', ANALYSIS.replace('\n', '\r\n')),
                             ('empty', '')):
             with self.subTest(label):
                 self.assertTrue(pin_messages(spoof(real_files(**{ANALYSIS_PATH: text}))), label)

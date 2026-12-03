@@ -32,6 +32,40 @@ measuring user owns, so code that pins its own checkout sees a user-owned parent
 Code that only a namespace or another process can reach, such as a Bubblewrap fixture, needs an
 in-process test too, because the container provides neither.
 
+A package may keep suites beside its code (`OWN_SUITES` in `core_coverage.py`: `tools/dashboard/tests`).
+They run only when that directory exists in the tree, from it, in one `unittest discover` with the
+repository root as the top-level directory. A directory that exists but holds no `test_*.py` file
+fails the run. A new test file there is run without a change to the harness. The files in that
+directory are tests, not measured code: Coverage.py omits them, no report holds them, and
+`sonar.coverage.exclusions` lists the directory.
+Nested folders that contain tests must have `__init__.py` so `unittest discover` enters them;
+test filenames must also be ASCII Python module names. The inventory refuses a tree that would
+silently skip either kind of test.
+
+A measured file, including either core, must not import from that directory or root `tests/`.
+The guard checks `import`, `from ... import`, relative and absolute names, and `importlib` or
+`__import__` calls with a literal name. Code in those directories is in no report and in no
+analysis, so logic moved into it would count for nothing. The check is static, so a
+name built at run time is not seen and stands out in review; never import test-directory code at
+run time from measured code.
+
+Those suites get a container of their own, after the root suites, on `PYTHON_OWN` (Python 3.14)
+instead of `PYTHON` (Python 3.12), with their own `own.ini`. Coverage.py 7.11 measures branches
+through `sys.monitoring` only from Python 3.14. It is several times faster than the pure-Python
+tracer, and it keeps measuring when a test provokes a `RecursionError`, which silently ends the
+tracing of the rest of the process under the pure-Python tracer of Python 3.12. The root packages
+stay on Python 3.12, because the set of coverable lines and arcs differs between the versions. Each
+file is measured by exactly one of the two containers: a container's report is refused when it holds
+a file that is not its own, then the two reports are merged and checked as one. The own suites copy
+the tree and write beside themselves, so their container makes its copy of the tree writable.
+
+The container's script stops at the first failing command (`sh -e`), and `coverage run` returns the
+suite's exit status. So a failing test in an own suite, or one that runs no test, fails the
+measurement (a nonzero container exit, `5` for no tests under current `unittest`), as a failing
+root suite does. The failed run does not leave a report with lower coverage. Expect about 13
+minutes for both containers on a workstation, and a worst case of 70 minutes with both pulls
+(the hosted jobs allow 75).
+
 SonarQube Cloud automatic analysis continues to report the required zero-new-issues gate.
 It cannot import [coverage reports](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/test-coverage/overview).
 This baseline gives CI and local coverage counts. [CI coverage for SonarQube Cloud](sonar-ci.md)
