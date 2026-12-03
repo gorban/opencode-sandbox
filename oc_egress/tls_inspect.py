@@ -96,6 +96,8 @@ def _skip_client_hello_body_prefix(payload: bytes) -> int:
     hs_len = int.from_bytes(payload[1:4], "big")
     if 4 + hs_len != len(payload):
         raise ValueError("handshake_length_mismatch")
+    if payload[4:6] != b"\x03\x03":
+        raise ValueError("unsupported_client_hello_version")
     offset = 38
     sid_len, offset = _read_u8(payload, offset)
     _, offset = _read_vec(payload, offset, sid_len)
@@ -257,7 +259,11 @@ def verify_upstream_tls(
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.check_hostname = True
     try:
-        with raw_sock, ctx.wrap_socket(raw_sock, server_hostname=server_hostname) as tls_sock:
+        with raw_sock, ctx.wrap_socket(
+            raw_sock,
+            server_hostname=server_hostname,
+            do_handshake_on_connect=False,
+        ) as tls_sock:
             tls_sock.settimeout(timeout_s)
             tls_sock.do_handshake()
         return "OK"

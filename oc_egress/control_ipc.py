@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import select
 import socket
 import stat
@@ -26,6 +27,7 @@ from .config import (
 
 MAX_CONTROL_LINE_BYTES = 65536
 NONCE_HEX_LENGTH = 64
+_NONCE_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 
 _OP_HELLO = "hello"
@@ -109,6 +111,12 @@ def get_peer_cred(sock: socket.socket) -> tuple[int, int, int]:
     return pid, uid, gid
 
 
+def _validate_nonce_hex(text: str) -> str:
+    if not isinstance(text, str) or _NONCE_HEX_RE.fullmatch(text) is None:
+        raise ValueError("launch nonce must be 64 hexadecimal characters")
+    return text.lower()
+
+
 def read_launch_nonce(nonce_path: Path) -> str:
     """Read and validate the 256-bit hex launch nonce from a regular file without following links."""
     flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
@@ -120,11 +128,7 @@ def read_launch_nonce(nonce_path: Path) -> str:
         raw = os.read(fd, 256)
     finally:
         os.close(fd)
-    text = raw.decode("ascii").strip()
-    if len(text) != NONCE_HEX_LENGTH:
-        raise ValueError("launch nonce must be 64 hex chars")
-    int(text, 16)
-    return text.lower()
+    return _validate_nonce_hex(raw.decode("ascii").strip())
 
 
 class RelayControlChannel:
@@ -139,10 +143,8 @@ class RelayControlChannel:
         on_snapshot: Callable[[HostSnapshot], None] | None = None,
         on_revoke: Callable[[str], None] | None = None,
     ) -> None:
-        if len(expected_nonce) != NONCE_HEX_LENGTH:
-            raise ValueError("expected_nonce must be 64 hex chars")
         self._sock_path = sock_path
-        self._expected_nonce = expected_nonce.lower()
+        self._expected_nonce = _validate_nonce_hex(expected_nonce)
         self._expected_peer_uid = expected_peer_uid
         self._rpc_timeout_s = rpc_timeout_s
         self._on_snapshot = on_snapshot
@@ -255,7 +257,13 @@ class RelayControlChannel:
                     break
         except (OSError, ValueError):
             reason = "control_protocol_error"
-        self._trigger_revoke(reason)
+        finally:
+            self._trigger_revoke(reason)
+            with self._state_lock:
+                if self._conn is conn:
+                    self._conn = None
+            with suppress(OSError):
+                conn.close()
 
     def _handle_snapshot_frame(self, frame: dict[str, Any]) -> None:
         if set(frame.keys()) != {"op", _OP_SNAPSHOT}:
@@ -327,11 +335,10 @@ class RelayControlChannel:
         self._revoked.set()
         with self._state_lock:
             conn = self._conn
-            self._conn = None
         if conn is not None:
+            # Shutdown only: owning reader thread (or close() after join) closes the FD
             with suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
-            conn.close()
         with self._pending_lock:
             pending = list(self._pending.values())
             self._pending.clear()
@@ -349,6 +356,12 @@ class RelayControlChannel:
         self._trigger_revoke("control_closed")
         if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
             self._reader_thread.join(timeout=2.0)
+        with self._state_lock:
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            with suppress(OSError):
+                conn.close()
 
 
 def validate_ip_string(raw: str) -> IPAddress:

@@ -262,6 +262,7 @@ class ConfigValidationTests(unittest.TestCase):
             ("captured_at", "bad"),
             ("ipv6_only_nat64", "no"),
             ("host_ips", "not-a-list"),
+            ("network_specific_pref64s", ["2001:db8:64::/80"]),
         ):
             mutated = dict(raw)
             mutated[key] = val
@@ -398,7 +399,12 @@ class PolicyBypassCorpusTests(unittest.TestCase):
         )
         permit = IntranetPermit(
             hostname="git.corp.internal",
-            cidrs=(ipaddress.ip_network("10.10.0.0/16"), ipaddress.ip_network("127.0.0.0/8")),
+            cidrs=(
+                ipaddress.ip_network("10.10.0.0/16"),
+                ipaddress.ip_network("127.0.0.0/8"),
+                ipaddress.ip_network("64:ff9b::/96"),
+                ipaddress.ip_network("2606:4700:64::/96"),
+            ),
             ports=frozenset({443}),
             expires_at=200.0,
         )
@@ -419,9 +425,11 @@ class PolicyBypassCorpusTests(unittest.TestCase):
         self.assertEqual(classify_ip("1.1.1.1", None, checker, policy, "registry.npmjs.org", 443, now=105.0).reason, "stale_host_view")
         self.assertEqual(classify_ip("1.1.1.1", snap, checker, policy, "registry.npmjs.org", 443, now=120.0).reason, "stale_host_view")
 
-        # Non-overridable block NEVER overridden by intranet permit
+        # Non-overridable block NEVER overridden by intranet permit (including NAT64 embedded loopback/metadata!)
         self.assertEqual(classify_ip("127.0.0.1", snap, checker, policy, "git.corp.internal", 443, now=105.0).reason, "non_overridable_block")
         self.assertEqual(classify_ip("::ffff:127.0.0.1", snap, checker, policy, "git.corp.internal", 443, now=105.0).reason, "non_overridable_block")
+        self.assertEqual(classify_ip("64:ff9b::127.0.0.1", snap, checker, policy, "git.corp.internal", 443, now=105.0).reason, "non_overridable_block")
+        self.assertEqual(classify_ip("2606:4700:64::169.254.169.254", snap, checker, policy, "git.corp.internal", 443, now=105.0).reason, "non_overridable_block")
         # Host self IP + operator deny + intranet permit + on-link GUA neighbour
         self.assertEqual(classify_ip("2606:2800:220:1::99", snap, checker, policy, "registry.npmjs.org", 443, now=105.0).reason, "host_self_ip")
         self.assertEqual(classify_ip("8.8.8.8", snap, checker, policy, "registry.npmjs.org", 443, now=105.0).reason, "operator_deny_cidr")
@@ -434,7 +442,7 @@ class PolicyBypassCorpusTests(unittest.TestCase):
         v_nat = classify_ip("64:ff9b::1.1.1.1", snap, checker, policy, "registry.npmjs.org", 443, now=105.0)
         self.assertTrue(v_nat.allow)
         self.assertEqual(checker.calls, ["64:ff9b::101:101"])
-        self.assertEqual(classify_ip("64:ff9b::127.0.0.1", snap, checker, policy, "registry.npmjs.org", 443, now=105.0).reason, "nat64_wkp_embedded_denied")
+        self.assertEqual(classify_ip("64:ff9b::127.0.0.1", snap, checker, policy, "registry.npmjs.org", 443, now=105.0).reason, "non_overridable_block")
         self.assertEqual(classify_ip("64:ff9b::10.0.0.1", snap, checker, policy, "registry.npmjs.org", 443, now=105.0).reason, "nat64_wkp_embedded_denied")
 
         # NAT64 WKP disabled when ipv6_only_nat64=False

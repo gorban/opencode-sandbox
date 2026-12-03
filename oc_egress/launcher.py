@@ -56,29 +56,65 @@ def write_launch_nonce(nonce_dir: Path, filename: str = "control.nonce") -> str:
     if not filename or "/" in filename or filename in (".", ".."):
         raise ValueError("nonce filename must be a single segment")
     nonce_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(nonce_dir, 0o700)
-    nonce = secrets.token_hex(32)
-    dest = nonce_dir / filename
-    tmp = nonce_dir / f".{filename}.tmp.{os.getpid()}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(tmp), flags, 0o400)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(os.fspath(nonce_dir), dir_flags)
     try:
-        os.fchmod(fd, 0o400)
-        os.write(fd, (nonce + "\n").encode("ascii"))
-        os.fsync(fd)
-    except BaseException:
+        st = os.fstat(dir_fd)
+        if st.st_uid != os.getuid():
+            raise PermissionError("nonce_dir owner uid mismatch")
+        os.fchmod(dir_fd, 0o700)
+        nonce = secrets.token_hex(32)
+        tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, flags, 0o400, dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o400)
+            os.write(fd, (nonce + "\n").encode("ascii"))
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
         os.close(fd)
-        tmp.unlink(missing_ok=True)
-        raise
-    os.close(fd)
-    os.replace(tmp, dest)
-    return nonce
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return nonce
+    finally:
+        os.close(dir_fd)
 
 
 def _validate_container_name(name: str) -> str:
     if not _SAFE_NAME_RE.match(name):
         raise ValueError(f"invalid container name: {name!r}")
     return name
+
+
+def _validate_non_option_token(value: str, label: str) -> str:
+    if not value or value.startswith("-") or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def _validate_env_or_build_pairs(pairs: tuple[tuple[str, str], ...], label: str) -> None:
+    for key, val in pairs:
+        _validate_non_option_token(key, f"{label} key")
+        if "=" in key or any(ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+            raise ValueError(f"invalid {label} entry: {key!r}")
+
+
+def _validate_sandbox_extra_mounts(extra_mounts: tuple[str, ...], egress: str) -> None:
+    forbidden_targets = (
+        RELAY_EGRESS_MOUNT_TARGET,
+        RELAY_CTRL_MOUNT_TARGET,
+        RELAY_NONCE_MOUNT_TARGET,
+    )
+    for mount in extra_mounts:
+        if not mount or mount.startswith("-") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in mount):
+            raise ValueError(f"invalid sandbox extra_mount: {mount!r}")
+        parts = mount.split(":")
+        src = parts[0]
+        dst = parts[1] if len(parts) >= 2 else ""
+        if any(target in dst for target in forbidden_targets) or src == egress:
+            raise ValueError("sandbox extra_mounts cannot target relay egress, control, or nonce directories")
 
 
 def _validate_abs_path(path: Path, label: str) -> str:
@@ -107,8 +143,9 @@ def build_relay_podman_args(spec: RelayContainerSpec) -> list[str]:
     """Build hardened Podman run argv for the confined Placement 4-D relay container."""
     name = _validate_container_name(spec.name)
     mcs = validate_mcs_level(spec.mcs_level)
-    if not spec.image or not spec.command:
-        raise ValueError("relay spec requires non-empty image and command")
+    image = _validate_non_option_token(spec.image, "relay image")
+    if not spec.command:
+        raise ValueError("relay spec requires non-empty command")
     seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
     egress = _validate_abs_path(spec.egress_dir, "egress_dir")
     ctrl = _validate_abs_path(spec.ctrl_dir, "ctrl_dir")
@@ -133,7 +170,7 @@ def build_relay_podman_args(spec: RelayContainerSpec) -> list[str]:
         f"{ctrl}:{RELAY_CTRL_MOUNT_TARGET}:rw,Z",
         "-v",
         f"{nonce}:{RELAY_NONCE_MOUNT_TARGET}:ro,Z",
-        spec.image,
+        image,
         *spec.command,
     ]
 
@@ -157,13 +194,13 @@ def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
     """Build hardened Podman run argv for a --network=none sandbox (never mounts ctrl/nonce or :Z)."""
     name = _validate_container_name(spec.name)
     mcs = validate_mcs_level(spec.mcs_level)
-    if not spec.image or not spec.command:
-        raise ValueError("sandbox spec requires non-empty image and command")
+    image = _validate_non_option_token(spec.image, "sandbox image")
+    if not spec.command:
+        raise ValueError("sandbox spec requires non-empty command")
     seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
     egress = _validate_abs_path(spec.egress_dir, "egress_dir")
-    for mount in spec.extra_mounts:
-        if RELAY_CTRL_MOUNT_TARGET in mount or RELAY_NONCE_MOUNT_TARGET in mount:
-            raise ValueError("sandbox extra_mounts cannot target relay control or nonce directories")
+    _validate_sandbox_extra_mounts(spec.extra_mounts, egress)
+    _validate_env_or_build_pairs(spec.env, "env")
     args = [
         *spec.podman_cmd,
         "run",
@@ -183,7 +220,7 @@ def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
         args.extend(["-v", mount])
     for key, val in spec.env:
         args.extend(["-e", f"{key}={val}"])
-    args.append(spec.image)
+    args.append(image)
     args.extend(spec.command)
     return args
 
@@ -205,8 +242,8 @@ def build_image_podman_args(
     seccomp = _validate_abs_path(seccomp_profile, _SECCOMP_LABEL)
     ctx = _validate_abs_path(context_dir, "context_dir")
     cfile = _validate_abs_path(containerfile, "containerfile")
-    if not tag or any(c.isspace() for c in tag):
-        raise ValueError("tag must be a non-empty string without whitespace")
+    safe_tag = _validate_non_option_token(tag, "build tag")
+    _validate_env_or_build_pairs(build_args, "build_arg")
     args = [
         *podman_cmd,
         "build",
@@ -217,7 +254,7 @@ def build_image_podman_args(
         "-f",
         cfile,
         "-t",
-        tag,
+        safe_tag,
     ]
     for key, val in build_args:
         args.extend(["--build-arg", f"{key}={val}"])

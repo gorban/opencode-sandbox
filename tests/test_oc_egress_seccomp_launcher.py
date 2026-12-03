@@ -46,8 +46,21 @@ class SeccompProfileTests(unittest.TestCase):
         return {
             "defaultAction": "SCMP_ACT_ERRNO",
             "syscalls": [
-                {"names": ["read", "write", "socket", "socketpair", "socketcall"], "action": "SCMP_ACT_ALLOW"},
-                {"names": ["socket"], "action": "SCMP_ACT_ERRNO"},
+                {
+                    "names": [
+                        "read",
+                        "write",
+                        "socket",
+                        "socketpair",
+                        "socketcall",
+                        "keyctl",
+                        "add_key",
+                        "request_key",
+                        "io_uring_setup",
+                    ],
+                    "action": "SCMP_ACT_ALLOW",
+                },
+                {"names": ["socket", "keyctl"], "action": "SCMP_ACT_ERRNO"},
             ],
         }
 
@@ -74,9 +87,9 @@ class SeccompProfileTests(unittest.TestCase):
         self.assertEqual(rules[4]["names"], list(DENIED_EPERM_SYSCALLS))
         self.assertEqual(rules[4]["action"], "SCMP_ACT_ERRNO")
         self.assertEqual(rules[4]["errnoRet"], 1)
-        # Stripped syscalls never reappear in inherited base rules (nor any trailing socket catch-all)
+        # Stripped socket AND denied EPERM syscalls never reappear in inherited base rules!
         for inherited in rules[5:]:
-            for forbidden in STRIPPED_SYSCALLS:
+            for forbidden in STRIPPED_SYSCALLS | frozenset(DENIED_EPERM_SYSCALLS):
                 self.assertNotIn(forbidden, inherited["names"])
         self.assertEqual(len(rules), 6)
         self.assertEqual(rules[5]["names"], ["read", "write"])
@@ -181,6 +194,11 @@ class LauncherTests(unittest.TestCase):
             with patch("oc_egress.launcher.os.write", side_effect=OSError("io")), self.assertRaises(OSError):
                 write_launch_nonce(Path(tmp) / "nonce_fail")
 
+            # Owner uid mismatch on nonce_dir rejected without following symlinks
+            fake_st = MagicMock(st_uid=os.getuid() + 9999)
+            with patch("oc_egress.launcher.os.fstat", return_value=fake_st), self.assertRaises(PermissionError):
+                write_launch_nonce(nonce_dir)
+
     def test_relay_sandbox_and_build_podman_args(self) -> None:
         seccomp = Path("/run/user/1000/seccomp.json")
         egress = Path("/run/user/1000/egress")
@@ -252,6 +270,14 @@ class LauncherTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             build_relay_podman_args(
+                RelayContainerSpec("ok", "--privileged", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
+            )
+        with self.assertRaises(ValueError):
+            build_relay_podman_args(
+                RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ())
+            )
+        with self.assertRaises(ValueError):
+            build_relay_podman_args(
                 RelayContainerSpec("ok", "img", "s0:c1,c2", Path("rel/seccomp.json"), egress, ctrl, nonce, ("cmd",))
             )
         with self.assertRaises(ValueError):
@@ -264,20 +290,34 @@ class LauncherTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             build_sandbox_podman_args(
-                SandboxContainerSpec(
-                    "ok",
-                    "img",
-                    "s0:c1,c2",
-                    seccomp,
-                    egress,
-                    ("cmd",),
-                    extra_mounts=(f"/x:{RELAY_CTRL_MOUNT_TARGET}:ro",),
+                SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ())
+            )
+        # extra_mounts targeting ctrl, nonce, egress, relabeling egress_dir, or leading '-' rejected
+        for bad_mount in (
+            f"/x:{RELAY_CTRL_MOUNT_TARGET}:ro",
+            f"/x:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z",
+            f"{egress}:/alt:rw,Z",
+            "--privileged",
+        ):
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), extra_mounts=(bad_mount,))
                 )
+        # CLI option injection via env keys/values or build tag/build_args rejected
+        with self.assertRaises(ValueError):
+            build_sandbox_podman_args(
+                SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("-BAD", "1"),))
+            )
+        with self.assertRaises(ValueError):
+            build_sandbox_podman_args(
+                SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("A=B", "1"),))
             )
         with self.assertRaises(ValueError):
             build_image_podman_args("relative", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "t:1")
         with self.assertRaises(ValueError):
             build_image_podman_args("/run/ns", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "bad tag")
+        with self.assertRaises(ValueError):
+            build_image_podman_args("/run/ns", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "--flag")
 
     def test_remove_containers_by_id(self) -> None:
         cid = "a" * 64

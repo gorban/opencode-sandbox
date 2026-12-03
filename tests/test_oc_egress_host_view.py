@@ -155,10 +155,27 @@ class NetlinkBinaryParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ifaddr_messages([(RTM_NEWADDR, bad_len_attr)])
 
-        # Route dump on-link extraction: includes RT_SCOPE_LINK + gateway-less dst_len>0; skips default, non-unicast, gated universe, missing DST
+        # Route dump on-link extraction: includes RT_SCOPE_LINK + gateway-less dst_len>max_ref;
+        # skips default, WireGuard/OpenVPN half-space universe defaults (0/1, 128/1, 2000::/4), non-unicast, gated universe, missing DST
         rt_link = (
             struct.pack("=BBBBBBBBI", socket.AF_INET6, 64, 0, 0, 254, 0, RT_SCOPE_LINK, 1, 0)
             + build_nlattr(RTA_DST, ipaddress.IPv6Address("2606:2800:220:2::").packed)
+        )
+        rt_wg_v4_low = (
+            struct.pack("=BBBBBBBBI", socket.AF_INET, 1, 0, 0, 254, 0, RT_SCOPE_UNIVERSE, 1, 0)
+            + build_nlattr(RTA_DST, ipaddress.IPv4Address("0.0.0.0").packed)
+        )
+        rt_wg_v4_high = (
+            struct.pack("=BBBBBBBBI", socket.AF_INET, 1, 0, 0, 254, 0, RT_SCOPE_UNIVERSE, 1, 0)
+            + build_nlattr(RTA_DST, ipaddress.IPv4Address("128.0.0.0").packed)
+        )
+        rt_wg_v6_split = (
+            struct.pack("=BBBBBBBBI", socket.AF_INET6, 4, 0, 0, 254, 0, RT_SCOPE_UNIVERSE, 1, 0)
+            + build_nlattr(RTA_DST, ipaddress.IPv6Address("2000::").packed)
+        )
+        rt_wg_subnet = (
+            struct.pack("=BBBBBBBBI", socket.AF_INET, 16, 0, 0, 254, 0, RT_SCOPE_UNIVERSE, 1, 0)
+            + build_nlattr(RTA_DST, ipaddress.IPv4Address("10.50.0.0").packed)
         )
         rt_default = struct.pack("=BBBBBBBBI", socket.AF_INET, 0, 0, 0, 254, 0, RT_SCOPE_UNIVERSE, 1, 0)
         rt_local = struct.pack("=BBBBBBBBI", socket.AF_INET, 32, 0, 0, 255, 0, 254, 2, 0)
@@ -171,12 +188,22 @@ class NetlinkBinaryParserTests(unittest.TestCase):
         onlink = parse_route_dump_onlink([
             (RTM_NEWADDR, b""),
             (RTM_NEWROUTE, rt_default),
+            (RTM_NEWROUTE, rt_wg_v4_low),
+            (RTM_NEWROUTE, rt_wg_v4_high),
+            (RTM_NEWROUTE, rt_wg_v6_split),
             (RTM_NEWROUTE, rt_local),
             (RTM_NEWROUTE, rt_gated),
             (RTM_NEWROUTE, rt_no_dst),
+            (RTM_NEWROUTE, rt_wg_subnet),
             (RTM_NEWROUTE, rt_link),
         ])
-        self.assertEqual(onlink, (ipaddress.IPv6Network("2606:2800:220:2::/64"),))
+        self.assertEqual(
+            onlink,
+            (
+                ipaddress.IPv4Network("10.50.0.0/16"),
+                ipaddress.IPv6Network("2606:2800:220:2::/64"),
+            ),
+        )
         with self.assertRaises(ValueError):
             parse_route_dump_onlink([(RTM_NEWROUTE, b"\x00" * 4)])
 
@@ -278,12 +305,19 @@ class FakeNetlinkSocketsTests(unittest.TestCase):
         req.responses.append((build_nlmsg(RTM_NEWROUTE, 0, 5, pid, rt6), 0))
         req.responses.append((build_nlmsg(RTM_NEWROUTE, 0, 6, pid, rt6), 0))
 
+        resets = [0]
+
+        def make_fresh_req() -> _FakeReqSock:
+            resets[0] += 1
+            return req
+
         view = LinuxNetlinkHostView(
             dial_uid=1000,
             resolve_ipv4only=lambda: [],
             req_sock=req,  # type: ignore[arg-type]
             mcast_sock=mcast,
             clock=lambda: 50.0,
+            req_sock_factory=make_fresh_req,  # type: ignore[arg-type]
         )
         snap = view.capture_snapshot()
         self.assertEqual(snap.captured_at, 50.0)
@@ -291,20 +325,44 @@ class FakeNetlinkSocketsTests(unittest.TestCase):
         self.assertIsNotNone(snap.ref_v4_low)
         self.assertIsNotNone(snap.ref_v6_high)
 
-        # Seq 7: MSG_TRUNC triggers error RouteLookupResult
+        # Seq 7: MSG_TRUNC triggers error RouteLookupResult AND resets _req_sock
         req.responses.append((b"short", MSG_TRUNC_FLAG))
         err_res = view.check_route(ipaddress.IPv4Address("1.1.1.1"))
         self.assertIsNotNone(err_res)
         assert err_res is not None
         self.assertIsNotNone(err_res.error)
+        self.assertEqual(resets[0], 1)
 
-        # Seq 8: empty messages returns None
-        req.responses.append((build_nlmsg(NLMSG_NOOP, 0, 8, pid, b""), 0))
+        # Seq 8: stale seq packet skipped, then matching seq RTM_NEWROUTE succeeds without desync!
+        req.responses.append((build_nlmsg(RTM_NEWROUTE, 0, 1, pid, rt4), 0))
+        req.responses.append((build_nlmsg(RTM_NEWROUTE, 0, 8, pid, rt4), 0))
+        synced_res = view.check_route(ipaddress.IPv4Address("1.1.1.1"))
+        self.assertIsNotNone(synced_res)
+        assert synced_res is not None
+        self.assertEqual(synced_res.gateway, "192.0.2.1")
+
+        # Seq 9: non-RTM_NEWROUTE + NLMSG_DONE returns None cleanly
+        req.responses.append((build_nlmsg(RTM_NEWADDR, 0, 9, pid, b"1234") + build_nlmsg(NLMSG_DONE, 0, 9, pid, b""), 0))
         self.assertIsNone(view.check_route(ipaddress.IPv4Address("1.1.1.1")))
 
-        # Seq 9: non-RTM_NEWROUTE message returns None
-        req.responses.append((build_nlmsg(RTM_NEWADDR, 0, 9, pid, b"1234"), 0))
-        self.assertIsNone(view.check_route(ipaddress.IPv4Address("1.1.1.1")))
+        # Seq 10: NLMSG_ERROR (-ENETUNREACH) returns error WITHOUT resetting socket
+        req.responses.append((build_nlmsg(NLMSG_ERROR, 0, 10, pid, struct.pack("=i", -errno.ENETUNREACH)), 0))
+        unreach_res = view.check_route(ipaddress.IPv4Address("1.1.1.1"))
+        self.assertIsNotNone(unreach_res)
+        assert unreach_res is not None
+        self.assertIsNotNone(unreach_res.error)
+        self.assertEqual(resets[0], 1)
+
+        # Seq 11: deadline exceeded resets _req_sock
+        tick = [10.0, 10.0, 100.0]
+        view._clock = lambda: tick.pop(0) if tick else 100.0
+        req.responses.append((build_nlmsg(NLMSG_NOOP, 0, 11, pid, b""), 0))
+        to_res = view.check_route(ipaddress.IPv4Address("1.1.1.1"))
+        self.assertIsNotNone(to_res)
+        assert to_res is not None
+        self.assertIn("deadline", to_res.error or "")
+        self.assertEqual(resets[0], 2)
+        view._clock = lambda: 50.0
 
         # Multicast watcher: timeout -> False; event -> True; EOF -> False; ENOBUFS -> True; other OSError -> raises
         with patch("oc_egress.host_view.select.select", return_value=([], [], [])):
@@ -390,10 +448,11 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
             good = root / "nonce"
             good.write_text("a" * 64 + "\n", encoding="ascii")
             self.assertEqual(read_launch_nonce(good), "a" * 64)
-            bad = root / "short"
-            bad.write_text("abc\n", encoding="ascii")
-            with self.assertRaises(ValueError):
-                read_launch_nonce(bad)
+            for bad_text in ("abc\n", "+0x" + "a" * 61 + "\n", "a" * 31 + "_" + "a" * 32 + "\n"):
+                bad = root / "bad_nonce"
+                bad.write_text(bad_text, encoding="ascii")
+                with self.assertRaises(ValueError):
+                    read_launch_nonce(bad)
             sub = root / "dir"
             sub.mkdir()
             with self.assertRaises(ValueError):
@@ -612,6 +671,7 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
             ch3._authenticated = True
             self.assertIsNone(ch3.check_route(ipaddress.IPv4Address("1.1.1.1")))
             self.assertTrue(ch3.revoked_event.is_set())
+            ch3.close()
             s_b.close()
 
             s_c, s_d = socket.socketpair()
@@ -621,6 +681,7 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
             s_c.close()
             self.assertIsNone(ch4.check_route(ipaddress.IPv4Address("1.1.1.1")))
             self.assertTrue(ch4.revoked_event.is_set())
+            ch4.close()
             s_d.close()
 
             # Trigger revoke with already-full pending queue suppresses queue.Full
@@ -699,7 +760,13 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
         self.assertFalse(cli3.handle_one_request(timeout_s=0.5))
         cli3.close()
 
-        # serve_forever exits cleanly when push_snapshot fails with OSError, or when already stopped
+        # serve_forever exits cleanly on handle_one_request EOF, push_snapshot OSError, or when already stopped
+        s_eof1, s_eof2 = socket.socketpair()
+        cli_eof = HostViewControlClient(s_eof1, backend, nonce=nonce, heartbeat_interval_s=10.0)
+        s_eof2.close()
+        cli_eof.serve_forever()
+        cli_eof.close()
+
         s7, s8 = socket.socketpair()
         cli4 = HostViewControlClient(s7, backend, nonce=nonce, heartbeat_interval_s=0.0)
         with patch.object(cli4, "push_snapshot", side_effect=OSError("broken")):

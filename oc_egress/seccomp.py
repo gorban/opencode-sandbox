@@ -6,6 +6,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 from typing import Any
 
@@ -32,6 +33,7 @@ DENIED_EPERM_SYSCALLS: tuple[str, ...] = (
     "add_key",
     "request_key",
 )
+STRIPPED_BASE_SYSCALLS: frozenset[str] = STRIPPED_SYSCALLS | frozenset(DENIED_EPERM_SYSCALLS)
 
 _ACT_ALLOW = "SCMP_ACT_ALLOW"
 _ACT_ERRNO = "SCMP_ACT_ERRNO"
@@ -69,7 +71,7 @@ def _strip_socket_rules(syscalls: list[Any]) -> list[dict[str, Any]]:
         names = entry.get(_KEY_NAMES)
         if not isinstance(names, list):
             raise ValueError("seccomp syscall rule missing names list")
-        kept = [name for name in names if name not in STRIPPED_SYSCALLS]
+        kept = [name for name in names if name not in STRIPPED_BASE_SYSCALLS]
         if kept:
             updated = copy.deepcopy(entry)
             updated[_KEY_NAMES] = kept
@@ -138,7 +140,7 @@ def write_seccomp_profile(
     """Generate and atomically write the socket-family seccomp JSON profile (mode 0644)."""
     profile = build_socket_family_seccomp(load_base_seccomp(base_path))
     encoded = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.{os.getpid()}")
+    tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(tmp_path), flags, 0o644)
     try:

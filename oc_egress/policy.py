@@ -16,6 +16,7 @@ from .config import (
 
 RT_SCOPE_UNIVERSE = 0
 _UNICAST_ROUTE_TYPE = "UNICAST"
+_REASON_NON_OVERRIDABLE = "non_overridable_block"
 
 
 def _v4net(a: int, b: int, c: int, d: int, prefix: int) -> ipaddress.IPv4Network:
@@ -140,7 +141,7 @@ def classify_address_only(
     """Pure address/host/prefix/operator-deny/IANA check without FIB lookup or permits."""
     ip = canonicalize_ip(raw_ip)
     if is_non_overridable(ip):
-        return PolicyVerdict(allow=False, hard_fail=True, reason="non_overridable_block")
+        return PolicyVerdict(allow=False, hard_fail=True, reason=_REASON_NON_OVERRIDABLE)
     if ip in snapshot.host_ips:
         return PolicyVerdict(allow=False, hard_fail=True, reason="host_self_ip")
     if _in_networks(ip, policy.operator_deny_cidrs):
@@ -184,6 +185,16 @@ def routes_match_strict(
     )
 
 
+def _is_nat64_embedded_non_overridable(ip: ipaddress.IPv6Address, snapshot: HostSnapshot) -> bool:
+    """Return True iff ip is a NAT64 address embedding a non-overridable IPv4 block."""
+    if ip in WELL_KNOWN_NAT64:
+        return is_non_overridable(extract_rfc6052_v4(ip, 96))
+    for pref64 in snapshot.network_specific_pref64s:
+        if ip in pref64 and is_non_overridable(extract_rfc6052_v4(ip, pref64.prefixlen)):
+            return True
+    return False
+
+
 def _check_nat64_embedded(
     ip: ipaddress.IPv6Address,
     snapshot: HostSnapshot,
@@ -205,6 +216,14 @@ def _check_nat64_embedded(
     return False, None
 
 
+def _is_blocked_non_overridable(ip: IPAddress, snapshot: HostSnapshot) -> bool:
+    if is_non_overridable(ip):
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        return _is_nat64_embedded_non_overridable(ip, snapshot)
+    return False
+
+
 def classify_ip(
     raw_ip: str | IPAddress,
     snapshot: HostSnapshot | None,
@@ -220,8 +239,8 @@ def classify_ip(
         return PolicyVerdict(allow=False, hard_fail=True, reason="stale_host_view")
 
     ip = canonicalize_ip(raw_ip)
-    if is_non_overridable(ip):
-        return PolicyVerdict(allow=False, hard_fail=True, reason="non_overridable_block")
+    if _is_blocked_non_overridable(ip, snapshot):
+        return PolicyVerdict(allow=False, hard_fail=True, reason=_REASON_NON_OVERRIDABLE)
     if ip in snapshot.host_ips:
         return PolicyVerdict(allow=False, hard_fail=True, reason="host_self_ip")
     if _in_networks(ip, policy.operator_deny_cidrs):

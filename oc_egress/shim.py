@@ -14,6 +14,29 @@ DEFAULT_SHIM_MAX_CONNS = 64
 DEFAULT_SHIM_IDLE_TIMEOUT_S = 60.0
 
 
+def _sendall_bounded(
+    dst: socket.socket,
+    data: bytes,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
+) -> bool:
+    view = memoryview(data)
+    sent = 0
+    deadline = time.monotonic() + idle_timeout_s
+    while sent < len(view) and not stop_event.is_set():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        _, writable, _ = select.select([], [dst], [], min(0.1, left))
+        if not writable:
+            continue
+        written = dst.send(view[sent:])
+        if written <= 0:
+            return False
+        sent += written
+    return sent == len(view)
+
+
 def _splice_pair(
     client_sock: socket.socket,
     uds_sock: socket.socket,
@@ -22,7 +45,7 @@ def _splice_pair(
 ) -> None:
     last_activity = time.monotonic()
     sockets = [client_sock, uds_sock]
-    while not stop_event.is_set() and sockets:
+    while not stop_event.is_set():
         if time.monotonic() - last_activity > idle_timeout_s:
             return
         ready, _, _ = select.select(sockets, [], [], 0.1)
@@ -31,9 +54,8 @@ def _splice_pair(
         for src in ready:
             dst = uds_sock if src is client_sock else client_sock
             data = src.recv(65536)
-            if not data:
+            if not data or not _sendall_bounded(dst, data, idle_timeout_s, stop_event):
                 return
-            dst.sendall(data)
             last_activity = time.monotonic()
 
 
@@ -141,10 +163,9 @@ class LoopbackUdsShim:
         with self._active_lock:
             socks = list(self._active_socks)
         for sock in socks:
+            # Shutdown only: worker thread's finally block owns sock.close() (no FD-reuse race)
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with suppress(OSError):
-                sock.close()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None

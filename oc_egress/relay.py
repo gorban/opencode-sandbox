@@ -51,6 +51,7 @@ _STRIPPED_UPGRADE_HEADERS: frozenset[str] = frozenset({
     "authorization",
     "connection",
     "cookie",
+    "expect",
     "host",
     "keep-alive",
     "proxy-authorization",
@@ -254,11 +255,7 @@ def _extract_http_upgrade_host(parsed: Any, host_header: str) -> str | None:
     host = normalize_hostname(parsed.hostname or "")
     if host is None:
         return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    if port is not None and port != 80:
+    if parsed.netloc.lower() not in (host, f"{host}:80"):
         return None
     if host_header.lower() not in (host, f"{host}:80"):
         return None
@@ -286,20 +283,33 @@ def default_dns_resolver(host: str, port: int) -> list[IPAddress]:
     return [ipaddress.ip_address(info[4][0]) for info in infos]
 
 
+@dataclass(frozen=True)
+class _TrackedStream:
+    pinned_ip: IPAddress | None = None
+    hostname: str = ""
+    port: int = 0
+
+
 class ActiveStreamRegistry:
     """Tracks active client/upstream sockets for <1s lease revocation and network-change teardown."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._streams: dict[socket.socket, IPAddress | None] = {}
+        self._streams: dict[socket.socket, _TrackedStream] = {}
 
-    def register(self, sock: socket.socket, pinned_ip: IPAddress | None = None) -> None:
-        """Track a live socket with its optional pinned upstream IP."""
+    def register(
+        self,
+        sock: socket.socket,
+        pinned_ip: IPAddress | None = None,
+        hostname: str = "",
+        port: int = 0,
+    ) -> None:
+        """Track a live socket with its optional pinned upstream target metadata."""
         with self._lock:
-            self._streams[sock] = pinned_ip
+            self._streams[sock] = _TrackedStream(pinned_ip=pinned_ip, hostname=hostname, port=port)
 
     def unregister_and_close(self, sock: socket.socket) -> None:
-        """Remove sock from registry and close it cleanly."""
+        """Remove sock from registry and close it cleanly (exclusively from owning thread)."""
         with self._lock:
             self._streams.pop(sock, None)
         with suppress(OSError):
@@ -308,38 +318,63 @@ class ActiveStreamRegistry:
             sock.close()
 
     def revoke_all(self) -> int:
-        """Shut down and close all tracked sockets immediately (<1s revocation)."""
+        """Shut down all tracked sockets immediately (<1s); owning threads close their FDs."""
         with self._lock:
             socks = list(self._streams.keys())
-            self._streams.clear()
         for sock in socks:
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with suppress(OSError):
-                sock.close()
         return len(socks)
 
-    def revoke_disallowed(self, is_ip_allowed: Callable[[IPAddress], bool]) -> int:
-        """Close any active upstream socket whose pinned_ip is no longer allowed."""
-        to_close: list[socket.socket] = []
+    def revoke_disallowed(
+        self,
+        is_allowed: Callable[[IPAddress, str, int], bool],
+    ) -> int:
+        """Shut down any active upstream socket whose target is no longer allowed."""
+        to_shutdown: list[socket.socket] = []
         with self._lock:
-            for sock, pinned_ip in list(self._streams.items()):
-                if pinned_ip is not None and not is_ip_allowed(pinned_ip):
-                    to_close.append(sock)
-                    self._streams.pop(sock, None)
-        for sock in to_close:
+            for sock, meta in list(self._streams.items()):
+                if meta.pinned_ip is not None and not is_allowed(meta.pinned_ip, meta.hostname, meta.port):
+                    to_shutdown.append(sock)
+        for sock in to_shutdown:
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            with suppress(OSError):
-                sock.close()
-        return len(to_close)
+        return len(to_shutdown)
 
 
-def _forward_one_chunk(src: socket.socket, dst: socket.socket, remaining: int) -> int:
+def _sendall_bounded(
+    dst: socket.socket,
+    data: bytes,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
+) -> bool:
+    view = memoryview(data)
+    sent = 0
+    deadline = time.monotonic() + idle_timeout_s
+    while sent < len(view) and not stop_event.is_set():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        _, writable, _ = select.select([], [dst], [], min(0.1, left))
+        if not writable:
+            continue
+        written = dst.send(view[sent:])
+        if written <= 0:
+            return False
+        sent += written
+    return sent == len(view)
+
+
+def _forward_one_chunk(
+    src: socket.socket,
+    dst: socket.socket,
+    remaining: int,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
+) -> int:
     data = src.recv(min(65536, remaining))
-    if not data:
+    if not data or not _sendall_bounded(dst, data, idle_timeout_s, stop_event):
         return 0
-    dst.sendall(data)
     return len(data)
 
 
@@ -348,11 +383,13 @@ def _splice_ready_sockets(
     client_sock: socket.socket,
     up_sock: socket.socket,
     remaining: int,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
 ) -> tuple[int, bool]:
     moved_total = 0
     for src in ready:
         dst = up_sock if src is client_sock else client_sock
-        moved = _forward_one_chunk(src, dst, remaining - moved_total)
+        moved = _forward_one_chunk(src, dst, remaining - moved_total, idle_timeout_s, stop_event)
         if moved == 0:
             return moved_total, True
         moved_total += moved
@@ -378,7 +415,14 @@ def splice_bounded_bidirectional(
         ready, _, _ = select.select(sockets, [], [], 0.1)
         if not ready:
             continue
-        moved, done = _splice_ready_sockets(ready, client_sock, up_sock, max_bytes - total_bytes)
+        moved, done = _splice_ready_sockets(
+            ready,
+            client_sock,
+            up_sock,
+            max_bytes - total_bytes,
+            idle_timeout_s,
+            stop_event,
+        )
         total_bytes += moved
         if moved > 0:
             last_activity = time.monotonic()
@@ -454,13 +498,13 @@ class RelayServer:
         """Re-check all active upstream tunnels against a newly received HostSnapshot."""
         now = self._clock()
         return self._streams.revoke_disallowed(
-            lambda ip: classify_ip(
+            lambda ip, host, port: classify_ip(
                 ip,
                 snapshot,
                 self._route_checker,
                 self._policy,
-                hostname="",
-                port=443,
+                hostname=host,
+                port=port,
                 now=now,
             ).allow
         )
@@ -508,9 +552,15 @@ class RelayServer:
                 continue
             except OSError:
                 break
+            if not self._slots.acquire(blocking=False):
+                self.audit(host="", port=0, verdict="deny", reason="conn_limit")
+                with suppress(OSError):
+                    client_sock.close()
+                continue
             worker = threading.Thread(
                 target=self.handle_client_conn,
                 args=(client_sock,),
+                kwargs={"_slot_acquired": True},
                 name="oc-egress-relay-conn",
                 daemon=True,
             )
@@ -529,11 +579,12 @@ class RelayServer:
         if remaining > 0:
             self._sleeper(remaining)
         with suppress(OSError):
+            client_sock.settimeout(self._limits.head_timeout_s)
             client_sock.sendall(UNIFORM_REFUSAL_RESPONSE)
 
-    def handle_client_conn(self, client_sock: socket.socket) -> None:
+    def handle_client_conn(self, client_sock: socket.socket, *, _slot_acquired: bool = False) -> None:
         """Handle one client connection with strict slot enforcement and uniform refusal."""
-        if not self._slots.acquire(blocking=False):
+        if not _slot_acquired and not self._slots.acquire(blocking=False):
             self.audit(host="", port=0, verdict="deny", reason="conn_limit")
             with suppress(OSError):
                 client_sock.close()
@@ -541,6 +592,7 @@ class RelayServer:
         started_at = self._clock()
         self._streams.register(client_sock)
         try:
+            client_sock.settimeout(self._limits.head_timeout_s)
             if not self.is_active():
                 self._send_uniform_refusal(client_sock, started_at, reason="relay_inactive")
                 return
@@ -647,6 +699,20 @@ class RelayServer:
             return
         self._run_connect_tunnel(client_sock, up_sock, host, port, selected_ip)
 
+    def _reverify_pinned_target(self, pinned_ip: IPAddress, host: str, port: int) -> bool:
+        if self._revoked_event.is_set():
+            return False
+        snap = self._get_snapshot()
+        return classify_ip(
+            pinned_ip,
+            snap,
+            self._route_checker,
+            self._policy,
+            hostname=host,
+            port=port,
+            now=self._clock(),
+        ).allow
+
     def _run_connect_tunnel(
         self,
         client_sock: socket.socket,
@@ -655,9 +721,18 @@ class RelayServer:
         port: int,
         pinned_ip: IPAddress,
     ) -> None:
-        self._streams.register(up_sock, pinned_ip=pinned_ip)
+        self._streams.register(up_sock, pinned_ip=pinned_ip, hostname=host, port=port)
         try:
-            client_sock.sendall(CONNECT_ESTABLISHED_RESPONSE)
+            if not self._reverify_pinned_target(pinned_ip, host, port):
+                self.audit(host=host, port=port, verdict="deny", reason="target_revoked_post_connect")
+                return
+            if not _sendall_bounded(
+                client_sock,
+                CONNECT_ESTABLISHED_RESPONSE,
+                self._limits.head_timeout_s,
+                self._revoked_event,
+            ):
+                return
             hello_bytes, hello_err = read_and_validate_client_hello(
                 client_sock,
                 expected_host=host,
@@ -668,7 +743,13 @@ class RelayServer:
                 self.audit(host=host, port=port, verdict="deny", reason=hello_err or "client_hello_rejected")
                 return
             self.audit(host=host, port=port, verdict="allow", reason="connect_sni_verified")
-            up_sock.sendall(hello_bytes)
+            if not _sendall_bounded(
+                up_sock,
+                hello_bytes,
+                self._limits.upstream_timeout_s,
+                self._revoked_event,
+            ):
+                return
             splice_bounded_bidirectional(
                 client_sock,
                 up_sock,
@@ -694,16 +775,17 @@ class RelayServer:
             raw_sock = connect_pinned_ip(candidate, 443, timeout_s=self._limits.upstream_timeout_s)
             if raw_sock is None:
                 continue
+            tls_sock: ssl.SSLSocket | None = None
             try:
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host, do_handshake_on_connect=False)
                 tls_sock.settimeout(self._limits.upstream_timeout_s)
                 tls_sock.do_handshake()
                 return tls_sock, candidate, None
             except ssl.SSLError:
-                raw_sock.close()
+                (raw_sock if tls_sock is None else tls_sock).close()
                 return None, None, "upstream_tls_cert_failed"
             except OSError:
-                raw_sock.close()
+                (raw_sock if tls_sock is None else tls_sock).close()
         return None, None, _ERR_UPSTREAM_UNREACHABLE
 
     def _build_upgrade_request(self, method: str, req_path: str, host: str, req: ParsedHttpRequest) -> bytes:
@@ -752,8 +834,11 @@ class RelayServer:
         pinned_ip: IPAddress,
         started_at: float,
     ) -> None:
-        self._streams.register(tls_sock, pinned_ip=pinned_ip)
+        self._streams.register(tls_sock, pinned_ip=pinned_ip, hostname=host, port=443)
         try:
+            if not self._reverify_pinned_target(pinned_ip, host, 443):
+                self._send_uniform_refusal(client_sock, started_at, reason="target_revoked_post_connect", host=host, port=443)
+                return
             tls_sock.sendall(self._build_upgrade_request(req.method, req_path, host, req))
             first = _read_response_status_chunk(tls_sock, self._limits.upstream_timeout_s)
             if first is None or _is_redirect_status(first):
@@ -764,7 +849,8 @@ class RelayServer:
             total = len(first)
             if total > self._limits.max_bytes_per_conn:
                 return
-            client_sock.sendall(first)
+            if not _sendall_bounded(client_sock, first, self._limits.idle_timeout_s, self._revoked_event):
+                return
             _stream_remaining_tls(
                 tls_sock,
                 client_sock,
@@ -779,10 +865,17 @@ class RelayServer:
 
 
 def _read_response_status_chunk(tls_sock: ssl.SSLSocket, timeout_s: float) -> bytes | None:
-    tls_sock.settimeout(timeout_s)
+    deadline = time.monotonic() + timeout_s
     buf = bytearray()
     while b"\r\n" not in buf and len(buf) < 8192:
-        chunk = tls_sock.recv(4096)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        tls_sock.settimeout(left)
+        try:
+            chunk = tls_sock.recv(4096)
+        except TimeoutError:
+            return None
         if not chunk:
             break
         buf.extend(chunk)
@@ -790,12 +883,16 @@ def _read_response_status_chunk(tls_sock: ssl.SSLSocket, timeout_s: float) -> by
 
 
 def _is_redirect_status(head_chunk: bytes) -> bool:
+    if b"\r\n" not in head_chunk:
+        return True
     first_line = head_chunk.split(b"\r\n", 1)[0]
     parts = first_line.split(b" ", 2)
-    if len(parts) < 2 or not parts[1].isdigit():
+    if len(parts) < 2 or parts[0] not in (b"HTTP/1.0", b"HTTP/1.1"):
+        return True
+    if len(parts[1]) != 3 or not parts[1].isdigit():
         return True
     code = int(parts[1])
-    return 300 <= code <= 399
+    return (100 <= code <= 199) or (300 <= code <= 399)
 
 
 def _stream_remaining_tls(
@@ -815,8 +912,7 @@ def _stream_remaining_tls(
             chunk = tls_sock.recv(min(65536, left))
         except TimeoutError:
             continue
-        if not chunk:
+        if not chunk or not _sendall_bounded(client_sock, chunk, idle_timeout_s, stop_event):
             return
-        client_sock.sendall(chunk)
         left -= len(chunk)
         last_activity = time.monotonic()

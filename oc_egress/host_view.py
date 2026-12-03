@@ -228,6 +228,9 @@ def _extract_onlink_prefix(body: bytes) -> IPNetwork | None:
         return None
     if RTN_NAMES.get(rtype) != "UNICAST":
         return None
+    max_ref = 1 if family == socket.AF_INET else 4
+    if scope == RT_SCOPE_UNIVERSE and dst_len <= max_ref:
+        return None
     attrs = parse_netlink_attrs(body, 12)
     if (scope != RT_SCOPE_LINK and RTA_GATEWAY in attrs) or RTA_DST not in attrs:
         return None
@@ -316,15 +319,23 @@ class LinuxNetlinkHostView:
         req_sock: socket.socket | None = None,
         mcast_sock: socket.socket | None = None,
         clock: Callable[[], float] = time.monotonic,
+        req_sock_factory: Callable[[], socket.socket] | None = None,
     ) -> None:
         self._dial_uid = os.getuid() if dial_uid is None else dial_uid
         self._resolve_ipv4only = resolve_ipv4only
         self._clock = clock
         self._seq_lock = threading.Lock()
         self._seq = 1
-        self._req_sock = self._open_req_socket() if req_sock is None else req_sock
+        self._req_sock_factory = self._open_req_socket if req_sock_factory is None else req_sock_factory
+        self._req_sock = self._req_sock_factory() if req_sock is None else req_sock
         self._local_pid = self._req_sock.getsockname()[0]
         self._mcast_sock = self._open_mcast_socket() if mcast_sock is None else mcast_sock
+
+    def _reset_req_socket(self) -> None:
+        with suppress(OSError):
+            self._req_sock.close()
+        self._req_sock = self._req_sock_factory()
+        self._local_pid = self._req_sock.getsockname()[0]
 
     @staticmethod
     def _open_req_socket() -> socket.socket:
@@ -364,6 +375,29 @@ class LinuxNetlinkHostView:
                 if done:
                     return collected
 
+    def _route_error(self, version: int, message: str) -> RouteLookupResult:
+        return RouteLookupResult(
+            family=version,
+            rtype="ERROR",
+            scope=-1,
+            dst_len=-1,
+            table=-1,
+            gateway=None,
+            oif=None,
+            error=message,
+        )
+
+    def _recv_matching_route(self, seq: int, family: int, deadline: float) -> RouteLookupResult | None:
+        while self._clock() < deadline:
+            raw = self._recv_checked(self._req_sock)
+            messages, done = parse_nlmsg_stream(raw, seq, self._local_pid)
+            for msg_type, body in messages:
+                if msg_type == RTM_NEWROUTE:
+                    return parse_single_route(body, family)
+            if done:
+                return None
+        raise TimeoutError("netlink route lookup deadline exceeded")
+
     def check_route(self, ip: IPAddress) -> RouteLookupResult | None:
         """Query kernel FIB for ip using RTM_GETROUTE | RTM_F_FIB_MATCH + RTA_UID."""
         family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
@@ -373,25 +407,17 @@ class LinuxNetlinkHostView:
         with self._seq_lock:
             seq = self._next_seq()
             packet = build_nlmsg(RTM_GETROUTE, NLM_F_REQUEST, seq, self._local_pid, rtmsg + attrs)
+            deadline = self._clock() + CONTROL_RPC_TIMEOUT_S
             try:
                 self._req_sock.send(packet)
-                raw = self._recv_checked(self._req_sock)
-                messages, _ = parse_nlmsg_stream(raw, seq, self._local_pid)
+                return self._recv_matching_route(seq, family, deadline)
+            except TimeoutError as exc:
+                self._reset_req_socket()
+                return self._route_error(ip.version, str(exc))
             except OSError as exc:
-                return RouteLookupResult(
-                    family=ip.version,
-                    rtype="ERROR",
-                    scope=-1,
-                    dst_len=-1,
-                    table=-1,
-                    gateway=None,
-                    oif=None,
-                    error=str(exc),
-                )
-        for msg_type, body in messages:
-            if msg_type == RTM_NEWROUTE:
-                return parse_single_route(body, family)
-        return None
+                if exc.errno == errno.EMSGSIZE:
+                    self._reset_req_socket()
+                return self._route_error(ip.version, str(exc))
 
     def capture_snapshot(self) -> HostSnapshot:
         """Capture complete host addresses, on-link prefixes, NAT64 flags, and reference routes."""

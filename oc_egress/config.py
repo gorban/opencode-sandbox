@@ -19,6 +19,7 @@ CONTROL_RPC_TIMEOUT_S: float = 2.0
 VALID_MODES: frozenset[str] = frozenset({"none", "registries-only"})
 VALID_TIERS: frozenset[str] = frozenset({"dashboard", "managed", "interactive"})
 VALID_CACHE_MODES: frozenset[str] = frozenset({"disabled"})
+VALID_RFC6052_PREFIX_LENS: frozenset[int] = frozenset({32, 40, 48, 56, 64, 96})
 
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _V4_HALF_BOUNDARY = 1 << 31
@@ -387,6 +388,8 @@ class HostSnapshot:
         host_ips = frozenset(ipaddress.ip_address(item) for item in host_ips_raw)
         prefixes = tuple(ipaddress.ip_network(item, strict=False) for item in prefixes_raw)
         pref64s = tuple(ipaddress.IPv6Network(item, strict=True) for item in pref64_raw)
+        if any(net.prefixlen not in VALID_RFC6052_PREFIX_LENS for net in pref64s):
+            raise ValueError("network_specific_pref64s entries must use RFC 6052 prefix lengths")
         return cls(
             captured_at=float(captured_at),
             host_ips=host_ips,
