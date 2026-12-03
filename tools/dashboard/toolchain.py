@@ -243,7 +243,7 @@ suite_scratch supervise supervised_start symlink system targets touch type unlin
 walk which with_name write write_bytes
 '''.split())
 READABLE_KEYWORDS = frozenset('''
-action allow_abbrev cache choices ci_pin_notice command create cwd default description dest dir dir_fd directory dst_dir_fd encoding env errors
+action allow_abbrev cache choices ci_pin_notice closefd command create cwd default description dest dir dir_fd directory dst_dir_fd encoding env errors
 exact_mode exist_ok explicit fileobj flush follow_symlinks github_path github_target hash_files hashed headers help hosted ignore_errors
 image include_attributes into key log missing_ok mode mounts node_root object_pairs_hook parents path persistent prefix print_output prog required root scratch
 separators session sort_keys src_dir_fd status step strict timeout type usedforsecurity
@@ -806,9 +806,10 @@ def sandbox_dir():
 
 def refuse_sandbox_paths(*paths):
     """Reject a path reached through either the account home or the caller's HOME sandbox."""
-    roots = {os.path.realpath(sandbox_dir())}
+    sandboxes = [sandbox_dir()]
     if os.environ.get('HOME'):
-        roots.add(os.path.realpath(os.path.join(os.environ['HOME'], SANDBOX_NAME)))
+        sandboxes.append(os.path.join(os.environ['HOME'], SANDBOX_NAME))
+    roots = {candidate for sandbox in sandboxes for candidate in (os.path.abspath(sandbox), os.path.realpath(sandbox))}
     for path in paths:
         if path is None:
             continue

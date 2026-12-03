@@ -199,6 +199,27 @@ reservation explicitly in this index.
   `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`. It drafts in its
   own branch from the start and merges into `apps/dashboard/` only after the base is seeded
   (step 2). The client is built on its work in step 5.
+- [*] Common egress relay and credential broker ([prd_l1a](prd_l1a.md)) — **Common egress relay &
+  credential broker** (`l1a-egress-reserve`). Owns [prd_l1a](prd_l1a.md), its spikes under
+  `docs/prds/spikes/l1a/`, and the new shared address-policy library, egress relay, sandbox shim,
+  canary harness, and credential broker adapters (staged starting with the `registries-only` slice
+  needed by [Wave 0](prd_m.md#wave-0-egress-relay)). Coordinates with existing owners before
+  touching `oc-sandbox`, `oc-bridge.py`, `oc_controller.py`, or `tools/dashboard/box.py`, and
+  leaves `prd_l1.md` amendments and `prd_l1a.md` decision updates to dedicated reviewed PRs after
+  operator decisions.
+- [*] PRD O — CI speedups, deterministic content-hashed caching, and test tiers
+  ([prd_o](prd_o.md), [prd_o1](prd_o1.md), [prd_o2](prd_o2.md), [prd_o3](prd_o3.md)) — **CI
+  speedups, caching & test tiers** (`ci/prd-o-reserve`, then phase branches after open decisions
+  and Gate 1 review). Owns `docs/prds/prd_o*.md` and PRD O CI speedup, caching, and test-tier
+  changes in `.github/workflows/pr.yml`, `.github/workflows/ci-baselines.yml`, `tools/ci/run.py`,
+  `tools/ci/toolchain.py`, and `tests/test_ci*.py` (excluding `tests/test_ci_supervisor.py` while
+  PR `#235` is open; other lanes remain free to register new suites in `tools/ci/run.py` and
+  update the matching suite-inventory test in `tests/test_ci.py`). Leaves
+  `tools/ci/sonar-project.properties`, `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`,
+  `.github/workflows/dashboard.yml`, and `tools/dashboard/**` untouched while PR `#235` finishes
+  review; coordinates before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
+  `tools/ci/sonar_ci.py`, or shared `mise` pinning ([prd_f](prd_f.md)). Does not alter
+  [prd_k](prd_k.md) required-check ownership or the two-workflow Sonar trust boundary.
 
 Coordinate SSH fixtures and remote acceptance with **Warm worker seeding**
 (`codex/warm-worker-seeding`). That workstream owns [I5](prd_i5.md) warm-start
@@ -240,7 +261,7 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |
 | [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) (about 4 to 7 calendar weeks); a recorded trusted-fetcher exception for the lockfile resolve, refusing non-registry specs, with an integrity-checked tarball prefetch (operator decision, waiting for the relay's `registries-only` slice is the alternative) would let the lockfile review and offline installs start, but not the generator, browser downloads or image builds; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
 | [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Wave 1A (`#118`), Wave 1B (`#126`), and Wave 1C (`#215`) merged on `main`; Wave 1D (`oc_controller.py` Tier-A adapter + DP-47 `CLOCK_BOOTTIME` expiry) reserved under the 2026-11-28 maintainer exception; open Wave 2/3 decisions & human review pending |
-| [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | proposed; empirical CI baseline measured (`9b608f43`); open decisions & human review pending |
+| [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | reserved (`[*]`); empirical CI baseline measured (`9b608f43`), ShellCheck direct download landed ([prd_o1](prd_o1.md)), coverage package policy decided ([prd_o2](prd_o2.md)); open decisions, Gate 1 & human review pending |
 
 The imported findings are evidence, not production implementation:
 

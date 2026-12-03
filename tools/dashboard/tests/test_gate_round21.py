@@ -28,6 +28,16 @@ EXPECTED_OTHER = {
     '.sonarcloud.properties': 'named by the attended publisher only; the consumer does not read it, and agent-config holds its exact content',
     'oc_bridge_merge.py': 'a measured core of core_coverage.CORES: a file of the analysed tree, measured, not code the consumer runs',
     'oc_controller.py': 'a measured core of core_coverage.CORES: a file of the analysed tree, measured, not code the consumer runs',
+    'oc-bridge-unit.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-bridge.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-launch-recovery.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-openai-session.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-openai.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-opencode-run.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-opencode-supervisor.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-opencode-update.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-orchestrate.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
+    'oc-setup-lock.py': 'a measured root script of core_coverage.ROOT_SCRIPTS; the consumer measures but does not run it',
 }
 
 

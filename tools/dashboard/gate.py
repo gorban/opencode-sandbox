@@ -663,11 +663,12 @@ def refuse_under_sandbox(paths, home_lookup=None):
         homes.add(os.environ['HOME'])
     sandboxes = []
     for home in homes:
-        sandboxes.append(os.path.realpath(os.path.join(home, 'opencode-sandbox')))
+        sandbox = os.path.join(home, 'opencode-sandbox')
+        sandboxes.extend((os.path.abspath(sandbox), os.path.realpath(sandbox)))
     for p in paths:
-        real = os.path.realpath(str(p))
+        candidates = (os.path.abspath(str(p)), os.path.realpath(str(p)))
         for sb in sandboxes:
-            if real == sb or real.startswith(sb + os.sep):
+            if any(candidate == sb or candidate.startswith(sb + os.sep) for candidate in candidates):
                 raise CannotCheck('refusing to run under the sandbox directory')
 
 
@@ -5443,8 +5444,8 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (('ab2b00255267b9162a29d6a3efc5c9ae5be1899b5d3807c2ca6204aa7cc467a3', '100644'), None),
-    'tools/ci/sonar-project.properties': (('6cd21e9458e7899e3fecfebc9ef7f8e2cf5115e4741be5ed8e72dac29975c075', '100644'), None),
+    'tools/ci/core_coverage.py': (('a0d0cf62e62eb3b8d59b577f6881c61b925e5d77aabb1cfcab662a975e6a0b00', '100644'), None),
+    'tools/ci/sonar-project.properties': (('af207e9861bd155345253f6f94239f8e19bdfb9f1df5b3311e9d5936e5349092', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
     'tools/ci/sonar_ci.py': (('fc367f24782657329613aa331579b9cb15f7a3004f5d49f283948206adbc80f2', '100644'), None),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),

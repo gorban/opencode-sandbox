@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tools.dashboard import generate, images, svelte_docs, toolchain
+from tools.dashboard import box, gate, generate, images, svelte_docs, toolchain
 from tools.dashboard.supervisor import CheckError
 
 
@@ -66,6 +66,52 @@ class SandboxPaths(unittest.TestCase):
                 mock.patch.object(svelte_docs.gate, 'account_home', return_value=str(self.home)):
             self.assertEqual(svelte_docs.default_scratch_root(), str(self.home / '.cache' / 'oc-dashboard-docs'))
 
+    def linked_sandbox_path(self):
+        target = self.home / 'outside'
+        target.mkdir()
+        link = self.sandbox / 'outside'
+        link.symlink_to(target, target_is_directory=True)
+        return link / 'input'
+
+    def test_box_guard_refuses_a_link_spelled_inside_sandbox(self):
+        path = self.linked_sandbox_path()
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)}), \
+                mock.patch.object(box, 'account_home', return_value=str(self.home)), \
+                self.assertRaisesRegex(box.BoxError, 'sandbox'):
+            box.refuse_in_sandbox(path)
+
+    def test_gate_guard_refuses_a_link_spelled_inside_sandbox(self):
+        path = self.linked_sandbox_path()
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)}), \
+                self.assertRaisesRegex(gate.CannotCheck, 'sandbox'):
+            gate.refuse_under_sandbox([path], home_lookup=lambda: str(self.home))
+
+    def symlinked_home_path(self):
+        real_home = self.home / 'real'
+        real_home.mkdir()
+        alias_home = self.home / 'alias'
+        alias_home.symlink_to(real_home, target_is_directory=True)
+        sandbox = alias_home / 'opencode-sandbox'
+        sandbox.mkdir()
+        outside = self.home / 'outside'
+        outside.mkdir()
+        link = sandbox / 'outside'
+        link.symlink_to(outside, target_is_directory=True)
+        return alias_home, link / 'input'
+
+    def test_box_guard_refuses_a_link_under_a_symlinked_home(self):
+        alias_home, path = self.symlinked_home_path()
+        with mock.patch.dict(os.environ, {'HOME': str(alias_home)}), \
+                mock.patch.object(box, 'account_home', return_value=str(alias_home)), \
+                self.assertRaisesRegex(box.BoxError, 'sandbox'):
+            box.refuse_in_sandbox(path)
+
+    def test_gate_guard_refuses_a_link_under_a_symlinked_home(self):
+        alias_home, path = self.symlinked_home_path()
+        with mock.patch.dict(os.environ, {'HOME': str(alias_home)}), \
+                self.assertRaisesRegex(gate.CannotCheck, 'sandbox'):
+            gate.refuse_under_sandbox([path], home_lookup=lambda: str(alias_home))
+
     def test_toolchain_guards_repository_and_keyring_before_actions(self):
         with mock.patch.dict(os.environ, {'HOME': str(self.home)}), \
                 mock.patch.object(toolchain, 'account_home', return_value=self.home), \
@@ -107,6 +153,13 @@ class SandboxPaths(unittest.TestCase):
                 mock.patch.object(toolchain, 'account_home', return_value=self.home), \
                 self.assertRaisesRegex(CheckError, 'sandbox'):
             toolchain.refuse_sandbox_paths(link)
+
+    def test_toolchain_guard_refuses_a_link_under_a_symlinked_home(self):
+        alias_home, path = self.symlinked_home_path()
+        with mock.patch.dict(os.environ, {'HOME': str(alias_home)}), \
+                mock.patch.object(toolchain, 'account_home', return_value=alias_home), \
+                self.assertRaisesRegex(CheckError, 'sandbox'):
+            toolchain.refuse_sandbox_paths(path)
 
     def test_toolchain_uses_one_https_protocol_literal_for_curl(self):
         source = Path(toolchain.__file__).read_text(encoding='utf-8')
@@ -167,12 +220,38 @@ class SandboxPaths(unittest.TestCase):
         self.assertIsNone(generate._cached_tarball(self.home, spec))
         path.unlink()
         path.write_bytes(b'cached')
-        with mock.patch.object(generate.stat, 'S_ISREG', side_effect=[True, False]):
+        with mock.patch.object(generate.os, 'fstat', return_value=mock.Mock(st_mode=generate.stat.S_IFDIR)):
             self.assertIsNone(generate._cached_tarball(self.home, spec))
         with path.open('wb') as fh:
             fh.truncate(generate.TARBALL_CAP + 1)
         with self.assertRaisesRegex(generate.GenError, 'too large'):
             generate._cached_tarball(self.home, spec)
+
+    def test_cached_tarball_handles_a_directory_swapped_after_precheck(self):
+        spec = generate.TARBALLS[0]
+        path = self.home / spec['file']
+        path.mkdir()
+        with mock.patch.object(Path, 'is_file', return_value=True):
+            self.assertIsNone(generate._cached_tarball(self.home, spec))
+
+    def test_cached_tarball_closes_descriptor_if_file_wrapper_fails(self):
+        spec = generate.TARBALLS[0]
+        (self.home / spec['file']).write_bytes(b'cached')
+        opened = []
+        original_open = os.open
+
+        def capture(*args, **kwargs):
+            fd = original_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        with mock.patch.object(generate.os, 'open', side_effect=capture), \
+                mock.patch.object(generate.os, 'fdopen', side_effect=OSError('wrapper failed')), \
+                self.assertRaisesRegex(OSError, 'wrapper failed'):
+            generate._cached_tarball(self.home, spec)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
 
     def test_register_refuses_a_linked_package_file(self):
         app = self.home / 'app'
@@ -214,6 +293,27 @@ class SandboxPaths(unittest.TestCase):
         missing.symlink_to(target)
         with self.assertRaisesRegex(generate.GenError, 'link'):
             generate.register_skeleton(str(missing))
+
+    def test_register_closes_descriptors_if_file_wrapper_fails(self):
+        app = self.home / 'app'
+        app.mkdir()
+        (app / generate.PACKAGE_JSON).write_text('{}')
+        opened = []
+        original_open = os.open
+
+        def capture(*args, **kwargs):
+            fd = original_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+
+        with mock.patch.object(generate.os, 'open', side_effect=capture), \
+                mock.patch.object(generate.os, 'fdopen', side_effect=OSError('wrapper failed')), \
+                self.assertRaisesRegex(OSError, 'wrapper failed'):
+            generate.register_skeleton(str(app))
+        self.assertTrue(opened)
+        for fd in opened:
+            with self.subTest(fd=fd), self.assertRaises(OSError):
+                os.fstat(fd)
 
 
 if __name__ == '__main__':

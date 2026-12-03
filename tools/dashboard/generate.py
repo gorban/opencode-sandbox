@@ -247,10 +247,13 @@ def _cached_tarball(cache, spec):
     if not path.is_file() or path.is_symlink():
         return None
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, 'rb') as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = fh.read(TARBALL_CAP + 1)
+        with os.fdopen(fd, 'rb', closefd=False) as fh:
+            data = fh.read(TARBALL_CAP + 1)
+    finally:
+        os.close(fd)
     if len(data) > TARBALL_CAP:
         raise GenError('cached tarball too large: ' + spec['file'])
     return data
@@ -1015,11 +1018,13 @@ def _read_app_file(app_dir, relative):
             return None
         except OSError as exc:
             raise GenError('register path contains a link or invalid file: ' + ascii(relative)) from exc
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, 'rb', closefd=False) as fh:
+                data = fh.read(MAX_FILE + 1)
+        finally:
             os.close(fd)
-            return None
-        with os.fdopen(fd, 'rb') as fh:
-            data = fh.read(MAX_FILE + 1)
         if len(data) > MAX_FILE:
             raise GenError('register file too large: ' + ascii(relative))
         return data

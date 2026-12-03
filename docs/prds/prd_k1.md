@@ -575,8 +575,11 @@ are implemented, with their tests, on `sonar-ci-coverage`.
         workstation before this change, so the hosted margin is about a quarter of the limit. The
         harness change that measures a package's own suites in a second container
         (`ci/measure-dashboard-tools`) raises the limit to 1200 s per container.
-    - [ ] The root scripts (`oc-*.py`) [35%]. Most run only as subprocesses, so they need
-      in-process tests first.
+    - [x] The ten root Python scripts (`oc-*.py`) are measured at 100% (`codex/sonar-root-registration`).
+      - The pinned Python 3.12 container measures 1,827/1,827 statements and 620/620 branches.
+      - The portable suites exercise the entry points in-process using scratch directories and
+        controlled process, descriptor and service observations.
+      - The coverage inventory lists the root script names and their suites explicitly.
     - [ ] The two root cores, which are measured but not yet held to 100% (99.1% and 94.9%).
   - The measurement container had to match the CI runner first. The first container was a
     minimal Alpine image that ran the suites as root, with a read-only `/tmp` and `/dev/shm`, no

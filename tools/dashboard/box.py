@@ -198,16 +198,19 @@ def account_home():
 
 
 def sandbox_roots():
-    roots = {os.path.realpath(os.path.join(account_home(), SANDBOX_NAME))}
+    paths = [os.path.join(account_home(), SANDBOX_NAME)]
     env_home = os.environ.get('HOME')
     if env_home:
-        roots.add(os.path.realpath(os.path.join(env_home, SANDBOX_NAME)))
+        paths.append(os.path.join(env_home, SANDBOX_NAME))
+    roots = {candidate for path in paths for candidate in (os.path.abspath(path), os.path.realpath(path))}
     return sorted(roots)
 
 
 def is_under(path, root):
-    resolved = os.path.realpath(path)
-    return resolved == root or resolved.startswith(root.rstrip(os.sep) + os.sep)
+    for candidate in (os.path.abspath(path), os.path.realpath(path)):
+        if candidate == root or candidate.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
 
 
 def refuse_in_sandbox(*paths):
