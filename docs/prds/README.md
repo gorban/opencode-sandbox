@@ -43,6 +43,9 @@ reservation explicitly in this index.
 - [*] PRD M first PoC — local worker addressing, orchestration, and thread projection
   ([M first PoC split](prd_m.md#first-poc-split)) — **PRD M coordination**.
 - [*] Local compiled-profile proof ([L](prd_l.md#local-compiled-profile-proof)) — **Codex**.
+- [*] Layered settings and skill sets ([L3](prd_l3.md)) — **Codex**, with **AGY** coordination
+  on provider and workflow integration. PRD L owns the common contract. Coordinate the
+  workflow layer with **PRD N workflows & supervision** before any workflow schema change.
 - [*] Read-only thread projection ([M3](prd_m3.md#concrete-gaps-and-checkboxes)) —
   **PRD M coordination**.
 - [*] PRD N planning & initial workflow/supervision slices (**N0–N2**) — `workflow@1`
