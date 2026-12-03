@@ -13,6 +13,15 @@ from unittest.mock import patch
 
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
+    DiscoveryBilling,
+    DiscoveryCatalog,
+    DiscoveryExclusion,
+    DiscoveryExclusionReason,
+    DiscoveryPlacement,
+    DiscoveryRow,
+    DiscoverySuggestionStatus,
+    DiscoveryTarget,
+    DiscoveryUiMode,
     ResolvedLaunchPlan,
     expected_provider_display_name,
 )
@@ -23,6 +32,15 @@ from oc_providers.contracts import (
     ProviderInstanceSpec,
     ProviderIntegrityError,
     ReadinessState,
+    scoped_provider_id,
+)
+from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _MAX_BYTES, _encode_config
+from oc_providers.ordinary_selected_route import (
+    HeldOrdinaryDiscovery,
+    OrdinarySelection,
+    OrdinarySelectionContext,
+    PreparedSelectionApproval,
+    project_ordinary_selected_route,
 )
 from oc_providers.prepared_route import (
     PreparedRouteBinding,
@@ -31,7 +49,7 @@ from oc_providers.prepared_route import (
     PreparedRouteGrantRef,
     project_prepared_route,
 )
-from oc_providers import worker_handoff
+from oc_providers import ordinary_selected_route, worker_handoff
 from oc_providers.worker_handoff import (
     WorkerHandoffError,
     WorkerHandoffBinding,
@@ -69,6 +87,203 @@ class _GrantFixture:
         if isinstance(self.current, BaseException):
             raise self.current
         return self.current
+
+
+class OrdinarySelectedRouteTests(unittest.TestCase):
+    refusal = "ordinary_selected_route_refused"
+
+    def make_case(self, kind="google", mode=DiscoveryUiMode.FULL, *, suggest=True):
+        targets = (DiscoveryTarget("google", "home", "shared"), DiscoveryTarget("claude", "work", "shared"))
+        target = next(row for row in targets if row.kind == kind)
+        suggestion = next(row for row in targets if row != target) if suggest else None
+        catalog = DiscoveryCatalog(
+            tuple(DiscoveryRow(row, scoped_provider_id(row.kind, row.label), f"shared - {row.label}",
+                               DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE) for row in targets),
+            (DiscoveryExclusion("openai", "personal", DiscoveryExclusionReason.UNQUALIFIED),),
+            suggestion,
+            DiscoverySuggestionStatus.SELECTED if suggest else DiscoverySuggestionStatus.ABSENT,
+        )
+        raw = _encode_config(catalog)
+        collected = StockDiscoveryConfig(raw, catalog)
+        context = OrdinarySelectionContext("request-a", sha256(raw).hexdigest(), DiscoveryPlacement(mode, "foreground"),
+                                           "d" * 64)
+        held = HeldOrdinaryDiscovery(context, collected, catalog)
+        selection = OrdinarySelection(context, "pick-a", target)
+        binding = PreparedRouteBinding(
+            registration=ActiveBinding(target.kind, "lineage", "generation", target.label, "epoch"),
+            auth_mode="subscription", model="shared", route_policy="synthetic", worker_incarnation="worker-a",
+            turn="turn-a", config_digest="a" * 64, placement_digest="b" * 64, exposure_digest=None,
+        )
+        plan = ResolvedLaunchPlan(
+            (ready("google", "home", ("shared", "extra")), ready("claude", "work", ("shared", "other"))),
+            (), {}, binding.scoped_id, "shared", mode.value, "cli",
+        )
+        approval = PreparedSelectionApproval(context.request_id, selection.event_id, target, "b" * 64, plan, binding)
+        return collected, held, selection, approval
+
+    def assert_refused(self, collected, held, selection, approval):
+        with patch.object(ordinary_selected_route, "project_prepared_route") as projector:
+            with self.assertRaisesRegex(ProviderIntegrityError, f"^{self.refusal}$"):
+                project_ordinary_selected_route(collected, held=held, selection=selection, approval=approval)
+            projector.assert_not_called()
+
+    def test_projects_exact_gemini_or_claude_selection_in_full_and_mini(self):
+        for kind in ("google", "claude"):
+            for mode in DiscoveryUiMode:
+                with self.subTest(kind=kind, mode=mode):
+                    collected, held, selection, approval = self.make_case(kind, mode)
+                    self.assertNotEqual(selection.target, collected.catalog.suggestion)
+                    with patch.object(ordinary_selected_route, "project_prepared_route",
+                                      wraps=project_prepared_route) as projector, \
+                            patch.object(PreparedRouteGrant, "project_launch") as grant:
+                        projection = project_ordinary_selected_route(
+                            collected, held=held, selection=selection, approval=approval,
+                        )
+                    grant.assert_not_called()
+                    projector.assert_called_once()
+                    self.assertIs(projector.call_args.args[0], approval.plan)
+                    self.assertIs(projector.call_args.args[1], approval.binding)
+                    row, = projection.worker_plan.admitted
+                    self.assertEqual(row.spec.scoped_id, approval.binding.scoped_id)
+                    self.assertEqual(row.models, (selection.target.model,))
+                    self.assertEqual(projection.worker_plan.ui_mode, mode.value)
+
+    def test_projection_reuses_prepared_exposure_validation(self):
+        collected, held, selection, approval = self.make_case()
+        hold = ExposureHoldSummary("test-hold", 1, 0, "c" * 64)
+        picked, sibling = approval.plan.admitted
+        plan = replace(approval.plan, admitted=(replace(picked, exposure_hold=hold), sibling),
+                       acknowledged_digests={hold.scope_id: hold.digest})
+        binding = replace(approval.binding, exposure_digest=hold.digest)
+        projection = project_ordinary_selected_route(
+            collected, held=held, selection=selection, approval=replace(approval, plan=plan, binding=binding),
+        )
+        self.assertEqual(projection.worker_plan.acknowledged_digests, {hold.scope_id: hold.digest})
+        invalid = replace(approval, plan=replace(plan, acknowledged_digests={hold.scope_id: "e" * 64}), binding=binding)
+        with self.assertRaisesRegex(ProviderIntegrityError, f"^{self.refusal}$"):
+            project_ordinary_selected_route(collected, held=held, selection=selection, approval=invalid)
+
+    def test_refuses_substitution_even_when_display_bytes_are_identical(self):
+        collected, held, selection, approval = self.make_case(suggest=False)
+        catalog = held.catalog
+        first, second = catalog.rows
+        exclusion, = catalog.exclusions
+        changed = (
+            replace(catalog, rows=(replace(first, credit=DiscoveryBilling.KNOWN_CHARGE), second)),
+            replace(catalog, exclusions=(replace(exclusion, reason=DiscoveryExclusionReason.HELD),)),
+            replace(catalog, suggestion_status=DiscoverySuggestionStatus.UNAVAILABLE),
+        )
+        self.assert_refused(replace(collected), held, selection, approval)
+        for other in changed:
+            with self.subTest(catalog=other):
+                self.assertEqual(_encode_config(other), collected.config_bytes)
+                substituted = replace(collected, catalog=other)
+                self.assert_refused(substituted, replace(held, collected=substituted), selection, approval)
+
+    def test_refuses_altered_or_invalid_display_evidence(self):
+        collected, held, selection, approval = self.make_case()
+        raw = collected.config_bytes
+        for changed in (bytearray(raw), b"x" * (_MAX_BYTES + 1)):
+            with self.subTest(kind=type(changed), size=len(changed)):
+                altered = replace(collected, config_bytes=changed)
+                with patch.object(ordinary_selected_route, "sha256") as digest:
+                    self.assert_refused(altered, replace(held, collected=altered), selection, approval)
+                digest.assert_not_called()
+        altered = replace(collected, config_bytes=raw + b" ")
+        self.assert_refused(altered, replace(held, collected=altered), selection, approval)
+        context = replace(held.context, display_digest=sha256(altered.config_bytes).hexdigest())
+        self.assert_refused(altered, replace(held, collected=altered, context=context),
+                            replace(selection, context=context), approval)
+        for catalog in (replace(held.catalog, rows=held.catalog.rows + (held.catalog.rows[0],)),
+                        replace(held.catalog, exclusions=(DiscoveryExclusion(
+                            "google", "home", DiscoveryExclusionReason.UNQUALIFIED),))):
+            with self.subTest(catalog=catalog):
+                altered = replace(collected, catalog=catalog)
+                self.assert_refused(altered, replace(held, collected=altered, catalog=catalog), selection, approval)
+
+    def test_refuses_crossed_requests_events_placements_and_rows(self):
+        collected, held, selection, approval = self.make_case()
+        for changed in (replace(selection.context, request_id="request-b"),
+                        replace(selection.context, display_digest="f" * 64),
+                        replace(selection.context, placement_digest="b" * 64),
+                        replace(selection.context, placement=DiscoveryPlacement(DiscoveryUiMode.MINI, "foreground"))):
+            self.assert_refused(collected, held, replace(selection, context=changed), approval)
+        for changed in (replace(approval, request_id="request-b"), replace(approval, event_id="pick-b"),
+                        replace(approval, target=DiscoveryTarget("claude", "work", "shared")),
+                        replace(approval, prepared_placement_digest=held.context.placement_digest)):
+            self.assert_refused(collected, held, selection, changed)
+        unqualified = DiscoveryTarget("openai", "personal", "shared")
+        binding = replace(approval.binding, registration=replace(
+            approval.binding.registration, provider=unqualified.kind, label=unqualified.label,
+        ))
+        plan = replace(approval.plan, initial_provider_id=binding.scoped_id,
+                       admitted=approval.plan.admitted + (ready("openai", "personal", ("shared",)),))
+        self.assert_refused(collected, held, replace(selection, target=unqualified),
+                            replace(approval, target=unqualified, binding=binding, plan=plan))
+
+    def test_refuses_malformed_context_selection_and_binding(self):
+        collected, held, selection, approval = self.make_case()
+        for wrong_context in (None, replace(held.context, request_id="!"),
+                              replace(held.context, display_digest="invalid"),
+                              replace(held.context, placement_digest="invalid"),
+                              replace(held.context, placement=DiscoveryPlacement("full", "foreground"))):
+            self.assert_refused(collected, replace(held, context=wrong_context), selection, approval)
+        for wrong_selection in (None, replace(selection, event_id="!"),
+                                replace(selection, target=DiscoveryTarget("google", "home"))):
+            self.assert_refused(collected, held, wrong_selection, approval)
+        forged = replace(approval.binding)
+        object.__setattr__(forged, "config_digest", "private-invalid-config")
+        for changed in (None, replace(approval, request_id="!"), replace(approval, event_id="!"),
+                        replace(approval, target=None), replace(approval, prepared_placement_digest="invalid"),
+                        replace(approval, binding=None), replace(approval, binding=forged),
+                        replace(approval, binding=replace(approval.binding, model="other")),
+                        replace(approval, binding=object.__new__(PreparedRouteBinding))):
+            self.assert_refused(collected, held, selection, changed)
+        self.assert_refused(None, held, selection, approval)
+        self.assert_refused(collected, None, selection, approval)
+
+    def test_refuses_malformed_prepared_plan_and_wrong_mode_or_model(self):
+        collected, held, selection, approval = self.make_case()
+        plan = approval.plan
+        row = plan.admitted[0]
+        malformed = (
+            {"admitted": []}, {"excluded": []}, {"acknowledged_digests": []},
+            {"excluded": (None,)}, {"acknowledged_digests": {42: "d" * 64}},
+            {"acknowledged_digests": {"scope": "invalid"}}, {"initial_provider_id": None},
+            {"initial_provider_id": "claude--work"}, {"initial_model": None}, {"initial_model": "other"},
+            {"ui_mode": DiscoveryUiMode.FULL}, {"ui_mode": "mini"}, {"ui_source": None},
+            {"admitted": (None,)}, {"admitted": (replace(row, spec=None),)},
+            {"admitted": (replace(row, spec=replace(row.spec, kind="invalid")),)},
+            {"admitted": (replace(row, spec=replace(row.spec, auth_mode=None)),)},
+            {"admitted": (replace(row, spec=replace(row.spec, auth_mode="invalid")),)},
+            {"admitted": (replace(row, route_policy=None),)}, {"admitted": (replace(row, models=[]),)},
+            {"admitted": (replace(row, models=("invalid slug",)),)},
+            {"admitted": (replace(row, exposure_hold=object()),)},
+            {"admitted": (replace(row, exposure_hold=ExposureHoldSummary(42, 1, 0, "c" * 64)),)},
+        )
+        self.assert_refused(collected, held, selection, replace(approval, plan=None))
+        for change in malformed:
+            with self.subTest(change=change):
+                self.assert_refused(collected, held, selection, replace(approval, plan=replace(plan, **change)))
+
+    def test_dtos_redact_and_incomplete_wrapper_refuses(self):
+        collected, held, selection, approval = self.make_case()
+        for value in (held.context, held, selection, approval):
+            with self.subTest(dto=type(value)):
+                incomplete = object.__new__(type(value))
+                expected = f"{type(value).__name__}(<redacted>)"
+                self.assertEqual(repr(value), expected)
+                self.assertEqual(repr(incomplete), expected)
+        self.assert_refused(collected, object.__new__(HeldOrdinaryDiscovery), selection, approval)
+        self.assert_refused(collected, held, selection, replace(approval, plan=object.__new__(ResolvedLaunchPlan)))
+
+    def test_encoder_interrupt_propagates_before_projecting(self):
+        collected, held, selection, approval = self.make_case()
+        with patch.object(ordinary_selected_route, "_encode_config", side_effect=KeyboardInterrupt), \
+                patch.object(ordinary_selected_route, "project_prepared_route") as projector:
+            with self.assertRaises(KeyboardInterrupt):
+                project_ordinary_selected_route(collected, held=held, selection=selection, approval=approval)
+        projector.assert_not_called()
 
 
 class PreparedRouteTests(_GrantFixture, unittest.TestCase):
