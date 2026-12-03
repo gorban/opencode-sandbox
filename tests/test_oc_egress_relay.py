@@ -1478,6 +1478,39 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 LoopbackUdsShim(root / "missing.sock", idle_timeout_s=0.0)
             shim_unstarted = LoopbackUdsShim(root / "missing.sock", max_conns=1, idle_timeout_s=0.05)
             shim_unstarted.stop()
+            # Regression: LoopbackUdsShim.start() bind failure or Thread.start() failure closes listener, clears handles, and keeps stop() safe
+            shim_bind_fail = LoopbackUdsShim(
+                root / "missing.sock", listen_host="192.0.2.1", max_conns=1, idle_timeout_s=0.05
+            )
+            shim_socks: list[socket.socket] = []
+            real_shim_sock = socket.socket
+
+            def _track_shim_sock(*args: object, **kwargs: object) -> socket.socket:
+                s = real_shim_sock(*args, **kwargs)  # type: ignore[arg-type]
+                shim_socks.append(s)
+                return s
+
+            with (
+                patch("oc_egress.shim.socket.socket", side_effect=_track_shim_sock),
+                self.assertRaises(OSError),
+            ):
+                shim_bind_fail.start()
+            self.assertEqual(shim_socks[-1].fileno(), -1)
+            self.assertIsNone(shim_bind_fail._srv)
+            self.assertIsNone(shim_bind_fail._thread)
+            shim_bind_fail.stop()
+
+            shim_tfail = LoopbackUdsShim(root / "missing.sock", max_conns=1, idle_timeout_s=0.05)
+            with (
+                patch("oc_egress.shim.socket.socket", side_effect=_track_shim_sock),
+                patch("oc_egress.shim.threading.Thread.start", side_effect=RuntimeError("no threads")),
+                self.assertRaises(RuntimeError),
+            ):
+                shim_tfail.start()
+            self.assertEqual(shim_socks[-1].fileno(), -1)
+            self.assertIsNone(shim_tfail._srv)
+            self.assertIsNone(shim_tfail._thread)
+            shim_tfail.stop()
             # Shim _accept_loop releases slot & closes socket if worker.start() raises RuntimeError
             s_sh1, s_sh2 = socket.socketpair()
             fake_shim_srv = MagicMock()

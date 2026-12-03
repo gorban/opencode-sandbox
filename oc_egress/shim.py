@@ -203,16 +203,25 @@ class LoopbackUdsShim:
             raise RuntimeError("shim is not started")
         return int(self._srv.getsockname()[1])
 
-    def start(self) -> int:
-        """Bind loopback listener and launch accept thread. Returns bound port."""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    def _configure_listener(self, srv: socket.socket) -> threading.Thread:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((self._listen_host, self._listen_port))
         srv.listen(64)
         srv.settimeout(0.2)
         self._srv = srv
-        self._thread = threading.Thread(target=self._accept_loop, name="oc-egress-shim", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._accept_loop, name="oc-egress-shim", daemon=True)
+        thread.start()
+        return thread
+
+    def start(self) -> int:
+        """Bind loopback listener and launch accept thread. Returns bound port."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._thread = self._configure_listener(srv)
+        except BaseException:
+            self._srv = None
+            srv.close()
+            raise
         return self.bound_port
 
     def _accept_loop(self) -> None:
