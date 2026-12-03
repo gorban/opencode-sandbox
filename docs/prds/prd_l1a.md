@@ -1069,17 +1069,20 @@ gives options with pros, cons and a rough time, including cons of the recommende
       and Slice 2 `podman unshare` TUN IPv4/IPv6 packet delivery.
 - [ ] **Remaining Part 1 spikes & workload qualification:** macOS `podman machine` (`PF_ROUTE` /
       `getifaddrs` host-view helper, remote `podman build --network=ns:`, and Slice 2 macOS host
-      TUN tunnel) and multi-uplink & ECMP IPv6 route-comparison cases for Decision 4b.
+      TUN tunnel), multi-uplink & ECMP IPv6 route-comparison cases for Decision 4b, and Slice 2B/2C
+      live host-side `-P` forwarding, PRD D `127.0.1.N` dynamic listener-watcher binding/unbinding,
+      and end-to-end host-to-pod `splice.sock` auth/splicing qualification.
       *(Linux Slice 2 empirical probes completed `2026-12-03` in
-      [slice2_probe.py](spikes/l1a/slice2_probe.py): proved SELinux Enforcing blocks `container_t`
+      [slice2_probe.py](spikes/l1a/slice2_probe.py) with explicit pass/fail assertion gates and
+      exception-safe inventory/custody verification: proved SELinux Enforcing blocks `container_t`
       direct `/dev/net/tun` open with `EACCES` and strips `tun_tap_device_t` over `SCM_RIGHTS`
       (`MSG_CTRUNC`), motivating a thin host-side `podman unshare nsenter` `tun0 <-> AF_UNIX
       SOCK_SEQPACKET` zero-parsing byte pump into a distinct-MCS (`router_mcs != pod_mcs`)
       confined Placement 4-D router; proved IPv4 TCP:443, UDP:443, DNS:53 + reply, unprivileged
       ICMPv4 & ICMPv6 echo (`ping_group_range=0 65534`), router-side `SOCK_DGRAM` ICMPv4/ICMPv6
-      under `pasta` + seccomp, IPv6 UDP:443, trusted `--cap-drop=ALL` in-pod loopback splicing for
-      `127.0.0.1`-only apps without `route_localnet=1`, nested `dind` Compose bridge networking
-      over `tun0` under a dedicated `dind` seccomp profile (+`NETLINK_NETFILTER=12`,
+      under `pasta` + seccomp, IPv6 UDP:443, pod-local `127.0.0.1`-only reachability from a
+      trusted `--cap-drop=ALL` in-pod splicer without `route_localnet=1`, nested `dind` Compose
+      bridge networking over `tun0` under a dedicated `dind` seccomp profile (+`NETLINK_NETFILTER=12`,
       `keyring=false`, read-only `/etc/resolv.conf`, directly confirming via raw 64-bit `syscall()`
       inside a `--privileged --security-opt seccomp=unconfined` nested container that the outer
       `dind` seccomp filter denies `AF_VSOCK` [`ENOSYS`], `AF_PACKET` [`ENOSYS`],

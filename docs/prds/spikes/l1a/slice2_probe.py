@@ -12,21 +12,25 @@ Tests on the real rootless Podman host (SELinux enforcing) using locally cached 
         agent -> tun0 -> SOCK_SEQPACKET -> confined router, and router injects a valid UDP DNS
         reply back delivered to the agent socket. Also tests router-side SOCK_DGRAM ICMPv4/ICMPv6
         socket creation under pasta + --sysctl net.ipv4.ping_group_range="0 65534" + seccomp.
-  S2-3: Inbound -P publishing for 127.0.0.1-only apps inside a --network=none + tun0 pod
-        via a trusted in-pod --cap-drop=ALL loopback splicer (no route_localnet=1 needed).
+  S2-3: Pod-local reachability for 127.0.0.1-only apps inside a --network=none + tun0 pod
+        via a trusted in-pod --cap-drop=ALL loopback splicer (no route_localnet=1 needed;
+        host-side -P and PRD D dynamic binding qualification remains open for Slice 2B/2C).
   S2-4: Nested Compose-style bridge network inside quay.io/podman/stable (-D sidecar) running in
         a --network=none + tun0 pod under a dedicated dind seccomp profile (+NETLINK_NETFILTER=12,
         keyring=false, read-only /etc/resolv.conf, isolated /work staging dir), verifying nested
         bridge egress packets arrive at the confined router AND directly asserting AF_VSOCK,
-        AF_PACKET, NETLINK_AUDIT, (1<<32)|9, io_uring_setup, and keyctl are denied inside the
-        nested container itself.
+        AF_PACKET, NETLINK_AUDIT, (1<<32)|9, io_uring_setup, and keyctl are denied by the outer
+        dind seccomp filter inside a --privileged --security-opt seccomp=unconfined nested
+        container.
   S2-5: Real application workload matrix (python3, node/npm, golang, oc-agent/git, headless
         Chromium) under oc_egress.seccomp.write_seccomp_profile() (mode 0600).
-  S2-6: Before/after Podman store inventory verification (zero leaked pods/containers/images).
+  S2-6: Before/after Podman store inventory verification (always executed in finally, even on
+        exceptions, preserving runtime_dir custody evidence on any cleanup or inventory error).
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -44,7 +48,6 @@ from oc_egress.launcher import (  # noqa: E402
     RELAY_NETWORK_ARG,
     SANDBOX_NETWORK_ARG,
     allocate_mcs_pair,
-    remove_containers_by_id,
 )
 from oc_egress.seccomp import (  # noqa: E402
     AF_NETLINK,
@@ -75,14 +78,40 @@ def podman_inventory() -> dict[str, list[str]]:
     }
 
 
-def _cleanup_pods(pod_ids: list[str]) -> None:
+def _run_cleanup_cmd(
+    argv: list[str],
+    target: str,
+    cleanup_errors: list[dict[str, object]],
+) -> None:
+    try:
+        proc = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=15.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        cleanup_errors.append({"target": target, "cmd": argv, "error": repr(exc)})
+        return
+    if proc.returncode != 0:
+        cleanup_errors.append(
+            {
+                "target": target,
+                "cmd": argv,
+                "rc": proc.returncode,
+                "stderr": proc.stderr.strip()[-300:],
+            }
+        )
+
+
+def _cleanup_containers(cids: list[str], cleanup_errors: list[dict[str, object]]) -> None:
+    for cid in reversed(cids):
+        _run_cleanup_cmd([PODMAN_BIN, "rm", "-f", "--ignore", cid], f"container:{cid}", cleanup_errors)
+
+
+def _cleanup_pods(pod_ids: list[str], cleanup_errors: list[dict[str, object]]) -> None:
     for pid in reversed(pod_ids):
-        subprocess.run([PODMAN_BIN, "pod", "rm", "-f", "--ignore", pid], check=False, capture_output=True, timeout=15.0)
+        _run_cleanup_cmd([PODMAN_BIN, "pod", "rm", "-f", "--ignore", pid], f"pod:{pid}", cleanup_errors)
 
 
-def _cleanup_names(names: list[str]) -> None:
+def _cleanup_names(names: list[str], cleanup_errors: list[dict[str, object]]) -> None:
     for name in reversed(names):
-        subprocess.run([PODMAN_BIN, "rm", "-f", "--ignore", name], check=False, capture_output=True, timeout=15.0)
+        _run_cleanup_cmd([PODMAN_BIN, "rm", "-f", "--ignore", name], f"container-name:{name}", cleanup_errors)
 
 
 def _pod_infra_pid(pod_id: str) -> int:
@@ -207,24 +236,40 @@ finally:
     )
 
 
-def _stop_bridge_proc(proc: subprocess.Popen[str] | None) -> None:
+def _stop_bridge_proc(
+    proc: subprocess.Popen[str] | None,
+    cleanup_errors: list[dict[str, object]],
+) -> None:
     if proc is None:
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
+    except ProcessLookupError:
         pass
+    except OSError as exc:
+        cleanup_errors.append({"target": f"bridge_pg:{proc.pid}", "op": "SIGTERM", "error": repr(exc)})
     try:
         proc.wait(timeout=3.0)
+        return
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        cleanup_errors.append({"target": f"bridge_pg:{proc.pid}", "op": "SIGKILL", "error": repr(exc)})
+    try:
         proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired as exc:
+        cleanup_errors.append({"target": f"bridge_pg:{proc.pid}", "op": "wait_after_sigkill", "error": repr(exc)})
 
 
-def probe_s2_1_selinux_tun_custody(seccomp_path: Path, runtime_dir: Path) -> dict[str, object]:
+def probe_s2_1_selinux_tun_custody(
+    seccomp_path: Path,
+    runtime_dir: Path,
+    cleanup_errors: list[dict[str, object]],
+) -> dict[str, object]:
     """Empirically verify SELinux blocks direct container_t /dev/net/tun open AND SCM_RIGHTS tun FD passing."""
     mcs = allocate_mcs_pair(430, 840)
     scm_dir = runtime_dir / "scm-test"
@@ -348,11 +393,15 @@ os.close(tun_fd)
         scm_res = json.loads(res_file.read_text()) if res_file.exists() else {"missing": True}
         return {"direct_open_in_container_t": direct_res, "scm_rights_tun_fd_to_container_t": scm_res}
     finally:
-        remove_containers_by_id(created_cids)
-        _cleanup_pods(created_pods)
+        _cleanup_containers(created_cids, cleanup_errors)
+        _cleanup_pods(created_pods, cleanup_errors)
 
 
-def probe_s2_2_and_s2_3_seqpacket_bridge(seccomp_path: Path, runtime_dir: Path) -> dict[str, object]:
+def probe_s2_2_and_s2_3_seqpacket_bridge(
+    seccomp_path: Path,
+    runtime_dir: Path,
+    cleanup_errors: list[dict[str, object]],
+) -> dict[str, object]:
     """Run S2-1c/S2-2 (distinct router_mcs != pod_mcs, SOCK_SEQPACKET bridge, router ICMP, TCP/UDP/ICMP/DNS) and S2-3."""
     created_cids: list[str] = []
     created_pods: list[str] = []
@@ -722,7 +771,7 @@ print(json.dumps({"splicer_127_reply": got}))
         agent_res = json.loads(agent_stdout.strip())
         agent_proc = None
 
-        _stop_bridge_proc(bridge_proc)
+        _stop_bridge_proc(bridge_proc, cleanup_errors)
         bridge_proc = None
         subprocess.run([PODMAN_BIN, "wait", router_cid], check=False, timeout=15.0, capture_output=True)
         router_res = json.loads(result_file.read_text()) if result_file.exists() else {"missing": True}
@@ -736,14 +785,21 @@ print(json.dumps({"splicer_127_reply": got}))
         }
     finally:
         if agent_proc is not None:
-            agent_proc.kill()
-            agent_proc.wait(timeout=5.0)
-        _stop_bridge_proc(bridge_proc)
-        remove_containers_by_id(created_cids)
-        _cleanup_pods(created_pods)
+            try:
+                agent_proc.kill()
+                agent_proc.wait(timeout=5.0)
+            except (OSError, subprocess.SubprocessError) as exc:
+                cleanup_errors.append({"target": f"agent_proc:{agent_proc.pid}", "op": "kill", "error": repr(exc)})
+        _stop_bridge_proc(bridge_proc, cleanup_errors)
+        _cleanup_containers(created_cids, cleanup_errors)
+        _cleanup_pods(created_pods, cleanup_errors)
 
 
-def probe_s2_4_dind_bridge_over_tun(seccomp_path: Path, runtime_dir: Path) -> dict[str, object]:
+def probe_s2_4_dind_bridge_over_tun(
+    seccomp_path: Path,
+    runtime_dir: Path,
+    cleanup_errors: list[dict[str, object]],
+) -> dict[str, object]:
     """Verify nested Compose-style bridge network + nested seccomp denials inside quay.io/podman/stable over tun0."""
     created_cids: list[str] = []
     created_pods: list[str] = []
@@ -977,7 +1033,7 @@ print(json.dumps(out))
             text=True,
             timeout=45.0,
         )
-        _stop_bridge_proc(bridge_proc)
+        _stop_bridge_proc(bridge_proc, cleanup_errors)
         bridge_proc = None
         subprocess.run([PODMAN_BIN, "wait", router_cid], check=False, timeout=10.0, capture_output=True)
         router_res = json.loads(result_file.read_text()) if result_file.exists() else {"missing": True}
@@ -991,12 +1047,15 @@ print(json.dumps(out))
             "router_saw_nested_bridge_traffic": router_res,
         }
     finally:
-        _stop_bridge_proc(bridge_proc)
-        remove_containers_by_id(created_cids)
-        _cleanup_pods(created_pods)
+        _stop_bridge_proc(bridge_proc, cleanup_errors)
+        _cleanup_containers(created_cids, cleanup_errors)
+        _cleanup_pods(created_pods, cleanup_errors)
 
 
-def probe_s2_5_workload_seccomp_matrix(seccomp_path: Path) -> dict[str, object]:
+def probe_s2_5_workload_seccomp_matrix(
+    seccomp_path: Path,
+    cleanup_errors: list[dict[str, object]],
+) -> dict[str, object]:
     """Run real cached workloads under the generated 0600 socket-family seccomp profile."""
     results: dict[str, object] = {}
     tracked_names: list[str] = []
@@ -1065,29 +1124,140 @@ def probe_s2_5_workload_seccomp_matrix(seccomp_path: Path) -> dict[str, object]:
             }
         return results
     finally:
-        _cleanup_names(tracked_names)
+        _cleanup_names(tracked_names, cleanup_errors)
+
+
+def _as_dict(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
+    """Enforce every required security and functional observation as an explicit pass/fail check."""
+    s2_1 = _as_dict(out.get("s2_1_selinux_tun_custody"))
+    direct = _as_dict(s2_1.get("direct_open_in_container_t"))
+    scm = _as_dict(s2_1.get("scm_rights_tun_fd_to_container_t"))
+
+    s2_23 = _as_dict(out.get("s2_2_and_s2_3_seqpacket_bridge"))
+    bridge = _as_dict(s2_23.get("s2_1_bridge_setup"))
+    cross = _as_dict(s2_23.get("s2_1_pod_mcs_blocked_from_router_tun_sock"))
+    agent = _as_dict(s2_23.get("s2_2_agent"))
+    router = _as_dict(s2_23.get("s2_2_router_packets"))
+    router_icmp = _as_dict(router.get("router_icmp_sockets"))
+    splicer = _as_dict(s2_23.get("s2_3_loopback_splicer"))
+
+    s2_4 = _as_dict(out.get("s2_4_dind_bridge"))
+    denials = _as_dict(s2_4.get("nested_container_seccomp_denials"))
+    nested_traffic = _as_dict(s2_4.get("router_saw_nested_bridge_traffic"))
+
+    s2_5 = _as_dict(out.get("s2_5_seccomp_workloads"))
+    expected_workloads = ("python3", "node_npm", "golang", "oc_agent_git", "chromium_headless")
+
+    def _sock_denied(name: str, expected_errno: int) -> bool:
+        item = _as_dict(denials.get(name))
+        return item.get("fd") == -1 and item.get("errno") == expected_errno
+
+    def _sys_denied(name: str, expected_errno: int) -> bool:
+        item = _as_dict(denials.get(name))
+        return item.get("rc") == -1 and item.get("errno") == expected_errno
+
+    route_rc = agent.get("route_mod_rc")
+    std_dind_rc = s2_4.get("standard_seccomp_dind_rc")
+    return {
+        "s2_1a_direct_tun_open_eacces": direct.get("opened") is False and direct.get("errno") == errno.EACCES,
+        "s2_1b_scm_rights_tun_stripped": scm.get("fds_received") == 0 and scm.get("msg_ctrunc") is True,
+        "s2_1c_bridge_tun_and_ping_group": bridge.get("tun_created") is True and bridge.get("ping_group_ok") is True,
+        "s2_1c_pod_mcs_blocked_from_router_tun_sock": (
+            cross.get("connected") is False and cross.get("errno") == errno.EACCES
+        ),
+        "s2_2_agent_ifaces_lo_tun0": agent.get("ifaces") == ["lo", "tun0"],
+        "s2_2_agent_no_tun_device": agent.get("tun_open_errno") == errno.ENOENT,
+        "s2_2_agent_route_mod_denied": isinstance(route_rc, int) and not isinstance(route_rc, bool) and route_rc != 0,
+        "s2_2_agent_dns_reply_ok": agent.get("dns_reply") == "DNS-REPLY-OK",
+        "s2_2_agent_icmp4_and_icmp6_sent": agent.get("icmp4_sent") is True and agent.get("icmp6_sent") is True,
+        "s2_2_router_icmp4_and_icmp6_dgram_ok": (
+            _as_dict(router_icmp.get("v4_dgram_icmp")).get("ok") is True
+            and _as_dict(router_icmp.get("v6_dgram_icmpv6")).get("ok") is True
+        ),
+        "s2_2_router_all_packets_and_dns_injected": all(
+            router.get(key) is True
+            for key in (
+                "v4_tcp_443",
+                "v4_udp_443",
+                "v4_dns_53",
+                "v4_icmp_echo",
+                "v6_udp_443",
+                "v6_icmp_echo",
+                "dns_reply_injected",
+            )
+        ),
+        "s2_3_pod_local_127_splicer_ok": (
+            agent.get("loopback_127_served") is True
+            and splicer.get("splicer_127_reply") == "LOOPBACK-127-ONLY-OK"
+        ),
+        "s2_4_standard_seccomp_blocks_dind_nft": (
+            isinstance(std_dind_rc, int) and not isinstance(std_dind_rc, bool) and std_dind_rc != 0
+        ),
+        "s2_4_dind_netfilter_seccomp_ok": s2_4.get("dind_seccomp_netfilter_rc") == 0,
+        "s2_4_nested_bridge_traffic_at_router": (
+            nested_traffic.get("nested_udp_seen") is True and nested_traffic.get("nested_payload_ok") is True
+        ),
+        "s2_4_nested_unconfined_af_vsock_enosys": _sock_denied("af_vsock", errno.ENOSYS),
+        "s2_4_nested_unconfined_af_packet_enosys": _sock_denied("af_packet", errno.ENOSYS),
+        "s2_4_nested_unconfined_netlink_audit_enosys": _sock_denied("netlink_audit", errno.ENOSYS),
+        "s2_4_nested_unconfined_netlink_audit_high32_enosys": _sock_denied("netlink_audit_high32", errno.ENOSYS),
+        "s2_4_nested_unconfined_io_uring_eperm": _sys_denied("io_uring_setup", errno.EPERM),
+        "s2_4_nested_unconfined_keyctl_eperm": _sys_denied("keyctl", errno.EPERM),
+        "s2_5_workloads_all_rc0": all(_as_dict(s2_5.get(w)).get("rc") == 0 for w in expected_workloads),
+        "s2_6_no_probe_exception": "probe_exception" in out and out["probe_exception"] is None,
+        "s2_6_cleanup_errors_empty": out.get("cleanup_errors") == [],
+        "s2_6_inventory_clean": out.get("s2_6_inventory_clean") is True,
+    }
 
 
 def main() -> int:
     before = podman_inventory()
     runtime_base = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
     runtime_dir = Path(tempfile.mkdtemp(prefix="oc-s2-spike-", dir=runtime_base))
+    cleanup_errors: list[dict[str, object]] = []
+    out: dict[str, object] = {}
+    probe_exception: str | None = None
     try:
         seccomp_path = write_seccomp_profile(runtime_dir / "seccomp.json")
-        out = {
-            "s2_1_selinux_tun_custody": probe_s2_1_selinux_tun_custody(seccomp_path, runtime_dir),
-            "s2_2_and_s2_3_seqpacket_bridge": probe_s2_2_and_s2_3_seqpacket_bridge(seccomp_path, runtime_dir),
-            "s2_4_dind_bridge": probe_s2_4_dind_bridge_over_tun(seccomp_path, runtime_dir),
-            "s2_5_seccomp_workloads": probe_s2_5_workload_seccomp_matrix(seccomp_path),
-        }
+        out["s2_1_selinux_tun_custody"] = probe_s2_1_selinux_tun_custody(seccomp_path, runtime_dir, cleanup_errors)
+        out["s2_2_and_s2_3_seqpacket_bridge"] = probe_s2_2_and_s2_3_seqpacket_bridge(
+            seccomp_path, runtime_dir, cleanup_errors
+        )
+        out["s2_4_dind_bridge"] = probe_s2_4_dind_bridge_over_tun(seccomp_path, runtime_dir, cleanup_errors)
+        out["s2_5_seccomp_workloads"] = probe_s2_5_workload_seccomp_matrix(seccomp_path, cleanup_errors)
+    except Exception as exc:  # noqa: BLE001 - capture exception so final inventory and custody checks always run
+        probe_exception = f"{type(exc).__name__}: {exc}"
     finally:
-        shutil.rmtree(runtime_dir, ignore_errors=True)
-    after = podman_inventory()
-    out["s2_6_inventory_clean"] = before == after
-    if before != after:
-        out["s2_6_diff"] = {"before": before, "after": after}
+        out["probe_exception"] = probe_exception
+        try:
+            after = podman_inventory()
+        except (OSError, subprocess.SubprocessError) as exc:
+            cleanup_errors.append({"target": "podman_inventory_after", "error": repr(exc)})
+            out["s2_6_inventory_clean"] = False
+        else:
+            out["s2_6_inventory_clean"] = before == after
+            if before != after:
+                out["s2_6_diff"] = {"before": before, "after": after}
+        out["cleanup_errors"] = cleanup_errors
+        checks = _evaluate_checks(out)
+        if all(checks.values()):
+            try:
+                shutil.rmtree(runtime_dir)
+            except OSError as exc:
+                cleanup_errors.append({"target": os.fspath(runtime_dir), "op": "rmtree", "error": repr(exc)})
+                out["preserved_runtime_dir"] = os.fspath(runtime_dir)
+                checks = _evaluate_checks(out)
+        else:
+            out["preserved_runtime_dir"] = os.fspath(runtime_dir)
+    out["checks"] = checks
+    out["failed_checks"] = [name for name, passed in checks.items() if not passed]
+    out["all_passed"] = all(checks.values())
     print(json.dumps(out, indent=2))
-    return 0 if out["s2_6_inventory_clean"] else 1
+    return 0 if out["all_passed"] else 1
 
 
 if __name__ == "__main__":
