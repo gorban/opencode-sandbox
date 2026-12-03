@@ -640,10 +640,27 @@ try:
 except OSError as e:
     tun_open_err = e.errno
 
-route_mod_rc = subprocess.run(
+route_mod_errno = None
+nl = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)
+nl.settimeout(2.0)
+nl.bind((0, 0))
+try:
+    nl.send(struct.pack("=IHHIIBBBBBBBBI", 28, 24, 5, 1, 0, 2, 24, 0, 0, 254, 3, 0, 1, 0))
+    resp = nl.recv(4096)
+    _, rtype, _, _, _ = struct.unpack_from("=IHHII", resp, 0)
+    if rtype == 2:
+        (nl_err,) = struct.unpack_from("=i", resp, 16)
+        route_mod_errno = -nl_err if nl_err < 0 else 0
+finally:
+    nl.close()
+
+route_mod = subprocess.run(
     ["/sbin/ip", "route", "add", "192.0.2.0/24", "via", "100.64.0.1"],
     capture_output=True,
-).returncode
+    text=True,
+)
+route_mod_rc = route_mod.returncode
+route_mod_stderr = route_mod.stderr.strip()
 
 s_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s_tcp.setblocking(False)
@@ -694,7 +711,9 @@ s_tcp.close()
 print(json.dumps({
     "ifaces": sorted(os.listdir("/sys/class/net")),
     "tun_open_errno": tun_open_err,
+    "route_mod_errno": route_mod_errno,
     "route_mod_rc": route_mod_rc,
+    "route_mod_stderr": route_mod_stderr,
     "dns_reply": dns_reply,
     "icmp4_sent": icmp4_sent,
     "icmp4_err": icmp4_err,
@@ -915,7 +934,22 @@ with open("/run/handoff/router.result.json", "w") as f:
         dind_conf = dind_work_dir / "dind-containers.conf"
         dind_conf.write_text("[containers]\nkeyring = false\n", encoding="ascii")
 
-        # 1. Standard sandbox seccomp (NETLINK_ROUTE=0 only) -> netavark/nft fails ENOSYS
+        nf_probe_py = """import ctypes, json, os
+l = ctypes.CDLL(None, use_errno=True)
+sys_socket = 41 if os.uname().machine in ("x86_64", "amd64") else 198
+l.syscall.restype = ctypes.c_long
+l.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long]
+ctypes.set_errno(0)
+fd = int(l.syscall(sys_socket, 16, 3, 12))
+e = ctypes.get_errno()
+if fd >= 0:
+    os.close(fd)
+print(json.dumps({"fd": fd, "errno": e}))
+"""
+        nf_probe_script = dind_work_dir / "netfilter_probe.py"
+        nf_probe_script.write_text(nf_probe_py, encoding="ascii")
+
+        # 1. Standard sandbox seccomp (NETLINK_ROUTE=0 only) -> direct NETLINK_NETFILTER ENOSYS + netavark/nft ENOSYS
         dind_std_proc = subprocess.run(
             [
                 PODMAN_BIN,
@@ -936,7 +970,11 @@ with open("/run/handoff/router.result.json", "w") as f:
                 "/bin/sh",
                 DIND_IMAGE,
                 "-c",
-                f"podman load -q -i /work/py_alpine.tar >/dev/null && podman network create cb >/dev/null && podman run --rm --network cb {PY_ALPINE_IMAGE} true",
+                (
+                    "podman load -q -i /work/py_alpine.tar >/dev/null && "
+                    f"podman run --rm --privileged --security-opt seccomp=unconfined --network=none -v /work/netfilter_probe.py:/nf.py:ro {PY_ALPINE_IMAGE} python3 /nf.py && "
+                    f"podman network create cb >/dev/null && podman run --rm --network cb {PY_ALPINE_IMAGE} true"
+                ),
             ],
             capture_output=True,
             text=True,
@@ -1037,10 +1075,13 @@ print(json.dumps(out))
         bridge_proc = None
         subprocess.run([PODMAN_BIN, "wait", router_cid], check=False, timeout=10.0, capture_output=True)
         router_res = json.loads(result_file.read_text()) if result_file.exists() else {"missing": True}
+        std_nf_raw = dind_std_proc.stdout.strip().splitlines()[-1] if dind_std_proc.stdout.strip() else ""
+        std_nf_sock = json.loads(std_nf_raw) if std_nf_raw.startswith("{") else {"raw": std_nf_raw}
         nested_denials = json.loads(dind_proc.stdout.strip()) if dind_proc.returncode == 0 and dind_proc.stdout.strip().startswith("{") else {"raw": dind_proc.stdout.strip()}
         return {
             "standard_seccomp_dind_rc": dind_std_proc.returncode,
             "standard_seccomp_dind_err": dind_std_proc.stderr.strip()[-200:],
+            "standard_seccomp_netfilter_socket": std_nf_sock,
             "dind_seccomp_netfilter_rc": dind_proc.returncode,
             "nested_container_seccomp_denials": nested_denials,
             "dind_seccomp_netfilter_stderr_tail": dind_proc.stderr.strip()[-400:],
@@ -1162,6 +1203,7 @@ def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
 
     route_rc = agent.get("route_mod_rc")
     std_dind_rc = s2_4.get("standard_seccomp_dind_rc")
+    std_nf_sock = _as_dict(s2_4.get("standard_seccomp_netfilter_socket"))
     return {
         "s2_1a_direct_tun_open_eacces": direct.get("opened") is False and direct.get("errno") == errno.EACCES,
         "s2_1b_scm_rights_tun_stripped": scm.get("fds_received") == 0 and scm.get("msg_ctrunc") is True,
@@ -1171,7 +1213,11 @@ def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
         ),
         "s2_2_agent_ifaces_lo_tun0": agent.get("ifaces") == ["lo", "tun0"],
         "s2_2_agent_no_tun_device": agent.get("tun_open_errno") == errno.ENOENT,
-        "s2_2_agent_route_mod_denied": isinstance(route_rc, int) and not isinstance(route_rc, bool) and route_rc != 0,
+        "s2_2_agent_route_mod_eperm": (
+            agent.get("route_mod_errno") == errno.EPERM
+            and route_rc == 2
+            and "Operation not permitted" in str(agent.get("route_mod_stderr", ""))
+        ),
         "s2_2_agent_dns_reply_ok": agent.get("dns_reply") == "DNS-REPLY-OK",
         "s2_2_agent_icmp4_and_icmp6_sent": agent.get("icmp4_sent") is True and agent.get("icmp6_sent") is True,
         "s2_2_router_icmp4_and_icmp6_dgram_ok": (
@@ -1194,8 +1240,14 @@ def _evaluate_checks(out: dict[str, object]) -> dict[str, bool]:
             agent.get("loopback_127_served") is True
             and splicer.get("splicer_127_reply") == "LOOPBACK-127-ONLY-OK"
         ),
-        "s2_4_standard_seccomp_blocks_dind_nft": (
-            isinstance(std_dind_rc, int) and not isinstance(std_dind_rc, bool) and std_dind_rc != 0
+        "s2_4_standard_seccomp_blocks_dind_nft_enosys": (
+            isinstance(std_dind_rc, int)
+            and not isinstance(std_dind_rc, bool)
+            and std_dind_rc != 0
+            and "Unable to initialize Netlink socket: Function not implemented"
+            in str(s2_4.get("standard_seccomp_dind_err", ""))
+            and std_nf_sock.get("fd") == -1
+            and std_nf_sock.get("errno") == errno.ENOSYS
         ),
         "s2_4_dind_netfilter_seccomp_ok": s2_4.get("dind_seccomp_netfilter_rc") == 0,
         "s2_4_nested_bridge_traffic_at_router": (
