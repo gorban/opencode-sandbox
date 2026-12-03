@@ -199,6 +199,12 @@ reservation explicitly in this index.
   `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`. It drafts in its
   own branch from the start and merges into `apps/dashboard/` only after the base is seeded
   (step 2). The client is built on its work in step 5.
+- [*] Pinned host tools, per-instance DNS, and local HTTPS
+  ([F](prd_f.md), [D](prd_d.md), [E](prd_e.md)) — **Pinned host tools, DNS & local HTTPS**
+  (sequential: PRD F -> PRD D -> PRD E). Owns `tools/mise.toml`, `tools/mise.lock`,
+  `lockcmp.py`, and the PRD D/E DNS and TLS implementation; excludes `tools/ci/` and
+  `tools/dashboard/`, and coordinates with in-flight `oc-sandbox` launcher work and
+  [prd_l1a](prd_l1a.md) on egress relay / brokered data-source naming and CA scope.
 
 Coordinate SSH fixtures and remote acceptance with **Warm worker seeding**
 (`codex/warm-worker-seeding`). That workstream owns [I5](prd_i5.md) warm-start

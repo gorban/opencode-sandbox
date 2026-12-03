@@ -289,10 +289,10 @@ Recommended setup:
       `~/.var/app/org.mozilla.firefox/{config/mozilla,.mozilla}/firefox/*`, and the non-Flatpak
       `~/.mozilla/firefox/*`, `~/.config/mozilla/firefox/*`. Not a blind `~/.var/app/*` glob (Zoom has
       an nssdb). Test with real Flatpak Firefox and Chrome that the CA is honoured.
-- [ ] **Coordinator**: correct [prd_e1](prd_e1.md): "the user NSS database (`~/.pki/nssdb`, used by
-      Chrome)" is wrong on this host (Flatpak Chrome uses `~/.var/app/com.google.Chrome/data/pki/nssdb`,
-      Flatpak Firefox its profile under `~/.var/app/org.mozilla.firefox/config/mozilla/firefox/`);
-      point it at the target list above. This spike may not edit prd_e1.
+- [x] **Coordinator** (`prd-f-reserve`): correct [prd_e1](prd_e1.md): "the user NSS database
+      (`~/.pki/nssdb`, used by Chrome)" is wrong on this host (Flatpak Chrome uses
+      `~/.var/app/com.google.Chrome/data/pki/nssdb`, Flatpak Firefox its profile under
+      `~/.var/app/org.mozilla.firefox/config/mozilla/firefox/`); point it at the target list above.
 - [ ] Trust uninstall removes only certificates this installation added and whose SHA-256 fingerprint
       still matches (record kept in host state); install refuses a nickname collision (section 5b).
 - [ ] CA name constraints always include IP subtrees: variant L (loopback) or E (no IPs), decided in
@@ -313,8 +313,9 @@ Recommended setup:
         one less unsigned download). This **overrides prd_e1's decision** "mkcert installs trust and
         issues leaves", which also needs the trust-by-certutil change above.
       - Recommendation: OpenSSL + certutil.
-- [ ] Update [prd_e2](prd_e2.md) (coordinator): `localhost` cannot be in a leaf under this CA; leaves
-      carry IP SANs only under variant L (otherwise DNS names only); validate names before issuing.
+- [x] Update [prd_e2](prd_e2.md) (coordinator, `prd-f-reserve`): `localhost` cannot be in a leaf
+      under this CA; leaves carry IP SANs only under variant L (otherwise DNS names only); validate
+      names before issuing.
 - [ ] In-image tools (agent and Chromium images) stay in the Containerfiles, pinned by version.
 
 Estimated time: 0.5–1 day.

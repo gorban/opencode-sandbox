@@ -382,10 +382,19 @@ by all clients but not needed. The host script should issue leaves directly with
       which needs an admin prompt), Firefox profiles, and the applicable Chrome user trust locations.
       [Chromium's Linux documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/cert_management.md)
       says M146 and later use `~/.local/share/pki/nssdb` by default, but use the legacy `~/.pki/nssdb`
-      when it already exists. The tested Chrome GUI imports used the private profile's
-      `ServerCertificate` database. Verify the applicable paths and behavior before choosing
-      `CAROOT=… mkcert -install` or equivalent direct steps; the private-profile subset did not verify
-      system-store or installer behavior.
+      when it already exists; on this host, Flatpak Chrome uses
+      `~/.var/app/com.google.Chrome/data/pki/nssdb` and Flatpak Firefox uses its profile under
+      `~/.var/app/org.mozilla.firefox/{config/mozilla,.mozilla}/firefox/*`. Follow the measured
+      existing-DB target list in [prd_f](prd_f.md#where-the-browsers-keep-their-nss-dbs-on-this-host)
+      (non-Flatpak `~/.pki/nssdb`, `~/.local/share/pki/nssdb`, `~/.mozilla/firefox/*`,
+      `~/.config/mozilla/firefox/*`, Flatpak Firefox, and the explicit allowlist of Chromium-family
+      Flatpak app IDs — never a blind `~/.var/app/*` glob and never `/etc/pki/nssdb`, which
+      `libnsssysinit.so` redirects to the user's DB). Use pinned `certutil` directly with
+      SHA-256 fingerprint ownership tracking and no `sudo` instead of `mkcert -install` (which misses
+      Flatpak DBs, hits `/etc/pki/nssdb`, and escalates to `sudo` on read-only DBs). The tested
+      Chrome GUI imports used the private profile's `ServerCertificate` database; the private-profile
+      subset did not verify system-store or installer behavior, so verify real Flatpak Firefox and
+      Chrome acceptance during implementation.
 - [ ] Pod trust: mount the CA **certificate** (never the key) read-only into the agent (system bundle
       and `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`) and into the pod's Chromium NSS
       database.
@@ -407,7 +416,7 @@ by all clients but not needed. The host script should issue leaves directly with
   | D (fallback) | C + `localhost` and every `*.localhost` | prd_e2 unchanged; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
 
   The choice is fixed when the CA is created.
-- [ ] **Correction for prd_e2** (cannot be edited from this branch): with E, issue the leaf with SAN
+- [x] **Correction for prd_e2** (applied in `prd-f-reserve`): with E, issue the leaf with SAN
       `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan as written is accepted only
       by variant D; under A, B, C, E and F every client rejects the whole certificate). Leaf rules:
       `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`, 30 days, EC P-256, never `CN=<IP>`
