@@ -1,0 +1,822 @@
+"""Confined L7 registries-only HTTP/1.1 CONNECT and HTTPS-only upgrade relay."""
+
+from __future__ import annotations
+
+from contextlib import suppress
+from dataclasses import dataclass
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import ssl
+import sys
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from .config import (
+    EgressPolicy,
+    HostSnapshot,
+    IPAddress,
+    RelayLimits,
+    normalize_hostname,
+)
+from .policy import RouteChecker, classify_ip, filter_dns_answers
+from .tls_inspect import (
+    connect_pinned_ip,
+    read_and_validate_client_hello,
+    verify_upstream_tls,
+)
+
+UNIFORM_REFUSAL_RESPONSE = (
+    b"HTTP/1.1 403 Forbidden\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n"
+    b"Content-Length: 14\r\n"
+    b"Connection: close\r\n\r\n"
+    b"egress denied\n"
+)
+CONNECT_ESTABLISHED_RESPONSE = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HDR_TRANSFER_ENCODING = "transfer-encoding"
+_HDR_CONTENT_LENGTH = "content-length"
+_ENC_ASCII = "ascii"
+_ERR_HEAD_TIMEOUT = "http_head_timeout"
+_ERR_UPSTREAM_UNREACHABLE = "upstream_tls_unreachable"
+_STRIPPED_UPGRADE_HEADERS: frozenset[str] = frozenset({
+    "authorization",
+    "connection",
+    "cookie",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    _HDR_TRANSFER_ENCODING,
+    "upgrade",
+    "x-access-token",
+    "x-api-key",
+    "x-auth-token",
+})
+_ERR_MALFORMED_HTTP = "http_malformed_request"
+
+
+@dataclass(frozen=True)
+class ParsedHttpRequest:
+    """Strictly parsed HTTP/1.1 request head."""
+
+    method: str = ""
+    target: str = ""
+    host_header: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
+    error: str | None = None
+
+
+def _has_ctl_chars(text: bytes, allow_htab: bool = False) -> bool:
+    for b in text:
+        if b == 0x7F or (b < 0x20 and not (allow_htab and b == 0x09)):
+            return True
+    return False
+
+
+def _read_http_head_bytes(
+    sock: socket.socket,
+    max_total: int,
+    timeout_s: float,
+) -> tuple[bytes, bytes]:
+    deadline = time.monotonic() + timeout_s
+    buf = bytearray()
+    while True:
+        marker = buf.find(b"\r\n\r\n")
+        if marker != -1:
+            return bytes(buf[:marker]), bytes(buf[marker + 4 :])
+        if len(buf) >= max_total:
+            raise ValueError("http_head_too_large")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(_ERR_HEAD_TIMEOUT)
+        ready, _, _ = select.select([sock], [], [], left)
+        if not ready:
+            raise TimeoutError(_ERR_HEAD_TIMEOUT)
+        chunk = sock.recv(min(4096, max_total - len(buf)))
+        if not chunk:
+            raise ValueError("http_eof_in_head")
+        buf.extend(chunk)
+
+
+def _parse_single_header_line(raw_line: bytes) -> tuple[tuple[str, str] | None, str | None]:
+    if not raw_line or raw_line[0] in (0x20, 0x09):
+        return None, "http_obs_fold_rejected"
+    if b"\r" in raw_line or b"\n" in raw_line or _has_ctl_chars(raw_line, allow_htab=True):
+        return None, _ERR_MALFORMED_HTTP
+    colon = raw_line.find(b":")
+    if colon <= 0:
+        return None, _ERR_MALFORMED_HTTP
+    try:
+        name = raw_line[:colon].decode(_ENC_ASCII)
+        value = raw_line[colon + 1 :].decode("latin-1").strip(" \t")
+    except UnicodeDecodeError:
+        return None, _ERR_MALFORMED_HTTP
+    if not _HEADER_NAME_RE.match(name):
+        return None, _ERR_MALFORMED_HTTP
+    return (name, value), None
+
+
+@dataclass
+class _HeaderParseState:
+    host: str = ""
+    has_cl: bool = False
+    has_te: bool = False
+
+
+def _record_header_semantics(
+    name: str,
+    value: str,
+    state: _HeaderParseState,
+) -> str | None:
+    lower = name.lower()
+    if lower == "upgrade":
+        return "http_upgrade_rejected"
+    if lower == "host":
+        if state.host:
+            return "http_duplicate_host"
+        state.host = value
+    elif lower == _HDR_CONTENT_LENGTH:
+        if state.has_cl:
+            return "http_duplicate_content_length"
+        state.has_cl = True
+    elif lower == _HDR_TRANSFER_ENCODING:
+        state.has_te = True
+    return None
+
+
+def _parse_header_lines(
+    raw_lines: list[bytes],
+    max_header_count: int,
+) -> tuple[list[tuple[str, str]], str, str | None]:
+    if len(raw_lines) > max_header_count:
+        return [], "", "http_too_many_headers"
+    headers: list[tuple[str, str]] = []
+    state = _HeaderParseState()
+    for raw_line in raw_lines:
+        parsed, err = _parse_single_header_line(raw_line)
+        if err is not None or parsed is None:
+            return [], "", err or _ERR_MALFORMED_HTTP
+        name, value = parsed
+        sem_err = _record_header_semantics(name, value, state)
+        if sem_err is not None:
+            return [], "", sem_err
+        headers.append((name, value))
+    if state.has_cl and state.has_te:
+        return [], "", "http_cl_te_rejected"
+    if not state.host:
+        return [], "", "http_missing_host"
+    return headers, state.host, None
+
+
+def parse_strict_http11_head(sock: socket.socket, limits: RelayLimits) -> ParsedHttpRequest:
+    """Read and strictly validate an HTTP/1.1 request head from client_sock."""
+    max_total = limits.max_request_line + limits.max_header_bytes + 4
+    try:
+        head_bytes, trailing = _read_http_head_bytes(sock, max_total, limits.head_timeout_s)
+    except TimeoutError:
+        return ParsedHttpRequest(error=_ERR_HEAD_TIMEOUT)
+    except (OSError, ValueError) as exc:
+        return ParsedHttpRequest(error=str(exc) or _ERR_MALFORMED_HTTP)
+    if trailing:
+        return ParsedHttpRequest(error="http_pipelined_bytes_rejected")
+    lines = head_bytes.split(b"\r\n")
+    req_line = lines[0]
+    if len(req_line) > limits.max_request_line or b"\r" in req_line or b"\n" in req_line:
+        return ParsedHttpRequest(error="http_request_line_invalid")
+    if _has_ctl_chars(req_line, allow_htab=False):
+        return ParsedHttpRequest(error=_ERR_MALFORMED_HTTP)
+    parts = req_line.split(b" ")
+    if len(parts) != 3:
+        return ParsedHttpRequest(error=_ERR_MALFORMED_HTTP)
+    try:
+        method = parts[0].decode(_ENC_ASCII)
+        target = parts[1].decode(_ENC_ASCII)
+        version = parts[2].decode(_ENC_ASCII)
+    except UnicodeDecodeError:
+        return ParsedHttpRequest(error=_ERR_MALFORMED_HTTP)
+    if version != "HTTP/1.1":
+        return ParsedHttpRequest(error="http_version_rejected")
+    if len(head_bytes) - len(req_line) > limits.max_header_bytes:
+        return ParsedHttpRequest(error="http_headers_too_large")
+    headers, host_header, hdr_err = _parse_header_lines(lines[1:], limits.max_header_count)
+    if hdr_err is not None:
+        return ParsedHttpRequest(error=hdr_err)
+    return ParsedHttpRequest(method=method, target=target, host_header=host_header, headers=tuple(headers))
+
+
+def _parse_port_str(port_text: str) -> int | None:
+    if not port_text or not port_text.isdigit():
+        return None
+    if len(port_text) > 1 and port_text.startswith("0"):
+        return None
+    port = int(port_text)
+    if not (1 <= port <= 65535):
+        return None
+    return port
+
+
+def parse_strict_authority(target: str, host_header: str) -> tuple[str | None, int | None]:
+    """Parse CONNECT authority-form host:port and verify exact Host header match."""
+    if not target or any(ch in target for ch in ("/", "?", "#", "@", "[", "]", " ", "\t")):
+        return None, None
+    if target.count(":") != 1:
+        return None, None
+    raw_host, raw_port = target.split(":", 1)
+    host = normalize_hostname(raw_host)
+    port = _parse_port_str(raw_port)
+    if host is None or port is None:
+        return None, None
+    hdr = host_header.lower()
+    allowed_hdrs = {f"{host}:{port}"}
+    if port in (80, 443):
+        allowed_hdrs.add(host)
+    if hdr not in allowed_hdrs:
+        return None, None
+    return host, port
+
+
+def _extract_http_upgrade_host(parsed: Any, host_header: str) -> str | None:
+    if parsed.scheme.lower() != "http" or parsed.username is not None or parsed.password is not None:
+        return None
+    if not parsed.netloc or "[" in parsed.netloc or "]" in parsed.netloc:
+        return None
+    host = normalize_hostname(parsed.hostname or "")
+    if host is None:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and port != 80:
+        return None
+    if host_header.lower() not in (host, f"{host}:80"):
+        return None
+    return host
+
+
+def parse_strict_http_get_target(target: str, host_header: str) -> tuple[str | None, str | None]:
+    """Parse absolute-form http://host[:80]/path[?query] for HTTPS-only upgrade."""
+    if not target.lower().startswith("http://") or "#" in target:
+        return None, None
+    parsed = urlsplit(target)
+    host = _extract_http_upgrade_host(parsed, host_header)
+    if host is None:
+        return None, None
+    path = parsed.path or "/"
+    if not path.startswith("/"):
+        return None, None
+    req_path = f"{path}?{parsed.query}" if parsed.query else path
+    return host, req_path
+
+
+def default_dns_resolver(host: str, port: int) -> list[IPAddress]:
+    """Resolve A/AAAA answers for host via OS getaddrinfo (SOCK_STREAM)."""
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    return [ipaddress.ip_address(info[4][0]) for info in infos]
+
+
+class ActiveStreamRegistry:
+    """Tracks active client/upstream sockets for <1s lease revocation and network-change teardown."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streams: dict[socket.socket, IPAddress | None] = {}
+
+    def register(self, sock: socket.socket, pinned_ip: IPAddress | None = None) -> None:
+        """Track a live socket with its optional pinned upstream IP."""
+        with self._lock:
+            self._streams[sock] = pinned_ip
+
+    def unregister_and_close(self, sock: socket.socket) -> None:
+        """Remove sock from registry and close it cleanly."""
+        with self._lock:
+            self._streams.pop(sock, None)
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with suppress(OSError):
+            sock.close()
+
+    def revoke_all(self) -> int:
+        """Shut down and close all tracked sockets immediately (<1s revocation)."""
+        with self._lock:
+            socks = list(self._streams.keys())
+            self._streams.clear()
+        for sock in socks:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
+        return len(socks)
+
+    def revoke_disallowed(self, is_ip_allowed: Callable[[IPAddress], bool]) -> int:
+        """Close any active upstream socket whose pinned_ip is no longer allowed."""
+        to_close: list[socket.socket] = []
+        with self._lock:
+            for sock, pinned_ip in list(self._streams.items()):
+                if pinned_ip is not None and not is_ip_allowed(pinned_ip):
+                    to_close.append(sock)
+                    self._streams.pop(sock, None)
+        for sock in to_close:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
+        return len(to_close)
+
+
+def _forward_one_chunk(src: socket.socket, dst: socket.socket, remaining: int) -> int:
+    data = src.recv(min(65536, remaining))
+    if not data:
+        return 0
+    dst.sendall(data)
+    return len(data)
+
+
+def _splice_ready_sockets(
+    ready: list[socket.socket],
+    client_sock: socket.socket,
+    up_sock: socket.socket,
+    remaining: int,
+) -> tuple[int, bool]:
+    moved_total = 0
+    for src in ready:
+        dst = up_sock if src is client_sock else client_sock
+        moved = _forward_one_chunk(src, dst, remaining - moved_total)
+        if moved == 0:
+            return moved_total, True
+        moved_total += moved
+        if moved_total >= remaining:
+            return moved_total, True
+    return moved_total, False
+
+
+def splice_bounded_bidirectional(
+    client_sock: socket.socket,
+    up_sock: socket.socket,
+    idle_timeout_s: float,
+    max_bytes: int,
+    stop_event: threading.Event,
+) -> int:
+    """Splice bytes bidirectionally until EOF, idle timeout, byte cap, or stop_event."""
+    total_bytes = 0
+    last_activity = time.monotonic()
+    sockets = [client_sock, up_sock]
+    while not stop_event.is_set() and total_bytes < max_bytes:
+        if time.monotonic() - last_activity > idle_timeout_s:
+            return total_bytes
+        ready, _, _ = select.select(sockets, [], [], 0.1)
+        if not ready:
+            continue
+        moved, done = _splice_ready_sockets(ready, client_sock, up_sock, max_bytes - total_bytes)
+        total_bytes += moved
+        if moved > 0:
+            last_activity = time.monotonic()
+        if done:
+            return total_bytes
+    return total_bytes
+
+
+def _default_audit_sink(record: dict[str, Any]) -> None:
+    sys.stderr.write(json.dumps(record, sort_keys=True) + "\n")
+    sys.stderr.flush()
+
+
+class RelayServer:
+    """Confined L7 registries-only proxy server bound to a Unix domain socket."""
+
+    def __init__(
+        self,
+        listen_sock_path: Path,
+        instance_id: str,
+        policy: EgressPolicy,
+        get_snapshot: Callable[[], HostSnapshot | None],
+        route_checker: RouteChecker,
+        revoked_event: threading.Event,
+        limits: RelayLimits | None = None,
+        resolver: Callable[[str, int], list[IPAddress]] = default_dns_resolver,
+        cafile: str | None = None,
+        audit_sink: Callable[[dict[str, Any]], None] = _default_audit_sink,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._listen_sock_path = listen_sock_path
+        self._instance_id = instance_id
+        self._policy = policy
+        self._get_snapshot = get_snapshot
+        self._route_checker = route_checker
+        self._revoked_event = revoked_event
+        self._limits = RelayLimits() if limits is None else limits
+        self._resolver = resolver
+        self._cafile = cafile
+        self._audit_sink = audit_sink
+        self._clock = clock
+        self._sleeper = sleeper
+        self._slots = threading.BoundedSemaphore(self._limits.max_concurrent_conns)
+        self._streams = ActiveStreamRegistry()
+        self._srv: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def streams(self) -> ActiveStreamRegistry:
+        """Expose ActiveStreamRegistry for revocation and live network-change hooks."""
+        return self._streams
+
+    def audit(self, host: str, port: int, verdict: str, reason: str) -> None:
+        """Emit a structured, payload-free audit record."""
+        self._audit_sink({
+            "instance": self._instance_id,
+            "policy": self._policy.mode,
+            "host": host,
+            "port": port,
+            "verdict": verdict,
+            "reason": reason,
+        })
+
+    def is_active(self) -> bool:
+        """Return True iff relay is not revoked and has a fresh HostSnapshot."""
+        if self._revoked_event.is_set():
+            return False
+        snap = self._get_snapshot()
+        return snap is not None and not snap.is_stale(self._clock(), self._policy.max_snapshot_age_s)
+
+    def on_snapshot_updated(self, snapshot: HostSnapshot) -> int:
+        """Re-check all active upstream tunnels against a newly received HostSnapshot."""
+        now = self._clock()
+        return self._streams.revoke_disallowed(
+            lambda ip: classify_ip(
+                ip,
+                snapshot,
+                self._route_checker,
+                self._policy,
+                hostname="",
+                port=443,
+                now=now,
+            ).allow
+        )
+
+    def start(self) -> None:
+        """Bind the sandbox-facing Unix socket (0660) and start serving connections."""
+        if self._listen_sock_path.exists() or self._listen_sock_path.is_symlink():
+            self._listen_sock_path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o117)
+        try:
+            srv.bind(os.fspath(self._listen_sock_path))
+            os.chmod(self._listen_sock_path, 0o660)
+            srv.listen(64)
+            srv.settimeout(0.2)
+        except BaseException:
+            srv.close()
+            raise
+        finally:
+            os.umask(old_umask)
+        self._srv = srv
+        self._thread = threading.Thread(target=self._accept_loop, name="oc-egress-relay", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop accepting, revoke all active streams, and join accept thread."""
+        self._revoked_event.set()
+        if self._srv is not None:
+            with suppress(OSError):
+                self._srv.close()
+            self._srv = None
+        self._streams.revoke_all()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def _accept_loop(self) -> None:
+        srv = self._srv
+        if srv is None:
+            return
+        while not self._revoked_event.is_set():
+            try:
+                client_sock, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(
+                target=self.handle_client_conn,
+                args=(client_sock,),
+                name="oc-egress-relay-conn",
+                daemon=True,
+            )
+            worker.start()
+
+    def _send_uniform_refusal(
+        self,
+        client_sock: socket.socket,
+        started_at: float,
+        reason: str,
+        host: str = "",
+        port: int = 0,
+    ) -> None:
+        self.audit(host=host, port=port, verdict="deny", reason=reason)
+        remaining = self._limits.refusal_floor_s - (self._clock() - started_at)
+        if remaining > 0:
+            self._sleeper(remaining)
+        with suppress(OSError):
+            client_sock.sendall(UNIFORM_REFUSAL_RESPONSE)
+
+    def handle_client_conn(self, client_sock: socket.socket) -> None:
+        """Handle one client connection with strict slot enforcement and uniform refusal."""
+        if not self._slots.acquire(blocking=False):
+            self.audit(host="", port=0, verdict="deny", reason="conn_limit")
+            with suppress(OSError):
+                client_sock.close()
+            return
+        started_at = self._clock()
+        self._streams.register(client_sock)
+        try:
+            if not self.is_active():
+                self._send_uniform_refusal(client_sock, started_at, reason="relay_inactive")
+                return
+            req = parse_strict_http11_head(client_sock, self._limits)
+            if req.error is not None:
+                self._send_uniform_refusal(client_sock, started_at, reason=req.error)
+                return
+            if req.method == "CONNECT":
+                self._handle_connect(client_sock, req, started_at)
+            elif req.method in ("GET", "HEAD") and self._policy.allow_http_get_upgrade:
+                self._handle_https_upgrade_fetch(client_sock, req, started_at)
+            else:
+                self._send_uniform_refusal(client_sock, started_at, reason="method_denied")
+        finally:
+            self._streams.unregister_and_close(client_sock)
+            self._slots.release()
+
+    def _resolve_and_filter(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
+        snap = self._get_snapshot()
+        try:
+            resolved = self._resolver(host, port)
+        except OSError:
+            return [], "dns_lookup_failed"
+        return filter_dns_answers(
+            resolved,
+            snap,
+            self._route_checker,
+            self._policy,
+            hostname=host,
+            port=port,
+            now=self._clock(),
+            max_answers=self._limits.max_dns_answers,
+        )
+
+    @staticmethod
+    def _has_body_headers(req: ParsedHttpRequest) -> bool:
+        return any(name.lower() in (_HDR_CONTENT_LENGTH, _HDR_TRANSFER_ENCODING) for name, _ in req.headers)
+
+    def _select_verified_ip(
+        self,
+        passing_ips: list[IPAddress],
+        host: str,
+        port: int,
+    ) -> tuple[IPAddress | None, str | None]:
+        for candidate in passing_ips[: self._limits.max_connect_attempts]:
+            probe = verify_upstream_tls(
+                candidate,
+                port,
+                server_hostname=host,
+                timeout_s=self._limits.upstream_timeout_s,
+                cafile=self._cafile,
+            )
+            if probe == "TLS_CERT_ERROR":
+                return None, "upstream_tls_cert_failed"
+            if probe == "OK":
+                return candidate, None
+        return None, _ERR_UPSTREAM_UNREACHABLE
+
+    def _handle_connect(
+        self,
+        client_sock: socket.socket,
+        req: ParsedHttpRequest,
+        started_at: float,
+    ) -> None:
+        if self._has_body_headers(req):
+            self._send_uniform_refusal(client_sock, started_at, reason="connect_body_rejected")
+            return
+        host, port = parse_strict_authority(req.target, req.host_header)
+        if host is None or port is None or not self._policy.is_allowed_host_port(host, port):
+            self._send_uniform_refusal(
+                client_sock,
+                started_at,
+                reason="host_or_port_denied",
+                host=host or "",
+                port=port or 0,
+            )
+            return
+        passing_ips, deny_reason = self._resolve_and_filter(host, port)
+        if not passing_ips:
+            self._send_uniform_refusal(
+                client_sock,
+                started_at,
+                reason=deny_reason or "address_or_route_denied",
+                host=host,
+                port=port,
+            )
+            return
+        selected_ip, tls_err = self._select_verified_ip(passing_ips, host, port)
+        if selected_ip is None:
+            self._send_uniform_refusal(
+                client_sock,
+                started_at,
+                reason=tls_err or _ERR_UPSTREAM_UNREACHABLE,
+                host=host,
+                port=port,
+            )
+            return
+        if not self.is_active():
+            self._send_uniform_refusal(client_sock, started_at, reason="relay_inactive", host=host, port=port)
+            return
+        up_sock = connect_pinned_ip(selected_ip, port, timeout_s=self._limits.upstream_timeout_s)
+        if up_sock is None:
+            self._send_uniform_refusal(client_sock, started_at, reason="upstream_connect_failed", host=host, port=port)
+            return
+        self._run_connect_tunnel(client_sock, up_sock, host, port, selected_ip)
+
+    def _run_connect_tunnel(
+        self,
+        client_sock: socket.socket,
+        up_sock: socket.socket,
+        host: str,
+        port: int,
+        pinned_ip: IPAddress,
+    ) -> None:
+        self._streams.register(up_sock, pinned_ip=pinned_ip)
+        try:
+            client_sock.sendall(CONNECT_ESTABLISHED_RESPONSE)
+            hello_bytes, hello_err = read_and_validate_client_hello(
+                client_sock,
+                expected_host=host,
+                max_bytes=self._limits.max_client_hello_bytes,
+                timeout_s=self._limits.head_timeout_s,
+            )
+            if hello_bytes is None:
+                self.audit(host=host, port=port, verdict="deny", reason=hello_err or "client_hello_rejected")
+                return
+            self.audit(host=host, port=port, verdict="allow", reason="connect_sni_verified")
+            up_sock.sendall(hello_bytes)
+            splice_bounded_bidirectional(
+                client_sock,
+                up_sock,
+                idle_timeout_s=self._limits.idle_timeout_s,
+                max_bytes=self._limits.max_bytes_per_conn,
+                stop_event=self._revoked_event,
+            )
+        except OSError:
+            return
+        finally:
+            self._streams.unregister_and_close(up_sock)
+
+    def _open_verified_tls_for_upgrade(
+        self,
+        passing_ips: list[IPAddress],
+        host: str,
+    ) -> tuple[ssl.SSLSocket | None, IPAddress | None, str | None]:
+        ctx = ssl.create_default_context(cafile=self._cafile)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+        for candidate in passing_ips[: self._limits.max_connect_attempts]:
+            raw_sock = connect_pinned_ip(candidate, 443, timeout_s=self._limits.upstream_timeout_s)
+            if raw_sock is None:
+                continue
+            try:
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                tls_sock.settimeout(self._limits.upstream_timeout_s)
+                tls_sock.do_handshake()
+                return tls_sock, candidate, None
+            except ssl.SSLError:
+                raw_sock.close()
+                return None, None, "upstream_tls_cert_failed"
+            except OSError:
+                raw_sock.close()
+        return None, None, _ERR_UPSTREAM_UNREACHABLE
+
+    def _build_upgrade_request(self, method: str, req_path: str, host: str, req: ParsedHttpRequest) -> bytes:
+        lines = [f"{method} {req_path} HTTP/1.1", f"Host: {host}", "Connection: close"]
+        for name, value in req.headers:
+            if name.lower() not in _STRIPPED_UPGRADE_HEADERS:
+                lines.append(f"{name}: {value}")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+    def _handle_https_upgrade_fetch(
+        self,
+        client_sock: socket.socket,
+        req: ParsedHttpRequest,
+        started_at: float,
+    ) -> None:
+        if self._has_body_headers(req):
+            self._send_uniform_refusal(client_sock, started_at, reason="upgrade_body_rejected")
+            return
+        host, req_path = parse_strict_http_get_target(req.target, req.host_header)
+        if host is None or req_path is None or not self._policy.is_allowed_host_port(host, 443):
+            self._send_uniform_refusal(client_sock, started_at, reason="host_or_port_denied", host=host or "", port=443)
+            return
+        passing_ips, deny_reason = self._resolve_and_filter(host, 443)
+        if not passing_ips:
+            self._send_uniform_refusal(
+                client_sock,
+                started_at,
+                reason=deny_reason or "address_or_route_denied",
+                host=host,
+                port=443,
+            )
+            return
+        tls_sock, pinned_ip, err = self._open_verified_tls_for_upgrade(passing_ips, host)
+        if tls_sock is None or pinned_ip is None:
+            self._send_uniform_refusal(client_sock, started_at, reason=err or _ERR_UPSTREAM_UNREACHABLE, host=host, port=443)
+            return
+        self._forward_upgrade_response(client_sock, tls_sock, host, req_path, req, pinned_ip, started_at)
+
+    def _forward_upgrade_response(
+        self,
+        client_sock: socket.socket,
+        tls_sock: ssl.SSLSocket,
+        host: str,
+        req_path: str,
+        req: ParsedHttpRequest,
+        pinned_ip: IPAddress,
+        started_at: float,
+    ) -> None:
+        self._streams.register(tls_sock, pinned_ip=pinned_ip)
+        try:
+            tls_sock.sendall(self._build_upgrade_request(req.method, req_path, host, req))
+            first = _read_response_status_chunk(tls_sock, self._limits.upstream_timeout_s)
+            if first is None or _is_redirect_status(first):
+                reason = "upstream_redirect_blocked" if first is not None else "upstream_empty_response"
+                self._send_uniform_refusal(client_sock, started_at, reason=reason, host=host, port=443)
+                return
+            self.audit(host=host, port=443, verdict="allow", reason="https_upgrade_fetch")
+            total = len(first)
+            if total > self._limits.max_bytes_per_conn:
+                return
+            client_sock.sendall(first)
+            _stream_remaining_tls(
+                tls_sock,
+                client_sock,
+                self._limits.max_bytes_per_conn - total,
+                self._limits.idle_timeout_s,
+                self._revoked_event,
+            )
+        except OSError:
+            return
+        finally:
+            self._streams.unregister_and_close(tls_sock)
+
+
+def _read_response_status_chunk(tls_sock: ssl.SSLSocket, timeout_s: float) -> bytes | None:
+    tls_sock.settimeout(timeout_s)
+    buf = bytearray()
+    while b"\r\n" not in buf and len(buf) < 8192:
+        chunk = tls_sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf) if buf else None
+
+
+def _is_redirect_status(head_chunk: bytes) -> bool:
+    first_line = head_chunk.split(b"\r\n", 1)[0]
+    parts = first_line.split(b" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        return True
+    code = int(parts[1])
+    return 300 <= code <= 399
+
+
+def _stream_remaining_tls(
+    tls_sock: ssl.SSLSocket,
+    client_sock: socket.socket,
+    remaining_bytes: int,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
+) -> None:
+    tls_sock.settimeout(0.2)
+    last_activity = time.monotonic()
+    left = remaining_bytes
+    while left > 0 and not stop_event.is_set():
+        if time.monotonic() - last_activity > idle_timeout_s:
+            return
+        try:
+            chunk = tls_sock.recv(min(65536, left))
+        except TimeoutError:
+            continue
+        if not chunk:
+            return
+        client_sock.sendall(chunk)
+        left -= len(chunk)
+        last_activity = time.monotonic()

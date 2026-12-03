@@ -1,0 +1,247 @@
+"""Hardened Podman container and build launch argument builders for PRD L1a Slice 1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from typing import Sequence
+
+RELAY_NETWORK_ARG = "--network=pasta:-T,none,-U,none,--no-map-gw,--map-guest-addr,none"
+SANDBOX_NETWORK_ARG = "--network=none"
+RELAY_EGRESS_MOUNT_TARGET = "/run/egress"
+RELAY_CTRL_MOUNT_TARGET = "/run/egress-ctrl"
+RELAY_NONCE_MOUNT_TARGET = "/run/egress-nonce"
+
+_DEFAULT_PODMAN_CMD: tuple[str, ...] = ("podman",)
+_LABEL_LEVEL_OPT = "--security-opt=label=level:"
+_SECCOMP_OPT = "--security-opt=seccomp="
+_SECCOMP_LABEL = "seccomp_profile"
+_MCS_RE = re.compile(r"^s0:c(\d+),c(\d+)$")
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_MAX_MCS_CAT = 1023
+
+
+def validate_mcs_level(mcs_level: str) -> str:
+    """Validate an explicit per-instance SELinux MCS pair s0:cX,cY (distinct, 0..1023)."""
+    match = _MCS_RE.match(mcs_level)
+    if match is None:
+        raise ValueError(f"invalid SELinux MCS level: {mcs_level!r}")
+    c1, c2 = int(match.group(1)), int(match.group(2))
+    if c1 == c2 or c1 > _MAX_MCS_CAT or c2 > _MAX_MCS_CAT:
+        raise ValueError(f"invalid SELinux MCS categories: {mcs_level!r}")
+    low, high = (c1, c2) if c1 < c2 else (c2, c1)
+    return f"s0:c{low},c{high}"
+
+
+def allocate_mcs_pair(c1: int | None = None, c2: int | None = None) -> str:
+    """Allocate or validate a distinct per-instance SELinux MCS category pair s0:cX,cY."""
+    if c1 is None and c2 is None:
+        first = secrets.randbelow(_MAX_MCS_CAT + 1)
+        second = secrets.randbelow(_MAX_MCS_CAT)
+        if second >= first:
+            second += 1
+        return validate_mcs_level(f"s0:c{first},c{second}")
+    if c1 is None or c2 is None:
+        raise ValueError("c1 and c2 must both be provided or both omitted")
+    return validate_mcs_level(f"s0:c{c1},c{c2}")
+
+
+def write_launch_nonce(nonce_dir: Path, filename: str = "control.nonce") -> str:
+    """Create 0700 nonce_dir and atomically write a 256-bit hex launch nonce (mode 0400)."""
+    if not filename or "/" in filename or filename in (".", ".."):
+        raise ValueError("nonce filename must be a single segment")
+    nonce_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(nonce_dir, 0o700)
+    nonce = secrets.token_hex(32)
+    dest = nonce_dir / filename
+    tmp = nonce_dir / f".{filename}.tmp.{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(tmp), flags, 0o400)
+    try:
+        os.fchmod(fd, 0o400)
+        os.write(fd, (nonce + "\n").encode("ascii"))
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    os.replace(tmp, dest)
+    return nonce
+
+
+def _validate_container_name(name: str) -> str:
+    if not _SAFE_NAME_RE.match(name):
+        raise ValueError(f"invalid container name: {name!r}")
+    return name
+
+
+def _validate_abs_path(path: Path, label: str) -> str:
+    text = os.fspath(path)
+    if not path.is_absolute() or ":" in text or "," in text:
+        raise ValueError(f"{label} must be an absolute path without ':' or ',': {text!r}")
+    return text
+
+
+@dataclass(frozen=True)
+class RelayContainerSpec:
+    """Validated launch specification for the confined Placement 4-D relay container."""
+
+    name: str
+    image: str
+    mcs_level: str
+    seccomp_profile: Path
+    egress_dir: Path
+    ctrl_dir: Path
+    nonce_dir: Path
+    command: tuple[str, ...]
+    podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
+
+
+def build_relay_podman_args(spec: RelayContainerSpec) -> list[str]:
+    """Build hardened Podman run argv for the confined Placement 4-D relay container."""
+    name = _validate_container_name(spec.name)
+    mcs = validate_mcs_level(spec.mcs_level)
+    if not spec.image or not spec.command:
+        raise ValueError("relay spec requires non-empty image and command")
+    seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
+    egress = _validate_abs_path(spec.egress_dir, "egress_dir")
+    ctrl = _validate_abs_path(spec.ctrl_dir, "ctrl_dir")
+    nonce = _validate_abs_path(spec.nonce_dir, "nonce_dir")
+    if len({egress, ctrl, nonce}) != 3:
+        raise ValueError("egress_dir, ctrl_dir, and nonce_dir must be distinct paths")
+    return [
+        *spec.podman_cmd,
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"{_LABEL_LEVEL_OPT}{mcs}",
+        f"{_SECCOMP_OPT}{seccomp}",
+        RELAY_NETWORK_ARG,
+        "-v",
+        f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z",
+        "-v",
+        f"{ctrl}:{RELAY_CTRL_MOUNT_TARGET}:rw,Z",
+        "-v",
+        f"{nonce}:{RELAY_NONCE_MOUNT_TARGET}:ro,Z",
+        spec.image,
+        *spec.command,
+    ]
+
+
+@dataclass(frozen=True)
+class SandboxContainerSpec:
+    """Validated launch specification for a --network=none sandbox container."""
+
+    name: str
+    image: str
+    mcs_level: str
+    seccomp_profile: Path
+    egress_dir: Path
+    command: tuple[str, ...]
+    podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
+    extra_mounts: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+
+
+def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
+    """Build hardened Podman run argv for a --network=none sandbox (never mounts ctrl/nonce or :Z)."""
+    name = _validate_container_name(spec.name)
+    mcs = validate_mcs_level(spec.mcs_level)
+    if not spec.image or not spec.command:
+        raise ValueError("sandbox spec requires non-empty image and command")
+    seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
+    egress = _validate_abs_path(spec.egress_dir, "egress_dir")
+    for mount in spec.extra_mounts:
+        if RELAY_CTRL_MOUNT_TARGET in mount or RELAY_NONCE_MOUNT_TARGET in mount:
+            raise ValueError("sandbox extra_mounts cannot target relay control or nonce directories")
+    args = [
+        *spec.podman_cmd,
+        "run",
+        "--name",
+        name,
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"{_LABEL_LEVEL_OPT}{mcs}",
+        f"{_SECCOMP_OPT}{seccomp}",
+        SANDBOX_NETWORK_ARG,
+        # Sandbox mounts egress dir :ro ONLY (never :Z, which would relabel away from relay MCS)
+        "-v",
+        f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:ro",
+    ]
+    for mount in spec.extra_mounts:
+        args.extend(["-v", mount])
+    for key, val in spec.env:
+        args.extend(["-e", f"{key}={val}"])
+    args.append(spec.image)
+    args.extend(spec.command)
+    return args
+
+
+def build_image_podman_args(
+    sandbox_key: str,
+    mcs_level: str,
+    seccomp_profile: Path,
+    context_dir: Path,
+    containerfile: Path,
+    tag: str,
+    podman_cmd: Sequence[str] = _DEFAULT_PODMAN_CMD,
+    build_args: tuple[tuple[str, str], ...] = (),
+) -> list[str]:
+    """Build hardened rootless podman build argv joining a --network=none shim netns."""
+    if not sandbox_key or not sandbox_key.startswith("/") or any(c.isspace() for c in sandbox_key):
+        raise ValueError("sandbox_key must be an absolute network-namespace path")
+    mcs = validate_mcs_level(mcs_level)
+    seccomp = _validate_abs_path(seccomp_profile, _SECCOMP_LABEL)
+    ctx = _validate_abs_path(context_dir, "context_dir")
+    cfile = _validate_abs_path(containerfile, "containerfile")
+    if not tag or any(c.isspace() for c in tag):
+        raise ValueError("tag must be a non-empty string without whitespace")
+    args = [
+        *podman_cmd,
+        "build",
+        "--pull=never",
+        f"--network=ns:{sandbox_key}",
+        f"{_LABEL_LEVEL_OPT}{mcs}",
+        f"{_SECCOMP_OPT}{seccomp}",
+        "-f",
+        cfile,
+        "-t",
+        tag,
+    ]
+    for key, val in build_args:
+        args.extend(["--build-arg", f"{key}={val}"])
+    args.append(ctx)
+    return args
+
+
+def validate_container_id(container_id: str) -> str:
+    """Validate an exact 64-character lowercase hex Podman container ID."""
+    if not isinstance(container_id, str) or not _CONTAINER_ID_RE.match(container_id):
+        raise ValueError(f"expected 64-hex container ID, got {container_id!r}")
+    return container_id
+
+
+def remove_containers_by_id(
+    container_ids: Sequence[str],
+    podman_cmd: Sequence[str] = _DEFAULT_PODMAN_CMD,
+    runner: object = None,
+) -> list[str]:
+    """Force-remove containers strictly by validated 64-hex container ID."""
+    validated = [validate_container_id(cid) for cid in container_ids]
+    if not validated:
+        return []
+    exec_fn = subprocess.run if runner is None else runner
+    cmd = [*podman_cmd, "rm", "-f", "--ignore", *validated]
+    exec_fn(cmd, check=True, capture_output=True, text=True)
+    return validated
