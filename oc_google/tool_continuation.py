@@ -16,7 +16,7 @@ from oc_openai.connection_state import decode_json
 from oc_openai.session_protocol import RequestRefused, StreamAborted, encode_chunk, sse_frame, sse_response_headers
 
 from .text_protocol import (
-    MAX_ACP_REPLY, MAX_ANSWER_BYTES, MAX_HTTP_BODY, MAX_PROMPT_BYTES,
+    MAX_ACP_REPLY, MAX_ANSWER_BYTES, MAX_DELTAS, MAX_HTTP_BODY, MAX_PROMPT_BYTES,
     _REQUEST_KEYS, _decode_frame, _single_record, _stock_controls, _terminal,
     _update_text, collect_reply, prompt_packet, response_events,
 )
@@ -29,6 +29,7 @@ _MCP_ID_LIMIT = 2_147_483_647
 _CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
 _ITEM_ID = re.compile(r"fc_local_[1-9][0-9]{0,117}", re.ASCII)
 _READ_REQUEST = {"name": "read", "arguments": {"path": "marker.txt"}}
+_REFUSAL = "Google tool continuation refused."
 
 
 class ContinuationRefused(ValueError):
@@ -101,7 +102,7 @@ class Evidence:
 
 def _require(condition):
     if not condition:
-        raise ContinuationRefused("Google tool continuation refused.")
+        raise ContinuationRefused(_REFUSAL)
 
 
 def _wire(value):
@@ -124,6 +125,14 @@ def _bounded_text(text, limit):
         type(text) is str and 0 < len(text.encode("utf-8")) <= limit
         and not any(unicodedata.category(char) == "Cc" and char not in "\n\t" for char in text)
     )
+
+
+def _validate_tool_binding(binding):
+    _require(type(binding.call_id) is str and _CALL_ID.fullmatch(binding.call_id))
+    _require(type(binding.item_id) is str and _ITEM_ID.fullmatch(binding.item_id))
+    _require(binding.call_id != binding.item_id)
+    _require(_bounded_text(binding.worker_path, MAX_ANSWER_BYTES))
+    _require(_bounded_text(binding.expected_output, MAX_ANSWER_BYTES))
 
 
 def _model_body(raw, binding, tools_digest):
@@ -206,6 +215,7 @@ class ToolContinuation:
         self._prompt_written = False
         self._tool_authorized = False
         self._reply_frames = bytearray()
+        self._delta_count = 0
         self._terminal_seen = False
         self._text = None
         self._inside_step = False
@@ -228,7 +238,9 @@ class ToolContinuation:
 
     @contextmanager
     def _step(self, state):
-        _require(not self._inside_step)
+        if self._inside_step:
+            self._fail()
+            raise ContinuationRefused(_REFUSAL)
         self._inside_step = True
         try:
             _require(self._state is state)
@@ -237,7 +249,7 @@ class ToolContinuation:
             yield
         except (ValueError, RecursionError, RequestRefused, StreamAborted):
             self._fail()
-            raise ContinuationRefused("Google tool continuation refused.") from None
+            raise ContinuationRefused(_REFUSAL) from None
         except BaseException:
             self._fail()
             raise
@@ -256,6 +268,7 @@ class ToolContinuation:
     def begin(self, raw, transfer):
         with self._step(TurnState.BOUND):
             binding = self._binding
+            _validate_tool_binding(binding)
             self._initial = self._worker(transfer)
             body = _model_body(raw, binding, binding.initial_tools_digest)
             _require(len(body["tools"]) == 1 and binding.acp_endpoint != binding.mcp_endpoint)
@@ -280,8 +293,6 @@ class ToolContinuation:
             binding = self._binding
             _require(self._prompt_written and endpoint == binding.mcp_endpoint)
             self._request_id = _mcp_request(raw)
-            _require(_CALL_ID.fullmatch(binding.call_id) and _ITEM_ID.fullmatch(binding.item_id))
-            _require(binding.call_id != binding.item_id and _bounded_text(binding.worker_path, MAX_ANSWER_BYTES))
             self._call = {
                 "type": "function_call", "id": binding.item_id, "call_id": binding.call_id,
                 "name": "read", "arguments": _wire({"path": binding.worker_path}).decode("ascii"),
@@ -343,10 +354,13 @@ class ToolContinuation:
             _require(raw.endswith(b"\n") and raw.count(b"\n") == 1)
             event = _decode_frame(raw[:-1])
             if "id" in event:
+                _require(self._delta_count > 0)
                 _terminal(event, prompt_limit=_INPUT_TOKENS, output_limit=binding.output_limit)
                 self._terminal_seen = True
             else:
+                _require(self._delta_count < MAX_DELTAS)
                 _update_text(event, binding.acp_session)
+                self._delta_count += 1
             self._reply_frames.extend(raw)
 
     def prepare_text(self):

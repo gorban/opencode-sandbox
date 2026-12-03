@@ -261,3 +261,53 @@ class ToolContinuationTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             turn.begin(INITIAL, FIRST)
         self.assertIs(turn.state, TurnState.UNCERTAIN)
+
+    def test_invalid_static_bindings_do_not_claim_the_prompt(self):
+        for binding in (
+            replace(BINDING, call_id="invalid call"),
+            replace(BINDING, item_id="invalid-item"),
+            replace(BINDING, call_id=BINDING.item_id),
+            replace(BINDING, worker_path=""),
+            replace(BINDING, expected_output="bad\x00marker"),
+        ):
+            with self.subTest(binding=binding):
+                turn = self.turn(binding)
+                with self.assertRaises(ContinuationRefused):
+                    turn.begin(INITIAL, FIRST)
+                self.assertIs(turn.state, TurnState.FAILED)
+        self.assertFalse(self.claims)
+
+    def test_caught_reentry_still_retires_the_outer_step(self):
+        def nested(_):
+            with self.assertRaises(ContinuationRefused):
+                turn.begin(INITIAL, FIRST)
+            return True
+
+        for callback, terminal in (("current", TurnState.FAILED), ("claim_prompt", TurnState.UNCERTAIN)):
+            with self.subTest(callback=callback):
+                turn = self.turn(**{callback: nested})
+                with self.assertRaises(ContinuationRefused):
+                    turn.begin(INITIAL, FIRST)
+                self.assertIs(turn.state, terminal)
+        self.assertFalse(self.claims)
+
+    def test_acp_frame_cap_and_empty_terminal_refuse_at_intake(self):
+        terminal = wire(END) + b"\n"
+        delta = wire(CHUNK) + b"\n"
+        for prior, raw in ((0, terminal), (16, delta)):
+            with self.subTest(prior=prior):
+                turn = self.turn()
+                self.result_written(turn)
+                for _ in range(prior):
+                    turn.accept_acp_frame(delta, BINDING.acp_endpoint)
+                with self.assertRaises(ContinuationRefused):
+                    turn.accept_acp_frame(raw, BINDING.acp_endpoint)
+                self.assertIs(turn.state, TurnState.UNCERTAIN)
+
+        turn = self.turn()
+        self.result_written(turn)
+        for _ in range(16):
+            turn.accept_acp_frame(delta, BINDING.acp_endpoint)
+        turn.accept_acp_frame(terminal, BINDING.acp_endpoint)
+        _ticket, usage = turn.prepare_text()
+        self.assertEqual(usage, (4, 2))
