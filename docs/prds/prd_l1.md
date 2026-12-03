@@ -225,8 +225,14 @@ One generic host HTTP policy engine handles all HTTP-based systems via declarati
    - Deny all non-global IPv4/IPv6 ranges by default. Allow explicit host-policy CIDR opt-in
      **only** for operator-pinned RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or
      Tailscale CGNAT (`100.64.0.0/10`) corporate staging targets; keep loopback (`127.0.0.0/8`,
-     `::1`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, and
-     unspecified addresses **non-overridably blocked**.
+     `::1`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, unspecified,
+     deprecated `::/96`, 6to4 (`2002::/16`), Teredo (`2001::/32`), and local-use NAT64
+     (`64:ff9b:1::/48`) addresses **non-overridably blocked**. Narrow NAT64 amendment
+     ([prd_l1a](prd_l1a.md) Rule 4.4): the well-known NAT64 prefix (`64:ff9b::/96`) is permitted
+     **only** on an IPv6-only host where NAT64 is detected, **only** when its embedded IPv4 address
+     passes all non-overridable, host/on-link, IANA global, and operator-deny checks, and **only**
+     when the dialed IPv6 address itself passes host FIB route verification; network-specific
+     `PREF64` prefixes must pass **both** IPv6 and embedded-IPv4 checks without lifting any block.
 3. **Strict path/query canonicalization, redirect blocking & response allowlisting:**
    - Split raw request target into `rel_path` and `query` before matching `denied_paths` /
      `allow_rules` (never match path rules against raw `path?query`; validate query characters
