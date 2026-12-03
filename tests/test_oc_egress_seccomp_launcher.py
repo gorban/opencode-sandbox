@@ -319,6 +319,8 @@ class LauncherTests(unittest.TestCase):
                 SandboxMount(work, Path("/work"), frozenset({"ro", "Z"}))
             with self.assertRaises(ValueError):
                 SandboxMount(work, Path("/work"), frozenset({"ro", "rw"}))
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work"), frozenset({"noexec"}))
 
             # Non-SandboxMount entries in extra_mounts rejected
             with self.assertRaises(ValueError):

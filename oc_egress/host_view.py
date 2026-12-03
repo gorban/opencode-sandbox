@@ -367,6 +367,7 @@ class LinuxNetlinkHostView:
             seq = self._next_seq()
             packet = build_nlmsg(msg_type, NLM_F_REQUEST | NLM_F_DUMP, seq, self._local_pid, body)
             try:
+                self._req_sock.settimeout(2.0)
                 self._req_sock.send(packet)
                 collected: list[tuple[int, bytes]] = []
                 while True:
@@ -420,6 +421,7 @@ class LinuxNetlinkHostView:
             packet = build_nlmsg(RTM_GETROUTE, NLM_F_REQUEST, seq, self._local_pid, rtmsg + attrs)
             deadline = self._clock() + CONTROL_RPC_TIMEOUT_S
             try:
+                self._req_sock.settimeout(2.0)
                 self._req_sock.send(packet)
                 return self._recv_matching_route(seq, family, deadline)
             except TimeoutError as exc:

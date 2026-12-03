@@ -275,7 +275,11 @@ class RelayControlChannel:
                 snap = self._pending_snapshot
                 self._pending_snapshot = None
             if snap is not None and not self._revoked.is_set():
-                callback(snap)
+                try:
+                    callback(snap)
+                except Exception:
+                    self._trigger_revoke("snapshot_callback_error")
+                    return
 
     def _is_snapshot_expired(self) -> bool:
         with self._state_lock:

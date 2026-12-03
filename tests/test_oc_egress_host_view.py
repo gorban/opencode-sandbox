@@ -262,12 +262,13 @@ class FakeNetlinkSocketsTests(unittest.TestCase):
                 self.sent_seqs: list[tuple[int, int]] = []
                 self.responses: list[tuple[bytes, int]] = []
                 self.closed = False
+                self.timeout: float | None = None
 
             def getsockname(self) -> tuple[int, int]:
                 return (pid, 0)
 
-            def settimeout(self, _timeout: float) -> None:
-                return None
+            def settimeout(self, timeout: float) -> None:
+                self.timeout = timeout
 
             def send(self, packet: bytes) -> int:
                 _, msg_type, _, seq, _ = struct.unpack_from("=IHHII", packet, 0)
@@ -366,6 +367,12 @@ class FakeNetlinkSocketsTests(unittest.TestCase):
         self.assertIn("deadline", to_res.error or "")
         self.assertEqual(resets[0], 2)
         view._clock = lambda: 50.0
+
+        # _dump restores 2.0s socket timeout after a shrunken route lookup timeout
+        req.timeout = 0.01
+        req.responses.append((build_nlmsg(NLMSG_DONE, 0, 12, pid, b""), 0))
+        self.assertEqual(view._dump(RTM_NEWADDR, b""), [])
+        self.assertEqual(req.timeout, 2.0)
 
         # _dump resets _req_sock on TimeoutError or EMSGSIZE (MSG_TRUNC), and re-raises other OSError without reset
         req.responses.append((b"trunc", MSG_TRUNC_FLAG))
@@ -887,6 +894,42 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
                 if t_srv is not None:
                     t_srv.join(timeout=2.0)
                 channel.close()
+
+            # Raising on_snapshot callback MUST fail closed (revoke channel immediately, never stay ready!)
+            cb_revokes: list[str] = []
+            cb_revoke_done = threading.Event()
+
+            def raising_on_snapshot(_snap: HostSnapshot) -> None:
+                raise RuntimeError("boom")
+
+            def on_cb_revoke(reason: str) -> None:
+                cb_revokes.append(reason)
+                cb_revoke_done.set()
+
+            sock_err = ctrl_dir / "hostview_err.sock"
+            ch_err = RelayControlChannel(
+                sock_err,
+                expected_nonce=nonce,
+                expected_peer_uid=os.getuid(),
+                rpc_timeout_s=1.0,
+                on_snapshot=raising_on_snapshot,
+                on_revoke=on_cb_revoke,
+            )
+            ch_err.bind()
+            t_acc2 = threading.Thread(target=ch_err.accept_once_and_authenticate, args=(2.0,), daemon=True)
+            t_acc2.start()
+            cli_sock2 = connect_control_uds_safe(ctrl_dir, "hostview_err.sock", os.getpid())
+            client2 = HostViewControlClient(cli_sock2, _Backend(), nonce=nonce, heartbeat_interval_s=60.0)
+            try:
+                client2.authenticate_and_push_initial()
+                t_acc2.join(timeout=2.0)
+                self.assertTrue(ch_err.revoked_event.wait(timeout=1.5))
+                self.assertTrue(cb_revoke_done.wait(timeout=1.5))
+                self.assertFalse(ch_err.is_ready())
+                self.assertEqual(cb_revokes, ["snapshot_callback_error"])
+            finally:
+                client2.close()
+                ch_err.close()
 
 
 if __name__ == "__main__":

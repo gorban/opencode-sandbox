@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from dataclasses import dataclass
 import ipaddress
@@ -618,6 +618,8 @@ class RelayServer:
                 return future.result(timeout=min(0.1, left)), None
             except FutureTimeoutError:
                 continue
+            except CancelledError:
+                return [], "relay_inactive"
             except OSError:
                 return [], "dns_lookup_failed"
         future.cancel()

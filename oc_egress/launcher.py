@@ -132,8 +132,8 @@ class SandboxMount:
             raise ValueError("SandboxMount options must be a non-empty frozenset")
         if not self.options.issubset(ALLOWED_SANDBOX_MOUNT_OPTIONS):
             raise ValueError(f"unsafe SandboxMount options: {sorted(self.options)}")
-        if "ro" in self.options and "rw" in self.options:
-            raise ValueError("SandboxMount options cannot specify both 'ro' and 'rw'")
+        if ("ro" in self.options) == ("rw" in self.options):
+            raise ValueError("SandboxMount options must specify exactly one of 'ro' or 'rw'")
 
 
 def _norm_abs_posix(path_str: str) -> str:

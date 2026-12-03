@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 import ipaddress
 import os
 from pathlib import Path
@@ -1100,6 +1101,12 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 # Connection slot was released cleanly!
                 self.assertTrue(relay_dns._slots.acquire(blocking=False))
                 relay_dns._slots.release()
+
+                # Cancelled future during stop() fails closed without raising CancelledError
+                fake_fut = MagicMock()
+                fake_fut.result.side_effect = CancelledError()
+                with patch.object(relay_dns._dns_pool, "submit", return_value=fake_fut):
+                    self.assertEqual(relay_dns._resolve_with_deadline("registry.npmjs.org", 443), ([], "relay_inactive"))
 
                 # Revocation aborts in-flight DNS lookup immediately
                 revoked.set()
