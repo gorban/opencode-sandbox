@@ -477,15 +477,16 @@ def _read_dns_reply_line(
         ready, _, _ = select.select([fd], [], [], min(0.1, left))
         if not ready:
             continue
-        chunk = os.read(fd, 4096)
+        remaining = (_MAX_DNS_REPLY_BYTES + 1) - len(buf)
+        chunk = os.read(fd, min(4096, remaining))
         if not chunk:
             return None, _dns_eof_error(closed, is_active)
         buf.extend(chunk)
+        if len(buf) > _MAX_DNS_REPLY_BYTES:
+            return None, _ERR_DNS_FAILED
         nl = buf.find(b"\n")
         if nl != -1:
             return _finish_dns_reply_line(buf, nl, closed, is_active)
-        if len(buf) > _MAX_DNS_REPLY_BYTES:
-            return None, _ERR_DNS_FAILED
     return None, _ERR_RELAY_INACTIVE
 
 
@@ -496,9 +497,12 @@ def _parse_dns_reply_line(line: bytes) -> tuple[list[IPAddress], str | None, boo
         return [], _ERR_DNS_FAILED, False
     if not isinstance(payload, dict):
         return [], _ERR_DNS_FAILED, False
-    if "err" in payload:
-        return [], _ERR_DNS_FAILED, True
-    raw_ips = payload.get("ips")
+    keys = set(payload.keys())
+    if keys == {"err"}:
+        return [], _ERR_DNS_FAILED, payload["err"] == _ERR_DNS_FAILED
+    if keys != {"ips"}:
+        return [], _ERR_DNS_FAILED, False
+    raw_ips = payload["ips"]
     if not isinstance(raw_ips, list) or not all(isinstance(item, str) for item in raw_ips):
         return [], _ERR_DNS_FAILED, False
     try:

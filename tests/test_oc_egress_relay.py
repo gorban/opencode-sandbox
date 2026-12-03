@@ -1333,12 +1333,42 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                     ),
                     (None, "relay_inactive"),
                 )
+                # Boundary checks for _MAX_DNS_REPLY_BYTES: exact limit accepted; limit+1 complete frame rejected and bounded read!
+                exact_frame = b"a" * 15 + b"\n"  # 16 bytes == limit
+                os.write(w_fd, exact_frame)
+                with patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16):
+                    self.assertEqual(
+                        _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                        (b"a" * 15, None),
+                    )
+                over_frame = b"b" * 16 + b"\n"  # 17 bytes == limit + 1 (complete frame!)
+                os.write(w_fd, over_frame + b"TRAILING")
+                read_sizes: list[int] = []
+                real_os_read = os.read
+
+                def spy_read(fd_arg: int, n_arg: int) -> bytes:
+                    read_sizes.append(n_arg)
+                    return real_os_read(fd_arg, n_arg)
+
+                with (
+                    patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16),
+                    patch("oc_egress.relay.os.read", side_effect=spy_read),
+                ):
+                    self.assertEqual(
+                        _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                        (None, "dns_lookup_failed"),
+                    )
+                # Read was bounded to remaining allowance (17 bytes), leaving TRAILING untouched on pipe!
+                self.assertEqual(read_sizes, [17])
+                self.assertEqual(os.read(r_fd, 64), b"TRAILING")
+
                 os.write(w_fd, b"x" * 32)
                 with patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16):
                     self.assertEqual(
                         _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
                         (None, "dns_lookup_failed"),
                     )
+                os.read(r_fd, 64)
                 self.assertEqual(
                     _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: False),
                     (None, "relay_inactive"),
@@ -1348,10 +1378,29 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 os.close(w_fd)
             self.assertEqual(_parse_dns_reply_line(b"not-json"), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b"[]"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b"{}"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"dns_lookup_failed"}'), ([], "dns_lookup_failed", True))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"unexpected"}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"dns_lookup_failed","extra":1}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":["1.1.1.1"],"extra":1}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":"bad"}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":[2130706433]}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":[true]}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":["not-an-ip"]}'), ([], "dns_lookup_failed", False))
+
+            # Malformed-envelope worker reply retires (kills) worker instead of returning it to _idle!
+            malformed_script = (
+                "import sys\n"
+                "for _ in sys.stdin:\n"
+                " sys.stdout.write('{\"err\":\"unexpected\"}\\n')\n"
+                " sys.stdout.flush()\n"
+            )
+            sub_mal = _SubprocessDnsResolver(max_workers=1, worker_script=malformed_script)
+            try:
+                self.assertEqual(sub_mal.resolve("healthy.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+                self.assertEqual(sub_mal._idle, [])
+            finally:
+                sub_mal.close()
 
             # Relay start chmod failure, unstarted stop, accept timeout + clean stop, _accept_loop None guard
             with patch("oc_egress.relay.os.chmod", side_effect=OSError("chmod")):
