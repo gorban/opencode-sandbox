@@ -171,6 +171,62 @@ def reported_by(group, name):
     return within(name) and own if group == 'own' else within(name) and not own
 
 
+def _call_argument(call, position, keyword):
+    return call.args[position] if len(call.args) > position else next(
+        (item.value for item in call.keywords if item.arg == keyword), None)
+
+
+def _call_literal(call, position, keyword):
+    value = _call_argument(call, position, keyword)
+    return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
+
+
+def _relative_name(imported, base, level):
+    if base is None or level > len(base.split('.')):
+        return '.' + imported.lstrip('.')
+    return '.'.join([*base.split('.')[:len(base.split('.')) - level + 1], imported.lstrip('.')]).rstrip('.')
+
+
+def _import_module_name(call, imported, package):
+    if not imported.startswith('.'):
+        return imported
+    base = _call_literal(call, 1, 'package')
+    scope = _call_argument(call, 1, 'package')
+    if base is None and isinstance(scope, ast.Name) and scope.id == '__package__':
+        base = '.'.join(package)
+    level = len(imported) - len(imported.lstrip('.'))
+    return _relative_name(imported, base, level)
+
+
+def _dunder_name(call, imported, package):
+    depth = _call_argument(call, 4, 'level')
+    if depth is None or (isinstance(depth, ast.Constant) and type(depth.value) is int and depth.value == 0):
+        return imported
+    if not (isinstance(depth, ast.Constant) and type(depth.value) is int and depth.value > 0):
+        return '.' + imported
+    scope = _call_argument(call, 1, 'globals')
+    local_scope = (isinstance(scope, ast.Call) and isinstance(scope.func, ast.Name)
+                   and scope.func.id == 'globals' and not scope.args and not scope.keywords)
+    return _relative_name(imported, '.'.join(package) if local_scope else None, depth.value)
+
+
+def _call_imports(call, package):
+    function = getattr(call.func, 'id', None) or getattr(call.func, 'attr', None)
+    if function not in ('import_module', '__import__'):
+        return []
+    imported = _call_literal(call, 0, 'name')
+    if imported is None:
+        return []
+    if function == 'import_module':
+        return [_import_module_name(call, imported, package)]
+    imported = _dunder_name(call, imported, package)
+    fromlist = _call_argument(call, 3, 'fromlist')
+    if not isinstance(fromlist, (ast.List, ast.Tuple, ast.Set)):
+        return [imported]
+    return [imported, *(f'{imported}.{item.value}' for item in fromlist.elts
+                        if isinstance(item, ast.Constant) and isinstance(item.value, str))]
+
+
 def imported_names(tree, name):
     """The dotted module names that a module imports statically or by a literal `importlib` call.
 
@@ -179,20 +235,6 @@ def imported_names(tree, name):
     """
     package = name.split('/')[:-1]
     found = []
-
-    def argument(call, position, keyword):
-        return call.args[position] if len(call.args) > position else next(
-            (item.value for item in call.keywords if item.arg == keyword), None)
-
-    def literal(call, position, keyword):
-        value = argument(call, position, keyword)
-        return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
-
-    def relative(imported, base, level):
-        if base is None or level > len(base.split('.')):
-            return '.' + imported.lstrip('.')
-        return '.'.join([*base.split('.')[:len(base.split('.')) - level + 1], imported.lstrip('.')]).rstrip('.')
-
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.extend(alias.name for alias in node.names)
@@ -202,35 +244,7 @@ def imported_names(tree, name):
             found.append('.'.join(module))
             found.extend('.'.join([*module, alias.name]) for alias in node.names)
         elif isinstance(node, ast.Call):
-            function = getattr(node.func, 'id', None) or getattr(node.func, 'attr', None)
-            if function not in ('import_module', '__import__'):
-                continue
-            imported = literal(node, 0, 'name')
-            if imported is None:
-                continue
-            if function == 'import_module' and imported.startswith('.'):
-                base = literal(node, 1, 'package')
-                if base is None and isinstance(argument(node, 1, 'package'), ast.Name) \
-                        and argument(node, 1, 'package').id == '__package__':
-                    base = '.'.join(package)
-                level = len(imported) - len(imported.lstrip('.'))
-                imported = relative(imported, base, level)
-            elif function == '__import__':
-                depth = argument(node, 4, 'level')
-                if depth is not None:
-                    if isinstance(depth, ast.Constant) and type(depth.value) is int and depth.value > 0:
-                        scope = argument(node, 1, 'globals')
-                        local_scope = (isinstance(scope, ast.Call) and isinstance(scope.func, ast.Name)
-                                       and scope.func.id == 'globals' and not scope.args and not scope.keywords)
-                        imported = relative(imported, '.'.join(package) if local_scope else None, depth.value)
-                    elif not (isinstance(depth, ast.Constant) and type(depth.value) is int and depth.value == 0):
-                        imported = '.' + imported
-            found.append(imported)
-            if function == '__import__':
-                fromlist = argument(node, 3, 'fromlist')
-                if isinstance(fromlist, (ast.List, ast.Tuple)):
-                    found.extend(f'{imported}.{item.value}' for item in fromlist.elts
-                                 if isinstance(item, ast.Constant) and isinstance(item.value, str))
+            found.extend(_call_imports(node, package))
     return found
 
 
@@ -399,6 +413,23 @@ def open_below(root, path):
     return held
 
 
+def _inspect_suite_directory(directory, path, start, pattern, inventory):
+    folders, sources = inventory.listing(directory, path)
+    found = False
+    for item in sources:
+        inventory.read(item, f'{path}/{item}', directory)
+        found |= fnmatchcase(item, pattern)
+    for folder in folders:
+        child = open_directory(folder, directory, f'path {path}/{folder}')
+        try:
+            found |= _inspect_suite_directory(child, f'{path}/{folder}', start, pattern, inventory)
+        finally:
+            os.close(child)
+    if found and path != start and '__init__.py' not in sources:
+        raise ValueError(f'The suite directory {path} has tests but is not a discoverable package')
+    return found
+
+
 def suite_jobs(root):
     """The discovery runs of a measurement, in order, as (start directory, top-level directory, pattern).
 
@@ -406,6 +437,7 @@ def suite_jobs(root):
     code is added only when its start directory exists in the tree, and it must match at least one
     test file there: a package that is present must not pass with its suites silently not run.
     Every entry under the directory is checked through open descriptors, including nested entries.
+    A nested test needs an __init__.py in each containing folder so unittest discovers it.
     """
     jobs = [('tests', 'tests', suite) for suite in SUITES]
     checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -415,23 +447,7 @@ def suite_jobs(root):
             if directory is None:
                 continue
             try:
-                inventory = Inventory()
-
-                def inspect(directory, path):
-                    folders, sources = inventory.listing(directory, path)
-                    found = False
-                    for item in sources:
-                        inventory.read(item, f'{path}/{item}', directory)
-                        found |= fnmatchcase(item, pattern)
-                    for folder in folders:
-                        child = open_directory(folder, directory, f'path {path}/{folder}')
-                        try:
-                            found |= inspect(child, f'{path}/{folder}')
-                        finally:
-                            os.close(child)
-                    return found
-
-                matched = inspect(directory, start)
+                matched = _inspect_suite_directory(directory, start, start, pattern, Inventory())
             finally:
                 os.close(directory)
             if not matched:

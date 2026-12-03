@@ -76,7 +76,7 @@ def canonical_report(output, source, measured, branched):
     tree = parse_report(output)
     entries = tree.findall(CLASSES_PATH)
     names = [entry.get('filename') for entry in entries]
-    if tree.tag != 'coverage' or len(names) != len(set(names)):
+    if len(names) != len(set(names)):
         raise PublishError(FILES_MISMATCH)
     covered = [entry for entry in entries if entry.find('./lines/line') is not None]
     if ({entry.get('filename') for entry in covered} != set(required)

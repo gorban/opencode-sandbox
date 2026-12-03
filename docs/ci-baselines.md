@@ -38,6 +38,8 @@ repository root as the top-level directory. A directory that exists but holds no
 fails the run. A new test file there is run without a change to the harness. The files in that
 directory are tests, not measured code: Coverage.py omits them, no report holds them, and
 `sonar.coverage.exclusions` lists the directory.
+Nested folders that contain tests must have `__init__.py` so `unittest discover` enters them;
+the inventory refuses a tree that would silently skip those tests.
 
 A measured file, including either core, must not import from that directory or root `tests/`.
 The guard checks `import`, `from ... import`, relative and absolute names, and `importlib` or

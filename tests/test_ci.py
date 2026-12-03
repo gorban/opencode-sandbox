@@ -203,6 +203,8 @@ class CoverageTests(unittest.TestCase):
             'dunder explicit zero level': 'impl = __import__("tools.dashboard.tests.impl", level=0)\n',
             'dunder fromlist': 'impl = __import__("tools.dashboard", fromlist=["tests"])\n',
             'dunder tuple fromlist': 'impl = __import__("tools.dashboard", fromlist=("tests",))\n',
+            'dunder set fromlist': 'impl = __import__("tools.dashboard", fromlist={"tests"})\n',
+            'dunder relative set fromlist': 'impl = __import__("", globals(), {}, {"tests"}, 1)\n',
             'dunder mixed fromlist': 'impl = __import__("tools.dashboard", fromlist=[42, "tests"])\n',
             'module attribute': 'from importlib import import_module\nimpl = import_module("tools.dashboard.tests")\n',
         }
@@ -305,6 +307,36 @@ class CoverageTests(unittest.TestCase):
             self.suite_tree(root, {'tools/dashboard/tests/sub/__init__.py': '',
                                    'tools/dashboard/tests/sub/test_x.py': ''})
             self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+
+    def test_nested_suite_test_requires_a_discoverable_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {
+                'tools/__init__.py': '',
+                'tools/dashboard/__init__.py': '',
+                'tools/dashboard/tests/__init__.py': '',
+                'tools/dashboard/tests/test_pass.py':
+                    'import unittest\nclass Pass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n',
+                'tools/dashboard/tests/sub/test_fail.py':
+                    'import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self):\n        self.fail("nested test ran")\n',
+            })
+            def discover():
+                return subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover',
+                                       '-s', 'tools/dashboard/tests', '-p', 'test_*.py', '-t', '.'],
+                                      cwd=root, env={**os.environ, 'PYTHONPATH': str(root)},
+                                      capture_output=True, text=True, timeout=10)
+
+            skipped = discover()
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            self.assertIn('Ran 1 test', skipped.stderr)
+            with self.assertRaisesRegex(ValueError, 'tools/dashboard/tests/sub has tests but is not a discoverable package'):
+                core_coverage.suite_jobs(root)
+            self.suite_tree(root, {'tools/dashboard/tests/sub/__init__.py': ''})
+            self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+            discovered = discover()
+            self.assertNotEqual(discovered.returncode, 0)
+            self.assertIn('Ran 2 tests', discovered.stderr)
+            self.assertIn('nested test ran', discovered.stderr)
 
     def test_suite_jobs_refuse_a_link_a_special_file_or_a_non_directory(self):
         def link(root):
