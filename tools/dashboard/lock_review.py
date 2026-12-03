@@ -1835,14 +1835,6 @@ def usage_error(message):
     return 2
 
 
-def load_optional_lock(path, rep_for_base):
-    data = read_input(path, LOCK_LIMIT, 'lock')
-    if data is None:
-        return None, None
-    info = analyse_lock(data, rep_for_base)
-    return data, info
-
-
 def main(argv=None, net=None, stdout=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)

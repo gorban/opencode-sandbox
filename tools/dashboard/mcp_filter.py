@@ -532,10 +532,6 @@ def _entry_validator(uri_key, extra_keys, label):
     return v_obj(keys, required=(uri_key, 'name'), drop=('icons',), name=label)
 
 
-def _raise(reason):
-    raise Kill(reason)
-
-
 V_RESOURCE_ENTRY = _entry_validator('uri', {'size': v_int}, 'resource')
 V_TEMPLATE_ENTRY = _entry_validator('uriTemplate', {}, 'resourceTemplate')
 
@@ -1314,8 +1310,9 @@ class _RelaySession:
     """The state, the threads and the end of one relay() call: the locks, the events and the order of what happens are those of the
     relay's closures, held as methods."""
 
-    def __init__(self, streams, on_kill, log, eof_grace, meta_keep):
+    def __init__(self, streams, on_kill, log, eof_grace, meta_keep, reader_ended=None):
         self.client_in, self.client_out, self.server_in, self.server_out = streams
+        self.reader_ended = reader_ended         # an Event set when the server reader will read server_out no more (None: nobody asked)
         self.on_kill = on_kill
         self.log = log
         self.eof_grace = eof_grace
@@ -1400,13 +1397,24 @@ class _RelaySession:
 
     def server_loop(self):
         """The server reader thread: a failure of its body is recorded with the side's name (see _guarded)."""
-        _guarded(self._server_pass, lambda exc: self.finish(EXIT_ERROR, _reader_failure('server', exc)))
+        _guarded(self._server_pass, self._server_failed)
+
+    def _server_failed(self, exc):
+        self._server_reader_done()
+        self.finish(EXIT_ERROR, _reader_failure('server', exc))
+
+    def _server_reader_done(self):
+        """Called, before the session is finished, on every way out of the server reader: it is no longer inside a read of server_out,
+        so the owner of that stream may close it without waiting for a read."""
+        if self.reader_ended is not None:
+            self.reader_ended.set()
 
     def _server_pass(self):
         while not self.done.is_set():
             try:
                 line = read_line(self.server_out, MAX_LINE)
             except Kill as exc:
+                self._server_reader_done()
                 self.finish(EXIT_KILL, 'server: ' + exc.reason)
                 return
             if line is None:
@@ -1414,9 +1422,11 @@ class _RelaySession:
             with self.lock:
                 out = self.filt.from_server(line)
             if out.kill is not None:
+                self._server_reader_done()
                 self.finish(EXIT_KILL, 'server message refused: ' + out.kill)
                 return
             self.handle(out, line)
+        self._server_reader_done()
         self.server_done.set()
         if self.client_eof.is_set():
             self.finish(EXIT_OK)
@@ -1480,15 +1490,18 @@ class _RelaySession:
         return status
 
 
-def relay(client_in, client_out, server_in, server_out, on_kill=None, log=None, eof_grace=5.0, meta_keep=None):
+def relay(client_in, client_out, server_in, server_out, on_kill=None, log=None, eof_grace=5.0, meta_keep=None, reader_ended=None):
     """Relay between the harness (client_in, client_out) and the child (server_out is its stdout, server_in its
     stdin), through the allowlist. Binary file objects; `client_in` and `server_out` must be buffered readers.
     Returns an exit status and never raises: EXIT_OK when the client ended the session and the server drained,
     EXIT_KILL when the allowlist refused a server message or a framing rule failed, EXIT_ERROR when a relay thread
     crashed or an output could not be written, EXIT_SERVER_EOF when the server closed first. On every non-zero
     status `on_kill()` is called (box.py passes the child's kill) and the child's stdin is closed. `log(text)` gets
-    one line per kill, refusal and new client method (never message bodies)."""
-    return _RelaySession((client_in, client_out, server_in, server_out), on_kill, log, eof_grace, meta_keep).run()
+    one line per kill, refusal and new client method (never message bodies).
+    `reader_ended`, when given, is an Event set as soon as the thread that reads `server_out` is done with it: a caller that wants to close
+    `server_out` must wait for that and never close it under a blocked read (the close waits for the reader's lock, and a descendant of the
+    child may hold the pipe open for ever)."""
+    return _RelaySession((client_in, client_out, server_in, server_out), on_kill, log, eof_grace, meta_keep, reader_ended).run()
 
 
 ENGINE_WORD = re.compile(r'podman|buildah|skopeo|docker|nerdctl|crictl|distrobox|host-spawn|flatpak-spawn|systemd-run|nsenter', re.IGNORECASE)
@@ -1545,15 +1558,23 @@ def main(argv):
     except box.BoxError as exc:
         sys.stderr.write('mcp_filter.py: %s\n' % exc)
         return 2
+    reader_ended = threading.Event()
     try:
         status = relay(sys.stdin.buffer, sys.stdout.buffer, child.stdin, child.stdout, on_kill=child.kill,
-                       log=lambda text: sys.stderr.write(text + '\n'))
+                       log=lambda text: sys.stderr.write(text + '\n'), reader_ended=reader_ended)
     finally:
         try:
-            child.kill()
-        except OSError:
-            pass
-        child.wait()
+            try:
+                child.kill()
+            except OSError:
+                pass
+            child.wait()
+        finally:
+            if reader_ended.is_set():
+                try:
+                    child.stdout.close()       # only when nothing is inside a read of it: close waits for that read, and a process that kept the pipe open would hold main for ever
+                except OSError:
+                    pass
     return status
 
 

@@ -436,10 +436,7 @@ def _make_address_judge(path_problem):
         """Why an address that is not a tuple and not None is refused, or None."""
         if type(address) not in (str, bytes):
             return 'an address that is neither a plain str, a plain bytes nor a tuple'
-        try:
-            path = os.fsdecode(address)
-        except (TypeError, ValueError):
-            path = None
+        path = os.fsdecode(address)                                # an exact str or bytes: it cannot fail
         if not path or '\0' in path:
             return 'an abstract, empty or unreadable address'
         return path_problem(path)
@@ -2020,8 +2017,6 @@ def _check_build(tail, name):
         if option == '--build-arg' and value.partition('=')[0] not in _BUILD_ARGS:
             guard_refuse(f'build argument {ascii(value.partition("=")[0])} is not one images.py writes')
     iid = [v for o, v in options if o == '--iidfile']
-    if len(iid) > 1:
-        guard_refuse('a build writes one --iidfile')
     for value in iid:
         _workdir_ok(value)
     return tags, (iid[0] if iid else '')
@@ -2061,10 +2056,7 @@ def _check_pinned(kind, words):
     the canary listener only writes into a scratch directory this process recorded or an image build's own canary directory; the tree hasher only reads
     a mount `podman image mount` printed to this process or a scratch directory; the remover only removes a scratch directory this process recorded,
     given the device and inode recorded when it was made."""
-    judge = {'canary': _check_pinned_canary, 'treehash': _check_pinned_treehash, 'remover': _check_pinned_remover}.get(kind)
-    if judge is None:
-        guard_refuse('a pinned code object of this kind has no judgement')
-    judge(words)
+    {'canary': _check_pinned_canary, 'treehash': _check_pinned_treehash, 'remover': _check_pinned_remover}[kind](words)
 
 
 def _check_pinned_canary(words):
@@ -5817,22 +5809,31 @@ def _check_vendor_secrets_link(source, name):
     return where
 
 
+def _lstat_or_none(walked, where):
+    """`os.lstat(walked)`, or None when nothing is there (Podman's copy skips an entry whose target is absent); a path that cannot be looked at is a refusal."""
+    try:
+        return os.lstat(walked)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        refuse(f'refused: {walked} could not be looked at ({error.__class__.__name__}), so the target of {where} cannot be ruled out')
+
+
 def _check_vendor_secrets_target(where, name):
     """The target of the vendor link `where` does not exist, and nothing on the way to it is a link or cannot be looked at."""
     parts = VENDOR_SECRETS_TARGETS[name].strip('/').split('/')
     walked = host_root()
-    for index, part in enumerate(parts):
+    for part in parts[:-1]:
         walked += '/' + part
-        try:
-            step = os.lstat(walked)
-        except (FileNotFoundError, NotADirectoryError):
-            break                                                   # absent: Podman's copy skips the entry
-        except OSError as error:
-            refuse(f'refused: {walked} could not be looked at ({error.__class__.__name__}), so the target of {where} cannot be ruled out')
-        if index == len(parts) - 1:
-            refuse(f'refused: {walked}, the target of {where}, exists: its content would be copied into every box at /run/secrets')
+        step = _lstat_or_none(walked, where)
+        if step is None:
+            return
         if stat.S_ISLNK(step.st_mode):
             refuse(f'refused: {walked}, on the way to the target of {where}, is a link, so the target cannot be ruled out')
+    walked += '/' + parts[-1]
+    if _lstat_or_none(walked, where) is not None:
+        refuse(f'refused: {walked}, the target of {where}, exists: its content would be copied into every box at /run/secrets')
+
 
 def check_vendor_secrets_source():
     """The source of the vendor mounts.conf line, `/usr/share/rhel/secrets` (below the host's root in a distrobox), must copy nothing into
@@ -6030,13 +6031,12 @@ def cmd_mcp_cli(argv, *, stdin=None, stdout=None, stderr=None):
             session.finish()
 
 
-def run_oneshot(command, session, stdout, stderr, *, deadline=None, scope=None, caps=None):
+def run_oneshot(command, session, stdout, stderr, *, scope, deadline=None, caps=None):
     deadline = CLI_DEADLINE if deadline is None else deadline
     out_cap, err_cap = caps or (CLI_STDOUT_CAP, CLI_STDERR_CAP)
     proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
                  start_new_session=True, bufsize=0)
-    if scope is not None:
-        scope.child = proc
+    scope.child = proc
 
     def on_cap():
         kill_group(proc)
@@ -6365,21 +6365,9 @@ def cmd_image(argv):
         refuse_networked('image build ' + argv[1] + ': the build fetches packages')          # before anything is looked at or started; an image already built and verified stays usable (image verify)
     find_app_repo()
     images = import_lane('images')
-    action, kind = argv
-    options = {}
-    if action == 'build' and kind == 'browsers':
-        # the installed tree is judged before images.py copies playwright out of it (S1: it does not re-verify the tree)
-        _, app = find_app()
-        toolchain = import_lane('toolchain')
-        try:
-            base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
-        except toolchain.CheckError as exc:
-            refuse(f'refused: {exc}')
-        check_install_tree(app, base)
-        options['modules'] = app / 'node_modules'
+    action, kind = argv                                       # only `verify` is left here: `build` was refused above, and its browsers branch (the install tree judged first) comes back with the relay
     try:
-        record = images.build(kind, host=HostRunner(), **options) if action == 'build' \
-            else images.verify(kind, host=HostRunner())
+        record = images.verify(kind, host=HostRunner())
     except images.CheckError as exc:
         refuse(f'refused: {exc}')
     sys.stdout.write(f'{action} {kind}: ok id={record.get("id", "")}\n')
@@ -6392,12 +6380,6 @@ def find_app_repo():
 
 def cmd_refresh_docs(argv):
     refuse_networked('refresh-docs: its install box has a network')                 # before anything is looked at or started; there is no part of the refresh that runs without it
-    find_app_repo()
-    module = import_lane('svelte_docs')
-    entry = getattr(module, 'main', None)
-    if entry is None:
-        refuse('refused: svelte_docs.py has no entry point')
-    return int(entry(['refresh', *argv]) or 0)
 
 
 def cmd_clean_scratch(args, stdout=None):

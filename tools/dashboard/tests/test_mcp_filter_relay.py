@@ -13,10 +13,12 @@ from unittest import mock
 from tools.dashboard import box, mcp_filter as mf
 from tools.dashboard.tests import mcp_filter_support as sup
 from tools.dashboard.tests.mcp_filter_support import line, request
+from tools.dashboard.tests.thread_guard import NoThreadLeft
 
 SCRIPT = sup.ROOT / 'tools' / 'dashboard' / 'mcp_filter.py'
 WAIT = 15.0
 SOON = 3.0        # how soon the server must see EOF after the client closes: far below any grace period
+GRACE = 0.5      # the relay's wait for the server after the client ended, unless a test passes its own: short, so that the reader thread a test leaves behind ends before the cleanup that waits for it (it was 60 s)
 
 
 class Rig:
@@ -44,7 +46,7 @@ class Rig:
         self.logs = []
         self.result = None
         self.kwargs = dict(kwargs)
-        self.kwargs.setdefault('eof_grace', 60.0)       # far above every wait: a test cannot pass by the grace running out
+        self.kwargs.setdefault('eof_grace', GRACE)       # a test that depends on the grace passes its own
         self.kwargs.setdefault('on_kill', self.killed.set)
         self.kwargs.setdefault('log', self.logs.append)
         self.write_lock = threading.Lock()
@@ -161,7 +163,7 @@ def _quiet_close(f):
         pass
 
 
-class RelayCase(unittest.TestCase):
+class RelayCase(NoThreadLeft):
     def rig(self, handler=None, **kwargs):
         r = Rig(handler, **kwargs)
         self.addCleanup(r.close)
@@ -260,7 +262,7 @@ class ClosingTests(RelayCase):
         def handler(body):
             time.sleep(0.2)
             return [{'jsonrpc': '2.0', 'id': json.loads(body)['id'], 'result': {}}]
-        rig = self.rig(handler)
+        rig = self.rig(handler, eof_grace=60.0)           # this test measures a reply arriving inside the grace: the original, far larger value
         rig.client_send(request('ping', 1))
         rig.client_close()
         self.assertTrue(rig.server_eof.wait(SOON), 'EOF reaches the server at once, while its reply is still pending')
@@ -738,7 +740,7 @@ class _RunRelayMixin:
         def relay():
             result['status'] = mf.relay(client_in, client_out if client_out is not None else _Boom(RuntimeError, 'none'),
                                         server_in if server_in is not None else real_server_in,
-                                        server_out, on_kill=on_kill or killed.set, log=log, eof_grace=60.0)
+                                        server_out, on_kill=on_kill or killed.set, log=log, eof_grace=GRACE)
             done.set()
 
         def server_exits():                               # a server that closes its stdout by itself, whatever it was sent
@@ -794,7 +796,7 @@ class _Late:
         pass
 
 
-class WriterThreadCrashTests(_RunRelayMixin, unittest.TestCase):
+class WriterThreadCrashTests(_RunRelayMixin, NoThreadLeft):
     """Fix round 3, R2-N1. C.6: "Any exception in a relay thread kills the child and exits non-zero". The writer threads caught
     only OSError and ValueError, so any other exception ended the thread silently: the relay kept running, queued every later
     line into a dead writer, and returned 0 when the client closed. The client stays connected in every test here (no EOF is
@@ -877,7 +879,7 @@ class WriterThreadCrashTests(_RunRelayMixin, unittest.TestCase):
                 self.assertContained(escaped)
 
 
-class HandlerFailureTests(_RunRelayMixin, unittest.TestCase):
+class HandlerFailureTests(_RunRelayMixin, NoThreadLeft):
     """Fix round 6, R5-N1. C.6: "Any exception in a relay thread kills the child and exits non-zero". A writer whose exception handler
     itself raised (here: the failure's type name cannot be read, as when a MemoryError hits the formatting) died with no recorded
     reason, and the relay treated "no recorded failure" as a clean end. A failure is now recorded first, as a constant; formatting
@@ -932,7 +934,7 @@ class HandlerFailureTests(_RunRelayMixin, unittest.TestCase):
 
         def run():
             result['status'] = mf.relay(client_in, _Boom(RuntimeError, 'none'), _Boom(RuntimeError, 'none'), server_out,
-                                        on_kill=lambda: kills.append(1), eof_grace=60.0)
+                                        on_kill=lambda: kills.append(1), eof_grace=GRACE)
             done.set()
         threading.Thread(target=run, daemon=True).start()
         return done.wait(5.0), result.get('status'), kills
@@ -950,7 +952,7 @@ class HandlerFailureTests(_RunRelayMixin, unittest.TestCase):
         self.assertEqual(len(kills), 1)
 
 
-class LateWriterFailureTests(_RunRelayMixin, unittest.TestCase):
+class LateWriterFailureTests(_RunRelayMixin, NoThreadLeft):
     """Fix round 4, R3-N1. C.6: "Any exception in a relay thread kills the child and exits non-zero". After the clean end was
     recorded (client EOF, the server drained) a writer could still fail, or stay blocked past the join, and relay() returned 0
     without a kill or a log. Here the client sends one ping and closes; the server answers and exits; the client's writer is slow
@@ -1134,7 +1136,7 @@ class LateWriterFailureTests(_RunRelayMixin, unittest.TestCase):
         self.assertEqual(kills, [])
 
 
-class CliTests(unittest.TestCase):
+class CliTests(NoThreadLeft):
     """mcp_filter.py -- <command>: the standalone use, against a throwaway fake server process (a file of tests/helpers)."""
     HELPERS = SCRIPT.parent / 'tests' / 'helpers'
     FAKE = str(HELPERS / 'fake_mcp_ping.py')

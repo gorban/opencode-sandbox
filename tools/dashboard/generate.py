@@ -214,6 +214,10 @@ def http_fetch(url, cap=TARBALL_CAP):
         with opener.open(req, timeout=60) as resp:
             data = resp.read(cap + 1)
     except (OSError, ValueError) as exc:              # URLError is an OSError
+        try:
+            exc.close()                               # an HTTPError holds the response: release it, only its type is kept
+        except AttributeError:
+            pass                                      # the other errors hold nothing
         raise CannotCheck('cannot fetch %s: %s' % (url, type(exc).__name__))
     if len(data) > cap:
         raise GenError('tarball over %d bytes: %s' % (cap, url))

@@ -750,14 +750,6 @@ def skill_reference(path):
     return None
 
 
-def is_allowed_dot_path(path):
-    if path in allowed_dot_files():
-        return True
-    if skill_reference(path):
-        return True
-    return False
-
-
 def check_paths(tree, rep, entries=None):
     """Every rule that looks at paths, modes and names only (no content)."""
     entries = tree.entries() if entries is None else entries
@@ -1161,8 +1153,6 @@ def check_agent_file(path, kind, data, rep):
     if text is None:
         return
     for rule_id, line, message in scan_markdown(text, kind, ALLOWED_AT_LINES.get(kind, ())):
-        if kind == 'reference' and rule_id in (R_AT, R_FENCE, R_BANG):
-            continue
         rep.fail(rule_id, path, 'line %d: %s' % (line, message))
     if kind in ('skill', 'agent'):
         expected = path.split('/')[-2] if kind == 'skill' else path.rsplit('/', 1)[-1][:-3]

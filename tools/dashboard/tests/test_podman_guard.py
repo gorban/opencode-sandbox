@@ -8,6 +8,7 @@ Nothing here starts Podman: the host is a fake (box.fake_host, the one fixture) 
 log, and every refusal is checked twice, by the guard's exception (with its reason) and by the log not growing."""
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import pwd
 import re
 import secrets
 import shutil
+import socket
 import sys
 import stat
 import subprocess
@@ -3428,6 +3430,854 @@ class StopFlags(Base):
     def test_a_flag_that_is_no_stop_flag_is_still_not_on_the_list(self):
         for flags in (['--stop-sig=SIGTERM'], ['--stop-timeouts=10'], ['--stop-signal-x=SIGTERM'], ['--time=10'], ['-t', '10']):
             self.assertRefused(self.argv('stopnon', *flags))
+
+
+class PrivateBox:
+    """box.py compiled a second time under its own file name, in a namespace of its own, with `sys.addaudithook` captured instead of installed.
+
+    The audit hook's judges are not seen by a line tracer while the interpreter runs them as a hook (tracing is off for the duration of a hook), and the copy
+    gets the hook as a plain function: the tests below call it with the events that the tests of `AuditHook` raise through `sys.audit`, and ask for
+    the same outcomes. Nothing here installs a second hook, replaces anything in `box`, or changes what the real hook decides: the copy has a
+    registry, window and anchors of its own, and its start anchor is a function of these tests."""
+
+    def __init__(self, **trusted):
+        path = box.__file__
+        with open(path, 'rb') as stream:
+            code = compile(stream.read(), path, 'exec')
+        self.namespace = {'__name__': box.__name__, '__file__': path}         # the package name: a copy under another name is refused by the module's own check
+        hooks = []
+        with mock.patch.object(sys, 'addaudithook', hooks.append):
+            exec(code, self.namespace)
+        if len(hooks) != 1:
+            raise RuntimeError("box.py installs exactly one audit hook")
+        self.hook = hooks[0]
+        self.refused = self.namespace['PodmanRefused']
+        self.seen = self.namespace["_REGISTRY"]
+        if trusted:                                                            # anchors that the copy binds from the account's own directories, bound to scratch ones instead
+            self.namespace["_TRUSTED"] = types.MappingProxyType({**self.namespace["_TRUSTED"], **trusted})
+
+    def arm(self, function):
+        self.namespace['_ARM'](function.__code__)
+
+    def window(self, mode, words, env, cwd=None):
+        return self.namespace['_ENTER'](mode, words, env, cwd)
+
+
+# a function whose code stands in for box.start's (or the supervisor's execute's), and one that does not
+def executor_frame(hook, event, arguments):
+    return hook(event, arguments)
+
+
+def other_frame(hook, event, arguments):
+    return hook(event, arguments)
+
+
+# the frames of the standard library's subprocess module that the judge steps over, and of ctypes (its own package directory)
+_THROUGH = {}
+exec(compile("def through(hook, event, arguments):\n    return hook(event, arguments)\n\n\nclass Popen:\n    hook = arguments = None\n    outcome = []\n\n    def __init__(self, *args, **kwargs):\n        Popen.outcome.append(through(Popen.hook, 'subprocess.Popen', Popen.arguments))\n        raise OSError('stop after the judged event')\n", subprocess.__file__, "exec"), _THROUGH)
+_CTYPES_FRAME = {}
+exec(compile("def inside(hook, event, arguments):\n    return hook(event, arguments)\n\n\nclass Library:\n    hook = None\n    seen = []\n\n    def prctl(self, *arguments):\n        Library.seen.append(Library.hook('ctypes.call_function', ('prctl', arguments)))\n        return 0\n", "/usr/lib/python3/ctypes/__init__.py", "exec"), _CTYPES_FRAME)
+
+
+def through_subprocess(hook, event, arguments):
+    return _THROUGH['through'](hook, event, arguments)
+
+
+class AuditHookBodies(unittest.TestCase):
+    """The same outcomes as `AuditHook`, asked of a private copy of the hook that is called as a function (see PrivateBox), so that the
+    judges' own lines run as ordinary calls."""
+
+    OUTSIDE = 'outside the executor'
+
+    def release(self):
+        """The frames the tests call the hook from hold the copy's hook between tests; they let go of it here, so the copy and its namespace are collected."""
+        for holder in (_THROUGH["Popen"], _CTYPES_FRAME["Library"]):
+            holder.hook = None
+        _THROUGH["Popen"].arguments = None
+        del _THROUGH["Popen"].outcome[:]
+        del _CTYPES_FRAME["Library"].seen[:]
+
+    def setUp(self):
+        self.copy = PrivateBox()
+        self.addCleanup(self.release)
+        self.addCleanup(self.copy.namespace['_REGISTRY'].scratch.clear)
+
+    def scratch(self):
+        top = self.copy.namespace['make_scratch_dir']('oc-box-scratch-')
+        self.addCleanup(shutil.rmtree, top, True)
+        return top
+
+    def refused(self, event, arguments, pattern=OUTSIDE, caller=other_frame):
+        with self.assertRaisesRegex(self.copy.refused, pattern):
+            caller(self.copy.hook, event, arguments)
+
+    # -- what is judged at all
+    def test_the_copy_is_a_second_executor_not_the_real_one(self):
+        self.assertIsNot(self.copy.namespace['_REGISTRY'], box._REGISTRY)
+        self.assertIsNot(self.copy.refused, box.PodmanRefused)
+        self.assertEqual(self.copy.namespace['START_EVENTS'], box.START_EVENTS)
+
+    def test_an_event_that_starts_nothing_is_left_alone(self):
+        for event, arguments in (('open', ('/etc/hostname', 'r', 0)), ('os.chdir', ('/',)), ('socket.bind', (None, ('127.0.0.1', 0))), ('import', ('x',))):
+            with self.subTest(event):
+                self.assertIsNone(other_frame(self.copy.hook, event, arguments))
+
+    def test_every_process_start_event_is_refused_outside_the_executor(self):
+        for event, args in (('subprocess.Popen', ('/usr/bin/sleep', ['sleep', '0'], None, None)), ('os.system', ('sleep 0',)),
+                            ('os.exec', ('/usr/bin/sleep', ['sleep', '0'], None)), ('os.posix_spawn', ('/usr/bin/sleep', ['sleep', '0'], None)),
+                            ('os.spawn', (0, '/usr/bin/sleep', ['sleep', '0'], None)), ('os.fork', ()), ('os.forkpty', ()), ('pty.spawn', (['sleep'],)),
+                            ('pty.fork', ()), ('os.popen', ('sleep 0',)), ('os.startfile', ('x',)),
+                            ('_posixsubprocess.fork_exec', ([b'sleep'], [b'/usr/bin/sleep'], True, (), None, None))):
+            with self.subTest(event):
+                self.refused(event, args)
+                self.refused(event, args, caller=through_subprocess)               # the standard library's frames are stepped over: what is below them is another function of these tests
+        for event in ('ctypes.dlopen', 'ctypes.dlsym', 'ctypes.call_function', 'ctypes.cdata'):
+            with self.subTest(event):
+                self.refused(event, ('libc.so.6',))
+
+    def test_the_refusal_names_the_event_and_the_one_way_to_start(self):
+        with self.assertRaises(self.copy.refused) as raised:
+            other_frame(self.copy.hook, 'os.system', ('sleep 0',))
+        self.assertEqual(str(raised.exception), "refused: Podman guard: os.system outside the executor: a process starts only through box.start (box.py's audit hook)")
+        self.assertEqual(raised.exception.code, 1)
+
+    # -- the executor's own frame, inside a window
+    def test_the_start_window_lets_the_judged_start_through_and_nothing_else(self):
+        words, env = ['/usr/bin/sleep', '0'], {'PATH': '/usr/bin:/bin'}
+        self.copy.arm(executor_frame)
+        popen = ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, env)
+        with self.copy.window('start', words, env):
+            self.assertIsNone(executor_frame(self.copy.hook, 'subprocess.Popen', popen))
+            self.assertIsNone(executor_frame(self.copy.hook, 'os.posix_spawn', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], env)))       # after the judged Popen
+            self.refused('subprocess.Popen', popen)                                                   # not the executor's frame
+        self.refused('subprocess.Popen', popen, caller=executor_frame)                                # no window any more
+
+    def test_a_subprocess_frame_is_stepped_over_to_the_executor_below_it(self):
+        env = {"PATH": "/usr/bin:/bin"}
+        popen = ("/usr/bin/sleep", ["/usr/bin/sleep", "0"], None, env)
+        self.copy.arm(through_subprocess)                                      # the anchor is the function that calls the library frame, not the library frame
+        with self.copy.window("start", ["/usr/bin/sleep", "0"], env):
+            self.assertIsNone(through_subprocess(self.copy.hook, "subprocess.Popen", popen))
+            self.refused("subprocess.Popen", popen, caller=executor_frame)            # another function is not the anchor
+
+    def test_a_window_alone_is_not_enough_without_the_judged_popen_first(self):
+        env = {'PATH': '/usr/bin:/bin'}
+        self.copy.arm(executor_frame)
+        with self.copy.window('start', ['/usr/bin/sleep', '0'], env):
+            with self.assertRaisesRegex(self.copy.refused, 'without the judged Popen before it'):
+                executor_frame(self.copy.hook, 'os.system', ('sleep 0',))
+            with self.assertRaisesRegex(self.copy.refused, 'without the judged Popen before it'):
+                executor_frame(self.copy.hook, 'os.fork', ())
+
+    def test_the_window_admits_exactly_the_judged_argv_environment_and_directory(self):
+        base = {'PATH': '/usr/bin:/bin'}
+        words = ['/usr/bin/sleep', '0']
+        self.copy.arm(executor_frame)
+
+        class Dict(dict):
+            pass
+
+        class Equal:
+            def __eq__(self, other):
+                return other == '/usr/bin/sleep'
+        for label, args, event_env, cwd, event_cwd in (
+                ('another program', ('/usr/bin/sh', ['/usr/bin/sh', '0'], None, base), None, None, None),
+                ('another executable word', ('/usr/bin/sh', ['/usr/bin/sleep', '0'], None, base), None, None, None),
+                ('one more word', ('/usr/bin/sleep', ['/usr/bin/sleep', '0', 'x'], None, base), None, None, None),
+                ('another second word', ('/usr/bin/sleep', ['/usr/bin/sleep', '1'], None, base), None, None, None),
+                ('an equal environment that is another object', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, dict(base)), None, None, None),
+                ('another directory', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], '/var', base), None, '/tmp', '/var'),
+                ('a directory where none was judged', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], '/var', base), None, None, '/var'),
+                ('no directory where one was judged', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, base), None, '/tmp', None)):
+            with self.subTest(label), self.copy.window('start', words, base, cwd):
+                with self.assertRaisesRegex(self.copy.refused, 'judged ones'):
+                    executor_frame(self.copy.hook, 'subprocess.Popen', args)
+        # the directory is compared as a path, whatever its type; an event without one is the judged one when none was
+        with self.copy.window('start', words, base, pathlib.Path('/tmp')):
+            self.assertIsNone(executor_frame(self.copy.hook, 'subprocess.Popen', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], '/tmp', base)))
+        with self.copy.window('start', words, base):
+            self.assertIsNone(executor_frame(self.copy.hook, 'subprocess.Popen', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, base)))
+        # an environment that is not a plain dict, one changed after the window opened, an argument that merely compares equal to a word
+        changing = dict(base)
+        with self.copy.window('start', words, changing):
+            changing['INJECTED'] = 'x'
+            with self.assertRaisesRegex(self.copy.refused, 'contents are not the ones'):
+                executor_frame(self.copy.hook, 'subprocess.Popen', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, changing))
+        subclassed = Dict(base)
+        with self.copy.window('start', words, subclassed):
+            with self.assertRaisesRegex(self.copy.refused, 'contents are not the ones'):
+                executor_frame(self.copy.hook, 'subprocess.Popen', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, subclassed))
+        with self.copy.window('start', words, base):
+            with self.assertRaisesRegex(self.copy.refused, 'contents are not the ones'):
+                executor_frame(self.copy.hook, 'subprocess.Popen', ('/usr/bin/sleep', [Equal(), '0'], None, base))
+
+    def test_a_str_or_bytes_subclass_is_refused_in_the_argv_the_environment_and_a_dict(self):
+        class Word(str):
+            pass
+
+        class Raw(bytes):
+            pass
+        base = {'PATH': '/usr/bin:/bin'}
+        self.copy.arm(executor_frame)
+        with self.copy.window('start', ['/usr/bin/sleep', '0'], base):
+            for label, arguments in (('a word', ('/usr/bin/sleep', [Word('/usr/bin/sleep'), '0'], None, base)),
+                                     ('a bytes word', ('/usr/bin/sleep', ['/usr/bin/sleep', Raw(b'0')], None, base)),
+                                     ('an environment name', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, {Word('PATH'): '/usr/bin:/bin'})),
+                                     ('an environment value', ('/usr/bin/sleep', ['/usr/bin/sleep', '0'], None, {'PATH': Word('/usr/bin:/bin')})),
+                                     ('a tuple item', ('/usr/bin/sleep', (('A', Word('b')),), None, base)),
+                                     ('the executable', (Word('/usr/bin/sleep'), ['/usr/bin/sleep', '0'], None, base))):
+                with self.subTest(label), self.assertRaisesRegex(self.copy.refused, 'str or bytes subclass'):
+                    executor_frame(self.copy.hook, 'subprocess.Popen', arguments)
+            with self.assertRaisesRegex(self.copy.refused, 'str or bytes subclass'):
+                executor_frame(self.copy.hook, 'os.posix_spawn', ('/usr/bin/sleep', [Word('x')], base))
+
+    def test_the_supervised_window_is_the_supervisors_execute_by_code_identity(self):
+        from tools.dashboard import supervisor
+        env = {"PATH": "/usr/bin:/bin"}
+        popen = ("/usr/bin/sleep", ["/usr/bin/sleep", "0"], None, env)
+        self.copy.arm(executor_frame)                                          # the start anchor is not the supervisor's
+        library = _THROUGH["Popen"]
+        library.hook, library.arguments = self.copy.hook, popen
+        del library.outcome[:]
+
+        class Library:
+            """The supervisor's own `subprocess` name: a Popen of the library's own file, which raises the event the real one does and starts nothing."""
+            Popen = library
+            DEVNULL, STDOUT = subprocess.DEVNULL, subprocess.STDOUT
+        with self.copy.window("supervised", ["/usr/bin/sleep", "0"], env), mock.patch.object(supervisor, "subprocess", Library):
+            with self.assertRaisesRegex(OSError, "stop after the judged event"), open(os.devnull, "w") as log:
+                supervisor.Supervisor().execute(["/usr/bin/sleep", "0"], cwd=None, env=env, log=log, timeout=1)
+        self.assertEqual(library.outcome, [None])                              # let through: the frame below the library's is `execute`'s own code
+        with self.copy.window("supervised", ["/usr/bin/sleep", "0"], env):
+            self.refused("subprocess.Popen", popen, caller=through_subprocess)    # a function of these tests is not the supervisor's
+            self.refused("os.system", ("sleep 0",), caller=executor_frame)
+        del library.outcome[:]
+        with self.copy.window("start", ["/usr/bin/sleep", "0"], env), mock.patch.object(supervisor, "subprocess", Library):
+            with self.assertRaisesRegex(self.copy.refused, self.OUTSIDE), open(os.devnull, "w") as log:
+                supervisor.Supervisor().execute(["/usr/bin/sleep", "0"], cwd=None, env=env, log=log, timeout=1)       # in a start window the supervisor's code is not the anchor
+        self.assertEqual(library.outcome, [])
+
+    # -- ctypes
+    def test_ctypes_is_allowed_from_the_supervisors_prctl_code_object_and_from_nothing_else(self):
+        import types as types_module
+        from tools.dashboard import supervisor
+        inside = _CTYPES_FRAME["inside"]
+        library = _CTYPES_FRAME["Library"]
+        library.hook = hook = self.copy.hook
+        seen = library.seen
+        del seen[:]
+        stub = types_module.SimpleNamespace(CDLL=lambda *a, **k: library(), get_errno=lambda: 0)
+        prctl = types_module.FunctionType(supervisor.prctl.__code__, {'ctypes': stub, 'os': os})        # the same code object as the supervisor's own function
+        prctl(supervisor.PR_GET_CHILD_SUBREAPER, 0)
+        self.assertEqual(seen, [None])
+        namespace = {'ctypes': stub, 'os': os}
+        exec(compile('def prctl(a, b):\n    return ctypes.CDLL(None).prctl(a, b)\n', supervisor.__file__, 'exec'), namespace)
+        with self.assertRaisesRegex(self.copy.refused, self.OUTSIDE):
+            namespace['prctl'](0, 0)                                           # a function of that name in that file is not its code object
+        self.assertEqual(seen, [None])
+        with self.assertRaisesRegex(self.copy.refused, self.OUTSIDE):
+            inside(hook, 'ctypes.dlopen', ('libc.so.6',))                      # a ctypes frame with these tests' own function below
+
+    # -- UNIX sockets
+    def socket_event(self, address, event='socket.connect', *, arguments=None):
+        return other_frame(self.copy.hook, event, (object(), address) if arguments is None else arguments)
+
+    def test_a_socket_event_with_no_address_or_an_ip_address_is_not_judged(self):
+        self.assertIsNone(self.socket_event(None))
+        self.assertIsNone(self.socket_event(('127.0.0.1', 80)))
+        self.assertIsNone(self.socket_event(None, arguments=()))
+        self.assertIsNone(self.socket_event(None, arguments=(object(),)))
+
+    def test_a_unix_address_outside_a_scratch_directory_is_refused(self):
+        why = 'to a UNIX socket outside a scratch directory of this process'
+        top = self.scratch()
+        for event in sorted(self.copy.namespace['SOCKET_EVENTS']):
+            for address, reason in (('/run/user/1000/podman/podman.sock', 'is not under'), (b'/var/run/docker.sock', 'is not under'), ('relative.sock', 'normalised absolute'),
+                                    ('', 'abstract, empty or unreadable'), (b'', 'abstract, empty or unreadable'), ('\0abstract', 'abstract, empty or unreadable'),
+                                    (b'\0dbus', 'abstract, empty or unreadable'), (3, 'neither a plain str'), (bytearray(b'/tmp/x'), 'neither a plain str'),
+                                    (pathlib.Path(top + '/s'), 'neither a plain str'), ('/tmp/oc-box-scratch-zzzzzz/s', 'not below a scratch directory this process made')):
+                with self.subTest(event=event, address=address), self.assertRaisesRegex(self.copy.refused, why + '.*' + reason):
+                    self.socket_event(address, event)
+
+    def test_a_str_or_bytes_subclass_address_is_refused(self):
+        class Path(str):
+            pass
+
+        class Raw(bytes):
+            pass
+        top = self.scratch()
+        for address in (Path(top + '/s'), Raw(top.encode() + b'/s')):
+            with self.subTest(address), self.assertRaisesRegex(self.copy.refused, 'neither a plain str'):
+                self.socket_event(address)
+
+    def test_an_address_below_a_scratch_directory_of_this_process_is_let_through(self):
+        top = self.scratch()
+        self.assertIsNone(self.socket_event(top + '/missing.sock'))             # nothing there: the connection itself fails
+        self.assertIsNone(self.socket_event((top + '/missing.sock').encode()))
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(top + '/s.sock')
+        self.assertIsNone(self.socket_event(top + '/s.sock', 'socket.sendto'))
+        self.assertIsNone(self.socket_event(top + '/s.sock', 'socket.sendmsg'))
+
+    def test_a_hard_link_into_scratch_can_stand_for_a_socket_elsewhere_and_is_refused(self):
+        top = self.scratch()
+        pathlib.Path(top + '/file').write_text('x')
+        os.link(top + '/file', top + '/linked')
+        with self.assertRaisesRegex(self.copy.refused, 'its target has 2 links'):
+            self.socket_event(top + '/linked')
+        with self.assertRaisesRegex(self.copy.refused, 'its target has 2 links'):
+            self.socket_event(top + '/file')
+
+    def test_a_link_a_foreign_directory_and_an_unexaminable_path_are_refused(self):
+        top = self.scratch()
+        os.symlink('/run', top + '/via')
+        with self.assertRaisesRegex(self.copy.refused, 'has a link in it'):
+            self.socket_event(top + '/via/podman.sock')
+        pathlib.Path(top + '/plain').write_text('x')
+        with self.assertRaisesRegex(self.copy.refused, 'cannot be examined'):
+            self.socket_event(top + '/plain/below.sock')                       # ENOTDIR: the scratch walk cannot look below a file
+        real = os.lstat
+        target = top + '/plain'
+        calls = []
+
+        def lstat(path, *args, **kwargs):
+            if path == target:
+                calls.append(path)
+                if len(calls) > 1:                                             # the walk looked at it once; the judge's own look is the second
+                    raise PermissionError(13, 'denied')
+            return real(path, *args, **kwargs)
+        with mock.patch.object(os, 'lstat', lstat), self.assertRaisesRegex(self.copy.refused, r'plain cannot be examined \(PermissionError\)'):
+            self.socket_event(target)
+
+    def test_the_judge_waits_when_the_module_is_not_yet_defined(self):
+        """The hook is installed in the middle of the module's own import: until `_TRUSTED` and the path walk exist nothing is judged."""
+        namespace = self.copy.namespace
+        trusted = namespace.pop('_TRUSTED')
+        try:
+            self.assertIsNone(self.socket_event('/run/user/1000/podman/podman.sock'))
+        finally:
+            namespace['_TRUSTED'] = trusted
+        walk = namespace.pop('checked_scratch_path')
+        try:
+            self.assertIsNone(self.socket_event('/run/user/1000/podman/podman.sock'))
+        finally:
+            namespace['checked_scratch_path'] = walk
+        with self.assertRaises(self.copy.refused):
+            self.socket_event('/run/user/1000/podman/podman.sock')
+
+    def test_without_the_kill_switch_no_socket_is_judged(self):
+        namespace = self.copy.namespace
+        trusted = namespace['_TRUSTED']
+        namespace['_TRUSTED'] = types.MappingProxyType({**trusted, 'latch': False})
+        try:
+            self.assertIsNone(self.socket_event('/run/user/1000/podman/podman.sock'))
+            self.assertIsNone(self.socket_event(3))
+        finally:
+            namespace['_TRUSTED'] = trusted
+
+
+class PrivateGuardFunctions(Base):
+    """Branches of the guard's own helpers that the public entry points reach only for values the product never passes (an object that is no container name, a directory that is
+    another user's, a file that is a pipe). Each is asked of the function itself, in the registry of the test."""
+
+    def test_a_container_that_is_not_a_name_or_an_id_and_an_image_that_is_not_an_id_are_not_recorded(self):
+        for ref in (5, None, 'not-ours', 'g' * 64, ('x',)):
+            with self.subTest(ref), self.assertRaisesRegex(box.PodmanRefused, 'neither one of this lane.s container names nor a 64-hex'):
+                box._record_container(ref)
+        for ident in (5, None, 'zz', 'a' * 63, 'A' * 64):
+            with self.subTest(ident), self.assertRaisesRegex(box.PodmanRefused, 'is not an image ID'):
+                box._record_image(ident)
+        self.assertEqual(box.registry_contents()['images'], frozenset())
+
+    def test_an_owner_marker_that_is_not_a_regular_file_is_no_marker(self):
+        os.unlink(os.path.join(self.top, box.OWNER_MARKER))
+        os.mkfifo(os.path.join(self.top, box.OWNER_MARKER))
+        self.assertIsNone(box._read_owner_marker(self.top))
+
+    def test_a_voucher_in_a_directory_that_is_not_the_recorded_one_is_none(self):
+        self.assertFalse(box._scratch_vouched('/tmp/not-a-scratch-directory', 1, 2, os.getpid(), 'a' * 32, 0))
+        voucher = os.path.join(self.top, box.SCRATCH_VOUCHER + str(os.getpid()))
+        pathlib.Path(voucher).write_text("n")
+        info = os.lstat(self.top)
+        box._remove_vouchers([["/tmp/not-a-scratch-directory", 1, 2], [self.top, info.st_dev, info.st_ino]], os.getpid())          # the entry that is not the recorded directory is skipped, the next one is cleaned
+        self.assertFalse(os.path.exists(voucher))
+    def test_a_scratch_top_that_is_another_users_is_refused(self):
+        with mock.patch.object(os, 'getuid', lambda: os.geteuid() + 1), self.assertRaisesRegex(box.PodmanRefused, 'is not owned by the user'):
+            box.checked_scratch_path(self.top)
+
+    def test_only_a_plain_tmp_is_scratch_base_in_a_copy_that_binds_a_link(self):
+        link = self.top + '/tmp-link'
+        os.symlink(self.top, link)
+        private = PrivateBox(scratch_base=link)
+        with self.assertRaisesRegex(private.refused, '/tmp is not a plain directory'):
+            private.namespace['system_tmp']()
+
+    def test_a_scratch_tree_that_is_gone_or_was_replaced_is_dropped_from_the_record_and_never_removed(self):
+        gone = box.make_scratch_dir('oc-box-scratch-')
+        shutil.rmtree(gone)
+        box.remove_scratch_tree(gone)
+        self.assertNotIn(gone, box.registry_contents()['scratch'])
+        replaced = box.make_scratch_dir('oc-box-scratch-')
+        self.addCleanup(shutil.rmtree, replaced, True)
+        self.addCleanup(shutil.rmtree, replaced + '.old', True)
+        recorded = box.registry_contents()['scratch']
+        self.assertIn(replaced, recorded)
+        seen = []
+        real = box.run_command
+
+        def swap(command, **kwargs):
+            seen.append(command.argv[-3:])
+            os.rename(replaced, replaced + '.old')                                            # the host side removed nothing, and the name now holds another directory
+            os.mkdir(replaced, 0o700)
+            return 0, b'', b''
+        with mock.patch.object(box, 'run_command', swap):
+            box.remove_scratch_tree(replaced)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(os.path.isdir(replaced))                                              # another directory than the recorded one: left alone
+        self.assertNotIn(replaced, box.registry_contents()['scratch'])
+
+        def vanish(command, **kwargs):
+            shutil.rmtree(command.argv[-3])
+            return 0, b'', b''
+        third = box.make_scratch_dir('oc-box-scratch-')
+        with mock.patch.object(box, 'run_command', vanish):
+            box.remove_scratch_tree(third)
+        self.assertFalse(os.path.exists(third))
+        self.assertNotIn(third, box.registry_contents()['scratch'])
+
+    def test_a_fake_that_cannot_be_read_and_a_fake_tree_hasher_with_no_hash_are_refused(self):
+        with mock.patch.object(os, 'read', side_effect=OSError(5, 'input/output error')):
+            with self.assertRaisesRegex(box.PodmanRefused, 'is not a small script'):
+                box._fake_script_ok(self.podman)
+        with self.assertRaisesRegex(box.PodmanRefused, 'named by a sha256'):
+            with box.fake_host(self.wrapper, self.podman, treehash=(self.cf, 'not-a-hash')):
+                pass
+        os.unlink(self.podman)
+        with self.assertRaisesRegex(box.PodmanRefused, 'is gone'):
+            box._fake_still_ok([self.podman])
+
+    def test_a_step_whose_arguments_cannot_be_judged_for_want_of_a_file_is_not_a_step(self):
+        tail = ['--name', box.NAME_PREFIX + 'a' * 32, IMAGE_ID]
+        with mock.patch.object(box, 'check_run_args', side_effect=OSError(2, 'gone')):
+            self.assertIsNone(box._step_for(tail))
+
+    def test_an_iidfile_that_is_not_a_regular_file_names_no_image(self):
+        directory = self.top + '/iid-dir'
+        os.mkdir(directory)
+        self.assertEqual(box._read_iidfile(directory), '')
+        self.assertEqual(box._read_iidfile(''), '')
+        self.assertEqual(box._read_iidfile(self.top + '/missing'), '')
+
+    def test_an_item_that_is_a_partial_or_a_cached_property_reaches_its_function(self):
+        import functools
+
+        def function():
+            return None
+        self.assertEqual(box._reached_from(functools.partial(function)), [function])
+        self.assertEqual(box._reached_from(functools.cached_property(function)), [function])
+        def outer():
+            def inner():
+                return later
+            cell = inner.__closure__[0]
+            if cell is None:
+                later = 1                                                                  # never run: the cell stays empty
+            return cell
+        empty = outer()                                                                    # a cell that holds nothing
+        self.assertEqual(box._cell_values(empty), [])
+
+    def test_a_frame_is_its_files_code_only_for_a_file_that_is_there_and_is_its_own(self):
+        code = (lambda: None).__code__
+        for glob, filename in (({}, '/x.py'), ({'__file__': 5}, '/x.py'), ({'__file__': 'x.py'}, '/x.py'), ({'__file__': '/x.py'}, 'x.py'),
+                               ({'__file__': '/a/x.py'}, '/b/x.py')):
+            with self.subTest(glob=glob, filename=filename):
+                frame = types.SimpleNamespace(f_globals=glob, f_code=code.replace(co_filename=filename))
+                self.assertFalse(box._equal_to_its_files_code(frame))
+        missing = self.top + '/missing.py'
+        self.assertFalse(box._equal_to_its_files_code(types.SimpleNamespace(f_globals={'__file__': missing}, f_code=code.replace(co_filename=missing))))
+        broken = self.top + '/broken.py'
+        pathlib.Path(broken).write_text('def (:\n')
+        self.assertFalse(box._equal_to_its_files_code(types.SimpleNamespace(f_globals={'__file__': broken}, f_code=code.replace(co_filename=broken))))
+
+    def test_the_lane_files_the_executor_listed_are_read_whole_even_in_short_reads(self):
+        path = os.path.join(box._TRUSTED['repo'], 'tools', 'dashboard', 'treehash.py')
+        self.assertIn(path, box._ENTRIES)
+        self.assertTrue(box._entry_ok(path))
+        real = os.read
+        calls = []
+
+        def short(fd, size):
+            calls.append(size)
+            return real(fd, 100 if len(calls) == 1 else size)                                  # the first read returns less than the file holds
+        with mock.patch.object(os, 'read', short):
+            self.assertTrue(box._entry_ok(path))
+        self.assertGreater(len(calls), 2)
+        for name in (path + '.missing', '/etc/hostname', 5, None):
+            self.assertFalse(box._entry_ok(name), name)
+        with mock.patch.object(box, '_ENTRIES', {self.top: 'x', **box._ENTRIES}):
+            self.assertFalse(box._entry_ok(self.top))                                       # a directory, not a regular file
+        self.assertFalse(box._entry_ok(os.path.join(box._TRUSTED["repo"], "tools", "dashboard", "gone.py")))
+
+    def test_only_the_two_siblings_load_and_only_as_the_file_that_was_listed(self):
+        with self.assertRaisesRegex(box.PodmanRefused, 'is not a module gate.py loads'):
+            box.load_module('gate')
+        with mock.patch.object(box, '_entry_ok', lambda path: False), self.assertRaisesRegex(box.PodmanRefused, 'is not the file box.py saw'):
+            box.load_module('toolchain')
+
+
+class PrivateAnchors(unittest.TestCase):
+    """What the guard decides from anchors it binds at import (the account's persistent directory, the scratch base, the real-host log, the kill switch), asked of a private copy of
+    box.py whose anchors are scratch directories of the test: the real ones are the account's, and no test may create anything there."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix='oc-private-anchors-')
+        self.root = os.path.realpath(self.root)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.persistent = self.root + '/persistent'
+        os.mkdir(self.persistent, 0o700)
+        self.private = PrivateBox(persistent=self.persistent)
+        self.ns = self.private.namespace
+        self.refused = self.private.refused
+
+    def test_a_build_directory_below_the_persistent_one_is_a_workdir_when_it_is_normalised(self):
+        build = self.persistent + '/build'
+        self.assertIsNone(self.ns['_workdir_ok'](build))
+        self.assertIsNone(self.ns['_workdir_ok'](build + '/image-a/context'))
+        with self.assertRaisesRegex(self.refused, 'is not normalised'):
+            self.ns['_workdir_ok'](build + '/a/../b')
+        with self.assertRaisesRegex(self.refused, 'is not normalised'):
+            self.ns['_workdir_ok'](build + '/a//b')
+        with self.assertRaisesRegex(self.refused, 'not under|not below'):
+            self.ns['_workdir_ok'](self.persistent + '/elsewhere')
+
+    def test_a_mount_source_is_the_persistent_directory_the_app_or_scratch_and_never_through_a_link(self):
+        link = self.root + '/link'
+        os.symlink(self.persistent, link)
+        self.assertIsNone(self.ns['_known_source'](self.persistent))
+        self.assertIsNone(self.ns['_known_source'](self.persistent + '/sessions'))
+        self.assertIsNone(self.ns['_known_source'](os.path.join(self.ns['_TRUSTED']['repo'], 'apps', 'dashboard')))
+        with self.assertRaisesRegex(self.refused, 'reached through a link'):
+            self.ns['_known_source'](link)
+
+    def test_the_canary_directory_of_an_image_build_is_the_users_and_not_a_link(self):
+        build = self.persistent + '/build'
+        canary = build + '/image-abc/canary-def'
+        os.makedirs(canary, 0o700)
+        self.assertIsNone(self.ns['_canary_dir_ok'](canary))
+        with self.assertRaisesRegex(self.refused, 'missing or reached through a link'):
+            self.ns['_canary_dir_ok'](build + '/image-abc/canary-missing')
+        os.symlink(canary, build + '/image-abc/canary-link')
+        with self.assertRaisesRegex(self.refused, 'missing or reached through a link'):
+            self.ns['_canary_dir_ok'](build + '/image-abc/canary-link')
+        with mock.patch.object(os, 'getuid', lambda: os.geteuid() + 1), self.assertRaisesRegex(self.refused, 'is not the user.s'):
+            self.ns['_canary_dir_ok'](canary)
+
+    def test_a_session_scratch_store_below_the_persistent_directory_is_read_not_written(self):
+        repo = self.persistent + '/scratch/' + 'a' * 32 + '/objects'
+        self.assertIsNone(self.ns["_git_repo_ok"](repo, writer=False, creating=False))
+        with self.assertRaisesRegex(self.refused, 'is not one the lane owns'):
+            self.ns["_git_repo_ok"](repo, writer=True, creating=False)
+        with self.assertRaisesRegex(self.refused, 'is not one the lane owns'):
+            self.ns["_git_repo_ok"](self.persistent + "/scratch/" + "z" * 32, writer=False, creating=False)
+
+    def test_the_accounts_persistent_directory_is_open_only_where_the_kill_switch_is_off(self):
+        open_switch = PrivateBox(latch=False)
+        self.assertEqual(open_switch.namespace["default_persistent"](), os.path.join(open_switch.namespace["account_home"](), ".local", "share", "oc-sandbox-dashboard"))
+
+    def test_the_kill_switch_refuses_the_real_persistent_directory(self):
+        with self.assertRaisesRegex(self.refused, 'persistent directory is not touched'):
+            self.ns['default_persistent']()
+
+    def test_no_real_host_log_means_no_line_and_a_log_that_cannot_be_opened_means_none_too(self):
+        private = PrivateBox(real_host_log='')
+        self.assertIsNone(private.namespace['_note_real_host']('refused', ['/usr/bin/podman', 'ps']))
+        log = self.root + '/log'
+        pathlib.Path(log).write_text('')
+        private = PrivateBox(real_host_log=log)
+        private.namespace['_note_real_host']('refused', ['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+        private.namespace['_note_real_host']('started', ['x'])
+        self.assertEqual(pathlib.Path(log).read_text(), f'refused pid={os.getpid()} a b c d e f\nstarted pid={os.getpid()} x\n')
+        private = PrivateBox(real_host_log=self.root + '/missing')
+        self.assertIsNone(private.namespace['_note_real_host']('refused', ['x']))
+        self.assertFalse(os.path.exists(self.root + '/missing'))
+
+    def test_a_child_of_a_process_with_a_log_inherits_it_and_one_without_inherits_none(self):
+        log = self.root + '/log'
+        child = PrivateBox(real_host_log=log).namespace['_child_env']({'PATH': '/usr/bin'})
+        self.assertEqual(child['OC_DASHBOARD_REAL_HOST_LOG'], log)
+        child = PrivateBox(real_host_log='').namespace['_child_env']({'PATH': '/usr/bin'})
+        self.assertNotIn('OC_DASHBOARD_REAL_HOST_LOG', child)
+        self.assertEqual(child['OC_DASHBOARD_NO_REAL_HOST'], '1')
+
+    def test_a_start_of_the_real_host_is_refused_and_noted_or_noted_as_started(self):
+        log = self.root + '/log'
+        pathlib.Path(log).write_text('')
+
+        class Stopped(Exception):
+            pass
+
+        def popen(*args, **kwargs):
+            raise Stopped
+        stub = types.SimpleNamespace(Popen=popen, PIPE=-1, DEVNULL=-3, STDOUT=-2, TimeoutExpired=subprocess.TimeoutExpired, CompletedProcess=subprocess.CompletedProcess,
+                                     CalledProcessError=subprocess.CalledProcessError, SubprocessError=subprocess.SubprocessError, __file__=subprocess.__file__)
+        private = PrivateBox(real_host_log=log)
+        private.namespace['subprocess'] = stub                                               # nothing the copy starts can reach a process
+        command = private.namespace['host_command']([private.namespace['PODMAN'], 'ps'])
+        with self.assertRaisesRegex(private.refused, 'reached the real host'):
+            private.namespace['start'](list(command.argv), env=command.env)
+        self.assertEqual(pathlib.Path(log).read_text().split()[0], 'refused')
+        self.assertEqual(len(private.namespace["_REAL_HOST_ATTEMPTS"][-1]), 6)         # the first six words of the refused command
+        pathlib.Path(log).write_text('')
+        started = PrivateBox(real_host_log=log, latch=False)
+        started.namespace["default_persistent"] = lambda: self.root + "/no-persistent-directory"          # the copy with the switch off would use the account's own directory: it gets a scratch one that does not exist, so no containers.conf copy is written
+        started.namespace['subprocess'] = stub
+        command = started.namespace['host_command']([started.namespace['PODMAN'], 'ps'])
+        with self.assertRaises(Stopped):
+            started.namespace['start'](list(command.argv), env=command.env)
+        self.assertEqual(pathlib.Path(log).read_text().split()[0], 'started')
+        self.assertEqual(len(started.namespace["_REAL_HOST_STARTS"][-1]), 6)
+
+    def test_a_scratch_mark_on_a_command_that_is_not_a_host_command_is_refused(self):
+        with self.assertRaisesRegex(self.refused, 'only a host command is marked as scratch'):
+            self.ns['_judge'](['/usr/bin/sleep', '0'], None, True)
+
+    def test_pinned_code_that_names_an_engine_is_refused_even_if_its_hash_is_in_the_table(self):
+        code = 'print("podman")'
+        digest = hashlib.sha256(code.encode('utf-8')).hexdigest()
+        codes = dict(self.ns['_PYTHON_CODES'])
+        codes[digest] = 'bind'
+        self.ns['_PYTHON_CODES'] = types.MappingProxyType(codes)
+        with self.assertRaisesRegex(self.refused, 'names a container engine or a wrapper'):
+            self.ns['_check_python_code'](['-I', '-B', '-c', code], {'tests'})
+
+    def test_the_bind_probe_reads_a_plain_file_not_a_directory_or_a_link(self):
+        top = self.ns['make_scratch_dir']('oc-box-scratch-')
+        self.addCleanup(shutil.rmtree, top, True)
+        os.mkdir(top + '/dir')
+        with self.assertRaisesRegex(self.refused, 'plain file of a scratch directory'):
+            self.ns['_check_bind_probe'](['-I', '-B', '-c', 'x', top + '/dir'])
+        pathlib.Path(top + '/file').write_text('x')
+        os.symlink(top + '/file', top + '/link')
+        with self.assertRaisesRegex(self.refused, 'has a link in it|plain file'):
+            self.ns['_check_bind_probe'](['-I', '-B', '-c', 'x', top + '/link'])
+        self.assertIsNone(self.ns['_check_bind_probe'](['-I', '-B', '-c', 'x', top + '/file']))
+
+
+
+class NodeRootsAndMise(Base):
+    """What the executor checks about a Node root it verified, and about the pinned mise binary, when the file system changes under it."""
+
+    def node_root(self, *, bin_node=True):
+        from tools.dashboard import toolchain as tc
+        root = self.top + '/mise-installs/node/' + tc.NODE_VERSION
+        for directory in ('bin', 'lib/node_modules/npm/bin'):
+            os.makedirs(root + '/' + directory)
+        files = [('lib/node_modules/npm/bin/npm-cli.js', ''), ('lib/node_modules/npm/bin/npx-cli.js', '')] + ([('bin/node', '#!/bin/sh\necho v26\n')] if bin_node else [])
+        for name, text in files:
+            pathlib.Path(root + '/' + name).write_text(text)
+        if bin_node:
+            os.chmod(root + '/bin/node', 0o755)
+        os.symlink('../lib/node_modules/npm/bin/npm-cli.js', root + '/bin/npm')
+        os.symlink('../lib/node_modules/npm/bin/npx-cli.js', root + '/bin/npx')
+        return root
+
+    def judged(self, path):
+        box.check_program([path, '--version'], caller='toolchain')
+
+    def test_a_verified_root_that_is_gone_replaced_or_relinked_is_not_run(self):
+        root = self.node_root()
+        box.verify_node_root(root)
+        self.judged(root + '/bin/node')
+        self.judged(root + '/bin/npm')
+        os.symlink('/etc/hostname', root + '/bin/npm.new')
+        os.replace(root + '/bin/npm.new', root + '/bin/npm')                                  # npm now leads out of the verified root
+        with self.assertRaisesRegex(box.PodmanRefused, 'Node binary is not the file that was verified'):
+            self.judged(root + '/bin/npm')
+        os.symlink('node-other', root + '/bin/node.new')
+        pathlib.Path(root + '/bin/node-other').write_text('')
+        os.replace(root + '/bin/node.new', root + '/bin/node')                                # node is a link inside the root: another file than the verified one
+        with self.assertRaisesRegex(box.PodmanRefused, 'Node binary is not the file that was verified'):
+            self.judged(root + '/bin/node')
+        moved = root + '.old'
+        os.rename(root, moved)
+        os.makedirs(root + '/bin')
+        pathlib.Path(root + '/bin/node').write_text('')
+        with self.assertRaisesRegex(box.PodmanRefused, 'Node root is not the directory that was verified'):
+            self.judged(root + '/bin/node')
+        shutil.rmtree(root)
+        with self.assertRaisesRegex(box.PodmanRefused, 'verified Node root is gone'):
+            self.judged(root + '/bin/node')
+
+    def test_a_node_root_that_cannot_be_opened_is_another_users_or_has_no_node_is_refused(self):
+        from tools.dashboard import toolchain as tc
+        missing = self.top + '/mise-installs/node/' + tc.NODE_VERSION
+        with self.assertRaisesRegex(box.BoxError, 'Node root cannot be opened'):
+            box.verify_node_root(missing)
+        root = self.node_root()
+        with mock.patch.object(os, 'getuid', lambda: os.geteuid() + 1), self.assertRaisesRegex(box.BoxError, 'Node root is not the user.s'):
+            box.verify_node_root(root)
+        shutil.rmtree(self.top + '/mise-installs')
+        root = self.node_root(bin_node=False)
+        with self.assertRaisesRegex(box.BoxError, 'no bin/node file'):
+            box.verify_node_root(root)
+        os.mkdir(root + '/bin/node')
+        with self.assertRaisesRegex(box.BoxError, 'no bin/node file|not the tree toolchain.py expects'):
+            box.verify_node_root(root)
+
+    def test_a_node_that_changed_while_its_root_was_verified_is_refused(self):
+        from tools.dashboard import toolchain as tc
+        root = self.node_root()
+        real = tc.build_manifest
+
+        def changing(fd):
+            manifest = real(fd)
+            with open(root + '/bin/node', 'a') as stream:
+                stream.write('# one more line\n')
+            return manifest
+        with mock.patch.object(tc, 'build_manifest', changing), self.assertRaisesRegex(box.BoxError, 'bin/node changed while the root was verified'):
+            box.verify_node_root(root)
+
+    def test_the_mise_binary_is_a_regular_file_and_its_empty_configuration_is_there(self):
+        fifo = self.top + '/mise'
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(box.PodmanRefused, 'not a regular file of the user'):
+            box._check_mise([fifo, 'lock'], {})
+        with self.assertRaisesRegex(box.PodmanRefused, 'empty configuration file of the scratch directory is missing'):
+            box._check_mise_empty_file(self.top + '/missing.toml')
+
+    def test_a_listing_with_files_that_vanish_or_grow_is_read_from_the_files_that_remain(self):
+        private = PrivateBox(repo=self.top)
+        namespace = private.namespace
+        self.assertEqual(namespace['_build_entries'](), {})                                       # no tools/dashboard below this root: nothing listed
+        os.makedirs(self.top + '/tools/dashboard/tests/helpers')
+        for name in ('a.py', 'vanishing.py', 'unreadable.py', 'huge.py'):
+            pathlib.Path(self.top + '/tools/dashboard/' + name).write_text('x = 1\n')
+        with open(self.top + '/tools/dashboard/huge.py', 'wb') as stream:
+            stream.truncate(8 * 1024 * 1024 + 1)
+        os.symlink('a.py', self.top + '/tools/dashboard/link.py')
+        pathlib.Path(self.top + '/tools/dashboard/notpython.txt').write_text('x')
+        real_lstat, real_open = os.lstat, open
+
+        def lstat(path, *args, **kwargs):
+            if str(path).endswith('/vanishing.py'):
+                raise FileNotFoundError(2, 'gone')
+            return real_lstat(path, *args, **kwargs)
+
+        def opening(path, *args, **kwargs):
+            if str(path).endswith('/unreadable.py'):
+                raise PermissionError(13, 'denied')
+            return real_open(path, *args, **kwargs)
+        with mock.patch.object(os, 'lstat', lstat), mock.patch('builtins.open', opening):
+            listed = namespace['_build_entries']()
+        self.assertEqual(sorted(os.path.basename(path) for path in listed), ['a.py'])
+
+    def test_a_lane_file_that_cannot_be_opened_or_is_too_big_is_not_the_file_that_was_listed(self):
+        path = os.path.join(box._TRUSTED['repo'], 'tools', 'dashboard', 'treehash.py')
+        real_open = os.open
+
+        def opening(name, *args, **kwargs):
+            if name == path:
+                raise PermissionError(13, 'denied')
+            return real_open(name, *args, **kwargs)
+        with mock.patch.object(os, 'open', opening):
+            self.assertFalse(box._entry_ok(path))
+        with mock.patch.object(os, 'read', lambda fd, size: b'x' * (8 * 1024 * 1024 + 1)):
+            self.assertFalse(box._entry_ok(path))
+
+
+class RunnersAndReaders(Base):
+    """The executor's runners and readers on the paths where something goes wrong under them: a program that cannot be started, an interrupt in the middle of a wait, a file
+    that grows while it is read, a directory that is not there to be examined."""
+
+    def test_a_wrapper_that_cannot_be_started_is_a_127_with_the_reason(self):
+        os.chmod(self.wrapper, 0o644)
+        status, out, err = self.go(['ps'])
+        self.assertEqual((status, out), (127, b''))
+        self.assertIn(b'Permission denied', err)
+
+    def test_a_failing_program_raises_when_asked_to_and_an_interrupted_wait_kills_the_child(self):
+        command = self.host(['ps'])
+        self.answer('', rc=3)
+        with self.assertRaises(box.CalledProcessError) as raised:
+            box.run_program(list(command.argv), env=command.env, capture_output=True, timeout=30, check=True)
+        self.assertEqual(raised.exception.returncode, 3)
+        self.answer('')
+        with mock.patch.object(subprocess.Popen, 'communicate', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            box.run_program(list(command.argv), env=command.env, capture_output=True, timeout=30)
+
+    def test_a_tree_hash_takes_its_directory_from_the_first_extra_word_of_under(self):
+        pathlib.Path(self.top + '/sub').mkdir()
+        hasher = self.top + "/hasher.py"
+        text = b"import sys\nprint(\"0\" * 64)\n"
+        pathlib.Path(hasher).write_bytes(text)
+        digest = hashlib.sha256(text).hexdigest()
+        with box.fake_host(self.wrapper, self.podman, code_sha256=(digest,), treehash=(hasher, digest)):
+            status = box.HostRunner().tree_hash("--under", self.top, "sub", timeout=30)
+        self.assertEqual(status.status, 0)
+        self.assertTrue(self.calls()[-1].endswith(" --under sub " + self.top), self.calls()[-1][-80:])
+
+    def test_a_scratch_directory_that_vanishes_before_it_is_looked_at_is_not_abandoned(self):
+        self.assertIsNone(box._abandoned_scratch(self.top + '/missing', 0, 0))
+
+
+class StepsAndOci(Base):
+    """The step table's own checks for slots, networks and commands that no step of the table has today, and the read-back's checks of values that Podman's output never holds."""
+
+    CONTEXT = dict(repo='/r', app='/r/apps/dashboard', persistent='/p', node_root='', session_id='')
+
+    def test_a_slot_that_needs_the_session_or_the_node_root_is_refused_when_none_was_given(self):
+        context = box.Context(**self.CONTEXT)
+        for kind in ('session', 'session-input'):
+            with self.subTest(kind), self.assertRaisesRegex(box.BoxError, 'current session.s run directory and none was given'):
+                box._granted_source(kind, 'ro,Z', '/p/run/x', context)
+        with self.assertRaisesRegex(box.BoxError, 'unknown mount source kind'):
+            box._granted_source('anything-else', 'ro,Z', '/x', context)
+        with self.assertRaisesRegex(box.BoxError, 'needs the Node root and none was given'):
+            box._granted_node_root('ro,z', context)
+        with self.assertRaisesRegex(box.BoxError, 'current session.s scratch root and none was given'):
+            box._granted_scratch('/p/scratch/x', context)
+
+    def test_a_step_with_a_network_and_a_step_with_no_command_shape_are_refused(self):
+        networked = dataclasses.replace(box.STEPS['mcp'], network='pasta')
+        spec = box.RunSpec('pasta', IMAGE_ID, ('/opt/node/bin/node',))
+        with mock.patch.dict(box.STEPS, {'pasta': networked}):
+            with self.assertRaisesRegex(box.BoxError, 'no networked step runs'):
+                box.build_run_args(spec, session='1' * 32)
+            with self.assertRaisesRegex(box.BoxError, 'no networked step runs'):
+                box.check_run_args(['create'], step='pasta', session='1' * 32)
+        with mock.patch.dict(box.STEPS, {'unshaped': box.STEPS['mcp']}):
+            with self.assertRaisesRegex(box.BoxError, 'command is not of the shape the unshaped step allows'):
+                box.check_command('unshaped', ('/opt/node/bin/node',))
+        with self.assertRaisesRegex(box.BoxError, 'unknown engine'):
+            box.build_run_args(box.RunSpec('mcp', IMAGE_ID, ('/opt/node/bin/node',)), engine='rkt')
+
+    def test_a_flag_with_no_value_at_the_end_of_a_create_is_refused(self):
+        with self.assertRaisesRegex(box.BoxError, 'flag without a value'):
+            box.check_run_args(['create', '--name'], step='mcp', session='1' * 32)
+
+    def test_the_root_of_the_final_spec_is_the_merged_directory_of_the_image(self):
+        doc = {'GraphDriver': {'Data': {'MergedDir': '/merged'}}}
+        self.assertEqual(box._oci_root_problems({'root': {'readonly': True, 'path': '/merged'}}, doc), [])
+        self.assertEqual(box._oci_root_problems({'root': {'readonly': True, 'path': '/other'}}, doc), ["OCI root is not the image's merged directory"])
+        self.assertEqual(box._oci_root_problems({'root': {'readonly': True, 'path': '/other'}}, {}), [])
+
+    def test_a_vendor_secrets_source_that_cannot_be_looked_at_is_refused_by_the_reason(self):
+        with mock.patch.object(os, 'lstat', side_effect=PermissionError(13, 'denied')):
+            with self.assertRaisesRegex(box.BoxError, r'could not be looked at \(PermissionError\)'):
+                box._vendor_secrets_entries(self.top + '/secrets')
+
+    def test_the_command_names_each_directory_it_removed(self):
+        import io
+        old = self.top + '-stale'
+        removed = []
+        out = io.StringIO()
+        with mock.patch.object(box, 'sweep_stale_scratch', lambda **kw: [old]):
+            self.assertEqual(box.cmd_clean_scratch([], stdout=out), 0)
+            with mock.patch.object(sys, 'stdout', out):
+                self.assertEqual(box.main(['clean-scratch']), 0)
+        self.assertEqual(out.getvalue().splitlines(), ['removed ' + old, '1 stale scratch directories removed'] * 2)
+        self.assertEqual(removed, [])
+
 
 
 if __name__ == '__main__':

@@ -1739,7 +1739,9 @@ def _refuse_dev_engines_drift(dev, pnpm_version):
 def _refuse_package_manager_drift(pkg, pnpm_version):
     """The root package.json's packageManager and devEngines are the pnpm pin, and its `pnpm` object sets no hook."""
     want = 'pnpm@' + pnpm_version
-    if not isinstance(pkg, dict) or pkg.get('packageManager') != want:
+    if not isinstance(pkg, dict):
+        raise DocsError('package.json is not an object (the pin is %s)' % want)
+    if pkg.get('packageManager') != want:
         raise DocsError('package.json packageManager is %s, the pin is %s' % (clean(pkg.get('packageManager')), want))
     dev = pkg.get('devEngines')
     if dev is not None:
@@ -2809,16 +2811,11 @@ def make_runner():
     """The runner of the real refresh boxes. The first of them, the install box, has a network, and no networked step runs until
     the egress relay lands (docs/prds/prd_l1.md): this refuses with box.py's one message before the refresh asks the network
     anything (`refresh` and `rederive` build the runner as an argument of the pipeline, ahead of its first fetch; only
-    `refresh-sync`, which has no network, is still a step of box.py)."""
-    from tools.dashboard import box, toolchain
+    `refresh-sync`, which has no network, is still a step of box.py). It returns no runner until then: the construction of a
+    BoxRunner over the verified Node runtime and image is added back with the relay."""
+    from tools.dashboard import box
     with box_refusals():
         box.refuse_networked('refresh-install: the install box of the docs refresh')
-    try:
-        node_root = toolchain.node_dir()
-        image_id = box.verified_image('userspace')
-    except (toolchain.CheckError, box.BoxError) as exc:
-        raise DocsError('the refresh box is not ready: %s' % clean(exc))
-    return BoxRunner(node_root, image_id)
 
 
 def default_scratch_root():

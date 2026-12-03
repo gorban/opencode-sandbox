@@ -345,6 +345,7 @@ class BoundedTestCase(unittest.TestCase):
             return super().run(result)
         finally:
             timer.cancel()
+            timer.join()                # cancelled is not ended: the thread is gone when the test returns, not a moment later
             faulthandler.cancel_dump_traceback_later()
 
 

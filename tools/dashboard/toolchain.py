@@ -972,20 +972,20 @@ def _list_directory(fd, prefix, hash_files, pending):
 def walk_tree(root_fd, *, hash_files):
     """Entries of the tree below `root_fd` by lstat and O_NOFOLLOW: {path: entry}. No path is followed."""
     entries = {}
-    pending = [(root_fd, '', False)]
+    pending = []          # the directories found and not listed yet, each opened here and closed here (the root is the caller's, so it is never in it)
     try:
+        for path, entry in _list_directory(root_fd, '', hash_files, pending):
+            entries[path] = entry
         while pending:
-            fd, prefix, owned = pending.pop()
+            fd, prefix, _owned = pending.pop()
             try:
                 for path, entry in _list_directory(fd, prefix, hash_files, pending):
                     entries[path] = entry
             finally:
-                if owned:
-                    os.close(fd)
-    finally:
-        for fd, _prefix, owned in pending:
-            if owned:
                 os.close(fd)
+    finally:
+        for fd, _prefix, _owned in pending:
+            os.close(fd)
     return entries
 
 
@@ -1728,14 +1728,16 @@ def remove_locked_directory(directory, identity):
         if (moved.st_dev, moved.st_ino) != tuple(identity):                # the name was swapped for another directory after the check above
             raise CheckError(f'{ascii(str(directory.parent / sibling))} is not the directory that was locked (another one was at the name when it was '
                              'renamed): nothing was removed. Look at it and remove it by hand if it is yours')
-        for attempt in range(REMOVAL_ATTEMPTS):
+        attempt = 0
+        while True:
             try:
                 shutil.rmtree(sibling, dir_fd=up)
                 break
             except OSError as exc:
                 # A late opener (refused by `provisioning_lock`) may have made a new lock file in this tree after rmtree listed it, so the final
                 # `rmdir` fails with "Directory not empty". Remove the same tree again, through the same descriptor, a bounded number of times.
-                if attempt + 1 == REMOVAL_ATTEMPTS:
+                attempt += 1
+                if attempt >= REMOVAL_ATTEMPTS:
                     raise CheckError(f'The persistent directory was renamed to {ascii(str(directory.parent / sibling))} and could not be removed '
                                      f'completely: {exc.strerror}. Remove that directory by hand') from exc
     finally:

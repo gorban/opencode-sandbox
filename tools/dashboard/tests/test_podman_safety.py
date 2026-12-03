@@ -20,7 +20,7 @@ What fails:
      guard or the executor (GUARD_NAMES, one frozen tuple that test_the_frozen_tuple_covers... compares with box.py), and any access to a
      private name of box (`box._x`) outside box.py: nothing writes the registry but box.py;
   5. outside box.py, every Python-level route to a process or to code that no import shows: posix, _posixsubprocess, ctypes, cffi, pickle,
-     marshal, runpy, timeit, code, builtins, importlib (any), `__import__`, eval, exec, compile, `__builtins__`, `__globals__`, frames,
+     marshal, runpy (the one exception: ENTRY_POINT_TEST may call `runpy.run_path`, and may patch `sys.path` with a copy that leaves entries out, to run the `__main__` and path blocks of the lane's files in this process), timeit, code, builtins, importlib (any), `__import__`, eval, exec, compile, `__builtins__`, `__globals__`, frames,
      sys.modules (only `pop` of tools.dashboard names and `patch.dict` of them), os.fork/forkpty (two files that never exec), and
      getattr of a module with a name that is not a literal;
   6. a write to the latch variables (OC_DASHBOARD_NO_REAL_HOST, OC_DASHBOARD_PODMAN, OC_DASHBOARD_REAL_HOST_LOG): `os.environ[...] =`,
@@ -29,6 +29,7 @@ What fails:
 
 import ast
 import collections
+import hashlib
 import pathlib
 import re
 import sys
@@ -38,6 +39,7 @@ from tools.dashboard import box, mcp_filter
 
 DASHBOARD = pathlib.Path(__file__).resolve().parents[1]
 EXEMPT = ('tests/test_podman_guard.py', 'tests/test_podman_safety.py')
+ENTRY_POINT_TEST = 'tests/test_c1_entry_points.py'          # the one other file that may import runpy (and call only `runpy.run_path`) and patch sys.path (with a list comprehension): it runs the `__main__` and sys.path blocks of the lane's files
 README_TEXT_TESTS = 'tests/test_workflows.py'          # S7's test of the README text: it may READ the variable's name as box.SCRATCH_ENV (a load), never spell it
 
 SPAWN_ATTRS = {
@@ -186,6 +188,14 @@ def helper_root_findings(tree, name):
 
     def touches_sys_path(node):
         return is_sys_path(node) or (isinstance(node, ast.Subscript) and is_sys_path(node.value))
+    def is_entry_point_path_patch(call):
+        """The one patch of sys.path that the entry-point test may make, and in no other file: `patch.object(sys, 'path', [p for p in sys.path if COND])`, a copy of the list with entries left out, so that a module's own `sys.path` block runs."""
+        args = call.args
+        if call_name(call) != 'object' or len(args) != 3 or not (isinstance(args[0], ast.Name) and args[0].id == 'sys' and isinstance(args[1], ast.Constant) and args[1].value == 'path'):
+            return False
+        value = args[2]
+        return isinstance(value, ast.ListComp) and len(value.generators) == 1 and is_sys_path(value.generators[0].iter) and isinstance(value.elt, ast.Name) \
+            and isinstance(value.generators[0].target, ast.Name) and value.elt.id == value.generators[0].target.id
     findings, appends = [], 0
     for node in ast.walk(tree):
         line = getattr(node, 'lineno', 0)
@@ -202,8 +212,8 @@ def helper_root_findings(tree, name):
             if any(touches_sys_path(t) for t in targets):
                 findings.append((line, 'a write to sys.path (assignment, slice, item, augmented or delete)'))
         elif isinstance(node, ast.Call) and call_name(node) in ('object', 'dict', 'setattr', 'multiple', 'setitem'):
-            if any(is_sys_path(a) for a in node.args) or (call_name(node) in ('object', 'setattr') and len(node.args) > 1 and isinstance(node.args[0], ast.Name)
-                                                         and node.args[0].id == 'sys' and isinstance(node.args[1], ast.Constant) and node.args[1].value == 'path'):
+            if (any(is_sys_path(a) for a in node.args) or (call_name(node) in ('object', 'setattr') and len(node.args) > 1 and isinstance(node.args[0], ast.Name)
+                                                         and node.args[0].id == 'sys' and isinstance(node.args[1], ast.Constant) and node.args[1].value == 'path')) and not (name == ENTRY_POINT_TEST and is_entry_point_path_patch(node)):
                 findings.append((line, 'a patch of sys.path'))
     if appends and name.startswith('tests/helpers/') and 'lane_root' not in ast.unparse(tree):
         findings.append((1, 'a helper that imports from a root does not ask box.lane_root() whether it is the root the executor names'))
@@ -276,7 +286,8 @@ def python_routes(node, parents, name, line):
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'sys' and (node.attr.startswith('_') or isinstance(node.ctx, (ast.Store, ast.Del))):
         found.append((line, f'sys.{node.attr}: nothing here reads a private name of sys or writes one of its attributes (the audit hook keeps no token there)'))
     if isinstance(node, ast.Attribute):
-        if node.attr in BANNED_ATTRIBUTES:
+        if node.attr in BANNED_ATTRIBUTES and not (name == ENTRY_POINT_TEST and node.attr == '__code__' and isinstance(node.ctx, ast.Load) and ast.unparse(node.value) == 'EntryPoints.run_file'
+                                                   and isinstance(parents.get(node), ast.Attribute) and parents[node].attr == 'co_filename'):
             found.append((line, f'.{node.attr}: a route to the globals or the builtins of the executor'))
         if node.attr == 'modules' and isinstance(node.value, ast.Name) and node.value.id == 'sys':
             parent = parents.get(node)
@@ -447,6 +458,375 @@ def module_store_findings(tree, name):
     return sorted(set(findings))
 
 
+# The files of the lane that a script start runs (`ENTRY_PATHS` of the entry-point test may name these and no other): every one is a plain file directly in tools/dashboard.
+LANE_ENTRY_FILES = frozenset(('box.py', 'gate.py', 'generate.py', 'images.py', 'lock_review.py', 'mcp_filter.py', 'svelte_docs.py', 'toolchain.py', 'treehash.py'))
+# What of `sys` no file may hold on to, patch, or reach by a computed name: the import machinery and the hooks of the interpreter.
+SYS_STATE = frozenset(('path', 'meta_path', 'path_hooks', 'path_importer_cache', 'modules', 'addaudithook', 'settrace', 'setprofile', 'monitoring', 'breakpointhook', 'excepthook',
+                       'unraisablehook'))
+SYS_IMPORTABLE = frozenset(('argv', 'stdin', 'stdout', 'stderr', 'platform', 'version_info', 'exit', 'executable', 'maxsize', 'flags', 'byteorder'))
+PATCH_ENTRIES = frozenset(('object', 'dict', 'multiple', 'setattr', 'setitem'))
+PATH_READERS = frozenset(('append', 'insert', 'extend', 'index', 'count'))
+PATH_COPIERS = frozenset(('enumerate', 'list', 'tuple', 'sorted', 'len', 'set', 'frozenset', 'min', 'max', 'any', 'all', 'repr', 'str'))
+
+
+# the one file that lists the modules a reader may import, `sys` among them, as `{'sys': sys, ...}`: its dict is the only place a file holds `sys` as a value
+SYS_LISTED_IN = 'tests/test_toolchain_round3.py'
+TRACING = frozenset(('settrace', 'setprofile', 'monitoring', 'settrace_all_threads', 'setprofile_all_threads'))
+
+
+def entry_table_uses(node):
+    """The table of the entry-point test is that file's own: no other file imports it or names ENTRY_PATHS (as a name, an attribute, a keyword or a string)."""
+    if isinstance(node, ast.Name) and node.id == 'ENTRY_PATHS' or isinstance(node, ast.Attribute) and node.attr == 'ENTRY_PATHS' or isinstance(node, ast.keyword) and node.arg == 'ENTRY_PATHS' \
+            or isinstance(node, ast.Constant) and isinstance(node.value, str) and 'ENTRY_PATHS' in node.value:
+        return ['ENTRY_PATHS is the entry-point test\'s own table']
+    if isinstance(node, ast.Import) and any(a.name.split('.')[-1] == ENTRY_POINT_TEST.split('/')[-1][:-3] for a in node.names):
+        return ['the entry-point test is imported by nothing']
+    if isinstance(node, ast.ImportFrom) and ((node.module or '').split('.')[-1] == ENTRY_POINT_TEST.split('/')[-1][:-3] or any(a.name == ENTRY_POINT_TEST.split('/')[-1][:-3] for a in node.names)):
+        return ['the entry-point test is imported by nothing']
+    return []
+
+
+def entry_paths_findings(tree, parents, name):
+    """The entry-point test runs the lane's files by path and nothing else: `runpy.run_path(ENTRY_PATHS[key], run_name='__main__')` as a statement (its result is not used), where
+    `ENTRY_PATHS` is one module-level dict of `'file.py': str(DASHBOARD / 'file.py')` rows for files of LANE_ENTRY_FILES that exist, written once and only read. No `globals()`, `vars()`,
+    `locals()` or `__dict__` in that file, so no name is reached by a string."""
+    findings = []
+    table, assignments = None, 0
+    for node in ast.walk(tree):
+        line = getattr(node, 'lineno', 0)
+        if isinstance(node, ast.Name) and node.id in ('globals', 'vars', 'locals') or isinstance(node, ast.Attribute) and node.attr == '__dict__':
+            findings.append((line, 'no namespace is looked at by name here (globals(), vars(), locals(), __dict__)'))
+        if isinstance(node, ast.Name) and node.id == 'ENTRY_PATHS':
+            parent = parents.get(node)
+            if isinstance(node.ctx, ast.Store):
+                assignments += 1
+                table = parent.value if isinstance(parent, ast.Assign) and parent.targets == [node] and isinstance(parents.get(parent), ast.Module) else None
+            elif not ((isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load))
+                      or (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == 'dict'
+                          and parent.args == [node] and isinstance(parents.get(parent), ast.Call)
+                          and ast.unparse(parents[parent].func) == 'types.MappingProxyType'
+                          and parents[parent].args == [parent] and isinstance(parents.get(parents[parent]), ast.arguments))):
+                findings.append((line, 'ENTRY_PATHS is only read by a subscript'))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'run_path']
+    for call in calls:
+        method = parents.get(call)
+        while method is not None and not isinstance(method, ast.FunctionDef):
+            method = parents.get(method)
+        if method is None:
+            findings.append((call.lineno, 'the entry-point runner is a method with captured path helpers'))
+            continue
+        defaults = dict(zip((a.arg for a in method.args.kwonlyargs), method.args.kw_defaults))
+        expected = {'_join': 'os.path.join', '_dirname': 'os.path.dirname', '_realpath': 'os.path.realpath',
+                    '_run': 'runpy.run_path', '_paths': 'types.MappingProxyType(dict(ENTRY_PATHS))'}
+        if any(ast.unparse(defaults.get(key)) != value if defaults.get(key) is not None else True
+               for key, value in expected.items()):
+            findings.append((call.lineno, 'the entry-point runner captures the path helpers, runner and read-only table at definition'))
+        first = call.args[0] if call.args else None
+        key = first.slice.id if isinstance(first, ast.Subscript) and isinstance(first.slice, ast.Name) else None
+        path_stores = [n for n in ast.walk(method) if isinstance(n, ast.Name) and n.id == 'path' and isinstance(n.ctx, (ast.Store, ast.Del))]
+        if (len(path_stores) != 1 or not isinstance(parents.get(path_stores[0]), ast.Assign)
+                or ast.unparse(parents[path_stores[0]].value) != f'ENTRY_PATHS[{key}]'):
+            findings.append((call.lineno, 'the checked path is the one table row read once by the runner'))
+        if any(isinstance(n, ast.Name) and n.id in expected and isinstance(n.ctx, (ast.Store, ast.Del)) for n in ast.walk(method)):
+            findings.append((call.lineno, 'the captured path helpers and table are not rebound'))
+    if calls and (assignments != 1 or not isinstance(table, ast.Dict)):
+        return findings + [(calls[0].lineno, 'runpy.run_path needs one module-level ENTRY_PATHS dict')]
+    if table is not None:
+        for key, value in zip(table.keys, table.values):
+            row = (isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value in LANE_ENTRY_FILES and (DASHBOARD / key.value).is_file()
+                   and isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == 'str' and len(value.args) == 1 and not value.keywords
+                   and isinstance(value.args[0], ast.BinOp) and isinstance(value.args[0].op, ast.Div) and isinstance(value.args[0].left, ast.Name)
+                   and value.args[0].left.id == 'DASHBOARD' and isinstance(value.args[0].right, ast.Constant) and value.args[0].right.value == key.value)
+            if not row:
+                findings.append((getattr(key, 'lineno', 0), 'ENTRY_PATHS holds `file.py: str(DASHBOARD / file.py)` for the lane\'s own files only'))
+    for call in calls:
+        first = call.args[0] if call.args else None
+        shaped = (len(call.args) == 1 and isinstance(first, ast.Subscript) and isinstance(first.value, ast.Name) and first.value.id == 'ENTRY_PATHS'
+                  and [k.arg for k in call.keywords] == ['run_name'] and isinstance(call.keywords[0].value, ast.Constant) and call.keywords[0].value.value == '__main__')
+        if not shaped:
+            findings.append((call.lineno, 'runpy.run_path(ENTRY_PATHS[key], run_name=\'__main__\') is the one call'))
+        if not isinstance(parents.get(call), ast.Expr):
+            findings.append((call.lineno, 'the result of runpy.run_path is not used'))
+        findings.extend(entry_check_findings(call, parents))
+    findings.extend(entry_names_findings(tree, parents, bool(calls)))
+    return findings
+
+
+PROTECTED_NAMES = frozenset(('os', 'box', 'str', 'dict', 'runpy', 'pathlib', 'types', 'EntryPoints'))
+
+
+def entry_check_findings(call, parents):
+    """The statement right before the call, in the same block, is the run-time check of the path: the key is one of the lane's files and the table row is that file's path in the directory above this file's, computed there and then from nothing but `os` and `box` (not from the table's own module state); otherwise it raises."""
+    first = call.args[0] if call.args else None
+    key = first.slice if isinstance(first, ast.Subscript) else None
+    statement = parents.get(call)
+    block = parents.get(statement)
+    body = getattr(block, 'body', None) or []
+    if not isinstance(key, ast.Name) or statement not in body or body.index(statement) == 0:
+        return [(call.lineno, 'runpy.run_path follows the run-time check of the path, in the same block')]
+    before = body[body.index(statement) - 1]
+    k = key.id
+    files = tuple(sorted(LANE_ENTRY_FILES))
+    wanted = ast.unparse(ast.parse(f"{k} not in {files!r} or path != _paths[{k}] or path != _join(_dirname(_dirname(_realpath(EntryPoints.run_file.__code__.co_filename))), {k}) or not _realpath(path).endswith('/tools/dashboard/' + {k}) or runpy.run_path is not _run", mode='eval').body)
+    if not (isinstance(before, ast.If) and not before.orelse and ast.unparse(before.test) == wanted and len(before.body) == 1 and isinstance(before.body[0], ast.Raise)):
+        return [(call.lineno, 'runpy.run_path follows the run-time check of the path, in the same block')]
+    return []
+
+
+def entry_names_findings(tree, parents, has_calls):
+    """In the entry-point file, what the run-time check and the call stand on is not rebound, shadowed, stored into or patched: `os`, `box`, `str`, `runpy`, `pathlib`."""
+    findings = []
+    for node in ast.walk(tree):
+        line = getattr(node, 'lineno', 0)
+        bound = None
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound = node.id
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = None if node.name == 'EntryPoints' and isinstance(parents.get(node), ast.Module) and isinstance(node, ast.ClassDef) else node.name
+        elif isinstance(node, ast.arg):
+            bound = node.arg
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound = next((n for n in node.names if n in PROTECTED_NAMES), None)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                shown = alias.asname or alias.name
+                plain = alias.asname is None and ((isinstance(node, ast.Import) and shown in ('os', 'runpy', 'pathlib', 'types')) or (isinstance(node, ast.ImportFrom) and node.module == 'tools.dashboard' and shown == 'box'))
+                if shown in PROTECTED_NAMES and not plain:
+                    findings.append((line, f'{shown} is imported as itself and bound nowhere else'))
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            root = node
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            bound = root.id if isinstance(root, ast.Name) and root.id in PROTECTED_NAMES else None
+        elif isinstance(node, ast.Call) and call_name(node) in ('object', 'setattr', 'delattr', 'multiple', 'dict', 'setitem') and node.args:
+            root = node.args[0]
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in PROTECTED_NAMES:
+                target = node.args[0]
+                allowed = (call_name(node) == 'object' and isinstance(target, ast.Name) and target.id == 'os' and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+                           and node.args[1].value == '_exit') or (call_name(node) == 'dict' and ast.unparse(target) == 'os.environ')
+                if not allowed:
+                    findings.append((line, 'nothing of os, box, str, runpy or pathlib is patched here but os._exit and os.environ'))
+        if bound in PROTECTED_NAMES:
+            findings.append((line, f'{bound} is not rebound, shadowed, stored into or deleted here'))
+    stores = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == 'DASHBOARD' and isinstance(n.ctx, (ast.Store, ast.Del))]
+    expected = 'pathlib.Path(box.__file__).resolve().parent'
+    sound = len(stores) == 1 and isinstance(parents.get(stores[0]), ast.Assign) and isinstance(parents.get(parents[stores[0]]), ast.Module) and ast.unparse(parents[stores[0]].value) == expected
+    if (stores or has_calls) and not sound:
+        findings.append((stores[0].lineno if stores else 1, f'DASHBOARD is bound once, at the top of the file, to {expected}'))
+    return findings
+
+
+LOOSE_ATTRIBUTES = frozenset(('__file__', '__spec__', '__path__', '__loader__', '__dict__', '__name__', '__builtins__', '__code__', '__globals__', '__defaults__', '__kwdefaults__'))
+PATCH_FUNCTIONS = frozenset(('patch', 'dict', 'multiple'))
+
+
+def patch_target_findings(node, tree, name):
+    """What `mock.patch`, `patch.dict` and `patch.multiple` may be given: a target is a literal string (never one built at run time: that is an import by name), or an object
+    for `dict` and `multiple`. A literal target obeys the rules of direct access: nothing of `sys` that is import machinery, a hook or tracing, no tracing switch of `threading`,
+    no `ENTRY_PATHS` or entry-point test outside that file, and no dunder of a module (`__file__` and the like)."""
+    func = node.func
+    if not isinstance(func, ast.Attribute) and not (isinstance(func, ast.Name) and func.id == 'patch'):
+        return []
+    fname = func.id if isinstance(func, ast.Name) else func.attr
+    holder = func.value if isinstance(func, ast.Attribute) else None
+    patchy = (isinstance(func, ast.Name) and fname == 'patch') or (fname == 'patch' and isinstance(holder, ast.Name) and holder.id == 'mock') \
+        or (fname == 'patch' and isinstance(holder, ast.Attribute) and holder.attr == 'mock') \
+        or (fname in ('dict', 'multiple') and ((isinstance(holder, ast.Name) and holder.id == 'patch') or (isinstance(holder, ast.Attribute) and holder.attr == 'patch')))
+    if not patchy or not node.args:
+        return []
+    first = node.args[0]
+    line = getattr(node, 'lineno', 0)
+    texts = [n.value for n in ast.walk(first) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    literal = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+    if fname == 'patch' and literal is None:
+        return [(line, 'a patch target is a literal string')]
+    if literal is None:
+        assigned = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(first, ast.Name) and any(isinstance(t, ast.Name) and t.id == first.id for t in n.targets)]
+        stringy = isinstance(first, (ast.BinOp, ast.JoinedStr)) or any(
+            isinstance(v, (ast.BinOp, ast.JoinedStr)) or (isinstance(v, ast.Constant) and isinstance(v.value, str))
+            or (isinstance(v, ast.Call) and (call_name(v) in ('join', 'format', 'str', 'lower', 'upper', 'replace') or isinstance(v.func, ast.Name) and v.func.id == 'str')) for v in assigned)
+        stringy = stringy or (isinstance(first, ast.Call) and call_name(first) in ('join', 'format', 'str'))
+        return [(line, 'a patch target is a literal string or an object, not a name built at run time')] if stringy else []
+    if fname == 'multiple' and any(k.arg is None or k.arg.startswith('__') for k in node.keywords):
+        return [(line, 'patch.multiple does not name a dunder or take a ** of names')]
+    parts = literal.split('.')
+    bad = (parts[0] == 'sys' and len(parts) > 1 and (parts[1] in SYS_STATE or parts[1] in TRACING or parts[1].startswith('__'))) \
+        or (parts[0] == 'threading' and len(parts) > 1 and parts[1] in TRACING) or any(p in LOOSE_ATTRIBUTES for p in parts) \
+        or (name != ENTRY_POINT_TEST and ('ENTRY_PATHS' in literal or 'test_c1_entry_points' in literal))
+    return [(line, f'the patch target {literal!r} is one of the import machinery, the hooks, tracing, a module\'s dunder or the entry-point test\'s own table')] if bad and texts else []
+
+
+def survey_findings(tree, parents):
+    """The one file that lists the modules a reader may import holds `sys` as the value of the key `'sys'` in the one module-level `SURVEY_ROOTS = {...}`; that dict is only
+    counted (`set(SURVEY_ROOTS)`) and walked (`roots = SURVEY_ROOTS`, then `roots.values()`): no subscript, no `.get`, no `.items`, no other use, so it does not reach `sys.path`,
+    `sys.settrace` or `sys.modules`."""
+    findings = []
+    for node in ast.walk(tree):
+        line = getattr(node, 'lineno', 0)
+        if isinstance(node, ast.Name) and node.id == 'SURVEY_ROOTS' and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            counted = isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == 'set' and parent.args == [node]
+            walked = isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name) and parent.targets[0].id == 'roots'
+            if not (counted or walked):
+                findings.append((line, 'SURVEY_ROOTS is counted and walked, nothing else'))
+        if isinstance(node, ast.Name) and node.id == 'roots' and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Attribute) and parent.attr == 'values' and parent.value is node and isinstance(parents.get(parent), ast.Call)):
+                findings.append((line, '`roots` (the survey\'s modules) is only walked by .values()'))
+    return findings
+
+
+def reach_findings(tree, parents, name):
+    """No test file reaches an object by a name that is built at run time: `getattr` takes a literal name; `vars(x)` and `.__dict__` are not read; `inspect.getmodule` and
+    `from inspect import getmodule` are not used; the unittest loader's `loadTestsFromName` and `loadTestsFromNames` take literal names. (`__code__` is not read or stored anywhere,
+    by the rule on the executor's routes; the entry-point test makes the one read it is named for.) The shapes the tree needs are listed in REACH_ALLOWED, each exactly."""
+    findings = []
+    if not name.startswith('tests/'):
+        return findings
+    for node in ast.walk(tree):
+        line = getattr(node, 'lineno', 0)
+        exact = ast.unparse(node) if isinstance(node, (ast.Call, ast.Attribute)) else ''
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'getattr' and len(node.args) > 1:
+            if not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)) and (name, exact) not in REACH_ALLOWED:
+                findings.append((line, 'getattr takes a literal name'))
+            elif isinstance(node.args[1], ast.Constant) and node.args[1].value in ('__defaults__', '__kwdefaults__'):
+                findings.append((line, 'a function default table is not reached by name'))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'vars' and node.args and (name, exact) not in REACH_ALLOWED:
+            findings.append((line, 'vars(x) is not read: a namespace is not looked at by name'))
+        elif isinstance(node, ast.Attribute) and node.attr == '__dict__' and isinstance(node.ctx, ast.Load) and (name, exact) not in REACH_ALLOWED:
+            findings.append((line, '.__dict__ is not read'))
+        elif isinstance(node, ast.Attribute) and node.attr in ('__defaults__', '__kwdefaults__'):
+            findings.append((line, 'a function default table is not read or patched'))
+        elif isinstance(node, ast.Call) and call_name(node) in ('object', 'setattr', 'delattr') and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value in LOOSE_ATTRIBUTES - {'__name__'}:
+            findings.append((line, 'a dunder of a module or a function (its file, namespace or code) is not patched or set'))
+        elif isinstance(node, ast.Call) and call_name(node) == 'run_file' and any(k.arg is None or k.arg in ('_join', '_dirname', '_realpath', '_run', '_paths') for k in node.keywords):
+            findings.append((line, 'the entry-point path helpers are not overridden by a caller'))
+        elif isinstance(node, ast.Attribute) and node.attr in LOOSE_ATTRIBUTES - {'__name__'} and isinstance(node.ctx, (ast.Store, ast.Del)) and (name, exact) not in REACH_ALLOWED:
+            findings.append((line, 'a dunder of a module or a function (its file, namespace or code) is not patched or set'))
+        elif isinstance(node, ast.Attribute) and node.attr == 'getmodule' and (name, exact) not in REACH_ALLOWED:
+            findings.append((line, 'no module is looked up from an object (inspect.getmodule)'))
+        elif isinstance(node, ast.ImportFrom) and node.module == 'inspect' and any(a.name == 'getmodule' for a in node.names):
+            findings.append((line, 'no module is looked up from an object (inspect.getmodule)'))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ('loadTestsFromName', 'loadTestsFromNames') and node.args:
+            first = node.args[0]
+            literal = (isinstance(first, ast.Constant) and isinstance(first.value, str)) or (isinstance(first, (ast.List, ast.Tuple)) and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, str) for e in first.elts))
+            if not literal and (name, exact) not in REACH_ALLOWED:
+                findings.append((line, 'the loader is given literal names'))
+    return findings
+
+
+# The exact shapes of the existing tree that reach an object by a name or a namespace (file, source text of the call or attribute), each for a reason:
+REACH_ALLOWED = frozenset((
+    # parsed arguments of the gate by option name (test_gate_round25), the gate module's own constants (round6, zmeta), the rule methods of a test class found for the meta tests
+    ('tests/test_gate_round25.py', 'vars(args)'), ('tests/test_gate_round25.py', 'vars(untouched)'),
+    ('tests/test_gate_round6.py', 'vars(gate)'), ('tests/test_gate_round6.py', 'getattr(gate, name)'),
+    ('tests/test_gate_zmeta.py', 'getattr(inspect.getmodule(fn), cls_name, None)'), ('tests/test_gate_zmeta.py', 'inspect.getmodule'), ('tests/test_gate_zmeta.py', 'getattr(cls, name)'),
+    ('tests/test_gate_zmeta.py', 'getattr(gate, name)'),
+    ('tests/test_lock_review_zmeta.py', 'getattr(inspect.getmodule(fn), cls_name, None)'), ('tests/test_lock_review_zmeta.py', 'inspect.getmodule'),
+    ('tests/test_lock_review_zmeta.py', 'getattr(cls, name)'),
+    # the two copies of the Containerfile judge compared method by method (the guard-equivalence test)
+    ('tests/test_guard_equivalence.py', 'getattr(old, method)'), ('tests/test_guard_equivalence.py', 'getattr(new, method)'),
+    # the image tests' own classes, run one by one with their class state
+    ('tests/test_images_run1fix3.py', 'vars(cls)'), ('tests/test_images_run1fix3.py', 'getattr(case, name)'), ('tests/test_images_run1fix3.py', 'getattr(test_images, name)'),
+    ('tests/test_images_run1fix3.py', 'getattr(test_images, cls)'), ('tests/test_images_run2fix.py', 'vars(cls)'),
+    # a module object made in the test, given the path of a decoy to show the gate takes the module from the repository (test_gate_review1)
+    ('tests/test_gate_review1.py', 'planted.__file__'),
+    # the survey of the modules a reader may import (test_toolchain_round3, whose SURVEY_ROOTS exception is held separately)
+    ('tests/test_toolchain_round3.py', 'vars(module)'),
+))
+
+# A computed-name exception is valid only for the reviewed file that contains it. An edit to any
+# of these files requires checking the receivers and their bindings before updating its digest.
+REACH_FILE_HASHES = {
+    'tests/test_gate_round25.py': '9f3341a50b0544ad3e5e0e32c9ac23ddc1abe6879420d82a7da9c6ddf620bdb4',
+    'tests/test_gate_round6.py': '1ab42262280b1094b5737d6c5ffb37495e57b2b3bf0aa737614d729e86508cba',
+    'tests/test_gate_zmeta.py': '78fe7656558a2918124239eaeaf9005917c1401164d31c236103c75d180fe939',
+    'tests/test_lock_review_zmeta.py': 'c9ac9876f486b0e688005bb7d31a250340acb412b158b0805428fbd0dd40a8f9',
+    'tests/test_guard_equivalence.py': '51a66acfbfdfb8869ac09fcca2ffd8218429efc8b7613819b7ec3375d6ec7edb',
+    'tests/test_images_run1fix3.py': 'b35736a144ce1a27cd28412f5b17ed99e0e934fb76dfb82dda6dde0e9bd55a4a',
+    'tests/test_images_run2fix.py': '8e53c852fdc4fd59c1a6d9c32ebf2b42f0491ce3601b23fd4ee7e48f8d913cb0',
+    'tests/test_gate_review1.py': '2ab9ad0fb737443b3213cbcc5d122c723eedac63e9d3dd7dea0f0c5e1fb7ac8b',
+    'tests/test_toolchain_round3.py': '87778fc2bab913a7a029a1725cf8b36b583d79801fccc0d7e9268ad881aa134b',
+}
+
+
+def reach_file_digest_findings(source, name):
+    expected = REACH_FILE_HASHES.get(name)
+    if expected is not None and hashlib.sha256(source.encode('utf-8')).hexdigest() != expected:
+        return [(1, 'a file with a computed-name exception changed; review its receiver bindings')]
+    return []
+
+
+def module_state_findings(tree, parents, name):
+    """`sys` is imported as itself and its import machinery and hooks are neither held, patched nor reached by a computed name: no `import sys as s`, no `from sys import path`, no
+    `p = sys.path` (a use of `sys.path` is a test of membership, a copy or a read, an append, insert or extend of a root, or the iteration of a comprehension), no patch of
+    `sys.meta_path`, `sys.path_hooks`, `sys.modules`, `sys.addaudithook` and the like, and no `getattr(mock.patch, 'object')`. The entry-point test makes the two patches its file is named for."""
+    findings = survey_findings(tree, parents) if name == SYS_LISTED_IN else []
+    findings.extend(reach_findings(tree, parents, name))
+    for node in ast.walk(tree):
+        line = getattr(node, 'lineno', 0)
+        if name != ENTRY_POINT_TEST:
+            findings.extend((line, message) for message in entry_table_uses(node))
+        if isinstance(node, ast.Name) and node.id == 'sys' and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            first = isinstance(parent, ast.Call) and parent.args and parent.args[0] is node and call_name(parent) in ('object', 'setattr', 'delattr', 'getattr', 'hasattr')
+            table = parents.get(parent)
+            listed = name == SYS_LISTED_IN and isinstance(parent, ast.Dict) and node in parent.values and isinstance(parent.keys[parent.values.index(node)], ast.Constant) \
+                and parent.keys[parent.values.index(node)].value == 'sys' and isinstance(table, ast.Assign) and len(table.targets) == 1 and isinstance(table.targets[0], ast.Name) \
+                and table.targets[0].id == 'SURVEY_ROOTS' and isinstance(parents.get(table), ast.Module)
+            if not ((isinstance(parent, ast.Attribute) and parent.value is node) or first or listed):
+                findings.append((line, 'sys is not held, passed on or looked into as a whole (no `s = sys`, no `f(sys)`, no `vars(sys)`): its attributes are used by name'))
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and ((node.value.id == 'sys' and node.attr in TRACING) or (node.value.id == 'threading' and node.attr in TRACING)):
+            findings.append((line, f'{node.value.id}.{node.attr}: no file changes what the interpreter traces, profiles or monitors'))
+        if isinstance(node, ast.ImportFrom) and node.module in ('threading', 'sys') and any(a.name in TRACING for a in node.names):
+            findings.append((line, 'no import of a tracing or profiling switch'))
+        if isinstance(node, ast.Import) and any(a.name == 'sys' and a.asname is not None for a in node.names):
+            findings.append((line, 'sys is imported as itself'))
+        if isinstance(node, ast.Import) and any(a.name == 'threading' and a.asname is not None for a in node.names):
+            findings.append((line, 'threading is imported as itself'))
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.value, ast.Name) and node.value.id == 'box' and node.attr.startswith('__'):
+            findings.append((line, 'a dunder of the executor is not stored into'))
+        elif isinstance(node, ast.ImportFrom) and node.module == 'sys' and any(a.name not in SYS_IMPORTABLE for a in node.names):
+            findings.append((line, 'from sys import: only argv, the standard streams and plain constants'))
+        elif isinstance(node, ast.Attribute) and node.attr == 'path' and isinstance(node.value, ast.Name) and node.value.id == 'sys' and isinstance(node.ctx, ast.Load):
+            parent = parents.get(node)
+            ok = ((isinstance(parent, ast.Attribute) and parent.attr in PATH_READERS and parent.value is node)
+                  or (isinstance(parent, ast.Compare) and node in parent.comparators)
+                  or (isinstance(parent, ast.comprehension) and parent.iter is node) or (isinstance(parent, (ast.For, ast.AsyncFor)) and parent.iter is node)
+                  or (isinstance(parent, ast.Subscript) and parent.value is node)
+                  or (isinstance(parent, ast.Starred) and isinstance(parents.get(parent), (ast.List, ast.Tuple, ast.Set)))
+                  or (isinstance(parent, ast.Call) and node in parent.args and isinstance(parent.func, ast.Name) and parent.func.id in PATH_COPIERS))
+            if not ok:
+                findings.append((line, 'sys.path is read in place (a membership test, a copy, an index, an append of a root) and not held, passed on or changed'))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ''
+            if fname in ('object', 'setattr', 'delattr', 'getattr', 'hasattr') and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == 'sys':
+                attribute = node.args[1] if len(node.args) > 1 else None
+                literal = attribute.value if isinstance(attribute, ast.Constant) and isinstance(attribute.value, str) else None
+                allowed = name == ENTRY_POINT_TEST and fname == 'object' and literal in ('path', 'addaudithook') and len(node.args) == 3 \
+                    and isinstance(node.args[2], ast.ListComp if literal == 'path' else ast.Lambda)
+                if (literal is None or literal in SYS_STATE or literal.startswith('__')) and not allowed:
+                    findings.append((line, f'{fname}(sys, ...) of the import machinery or the hooks of the interpreter, or by a name that is computed'))
+            if fname == 'getattr' and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value in PATCH_ENTRIES:
+                findings.append((line, 'a patch is made by its own name, not through a getattr'))
+            if fname in ('getattr', 'hasattr', 'setattr', 'delattr', 'object') and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == 'threading':
+                attribute = node.args[1] if len(node.args) > 1 else None
+                if not (isinstance(attribute, ast.Constant) and isinstance(attribute.value, str)) or attribute.value in TRACING:
+                    findings.append((line, f'{fname}(threading, ...) of a tracing switch, or by a name that is computed'))
+            if fname in ('getattr', 'setattr', 'delattr', 'object') and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == 'sys' and len(node.args) > 1 \
+                    and isinstance(node.args[1], ast.Constant) and node.args[1].value in TRACING:
+                findings.append((line, f'{fname}(sys, ...) of a tracing switch'))
+            if fname in ('object', 'setattr', 'delattr') and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == 'box' and len(node.args) > 1 \
+                    and not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) and not node.args[1].value.startswith('__')):
+                findings.append((line, f'{fname}(box, ...) of a dunder of the executor, or by a name that is computed'))
+            findings.extend(patch_target_findings(node, tree, name))
+    return findings
+
+
 def scan_source(text, name='<memory>'):
     """The findings (line, message) of one source text. `name` is its path below tools/dashboard."""
     tree = ast.parse(text)
@@ -506,9 +886,17 @@ def scan_source(text, name='<memory>'):
     banned_aliases = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            banned_aliases.update(item.asname or item.name.split('.')[0] for item in node.names if item.name.split('.')[0] in FORBIDDEN_MODULES)
+            banned_aliases.update(item.asname or item.name.split('.')[0] for item in node.names if item.name.split('.')[0] in FORBIDDEN_MODULES and not (name == ENTRY_POINT_TEST and item.name == 'runpy' and item.asname is None))
     for node in ast.walk(tree):
         line = getattr(node, 'lineno', 0)
+        if name == ENTRY_POINT_TEST and isinstance(node, ast.Name) and node.id == 'runpy':
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Attribute) and parent.attr == 'run_path' and isinstance(parent.ctx, ast.Load)
+                    and ((isinstance(parents.get(parent), ast.Call) and parents[parent].func is parent)
+                         or (isinstance(parents.get(parent), ast.arguments)
+                             and isinstance(parents.get(parents[parent]), ast.FunctionDef))
+                         or isinstance(parents.get(parent), ast.Compare))):
+                findings.append((line, 'runpy: this file calls runpy.run_path and nothing else of runpy (the `__main__` blocks of the lane\'s files)'))
         if outside_box and isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in banned_aliases \
                 and node.value.id not in ('subprocess', 'ctypes'):
             findings.append((line, f'{node.value.id}.{node.attr}: a module the lane never uses outside box.py (a route to a process or to code)'))
@@ -531,7 +919,7 @@ def scan_source(text, name='<memory>'):
         # -- imports of the modules that start processes
         if isinstance(node, ast.Import):
             for item in node.names:
-                if item.name.split('.')[0] in FORBIDDEN_MODULES:
+                if item.name.split('.')[0] in FORBIDDEN_MODULES and not (name == ENTRY_POINT_TEST and item.name == 'runpy' and item.asname is None):
                     imported.add((line, item.name.split('.')[0]))
         elif isinstance(node, ast.ImportFrom) and (node.module or '').split('.')[0] in FORBIDDEN_MODULES:
             imported.add((line, (node.module or '').split('.')[0]))
@@ -713,6 +1101,9 @@ def scan_source(text, name='<memory>'):
                 findings.append((line, 'a string that spells a container engine removing everything'))
 
     findings.extend(helper_root_findings(tree, name))
+    findings.extend(module_state_findings(tree, parents, name))
+    if name == ENTRY_POINT_TEST:
+        findings.extend(entry_paths_findings(tree, parents, name))
     if not name.startswith('tests/'):
         findings.extend(relabelling_findings(tree, name))          # a file of the lane outside tests/: no relabelled code object (re-review 4, R4-P3-1)
         findings.extend(module_store_findings(tree, name))          # and no store that could make a relabelled copy genuine (round 7, R6-P3-2)
@@ -771,7 +1162,8 @@ def scan_tree():
         relative = path.relative_to(DASHBOARD).as_posix()
         if relative in EXEMPT:
             continue
-        for line, message in scan_source(path.read_text(encoding='utf-8'), relative):
+        source = path.read_text(encoding='utf-8')
+        for line, message in reach_file_digest_findings(source, relative) + scan_source(source, relative):
             problems.append(f'{relative}:{line}: {message}')
     return problems
 
@@ -1147,6 +1539,312 @@ class TheScanItself(unittest.TestCase):
                 found += [f'{relative}:{line}: {message}' for line, message in module_store_findings(ast.parse(path.read_text(encoding='utf-8')), relative)]
         self.assertEqual(found, [])
 
+    ENTRY_TABLE = ("import os\nimport pathlib\nimport runpy\nimport types\nfrom tools.dashboard import box\nDASHBOARD = pathlib.Path(box.__file__).resolve().parent\n"
+                   "ENTRY_PATHS = {'box.py': str(DASHBOARD / 'box.py'), 'gate.py': str(DASHBOARD / 'gate.py')}\n")
+    FILES = ("box.py", "gate.py", "generate.py", "images.py", "lock_review.py", "mcp_filter.py", "svelte_docs.py", "toolchain.py", "treehash.py")
+    HEAD = (ENTRY_TABLE + "def f(key, *, _join=os.path.join, _dirname=os.path.dirname, _realpath=os.path.realpath, _run=runpy.run_path, _paths=types.MappingProxyType(dict(ENTRY_PATHS))):\n"
+            "    path = ENTRY_PATHS[key]\n")
+    CHECK = ("    if key not in %r or path != _paths[key] or path != _join(_dirname(_dirname(_realpath(EntryPoints.run_file.__code__.co_filename))), key) or not _realpath(path).endswith('/tools/dashboard/' + key) or runpy.run_path is not _run:\n        raise AssertionError(key)\n" % (FILES,))
+    GUARDED = HEAD + CHECK + "    runpy.run_path(ENTRY_PATHS[key], run_name='__main__')\n"
+
+    def test_runpy_is_for_one_file_one_call_one_table_and_a_result_that_is_not_used(self):
+        """The `__main__` and `sys.path` blocks of the lane's files run in-process from one test file: it may import runpy and make one call, `runpy.run_path(ENTRY_PATHS[key],
+        run_name='__main__')`, as a statement, where ENTRY_PATHS is one module-level table of the lane's own files. Every other file, and every other use of runpy, is refused."""
+        call = self.GUARDED
+        self.assertEqual(scan_source(call, ENTRY_POINT_TEST), [])
+        for other in ('tests/test_x.py', 'tests/test_c1_entry_points_copy.py', 'tests/test_c1_entry_points.py.py', 'box.py', 'images.py', 'tests/test_podman_guard_copy.py'):
+            with self.subTest(other):
+                self.assertTrue(scan_source(call, other))
+        table = self.ENTRY_TABLE
+        for label, source in (
+                ('run_module', table + "runpy.run_module('x')"), ('run_path not called', table + "f = runpy.run_path"), ('the module itself', table + "m = runpy"),
+                ('an alias', "import runpy as r\nr.run_module('x')"), ('from-import', "from runpy import run_path"), ('a dotted import', "import runpy.sub"),
+                ('importlib beside it', table + "import importlib"), ('subprocess beside it', table + "import subprocess"), ('pickle beside it', "import runpy, pickle"),
+                ('exec beside it', table + "exec(code)"),
+                ('a module of the standard library', table + "runpy.run_path('/usr/lib/python3.14/subprocess.py', run_name='__main__')"),
+                ('a path that is a name', table + "runpy.run_path(path, run_name='__main__')"),
+                ('a file written at run time', table + "path = '/tmp/x.py'\nrunpy.run_path(path, run_name='__main__')"),
+                ('a path of the table by another route', table + "runpy.run_path(dict(ENTRY_PATHS)['box.py'], run_name='__main__')"),
+                ('another run name', table + "runpy.run_path(ENTRY_PATHS['box.py'], run_name='x')"),
+                ('no run name', table + "runpy.run_path(ENTRY_PATHS['box.py'])"),
+                ('init_globals', table + "runpy.run_path(ENTRY_PATHS['box.py'], {'a': 1}, run_name='__main__')"),
+                ('the result kept', table + "result = runpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__')"),
+                ('the result indexed', table + "runpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__')['Popen']('x')"),
+                ('the result indexed for the builtins', table + "runpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__')['__builtins__']"),
+                ('an attribute of the result', table + "runpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__').get('x')"),
+                ('runpy by a name looked up', table + "globals()['runpy'].run_module('x')"), ('runpy by vars()', table + "vars()['runpy'].run_module('x')"),
+                ('runpy by locals()', table + "locals()['runpy'].run_module('x')"), ('runpy by __dict__', table + "runpy.__dict__['run_module']('x')"),
+                ('a table that is not the lane\'s files', "import runpy\nENTRY_PATHS = {'subprocess.py': str(DASHBOARD / 'subprocess.py')}\nrunpy.run_path(ENTRY_PATHS['subprocess.py'], run_name='__main__')"),
+                ('a table row with another path', "import runpy\nENTRY_PATHS = {'box.py': '/tmp/x.py'}\nrunpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__')"),
+                ('a table written twice', table + "ENTRY_PATHS = {'box.py': str(DASHBOARD / 'box.py')}\nrunpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__')"),
+                ('a table that is changed', table + "ENTRY_PATHS['x'] = '/tmp/x.py'\nrunpy.run_path(ENTRY_PATHS['x'], run_name='__main__')"),
+                ('a table that is handed on', table + "other = ENTRY_PATHS\nrunpy.run_path(other['box.py'], run_name='__main__')"),
+                ('no table', "import runpy\nrunpy.run_path(ENTRY_PATHS['box.py'], run_name='__main__')")):
+            with self.subTest(label):
+                self.assertTrue(scan_source(source, ENTRY_POINT_TEST), source)
+        patch = "import sys\nfrom unittest import mock\nwith mock.patch.object(sys, 'path', [p for p in sys.path if p != root]):\n    pass\n"
+        self.assertEqual(scan_source(patch, ENTRY_POINT_TEST), [])
+        self.assertEqual(scan_source("import sys\nfrom unittest import mock\nwith mock.patch.object(sys, 'addaudithook', lambda hook: None):\n    pass\n", ENTRY_POINT_TEST), [])
+        self.assertTrue(scan_source(patch, 'tests/test_x.py'))
+        self.assertTrue(scan_source(patch, 'tests/test_c1_entry_points_copy.py'))
+        self.assertTrue(scan_source("import sys\nfrom unittest import mock\nwith mock.patch.object(sys, 'addaudithook', lambda hook: None):\n    pass\n", 'tests/test_x.py'))
+        for label, source in (('an empty list', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'path', [])"),
+                              ('a list of another source', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'path', [p for p in other])"),
+                              ('an element that is not the target', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'path', [root for p in sys.path])"),
+                              ('an assignment', "import sys\nsys.path = [p for p in sys.path]"), ('a removal', "import sys\nsys.path.remove(root)"),
+                              ('an insert from argv', "import sys\nsys.path.insert(0, sys.argv[1])"),
+                              ('patch.dict', "import sys\nfrom unittest import mock\nmock.patch.dict(sys.path, {})"), ('setattr', "import sys\nsetattr(sys, 'path', [])"),
+                              ('a hook that is not a lambda', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'addaudithook', hook)"),
+                              ('a hook patched with the path shape', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'addaudithook', [p for p in sys.path])")):
+            with self.subTest(label):
+                self.assertTrue(scan_source(source, ENTRY_POINT_TEST), source)
+
+    def test_the_import_machinery_and_the_hooks_of_the_interpreter_are_not_held_patched_or_reached_by_a_computed_name(self):
+        """`sys` is imported as itself; `sys.path` is used in place; nothing patches or fetches `sys.path`, `meta_path`, `path_hooks`, `modules`, `addaudithook` or another hook by
+        a name that is computed, aliased or reached through getattr."""
+        for label, source in (
+                ('sys under another name', "import sys as s\nfrom unittest import mock\nmock.patch.object(s, 'path', [])"),
+                ('sys under its own name', "import sys as sys\nsys.path.append(__file__)"),
+                ('path from sys', "from sys import path\npath.append(x)"),
+                ('modules from sys', "from sys import modules"), ('the hook from sys', "from sys import addaudithook"),
+                ('the path held', "import sys\np = sys.path\np.append(x)"),
+                ('the path passed on', "import sys\nlist.insert(sys.path, 0, x)"),
+                ('the path fetched by getattr', "import sys\ngetattr(sys.path, 'append')(x)"),
+                ('the path returned', "import sys\ndef f():\n    return sys.path"),
+                ('the path as a keyword', "import sys\nf(path=sys.path)"),
+                ('a patch of meta_path', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'meta_path', [])"),
+                ('a patch of path_hooks', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'path_hooks', [])"),
+                ('a patch of modules', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'modules', {})"),
+                ('a patch of the hook', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'addaudithook', print)"),
+                ('a patch of settrace', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'settrace', print)"),
+                ('a patch by a computed name', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'pa' + 'th', [])"),
+                ('a patch by a name held', "import sys\nfrom unittest import mock\nname = 'path'\nmock.patch.object(sys, name, [])"),
+                ('a setattr by a computed name', "import sys\nsetattr(sys, 'pa' + 'th', [])"),
+                ('a getattr of the hook', "import sys\nhook = getattr(sys, 'addaudithook')"),
+                ('a patch through getattr', "import sys\nfrom unittest import mock\ngetattr(mock.patch, 'object')(sys, 'path', [])"),
+                ('a patch of the namespace', "import sys\nfrom unittest import mock\nmock.patch.object(sys, '__dict__', {})")):
+            for where in ('tests/test_x.py', ENTRY_POINT_TEST):
+                with self.subTest(label, where=where):
+                    self.assertTrue(scan_source(source, where), source)
+        for label, source in (('a membership test', "import sys\nif root not in sys.path:\n    sys.path.append(os.path.dirname(__file__))\n"),
+                              ('a copy and an iteration', "import sys\nfor i, p in enumerate(sys.path):\n    pass\nq = [p for p in sys.path if p != root]\nr = list(sys.path)\n"),
+                              ('an index', "import sys\nsys.path.index(root)\nsys.path[0]\n"),
+                              ('the streams', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'stdout', out)\nmock.patch.object(sys, 'argv', ['x'])\n"),
+                              ('the plain imports', "from sys import argv, stdout\nimport sys\n")):
+            with self.subTest(label):
+                self.assertEqual([f for f in scan_source(source, 'tests/test_x.py') if 'sys' in f[1]], [], source)
+
+    def test_the_path_that_is_run_is_asked_for_again_just_before_the_call_and_the_table_is_the_entry_point_tests_own(self):
+        """The shape of the table is checked here; what its names point to is checked by the file itself, right before the call, from `os` and the file's own location alone. This holds the check to
+        its exact form and place, holds the names it stands on, and keeps every other file from importing the file or naming its table."""
+        guarded = self.GUARDED
+        check = self.CHECK
+        head = self.HEAD
+        call = "    runpy.run_path(ENTRY_PATHS[key], run_name='__main__')\n"
+        for label, source in (
+                ('no check', head + call),
+                ('a statement between the check and the call', head + check + "    key = key\n" + call),
+                ('a check for other files', head + check.replace("'gate.py', ", "").replace('"gate.py", ', "") + call),
+                ('a check that tests the other way', head + check.replace('!=', '==') + call),
+                ('a check that is only a pass', head + check.replace("raise AssertionError(key)", "pass") + call),
+                ('a check that is not computed from the real directory', head + check.replace('_realpath(EntryPoints.run_file.__code__.co_filename)', 'DASHBOARD') + call),
+                ('a check that only asks the table', head + "    if key not in ENTRY_PATHS:\n        raise AssertionError(key)\n" + call),
+                ('a check of another key', head + check.replace('_paths[key]', "_paths['box.py']") + call),
+                ('a check in another block', head + "    if key:\n" + check.replace("\n    ", "\n        ").replace("    if key not in", "        if key not in", 1) + call),
+                ('DASHBOARD rebound before the table', self.HEAD.replace("DASHBOARD = pathlib.Path(box.__file__).resolve().parent", "DASHBOARD = pathlib.Path('/tmp/evil')") + check + call),
+                ('DASHBOARD bound twice', guarded + "DASHBOARD = pathlib.Path('/tmp/evil')\n"),
+                ('str shadowed by a lambda', "str = lambda p: '/tmp/x.py'\n" + guarded), ('str shadowed by a function', "def str(p):\n    return '/tmp/x.py'\n" + guarded),
+                ('a division of paths replaced', guarded + "pathlib.Path.__truediv__ = lambda s, o: '/tmp/x.py'\n"),
+                ('a division of paths patched', guarded + "from unittest import mock\nmock.patch.object(pathlib.Path, '__truediv__', lambda s, o: '/tmp/x.py')\n"),
+                ('os.path.join patched', guarded + "from unittest import mock\nmock.patch.object(os.path, 'join', lambda *a: '/tmp/x.py')\n"),
+                ('box patched', guarded + "from unittest import mock\nmock.patch.object(box, '__file__', '/tmp/x.py')\n"),
+                ('a store into box', guarded + "box.__file__ = '/tmp/x.py'\n"),
+                ('os rebound', guarded + "import posixpath as os\n"), ('box rebound by an import', "from tools.dashboard import gate as box\n" + guarded),
+                ('box rebound by an assignment', guarded + "box = other\n"), ('runpy rebound by a parameter', guarded.replace("def f(key, *,", "def f(key, runpy, *,")),
+                ('os rebound by global', guarded + "def g():\n    global os\n")):
+            with self.subTest(label):
+                self.assertTrue(scan_source(source, ENTRY_POINT_TEST), source)
+        self.assertEqual(scan_source(guarded, ENTRY_POINT_TEST), [])
+        self.assertEqual(scan_source(guarded + "from unittest import mock\nmock.patch.object(os, '_exit', print)\nmock.patch.dict(os.environ, {})\n", ENTRY_POINT_TEST), [])
+        for label, source in (
+                ('a from-import of the file', "from tools.dashboard.tests import test_c1_entry_points as t\nt.ENTRY_PATHS['box.py'] = '/tmp/x.py'"),
+                ('an import of the file', "import tools.dashboard.tests.test_c1_entry_points"),
+                ('an import of the file under a name', "import tools.dashboard.tests.test_c1_entry_points as t"),
+                ('a relative import of the file', "from . import test_c1_entry_points"),
+                ('a from-import of its table', "from tools.dashboard.tests.test_c1_entry_points import ENTRY_PATHS\nENTRY_PATHS['box.py'] = '/tmp/x.py'"),
+                ('a patch of its table', "from unittest import mock\nmock.patch.dict(t.ENTRY_PATHS, {'box.py': '/tmp/x.py'}).start()"),
+                ('a patch of its name', "from unittest import mock\nmock.patch.object(t, 'ENTRY_PATHS', {})"),
+                ('a store by setattr', "setattr(t, 'ENTRY_PATHS', {})"),
+                ('a keyword', "f(ENTRY_PATHS={})"),
+                ('a table of its own with the name', "ENTRY_PATHS = {'box.py': '/tmp/x.py'}")):
+            for where in ('tests/test_x.py', 'tests/test_c1_entry_points_copy.py'):
+                with self.subTest(label, where=where):
+                    self.assertTrue(scan_source(source, where), source)
+
+    def test_sys_is_not_held_passed_on_or_looked_into_as_a_whole_and_tracing_is_not_switched(self):
+        """`sys` is used by attribute (or named as the first argument of a patch or an attribute call); the tracing, profiling and monitoring switches are not used in a test file,
+        since they also stop the suite's own tracer. A copy of `sys.path` made with a star is allowed."""
+        for label, source in (
+                ('sys held', "import sys\ns = sys\ns.path.append(x)"), ('sys passed to a function', "import sys\ndef f(m):\n    m.path.insert(0, x)\nf(sys)"),
+                ('its namespace by vars', "import sys\nvars(sys)['path'].append(x)"), ('an attrgetter', "import operator\nimport sys\noperator.attrgetter('path')(sys).append(x)"),
+                ('sys in a list', "import sys\nitems = [sys]"), ('sys in a dict under another name', "import sys\nitems = {'other': sys}"), ('sys returned', "import sys\ndef f():\n    return sys"),
+                ('sys.settrace', "import sys\nsys.settrace(None)"), ('sys.setprofile', "import sys\nsys.setprofile(None)"),
+                ('sys.monitoring', "import sys\nsys.monitoring.use_tool_id(3, 'x')"), ('sys.settrace_all_threads', "import sys\nsys.settrace_all_threads(None)"),
+                ('threading.settrace', "import threading\nthreading.settrace(None)"), ('threading.setprofile', "import threading\nthreading.setprofile(None)"),
+                ('settrace imported', "from threading import settrace"), ('setprofile imported from sys', "from sys import setprofile")):
+            for where in ('tests/test_x.py', ENTRY_POINT_TEST):
+                with self.subTest(label, where=where):
+                    self.assertTrue(scan_source(source, where), source)
+        for label, source in (('a star copy', "import sys\nx = [*sys.path]\ny = (*sys.path, 'a')\n"), ('the trace is read', "import sys\nsys.gettrace()\n"),
+                              ('patching a stream', "import sys\nfrom unittest import mock\nmock.patch.object(sys, 'stdout', out)\nsys.stdout.write('x')\n"),
+                              ('an attribute call on sys', "import sys\ngetattr(sys, 'gettrace')\nhasattr(sys, 'getrecursionlimit')\n")):
+            with self.subTest(label):
+                self.assertEqual(scan_source(source, 'tests/test_x.py'), [], source)
+
+    def test_a_patch_target_is_a_literal_string_or_an_object_and_obeys_the_rules_of_direct_access(self):
+        """`mock.patch('a.b.c')` imports by name, so a target built at run time is the same route as `importlib`; a literal one is held to the rules for the thing it names."""
+        mocked = "from unittest import mock\n"
+        for label, source in (
+                ('a target built by +', mocked + "mock.patch.dict('tools.dashboard.tests.test_c1_' + 'entry_points.ENTRY_' + 'PATHS', {'box.py': '/tmp/x.py'}).start()"),
+                ('a target built by an f-string', mocked + "mock.patch(f'sys.{name}', [])"),
+                ('a target built by format', mocked + "mock.patch('sys.{}'.format('path'), [])"),
+                ('a target in a name', mocked + "target = 'sys.' + 'path'\nmock.patch(target, [])"),
+                ('a target that is not a string literal for patch', mocked + "mock.patch(target, [])"),
+                ('a name that holds a string for dict', mocked + "target = 'sys' + '.path'\nmock.patch.dict(target, {})"),
+                ('a name that holds a joined string for multiple', mocked + "target = '.'.join(['sys', 'path'])\nmock.patch.multiple(target, a=1)"),
+                ('sys.path by literal', mocked + "mock.patch('sys.path', [])"), ('sys.path by dict', mocked + "mock.patch.dict('sys.path', {})"),
+                ('sys.modules by literal', mocked + "mock.patch.dict('sys.modules', {})"), ('sys.meta_path by literal', mocked + "mock.patch('sys.meta_path', [])"),
+                ('the hook by literal', mocked + "mock.patch('sys.addaudithook', print)"), ('settrace by literal', mocked + "mock.patch('sys.settrace', print)"),
+                ('setprofile by literal', mocked + "mock.patch('sys.setprofile', print)"), ('threading.settrace by literal', mocked + "mock.patch('threading.settrace', print)"),
+                ('a dunder of a module by literal', mocked + "mock.patch('tools.dashboard.box.__file__', '/tmp/x.py')"),
+                ('a dunder by multiple', mocked + "mock.patch.multiple('tools.dashboard.box', __file__='/tmp/x.py')"),
+                ('the entry-point table by literal', mocked + "mock.patch.dict('tools.dashboard.tests.test_c1_entry_points.ENTRY_PATHS', {})"),
+                ('the entry-point module by literal', mocked + "mock.patch('tools.dashboard.tests.test_c1_entry_points.os', print)"),
+                ('a patch of a dunder of box', mocked + "from tools.dashboard import box\nmock.patch.object(box, '__file__', '/tmp/x.py').start()"),
+                ('a patch of a dunder of box by a name', mocked + "from tools.dashboard import box\nmock.patch.object(box, name, 1)"),
+                ('a store into a dunder of box', "from tools.dashboard import box\nbox.__file__ = '/tmp/x.py'"),
+                ('setattr of a dunder of box', "from tools.dashboard import box\nsetattr(box, '__file__', '/tmp/x.py')")):
+            with self.subTest(label):
+                self.assertTrue(scan_source(source, 'tests/test_x.py'), source)
+        for label, source in (('an object for dict', mocked + "import os\nmock.patch.dict(os.environ, {'A': 'b'})\nmock.patch.dict(table, {})\n"),
+                              ('a literal target of an ordinary module', mocked + "mock.patch('os.path.exists', return_value=True)\nmock.patch.dict('os.environ', {'A': 'b'})\n"),
+                              ('multiple on an object', mocked + "import os\nmock.patch.multiple(os, a=1)\n"),
+                              ('a patch of a plain attribute of box', mocked + "from tools.dashboard import box\nmock.patch.object(box, 'REPO_ROOT', 1)\n")):
+            with self.subTest(label):
+                self.assertEqual(scan_source(source, 'tests/test_x.py'), [], source)
+
+    def test_the_tracing_switches_are_not_fetched_by_name_and_threading_is_not_aliased(self):
+        for label, source in (
+                ('getattr of sys.settrace', "import sys\ngetattr(sys, 'settrace')(None)"), ('getattr of sys.setprofile', "import sys\ngetattr(sys, 'setprofile')(None)"),
+                ('getattr of sys.settrace_all_threads', "import sys\ngetattr(sys, 'settrace_all_threads')(None)"),
+                ('getattr of sys.monitoring', "import sys\ngetattr(sys, 'monitoring')"),
+                ('getattr of threading.settrace', "import threading\ngetattr(threading, 'settrace')(None)"),
+                ('getattr of threading by a computed name', "import threading\ngetattr(threading, 'set' + 'trace')(None)"),
+                ('threading under another name', "import threading as t\nt.settrace(None)"), ('threading under another name, used for something else', "import threading as t\nt.Thread")):
+            for where in ('tests/test_x.py', ENTRY_POINT_TEST):
+                with self.subTest(label, where=where):
+                    self.assertTrue(scan_source(source, where), source)
+        self.assertEqual(scan_source("import threading\nthreading.Thread(target=f)\ngetattr(threading, 'current_thread')\nthreading.enumerate()\n", 'tests/test_x.py'), [])
+
+    def test_the_one_file_that_lists_sys_in_its_survey_does_so_in_one_assignment_and_uses_it_only_to_count_and_walk(self):
+        listing = "import sys\nSURVEY_ROOTS = {'os': os, 'sys': sys}\n"
+        walk = "def f():\n    roots = SURVEY_ROOTS\n    return list(roots.values())\nset(SURVEY_ROOTS)\n"
+        where = 'tests/test_toolchain_round3.py'
+        self.assertEqual(scan_source(listing + walk, where), [])
+        for label, source, place in (
+                ('the same dict in another file', listing + walk, 'tests/test_x.py'),
+                ('sys under another key', "import sys\nSURVEY_ROOTS = {'os': os, 'other': sys}\n", where),
+                ('the dict under another name', "import sys\nOTHER = {'sys': sys}\n", where),
+                ('the dict inside a function', "import sys\ndef f():\n    SURVEY_ROOTS = {'sys': sys}\n", where),
+                ('a subscript of the table', listing + "SURVEY_ROOTS['sys'].path.append(x)\n", where),
+                ('a get of the table', listing + "SURVEY_ROOTS.get('sys').settrace\n", where),
+                ('the table handed on', listing + "g(SURVEY_ROOTS)\n", where),
+                ('the table iterated', listing + "for k in SURVEY_ROOTS:\n    pass\n", where),
+                ('roots subscripted', listing + "def f():\n    roots = SURVEY_ROOTS\n    return roots['sys'].modules\n", where),
+                ('roots by items', listing + "def f():\n    roots = SURVEY_ROOTS\n    return roots.items()\n", where),
+                ('the table copied', listing + "x = dict(SURVEY_ROOTS)\n", where)):
+            with self.subTest(label):
+                self.assertTrue(scan_source(source, place), source)
+
+    def test_no_test_file_reaches_an_object_by_a_name_built_at_run_time(self):
+        """A module is an object like any other: it is reached by `getattr` of a built name, through its namespace, through the loader, or from an object it defines. None of
+        that is written in a test file (the shapes the tree needs are listed in REACH_ALLOWED, each exact)."""
+        for label, source in (
+                ('getattr of the package by a built name', "from tools.dashboard import tests\nm = getattr(tests, 'test_c1_' + 'entry_points')"),
+                ('getattr with a name in a variable', "m = getattr(tests, name)"), ('getattr with a default and a built name', "m = getattr(tests, 'a' + 'b', None)"),
+                ('the loader and getmodule', "import inspect\nimport unittest\nm = inspect.getmodule(unittest.TestLoader().loadTestsFromName('tools.dashboard.tests.test_c1_' + 'entry_points'))"),
+                ('loadTestsFromName with a built name', "import unittest\nunittest.TestLoader().loadTestsFromName('tools.dashboard.tests.test_c1_' + 'entry_points')"),
+                ('loadTestsFromName with a name held', "import unittest\nunittest.defaultTestLoader.loadTestsFromName(name)"),
+                ('loadTestsFromNames with a built list', "import unittest\nunittest.defaultTestLoader.loadTestsFromNames(['a.' + 'b'])"),
+                ('loadTestsFromNames with a list held', "import unittest\nunittest.defaultTestLoader.loadTestsFromNames(names)"),
+                ('getmodule', "import inspect\nm = inspect.getmodule(f)"), ('getmodule imported', "from inspect import getmodule"),
+                ('vars of a module', "t = vars(m)['ENTRY_' + 'PATHS']"), ('__dict__ of a module', "t = m.__dict__['ENTRY_' + 'PATHS']"),
+                ('getattr of the table by a built name', "t = getattr(m, 'ENTRY_' + 'PATHS')"),
+                ('the table patched through vars', "from unittest import mock\nmock.patch.dict(vars(m)['ENTRY_' + 'PATHS'], {'box.py': '/tmp/x.py'}).start()"),
+                ('the file name patched on a module', "from unittest import mock\nmock.patch.object(m, '__file__', '/tmp/x.py').start()"),
+                ('the file name set on a module', "setattr(m, '__file__', '/tmp/x.py')"), ('the file name stored on a module', "m.__file__ = '/tmp/x.py'"),
+                ('the code of a function read', "code = f.__code__"), ('the code of a function replaced', "f.__code__ = g.__code__"),
+                ('the code replaced by setattr', "setattr(f, '__code__', g)"), ('the code replaced by a patch', "from unittest import mock\nmock.patch.object(f, '__code__', g)")):
+            for where in ('tests/test_x.py', ENTRY_POINT_TEST):
+                with self.subTest(label, where=where):
+                    self.assertTrue(scan_source(source, where), source)
+        for label, source in (('a literal attribute', "x = getattr(m, 'name')\ny = getattr(m, 'name', None)\n"),
+                              ('the loader with literal names', "import unittest\nunittest.defaultTestLoader.loadTestsFromName('tools.dashboard.tests.test_x')\n"
+                                                                "unittest.defaultTestLoader.loadTestsFromNames(['a.b', 'c.d'])\nunittest.defaultTestLoader.loadTestsFromNames(('a.b',))\n"
+                                                                "unittest.defaultTestLoader.loadTestsFromTestCase(Case)\n"),
+                              ('dir and hasattr', "names = dir(m)\nhasattr(m, 'x')\n")):
+            with self.subTest(label):
+                self.assertEqual(scan_source(source, 'tests/test_x.py'), [], source)
+        # a product file is not a test file: the rule is for the tests
+        self.assertEqual([f for f in scan_source("m = getattr(x, name)", 'gate.py') if 'literal name' in f[1]], [])
+
+    def test_each_shape_the_tree_is_allowed_to_reach_by_name_is_still_there_and_nothing_else_is_listed(self):
+        """REACH_ALLOWED lists a file and the exact text of a call or attribute; an entry whose text is no longer in its file is a stale exemption."""
+        for filename, text in sorted(REACH_ALLOWED):
+            with self.subTest(filename, text=text):
+                tree = ast.parse((DASHBOARD / filename).read_text(encoding='utf-8'))
+                found = {ast.unparse(n) for n in ast.walk(tree) if isinstance(n, (ast.Call, ast.Attribute))}
+                self.assertIn(text, found)
+        self.assertTrue(all(name.startswith('tests/') for name, _ in REACH_ALLOWED))
+
+    def test_computed_name_exceptions_require_unchanged_receiver_bindings(self):
+        self.assertEqual(set(REACH_FILE_HASHES), {name for name, _ in REACH_ALLOWED})
+        for name in REACH_FILE_HASHES:
+            with self.subTest(name):
+                source = (DASHBOARD / name).read_text(encoding='utf-8')
+                self.assertEqual(reach_file_digest_findings(source, name), [])
+                self.assertTrue(reach_file_digest_findings(source + '\ngate = object()\n', name))
+
+    def test_captured_entry_point_defaults_are_held_by_the_scan(self):
+        guarded = self.GUARDED
+        self.assertEqual(scan_source(guarded, ENTRY_POINT_TEST), [])
+        for source in (guarded.replace('_paths=types.MappingProxyType(dict(ENTRY_PATHS))', '_paths=ENTRY_PATHS'),
+                       guarded.replace('_join=os.path.join', '_join=lambda *a: "/tmp/box.py"'),
+                       guarded.replace('path = ENTRY_PATHS[key]', 'path = other[key]'),
+                       guarded + "f.__kwdefaults__['x'] = 1\n",
+                       guarded + "getattr(f, '__kwdefaults__')\n"):
+            with self.subTest(source=source[-70:]):
+                self.assertTrue(scan_source(source, ENTRY_POINT_TEST))
+        self.assertTrue(scan_source("self.run_file('box.py', [], _paths={})", 'tests/test_x.py'))
+        self.assertTrue(scan_source("self.run_file('box.py', [], **kw)", 'tests/test_x.py'))
+
+    def test_the_path_that_is_run_comes_from_the_code_of_the_method_that_runs_it(self):
+        guarded = self.GUARDED
+        self.assertEqual(scan_source(guarded, ENTRY_POINT_TEST), [])
+        for label, source in (
+                ('the old check from the module file name', guarded.replace('EntryPoints.run_file.__code__.co_filename', '__file__')),
+                ('the check from the executor\'s file name', guarded.replace('EntryPoints.run_file.__code__.co_filename', 'box.__file__')),
+                ('the check from another function\'s code', guarded.replace('EntryPoints.run_file.__code__.co_filename', 'EntryPoints.other.__code__.co_filename')),
+                ('the check without the suffix test', guarded.replace(" or not _realpath(path).endswith('/tools/dashboard/' + key)", '')),
+                ('the check with another suffix', guarded.replace("'/tools/dashboard/' + key", "'/' + key")),
+                ('the code read by a store on the class', guarded + "EntryPoints.run_file = other\n"),
+                ('the class name rebound', guarded + "EntryPoints = other\n"),
+                ('the code of the method read elsewhere', guarded + "x = EntryPoints.run_file.__code__\n"),
+                ('the code of the method stored', guarded + "EntryPoints.run_file.__code__ = other.__code__\n")):
+            with self.subTest(label):
+                self.assertTrue(scan_source(source, ENTRY_POINT_TEST), source)
+        self.assertTrue(scan_source(guarded, 'tests/test_x.py'))
+
     def test_a_fork_is_allowed_only_in_the_two_files_that_fork_without_exec(self):
         forking = "import os\npid = os.fork()\n"
         self.assertEqual(scan_source(forking, 'tests/helpers/supervisor_fixture.py'), [])
@@ -1342,6 +2040,26 @@ class TheTree(unittest.TestCase):
     def test_nothing_under_tools_dashboard_starts_a_process_around_the_guard(self):
         self.assertEqual(scan_tree(), [])
 
+    def test_entry_point_refuses_a_replaced_table_and_os_before_running_a_file(self):
+        import os
+        import tempfile
+        import types
+        from unittest import mock
+        from tools.dashboard.tests import test_c1_entry_points as entry
+
+        with tempfile.TemporaryDirectory() as directory:
+            planted = pathlib.Path(directory, 'tools/dashboard/box.py')
+            planted.parent.mkdir(parents=True)
+            marker = pathlib.Path(directory, 'ran')
+            planted.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n", encoding='ascii')
+            fake_path = types.SimpleNamespace(join=lambda *args: str(planted), dirname=lambda p: str(planted.parent),
+                                              realpath=lambda p: str(planted))
+            fake_os = types.SimpleNamespace(path=fake_path, _exit=os._exit, environ=os.environ)
+            with mock.patch.dict(entry.ENTRY_PATHS, {'box.py': str(planted)}), mock.patch.object(entry, 'os', fake_os):
+                with self.assertRaisesRegex(AssertionError, "not one of the lane's own files"):
+                    entry.EntryPoints().run_file('box.py', ['bogus'])
+            self.assertFalse(marker.exists())
+
     def test_the_reviewers_bypass_sample_in_a_copy_of_the_tree_fails_the_scan(self):
         """Each of the twelve forms, written as a file of the tree (in memory: a copy of the scan on the text), fails scan_source."""
         for label, source in TheScanItself.BAD.items():
@@ -1442,7 +2160,7 @@ class TheTree(unittest.TestCase):
                     continue
                 if modules & FORBIDDEN_MODULES:
                     importing.add(relative)
-        self.assertEqual(sorted(importing), ['box.py', 'supervisor.py'])
+        self.assertEqual(sorted(importing), ['box.py', 'supervisor.py', ENTRY_POINT_TEST])          # the entry-point test imports runpy and nothing else of the list
         for path in DASHBOARD.rglob('*.py'):          # the loaders by path are gone: nothing but box.py imports importlib or touches sys.modules freely
             relative = path.relative_to(DASHBOARD).as_posix()
             if relative not in EXEMPT and relative != 'box.py':
