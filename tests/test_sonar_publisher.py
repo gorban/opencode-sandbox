@@ -611,7 +611,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_a_failed_copy_of_the_tree_stops_the_measurement(self):
         store = Mock()
-        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        store.run.return_value = (0, coverage.REPORT_HEADER + b'<coverage><packages><package><classes/></package></packages></coverage>', b'')
         sandbox.measure(store, Path('/source'), Path('/inputs'), Mock(suite_jobs=Mock(return_value=[('tests', 'tests', 'test core.py')])))
         entry = store.run.call_args.args[2]
         with TemporaryDirectory() as scratch:
@@ -641,7 +641,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_coverage_has_no_writable_host_mount_or_token(self):
         store = Mock()
-        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        store.run.return_value = (0, coverage.REPORT_HEADER + b'<coverage><packages><package><classes/></package></packages></coverage>', b'')
         suite = 'test core.py'
         wheel = Mock(suite_jobs=Mock(return_value=[('tests', 'tests', suite)]))
         sandbox.measure(store, Path('/source'), Path('/inputs'), wheel)
@@ -699,6 +699,7 @@ class SandboxTest(unittest.TestCase):
             ('no header', b'<coverage/>', 'missing framing'),
             ('declaration', coverage.REPORT_HEADER + b'<!DOCTYPE x><coverage/>', 'forbidden declaration'),
             ('malformed', coverage.REPORT_HEADER + b'<coverage>', 'malformed'),
+            ('wrong root', coverage.REPORT_HEADER + b'<other><packages><package><classes/></package></packages></other>', 'root is not coverage'),
         ):
             with self.subTest(name), self.assertRaisesRegex(PublishError, error):
                 coverage.merge_reports([report('a.py'), bad], [anything] * 2)
@@ -729,7 +730,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_measurement_runs_every_measured_suite_and_includes_every_package(self):
         store = Mock()
-        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        store.run.return_value = (0, coverage.REPORT_HEADER + b'<coverage><packages><package><classes/></package></packages></coverage>', b'')
         with TemporaryDirectory() as tree:
             sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
             # Without a package's own suites: one container, the root suites, on the root image.
@@ -739,6 +740,26 @@ class SandboxTest(unittest.TestCase):
                              [word for suite in wheel.SUITES for word in ('tests', 'tests', suite)])
             self.assertEqual([call.args[:2] for call in store.require.call_args_list], [('pull', '--quiet')])
             self.assertEqual(store.require.call_args.args[2], sandbox.PYTHON)
+
+    def test_single_container_refuses_files_owned_by_another_group(self):
+        store = Mock()
+        with TemporaryDirectory() as tree:
+            for name in ('tools/dashboard/box.py', 'docs/x.py'):
+                with self.subTest(name):
+                    output = (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
+                              + f'<class filename="{name}"/>'.encode()
+                              + b'</classes></package></packages></coverage>')
+                    store.run.return_value = (0, output, b'')
+                    with self.assertRaisesRegex(PublishError, 'not its own'):
+                        sandbox.measure(store, Path(tree), Path('/inputs'), wheel)
+
+    def test_invalid_suite_inventory_is_a_publisher_error(self):
+        store = Mock()
+        for error in (ValueError('link'), OSError('unreadable')):
+            with self.subTest(error=type(error).__name__), patch.object(wheel, 'suite_jobs', side_effect=error), \
+                    self.assertRaisesRegex(PublishError, 'Could not list package suites'):
+                sandbox.measure(store, Path('/missing'), Path('/inputs'), wheel)
+        store.require.assert_not_called()
 
     def test_a_package_own_suites_run_in_their_own_container_and_the_reports_are_merged(self):
         def report(name):
@@ -810,7 +831,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_the_measurement_script_runs_each_job_from_its_start_directory_without_globbing_the_pattern(self):
         store = Mock()
-        store.run.return_value = (0, coverage.REPORT_HEADER, b'')
+        store.run.return_value = (0, coverage.REPORT_HEADER + b'<coverage><packages><package><classes/></package></packages></coverage>', b'')
         jobs = [('tests', 'tests', 'test core.py'), ('tools/own/tests', '.', 'test_*.py'),
                 ('tests', 'tests', 'test_other.py')]
         sandbox.measure(store, Path('/source'), Path('/inputs'),

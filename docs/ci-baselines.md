@@ -39,9 +39,10 @@ fails the run. A new test file there is run without a change to the harness. The
 directory are tests, not measured code: Coverage.py omits them, no report holds them, and
 `sonar.coverage.exclusions` lists the directory.
 
-A measured file must not import from such a directory (an `import`, a `from ... import`, relative
-or absolute, or an `importlib` or `__import__` call with a literal name): the code there is in no
-report and in no analysis, so logic moved into it would count for nothing. The check is static, so a
+A measured file, including either core, must not import from that directory or root `tests/`.
+The guard checks `import`, `from ... import`, relative and absolute names, and `importlib` or
+`__import__` calls with a literal name. Code in those directories is in no report and in no
+analysis, so logic moved into it would count for nothing. The check is static, so a
 name built at run time is not seen and stands out in review; never import test-directory code at
 run time from measured code.
 
@@ -57,9 +58,10 @@ the tree and write beside themselves, so their container makes its copy of the t
 
 The container's script stops at the first failing command (`sh -e`), and `coverage run` returns the
 suite's exit status. So a failing test in an own suite, or one that runs no test, fails the
-measurement (`Coverage measurement failed (container exit 1)`), as a failing root suite does. It does
-not lower a file's coverage and leave a report. Expect about 13 minutes for both containers on a
-workstation, and a worst case of 70 minutes with both pulls (the hosted jobs allow 75).
+measurement (a nonzero container exit, `5` for no tests under current `unittest`), as a failing
+root suite does. The failed run does not leave a report with lower coverage. Expect about 13
+minutes for both containers on a workstation, and a worst case of 70 minutes with both pulls
+(the hosted jobs allow 75).
 
 SonarQube Cloud automatic analysis continues to report the required zero-new-issues gate.
 It cannot import [coverage reports](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/test-coverage/overview).

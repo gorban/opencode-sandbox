@@ -258,7 +258,10 @@ cat /measure/coverage.xml
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
                '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
                *mounts(source, tooling, '/measure', CONTAINER_TMP)]
-    jobs = wheel.suite_jobs(source)
+    try:
+        jobs = wheel.suite_jobs(source)
+    except (OSError, ValueError) as error:
+        raise PublishError(f'Could not list package suites: {error}') from error
     groups = [(PYTHON, options, [job for job in jobs if job[1] != '.'])]
     if any(job[1] == '.' for job in jobs):
         groups.append((PYTHON_OWN, [*options, '--env=COVERAGE_RCFILE=/inputs/own.ini'],
@@ -272,8 +275,10 @@ cat /measure/coverage.xml
         if status:
             raise PublishError(f'Coverage measurement failed (container exit {status})')
         outputs.append(out)
-    return outputs[0] if len(outputs) == 1 else merge_reports(
-        outputs, [lambda name: wheel.reported_by('root', name), lambda name: wheel.reported_by('own', name)])
+    accepts = [lambda name: wheel.reported_by('root', name)]
+    if len(outputs) > 1:
+        accepts.append(lambda name: wheel.reported_by('own', name))
+    return merge_reports(outputs, accepts)
 
 
 def scanner(store, source, inputs, properties, token):

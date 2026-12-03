@@ -132,8 +132,8 @@ PACKAGES = {
 # the directory is run without a change here: a pull request that adds a module and its test cannot
 # wait for this harness to list the new file. The files under a start directory are tests, so no
 # report holds them and `within` does not name them. List the start directory in
-# `sonar.coverage.exclusions` and `sonar.tests` (tools/ci/sonar-project.properties) in the same
-# change that adds it here.
+# `sonar.coverage.exclusions` in this change, and add it to `sonar.tests` when the directory
+# first exists in the repository.
 # The container runs the root suites on the Python of `sonar_sandbox.PYTHON` and a package's own
 # suites on `sonar_sandbox.PYTHON_OWN`: Coverage.py measures branches through sys.monitoring only
 # from Python 3.14, and the pure-Python tracer of an older Python loses its tracing for the rest
@@ -168,7 +168,7 @@ def reported_by(group, name):
     report of a container is refused for any other file, whatever its data file holds.
     """
     own = any(fnmatchcase(name, pattern) for pattern in OWN_INCLUDE)
-    return own and not any(fnmatchcase(name, pattern) for pattern in OMIT) if group == 'own' else within(name) and not own
+    return within(name) and own if group == 'own' else within(name) and not own
 
 
 def imported_names(tree, name):
@@ -179,6 +179,20 @@ def imported_names(tree, name):
     """
     package = name.split('/')[:-1]
     found = []
+
+    def argument(call, position, keyword):
+        return call.args[position] if len(call.args) > position else next(
+            (item.value for item in call.keywords if item.arg == keyword), None)
+
+    def literal(call, position, keyword):
+        value = argument(call, position, keyword)
+        return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
+
+    def relative(imported, base, level):
+        if base is None or level > len(base.split('.')):
+            return '.' + imported.lstrip('.')
+        return '.'.join([*base.split('.')[:len(base.split('.')) - level + 1], imported.lstrip('.')]).rstrip('.')
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.extend(alias.name for alias in node.names)
@@ -187,10 +201,36 @@ def imported_names(tree, name):
             module = [*base, *(node.module.split('.') if node.module else [])]
             found.append('.'.join(module))
             found.extend('.'.join([*module, alias.name]) for alias in node.names)
-        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
-              and isinstance(node.args[0].value, str)
-              and (getattr(node.func, 'id', None) or getattr(node.func, 'attr', None)) in ('import_module', '__import__')):
-            found.append(node.args[0].value)
+        elif isinstance(node, ast.Call):
+            function = getattr(node.func, 'id', None) or getattr(node.func, 'attr', None)
+            if function not in ('import_module', '__import__'):
+                continue
+            imported = literal(node, 0, 'name')
+            if imported is None:
+                continue
+            if function == 'import_module' and imported.startswith('.'):
+                base = literal(node, 1, 'package')
+                if base is None and isinstance(argument(node, 1, 'package'), ast.Name) \
+                        and argument(node, 1, 'package').id == '__package__':
+                    base = '.'.join(package)
+                level = len(imported) - len(imported.lstrip('.'))
+                imported = relative(imported, base, level)
+            elif function == '__import__':
+                depth = argument(node, 4, 'level')
+                if depth is not None:
+                    if isinstance(depth, ast.Constant) and type(depth.value) is int and depth.value > 0:
+                        scope = argument(node, 1, 'globals')
+                        local_scope = (isinstance(scope, ast.Call) and isinstance(scope.func, ast.Name)
+                                       and scope.func.id == 'globals' and not scope.args and not scope.keywords)
+                        imported = relative(imported, '.'.join(package) if local_scope else None, depth.value)
+                    elif not (isinstance(depth, ast.Constant) and type(depth.value) is int and depth.value == 0):
+                        imported = '.' + imported
+            found.append(imported)
+            if function == '__import__':
+                fromlist = argument(node, 3, 'fromlist')
+                if isinstance(fromlist, (ast.List, ast.Tuple)):
+                    found.extend(f'{imported}.{item.value}' for item in fromlist.elts
+                                 if isinstance(item, ast.Constant) and isinstance(item.value, str))
     return found
 
 
@@ -201,9 +241,9 @@ def refuse_test_imports(source, name):
     count for nothing while the measured module reached 100% through it. The check is static: a
     name built at run time is not seen, and stands out in review.
     """
-    dotted = [start.replace('/', '.') for start in TEST_DIRECTORIES]
+    dotted = ['tests', *(start.replace('/', '.') for start in TEST_DIRECTORIES)]
     for imported in imported_names(ast.parse(source, filename=name), name):
-        if any(imported == prefix or imported.startswith(prefix + '.') for prefix in dotted):
+        if imported.startswith('.') or any(imported == prefix or imported.startswith(prefix + '.') for prefix in dotted):
             raise ValueError(f'Measured file {name} imports {imported}, which is in a test directory '
                              'that no report or analysis holds')
 
@@ -323,6 +363,13 @@ def measured_files(root):
     inventory = Inventory()
     checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
+        for core in CORES:
+            try:
+                source = inventory.read(core, core, checkout)
+            except FileNotFoundError:
+                continue
+            inventory.count(1)
+            refuse_test_imports(source, core)
         for package in PACKAGES:
             for name, source in package_sources(checkout, package, inventory):
                 refuse_test_imports(source, name)
@@ -358,7 +405,7 @@ def suite_jobs(root):
     Every root suite is run from `tests`, as it always was. A suite that a package keeps beside its
     code is added only when its start directory exists in the tree, and it must match at least one
     test file there: a package that is present must not pass with its suites silently not run.
-    The directory is opened without following a link, and only its own entries are listed.
+    Every entry under the directory is checked through open descriptors, including nested entries.
     """
     jobs = [('tests', 'tests', suite) for suite in SUITES]
     checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -368,10 +415,26 @@ def suite_jobs(root):
             if directory is None:
                 continue
             try:
-                _, sources = Inventory().listing(directory, start)
+                inventory = Inventory()
+
+                def inspect(directory, path):
+                    folders, sources = inventory.listing(directory, path)
+                    found = False
+                    for item in sources:
+                        inventory.read(item, f'{path}/{item}', directory)
+                        found |= fnmatchcase(item, pattern)
+                    for folder in folders:
+                        child = open_directory(folder, directory, f'path {path}/{folder}')
+                        try:
+                            found |= inspect(child, f'{path}/{folder}')
+                        finally:
+                            os.close(child)
+                    return found
+
+                matched = inspect(directory, start)
             finally:
                 os.close(directory)
-            if not any(fnmatchcase(item, pattern) for item in sources):
+            if not matched:
                 raise ValueError(f'The suite directory {start} has no file matching {pattern}')
             jobs.append((start, '.', pattern))
     finally:
