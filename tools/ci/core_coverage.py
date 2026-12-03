@@ -448,7 +448,8 @@ def _inspect_suite_directory(directory, path, start, pattern, inventory):
     for item in sources:
         inventory.read(item, f'{path}/{item}', directory)
         matches = fnmatchcase(item, pattern)
-        if matches and not Path(item).stem.isidentifier():
+        stem = Path(item).stem
+        if matches and (not stem.isascii() or not stem.isidentifier()):
             raise ValueError(f'The suite file {path}/{item} is not a discoverable test module')
         found |= matches
     for folder in folders:
@@ -470,6 +471,7 @@ def suite_jobs(root):
     test file there: a package that is present must not pass with its suites silently not run.
     Every entry under the directory is checked through open descriptors, including nested entries.
     A nested test needs an __init__.py in each containing folder so unittest discovers it.
+    Test module names are restricted to ASCII identifiers to avoid version-dependent skips.
     """
     jobs = [('tests', 'tests', suite) for suite in SUITES]
     checkout = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
