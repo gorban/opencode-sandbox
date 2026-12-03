@@ -49,9 +49,9 @@ Why process-per-worker (never threads): `tools/ci/supervisor.py` requires a sing
 #### Constants & CLI contract
 - `DEFAULT_MAX_WORKERS = 4`
 - `MAX_WORKERS = 8`
-- `WORKER_LOG_LIMIT = MAX_LOG_BYTES + 64 * 1024` (per-worker write-time and read-time log cap; each worker still enforces `MAX_LOG_BYTES = 1 MiB` on suite output)
-- `TOTAL_LOG_BUDGET = 32 * 1024 * 1024` (coordinator-wide write-time disk budget across all active and queued-unprinted worker logs inside `coord_scratch`)
-- `WORKER_FSIZE_LIMIT = 16 * 1024 * 1024` (kernel-enforced `RLIMIT_FSIZE` cap applied at `--suite` worker startup, preserving stricter inherited soft/hard limits, so even a burst writer within one poll tick cannot grow any file past `16 MiB`)
+- `WORKER_LOG_LIMIT = MAX_LOG_BYTES + 64 * 1024` (per-worker poll-time and read-time cap on each coordinator `suite-*.log`; each worker still enforces `MAX_LOG_BYTES = 1 MiB` on suite output)
+- `TOTAL_LOG_BUDGET = 32 * 1024 * 1024` (poll-time aggregate budget over coordinator `suite-*.log` files inside `coord_scratch` — active plus queued-unprinted; does **not** meter multi-file worker scratch under `/tmp/oc-ci-*`, and active coordinator logs can temporarily burst above `TOTAL_LOG_BUDGET` before the next `25 ms` poll check up to a hard worst-case peak of `TOTAL_LOG_BUDGET + jobs * WORKER_FSIZE_LIMIT`, i.e., `<= 96 MiB` at default `jobs = 4` and `<= 160 MiB` at `MAX_WORKERS = 8`)
+- `WORKER_FSIZE_LIMIT = 16 * 1024 * 1024` (per-file kernel `RLIMIT_FSIZE` cap applied at `--suite` worker startup, preserving stricter inherited soft/hard limits; bounds any single file written by a worker or its descendants — including `suite-*.log`, internal `run()` temp logs, and files inside worker scratch — to `<= 16 MiB`, though not a multi-file directory quota)
 - `WORKER_STOP_GRACE = 4.0` (strictly greater than `supervisor.TERM_GRACE + supervisor.KILL_GRACE = 3.0s` so workers finish draining their own suite descendants and removing their own `/tmp/oc-ci-*` scratch before coordinator escalation)
 - `WORKER_TIMEOUT_SLACK = 30` (outer coordinator failsafe above `suite_timeout`)
 - `WORKER_POLL_INTERVAL = 0.025`
@@ -222,6 +222,17 @@ def flush_failure_log(path, exc, *, unlink):
         exc.add_note(f'Worker log exceeded the {WORKER_LOG_LIMIT}-byte limit: {path.name}')
 
 
+def flush_pending_on_failure(completed, next_to_print, failure, exc, *, unlink):
+    flushed = set()
+    while next_to_print in completed:
+        path, _size = completed.pop(next_to_print)
+        flush_failure_log(path, exc, unlink=unlink)
+        flushed.add(path)
+        next_to_print += 1
+    if failure.log_path not in flushed:
+        flush_failure_log(failure.log_path, exc, unlink=unlink)
+
+
 def check_active_worker(worker, now):
     code = worker.proc.poll()
     size = os.fstat(worker.log_fd).st_size
@@ -345,9 +356,9 @@ def run_parallel_tests(supervisor, jobs):
                     idx = pending.popleft()
                     active[idx] = spawn_worker(python, script_path, idx, env, coord_scratch, supervisor)
                 failure = poll_active_workers(active, completed)
-                next_to_print = flush_ready_logs(completed, next_to_print)
                 if failure is not None:
                     raise CheckError(failure.message, status=failure.status)
+                next_to_print = flush_ready_logs(completed, next_to_print)
                 if active:
                     time.sleep(WORKER_POLL_INTERVAL)
             confirm_drained(supervisor)
@@ -357,7 +368,7 @@ def run_parallel_tests(supervisor, jobs):
             except BaseException as cleanup:
                 exc.add_note(f'Worker cleanup could not be verified: {cleanup}')
             if failure is not None:
-                flush_failure_log(failure.log_path, exc, unlink=supervisor.drained)
+                flush_pending_on_failure(completed, next_to_print, failure, exc, unlink=supervisor.drained)
             raise
 ```
 
@@ -375,14 +386,14 @@ def run_parallel_tests(supervisor, jobs):
    - Each worker runs `tools/ci/run.py tests --suite <idx>` with scrubbed 3-key env, `cwd=ROOT`, `start_new_session=True`, `stdin=DEVNULL`, lowers `RLIMIT_FSIZE` to `min(current, WORKER_FSIZE_LIMIT)`, and acquires its own `supervise()` (`PR_SET_CHILD_SUBREAPER = 1`) and its own `0o700` `/tmp/oc-ci-*` scratch.
    - Happy path requires `confirm_drained(supervisor)` to observe `Children.DRAINED` with zero live children (never silently killing leaked descendants); if `Children.LIVE` is observed, it raises `CheckError` and fails closed after draining via `stop_workers`.
    - If `stop_workers` / `supervisor.drain(None)` fails to prove zero live children, `supervisor.drained` remains `False`, `flush_failure_log` skips unlinking inside the retained `coord_scratch` (`unlink=supervisor.drained`), `remove_scratch()` refuses `shutil.rmtree(coord_scratch)` (preventing live-child symlink races), and `supervise()` keeps `PR_SET_CHILD_SUBREAPER` and signal latches intact.
-3. **Write-time & read-time disk budgets (three-layer defense):**
-   - **Active per-worker write-time cap (`WORKER_LOG_LIMIT = 1 MiB + 64 KiB`):** `spawn_worker` pins `monitor_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)` on the newly created regular file inode; every `25 ms`, `check_active_worker` calls `worker.proc.poll()` first and then `os.fstat(worker.log_fd).st_size` (guaranteeing exact final post-exit size when `code is not None`). Both live workers (`code is None`) and fast-exiting `code == 0` workers exceeding `WORKER_LOG_LIMIT` immediately trigger a `WorkerFailure` on that same poll cycle (`except BaseException:` -> `stop_workers` -> `SIGTERM`/drain -> bounded preview -> `coord_scratch` cleanup) rather than lingering queued in `completed`.
-   - **Coordinator-wide write-time budget (`TOTAL_LOG_BUDGET = 32 MiB`):** `check_total_log_budget` sums active log sizes plus queued-unprinted completed log sizes inside `coord_scratch` on every poll cycle; exceeding `TOTAL_LOG_BUDGET` immediately stops all active workers, drains, and cleans up `coord_scratch`.
-   - **Kernel write-time backstop (`WORKER_FSIZE_LIMIT = 16 MiB`):** `apply_worker_fsize_limit()` lowers `RLIMIT_FSIZE` inside `--suite` worker startup without relaxing stricter inherited limits, preventing a tight-loop writer from filling `/tmp` within a single `25 ms` poll interval (`SIGXFSZ` / `EFBIG`).
-   - **Bounded FDs:** At most `jobs` (`<= 4`) monitor descriptors are open at once; every monitor descriptor is closed when a worker exits, on `Popen` error, or in `stop_workers`'s `finally:` block.
+3. **Coordinator-log budgets, per-file kernel cap, and scope boundaries:**
+   - **Per-worker poll-time & read-time cap (`WORKER_LOG_LIMIT = 1 MiB + 64 KiB`):** `spawn_worker` pins `monitor_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)` on the newly created regular file inode; every `25 ms`, `check_active_worker` calls `worker.proc.poll()` first and then `os.fstat(worker.log_fd).st_size` (guaranteeing exact final post-exit size when `code is not None`). Both live workers (`code is None`) and fast-exiting `code == 0` workers exceeding `WORKER_LOG_LIMIT` immediately trigger a `WorkerFailure` on that same poll cycle (`except BaseException:` -> `stop_workers` -> `SIGTERM`/drain -> bounded preview -> `coord_scratch` cleanup) rather than lingering queued in `completed`.
+   - **Aggregate coordinator-log poll-time budget (`TOTAL_LOG_BUDGET = 32 MiB`) and exact maximum:** `check_total_log_budget` sums active `suite-*.log` sizes plus queued-unprinted `completed` log sizes inside `coord_scratch` on every `25 ms` poll cycle and stops all active workers immediately if the sum exceeds `32 MiB`. Because active workers write between poll ticks up to the per-file kernel cap (`WORKER_FSIZE_LIMIT = 16 MiB`), coordinator logs inside `coord_scratch` can temporarily overshoot `TOTAL_LOG_BUDGET` before the next poll check up to a hard worst-case peak of **`TOTAL_LOG_BUDGET + jobs * WORKER_FSIZE_LIMIT`** (`<= 96 MiB` at default `jobs = 4`; `<= 160 MiB` at `MAX_WORKERS = 8`), at which point the next poll check trips, stops all workers, and removes `coord_scratch`.
+   - **Per-file kernel cap (`WORKER_FSIZE_LIMIT = 16 MiB`) & explicit non-goal for multi-file worker scratch:** `apply_worker_fsize_limit()` lowers `RLIMIT_FSIZE` inside `--suite` worker startup without relaxing stricter inherited limits (`SIGXFSZ` / `EFBIG`). This bounds **each individual file** written by a worker or its descendants (including `suite-*.log`, internal `run()` temp logs, and files inside worker scratch) to `<= 16 MiB`, but is **not** a directory-tree disk quota: multi-file worker scratch and nested logs outside `coord_scratch` are not metered by `TOTAL_LOG_BUDGET` and rely on per-suite timeouts and scratch cleanup, matching existing serial `tools/ci/run.py`.
+   - **Bounded monitor descriptors:** At most `jobs` (`<= DEFAULT_MAX_WORKERS = 4` by default; `<= MAX_WORKERS = 8` maximum) monitor descriptors are open at once; every monitor descriptor is closed when a worker exits, on `Popen`/setup error, or in `stop_workers`'s `finally:` block.
 4. **Failure modes handled fail-closed & primary-error preservation:**
-   - **Suite exits non-zero / negative signal / fails unittest count / exceeds `MAX_LOG_BYTES`:** Worker exits non-zero (negative return codes normalized to `128 - code`); coordinator stops dispatching, runs `stop_workers` once in `except BaseException:`, flushes bounded failure log via `flush_failure_log`, and exits with the failing status (lowest failing `SUITES` index chosen deterministically when multiple fail in one poll).
-   - **Primary failure preservation on log I/O errors:** `flush_failure_log` catches `FileNotFoundError` cleanly and catches `(CheckError, OSError)` around `read_bounded_log`, attaching any read/ownership/I/O error via `exc.add_note(...)` and returning without raising — guaranteeing a timeout (`124`), signal (`128 + sig`), or non-zero worker status is never replaced by a secondary log-inspection failure.
+   - **Suite exits non-zero / negative signal / fails unittest count / exceeds `MAX_LOG_BYTES`:** Worker exits non-zero (negative return codes normalized to `128 - code`); coordinator raises `CheckError(failure.message, status=failure.status)` **before** calling `flush_ready_logs`, runs `stop_workers` once in `except BaseException:`, flushes any ready prefix logs and the failing log via `flush_pending_on_failure` (using `flush_failure_log`), and exits with the failing status (lowest failing `SUITES` index chosen deterministically when multiple fail in one poll).
+   - **Primary failure preservation on ready-log and failure-log I/O errors:** Because `failure is not None` raises before `flush_ready_logs`, and `flush_pending_on_failure` routes both ready prefix logs and `failure.log_path` through `flush_failure_log` (catching `FileNotFoundError` silently and catching `(CheckError, OSError)` around both `read_bounded_log` and `print`, attaching errors via `exc.add_note(...)` without raising), no ready-log or failure-log reporting error can ever replace the primary timeout (`124`), signal (`128 + sig`), or non-zero worker exit status.
    - **Worker hangs beyond outer deadline (`suite_timeout + 30s`):** Coordinator treats it as timeout (`status=124`), stops all active workers once, flushes bounded failure log, and fails closed.
    - **Coordinator receives `SIGINT`/`SIGTERM`/`SIGHUP`:** Latched by `supervisor.latch`; `supervisor.check_interrupted()` raises `CheckError(status=128+sig)`; `except BaseException:` calls `stop_workers` once (letting workers drain cleanly within `4.0s` before `supervisor.drain(None)`) and exits `128 + sig`.
    - **Spawn failure (`OSError` on `os.open`, `fcntl`, or `subprocess.Popen`):** Both `fd` and `monitor_fd` are closed cleanly; `except BaseException:` calls `stop_workers` once and cleans up `coord_scratch`.
@@ -390,7 +401,7 @@ def run_parallel_tests(supervisor, jobs):
    - **Shared-resource interference check:** Before Gate 2, run `python3 -B tools/ci/run.py tests --jobs 4` three consecutive times locally and assert 0 failures and `git status --porcelain` completely clean (proving all 131 suites are parallel-safe).
 5. **Open implementation choices resolved:**
    - **Dispatch vs print order:** Dispatch `stub_security` suites first at `t=0` while printing completed logs in canonical `SUITES` index order (flushing each ready prefix from `coord_scratch` and unlinking immediately).
-   - **Log storage & write-time budget:** Closed `O_CREAT|O_EXCL|O_NOFOLLOW` files in coordinator's `0o700` `coord_scratch` with pinned `F_DUPFD_CLOEXEC` live size monitoring (`WORKER_LOG_LIMIT`), `TOTAL_LOG_BUDGET = 32 MiB`, and worker-side `RLIMIT_FSIZE` (`WORKER_FSIZE_LIMIT = 16 MiB`).
+   - **Log storage & coordinator-log budget:** Closed `O_CREAT|O_EXCL|O_NOFOLLOW` files in coordinator's `0o700` `coord_scratch` with up to `jobs` (`<= 4` default, `<= 8` max) pinned `F_DUPFD_CLOEXEC` live size monitors (`WORKER_LOG_LIMIT`), poll-time coordinator-log aggregate budget `TOTAL_LOG_BUDGET = 32 MiB` (worst-case burst peak `<= 96 MiB` at `jobs = 4`, `<= 160 MiB` at `jobs = 8`), and worker-side per-file `RLIMIT_FSIZE` (`WORKER_FSIZE_LIMIT = 16 MiB`; multi-file worker scratch remains outside the coordinator-log counter).
    - **`--suite` addressing:** Strict non-negative integer index into `SUITES` (`0 <= index < len(SUITES)`), rejected with `quality` or `--jobs`.
    - **Default parallelism:** CLI `tests` defaults to `min(4, max(1, os.cpu_count() or 2))`; `ci.tests(supervisor, jobs=1)` defaults to `1` for direct Python callers so existing `PortableTests` remain intact while new `ParallelTests` cover every parallel path.
    - **No `supervisor.py` edits:** Keep `tools/ci/supervisor.py` untouched by importing `Children` and `signal_child` in `tools/ci/run.py`.
@@ -411,7 +422,7 @@ def run_parallel_tests(supervisor, jobs):
      - Aggregate `TOTAL_LOG_BUDGET` exceeded across active + queued-unprinted logs (covering both `active` non-empty and `active` empty / `completed`-only paths in `check_total_log_budget`): coordinator immediately stops active workers, cleans up `coord_scratch`, and fails closed.
      - `apply_worker_fsize_limit()` covers both `RLIM_INFINITY` and finite branches for both `soft` and `hard` limits, preserves stricter inherited limits, and kernel-caps a runaway child write (`SIGXFSZ` / `EFBIG`) with cleanup verified.
    - **Primary-failure preservation tests:**
-     - Inject `OSError` (for example `PermissionError` / `EIO`) and `CheckError` in both `read_bounded_log` and `print` during `flush_failure_log` on worker timeout (`124`), signal (`143`), and non-zero exit (`7`) failures; assert the original `CheckError` message and exit status are preserved verbatim with the secondary log error recorded in `__notes__`.
+     - Inject `OSError` (for example `PermissionError` / `EIO`) and `CheckError` in both `read_bounded_log` and `print` during `flush_pending_on_failure` (covering **both** ready-prefix log flushing when a sibling worker fails in the same poll cycle AND `failure.log_path` flushing) on worker timeout (`124`), signal (`143`), and non-zero exit (`7`) failures; assert the original `CheckError` message and exit status are preserved verbatim with every secondary reporting error recorded in `__notes__`.
    - `supervisor.drained` explicitly cleared to `False` before `Popen`; happy-path `confirm_drained` loops on `REAP_PENDING`, succeeds on `DRAINED`, and raises `CheckError` (failing closed + draining) on `LIVE`; failed `stop_workers` leaves `supervisor.drained == False` so `flush_failure_log` preserves the failure log without unlinking and `remove_scratch` refuses deletion while attaching its note.
    - Fail-fast on non-zero exit AND negative signal (`returncode = -9` -> status `137`), lowest-index deterministic selection, `stop_workers` called once (idempotent), `Popen` returncode synced after `drain(None)`, `flush_failure_log` handling normal, missing (`FileNotFoundError`), unsafe (`CheckError`), `OSError`, and overlong failure logs.
    - Outer worker timeout (`status=124`), overlong success log (`WORKER_LOG_LIMIT`), `read_bounded_log` closing raw `fd` on directory/wrong-uid before `os.fdopen`, and `SIGINT`/`SIGTERM` interruption during parallel run returning `128 + sig`.
