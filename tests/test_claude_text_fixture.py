@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from oc_claude.agent_text_envelope import (
-    AgentTextPlacement, AgentTextProfile, AgentTextRefused, AgentTextStartupObservation,
+    AcceptedTextSpawn, AgentTextPlacement, AgentTextProfile, AgentTextRefused, AgentTextStartupObservation,
     validate_text_spawn, validate_text_startup,
 )
 from oc_claude.fixture import (
@@ -225,6 +225,22 @@ class AgentTextEnvelopeTests(unittest.TestCase):
             self.startup(accepted, profile=other_profile)
         with self.assertRaises(AgentTextRefused):
             self.startup(object())
+
+    def test_incomplete_exact_type_dtos_cannot_disclose_field_names(self):
+        accepted = self.spawn()
+        incomplete_observation = replace(self.observation)
+        object.__delattr__(incomplete_observation, "system_init")
+        for label, call_fixture in (
+            ("profile", lambda: self.spawn(profile=object.__new__(AgentTextProfile))),
+            ("placement", lambda: self.spawn(placement=object.__new__(AgentTextPlacement))),
+            ("accepted", lambda: self.startup(object.__new__(AcceptedTextSpawn))),
+            ("observation", lambda: self.startup(accepted, observation=object.__new__(AgentTextStartupObservation))),
+            ("system init", lambda: self.startup(accepted, observation=incomplete_observation)),
+        ):
+            with self.subTest(field=label):
+                with self.assertRaisesRegex(AgentTextRefused, "claude_agent_text_evidence_refused") as refused:
+                    call_fixture()
+                self.assertTrue(refused.exception.__suppress_context__)
 
 
 def _fail(reason):

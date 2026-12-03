@@ -194,8 +194,11 @@ def _prompt_append(prompt):
 
 def validate_text_spawn(raw: bytes, *, profile: AgentTextProfile, placement: AgentTextPlacement) -> AcceptedTextSpawn:
     """Return a checked fixture request without releasing or constructing a command."""
-    profile_digest = _require_fixture_profile(profile)
-    _require_placement(placement)
+    try:
+        profile_digest = _require_fixture_profile(profile)
+        _require_placement(placement)
+    except AttributeError:
+        raise AgentTextRefused(_REFUSAL) from None
     frame = _decode(raw)
     expected = {
         "schema": profile.schema, "sdk_digest": profile.sdk_digest, "native_digest": profile.native_digest,
@@ -238,8 +241,12 @@ def _require_startup_observation(observation, placement):
 def validate_text_startup(accepted: AcceptedTextSpawn, *, profile: AgentTextProfile, placement: AgentTextPlacement,
                           observation: AgentTextStartupObservation) -> TextStartupEvidence:
     """Check both tool-off startup observations for the independently pinned fixture case."""
-    _require_spawn(accepted, profile, placement)
-    _require_startup_observation(observation, placement)
+    try:
+        _require_spawn(accepted, profile, placement)
+        _require_startup_observation(observation, placement)
+        initialize_reply, system_init = observation.initialize_reply, observation.system_init
+    except AttributeError:
+        raise AgentTextRefused(_REFUSAL) from None
     expected_reply = {"type": "control_response", "response": {
         "subtype": "success", "request_id": observation.native_request_id, "response": {
             "claude_code_version": profile.version, "models": [{"value": profile.model}], "commands": [], "agents": [],
@@ -249,7 +256,7 @@ def validate_text_startup(accepted: AcceptedTextSpawn, *, profile: AgentTextProf
         "type": "system", "subtype": "init", "session_id": observation.native_session, "model": profile.model,
         "claude_code_version": profile.version, "permissionMode": "dontAsk", "tools": [], "mcp_servers": [], "plugins": [],
     }
-    _require(_decode(observation.initialize_reply) == expected_reply)
-    _require(_decode(observation.system_init) == expected_init)
-    return TextStartupEvidence(placement, accepted.spawn_digest, sha256(observation.initialize_reply).hexdigest(),
-                               sha256(observation.system_init).hexdigest())
+    _require(_decode(initialize_reply) == expected_reply)
+    _require(_decode(system_init) == expected_init)
+    return TextStartupEvidence(placement, accepted.spawn_digest, sha256(initialize_reply).hexdigest(),
+                               sha256(system_init).hexdigest())
