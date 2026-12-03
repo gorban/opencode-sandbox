@@ -281,7 +281,7 @@ def receipt_revision(receipt, base=None):
 
 
 def identity(base):
-    return {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON,
+    return {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON, 'python_own': sandbox.PYTHON_OWN,
             'wheel': wheel.WHEEL_HASH, 'properties': sha256(SETTINGS.read_bytes()).hexdigest(),
             'cores': sorted(wheel.INCLUDE)}
 

@@ -861,8 +861,8 @@ class TrustedMeasurementTest(unittest.TestCase):
     @staticmethod
     def inputs(tooling, module, _data):
         (tooling / 'measure.py').write_text(module.COVERAGE_ENTRY)
-        config = '[run]\nbranch = true\nrelative_files = true\ninclude =\n    ' + '\n    '.join(module.INCLUDE)
-        (tooling / 'coverage.ini').write_text(config + '\n')
+        (tooling / 'coverage.ini').write_text(module.coverage_config('root'))
+        (tooling / 'own.ini').write_text(module.coverage_config('own'))
 
     def test_forged_all_covered_report_in_the_artifact_is_rejected(self):
         meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
@@ -927,6 +927,7 @@ class TrustedMeasurementTest(unittest.TestCase):
         store = Mock()
         store.run.return_value = (0, FORGED, b'')
         with TemporaryDirectory() as directory:
+            (Path(directory) / 'tree').mkdir()
             ci.sandbox.measure(store, Path(directory) / 'tree', Path(directory) / 'tools', wheel)
         options = store.run.call_args.args[1]
         self.assertIn('--network=none', options)
