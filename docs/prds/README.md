@@ -225,6 +225,12 @@ reservation explicitly in this index.
   review; coordinates before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
   `tools/ci/sonar_ci.py`, or shared `mise` pinning ([prd_f](prd_f.md)). Does not alter
   [prd_k](prd_k.md) required-check ownership or the two-workflow Sonar trust boundary.
+- [*] Pinned host tools, per-instance DNS, and local HTTPS
+  ([F](prd_f.md), [D](prd_d.md), [E](prd_e.md)) — **Pinned host tools, DNS & local HTTPS**
+  (sequential: PRD F -> PRD D -> PRD E). Owns `tools/mise.toml`, `tools/mise.lock`,
+  `lockcmp.py`, and the PRD D/E DNS and TLS implementation; excludes `tools/ci/` and
+  `tools/dashboard/`, and coordinates with in-flight `oc-sandbox` launcher work and
+  [prd_l1a](prd_l1a.md) on egress relay / brokered data-source naming and CA scope.
 
 Coordinate SSH fixtures and remote acceptance with **Warm worker seeding**
 (`codex/warm-worker-seeding`). That workstream owns [I5](prd_i5.md) warm-start

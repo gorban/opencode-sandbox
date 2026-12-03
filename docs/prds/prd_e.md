@@ -30,9 +30,12 @@ certificate for any site (your bank, GitHub) and intercept host traffic. Therefo
   been selected; C and D permit narrower or broader loopback identities. Even E permits misuse of
   allowed names if the key leaks. The spike measured a client matrix and a limited Firefox/Chrome host
   subset; see [prd_e1](prd_e1.md) for results and the open profile choice. mkcert cannot create
-  constrained CAs; OpenSSL can. Whether mkcert or direct tools should handle installation and leaf
-  issuance remains open ([prd_e1](prd_e1.md), [prd_f](prd_f.md)).
-- Only the instance's **leaf** key and certificate go into its pod, valid only for `feat-a.<suffix>`.
+  constrained CAs; OpenSSL can. Direct pinned tools handle both trust installation (`certutil`)
+  and leaf issuance (`openssl`), dropping `mkcert` (Option A, 2026-12-02, [prd_f](prd_f.md)).
+- Only the instance's **leaf** key and certificate go into its pod. Its scope depends on the
+  selected CA profile in [prd_e1](prd_e1.md): valid solely for `feat-a.<suffix>` under recommended
+  variant E, or also for loopback IP SANs under variant C (`prd_f` variant L) and additionally
+  `localhost` under fallback variant D (see [prd_e2](prd_e2.md)).
 
 ## Items
 
