@@ -30,9 +30,16 @@ filesystem or environment is exfiltratable**:
   L7 method/path/JSON-RPC/GraphQL enforcement + upstream RO DB roles). Because the container retains
   outbound internet egress in `interactive` tier, broker-read *data* exfiltration (e.g., copying
   query output via `curl`) is **not** prevented in `interactive` tier.
-- **`tier == "managed"` (default-deny egress + `isolated-sidecars`):** Adds default-deny container
-  egress so broker-read *data* cannot be exfiltrated out of band either, while permanently
-  forbidding `"raw-container-mount"` break-glass.
+- **`tier == "managed"` (default-deny egress + `isolated-sidecars`):** Enforces default-deny
+  container egress (`none`) by default so broker-read *data* cannot be exfiltrated out of band
+  while `none` is in effect (and limits egress to exact allowlisted hosts under an explicit
+  `registries-only` grant; **Slice 1 (`oc_egress/`) enforces `none` and `registries-only` only**).
+  Under [prd_l1a](prd_l1a.md#policies) Decision 9, a future Slice 2+ per-instance Tier-A
+  `public-internet` override grant (deferred until a separate Slice 2 Gate 1 security review clears
+  it, with explicit out-of-band exfiltration warning, incarnation/port scoping, bounded
+  non-renewable TTL, and `<1s` revocation) explicitly waives out-of-band broker-read *data*
+  exfiltration prevention for that approved instance only, while preserving no-credential-exfiltration,
+  no-unauthorized-mutation, and the permanent ban on `"raw-container-mount"` break-glass.
 
 ## Architectural Decision: Path A (Unified Zero-MITM Host Broker & Protocol Adapters)
 
@@ -121,7 +128,7 @@ flowchart LR
 | Tier / Worker | Network Mode & Reverse Channel | Egress Posture |
 |---|---|---|
 | **`podman-linux` (`tier == "interactive"`)** | `--network pasta:--no-map-gw,-T,<http_port>[, -T,<pg_port>]` (sandbox connects to `127.0.0.1:<port>`; never uses `host.containers.internal`). | Standard outbound internet; host gateway blocked (`--no-map-gw`). |
-| **`podman-linux` (`tier == "managed"`)** | **Default-deny egress:** `--network=none` + bind-mounted per-job `0o700` host UDS (`$XDG_RUNTIME_DIR/oc-sandbox/jobs/<id>/broker.sock`, paired with an explicit `oc_broker.cil` SELinux type/rule allowing only that job's container label to `connectto` its UDS, plus a minimal unprivileged container-side loopback TCP->UDS forwarder on `127.0.0.1:<port>` for CLIs requiring TCP) — **or** `pasta:--no-map-gw,-T,<port>` paired with an explicit egress-denying netns firewall (`nftables` dropping all non-loopback egress). Exact mechanism must pass Fedora Silverblue SELinux qualification before enabling `managed` external grants. | **Default-deny:** zero unbrokered internet, LAN, or DNS egress. |
+| **`podman-linux` (`tier == "managed"`)** | **Default-deny egress:** `--network=none` + bind-mounted per-job `0o700` host UDS (`$XDG_RUNTIME_DIR/oc-sandbox/jobs/<id>/broker.sock`, paired with an explicit `oc_broker.cil` SELinux type/rule allowing only that job's container label to `connectto` its UDS, plus a minimal unprivileged container-side loopback TCP->UDS forwarder on `127.0.0.1:<port>` for CLIs requiring TCP) — **or** `pasta:--no-map-gw,-T,<port>` paired with an explicit egress-denying netns firewall (`nftables` dropping all non-loopback egress). Exact mechanism must pass Fedora Silverblue SELinux qualification before enabling `managed` external grants. | **Default-deny (`none`):** zero unbrokered internet, LAN, or DNS egress by default; Slice 1 enforces `none` and explicit `registries-only` grants only. A future Slice 2+ per-instance Tier-A `public-internet` override (gated on a separate Slice 2 Gate 1 review under [prd_l1a](prd_l1a.md#policies)) waives out-of-band data-exfiltration prevention for that approved instance only; `"raw-container-mount"` stays permanently forbidden. |
 | **`podman-macos-vm` + `ssh-pinned` (`prd_i2a`)** | Workstation runs broker on `0o700` UDS; `ssh -R 127.0.0.1:0:<local_uds>` (with `GatewayPorts no` preflight) forwards to macOS loopback; container connects via `host.containers.internal:<remote_port>` strictly when lowered for `podman-macos-vm` (zero secrets on the macOS worker). | Interactive egress (or managed VM-level egress block when qualified). |
 | **`cloud-render` + `cloud-https`** | **Fails closed:** `compile_plan()` refuses any `"host-brokered"` route because `cloud-https` lacks `open_reverse_channel`. | N/A (refused at compile time). |
 
@@ -131,15 +138,23 @@ The operator asked for one common egress solution for the opencode agent sandbox
 dashboard tool boxes. It adds destination control that pasta does not offer: the untrusted side
 gets no direct route, and a trusted relay resolves names itself and connects only to addresses its
 policy allows. [prd_l1a](prd_l1a.md#part-1-the-egress-relay) holds the plan: policies `none`,
-`registries-only` and `public-internet`, operator permits (including, by decision, named host
-services), and how `interactive` and `managed` use them. If it is adopted, the `interactive` row
-becomes "relayed internet; no host or intranet destination without an operator permit". The
-interactive-tier guarantee above (no credential exfiltration, no unauthorised mutation) is
-unchanged. Nothing in this section changes until the decisions in prd_l1a are made.
+`registries-only` and `public-internet`, operator permits (including named host services via a
+dedicated per-permit forwarder, decided `2026-12-03`), and how `interactive` and `managed` use
+them. Part 1 egress decisions (`1`, `1a`, `4`, `4b`, `5`, `6`–`13`) were recorded on `2026-12-03`
+(Option E); once Slice 2 migrates `interactive` pods, the `interactive` row becomes "relayed
+internet; no host or intranet destination without an operator permit". The interactive-tier
+guarantee above (no credential exfiltration, no unauthorised mutation) is unchanged. For `managed`
+sandboxes, Slice 1 enforces `none` (default) and explicit `registries-only` grants only; the
+out-of-band broker-read data-exfiltration guarantee holds under `none` and is explicitly waived
+only for an instance granted a future Slice 2+ per-instance Tier-A `public-internet` override
+(requiring a separate Slice 2 Gate 1 review under [prd_l1a](prd_l1a.md#policies);
+`"raw-container-mount"` remains permanently forbidden). Part 2 credential-broker decisions in
+`prd_l1a` remain open.
 
-### Invariant changes proposed by prd_l1a (decision needed)
+### Invariant changes from prd_l1a
 
-- **Invariant 2, NAT64:** the library's non-overridable blocks stay. One narrow exception: the
+- **Invariant 2, NAT64 (adopted `2026-12-03`, applied to Invariant 2 below):** the library's
+  non-overridable blocks stay. One narrow exception: the
   relay may dial the well-known prefix `64:ff9b::/96` on an IPv6-only host where NAT64 is
   detected, if the embedded IPv4 address passes the address rules. An address under a
   **network-specific** prefix is not an exception: it must pass the full IPv6 checks (global, the
@@ -147,7 +162,7 @@ unchanged. Nothing in this section changes until the decisions in prd_l1a are ma
   prefix discovery never lifts those blocks. Also new for the relay: refuse prefixes of host
   addresses and destinations whose kernel-selected route (policy routing included) differs in table, gateway
   or output interface from the route to a fixed public reference address.
-- **New requirement R1:** for every brokered upstream identity, the agent must be unable to set,
+- **New requirement R1 (decision needed — Part 2):** for every brokered upstream identity, the agent must be unable to set,
   change, mint or learn a credential that works outside the broker. See
   [prd_l1a](prd_l1a.md#hard-requirement-r1-the-agent-cannot-set-or-learn-a-usable-upstream-credential).
   Invariant 5 (Postgres) is read with it: a read-only role is not enough if it can change its own
@@ -225,8 +240,14 @@ One generic host HTTP policy engine handles all HTTP-based systems via declarati
    - Deny all non-global IPv4/IPv6 ranges by default. Allow explicit host-policy CIDR opt-in
      **only** for operator-pinned RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or
      Tailscale CGNAT (`100.64.0.0/10`) corporate staging targets; keep loopback (`127.0.0.0/8`,
-     `::1`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, and
-     unspecified addresses **non-overridably blocked**.
+     `::1`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), multicast, unspecified,
+     deprecated `::/96`, 6to4 (`2002::/16`), Teredo (`2001::/32`), and local-use NAT64
+     (`64:ff9b:1::/48`) addresses **non-overridably blocked**. Narrow NAT64 amendment
+     ([prd_l1a](prd_l1a.md) Rule 4.4): the well-known NAT64 prefix (`64:ff9b::/96`) is permitted
+     **only** on an IPv6-only host where NAT64 is detected, **only** when its embedded IPv4 address
+     passes all non-overridable, host/on-link, IANA global, and operator-deny checks, and **only**
+     when the dialed IPv6 address itself passes host FIB route verification; network-specific
+     `PREF64` prefixes must pass **both** IPv6 and embedded-IPv4 checks without lifting any block.
 3. **Strict path/query canonicalization, redirect blocking & response allowlisting:**
    - Split raw request target into `rel_path` and `query` before matching `denied_paths` /
      `allow_rules` (never match path rules against raw `path?query`; validate query characters
@@ -450,10 +471,11 @@ function handle_broker_postgres_conn(client_sock, job_lease, pg_route):
       sockets instead of `pasta -T`, together with the relay itself.
 - [ ] **Common egress relay and credential broker** — planned in [prd_l1a](prd_l1a.md) (operator
       direction, 2026-12-01): relay policies and permits, the placeholder broker options (a), (b1),
-      (b2), (c), requirement R1, and their decisions. Decisions open; first spike open. The
-      dashboard's networked steps wait on it
-      ([prd_m](prd_m.md#wave-0-prove-and-decide)). Position: after the first spike and Gate 1;
-      before credential adapters.
+      (b2), (c), requirement R1, and their decisions. Part 1 egress decisions recorded
+      (`2026-12-03`, Option E) and Linux Part 1 feasibility spike + Slice 1 Gate 1 merged in `#299`;
+      Part 2 credential-broker decisions remain open. The dashboard's networked steps wait on
+      Slice 1 ([prd_m](prd_m.md#wave-0-prove-and-decide)). Position: Slice 1 egress core next
+      (unblocking Wave 0); Slice 2 agent-pod `TUN` router and Part 2 credential adapters follow.
 
 ## Running the offline spike suite
 
