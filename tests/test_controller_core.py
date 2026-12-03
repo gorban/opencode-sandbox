@@ -116,7 +116,8 @@ class Adapter:
 
 
 class ControllerTest(unittest.TestCase):
-    def make_controller(self, *, incarnation="a" * 32, budget=12, jobs=None, workers=None):
+    def make_controller(self, *, incarnation="a" * 32, lifetime=5, budget=12,
+                        jobs=None, workers=None, capabilities=None, references=None):
         self.clock = Clock()
         self.adapter = Adapter()
         defaults = (
@@ -127,7 +128,7 @@ class ControllerTest(unittest.TestCase):
         controller = Controller(
             incarnation=incarnation,
             clock=self.clock,
-            lifetime=5,
+            lifetime=lifetime,
             workers=(
                 Worker(SUBJECT.worker_enrollment, OPERATOR),
                 Worker(REENROLLED.worker_enrollment, OTHER_OPERATOR),
@@ -136,8 +137,9 @@ class ControllerTest(unittest.TestCase):
             capabilities=(
                 Capability("probe-cap", Operation.PROBE, "target-one"),
                 Capability("apply-cap", Operation.APPLY, "target-one"),
-            ),
-            references=(Reference("probe-ref", "probe-cap"), Reference("apply-ref", "apply-cap")),
+            ) if capabilities is None else capabilities,
+            references=(Reference("probe-ref", "probe-cap"), Reference("apply-ref", "apply-cap"))
+            if references is None else references,
             adapter=self.adapter,
         )
         controller._set_alias("alias-one", "target-one")
@@ -147,6 +149,89 @@ class ControllerTest(unittest.TestCase):
 
     def setUp(self):
         self.core = self.make_controller()
+
+    def test_constructor_rejects_invalid_incarnation_and_approval_lifetime(self):
+        with self.assertRaisesRegex(ValueError, "^invalid fixture incarnation$"):
+            self.make_controller(incarnation="invalid")
+        for lifetime in (True, 0, -1, oc_controller._MAX_TICKS + 1):
+            with self.subTest(lifetime=lifetime), self.assertRaisesRegex(ValueError, "^invalid approval lifetime$"):
+                self.make_controller(lifetime=lifetime)
+        self.assertEqual(self.adapter.attempts, [])
+
+    def test_constructor_rejects_invalid_or_duplicate_capabilities_and_references(self):
+        capability = Capability("probe-cap", Operation.PROBE, "target-one")
+        reference = Reference("probe-ref", "probe-cap")
+        for capabilities in (
+            (None,), (replace(capability, identifier=""),),
+            (replace(capability, operation="probe"),), (replace(capability, target=""),),
+            (capability, capability),
+        ):
+            with self.subTest(capabilities=capabilities), \
+                    self.assertRaisesRegex(ValueError, "^invalid or duplicate capability$"):
+                self.make_controller(capabilities=capabilities)
+            self.assertEqual(self.adapter.attempts, [])
+        for references in (
+            (None,), (replace(reference, identifier=""),),
+            (replace(reference, capability=""),), (replace(reference, capability="unknown"),),
+            (reference, reference),
+        ):
+            with self.subTest(references=references), \
+                    self.assertRaisesRegex(ValueError, "^invalid or duplicate reference$"):
+                self.make_controller(references=references)
+            self.assertEqual(self.adapter.attempts, [])
+
+    def test_fixture_rejects_invalid_mutations_and_preserves_other_alias_generations(self):
+        self.core._set_alias("unrelated-alias", "unrelated-target")
+        aliases = self.core._aliases.copy()
+        revisions = self.adapter.revisions.copy()
+        for args in (("", "target-one"), ("alias-one", "")):
+            with self.subTest(alias=args), self.assertRaisesRegex(ValueError, "^invalid alias binding$"):
+                self.core._set_alias(*args)
+        for args in (("", "rev-two"), ("target-one", "")):
+            with self.subTest(revision=args), self.assertRaisesRegex(ValueError, "^invalid target revision$"):
+                self.core._set_target_revision(*args)
+        for identifier in ("", "unknown-cap"):
+            with self.subTest(capability=identifier), self.assertRaisesRegex(ValueError, "^invalid capability$"):
+                self.core._withdraw_capability(identifier)
+        self.core._set_target_revision("target-one", revisions["target-one"])
+        self.assertEqual(self.core._aliases, aliases)
+        self.assertEqual(self.adapter.revisions, revisions)
+        self.assertEqual(self.core._withdrawn, set())
+        self.core._set_target_revision("target-one", "rev-two")
+        target, generation = aliases["alias-one"]
+        self.assertEqual(self.core._aliases["alias-one"], (target, generation + 1))
+        self.assertEqual(self.core._aliases["unrelated-alias"], aliases["unrelated-alias"])
+
+    def test_invalid_event_subject_and_revocation_target_leave_the_existing_request_unchanged(self):
+        request_id = self.propose()
+        prior_events = self.core.events(JOB, SUBJECT)
+        prior_status = self.core.status(JOB, request_id)
+        for subject in ("wrong type", replace(SUBJECT, channel="nonexistent-channel")):
+            with self.subTest(subject=subject), self.assertRaises(Denied):
+                self.core.events(JOB, subject)
+        with self.assertRaises(Denied):
+            self.core.revoke_worker(OPERATOR, "")
+        self.assertEqual(self.core.events(JOB, SUBJECT), prior_events)
+        self.assertEqual(self.core.status(JOB, request_id), prior_status)
+        self.assertEqual(self.adapter.attempts, [])
+
+    def test_dispatch_preflight_never_invokes_an_approved_request_already_at_the_attempt_cap(self):
+        request_id = self.propose()
+        self.assertIs(self.core.status(JOB, request_id).state, State.PENDING)
+        # The normal retry transition fails the request at the cap. Model an
+        # otherwise dispatchable request to check the independent preflight.
+        request = self.core._requests[request_id]
+        request.attempts = oc_controller._PROBE_ATTEMPTS
+        fences = self.core._fences.copy()
+        approved = self.approve(request_id)
+        self.assertEqual((approved.state, approved.reason, approved.eligible),
+                         (State.APPROVED, Reason.ATTEMPTS_EXHAUSTED, False))
+        self.assertEqual(self.core.status(JOB, request_id), approved)
+        self.assertEqual(self.core.invoke(JOB, request_id), approved)
+        self.assertEqual(request.attempts, oc_controller._PROBE_ATTEMPTS)
+        self.assertEqual(self.core._fences, fences)
+        self.assertEqual(self.adapter.attempts, [])
+        self.assertEqual(self.adapter.journal, {})
 
     def propose(self, proposal=PROBE, actor=JOB):
         return self.core.propose(actor, proposal).request_id
@@ -842,6 +927,9 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
         st_run = core.propose_typed(
             JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=run_body, ttl_ms=1_000
         )
+        self.assertEqual(core.boottime_deadline_ms(OPERATOR, st_run.request_id), 2_000)
+        with self.assertRaises(Denied):
+            core.boottime_deadline_ms(OTHER_OPERATOR, st_run.request_id)
         view_run = core.view(OPERATOR, st_run.request_id)
         self.assertEqual(view_run.body, run_body)
         view_run.body["inputs"]["task_title"] = "mutated"

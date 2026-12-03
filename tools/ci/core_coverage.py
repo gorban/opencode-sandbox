@@ -563,10 +563,10 @@ def report_coverage(json_report, xml_report, root=ROOT):
             raise ValueError(f'expected both statements and branches in coverage data for {name}')
         print(f"{name}: {summary['covered_lines']}/{statements} statements, "
               f"{summary['covered_branches']}/{branches} branches")
-        if name not in CORES and (summary['missing_lines'] or summary['missing_branches']):
+        if summary['missing_lines'] or summary['missing_branches']:
             incomplete.append(name)
     if incomplete:
-        raise ValueError('measured packages must be fully covered: ' + ', '.join(incomplete))
+        raise ValueError('measured files must be fully covered: ' + ', '.join(incomplete))
 
 
 def main():

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Measure coverage as the K1-A consumer does, and require 100% on every measured package.
+"""Measure coverage as the K1-A consumer does, and require 100% on every measured Python file.
 
 `ci-baselines.yml` runs this on each pull request, with no token. It uses the consumer's own
 measurement container, image, harness and report checks, so a pull request learns before it
-merges whether the consumer can measure it, and whether a measured package is fully covered.
+merges whether the consumer can measure it and whether each measured file is fully covered.
 """
 
 import os
@@ -23,9 +23,9 @@ ROOT = TOOLS.parents[1]
 
 
 def incomplete(metrics):
-    """Measured package files with an uncovered line or branch. The two cores are reported only."""
+    """Measured files with an uncovered line or branch."""
     return sorted(name for name, counts in metrics.items()
-                  if name not in wheel.CORES and (counts['uncovered_lines'] or counts['uncovered_conditions']))
+                  if counts['uncovered_lines'] or counts['uncovered_conditions'])
 
 
 def measure(root, scratch):
@@ -53,7 +53,7 @@ def main():
               'branches')
     missing = incomplete(report.metrics)
     if missing:
-        print('::error::Measured packages must be fully covered: ' + ', '.join(missing))
+        print('::error::Measured files must be fully covered: ' + ', '.join(missing))
         return 1
     return 0
 

@@ -730,11 +730,14 @@ class CoverageTests(unittest.TestCase):
         return json_report, xml_report
 
     def test_report_requires_every_package_file_and_root_script_at_full_coverage(self):
-        full = {'oc_bridge_merge.py': (10, 1, 4, 1), 'oc_controller.py': (10, 0, 2, 0),
+        full = {'oc_bridge_merge.py': (10, 0, 4, 0), 'oc_controller.py': (10, 0, 2, 0),
                 'oc-openai.py': (2, 0, 2, 0), 'pkg/code.py': (1, 0, 0, 0),
                 'pkg/sub/deep.py': (2, 0, 0, 0), 'pkg/__init__.py': (0, 0, 0, 0)}
         cases = {
-            'complete, with partial cores': (full, None),
+            'complete': (full, None),
+            'uncovered core line': ({**full, 'oc_bridge_merge.py': (10, 1, 4, 0)},
+                                    'fully covered: oc_bridge_merge.py'),
+            'uncovered core branch': ({**full, 'oc_controller.py': (10, 0, 2, 1)}, 'fully covered: oc_controller.py'),
             'missing package file': ({k: v for k, v in full.items() if k != 'pkg/sub/deep.py'}, 'pkg/sub/deep.py'),
             'missing script': ({k: v for k, v in full.items() if k != 'oc-openai.py'}, 'oc-openai.py'),
             'uncovered script branch': ({**full, 'oc-openai.py': (2, 0, 2, 1)}, 'fully covered: oc-openai.py'),
@@ -771,15 +774,17 @@ class CoverageTests(unittest.TestCase):
         from tools.ci import coverage_check as check
 
         full = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 2, 'uncovered_conditions': 0}
-        metrics = {'oc_controller.py': {**full, 'uncovered_lines': 1}, 'oc_claude/a.py': full,
+        metrics = {'oc_controller.py': {**full, 'uncovered_lines': 1},
+                   'oc_bridge_merge.py': {**full, 'uncovered_conditions': 1}, 'oc_claude/a.py': full,
                    'oc_claude/b.py': {**full, 'uncovered_conditions': 1}, 'oc_claude/c.py': {**full, 'uncovered_lines': 2}}
-        self.assertEqual(check.incomplete(metrics), ['oc_claude/b.py', 'oc_claude/c.py'])
+        missing = ['oc_bridge_merge.py', 'oc_claude/b.py', 'oc_claude/c.py', 'oc_controller.py']
+        self.assertEqual(check.incomplete(metrics), missing)
         self.assertEqual(check.incomplete({'oc-openai.py': {**full, 'uncovered_lines': 1}}), ['oc-openai.py'])
-        report = check.coverage.Coverage(b'', {'oc_controller.py': {**full, 'uncovered_lines': 1},
+        report = check.coverage.Coverage(b'', {'oc_controller.py': full,
                                                'oc_claude/a.py': full})
         for name, outcome, status, message in (
             ('complete', report, 0, 'oc_claude/a.py: 2/2 lines, 2/2 branches'),
-            ('incomplete', check.coverage.Coverage(b'', metrics), 1, 'fully covered: oc_claude/b.py, oc_claude/c.py'),
+            ('incomplete', check.coverage.Coverage(b'', metrics), 1, 'fully covered: ' + ', '.join(missing)),
             ('unmeasurable', check.PublishError('Coverage measurement failed (container exit 1)'), 1,
              '::error::Coverage measurement failed (container exit 1). A measured suite'),
         ):
