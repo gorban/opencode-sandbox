@@ -49,6 +49,7 @@ from oc_providers.prepared_route import (
     PreparedRouteGrantRef,
     project_prepared_route,
 )
+from oc_providers import ordinary_composer as composer
 from oc_providers import ordinary_selected_route, worker_handoff
 from oc_providers.worker_handoff import (
     WorkerHandoffError,
@@ -89,9 +90,7 @@ class _GrantFixture:
         return self.current
 
 
-class OrdinarySelectedRouteTests(unittest.TestCase):
-    refusal = "ordinary_selected_route_refused"
-
+class _OrdinarySelectionFixture:
     def make_case(self, kind="google", mode=DiscoveryUiMode.FULL, *, suggest=True):
         targets = (DiscoveryTarget("google", "home", "shared"), DiscoveryTarget("claude", "work", "shared"))
         target = next(row for row in targets if row.kind == kind)
@@ -120,6 +119,9 @@ class OrdinarySelectedRouteTests(unittest.TestCase):
         )
         approval = PreparedSelectionApproval(context.request_id, selection.event_id, target, "b" * 64, plan, binding)
         return collected, held, selection, approval
+
+class OrdinarySelectedRouteTests(_OrdinarySelectionFixture, unittest.TestCase):
+    refusal = "ordinary_selected_route_refused"
 
     def assert_refused(self, collected, held, selection, approval):
         with patch.object(ordinary_selected_route, "project_prepared_route") as projector:
@@ -284,6 +286,399 @@ class OrdinarySelectedRouteTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 project_ordinary_selected_route(collected, held=held, selection=selection, approval=approval)
         projector.assert_not_called()
+
+
+class _ComposerCase:
+    def __init__(self, collected, held, selection):
+        self.collected = collected
+        self.held = held
+        self.selection = selection
+        self.now = composer._BootMoment(10, "test-boot", "resume-a")
+        self.pins = composer._Pins("proposal-a", "seat-a", "input-a", "endpoint-a", 1, replace(self.now, nanoseconds=200))
+        self.opening = composer._Opening(composer._Observation(selection, self.pins, self.now))
+        self.consumed = False
+        self.consume_calls = 0
+        self.owner = composer._Owner(consume_opening=self.consume_opening, require_current=self.require_current)
+
+    def consume_opening(self, opening, selection, pins):
+        self.consume_calls += 1
+        if self.consumed or opening is not self.opening or selection is not self.selection or pins is not self.pins:
+            raise ValueError("synthetic action was not current")
+        self.consumed = True
+        return self.now
+
+    def require_current(self, selection, pins):
+        if selection is not self.selection or pins is not self.pins:
+            raise ValueError("synthetic context was not current")
+        return self.now
+
+    def observe(self):
+        self.now = replace(self.now, nanoseconds=self.now.nanoseconds + 1)
+        return composer._Observation(self.selection, self.pins, self.now)
+
+    def open(self, **changes):
+        arguments = dict(held=self.held, selection=self.selection, owner=self.owner, pins=self.pins, opening=self.opening)
+        arguments.update(changes)
+        return composer._open_composer(self.collected, **arguments)
+
+    def arm(self):
+        self.session = self.open()
+        self.display = self.session.display(self.owner)
+        self.generation = self.display.render_generation
+        self.draft = self.display.draft
+        self.session.arm(self.owner, composer._DisplayAck(self.observe(), self.generation, self.draft.digest))
+
+    def render(self, event):
+        self.draft = self.session.edit(self.owner, event)
+        self.generation += 1
+        ack = composer._DraftAck(self.observe(), self.generation, self.draft.revision, self.draft.digest)
+        self.session.ack_draft(self.owner, ack)
+
+    def replace_prompt(self, prompt):
+        self.render(composer._Replace(self.observe(), self.draft.revision, prompt))
+
+    def enter_event(self):
+        return composer._Enter(self.observe(), self.generation, self.draft.revision, self.draft.digest)
+
+
+class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
+    def make_composer(self, kind="google", mode=DiscoveryUiMode.FULL):
+        collected, held, selection, _ = self.make_case(kind, mode)
+        return _ComposerCase(collected, held, selection)
+
+    def assert_closed(self, case):
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.session.take_submission(case.owner)
+        self.assertIsNone(case.session._draft)
+        self.assertIsNone(case.session._submission)
+
+    def test_exact_scoped_selection_and_prompt_render_round_trip(self):
+        for kind in ("google", "claude"):
+            for mode in DiscoveryUiMode:
+                with self.subTest(kind=kind, mode=mode):
+                    case = self.make_composer(kind, mode)
+                    with patch.object(PreparedRouteGrant, "project_launch") as dispatch, \
+                            patch.object(ordinary_selected_route, "project_prepared_route") as project:
+                        case.arm()
+                        self.assertIs(case.display.selection, case.selection)
+                        held_row = next(row for row in case.held.catalog.rows if row.target == case.selection.target)
+                        self.assertIs(case.display.row, held_row)
+                        self.assertEqual(case.display.draft.prompt, b"")
+                        case.replace_prompt("  café ".encode())
+                        case.render(composer._Paste(case.observe(), case.draft.revision, 3, "界".encode()))
+                        event = case.enter_event()
+                        self.assertIsNone(case.session.enter(case.owner, event))
+                        receipt = case.session.take_submission(case.owner)
+                        dispatch.assert_not_called()
+                        project.assert_not_called()
+                    expected = "  c界afé ".encode()
+                    self.assertEqual(receipt.draft.prompt, expected)
+                    self.assertEqual(receipt.draft.digest, sha256(expected).hexdigest())
+                    self.assertIs(receipt.pins, case.pins)
+                    self.assertIs(receipt.selection, case.selection)
+                    self.assertIs(receipt.row, held_row)
+                    self.assertEqual(receipt.draft.revision, 2)
+                    self.assertEqual(receipt.render_generation, 3)
+                    self.assertLess(receipt.displayed_at.nanoseconds, receipt.draft_displayed_at.nanoseconds)
+                    self.assertLess(receipt.draft_displayed_at.nanoseconds, receipt.submitted_at.nanoseconds)
+                    self.assertIs(receipt.submitted_at, event.observation.moment)
+                    for value in (receipt, receipt.draft, event):
+                        self.assertNotIn("café", repr(value))
+                    self.assertNotIn(case.pins.endpoint, repr(receipt))
+                    self.assert_closed(case)
+
+    def test_opening_refuses_worker_proposal_and_wrong_or_replayed_evidence(self):
+        case = self.make_composer()
+        mismatched = replace(case.opening, observation=replace(case.opening.observation,
+                             pins=replace(case.pins, proposal_epoch="proposal-b")))
+        for changes in (
+            {"opening": case.selection}, {"opening": object.__new__(composer._Opening)},
+            {"opening": mismatched}, {"pins": replace(case.pins, seat="")},
+            {"pins": replace(case.pins, initial_render_generation=True)},
+            {"pins": object()}, {"owner": object()},
+            {"opening": replace(case.opening, observation=object())},
+            {"opening": replace(case.opening, observation=replace(case.opening.observation,
+                                selection=replace(case.selection, event_id="pick-b")))},
+        ):
+            with self.subTest(fields=tuple(changes)):
+                with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                    case.open(**changes)
+        self.assertEqual(case.consume_calls, 0)
+        unqualified = replace(case.opening)
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.open(opening=unqualified)
+        self.assertEqual(case.consume_calls, 1)
+        other_case = self.make_composer()
+        other_case.open()
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            other_case.open()
+        self.assertEqual(other_case.consume_calls, 1)
+
+    def test_opening_closes_on_uncertain_consume_or_inconsistent_clock(self):
+        for result in (None, composer._BootMoment(9, "test-boot", "resume-a")):
+            with self.subTest(result=result):
+                case = self.make_composer()
+                with patch.object(case.owner, "_consume_opening", return_value=result) as consume:
+                    with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                        case.open()
+                    consume.return_value = case.now
+                    with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                        case.open()
+                    consume.assert_called_once()
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            composer._Owner(consume_opening=None, require_current=lambda *args: case.now)
+
+    def test_reentry_during_open_cannot_be_swallowed_by_owner(self):
+        case = self.make_composer()
+
+        def reenter(*args):
+            try:
+                case.open(owner=owner)
+            except composer._ComposerRefused:
+                return case.now
+            self.fail("reentrant opening succeeded")
+
+        owner = composer._Owner(consume_opening=reenter, require_current=case.require_current)
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.open(owner=owner)
+
+    def test_refuses_catalog_duplicate_or_malformed_row_before_owner_consumption(self):
+        for variant in ("duplicate", "wrong-billing-type", "wrong-provider-id"):
+            with self.subTest(variant=variant):
+                case = self.make_composer()
+                first, second = case.held.catalog.rows
+                changed = (
+                    (first, first) if variant == "duplicate"
+                    else (replace(first, credit="no_charge"), second) if variant == "wrong-billing-type"
+                    else (replace(first, scoped_provider_id=second.scoped_provider_id), second)
+                )
+                malformed = replace(case.held.catalog, rows=changed)
+                case.collected = replace(case.collected, catalog=malformed)
+                case.held = replace(case.held, collected=case.collected, catalog=malformed)
+                with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                    case.open()
+                self.assertEqual(case.consume_calls, 0)
+
+    def test_rejects_prearmed_events_and_invalid_initial_display(self):
+        for violation in ("enter", "arm-before-display", "bad-generation", "bad-digest", "old-render", "duplicate-display"):
+            with self.subTest(violation=violation):
+                case = self.make_composer()
+                case.session = case.open()
+                if violation != "arm-before-display":
+                    case.display = case.session.display(case.owner)
+                ack = composer._DisplayAck(case.observe(), 1, sha256(b"").hexdigest())
+                with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                    if violation == "enter":
+                        case.session.enter(case.owner, composer._Enter(case.observe(), 1, 0, ack.digest))
+                    elif violation == "duplicate-display":
+                        case.session.display(case.owner)
+                    else:
+                        if violation == "bad-generation":
+                            ack = replace(ack, render_generation=2)
+                        elif violation == "bad-digest":
+                            ack = replace(ack, digest="0" * 64)
+                        elif violation == "old-render":
+                            ack = replace(ack, observation=replace(ack.observation, moment=case.opening.observation.moment))
+                        case.session.arm(case.owner, ack)
+                self.assert_closed(case)
+
+    def test_requires_current_visible_draft_before_enter(self):
+        for violation in ("pending-enter", "old-ack", "digest", "revision", "generation", "enter-generation", "bad-event"):
+            with self.subTest(violation=violation):
+                case = self.make_composer()
+                case.arm()
+                draft = case.session.edit(case.owner, composer._Replace(case.observe(), 0, b"selected prompt"))
+                rendered = composer._DraftAck(case.observe(), 2, draft.revision, draft.digest)
+                with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                    if violation == "pending-enter":
+                        case.session.enter(case.owner, case.enter_event())
+                    elif violation == "enter-generation":
+                        case.session.ack_draft(case.owner, rendered)
+                        case.session.enter(case.owner, composer._Enter(case.observe(), 1, draft.revision, draft.digest))
+                    elif violation == "bad-event":
+                        case.session.ack_draft(case.owner, rendered)
+                        case.session.edit(case.owner, object())
+                    else:
+                        if violation == "old-ack":
+                            at_edit = replace(case.now, nanoseconds=case.now.nanoseconds - 1)
+                            rendered = replace(rendered, observation=replace(rendered.observation, moment=at_edit))
+                        elif violation == "generation":
+                            rendered = replace(rendered, render_generation=1)
+                        elif violation == "revision":
+                            rendered = replace(rendered, revision=True)
+                        else:
+                            rendered = replace(rendered, digest="0" * 64)
+                        case.session.ack_draft(case.owner, rendered)
+                self.assert_closed(case)
+
+    def test_render_ack_must_follow_presentation_of_bytes_to_renderer(self):
+        for initial in (True, False):
+            with self.subTest(initial=initial):
+                case = self.make_composer()
+                if initial:
+                    case.session = case.open()
+                    premature = case.observe()
+                    case.observe()
+                    display = case.session.display(case.owner)
+                    ack = composer._DisplayAck(premature, display.render_generation, display.draft.digest)
+                    accept_ack = case.session.arm
+                else:
+                    case.arm()
+                    edit = composer._Replace(case.observe(), 0, b"intended text")
+                    premature = case.observe()
+                    case.observe()
+                    draft = case.session.edit(case.owner, edit)
+                    ack = composer._DraftAck(premature, 2, draft.revision, draft.digest)
+                    accept_ack = case.session.ack_draft
+                with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                    accept_ack(case.owner, ack)
+                self.assert_closed(case)
+
+    def test_literal_rejections_keep_the_prior_draft_and_advance_event_time(self):
+        case = self.make_composer()
+        case.arm()
+        case.replace_prompt(b"visible")
+        malformed = ("\0", "\x1f", "\x7f", "\x85", "\u2028", "\u2029", "\u061c", "\u200e", "\u200f",
+                     "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069")
+        rejected = [part.encode() for part in malformed]
+        rejected.extend([b"\xed\xa0\x80", b"\xc3", b"newline\n", b"carriage\r", b"\x1b", b"a" * 513, "text"])
+        for payload in rejected:
+            with self.subTest(payload=payload):
+                event = composer._Replace(case.observe(), case.draft.revision, payload)
+                with self.assertRaisesRegex(composer._EditRefused, "^ordinary_composer_edit_refused$"):
+                    case.session.edit(case.owner, event)
+        retained = case.draft
+        for index in (-1, len(retained.prompt) + 1, False):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(composer._EditRefused, "^ordinary_composer_edit_refused$"):
+                    case.session.edit(case.owner, composer._Paste(case.observe(), retained.revision, index, b"x"))
+        with self.assertRaisesRegex(composer._EditRefused, "^ordinary_composer_edit_refused$"):
+            case.session.edit(case.owner, composer._Paste(case.observe(), retained.revision, 0, b"a" * 512))
+        case.session.enter(case.owner, case.enter_event())
+        self.assertIs(case.session.take_submission(case.owner).draft, retained)
+
+        case = self.make_composer()
+        case.arm()
+        event = case.enter_event()
+        with self.assertRaisesRegex(composer._EditRefused, "^ordinary_composer_edit_refused$"):
+            case.session.enter(case.owner, event)
+        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+            case.session.enter(case.owner, event)
+        self.assert_closed(case)
+
+    def test_exact_byte_limit_whitespace_and_both_paste_ends(self):
+        for prompt, index, payload in ((b"", 0, b" " * 512), (b" " * 510, 510, "é".encode())):
+            with self.subTest(size=len(prompt)):
+                case = self.make_composer()
+                case.arm()
+                case.replace_prompt(prompt)
+                case.render(composer._Paste(case.observe(), case.draft.revision, index, payload))
+                case.session.enter(case.owner, case.enter_event())
+                receipt = case.session.take_submission(case.owner)
+                self.assertEqual(receipt.draft.prompt, prompt + payload)
+                self.assertEqual(len(receipt.draft.prompt), 512)
+
+    def test_refuses_each_clock_and_session_binding_failure(self):
+        for variant in ("type", "bool", "negative", "boot", "resume", "domain", "cutoff", "owner-expiry",
+                        "scope", "future", "reverse-owner", "replay", "partial-event", "stale-edit"):
+            with self.subTest(variant=variant):
+                case = self.make_composer()
+                case.arm()
+                observed = case.observe()
+                updated = {
+                    "bool": {"nanoseconds": True}, "negative": {"nanoseconds": -1},
+                    "boot": {"boot_id": "other-boot"}, "resume": {"resume_epoch": "resume-b"},
+                    "domain": {"domain": "CLOCK_MONOTONIC"}, "cutoff": {"nanoseconds": 200},
+                    "future": {"nanoseconds": case.now.nanoseconds + 1},
+                    "replay": {"nanoseconds": case.now.nanoseconds - 1},
+                }
+                if variant in updated:
+                    observed = replace(observed, moment=replace(observed.moment, **updated[variant]))
+                elif variant == "type":
+                    observed = replace(observed, moment=10)
+                elif variant == "scope":
+                    observed = replace(observed, pins=replace(case.pins, endpoint="another-endpoint"))
+                elif variant == "reverse-owner":
+                    case.now = replace(case.now, nanoseconds=1)
+                elif variant == "owner-expiry":
+                    case.now = case.pins.cutoff
+                event = composer._Replace(observed, 0, b"prompt")
+                if variant == "partial-event":
+                    event = object.__new__(composer._Replace)
+                elif variant == "stale-edit":
+                    event = replace(event, revision=1)
+                with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                    case.session.edit(case.owner, event)
+                self.assert_closed(case)
+
+    def test_cancel_revocation_callback_interrupt_and_duplicate_submit(self):
+        for variant in ("cancel", "duplicate", "exception", "interrupt", "wrong-owner"):
+            with self.subTest(variant=variant):
+                case = self.make_composer()
+                case.arm()
+                case.replace_prompt(b"sensitive literal")
+                case.session.enter(case.owner, case.enter_event())
+                if variant == "cancel":
+                    case.session.close(case.owner)
+                    case.session.close(case.owner)
+                    with self.assertRaises(composer._ComposerRefused):
+                        case.session.close(object())
+                elif variant == "duplicate":
+                    with self.assertRaises(composer._ComposerRefused):
+                        case.session.enter(case.owner, case.enter_event())
+                elif variant == "wrong-owner":
+                    with self.assertRaises(composer._ComposerRefused):
+                        case.session.take_submission(self.make_composer().owner)
+                else:
+                    error = KeyboardInterrupt() if variant == "interrupt" else ValueError("sensitive literal")
+                    with patch.object(case.owner, "_require_current", side_effect=error):
+                        raised = KeyboardInterrupt if variant == "interrupt" else composer._ComposerRefused
+                        with self.assertRaises(raised) as failure:
+                            case.session.take_submission(case.owner)
+                    self.assertNotIn("sensitive literal", str(failure.exception))
+                self.assert_closed(case)
+
+    def test_foreign_thread_refuses_and_reentry_cannot_return_witness(self):
+        case = self.make_composer()
+        case.arm()
+        case.replace_prompt(b"visible")
+        case.session.enter(case.owner, case.enter_event())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for method in (case.session.take_submission, case.session.close):
+                result = pool.submit(method, case.owner)
+                with self.assertRaises(composer._ComposerRefused):
+                    result.result(timeout=5)
+
+        def reenter(*args):
+            try:
+                case.session.close(object())
+            except composer._ComposerRefused:
+                return case.now
+            self.fail("reentrant wrong-owner close succeeded")
+
+        with patch.object(case.owner, "_require_current", side_effect=reenter):
+            with self.assertRaises(composer._ComposerRefused):
+                case.session.take_submission(case.owner)
+        self.assert_closed(case)
+
+
+    def test_reentry_after_currentness_check_closes_instead_of_returning_draft(self):
+        for recoverable in (True, False):
+            with self.subTest(recoverable=recoverable):
+                case = self.make_composer()
+                case.arm()
+                event = composer._Replace(case.observe(), 0, b"\n" if recoverable else b"selected prompt")
+                new_draft = composer._new_draft
+
+                def attempt_reentry(previous, edit):
+                    with self.assertRaises(composer._ComposerRefused):
+                        case.session.close(case.owner)
+                    return new_draft(previous, edit)
+
+                with patch.object(composer, "_new_draft", side_effect=attempt_reentry):
+                    with self.assertRaises(composer._ComposerRefused):
+                        case.session.edit(case.owner, event)
+                self.assert_closed(case)
 
 
 class PreparedRouteTests(_GrantFixture, unittest.TestCase):
