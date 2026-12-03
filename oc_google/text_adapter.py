@@ -13,6 +13,7 @@ import re
 import secrets
 import socket
 import stat
+from typing import cast
 
 from oc_openai.proof_gate import ClosedProofSlotGate
 from oc_openai.session_adapter import OpenAISessionAdapter, _SlotReleaseGate
@@ -130,7 +131,7 @@ class SyntheticGoogleTextAdapter:
             _require_prepared_fixture(_prepared_fixture_row(fresh) and fresh == approved_full)
             _require_prepared_fixture(self._current(fresh.handle))
             _require_prepared_fixture(_prepared_fixture_matches(fresh, approved_binding, self._policy))
-            expected = replace(fresh, models=(approved_binding.model,))
+            expected = cast(InstancePreflight, replace(fresh, models=(approved_binding.model,)))
             _require_prepared_fixture(projected == expected)
             _require_prepared_fixture(require_owner_current(approved_binding, approved_full) is None)
         except Exception:

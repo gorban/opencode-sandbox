@@ -134,8 +134,15 @@ def _legacy_request(handle, token, body, *, host=None):
 
 
 class _SpoofedText(str):
+    compared = False
+
     def __eq__(self, other):
+        self.compared = True
         raise AssertionError("malformed text reached equality")
+
+    def __hash__(self):
+        self.compared = True
+        raise AssertionError("malformed text reached hashing")
 
 
 class PreparedGoogleFixtureTests(unittest.TestCase):
@@ -253,6 +260,7 @@ class PreparedGoogleFixtureTests(unittest.TestCase):
             with self.subTest(length=len(selection)):
                 self.adapter = SyntheticGoogleTextAdapter((self.profile,), replace(self.policy, selected=selection))
                 self.assert_refused()
+        self.assertFalse(spoofed.compared)
 
     def test_incomplete_exact_type_objects_refuse_without_disclosing_fields(self):
         for field, uninitialized in (
