@@ -211,9 +211,10 @@ reservation explicitly in this index.
   ([prd_o](prd_o.md), [prd_o1](prd_o1.md), [prd_o2](prd_o2.md), [prd_o3](prd_o3.md)) — **CI
   speedups, caching & test tiers** (`ci/prd-o-reserve`, then phase branches after open decisions
   and Gate 1 review). Owns `docs/prds/prd_o*.md` and PRD O CI speedup, caching, and test-tier
-  changes in `.github/workflows/pr.yml`, `.github/workflows/ci-baselines.yml`, `tools/ci/run.py`
-  (without blocking other lanes from registering new suites), `tools/ci/toolchain.py`, and
-  `tests/test_ci*.py` (excluding `tests/test_ci_supervisor.py` while PR `#235` is open). Leaves
+  changes in `.github/workflows/pr.yml`, `.github/workflows/ci-baselines.yml`, `tools/ci/run.py`,
+  `tools/ci/toolchain.py`, and `tests/test_ci*.py` (excluding `tests/test_ci_supervisor.py` while
+  PR `#235` is open; other lanes remain free to register new suites in `tools/ci/run.py` and
+  update the matching suite-inventory test in `tests/test_ci.py`). Leaves
   `tools/ci/sonar-project.properties`, `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`,
   `.github/workflows/dashboard.yml`, and `tools/dashboard/**` untouched while PR `#235` finishes
   review; coordinates before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
