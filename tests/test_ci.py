@@ -338,6 +338,33 @@ class CoverageTests(unittest.TestCase):
             self.assertIn('Ran 2 tests', discovered.stderr)
             self.assertIn('nested test ran', discovered.stderr)
 
+    def test_suite_file_name_must_be_discoverable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.suite_tree(root, {
+                'tools/__init__.py': '',
+                'tools/dashboard/__init__.py': '',
+                'tools/dashboard/tests/__init__.py': '',
+                'tools/dashboard/tests/test_pass.py':
+                    'import unittest\nclass Pass(unittest.TestCase):\n    def test_pass(self):\n        self.assertTrue(True)\n',
+                'tools/dashboard/tests/test_fail-bad.py':
+                    'import unittest\nclass Fail(unittest.TestCase):\n    def test_fail(self):\n        self.fail("unlisted test ran")\n',
+            })
+            command = [sys.executable, '-B', '-m', 'unittest', 'discover',
+                       '-s', 'tools/dashboard/tests', '-p', 'test_*.py', '-t', '.']
+            env = {**os.environ, 'PYTHONPATH': str(root)}
+            skipped = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            self.assertIn('Ran 1 test', skipped.stderr)
+            with self.assertRaisesRegex(ValueError, 'test_fail-bad.py is not a discoverable test module'):
+                core_coverage.suite_jobs(root)
+            (root / 'tools/dashboard/tests/test_fail-bad.py').rename(root / 'tools/dashboard/tests/test_fail.py')
+            self.assertIn(('tools/dashboard/tests', '.', 'test_*.py'), core_coverage.suite_jobs(root))
+            discovered = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(discovered.returncode, 0)
+            self.assertIn('Ran 2 tests', discovered.stderr)
+            self.assertIn('unlisted test ran', discovered.stderr)
+
     def test_suite_jobs_refuse_a_link_a_special_file_or_a_non_directory(self):
         def link(root):
             (root / 'tools/dashboard').mkdir(parents=True)
@@ -616,7 +643,8 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('oc_workflow/controller_adapter.py'))
         self.assertTrue(core_coverage.within('oc_orchestrator/runtime.py'))
         self.assertTrue(core_coverage.within('tools/ci/sonar_publish.py'))
-        self.assertFalse(core_coverage.within('oc_openai/session_broker.py'))
+        self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
+        self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
 
     def report(self, root, files):
         json_report, xml_report = root / 'coverage.json', root / 'coverage.xml'

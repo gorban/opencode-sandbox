@@ -33,6 +33,8 @@ MEASURE_USER = 1000
 # The measurement user's passwd home: private and user-owned under the root-owned /home, like the
 # runner's /home/runner. Code that keeps state under the account's home checks every ancestor.
 MEASURE_HOME = '/home/measure'
+# The private tmpfs that holds the write-protected copy of the tree the suites run from.
+MEASURE_SOURCE = '/src'
 # The measurement container's own private tmpfs, as sticky as the runner's /tmp.
 CONTAINER_TMP = '/tmp'  # NOSONAR(S5443) — a fresh per-run tmpfs inside the network-less container
 # One limit for each container. On a workstation the root suites take about 6 minutes (pure-Python
@@ -220,12 +222,12 @@ def measure(store, source, tooling, wheel):
     """
     test_script = r'''
 {
-    mkdir /measure/home /measure/home/work
+    mkdir /measure/home /src/work
     tar -C /work --exclude=./.git -cf /measure/tree.tar .
-    tar -C /measure/home/work -xf /measure/tree.tar
+    tar -C /src/work -xf /measure/tree.tar
     rm /measure/tree.tar
-    chmod -R a-w /measure/home/work
-    cd /measure/home/work
+    chmod -R a-w /src/work
+    cd /src/work
     python -Im venv /measure/venv
     /measure/venv/bin/python -Im pip --isolated --disable-pip-version-check install \
         --no-index --no-deps --no-cache-dir --require-hashes -r /inputs/requirements.txt
@@ -245,14 +247,18 @@ cat /measure/coverage.xml
     # MEASURE_USER, which owns nothing outside these private tmpfs mounts. The tree and the
     # inputs stay read-only, and there is no network. Temporary files go to the sticky /tmp, as
     # on the runner: code that checks its directories trusts a world-writable parent only there.
-    # The suites run from a write-protected copy of the tree that the user owns, under a parent
-    # it owns, as on the runner. The read-only mount sits under the root-owned /, which code that
-    # pins its own checkout refuses. The passwd home is a private tmpfs the user owns (U), as the
-    # runner's is, rather than the read-only tree that keep-id would otherwise name.
+    # The suites run from a write-protected copy of the tree that the user owns, in a private tmpfs
+    # (/src, mode 0700, U) directly under the root-owned /. Code that pins its own checkout refuses a
+    # tree with a group- or world-writable ancestor unless a private ancestor of the user's comes
+    # first, so the copy cannot sit under the sticky, world-writable /measure. The read-only mount
+    # itself is not used: code that pins its own checkout refuses it. The passwd home is a private
+    # tmpfs the user owns (U), as the runner's is, rather than the read-only tree that keep-id would
+    # otherwise name. Nothing runs from the home, so it is noexec.
     options = ['--network=none', '--cpus=2', '--pids-limit=256', '--memory=2g',
                f'--userns=keep-id:uid={MEASURE_USER},gid={MEASURE_USER}',
                f'--passwd-entry=measure:*:$UID:$GID:measure:{MEASURE_HOME}:/bin/sh',
-               f'--tmpfs={MEASURE_HOME}:rw,nosuid,nodev,size=128m,mode=0700,U',
+               f'--tmpfs={MEASURE_HOME}:rw,nosuid,nodev,noexec,size=128m,mode=0700,U',
+               f'--tmpfs={MEASURE_SOURCE}:rw,exec,nosuid,nodev,size=256m,mode=0700,U',
                '--tmpfs=/measure:rw,exec,nosuid,nodev,size=512m,mode=1777',
                f'--tmpfs={CONTAINER_TMP}:rw,nosuid,nodev,size=256m,mode=1777',
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',

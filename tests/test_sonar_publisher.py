@@ -616,15 +616,17 @@ class SandboxTest(unittest.TestCase):
         entry = store.run.call_args.args[2]
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
-            tools, scratch_root = root / 'bin', root / 'measure'
+            tools, scratch_root, source_root = root / 'bin', root / 'measure', root / 'src'
             tools.mkdir()
             scratch_root.mkdir()
+            source_root.mkdir()
             # Reading the tree fails; anything else, including a pipe's extracting end, succeeds.
             (tools / 'tar').write_text('#!/bin/sh\ncase "$*" in *-cf*) exit 2;; esac\nexit 0\n')
             (tools / 'python').write_text(f'#!/bin/sh\ntouch {root}/suites-ran\n')
             for tool in tools.iterdir():
                 tool.chmod(0o755)
             script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            script = re.sub(r'/src(?=[/\s])', str(source_root), script)
             # The container's script ends by killing every process of its user. `kill` is a shell
             # builtin that no PATH stub replaces, so the line goes before the script runs here.
             signal_all = 'kill -KILL -1 2>/dev/null || :'
@@ -636,7 +638,7 @@ class SandboxTest(unittest.TestCase):
                                  env={'PATH': f'{tools}:/usr/bin:/bin'}, limit=65536)[0]
             finally:
                 capture(['/bin/chmod', '-R', 'u+w', str(root)], cwd=root, env={}, limit=4096)
-            self.assertNotEqual(status, 0)
+            self.assertEqual(status, 2)
             self.assertFalse((root / 'suites-ran').exists())
 
     def test_coverage_has_no_writable_host_mount_or_token(self):
@@ -658,7 +660,19 @@ class SandboxTest(unittest.TestCase):
         self.assertIn('--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777', args[1])
         # The passwd home is private and user-owned, as the runner's is, not the read-only tree.
         self.assertIn('--passwd-entry=measure:*:$UID:$GID:measure:/home/measure:/bin/sh', args[1])
-        self.assertIn('--tmpfs=/home/measure:rw,nosuid,nodev,size=128m,mode=0700,U', args[1])
+        self.assertIn('--tmpfs=/home/measure:rw,nosuid,nodev,noexec,size=128m,mode=0700,U', args[1])
+        # The suites run from a copy in a private, user-owned tmpfs directly under the root-owned /:
+        # code that pins its own checkout refuses a copy under the world-writable /measure.
+        self.assertIn('--tmpfs=/src:rw,exec,nosuid,nodev,size=256m,mode=0700,U', args[1])
+        script = args[2][1]
+        self.assertIn('tar -C /src/work -xf /measure/tree.tar', script)
+        self.assertIn('chmod -R a-w /src/work', script)
+        self.assertIn('cd /src/work', script)
+        self.assertNotIn('/measure/home/work', script)
+        # HOME is still /measure/home (mounts()), so the script creates it: oc-sandbox resolves its
+        # default sandbox directory under HOME and refuses to run if that cannot be resolved.
+        self.assertIn('mkdir /measure/home /src/work', script)
+        self.assertIn('--env=HOME=/measure/home', args[1])
         self.assertEqual([arg for arg in args[1] if arg.startswith('--network')], ['--network=none'])
         self.assertEqual(options['timeout'], sandbox.MEASURE_TIMEOUT)
         self.assertIn('/source:/work:ro,Z', args[1])
@@ -840,9 +854,10 @@ class SandboxTest(unittest.TestCase):
         entry = [*store.run.call_args.args[2][:3], *(word for job in jobs for word in job)]
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
-            tools, scratch_root = root / 'bin', root / 'measure'
+            tools, scratch_root, source_root = root / 'bin', root / 'measure', root / 'src'
             tools.mkdir()
             scratch_root.mkdir()
+            source_root.mkdir()
             # The copied tree holds a file that the pattern `test_*.py` matches, were the shell to expand it.
             (tools / 'tar').write_text('#!/bin/sh\nprev=\nfor a; do [ "$a" = . ] && touch "$prev"; prev=$a; done\n'
                                        'case "$*" in *-xf*) touch "$2/test_a.py";; esac\n')
@@ -851,6 +866,7 @@ class SandboxTest(unittest.TestCase):
             for tool in tools.iterdir():
                 tool.chmod(0o755)
             script = re.sub(r'/measure(?=[/\s])', str(scratch_root), entry[1])
+            script = re.sub(r'/src(?=[/\s])', str(source_root), script)
             script = script.replace('kill -KILL -1 2>/dev/null || :', ':')
             try:
                 capture(['/bin/sh', '-ec', script, *entry[2:]], cwd=root,
@@ -931,7 +947,7 @@ class BaselineTest(unittest.TestCase):
         for name, measures, accepted in (
             ('cores and a package file', {**cores, 'oc_claude/text_turn.py': COUNTS}, True),
             ('a core missing', {'oc_controller.py': COUNTS, 'oc_claude/text_turn.py': COUNTS}, False),
-            ('an unmeasured path', {**cores, 'oc_openai/session_broker.py': COUNTS}, False),
+            ('an unmeasured path', {**cores, 'examples/session_broker.py': COUNTS}, False),
         ):
             old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                    'result': {'analysis': ANALYSIS, 'measures': measures}}
