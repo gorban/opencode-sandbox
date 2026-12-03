@@ -1834,9 +1834,9 @@ class ParallelTests(unittest.TestCase):
             (root / 's1.py').write_text('print("OUT-1")\n')
             (root / 's2.py').write_text('print("OUT-SERIAL")\n')
             suites = (
-                ci.Suite('First', 's0.py', ('python3', '-B', str(root / 's0.py'))),
-                ci.Suite('Second', 's1.py', ('python3', '-B', str(root / 's1.py'))),
-                ci.Suite('Serial', 's2.py', ('python3', '-B', str(root / 's2.py')), serial=True),
+                ci.Suite('First', 's0.py', (sys.executable, '-B', str(root / 's0.py'))),
+                ci.Suite('Second', 's1.py', (sys.executable, '-B', str(root / 's1.py'))),
+                ci.Suite('Serial', 's2.py', (sys.executable, '-B', str(root / 's2.py')), serial=True),
             )
 
             def fake_spawn(python, _script, index, env, supervisor):
@@ -1873,7 +1873,7 @@ class ParallelTests(unittest.TestCase):
                 '    os._exit(0)\n'
                 'print("PARENT-EXIT", flush=True)\n'
             )
-            leak_suites = (ci.Suite('Leak', 'leak.py', ('python3', '-B', str(root / 'leak.py'))),)
+            leak_suites = (ci.Suite('Leak', 'leak.py', (sys.executable, '-B', str(root / 'leak.py'))),)
             with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', leak_suites), \
                     patch.object(ci, 'spawn_worker', side_effect=lambda py, _sc, idx, env, sup: _spawn_raw(
                         leak_suites[idx], root, env, sup, idx)), \
@@ -1918,7 +1918,7 @@ class ParallelTests(unittest.TestCase):
                 f'    shutil.rmtree({str(scratch_marker)!r})\n'
             )
             sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
-                                     ('python3', '-B', str(root / 'verbose_sibling.py')))
+                                     (sys.executable, '-B', str(root / 'verbose_sibling.py')))
             with lifecycle.supervise() as sup:
                 worker = _spawn_raw(sibling_suite, root, ci.worker_environment(), sup, 0)
                 deadline = ci.time.monotonic() + 5
@@ -1969,9 +1969,9 @@ class ParallelTests(unittest.TestCase):
             )
             para_suites = (
                 ci.Suite('FailFast', 'fail_after_ready.py',
-                         ('python3', '-B', str(root / 'fail_after_ready.py'))),
+                         (sys.executable, '-B', str(root / 'fail_after_ready.py'))),
                 ci.Suite('TermWriter', 'term_writer.py',
-                         ('python3', '-B', str(root / 'term_writer.py'))),
+                         (sys.executable, '-B', str(root / 'term_writer.py'))),
             )
             with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', para_suites), \
                     patch.object(ci, 'spawn_worker', side_effect=lambda _py, _sc, idx, env, sup: (
@@ -1985,13 +1985,15 @@ class ParallelTests(unittest.TestCase):
                 self.assertTrue(sup.drained)
                 self.assertFalse(para_scratch.exists())
 
-        # Real --suite worker invocation end-to-end.
+        # Real --suite worker invocation end-to-end (use bridge_merge_core.py, which has no
+        # Python 3.12+ dependency when run under /usr/bin/python3 inside the bookworm coverage image).
+        bridge_idx = next(i for i, suite in enumerate(ci.SUITES) if suite.path == 'tests/bridge_merge_core.py')
         result = subprocess.run(
-            (sys.executable, '-B', str(ci.ROOT / 'tools/ci/run.py'), 'tests', '--suite', '0'),
+            (sys.executable, '-B', str(ci.ROOT / 'tools/ci/run.py'), 'tests', '--suite', str(bridge_idx)),
             cwd=ci.ROOT, env=ci.worker_environment(), text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f'== {ci.SUITES[0].name} ==', result.stdout)
+        self.assertIn(f'== {ci.SUITES[bridge_idx].name} ==', result.stdout)
 
 
 def _fd_open(fd):
