@@ -918,6 +918,56 @@ class BaselineWorkflowTests(unittest.TestCase):
         self.assertNotIn('secrets.', self.text)
 
 
+class PrWorkflowTests(unittest.TestCase):
+    """The required PR workflow runs tests and quality concurrently without weakening fork safety."""
+
+    def setUp(self):
+        self.text = (ci.ROOT / '.github/workflows/pr.yml').read_text()
+        self.top = workflow_blocks(self.text.splitlines(), 0)
+        self.jobs = workflow_blocks(self.top['jobs'], 2)
+
+    def test_parallel_quality_concurrency_and_required_gate(self):
+        self.assertEqual(self.top['permissions'], ['{}'])
+        self.assertEqual(stripped(self.top['concurrency']), [
+            'group: ci-pr-${{ github.event.pull_request.number || github.run_id }}',
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+        ])
+        self.assertEqual(set(self.jobs), {'tests', 'quality', 'required'})
+        tests_job = workflow_blocks(self.jobs['tests'], 4)
+        quality_job = workflow_blocks(self.jobs['quality'], 4)
+        required_job = workflow_blocks(self.jobs['required'], 4)
+        self.assertNotIn('needs', quality_job)
+        self.assertEqual(stripped(tests_job['permissions']), ['contents: read'])
+        self.assertEqual(stripped(quality_job['permissions']), ['contents: read'])
+        self.assertEqual(required_job['permissions'], ['{}'])
+        self.assertEqual(required_job['name'], ['oc-sandbox / required'])
+        self.assertEqual(required_job['needs'], ['[tests, quality]'])
+        self.assertEqual(required_job['if'], ['${{ always() }}'])
+        tests_text = '\n'.join(self.jobs['tests'])
+        quality_text = '\n'.join(self.jobs['quality'])
+        required_text = '\n'.join(self.jobs['required'])
+        self.assertIn('exec python3 -B tools/ci/run.py tests --jobs auto', tests_text)
+        self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', tests_text)
+        self.assertIn('[[ "$checked_sha" == "$GITHUB_SHA" ]]', quality_text)
+        self.assertIn('[[ "$TESTS_RESULT" == success && "$QUALITY_RESULT" == success ]]', required_text)
+
+    def test_least_privilege_pinned_actions_and_no_run_interpolation(self):
+        uses = re.findall(r'uses: (\S+)(.*)', self.text)
+        self.assertTrue(uses)
+        for action, comment in uses:
+            with self.subTest(action=action):
+                self.assertRegex(action, r'^[\w./-]+@[0-9a-f]{40}$')
+                self.assertRegex(comment, r'^ # v\d+\.\d+\.\d+$')
+        checkouts = self.text.count('uses: actions/checkout@')
+        self.assertEqual(checkouts, 2)
+        self.assertEqual(self.text.count('persist-credentials: false'), checkouts)
+        self.assertEqual(self.text.count('ref: ${{ github.sha }}'), checkouts)
+        self.assertNotIn('secrets.', self.text)
+        self.assertNotIn('pull_request_target', self.text)
+        for block in run_blocks(self.text):
+            self.assertNotIn('${{', block)
+
+
 def run_blocks(text):
     """The body of every `run:` step, including folded and literal block scalars."""
     lines, blocks = text.splitlines(), []
@@ -1474,6 +1524,498 @@ class PortableTests(unittest.TestCase):
             with self.assertRaisesRegex(ci.CheckError, 'exceeded the 5-byte log limit'):
                 ci.run(('fixture',), {}, 3, supervisor, scratch=scratch)
         self.assertEqual(stdout.getvalue(), 'ABCDE')
+
+
+class _FakeProc:
+    def __init__(self, pid, polls):
+        self.pid = pid
+        self._polls = list(polls)
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and self._polls:
+            value = self._polls.pop(0)
+            if value is not None:
+                self.returncode = value
+        return self.returncode
+
+
+class ParallelTests(unittest.TestCase):
+    def _pipe_worker(self, index, suite, proc, payload=b'', *, close_write=True, deadline=10_000.0):
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        if payload:
+            os.write(write_fd, payload)
+        if close_write:
+            os.close(write_fd)
+            write_fd = None
+        worker = ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), deadline)
+        self.addCleanup(worker.close_pipe)
+        if write_fd is not None:
+            self.addCleanup(lambda fd=write_fd: os.close(fd) if _fd_open(fd) else None)
+        return worker, write_fd
+
+    def test_cli_arguments_and_jobs_range_guards(self):
+        with patch.object(ci.os, 'cpu_count', return_value=16):
+            self.assertEqual(ci.default_jobs(), 4)
+            auto_args = ci.parse_args(['tests', '--jobs', 'auto'])
+            self.assertEqual((auto_args.phase, auto_args.jobs, auto_args.suite), ('tests', 4, None))
+        with patch.object(ci.os, 'cpu_count', return_value=None):
+            self.assertEqual(ci.default_jobs(), 2)
+        default_args = ci.parse_args(['tests'])
+        self.assertEqual((default_args.phase, default_args.jobs, default_args.suite), ('tests', 1, None))
+        explicit_args = ci.parse_args(['tests', '--jobs', '3'])
+        self.assertEqual(explicit_args.jobs, 3)
+        suite_args = ci.parse_args(['tests', '--suite', '0'])
+        self.assertEqual((suite_args.phase, suite_args.jobs, suite_args.suite), ('tests', None, 0))
+        quality_args = ci.parse_args(['quality'])
+        self.assertEqual((quality_args.phase, quality_args.jobs, quality_args.suite), ('quality', None, None))
+        bad_argvs = (
+            ['tests', '--jobs', 'nope'], ['tests', '--jobs', '0'], ['tests', '--jobs', str(ci.MAX_WORKERS + 1)],
+            ['tests', '--suite', 'nope'], ['tests', '--suite', '-1'], ['tests', '--suite', str(len(ci.SUITES))],
+            ['quality', '--jobs', '2'], ['quality', '--suite', '0'], ['tests', '--suite', '0', '--jobs', '2'],
+        )
+        for argv in bad_argvs:
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    ci.parse_args(argv)
+                self.assertEqual(exited.exception.code, 2)
+        for bad_jobs in (0, ci.MAX_WORKERS + 1):
+            with self.subTest(jobs=bad_jobs), self.assertRaisesRegex(ci.CheckError, 'Invalid worker count'):
+                ci.tests(Supervisor(), jobs=bad_jobs)
+
+    def test_main_dispatches_quality_single_suite_and_parallel_tests(self):
+        with patch.object(sys, 'argv', ['ci', 'quality']), patch.object(ci, 'quality') as quality_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            quality_fn.assert_called_once()
+        with patch.object(sys, 'argv', ['ci', 'tests', '--suite', '0']), \
+                patch.object(ci, 'single_suite') as single_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            self.assertEqual(single_fn.call_args.args[1], 0)
+        with patch.object(sys, 'argv', ['ci', 'tests', '--jobs', '2']), \
+                patch.object(ci, 'tests') as tests_fn, \
+                patch.object(ci, 'run_supervised', side_effect=lambda fn: (fn(Supervisor()), 0)[1]):
+            self.assertEqual(ci.main(), 0)
+            self.assertEqual(tests_fn.call_args.kwargs, {'jobs': 2})
+
+    def test_single_suite_and_dispatch_order_and_serial_marker(self):
+        relay = [suite for suite in ci.SUITES if suite.path == 'tests/test_google_text_relay.py']
+        self.assertEqual(len(relay), 1)
+        self.assertTrue(relay[0].serial)
+        parallel_indices = [index for index, suite in enumerate(ci.SUITES) if not suite.serial]
+        order = ci.dispatch_order(parallel_indices)
+        self.assertTrue(ci.SUITES[order[0]].stub_security)
+        self.assertEqual(sorted(order), parallel_indices)
+        with patch.object(ci, 'run_suites') as run_batch:
+            ci.single_suite(Supervisor(), 0)
+        run_batch.assert_called_once()
+        self.assertEqual(run_batch.call_args.args[0], (ci.SUITES[0],))
+
+    def test_spawn_worker_environment_and_pipe_cleanup(self):
+        supervisor = Supervisor()
+        created = []
+        real_pipe = os.pipe
+
+        def track_pipe():
+            pair = real_pipe()
+            created.append(pair)
+            return pair
+
+        with patch.object(ci.os, 'pipe', side_effect=track_pipe), \
+                patch.object(ci.subprocess, 'Popen', return_value=_FakeProc(900, [0])) as popen:
+            worker = ci.spawn_worker('/usr/bin/python3', '/repo/run.py', 0, ci.worker_environment(), supervisor)
+            self.addCleanup(worker.close_pipe)
+        self.assertFalse(supervisor.drained)
+        read_fd, write_fd = created[0]
+        self.assertEqual(worker.pipe_fd, read_fd)
+        self.assertFalse(_fd_open(write_fd))
+        self.assertTrue(_fd_open(read_fd))
+        self.assertEqual(popen.call_args.args[0], ('/usr/bin/python3', '-B', '/repo/run.py', 'tests', '--suite', '0'))
+        self.assertEqual(popen.call_args.kwargs['cwd'], ci.ROOT)
+        self.assertEqual(popen.call_args.kwargs['env'],
+                         {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'})
+        self.assertIs(popen.call_args.kwargs['start_new_session'], True)
+        self.assertEqual(popen.call_args.kwargs['stdin'], subprocess.DEVNULL)
+        worker.close_pipe()
+        worker.close_pipe()
+        self.assertFalse(_fd_open(read_fd))
+
+        with patch.object(ci.os, 'pipe', side_effect=track_pipe), \
+                patch.object(ci.subprocess, 'Popen', side_effect=OSError('spawn failed')):
+            with self.assertRaisesRegex(OSError, 'spawn failed'):
+                ci.spawn_worker('/usr/bin/python3', '/repo/run.py', 0, ci.worker_environment(), Supervisor())
+        failed_read, failed_write = created[1]
+        self.assertFalse(_fd_open(failed_read))
+        self.assertFalse(_fd_open(failed_write))
+
+    def test_drain_worker_pipe_limits_and_budgets(self):
+        suite_a = ci.Suite('Suite A', 'a.py', ('true',))
+        suite_b = ci.Suite('Suite B', 'b.py', ('true',))
+
+        # Live worker exceeding per-worker limit closes pipe immediately and fails closed.
+        with patch.object(ci, 'WORKER_LOG_LIMIT', 5), patch.object(ci, 'TOTAL_LOG_BUDGET', 100):
+            worker, write_fd = self._pipe_worker(0, suite_a, _FakeProc(10, [None]), b'123456', close_write=False)
+            added, code, failure = ci.check_active_worker(worker, 0.0, 50)
+            self.assertEqual((added, code), (6, None))
+            self.assertIsNone(worker.pipe_fd)
+            self.assertIn('exceeded the 5-byte limit', failure.message)
+            os.close(write_fd)
+
+        # Fast-exiting code == 0 burst worker exceeding per-worker limit fails immediately without queueing.
+        with patch.object(ci, 'WORKER_LOG_LIMIT', 5), patch.object(ci, 'TOTAL_LOG_BUDGET', 100):
+            worker, _ = self._pipe_worker(0, suite_a, _FakeProc(11, [0]), b'123456')
+            active, completed = {0: worker}, {}
+            failure, total = ci.poll_active_workers(active, completed, 0)
+            self.assertEqual((total, active, completed), (6, {}, {}))
+            self.assertIn('exceeded the 5-byte limit', failure.message)
+
+        # Two active workers hitting aggregate TOTAL_LOG_BUDGET: first trips added >= max_extra,
+        # second hits limit <= 0 in the same poll loop without over-reading.
+        with patch.object(ci, 'WORKER_LOG_LIMIT', 50), patch.object(ci, 'TOTAL_LOG_BUDGET', 8):
+            w0, _ = self._pipe_worker(0, suite_a, _FakeProc(12, [None]), b'AAAAAAAAA')
+            w1, _ = self._pipe_worker(1, suite_b, _FakeProc(13, [None]), b'BBBB')
+            active, completed = {0: w0, 1: w1}, {}
+            failure, total = ci.poll_active_workers(active, completed, 0)
+            self.assertEqual(total, 9)
+            self.assertEqual(len(w1.output), 0)
+            self.assertIn('exceeded the 8-byte total budget', failure.message)
+
+        # BlockingIOError on an open empty pipe, EOF once closed, and no-op when already closed.
+        empty, empty_write = self._pipe_worker(0, suite_a, _FakeProc(14, [None]), b'', close_write=False)
+        self.assertEqual(ci.drain_worker_pipe(empty, 100), (0, False, False))
+        os.close(empty_write)
+        self.assertEqual(ci.drain_worker_pipe(empty, 100), (0, False, False))
+        self.assertIsNone(empty.pipe_fd)
+        self.assertEqual(ci.drain_worker_pipe(empty, 100), (0, False, False))
+
+    def test_timeout_negative_signal_and_lowest_index_selection(self):
+        self.assertEqual((ci.exit_status(7), ci.exit_status(-9)), (7, 137))
+        s0 = ci.Suite('Slow', 'a.py', ('true',))
+        s1 = ci.Suite('Killed', 'b.py', ('true',))
+        s2 = ci.Suite('Failed', 'c.py', ('true',))
+        w0, _ = self._pipe_worker(0, s0, _FakeProc(20, [None]), b'working', deadline=5.0)
+        w1, _ = self._pipe_worker(1, s1, _FakeProc(21, [-9]), b'boom')
+        w2, _ = self._pipe_worker(2, s2, _FakeProc(22, [7]), b'err')
+        active, completed = {0: w0, 1: w1, 2: w2}, {}
+        with patch.object(ci.time, 'monotonic', return_value=10.0):
+            failure, _total = ci.poll_active_workers(active, completed, 0)
+        self.assertEqual((failure.index, failure.status), (0, 124))
+        self.assertIn('timed out for Slow', failure.message)
+        w0.close_pipe()
+
+        # Negative signal maps to 128 - code and beats higher-index failure.
+        w1b, _ = self._pipe_worker(1, s1, _FakeProc(23, [-9]), b'boom')
+        w2b, _ = self._pipe_worker(2, s2, _FakeProc(24, [7]), b'err')
+        failure2, _ = ci.poll_active_workers({1: w1b, 2: w2b}, {}, 0)
+        self.assertEqual((failure2.index, failure2.status), (1, 137))
+
+    def test_primary_failure_preserved_when_reporting_raises_oserror(self):
+        for status, msg in ((124, 'Worker timed out'), (143, 'Interrupted'), (7, 'Suite failed')):
+            with self.subTest(status=status):
+                exc = ci.CheckError(msg, status=status)
+                completed = {0: bytearray(b'ok0')}
+                failure = ci.WorkerFailure(1, bytearray(b'fail1'), msg, status)
+                with patch('builtins.print', side_effect=OSError('broken pipe')):
+                    ci.flush_pending_on_failure(completed, [0, 1, 2], 0, failure, exc)
+                self.assertEqual(exc.status, status)
+                self.assertEqual(len(exc.__notes__), 2)
+                self.assertTrue(all('Failure log could not be reported: broken pipe' in note for note in exc.__notes__))
+
+        exc2 = ci.CheckError('boom', status=3)
+        completed2 = {0: bytearray(b'first\n')}
+        failure2 = ci.WorkerFailure(2, bytearray(b'third\n'), 'boom', 3)
+        with redirect_stdout(io.StringIO()) as out:
+            ci.flush_pending_on_failure(completed2, [0, 1, 2], 0, failure2, exc2)
+        self.assertEqual(out.getvalue(), 'first\nthird\n')
+
+    def test_confirm_drained_stop_workers_and_wait_for_workers(self):
+        # confirm_drained loops on REAP_PENDING, succeeds on DRAINED, fails on LIVE.
+        sup = Supervisor()
+        with patch.object(sup, 'reap', side_effect=[ci.Children.REAP_PENDING, ci.Children.DRAINED]):
+            ci.confirm_drained(sup)
+        with patch.object(sup, 'reap', return_value=ci.Children.LIVE), \
+                self.assertRaisesRegex(ci.CheckError, 'exited with live children'):
+            ci.confirm_drained(sup)
+
+        # wait_for_workers skips waiting when empty or an idle slot can refill, uses select.poll when
+        # pipe_fd is open, and time.sleep when all pipe_fds are closed.
+        suite = ci.Suite('S', 's.py', ('true',))
+        w_open, _ = self._pipe_worker(0, suite, _FakeProc(30, [None]), b'x')
+        w_closed = ci.ActiveWorker(1, suite, _FakeProc(31, [None]), None, bytearray(), 100.0)
+        with patch.object(ci.time, 'sleep') as sleep_fn, patch.object(ci.select, 'poll') as poll_cls:
+            ci.wait_for_workers({}, [], 2)
+            ci.wait_for_workers({0: w_open}, [1], 2)
+            poll_cls.assert_not_called()
+            sleep_fn.assert_not_called()
+        with patch.object(ci.time, 'sleep') as sleep_fn:
+            ci.wait_for_workers({0: w_open, 1: w_closed}, [], 2)
+            sleep_fn.assert_not_called()
+            ci.wait_for_workers({1: w_closed}, [], 1)
+            sleep_fn.assert_called_once_with(ci.WORKER_POLL_INTERVAL)
+
+        # stop_workers is idempotent when empty and drained, and breaks without sleeping
+        # when every active worker exits promptly on first poll.
+        idle = Supervisor()
+        with patch.object(idle, 'drain') as drain_fn:
+            ci.stop_workers({}, idle)
+            drain_fn.assert_not_called()
+
+        sup_fast = Supervisor()
+        sup_fast.drained = False
+        w_fast, _ = self._pipe_worker(0, suite, _FakeProc(39, [0]), b'')
+        with patch.object(ci.time, 'sleep') as fast_sleep, \
+                patch.object(sup_fast, 'drain', side_effect=lambda _p: setattr(sup_fast, 'drained', True)):
+            ci.stop_workers({0: w_fast}, sup_fast)
+        fast_sleep.assert_not_called()
+
+        # stop_workers pops exited workers, SIGTERMs live ones once, drains, and syncs unpolled Popen handles.
+        sup2 = Supervisor()
+        sup2.drained = False
+        w_exited, _ = self._pipe_worker(0, suite, _FakeProc(40, [0]), b'')
+        w_stubborn, _ = self._pipe_worker(1, suite, _FakeProc(41, [None, None, None]), b'')
+        w_already = ci.ActiveWorker(2, suite, _FakeProc(42, []), None, bytearray(), 100.0)
+        w_already.proc.returncode = 0
+        clock = iter([0.0, 0.0, 0.01, 5.0])
+        active = {0: w_exited, 1: w_stubborn}
+
+        def finish_drain(_proc):
+            sup2.drained = True
+
+        with patch.object(ci.time, 'monotonic', side_effect=lambda: next(clock, 5.0)), \
+                patch.object(ci.time, 'sleep'), \
+                patch.object(ci, 'signal_child', return_value=True) as sig_fn, \
+                patch.object(sup2, 'drain', side_effect=finish_drain):
+            ci.stop_workers(active, sup2)
+        sig_fn.assert_called_once_with(41, signal.SIGTERM)
+        self.assertEqual(active, {})
+        self.assertEqual(w_stubborn.proc.returncode, -signal.SIGKILL)
+        self.assertIsNone(w_stubborn.pipe_fd)
+
+        # _finalize_stopped_workers preserves already-set returncode and handles drained=False.
+        keep = {0: w_already}
+        ci._finalize_stopped_workers(keep, False)
+        self.assertEqual(keep, {0: w_already})
+        ci._finalize_stopped_workers(keep, True)
+        self.assertEqual(w_already.proc.returncode, 0)
+        self.assertEqual(keep, {})
+
+    def test_parallel_cleanup_attaches_note_when_stop_workers_fails(self):
+        suite = ci.Suite('Broken', 'tests/test_ci.py', ('true',))
+        sup = Supervisor()
+        w_fail, _ = self._pipe_worker(0, suite, _FakeProc(50, [2]), b'bad\n')
+        with patch.object(ci, 'SUITES', (suite,)), \
+                patch.object(ci, 'spawn_worker', return_value=w_fail), \
+                patch.object(ci, 'stop_workers', side_effect=ci.CheckError('drain failed')), \
+                redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(ci.CheckError) as caught:
+                ci.tests(sup, jobs=2)
+        self.assertEqual(caught.exception.status, 2)
+        self.assertIn('Worker cleanup could not be verified: drain failed', caught.exception.__notes__[0])
+        self.assertEqual(out.getvalue(), 'bad\n')
+
+    def test_parallel_interrupt_cleans_up_without_flushing_failure_output(self):
+        suite = ci.Suite('S', 'tests/test_ci.py', ('true',))
+        sup = Supervisor()
+        sup.latch(signal.SIGTERM, None)
+        with patch.object(ci, 'SUITES', (suite,)), patch.object(ci, 'stop_workers') as stop_fn, \
+                patch.object(ci, 'flush_pending_on_failure') as flush_fn:
+            with self.assertRaisesRegex(ci.CheckError, 'Interrupted by SIGTERM') as caught:
+                ci.run_parallel_tests(sup, 2)
+        self.assertEqual(caught.exception.status, 143)
+        stop_fn.assert_called_once()
+        flush_fn.assert_not_called()
+
+    def test_parallel_e2e_ordering_serial_tail_and_leaked_grandchild_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 's0.py').write_text('import time; time.sleep(0.15); print("OUT-0")\n')
+            (root / 's1.py').write_text('print("OUT-1")\n')
+            (root / 's2.py').write_text('print("OUT-SERIAL")\n')
+            suites = (
+                ci.Suite('First', 's0.py', (sys.executable, '-B', str(root / 's0.py'))),
+                ci.Suite('Second', 's1.py', (sys.executable, '-B', str(root / 's1.py'))),
+                ci.Suite('Serial', 's2.py', (sys.executable, '-B', str(root / 's2.py')), serial=True),
+            )
+
+            def fake_spawn(python, _script, index, env, supervisor):
+                suite = suites[index]
+                read_fd, write_fd = os.pipe()
+                os.set_blocking(read_fd, False)
+                supervisor.drained = False
+                try:
+                    proc = subprocess.Popen(
+                        suite.command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                        stdout=write_fd, stderr=subprocess.STDOUT, start_new_session=True,
+                    )
+                finally:
+                    os.close(write_fd)
+                return ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), ci.time.monotonic() + 10)
+
+            with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', suites), \
+                    patch.object(ci, 'spawn_worker', side_effect=fake_spawn), \
+                    lifecycle.supervise() as sup, redirect_stdout(io.StringIO()) as out:
+                ci.tests(sup, jobs=2)
+            text = out.getvalue()
+            self.assertLess(text.index('OUT-0'), text.index('OUT-1'))
+            self.assertLess(text.index('OUT-1'), text.index('OUT-SERIAL'))
+            self.assertIn('SKIP real Podman security checks', text)
+
+            # Real leaked grandchild keeping write_fd open after worker exits 0 does not hang
+            # check_active_worker and is caught and drained fail-closed by confirm_drained.
+            (root / 'leak.py').write_text(
+                'import os, time\n'
+                'pid = os.fork()\n'
+                'if pid == 0:\n'
+                '    os.setsid()\n'
+                '    time.sleep(30)\n'
+                '    os._exit(0)\n'
+                'print("PARENT-EXIT", flush=True)\n'
+            )
+            leak_suites = (ci.Suite('Leak', 'leak.py', (sys.executable, '-B', str(root / 'leak.py'))),)
+            with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', leak_suites), \
+                    patch.object(ci, 'spawn_worker', side_effect=lambda py, _sc, idx, env, sup: _spawn_raw(
+                        leak_suites[idx], root, env, sup, idx)), \
+                    lifecycle.supervise() as sup, redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ci.CheckError, 'exited with live children'):
+                    ci.run_parallel_tests(sup, 2)
+                self.assertTrue(sup.drained)
+
+            # Deadlock-free stop_workers regression: fill a live stdout pipe to EAGAIN
+            # (proving a genuinely full kernel pipe regardless of PAGE_SIZE / pipe-max-size)
+            # and block on a write > F_GETPIPE_SZ with a non-raising SIGTERM latch like
+            # supervise(); stop_workers closes pipe_fd before signalling so the worker
+            # unblocks via EPIPE, deletes its scratch dir, and exits without SIGKILL.
+            scratch_marker = root / 'sibling-scratch'
+            scratch_marker.mkdir(mode=0o700)
+            ready_flag = root / 'sibling-ready'
+            (root / 'verbose_sibling.py').write_text(
+                'import fcntl, os, pathlib, shutil, signal\n'
+                'latched = False\n'
+                'def latch(_sig, _frame):\n'
+                '    global latched\n'
+                '    latched = True\n'
+                'signal.signal(signal.SIGTERM, latch)\n'
+                'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
+                'assert pipe_sz > 0\n'
+                'os.set_blocking(1, False)\n'
+                'filled = 0\n'
+                'for chunk in (b"F" * 4096, b"F"):\n'
+                '    while True:\n'
+                '        try:\n'
+                '            filled += os.write(1, chunk)\n'
+                '        except BlockingIOError:\n'
+                '            break\n'
+                'assert filled >= pipe_sz\n'
+                'os.set_blocking(1, True)\n'
+                f'pathlib.Path({str(ready_flag)!r}).write_text(f"{{pipe_sz}},{{filled}}")\n'
+                'try:\n'
+                '    os.write(1, b"X" * (pipe_sz * 2))\n'
+                'except BrokenPipeError:\n'
+                '    pass\n'
+                'finally:\n'
+                f'    shutil.rmtree({str(scratch_marker)!r})\n'
+            )
+            sibling_suite = ci.Suite('Verbose', 'verbose_sibling.py',
+                                     (sys.executable, '-B', str(root / 'verbose_sibling.py')))
+            with lifecycle.supervise() as sup:
+                worker = _spawn_raw(sibling_suite, root, ci.worker_environment(), sup, 0)
+                deadline = ci.time.monotonic() + 5
+                while not ready_flag.exists() and ci.time.monotonic() < deadline:
+                    ci.time.sleep(0.01)
+                self.assertTrue(ready_flag.exists())
+                pipe_sz_str, filled_str = ready_flag.read_text().split(',')
+                self.assertGreater(int(pipe_sz_str), 0)
+                self.assertGreaterEqual(int(filled_str), int(pipe_sz_str))
+                self.assertIsNone(worker.proc.poll())
+                t0 = ci.time.monotonic()
+                ci.stop_workers({0: worker}, sup)
+                self.assertLess(ci.time.monotonic() - t0, 2.0)
+                self.assertTrue(sup.drained)
+                self.assertFalse(scratch_marker.exists())
+                self.assertNotEqual(worker.proc.returncode, -signal.SIGKILL)
+
+            # Same guarantee through run_parallel_tests: failing suite triggers stop_workers
+            # while active sibling writes 2 * F_GETPIPE_SZ bytes in its SIGTERM finally block.
+            para_scratch = root / 'para-sibling-scratch'
+            para_scratch.mkdir(mode=0o700)
+            para_ready = root / 'para-sibling-ready'
+            (root / 'fail_after_ready.py').write_text(
+                'import pathlib, sys, time\n'
+                f'flag = pathlib.Path({str(para_ready)!r})\n'
+                'deadline = time.monotonic() + 5\n'
+                'while not flag.exists() and time.monotonic() < deadline:\n'
+                '    time.sleep(0.01)\n'
+                'sys.exit(2)\n'
+            )
+            (root / 'term_writer.py').write_text(
+                'import fcntl, os, pathlib, shutil, signal, time\n'
+                'latched = False\n'
+                'def latch(_sig, _frame):\n'
+                '    global latched\n'
+                '    latched = True\n'
+                'signal.signal(signal.SIGTERM, latch)\n'
+                'pipe_sz = fcntl.fcntl(1, fcntl.F_GETPIPE_SZ)\n'
+                f'pathlib.Path({str(para_ready)!r}).touch()\n'
+                'try:\n'
+                '    while not latched:\n'
+                '        time.sleep(0.01)\n'
+                '    os.write(1, b"Y" * (pipe_sz * 2))\n'
+                'except BrokenPipeError:\n'
+                '    pass\n'
+                'finally:\n'
+                f'    shutil.rmtree({str(para_scratch)!r})\n'
+            )
+            para_suites = (
+                ci.Suite('FailFast', 'fail_after_ready.py',
+                         (sys.executable, '-B', str(root / 'fail_after_ready.py'))),
+                ci.Suite('TermWriter', 'term_writer.py',
+                         (sys.executable, '-B', str(root / 'term_writer.py'))),
+            )
+            with patch.object(ci, 'ROOT', root), patch.object(ci, 'SUITES', para_suites), \
+                    patch.object(ci, 'spawn_worker', side_effect=lambda _py, _sc, idx, env, sup: (
+                        _spawn_raw(para_suites[idx], root, env, sup, idx)
+                    )), lifecycle.supervise() as sup, redirect_stdout(io.StringIO()):
+                t0 = ci.time.monotonic()
+                with self.assertRaises(ci.CheckError) as cm:
+                    ci.run_parallel_tests(sup, 2)
+                self.assertEqual(cm.exception.status, 2)
+                self.assertLess(ci.time.monotonic() - t0, 2.0)
+                self.assertTrue(sup.drained)
+                self.assertFalse(para_scratch.exists())
+
+        # Real --suite worker invocation end-to-end (use bridge_merge_core.py, which has no
+        # Python 3.12+ dependency when run under /usr/bin/python3 inside the bookworm coverage image).
+        bridge_idx = next(i for i, suite in enumerate(ci.SUITES) if suite.path == 'tests/bridge_merge_core.py')
+        result = subprocess.run(
+            (sys.executable, '-B', str(ci.ROOT / 'tools/ci/run.py'), 'tests', '--suite', str(bridge_idx)),
+            cwd=ci.ROOT, env=ci.worker_environment(), text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'== {ci.SUITES[bridge_idx].name} ==', result.stdout)
+
+
+def _fd_open(fd):
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
+
+
+def _spawn_raw(suite, root, env, supervisor, index):
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    supervisor.drained = False
+    try:
+        proc = subprocess.Popen(
+            suite.command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+            stdout=write_fd, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    finally:
+        os.close(write_fd)
+    return ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), ci.time.monotonic() + 10)
 
 
 class QualityTests(unittest.TestCase):

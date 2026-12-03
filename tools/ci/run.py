@@ -2,29 +2,43 @@
 """Run the portable CI checks against the current working files."""
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 
 if __package__:
-    from .supervisor import CheckError, supervise
+    from .supervisor import CheckError, Children, signal_child, supervise
 else:
-    from supervisor import CheckError, supervise
+    from supervisor import CheckError, Children, signal_child, supervise
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
+CI_LOCALE = 'C.UTF-8'
 SUITE_TIMEOUT = 120
 SECURITY_SUITE_TIMEOUT = 240
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
+DEFAULT_MAX_WORKERS = 4
+MAX_WORKERS = 8
+WORKER_LOG_LIMIT = MAX_LOG_BYTES + 64 * 1024
+TOTAL_LOG_BUDGET = 32 * 1024 * 1024
+PIPE_READ_CHUNK = 65536
+WORKER_STOP_GRACE = 4.0
+WORKER_TIMEOUT_SLACK = 30
+WORKER_POLL_INTERVAL = 0.025
 ORDINARY_DUAL_PROVIDER_SPIKE = 'docs/prds/spikes/i4f/ordinary-dual-provider'
 
 
@@ -35,11 +49,12 @@ class Suite:
     command: tuple[str, ...]
     unittest: bool = False
     stub_security: bool = False
+    serial: bool = False
 
 
-def discover(name, filename):
+def discover(name, filename, *, serial=False):
     command = ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', filename)
-    return Suite(name, f'tests/{filename}', command, unittest=True)
+    return Suite(name, f'tests/{filename}', command, unittest=True, serial=serial)
 
 
 def script(name, path, *interpreter, unittest=False, stub_security=False):
@@ -74,7 +89,8 @@ SUITES = (
     discover('Google module refusals', 'test_google_module_edges.py'),
     discover('Google registration storage', 'test_google_registration.py'),
     discover('Google synthetic ACP text adapter', 'test_google_text_adapter.py'),
-    discover('Google inert text relay construction', 'test_google_text_relay.py'),
+    # Pins /tmp parent st_nlink in tests; run sequentially while no sibling worker mutates /tmp.
+    discover('Google inert text relay construction', 'test_google_text_relay.py', serial=True),
     Suite(
         'Google native holder evidence offline',
         'docs/prds/spikes/i4c/native-holder/test_evidence.py',
@@ -626,7 +642,7 @@ def tool_required(name, path):
 def suite_environment(scratch):
     env = {
         'PATH': SYSTEM_PATH,
-        'LC_ALL': 'C.UTF-8',
+        'LC_ALL': CI_LOCALE,
         'PYTHONDONTWRITEBYTECODE': '1',
         'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': '/dev/null',
@@ -690,10 +706,13 @@ def suite_scratch(supervisor):
         remove_scratch(directory, identity, supervisor)
 
 
-def tests(supervisor):
+def require_tools():
     for name in ('python3', 'bash', 'git'):
         tool_required(name, SYSTEM_PATH)
-    for suite in SUITES:
+
+
+def run_suites(suites, supervisor):
+    for suite in suites:
         supervisor.check_interrupted()
         file_required(suite.path)
         print(f'== {suite.name} ==', flush=True)
@@ -707,10 +726,292 @@ def tests(supervisor):
             counts = re.findall(r'^Ran (\d+) tests? in [\d.]+s$', output, re.ASCII | re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) < 1:
                 raise CheckError(f'{suite.name} did not report a positive unittest count')
+
+
+def tests(supervisor, *, jobs=1):
+    if jobs < 1 or jobs > MAX_WORKERS:
+        raise CheckError(f'Invalid worker count {jobs}; expected 1..{MAX_WORKERS}')
+    require_tools()
+    if jobs == 1:
+        run_suites(SUITES, supervisor)
+    else:
+        run_parallel_tests(supervisor, jobs)
     print('SKIP real Podman security checks (portable profile has no configured isolated fixture)')
     print('SKIP real Postgres acceptance (portable profile has no configured isolated fixture)')
     print('SKIP SELinux/Wayland acceptance (portable profile has no configured isolated fixture)')
     print('SKIP remote acceptance (unavailable in the portable profile)')
+
+
+@dataclass
+class ActiveWorker:
+    index: int
+    suite: Suite
+    proc: subprocess.Popen
+    pipe_fd: int | None
+    output: bytearray
+    deadline: float
+
+    def close_pipe(self):
+        if self.pipe_fd is not None:
+            fd, self.pipe_fd = self.pipe_fd, None
+            os.close(fd)
+
+
+@dataclass(frozen=True)
+class WorkerFailure:
+    index: int
+    output: bytearray
+    message: str
+    status: int
+
+
+def default_jobs():
+    return min(DEFAULT_MAX_WORKERS, max(1, os.cpu_count() or 2))
+
+
+def exit_status(code):
+    return 128 - code if code < 0 else code
+
+
+def dispatch_order(parallel_indices):
+    slow = [index for index in parallel_indices if SUITES[index].stub_security]
+    rest = [index for index in parallel_indices if not SUITES[index].stub_security]
+    return slow + rest
+
+
+def worker_environment():
+    return {'PATH': SYSTEM_PATH, 'LC_ALL': CI_LOCALE, 'PYTHONDONTWRITEBYTECODE': '1'}
+
+
+def single_suite(supervisor, index):
+    require_tools()
+    run_suites((SUITES[index],), supervisor)
+
+
+def spawn_worker(python, script_path, index, env, supervisor):
+    suite = SUITES[index]
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        supervisor.drained = False
+        proc = subprocess.Popen(
+            (python, '-B', script_path, 'tests', '--suite', str(index)),
+            cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+            stdout=write_fd, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+    timeout = SECURITY_SUITE_TIMEOUT if suite.stub_security else SUITE_TIMEOUT
+    return ActiveWorker(index, suite, proc, read_fd, bytearray(),
+                        time.monotonic() + timeout + WORKER_TIMEOUT_SLACK)
+
+
+def drain_worker_pipe(worker, max_extra):
+    added = 0
+    while worker.pipe_fd is not None:
+        per_worker_left = WORKER_LOG_LIMIT + 1 - len(worker.output)
+        limit = min(PIPE_READ_CHUNK, per_worker_left, max_extra - added)
+        if limit <= 0:
+            break
+        try:
+            chunk = os.read(worker.pipe_fd, limit)
+        except BlockingIOError:
+            break
+        if not chunk:
+            worker.close_pipe()
+            break
+        worker.output.extend(chunk)
+        added += len(chunk)
+        if len(worker.output) > WORKER_LOG_LIMIT:
+            worker.close_pipe()
+            return added, True, False
+        if added >= max_extra:
+            worker.close_pipe()
+            return added, False, True
+    return added, False, False
+
+
+def flush_ready_logs(completed, parallel_indices, next_pos):
+    freed = 0
+    while next_pos < len(parallel_indices) and parallel_indices[next_pos] in completed:
+        data = completed.pop(parallel_indices[next_pos])
+        freed += len(data)
+        print(data[:WORKER_LOG_LIMIT].decode('utf-8', errors='replace'), end='', flush=True)
+        next_pos += 1
+    return next_pos, freed
+
+
+def flush_failure_output(data, exc):
+    try:
+        print(data[:WORKER_LOG_LIMIT].decode('utf-8', errors='replace'), end='', flush=True)
+    except OSError as log_error:
+        exc.add_note(f'Failure log could not be reported: {log_error}')
+
+
+def flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc):
+    while next_pos < len(parallel_indices) and parallel_indices[next_pos] in completed:
+        idx = parallel_indices[next_pos]
+        flush_failure_output(completed.pop(idx), exc)
+        next_pos += 1
+    flush_failure_output(failure.output, exc)
+
+
+def check_active_worker(worker, now, max_extra):
+    code = worker.proc.poll()
+    added, over_worker, over_total = drain_worker_pipe(worker, max_extra)
+    if code is not None:
+        worker.close_pipe()
+    if over_worker:
+        return added, code, WorkerFailure(
+            worker.index, worker.output,
+            f'Worker log exceeded the {WORKER_LOG_LIMIT}-byte limit: {worker.suite.name}', 1,
+        )
+    if over_total:
+        return added, code, WorkerFailure(
+            worker.index, worker.output,
+            f'Parallel worker logs exceeded the {TOTAL_LOG_BUDGET}-byte total budget', 1,
+        )
+    if code is None:
+        if now >= worker.deadline:
+            return added, None, WorkerFailure(
+                worker.index, worker.output,
+                f'Worker timed out for {worker.suite.name}', 124,
+            )
+        return added, None, None
+    if code == 0:
+        return added, 0, None
+    status = exit_status(code)
+    return added, code, WorkerFailure(
+        worker.index, worker.output,
+        f'Suite {worker.suite.name} failed with status {status}', status,
+    )
+
+
+def poll_active_workers(active, completed, total_bytes):
+    now = time.monotonic()
+    failure = None
+    for idx in sorted(active):
+        worker = active[idx]
+        max_extra = TOTAL_LOG_BUDGET + 1 - total_bytes
+        added, code, worker_failure = check_active_worker(worker, now, max_extra)
+        total_bytes += added
+        if code is not None:
+            active.pop(idx)
+            if code == 0 and worker_failure is None:
+                completed[idx] = worker.output
+        if worker_failure is not None and failure is None:
+            failure = worker_failure
+    return failure, total_bytes
+
+
+def wait_for_workers(active, pending, jobs):
+    if not active or (pending and len(active) < jobs):
+        return
+    poller = select.poll()
+    count = 0
+    for worker in active.values():
+        if worker.pipe_fd is not None:
+            poller.register(worker.pipe_fd, select.POLLIN)
+            count += 1
+    if count:
+        poller.poll(int(WORKER_POLL_INTERVAL * 1000))
+    else:
+        time.sleep(WORKER_POLL_INTERVAL)
+
+
+def confirm_drained(supervisor):
+    while True:
+        state = supervisor.reap(None, set())
+        if state is Children.DRAINED:
+            return
+        if state is Children.LIVE:
+            raise CheckError('Parallel workers exited with live children')
+
+
+def _signal_or_reap_active(active, signalled):
+    done = []
+    for idx, worker in active.items():
+        if worker.proc.poll() is not None:
+            done.append(idx)
+        elif worker.proc.pid not in signalled:
+            signal_child(worker.proc.pid, signal.SIGTERM)
+            signalled.add(worker.proc.pid)
+    for idx in done:
+        active.pop(idx)
+
+
+def _finalize_stopped_workers(active, drained):
+    for worker in active.values():
+        if drained and worker.proc.returncode is None:
+            worker.proc.returncode = -signal.SIGKILL
+    if drained:
+        active.clear()
+
+
+def stop_workers(active, supervisor):
+    if not active and supervisor.drained:
+        return
+    for worker in active.values():
+        worker.close_pipe()
+    signalled = set()
+    deadline = time.monotonic() + WORKER_STOP_GRACE
+    while active and time.monotonic() < deadline:
+        _signal_or_reap_active(active, signalled)
+        if active:
+            time.sleep(WORKER_POLL_INTERVAL)
+    try:
+        supervisor.drain(None)
+    finally:
+        _finalize_stopped_workers(active, supervisor.drained)
+
+
+def _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, failure, supervisor, exc):
+    try:
+        stop_workers(active, supervisor)
+    except BaseException as cleanup:
+        exc.add_note(f'Worker cleanup could not be verified: {cleanup}')
+        raise exc from None
+    finally:
+        if failure is not None:
+            flush_pending_on_failure(completed, parallel_indices, next_pos, failure, exc)
+
+
+def run_parallel_tests(supervisor, jobs):
+    for entry in SUITES:
+        file_required(entry.path)
+    python = tool_required('python3', SYSTEM_PATH)
+    script_path = str(Path(__file__).resolve())
+    env = worker_environment()
+    parallel_indices = [index for index, suite in enumerate(SUITES) if not suite.serial]
+    serial_suites = [suite for suite in SUITES if suite.serial]
+    pending = deque(dispatch_order(parallel_indices))
+    active = {}
+    completed = {}
+    next_pos = 0
+    total_bytes = 0
+    failure = None
+
+    try:
+        while pending or active:
+            supervisor.check_interrupted()
+            while pending and len(active) < jobs:
+                idx = pending.popleft()
+                active[idx] = spawn_worker(python, script_path, idx, env, supervisor)
+            failure, total_bytes = poll_active_workers(active, completed, total_bytes)
+            if failure is not None:
+                raise CheckError(failure.message, status=failure.status)
+            next_pos, freed = flush_ready_logs(completed, parallel_indices, next_pos)
+            total_bytes -= freed
+            wait_for_workers(active, pending, jobs)
+        confirm_drained(supervisor)
+    except BaseException as exc:
+        _cleanup_parallel_failure(active, completed, parallel_indices, next_pos, failure, supervisor, exc)
+        raise
+
+    run_suites(serial_suites, supervisor)
 
 
 def validate_scope():
@@ -731,7 +1032,7 @@ def quality(supervisor):
     validate_scope()
     bash = tool_required('bash', SYSTEM_PATH)
     shellcheck = tool_required('shellcheck', os.environ.get('PATH', os.defpath))
-    env = {'PATH': SYSTEM_PATH, 'LC_ALL': 'C.UTF-8'}
+    env = {'PATH': SYSTEM_PATH, 'LC_ALL': CI_LOCALE}
     with suite_scratch(supervisor) as scratch:
         print(sys.version.splitlines()[0], flush=True)
         bash_version = run((bash, '--version'), env, TOOL_TIMEOUT, supervisor, scratch=scratch, print_output=False)
@@ -769,11 +1070,52 @@ def run_supervised(phase):
     return 0
 
 
-def main():
+def positive_jobs(value):
+    if value == 'auto':
+        return default_jobs()
+    try:
+        count = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'Invalid worker count {value!r}') from exc
+    if count < 1 or count > MAX_WORKERS:
+        raise argparse.ArgumentTypeError(f'Worker count must be between 1 and {MAX_WORKERS}')
+    return count
+
+
+def suite_index(value):
+    try:
+        index = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'Invalid suite index {value!r}') from exc
+    if index < 0 or index >= len(SUITES):
+        raise argparse.ArgumentTypeError(f'Suite index must be between 0 and {len(SUITES) - 1}')
+    return index
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('tests', 'quality'))
-    args = parser.parse_args()
-    return run_supervised({'tests': tests, 'quality': quality}[args.phase])
+    parser.add_argument('--jobs', type=positive_jobs, default=None,
+                        help=f'parallel worker processes for tests (1..{MAX_WORKERS} or auto)')
+    parser.add_argument('--suite', type=suite_index, default=None,
+                        help='run a single suite by index (internal worker mode)')
+    args = parser.parse_args(argv)
+    if args.phase != 'tests' and (args.jobs is not None or args.suite is not None):
+        parser.error('--jobs and --suite apply only to the tests phase')
+    if args.suite is not None and args.jobs is not None:
+        parser.error('--suite cannot be combined with --jobs')
+    if args.phase == 'tests' and args.suite is None and args.jobs is None:
+        args.jobs = 1
+    return args
+
+
+def main():
+    args = parse_args()
+    if args.phase == 'quality':
+        return run_supervised(quality)
+    if args.suite is not None:
+        return run_supervised(lambda supervisor: single_suite(supervisor, args.suite))
+    return run_supervised(lambda supervisor: tests(supervisor, jobs=args.jobs))
 
 
 if __name__ == '__main__':

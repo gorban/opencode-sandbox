@@ -911,11 +911,17 @@ class RuntimeEntryTests(unittest.TestCase):
 
 class _RecordingSocket(socket.socket):
     bound = None
+    accepting = None
 
     def bind(self, address):
         super().bind(address)
         if self.family == socket.AF_INET and type(self).bound is not None:
             type(self).bound.put(self.getsockname())
+
+    def accept(self):
+        if self.family == socket.AF_INET and type(self).accepting is not None:
+            type(self).accepting.put(None)
+        return super().accept()
 
 
 class CanaryRelayTests(unittest.TestCase):
@@ -974,7 +980,8 @@ class CanaryRelayTests(unittest.TestCase):
         scratch, path, listener = self.broker()
         (scratch / 'proof').write_bytes(proof)
         bound = queue.Queue()
-        recording = type('Recording', (_RecordingSocket,), {'bound': bound})
+        accepting = queue.Queue()
+        recording = type('Recording', (_RecordingSocket,), {'bound': bound, 'accepting': accepting})
         module = types.SimpleNamespace(**{name: getattr(socket, name) for name in dir(socket)
                                           if not name.startswith('__')})
         module.socket = recording
@@ -987,12 +994,13 @@ class CanaryRelayTests(unittest.TestCase):
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
-        return listener, bound
+        return listener, bound, accepting
 
     def test_the_relay_forwards_clients_until_its_lifetime_ends(self):
-        listener, bound = self.serve(lifetime=60)
+        listener, bound, accepting = self.serve(lifetime=60)
         relay = _thread(self, canary_relay.main)
         port = bound.get(timeout=5)
+        accepting.get(timeout=5)
         with socket.create_connection(port):
             proof, _, fds = self.receive(listener)
             for fd in fds:
@@ -1000,9 +1008,13 @@ class CanaryRelayTests(unittest.TestCase):
             self.assertEqual(proof, b'p' * 32)
         listener.close()
         # With the broker gone the handoff fails, and the relay just closes the client.
+        accepting.get(timeout=5)
         with socket.create_connection(port) as refused:
             self.assertEqual(refused.recv(1), b'')
-        # Past its lifetime, the relay returns after the next accept instead of waiting the minute out.
+        # Wait until the relay passes its lifetime check and enters the next accept before skewing the
+        # clock; otherwise the relay can exit and close the listening socket while `last` is still in
+        # the listen backlog (triggering ECONNRESET on Linux).
+        accepting.get(timeout=5)
         self.skew = 120
         with socket.create_connection(port) as last:
             self.assertEqual(last.recv(1), b'')
