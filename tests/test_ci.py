@@ -1158,6 +1158,8 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
              '-p', 'test_bridge_unit_and_setup_lock.py'),
             ('python3', '-B', 'tests/setup-lifecycle.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
+             '-p', 'test_launch_recovery_and_opencode_run.py'),
             ('python3', '-B', 'tests/host_state_leaves.py'),
             ('bash', 'tests/worktrees.sh'),
             ('python3', '-B', 'tests/worktree_review_regressions.py'),
