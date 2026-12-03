@@ -172,6 +172,8 @@ PACKAGES = {
         'test_host_tools.py',
         'test_lockcmp.py',
         'test_nss_trust.py',
+        'test_oc_dns.py',
+        'test_oc_net.py',
         'test_sonar_ci.py',
         'test_sonar_publisher.py',
         'test_supply_chain_pins.py',
