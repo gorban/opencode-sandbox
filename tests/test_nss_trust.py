@@ -602,6 +602,42 @@ class NssTrustTests(unittest.TestCase):
         self.assertEqual(self._read_records()[0]["state"], "pending")
         self.assertEqual(json.loads((db / "cert9.db").read_text()), {})
 
+        # 9b) Promotion failure AFTER os.replace (post-replacement dir fsync fails): on-disk record already reads
+        # "installed" while verified_rollback removes the cert; both uninstall_all and subsequent install_ca recover.
+        nt.atomic_write_records(ca_dir, [])
+        real_fsync = os.fsync
+
+        def run_post_replace_dir_fsync_fail() -> None:
+            calls = {"n": 0}
+
+            def fail_fourth_fsync(fd: int) -> None:
+                calls["n"] += 1
+                if calls["n"] == 4:  # 1,2 = pending file+dir; 3 = installed file; 4 = installed dir after os.replace
+                    raise OSError("post-replace dir fsync failed")
+                real_fsync(fd)
+
+            with mock.patch("os.fsync", side_effect=fail_fourth_fsync):
+                with self.assertRaises(nt.HostStateError):
+                    nt.install_ca(self.runner, self.ca_pem, self.ca_state, [db], home=self.home)
+
+        run_post_replace_dir_fsync_fail()
+        self.assertEqual(self._read_records()[0]["state"], "installed")
+        self.assertEqual(json.loads((db / "cert9.db").read_text()), {})
+        un_rec = nt.uninstall_all(self.runner, self.ca_state, home=self.home)
+        self.assertEqual([x.outcome for x in un_rec], ["already_gone"])
+        self.assertEqual(self._read_records(), [])
+
+        # Repeat post-replacement failure and verify re-running install_ca recovers cleanly without duplicate records.
+        run_post_replace_dir_fsync_fail()
+        self.assertEqual(self._read_records()[0]["state"], "installed")
+        self.assertEqual(json.loads((db / "cert9.db").read_text()), {})
+        re_rec = nt.install_ca(self.runner, self.ca_pem, self.ca_state, [db], home=self.home)
+        self.assertEqual([x.outcome for x in re_rec], ["installed"])
+        self.assertEqual(len(self._read_records()), 1)
+        self.assertEqual(self._read_records()[0]["state"], "installed")
+        self.assertIn(NICK_A, json.loads((db / "cert9.db").read_text()))
+        nt.atomic_write_records(ca_dir, [])
+
         # 10) verified_rollback failure branches (-D rc!=0, tamper exception).
         ctx = nt.TrustContext(self.runner, ht.sandbox_roots(self.sandbox, self.base_env), self.home.resolve(), None, None)
         (db / "cert9.db").write_text(json.dumps({NICK_A: {"trust": "C,,", "pems": [PEM_A]}}), encoding="utf-8")

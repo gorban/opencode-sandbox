@@ -233,15 +233,27 @@ Recommended setup:
        and remove `"pending"` only when rollback is verified (`failed_rolled_back`); otherwise keep
        `"pending"` (`failed_pending_recovery`).
      - *Promote*: promote `"pending"` -> `"installed"` only after verification succeeds. If promotion
-       raises `HostStateError`, attempt verified rollback and propagate while durable `"pending"`
-       remains on disk.
+       raises `HostStateError`, attempt verified rollback and propagate. Depending on when the write
+       failed, the on-disk record can be in either of two states:
+       - Failure **before** `os.replace` (temp write, file `fsync`, or `os.replace` failure): the
+         on-disk record still reads `"pending"`.
+       - Failure **after** `os.replace` (directory `fsync` failing after replacement): the on-disk
+         record already reads `"installed"` even though promotion reported an error and attempted
+         rollback.
      - *Recovery at each interruption point*:
        - Interrupted after `"pending"` and before `-A`: next `install_ca` sees the cert absent and
          completes install; `uninstall_all` sees the cert absent and clears `"pending"`.
-       - Interrupted after `-A` and before promotion to `"installed"`: next `install_ca` promotes a
-         verified `C,,` cert (`recovered_installed`) or performs verified rollback on trust mismatch;
-         `uninstall_all` treats `"pending"` and `"installed"` identically and removes only a
-         fingerprint-matching cert.
+       - Interrupted after `-A` and before promotion to `"installed"` (or promotion failed before
+         `os.replace`): if rollback removed the cert, next `install_ca` re-installs cleanly and
+         `uninstall_all` clears `"pending"` (`already_gone`); if the cert remains, next `install_ca`
+         promotes a verified `C,,` cert (`recovered_installed`) or performs verified rollback on
+         trust mismatch, and `uninstall_all` removes only a fingerprint-matching cert.
+       - Promotion failed **after** `os.replace` (post-replacement directory `fsync` error, leaving
+         on-disk `"installed"`): if rollback removed the cert, next `install_ca` sees the cert
+         absent with a matching-fingerprint record, deduplicates `(db, nickname)`, and re-installs
+         cleanly, while `uninstall_all` sees the cert absent (`already_gone`) and drops the record;
+         if rollback did not remove the cert, next `install_ca` sees it valid (`already_present`)
+         and `uninstall_all` removes it by matching fingerprint.
   4. *Before `-D`*: for each recorded db only (both `"installed"` and `"pending"` entries, checked
      against the canonical allowlist), read the cert currently under that nickname. Fingerprint
      equals the recorded one: re-verify live path == pinned `dir_fd` inode, run `certutil -D`,
