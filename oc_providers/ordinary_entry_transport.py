@@ -1,6 +1,6 @@
 """One request record on a connection already owned by the ordinary launcher."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import ctypes
 import os
 import re
@@ -56,7 +56,7 @@ def _layout_matches(structure, size, offsets) -> bool:
 def _native_calls():
     _require(sys.platform == "linux" and os.uname().machine == "x86_64")
     version = os.confstr("CS_GNU_LIBC_VERSION")
-    _require(type(version) is str and re.fullmatch(r"glibc [1-9][0-9]*(?:\.[0-9]+)+", version) is not None)
+    _require(type(version) is str and re.fullmatch(r"glibc [1-9]\d*(?:\.\d+)+", version, re.ASCII) is not None)
     narrow_types = (ctypes.c_int, ctypes.c_uint)
     wide_types = (ctypes.c_void_p, ctypes.c_long, ctypes.c_size_t, ctypes.c_ssize_t)
     _require(all(ctypes.sizeof(ctype) == 4 for ctype in narrow_types))
@@ -94,11 +94,9 @@ def _owned(connection: socket.socket):
             raise OrdinaryEntryTransportRefused() from None
         raise OrdinaryEntryTransportCloseUncertain() from None
     except BaseException:
-        try:
+        # Preserve the original interruption even if retirement is interrupted again.
+        with suppress(BaseException):
             _retire(connection)
-        except BaseException:
-            # Preserve the original interrupt. The owner independently verifies retirement.
-            pass
         raise
 
 
@@ -107,7 +105,8 @@ def _connection_fd(connection: socket.socket, deadline: int) -> int:
     fd = connection.fileno()
     int_max = (1 << (ctypes.sizeof(ctypes.c_int) * 8 - 1)) - 1
     _require(type(fd) is int and 0 <= fd <= int_max)
-    _require(connection.getblocking() is False and connection.gettimeout() == 0.0)
+    timeout = connection.gettimeout()
+    _require(connection.getblocking() is False and timeout is not None and not timeout)
     _require(os.get_blocking(fd) is False and os.get_inheritable(fd) is False)
     _require(connection.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) == socket.AF_UNIX)
     _require(connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET)
