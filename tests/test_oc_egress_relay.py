@@ -1383,24 +1383,30 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             self.assertEqual(_parse_dns_reply_line(b'{"err":"unexpected"}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"err":"dns_lookup_failed","extra":1}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":["1.1.1.1"],"extra":1}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":["1.1.1.1"],"ips":["2.2.2.2"]}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"bad","err":"dns_lookup_failed"}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":"bad"}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":[2130706433]}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":[true]}'), ([], "dns_lookup_failed", False))
             self.assertEqual(_parse_dns_reply_line(b'{"ips":["not-an-ip"]}'), ([], "dns_lookup_failed", False))
 
-            # Malformed-envelope worker reply retires (kills) worker instead of returning it to _idle!
-            malformed_script = (
-                "import sys\n"
-                "for _ in sys.stdin:\n"
-                " sys.stdout.write('{\"err\":\"unexpected\"}\\n')\n"
-                " sys.stdout.flush()\n"
-            )
-            sub_mal = _SubprocessDnsResolver(max_workers=1, worker_script=malformed_script)
-            try:
-                self.assertEqual(sub_mal.resolve("healthy.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
-                self.assertEqual(sub_mal._idle, [])
-            finally:
-                sub_mal.close()
+            # Malformed-envelope and duplicate-key worker replies retire (kill) worker instead of returning it to _idle!
+            for bad_reply in (
+                '{"err":"unexpected"}',
+                '{"ips":["1.1.1.1"],"ips":["2.2.2.2"]}',
+            ):
+                malformed_script = (
+                    "import sys\n"
+                    "for _ in sys.stdin:\n"
+                    f" sys.stdout.write({bad_reply + chr(10)!r})\n"
+                    " sys.stdout.flush()\n"
+                )
+                sub_mal = _SubprocessDnsResolver(max_workers=1, worker_script=malformed_script)
+                try:
+                    self.assertEqual(sub_mal.resolve("healthy.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+                    self.assertEqual(sub_mal._idle, [])
+                finally:
+                    sub_mal.close()
 
             # Relay start chmod failure, unstarted stop, accept timeout + clean stop, _accept_loop None guard
             with patch("oc_egress.relay.os.chmod", side_effect=OSError("chmod")):
