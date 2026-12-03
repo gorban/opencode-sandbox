@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Empirical feasibility probes for PRD L1a (Option E: Shared Policy Engine + L7 / TUN).
+"""Empirical feasibility probes for PRD L1a (candidate Option E: Shared Policy Engine + L7 / TUN).
 
 Probes run on the real rootless Podman host (SELinux enforcing) using locally cached
 images and synthetic loopback fixtures only. Every container, image, process, and
@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import secrets
+import select
 import socket
 import stat
 import struct
@@ -477,22 +478,24 @@ def _subtest_1d_defensive_refusals() -> dict[str, bool]:
     with tempfile.TemporaryDirectory(prefix="oc-l1a-p1d-") as tmp:
         tmp_path = Path(tmp)
         os.chmod(tmp_path, 0o700)
-        real_sock = tmp_path / "real.sock"
-        sym_sock = tmp_path / "sym.sock"
+        real_name = "real.sock"
+        sym_name = "sym.sock"
+        real_sock = tmp_path / real_name
+        sym_sock = tmp_path / sym_name
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
             srv.bind(str(real_sock))
             srv.listen(2)
             os.symlink(real_sock, sym_sock)
             try:
-                _connect_uds_nofollow(tmp_path, "real.sock", 0)
+                _connect_uds_nofollow(tmp_path, real_name, 0)
             except ValueError:
                 res["non_positive_pid_refused"] = True
             try:
-                _connect_uds_nofollow(tmp_path, "sym.sock", os.getpid())
+                _connect_uds_nofollow(tmp_path, sym_name, os.getpid())
             except PermissionError as exc:
                 res["symlink_trap_refused"] = "mode or owner" in str(exc)
             try:
-                _connect_uds_nofollow(tmp_path, "real.sock", os.getpid() + 1)
+                _connect_uds_nofollow(tmp_path, real_name, os.getpid() + 1)
             except PermissionError:
                 res["wrong_pid_refused"] = True
     return res
@@ -769,12 +772,13 @@ def probe_5_rtm_getroute_fib_match() -> dict[str, object]:
 def _read_tun_packets(tun_fd: int, stop_event: threading.Event, received: list[int]) -> None:
     os.set_blocking(tun_fd, False)
     deadline = time.monotonic() + 12.0
-    while not stop_event.is_set() and time.monotonic() < deadline and len(received) < 2:
-        try:
-            pkt = os.read(tun_fd, 4096)
-        except BlockingIOError:
-            time.sleep(0.05)
+    while time.monotonic() < deadline and len(received) < 2:
+        ready, _, _ = select.select([tun_fd], [], [], 0.1)
+        if not ready:
+            if stop_event.is_set():
+                break
             continue
+        pkt = os.read(tun_fd, 4096)
         if pkt and (b"V4PING" in pkt or b"V6PING" in pkt):
             ver = pkt[0] >> 4
             if ver in (4, 6):
