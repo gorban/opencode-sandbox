@@ -12,11 +12,12 @@ verified and kept in one place, not installed ad hoc.
 api-agent uses `mise.toml` (`[tool_config] locked = true`), `mise.lock` (checksums per platform), and
 `lazy = true` so tools are fetched only when first used.
 
-## Decision (2026-11-15)
+## Decision (2026-11-15; updated 2026-12-02)
 
-**All host tools via mise** (user's choice): `mise.toml` + `mise.lock` in this repo, with mkcert from
-aqua and certutil from conda's `nss` (a spike confirms it provides a working `certutil`; if not, choose
-again).
+**All host tools via mise** (`tools/mise.toml` + `tools/mise.lock`): pinned `conda:nss` (`certutil`)
+and `conda:openssl` (`openssl`) directly. The initial 2026-11-15 plan also included `mkcert` from
+aqua (probed in `spike-f`); on 2026-12-02 the operator selected **Option A** (direct OpenSSL +
+`certutil`, dropping `mkcert` from the pins — see Items below).
 
 ## Spike result (branch `spike-f`, 2026-11-15)
 
@@ -157,7 +158,8 @@ directories. Lock enforcement works (a wrong checksum or an unlocked version fai
 
 Recommended setup:
 
-- **Files**: `tools/mise.toml` and `tools/mise.lock` (use the spike's files; keep `[tool_config] locked
+- **Files**: `tools/mise.toml` and `tools/mise.lock` (start from the spike's files with `mkcert`
+  removed so only `conda:nss` and `conda:openssl` are pinned per Option A; keep `[tool_config] locked
   = true`, `min_version`, `lockfile_platforms`, and the comment that records the mise version that
   generated the lock). Put them in a subdirectory, not the repo root, so a
   user who has `mise activate` in their shell does not get these tools in every shell in the repo. No
@@ -220,16 +222,21 @@ Recommended setup:
   -pkeyopt ec_paramgen_curve:P-256`, which writes PKCS#8 directly, so the key also works in a
   CAROOT). **IP identities are always constrained, independent of whether leaves use IP SANs**: a
   DNS-only constrained CA still signs a leaf for `192.0.2.7` (shown), so a leaked key could impersonate
-  arbitrary IP endpoints. Two forms, both tested (final choice belongs to [prd_e1](prd_e1.md); never
-  ship neither):
-  - **Variant L** (loopback only; includes both dotted and bare suffix per [prd_e1](prd_e1.md)):
+  arbitrary IP endpoints. Open CA profile choices are decided in [prd_e1](prd_e1.md) (never ship a
+  DNS-only CA without IP subtrees):
+  - **Variant E** (recommended in [prd_e1](prd_e1.md); no IPs at all, includes both dotted and bare suffix):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0`
+    Leaves then carry only DNS names.
+  - **Variant L / `prd_e1` variant C** (loopback IPs only; includes both dotted and bare suffix per [prd_e1](prd_e1.md)):
     `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:0:0:0:0:0:0:0:1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff`
     Needed if leaves carry `127.0.0.1`/`::1` SANs. Not `IP:::1/128`: OpenSSL 3.5 rejects it.
-  - **Variant E** (no IPs at all, recommended in [prd_e1](prd_e1.md); includes both dotted and bare suffix):
-    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0`
-    Leaves then carry only DNS names. (The spike-f probe tested the dotted entry alone; production CA
-    profiles must list both `.oc-sandbox.internal` and the bare `oc-sandbox.internal` so the default
-    instance verifies as measured in [prd_e1](prd_e1.md).)
+  - **Fallback variant D** (still open in [prd_e1](prd_e1.md); adds `permitted;DNS:localhost` to variant L/C):
+    `nameConstraints=critical,permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitted;IP:127.0.0.0/255.0.0.0,permitted;IP:0:0:0:0:0:0:0:1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,permitted;DNS:localhost`
+    Selects `prd_e2`'s optional `localhost` + loopback IP SAN profile, with the loopback impersonation
+    risk documented in [prd_e1](prd_e1.md).
+  (The spike-f probe tested the dotted entry alone; production CA profiles must list both
+  `.oc-sandbox.internal` and the bare `oc-sandbox.internal` so the default instance verifies as
+  measured in [prd_e1](prd_e1.md).)
   Issue leaves with pinned OpenSSL directly (Option A selected 2026-12-02: 30-day validity, clean
   subject, EC P-256, full control of SANs). OpenSSL issuance requirements (tested in probe section 4b): generate keys under `umask 077`;
   sign with a **script-written** extensions file (`basicConstraints=critical,CA:FALSE`, `keyUsage`,
@@ -298,8 +305,10 @@ Recommended setup:
       `~/.var/app/org.mozilla.firefox/config/mozilla/firefox/`); point it at the target list above.
 - [ ] Trust uninstall removes only certificates this installation added and whose SHA-256 fingerprint
       still matches (record kept in host state); install refuses a nickname collision (section 5b).
-- [ ] CA name constraints always include IP subtrees: variant L (loopback) or E (no IPs), decided in
-      [prd_e1](prd_e1.md); a test that a leaf for `192.0.2.7` fails verification.
+- [ ] CA name constraints always include IP subtrees — open profile choice decided in
+      [prd_e1](prd_e1.md): recommended **variant E** (no IPs), **variant C** (`prd_f` variant L,
+      loopback IPs only), or still-open **fallback variant D** (loopback IPs + `localhost`); a test
+      that a leaf for `192.0.2.7` fails verification.
 - [ ] Lock check by content (`lockcmp.py`) plus the recorded generator version; do not diff lock files.
 - [ ] Tests run tools with a scratch `HOME` and scratch `XDG_*_HOME` and fingerprint the real NSS
       locations (listed above) before and after.
@@ -316,9 +325,10 @@ Recommended setup:
         subject, P-256, full control of SANs. **mkcert is unused and dropped from the pins** (smaller
         lock, one less unsigned download), overriding the initial `prd_e1` `mkcert` plan alongside the
         direct `certutil` trust change above.
-- [x] Update [prd_e2](prd_e2.md) (coordinator, `prd-f-reserve`): `localhost` cannot be in a leaf
-      under this CA; leaves carry IP SANs only under variant L (otherwise DNS names only); validate
-      names before issuing.
+- [x] Update [prd_e2](prd_e2.md) (coordinator, `prd-f-reserve`): `localhost` is permitted only if
+      [prd_e1](prd_e1.md) selects fallback variant D; loopback IP SANs are permitted only under a
+      loopback-permitting variant (`prd_e1` C/D or `prd_f` variant L, otherwise DNS-only under
+      recommended variant E); validate names before issuing.
 - [ ] In-image tools (agent and Chromium images) stay in the Containerfiles, pinned by version.
 
 Estimated time: 0.5–1 day.
