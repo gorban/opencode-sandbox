@@ -87,8 +87,9 @@ reservation explicitly in this index.
     `workflow_stage_contract_changed` delta trigger, host-generated tables + allowlisted Mermaid
     diagram (`oc_workflow/diagram.py`), read-only `scout_lane`, isolated-worktree `parallel_lanes`,
     coupled per-stage/subagent `(route_id, reasoning_effort)` pools (`host_auto_fallback` with
-    mandatory `QuotaLedger` reservation; `orchestrator_pick_from_pool` remains `(decision needed)`
-    in [prd_n1](prd_n1.md)),
+    mandatory `QuotaLedger` reservation; Option B `orchestrator_pick_from_pool` chosen by the
+    operator on 2026-12-02 in PR `#276`, with Gate 1 review and implementation follow-up open in
+    [prd_n1](prd_n1.md)),
     `builtin/prd-delivery-pipeline-v2`, and SQLite-backed workflow queue with closed worker
     registry, workstation/remote concurrency caps and fail-closed blocker annotations
     (`oc_workflow/queue.py`), plus a containerized parallel-merge helper (hardened in PR `#276`,
