@@ -30,6 +30,7 @@ Tests on the real rootless Podman host (SELinux enforcing) using locally cached 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import errno
 import json
@@ -123,14 +124,18 @@ def _read_text_at(dir_fd: int, name: str) -> str | None:
         os.close(fd)
 
 
+_RemoveHook = Callable[[str, str], None]
+_PathHook = Callable[[Path], None]
+
+
 def _remove_subdir_at(
     dir_fd: int,
     entry: str,
     expected_st: os.stat_result,
     owner_uid: int,
-    hook: object = None,
+    hook: _RemoveHook | None = None,
 ) -> None:
-    if callable(hook):
+    if hook is not None:
         hook(_PHASE_BEFORE_OPEN_SUBDIR, entry)
     sub_fd = os.open(entry, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
     try:
@@ -140,7 +145,7 @@ def _remove_subdir_at(
         _clear_dir_fd(sub_fd, owner_uid, hook=hook)
     finally:
         os.close(sub_fd)
-    if callable(hook):
+    if hook is not None:
         hook(_PHASE_BEFORE_RMDIR_SUBDIR, entry)
     after_st = os.lstat(entry, dir_fd=dir_fd)
     if not _same_inode(after_st, sub_st) or after_st.st_uid != owner_uid:
@@ -153,11 +158,11 @@ def _remove_entry_at(
     entry: str,
     expected_st: os.stat_result,
     owner_uid: int,
-    hook: object = None,
+    hook: _RemoveHook | None = None,
 ) -> None:
     if expected_st.st_uid != owner_uid:
         raise OSError(f"refusing to unlink foreign-owned entry: {entry}")
-    if callable(hook):
+    if hook is not None:
         hook(_PHASE_BEFORE_UNLINK_ENTRY, entry)
     cur_st = os.lstat(entry, dir_fd=dir_fd)
     if not _same_inode(cur_st, expected_st) or cur_st.st_uid != owner_uid:
@@ -165,7 +170,7 @@ def _remove_entry_at(
     os.unlink(entry, dir_fd=dir_fd)
 
 
-def _clear_dir_fd(dir_fd: int, owner_uid: int, *, hook: object = None) -> None:
+def _clear_dir_fd(dir_fd: int, owner_uid: int, *, hook: _RemoveHook | None = None) -> None:
     for entry in sorted(os.listdir(dir_fd)):
         st = os.lstat(entry, dir_fd=dir_fd)
         if stat.S_ISDIR(st.st_mode):
@@ -279,10 +284,10 @@ class _PinnedRuntimeDir:
         file_path, file_st = _write_file_at(self.child_fd, self.path, name, text, mode)
         return _PinnedFile(self, self.child_fd, name, file_path, file_st)
 
-    def remove_pinned(self, *, _before_remove_hook: object = None) -> None:
+    def remove_pinned(self, *, _before_remove_hook: _RemoveHook | None = None) -> None:
         self.assert_pinned()
         _clear_dir_fd(self.child_fd, self.owner_uid, hook=_before_remove_hook)
-        if callable(_before_remove_hook):
+        if _before_remove_hook is not None:
             _before_remove_hook(_PHASE_BEFORE_RMDIR_ROOT, self.child_name)
         self.assert_pinned()
         os.rmdir(self.child_name, dir_fd=self.base_fd)
@@ -1587,8 +1592,8 @@ def _create_pinned_runtime_dir(
     prefix: str = "oc-s2-spike-",
     euid: int | None = None,
     ancestor_euid: int | None = None,
-    _before_open_hook: object = None,
-    _after_open_hook: object = None,
+    _before_open_hook: _PathHook | None = None,
+    _after_open_hook: _PathHook | None = None,
 ) -> _PinnedRuntimeDir:
     """Create a 0700 child directory bound to the verified base dir_fd and pin its (dev, ino)."""
     owner_uid = os.geteuid() if euid is None else euid
@@ -1600,11 +1605,11 @@ def _create_pinned_runtime_dir(
         child_name = f"{prefix}{secrets.token_hex(8)}"
         os.mkdir(child_name, 0o700, dir_fd=base_fd)
         created_name = child_name
-        if callable(_before_open_hook):
+        if _before_open_hook is not None:
             _before_open_hook(base_path / child_name)
         child_fd = os.open(child_name, _DIR_OPEN_FLAGS, dir_fd=base_fd)
         child_st = os.fstat(child_fd)
-        if callable(_after_open_hook):
+        if _after_open_hook is not None:
             _after_open_hook(base_path / child_name)
         if child_st.st_uid != owner_uid or stat.S_IMODE(child_st.st_mode) != 0o700:
             raise RuntimeError("created runtime directory failed mode/owner verification")
@@ -1651,9 +1656,9 @@ def _expect_runtime_refused(
     raise AssertionError(f"expected refusal for runtime path {raw!r}")
 
 
-def _expect_oserror(fn: object, label: str) -> None:
+def _expect_oserror(fn: Callable[[], object], label: str) -> None:
     try:
-        fn()  # type: ignore[operator]
+        fn()
     except OSError:
         return
     raise AssertionError(f"expected OSError for {label}")
@@ -1699,11 +1704,12 @@ def _selftest_creation_rollback(root: _PinnedRuntimeDir) -> None:
 
     # 1. Identity-verified rollback after child_st is established -> cleanly removes matching empty child
     before_entries = sorted(os.listdir(rb_base.fd))
+
+    def _fail_post_open(_p: Path) -> None:
+        raise RuntimeError("injected post-open failure")
+
     try:
-        _create_pinned_runtime_dir(
-            base_str,
-            _after_open_hook=lambda _p: (_ for _ in ()).throw(RuntimeError("injected post-open failure")),
-        )
+        _create_pinned_runtime_dir(base_str, _after_open_hook=_fail_post_open)
     except RuntimeError as exc:
         _require("injected post-open failure" in str(exc), f"unexpected rollback error: {exc}")
     else:
@@ -1854,6 +1860,37 @@ def _selftest_runtime_refusals(root: _PinnedRuntimeDir) -> None:
     )
 
 
+def _selftest_bounded_json_reads(root: _PinnedRuntimeDir) -> None:
+    read_dir = root.mkdir_sub("bounded-read", mode=0o700)
+    prefix = '{"v":"'
+    suffix = '"}'
+    overhead = len(prefix) + len(suffix)
+    exact_name = "exact.json"
+
+    exact_payload = prefix + ("a" * (_MAX_JSON_READ_BYTES - overhead)) + suffix
+    _require(exact_payload.isascii() and len(exact_payload) == _MAX_JSON_READ_BYTES, "exact payload length mismatch")
+    read_dir.write_file(exact_name, exact_payload, mode=0o600)
+    parsed = read_dir.read_json_if_exists(exact_name)
+    _require(parsed.get("v") == "a" * (_MAX_JSON_READ_BYTES - overhead), "exact 64 KiB JSON read failed")
+
+    over_payload = prefix + ("a" * (_MAX_JSON_READ_BYTES - overhead + 1)) + suffix
+    _require(over_payload.isascii() and len(over_payload) == _MAX_JSON_READ_BYTES + 1, "over payload length mismatch")
+    read_dir.write_file("over.json", over_payload, mode=0o600)
+    _expect_oserror(lambda: read_dir.read_json_if_exists("over.json"), "64 KiB + 1 byte read must fail")
+
+    fifo_path = read_dir.path / "pipe.json"
+    os.mkfifo(fifo_path, 0o600)
+    _expect_oserror(lambda: read_dir.read_json_if_exists("pipe.json"), "FIFO read must fail")
+
+    sub_json = read_dir.path / "dir.json"
+    os.mkdir(sub_json, 0o700)
+    _expect_oserror(lambda: read_dir.read_json_if_exists("dir.json"), "directory read must fail")
+
+    sym_json = read_dir.path / "sym.json"
+    sym_json.symlink_to(read_dir.path / exact_name)
+    _expect_oserror(lambda: read_dir.read_json_if_exists("sym.json"), "symlink read must fail")
+
+
 def run_offline_self_test() -> int:
     """Offline regression test for runtime-dir custody, path swaps, rollback, mid-removal swaps, and gates."""
     root = _create_pinned_runtime_dir(os.environ.get("XDG_RUNTIME_DIR", ""), prefix="oc-s2-selftest-")
@@ -1862,6 +1899,7 @@ def run_offline_self_test() -> int:
         _selftest_post_create_swap(root)
         _selftest_creation_rollback(root)
         _selftest_mid_removal_swap(root)
+        _selftest_bounded_json_reads(root)
 
         empty = _evaluate_checks({})
         _require(len(empty) == 25 and not any(empty.values()), "empty checks must all be False")
