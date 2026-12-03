@@ -1169,6 +1169,7 @@ class PortableTests(unittest.TestCase):
             ('bash', 'tests/postgres-host.sh'),
             ('python3', '-B', 'tests/parallel-isolated-test.py'),
             ('python3', '-B', 'tests/parallel-isolated.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_bridge_script.py'),
             ('bash', 'tests/security.sh'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_ci_supervisor.py'),
