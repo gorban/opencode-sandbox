@@ -386,7 +386,8 @@ class ReceiptTest(unittest.TestCase):
 
 def consumer_run(run_id, **changes):
     value = {'id': run_id, 'path': ci.CONSUMER, 'event': 'workflow_run', 'head_branch': 'main',
-             'head_sha': MAIN, 'conclusion': 'success', 'repository': {'full_name': checkout.REPOSITORY}}
+             'head_sha': MAIN, 'status': 'completed', 'conclusion': 'success',
+             'repository': {'full_name': checkout.REPOSITORY}}
     value.update(changes)
     return value
 
@@ -403,28 +404,90 @@ class BaselineTest(unittest.TestCase):
             return {'artifacts': artifacts.get(run_id, [])}
         return read
 
-    def test_only_trusted_main_consumer_runs_at_the_bound_sha_count(self):
+    def test_status_free_listing_uses_only_trusted_main_consumer_runs(self):
         name = f'sonar-baseline-{MAIN}'
         runs = [consumer_run(1), consumer_run(2, path=ci.PRODUCER), consumer_run(3, event='push'),
                 consumer_run(4, head_branch='fix/core'), consumer_run(5, head_sha=OLD),
                 consumer_run(6, repository={'full_name': 'fork/x'}), consumer_run(7),
-                consumer_run(8, conclusion='failure')]
-        artifacts = {i: [{'name': name, 'expired': False}] for i in range(1, 9)}
+                consumer_run(8, conclusion='failure'), consumer_run(9, status='in_progress'),
+                consumer_run(True), consumer_run(0), consumer_run('10'), consumer_run(11)]
+        artifacts = {i: [{'name': name, 'expired': False}] for i in range(1, 12)}
         artifacts[7] = [{'name': name, 'expired': True}]
-        with patch.object(cloud, 'github', side_effect=self.github(runs, artifacts)):
-            self.assertEqual(ci.find_baseline(MAIN, wait=0), 1)
+        artifacts[11] = [{'name': f'sonar-baseline-{OLD}', 'expired': False}]
+        api = self.github(runs, artifacts)
+        clock = [0]
 
-    def test_missing_baseline_fails_after_the_wait(self):
-        with patch.object(cloud, 'github', side_effect=self.github([consumer_run(1)], {})), \
+        def read(endpoint):
+            if 'status=success' in endpoint:
+                clock[0] = 1
+                return {'workflow_runs': []}
+            return api(endpoint)
+
+        with patch.object(cloud, 'github', side_effect=read) as github, \
+                patch.object(ci.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.assertEqual(ci.find_baseline(MAIN, wait=1), 1)
+        self.assertEqual([call.args[0] for call in github.call_args_list], [
+            'actions/workflows/sonar-analysis.yml/runs?event=workflow_run'
+            f'&branch=main&head_sha={MAIN}&per_page=100',
+            *(f'actions/runs/{run_id}/artifacts?name={name}' for run_id in (1, 7, 11)),
+        ])
+
+    def test_immediate_expiry_does_not_start_a_poll(self):
+        with patch.object(cloud, 'github', side_effect=main_api(MAIN)) as github, \
                 self.assertRaisesRegex(PublishError, 'No verified K1-A baseline'):
             ci.find_baseline(MAIN, wait=0)
+        github.assert_called_once_with('git/ref/heads/main')
 
-    def test_missing_baseline_for_a_superseded_main_asks_for_a_retry(self):
-        # The bound main's own run may have been skipped for a newer main; that is not an error.
-        with patch.object(cloud, 'github', side_effect=self.github([consumer_run(1)], {}, tip=NEWER)), \
-                self.assertRaises(ci.Skip) as skipped:
-            ci.find_baseline(MAIN, wait=0)
-        self.assertTrue(skipped.exception.retry)
+    def test_timeout_classifies_fixed_and_superseded_main_after_a_full_poll(self):
+        for tip, expected in ((MAIN, PublishError), (NEWER, ci.Skip)):
+            with self.subTest(tip=tip):
+                with patch.object(cloud, 'github', side_effect=self.github([consumer_run(1)], {}, tip)) as github, \
+                        patch.object(ci.time, 'monotonic', side_effect=[0, 0, 0, 0, 0, 1, 1]), \
+                        patch.object(ci.time, 'sleep') as slept, self.assertRaises(expected) as stopped:
+                    ci.find_baseline(MAIN, wait=1)
+                self.assertIn('K1-A baseline' if tip == MAIN else 'before main moved on', str(stopped.exception))
+                if tip == NEWER:
+                    self.assertTrue(stopped.exception.retry)
+                self.assertEqual(sum('/artifacts?' in call.args[0] for call in github.call_args_list), 1)
+                slept.assert_called_once_with(1)
+
+    def test_expiry_during_artifact_lookup_discards_partial_poll(self):
+        name = f'sonar-baseline-{MAIN}'
+        for first_artifact in ([], [{'name': name, 'expired': False}]):
+            with self.subTest(first_artifact=first_artifact):
+                api = self.github([consumer_run(i) for i in range(1, 101)], {1: first_artifact})
+                clock = [0]
+                requested = []
+
+                def read(endpoint):
+                    if '/artifacts?' in endpoint:
+                        requested.append(endpoint)
+                        if len(requested) == 2:
+                            clock[0] = 1
+                    return api(endpoint)
+
+                with patch.object(cloud, 'github', side_effect=read), \
+                        patch.object(ci.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(ci.time, 'sleep') as slept, \
+                        self.assertRaisesRegex(PublishError, 'No verified K1-A baseline'):
+                    ci.find_baseline(MAIN, wait=1)
+                self.assertEqual(requested, [f'actions/runs/{run_id}/artifacts?name={name}' for run_id in (1, 2)])
+                slept.assert_not_called()
+
+    def test_final_artifact_response_cannot_authorize_a_result_after_expiry(self):
+        name = f'sonar-baseline-{MAIN}'
+        api = self.github([consumer_run(1)], {1: [{'name': name, 'expired': False}]})
+        clock = [0]
+
+        def read(endpoint):
+            if '/artifacts?' in endpoint:
+                clock[0] = 1
+            return api(endpoint)
+
+        with patch.object(cloud, 'github', side_effect=read), \
+                patch.object(ci.time, 'monotonic', side_effect=lambda: clock[0]), \
+                self.assertRaisesRegex(PublishError, 'No verified K1-A baseline'):
+            ci.find_baseline(MAIN, wait=1)
 
     def record(self, **changes):
         value = {'schema': 1, 'main': MAIN, 'identity': {'trusted': MAIN}, 'policy': {'gate': 1},
