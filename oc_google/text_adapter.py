@@ -120,10 +120,11 @@ class SyntheticGoogleTextAdapter:
     def verify_prepared_fixture_preflight(self, projected, *, approved_binding, approved_full,
                                           require_owner_current) -> InstancePreflight:
         """Verify the fixture's derived singleton before the owner can allocate a slot."""
-        if (not _prepared_fixture_binding(approved_binding) or not _prepared_fixture_row(projected)
-                or not _prepared_fixture_row(approved_full) or not callable(require_owner_current)):
-            raise _prepared_fixture_refused()
         try:
+            _require_prepared_fixture(
+                _prepared_fixture_binding(approved_binding) and _prepared_fixture_row(projected)
+                and _prepared_fixture_row(approved_full) and callable(require_owner_current),
+            )
             _require_prepared_fixture(require_owner_current(approved_binding, approved_full) is None)
             fresh = self.preflight_instance(approved_full.spec)
             _require_prepared_fixture(_prepared_fixture_row(fresh) and fresh == approved_full)

@@ -254,6 +254,17 @@ class PreparedGoogleFixtureTests(unittest.TestCase):
                 self.adapter = SyntheticGoogleTextAdapter((self.profile,), replace(self.policy, selected=selection))
                 self.assert_refused()
 
+    def test_incomplete_exact_type_objects_refuse_without_disclosing_fields(self):
+        for field, uninitialized in (
+            ("approved_binding", object.__new__(PreparedRouteBinding)),
+            ("projected", object.__new__(InstancePreflight)),
+            ("approved_full", object.__new__(InstancePreflight)),
+        ):
+            with self.subTest(field=field):
+                refused = self.assert_refused(**{field: uninitialized})
+                self.assertTrue(refused.__suppress_context__)
+        self.owner.assert_not_called()
+
     def test_full_inventory_drift_and_receipt_or_profile_loss_prevent_allocation(self):
         self.assert_refused(approved_full=replace(self.full, models=(MODEL,)))
         changed = replace(self.profile, models=(MODEL,))
