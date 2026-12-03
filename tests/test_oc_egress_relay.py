@@ -1,13 +1,1553 @@
-"""Placeholder K1-A coverage registration suite for oc_egress relay tests (Slice 1A)."""
+"""Unit and adversarial tests for oc_egress.tls_inspect, oc_egress.relay, and oc_egress.shim."""
 
 from __future__ import annotations
 
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import MagicMock, patch
+
+from oc_egress.config import (
+    EgressPolicy,
+    HostSnapshot,
+    IntranetPermit,
+    RelayLimits,
+    RouteLookupResult,
+    StepAllowlist,
+)
+from oc_egress.relay import (
+    CONNECT_ESTABLISHED_RESPONSE,
+    UNIFORM_REFUSAL_RESPONSE,
+    ActiveStreamRegistry,
+    RelayServer,
+    _SubprocessDnsResolver,
+    _default_audit_sink,
+    _is_redirect_status,
+    _parse_dns_reply_line,
+    _read_dns_reply_line,
+    _read_response_status_chunk,
+    default_dns_resolver,
+    parse_strict_authority,
+    parse_strict_http11_head,
+    parse_strict_http_get_target,
+    splice_bounded_bidirectional,
+)
+from oc_egress.shim import LoopbackUdsShim, _splice_pair, sendall_bounded
+from oc_egress.tls_inspect import (
+    connect_pinned_ip,
+    parse_client_hello_sni,
+    read_and_validate_client_hello,
+    verify_upstream_tls,
+)
 
 
-class EgressRelayRegistrationTests(unittest.TestCase):
-    def test_suite_registered(self) -> None:
-        self.assertEqual(__name__, "test_oc_egress_relay")
+def _build_sni_ext(names: list[tuple[int, bytes]]) -> bytes:
+    entries = b"".join(struct.pack("!BH", ntype, len(raw)) + raw for ntype, raw in names)
+    body = struct.pack("!H", len(entries)) + entries
+    return struct.pack("!HH", 0x0000, len(body)) + body
+
+
+def _build_client_hello_handshake(
+    sni: str | None = "registry.npmjs.org",
+    extra_exts: list[tuple[int, bytes]] | None = None,
+    raw_extensions: bytes | None = None,
+    include_extensions: bool = True,
+    padding_len: int = 0,
+) -> bytes:
+    body = bytearray()
+    body.extend(b"\x03\x03")  # client_version
+    body.extend(b"\x11" * 32)  # random
+    body.append(0)  # session_id len
+    body.extend(struct.pack("!HH", 2, 0x1301))  # cipher suites
+    body.extend(b"\x01\x00")  # compression methods
+    if include_extensions:
+        if raw_extensions is not None:
+            exts = raw_extensions
+        else:
+            ext_parts: list[bytes] = []
+            if sni is not None:
+                ext_parts.append(_build_sni_ext([(0x00, sni.encode("ascii"))]))
+            if padding_len > 0:
+                ext_parts.append(struct.pack("!HH", 0x0015, padding_len) + b"\x00" * padding_len)
+            for etype, edata in extra_exts or []:
+                ext_parts.append(struct.pack("!HH", etype, len(edata)) + edata)
+            exts = b"".join(ext_parts)
+        body.extend(struct.pack("!H", len(exts)) + exts)
+    return b"\x01" + len(body).to_bytes(3, "big") + bytes(body)
+
+
+def _wrap_tls_records(payload: bytes, chunk_size: int = 16384, version: bytes = b"\x03\x01") -> bytes:
+    records = bytearray()
+    for i in range(0, len(payload), chunk_size):
+        chunk = payload[i : i + chunk_size]
+        records.extend(b"\x16" + version + struct.pack("!H", len(chunk)) + chunk)
+    return bytes(records)
+
+
+def _generate_test_cert(tmp: Path, cn: str) -> tuple[Path, Path]:
+    cert = tmp / f"{cn}.crt"
+    key = tmp / f"{cn}.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            os.fspath(key),
+            "-out",
+            os.fspath(cert),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            f"/CN={cn}",
+            "-addext",
+            f"subjectAltName=DNS:{cn}",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+class _LoopbackTlsServer:
+    """Real TLSv1.2+ loopback server for Phase 1 cert verification, CONNECT echo, and HTTPS upgrade."""
+
+    def __init__(self, cert: Path, key: Path, response_bytes: bytes | None = None) -> None:
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._ctx.load_cert_chain(certfile=os.fspath(cert), keyfile=os.fspath(key))
+        self._response_bytes = response_bytes
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(16)
+        self._srv.settimeout(0.2)
+        self.port = int(self._srv.getsockname()[1])
+        self._stop = threading.Event()
+        self.received_requests: list[bytes] = []
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                raw, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(raw,), daemon=True).start()
+
+    def _handle(self, raw: socket.socket) -> None:
+        try:
+            with raw, self._ctx.wrap_socket(raw, server_side=True) as tls:
+                tls.settimeout(2.0)
+                data = tls.recv(8192)
+                if not data:
+                    return
+                self.received_requests.append(data)
+                if self._response_bytes is not None:
+                    tls.sendall(self._response_bytes)
+                else:
+                    tls.sendall(b"ECHO:" + data)
+        except OSError:
+            return
+
+    def close(self) -> None:
+        self._stop.set()
+        self._srv.close()
+        self._thread.join(timeout=2.0)
+
+
+def _stub_snapshot(now: float = 100.0) -> HostSnapshot:
+    r4 = RouteLookupResult(4, "UNICAST", 0, 0, 254, "192.0.2.1", 2, None)
+    r6 = RouteLookupResult(6, "UNICAST", 0, 0, 254, "fe80::1", 2, None)
+    return HostSnapshot(
+        captured_at=now,
+        host_ips=frozenset(),
+        host_and_onlink_prefixes=(),
+        ipv6_only_nat64=False,
+        network_specific_pref64s=(),
+        ref_v4_low=r4,
+        ref_v4_high=r4,
+        ref_v6_low=r6,
+        ref_v6_high=r6,
+    )
+
+
+class _AllowRouteChecker:
+    def check_route(self, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> RouteLookupResult | None:
+        return RouteLookupResult(
+            ip.version,
+            "UNICAST",
+            0,
+            0,
+            254,
+            "192.0.2.1" if ip.version == 4 else "fe80::1",
+            2,
+            None,
+        )
+
+
+class TlsInspectTests(unittest.TestCase):
+    def test_parse_client_hello_sni_valid_and_adversarial(self) -> None:
+        # Valid single-record and large PQ hybrid ClientHello
+        hs_pq = _build_client_hello_handshake("Registry.NPMJS.org", padding_len=2500)
+        self.assertEqual(parse_client_hello_sni(hs_pq), ("registry.npmjs.org", None))
+
+        # ECH 0xfe0d and 0xfe0e rejected!
+        for ech_type in (0xFE0D, 0xFE0E):
+            hs_ech = _build_client_hello_handshake("registry.npmjs.org", extra_exts=[(ech_type, b"\x00\x01")])
+            self.assertEqual(parse_client_hello_sni(hs_ech), (None, "ech_extension_rejected"))
+
+        # Duplicate TLS extension rejected
+        hs_dup = _build_client_hello_handshake("registry.npmjs.org", extra_exts=[(0x0010, b""), (0x0010, b"")])
+        self.assertEqual(parse_client_hello_sni(hs_dup), (None, "duplicate_tls_extension"))
+
+        # Missing extensions / missing SNI
+        self.assertEqual(
+            parse_client_hello_sni(_build_client_hello_handshake(include_extensions=False)),
+            (None, "sni_missing"),
+        )
+        self.assertEqual(parse_client_hello_sni(_build_client_hello_handshake(sni=None)), (None, "sni_missing"))
+
+        # Trailing unparsed bytes rejected
+        hs_good = _build_client_hello_handshake("registry.npmjs.org")
+        bad_trailing = b"\x01" + (len(hs_good) - 4 + 1).to_bytes(3, "big") + hs_good[4:] + b"\x00"
+        self.assertEqual(parse_client_hello_sni(bad_trailing), (None, "client_hello_trailing_bytes"))
+
+        # Bad SNI shapes: empty list, wrong name_type, non-ascii, IP literal, multiple entries
+        for raw_ext, expected_err in (
+            (struct.pack("!HHH", 0x0000, 2, 0), "sni_invalid_list_length"),
+            (_build_sni_ext([(0x01, b"registry.npmjs.org")]), "sni_unsupported_name_type"),
+            (_build_sni_ext([(0x00, b"\xff\xfe")]), "sni_non_ascii"),
+            (_build_sni_ext([(0x00, b"1.1.1.1")]), "sni_invalid_hostname"),
+            (_build_sni_ext([(0x00, b"a.example"), (0x00, b"b.example")]), "sni_multiple_entries"),
+        ):
+            hs_bad_sni = _build_client_hello_handshake(raw_extensions=raw_ext)
+            self.assertEqual(parse_client_hello_sni(hs_bad_sni), (None, expected_err))
+
+        # Truncated / wrong type / length mismatch / TLS 1.0 downgrade / bad cipher suites / bad compression
+        self.assertEqual(parse_client_hello_sni(b"\x01\x00"), (None, "client_hello_truncated"))
+        self.assertEqual(parse_client_hello_sni(b"\x02" + hs_good[1:]), (None, "not_client_hello"))
+        self.assertEqual(parse_client_hello_sni(hs_good + b"\x00"), (None, "handshake_length_mismatch"))
+        downgraded = hs_good[:4] + b"\x03\x01" + hs_good[6:]
+        self.assertEqual(parse_client_hello_sni(downgraded), (None, "unsupported_client_hello_version"))
+
+        bad_cs = b"\x03\x03" + b"\x00" * 32 + b"\x00" + struct.pack("!H", 3) + b"\x00\x01\x02" + b"\x01\x00"
+        self.assertEqual(parse_client_hello_sni(b"\x01" + len(bad_cs).to_bytes(3, "big") + bad_cs), (None, "invalid_cipher_suites"))
+        bad_comp = b"\x03\x03" + b"\x00" * 32 + b"\x00" + struct.pack("!HH", 2, 0x1301) + b"\x00"
+        self.assertEqual(parse_client_hello_sni(b"\x01" + len(bad_comp).to_bytes(3, "big") + bad_comp), (None, "invalid_compression_methods"))
+        # Truncated inside session_id / u16 / u8
+        trunc_sid = b"\x03\x03" + b"\x00" * 32 + b"\x05\x01"
+        self.assertEqual(parse_client_hello_sni(b"\x01" + len(trunc_sid).to_bytes(3, "big") + trunc_sid), (None, "client_hello_truncated"))
+        trunc_u16 = b"\x03\x03" + b"\x00" * 32 + b"\x00\x00"
+        self.assertEqual(parse_client_hello_sni(b"\x01" + len(trunc_u16).to_bytes(3, "big") + trunc_u16), (None, "client_hello_truncated"))
+        trunc_u8 = b"\x03\x03" + b"\x00" * 32
+        self.assertEqual(parse_client_hello_sni(b"\x01" + len(trunc_u8).to_bytes(3, "big") + trunc_u8), (None, "client_hello_truncated"))
+
+    def test_read_and_validate_fragmented_client_hello_and_rejections(self) -> None:
+        # Fragmented multi-record PQ hybrid ClientHello succeeds
+        hs_pq = _build_client_hello_handshake("registry.npmjs.org", padding_len=2400)
+        wire = _wrap_tls_records(hs_pq, chunk_size=500, version=b"\x03\x03")
+        s1, s2 = socket.socketpair()
+        try:
+            s2.sendall(wire)
+            raw, err = read_and_validate_client_hello(s1, "registry.npmjs.org", max_bytes=16384, timeout_s=2.0)
+            self.assertIsNone(err)
+            self.assertEqual(raw, wire)
+        finally:
+            s1.close()
+            s2.close()
+
+        # Fragmented across tiny 2-byte first record so expected_hs_total computes on 2nd record
+        hs_small = _build_client_hello_handshake("registry.npmjs.org")
+        wire_tiny = _wrap_tls_records(hs_small, chunk_size=2)
+        s1, s2 = socket.socketpair()
+        try:
+            s2.sendall(wire_tiny)
+            raw, err = read_and_validate_client_hello(s1, "registry.npmjs.org", max_bytes=16384, timeout_s=2.0)
+            self.assertIsNone(err)
+            self.assertEqual(raw, wire_tiny)
+        finally:
+            s1.close()
+            s2.close()
+
+        # Pipelined post-ClientHello bytes rejected
+        s1, s2 = socket.socketpair()
+        try:
+            s2.sendall(_wrap_tls_records(hs_small) + b"EXTRA")
+            raw, err = read_and_validate_client_hello(s1, "registry.npmjs.org", timeout_s=1.0)
+            self.assertIsNone(raw)
+            self.assertEqual(err, "pipelined_post_client_hello_bytes")
+        finally:
+            s1.close()
+            s2.close()
+
+        # Mismatched SNI & ECH rejected
+        for payload, exp_err in (
+            (_wrap_tls_records(_build_client_hello_handshake("evil.example")), "sni_mismatch"),
+            (_wrap_tls_records(_build_client_hello_handshake("registry.npmjs.org", extra_exts=[(0xFE0D, b"\x00")])), "ech_extension_rejected"),
+            (b"\x17\x03\x03\x00\x02hi", "non_handshake_record"),
+            (b"\x16\x03\x00\x00\x02hi", "unsupported_tls_record_version"),
+            (b"\x16\x03\x03\x00\x00", "client_hello_malformed"),
+            (b"\x16\x03\x03\x00\x04\x02\x00\x00\x00", "not_client_hello"),
+            (b"\x16\x03\x03\x00\x05\x01\x00\x00\x00\x99", "client_hello_trailing_bytes"),
+            (b"\x16\x03\x03\x00\x04\x01\x01\x00\x00", "client_hello_too_large"),
+            (b"\x16\x03\x03\x05\x00", "client_hello_too_large"),
+        ):
+            s1, s2 = socket.socketpair()
+            try:
+                s2.sendall(payload)
+                raw, err = read_and_validate_client_hello(s1, "registry.npmjs.org", max_bytes=1024, timeout_s=1.0)
+                self.assertIsNone(raw)
+                self.assertEqual(err, exp_err)
+            finally:
+                s1.close()
+                s2.close()
+
+        # max_bytes < 5, rec_len > max_bytes, EOF, and timeout
+        s1, s2 = socket.socketpair()
+        try:
+            self.assertEqual(read_and_validate_client_hello(s1, "a.example", max_bytes=4, timeout_s=0.1), (None, "client_hello_too_large"))
+            self.assertEqual(read_and_validate_client_hello(s1, "a.example", timeout_s=0.02), (None, "client_hello_timeout"))
+            self.assertEqual(read_and_validate_client_hello(s1, "a.example", timeout_s=0.0), (None, "client_hello_timeout"))
+            s2.close()
+            self.assertEqual(read_and_validate_client_hello(s1, "a.example", timeout_s=0.5), (None, "client_hello_truncated"))
+        finally:
+            s1.close()
+
+    def test_connect_pinned_ip_and_verify_upstream_tls(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
+            cert, key = _generate_test_cert(Path(tmp), "registry.npmjs.org")
+            srv = _LoopbackTlsServer(cert, key)
+            try:
+                # Valid host CA + matching hostname -> OK
+                self.assertEqual(
+                    verify_upstream_tls(
+                        ipaddress.IPv4Address("127.0.0.1"),
+                        srv.port,
+                        "registry.npmjs.org",
+                        timeout_s=2.0,
+                        cafile=os.fspath(cert),
+                    ),
+                    "OK",
+                )
+                # Mismatched hostname -> TLS_CERT_ERROR
+                self.assertEqual(
+                    verify_upstream_tls(
+                        ipaddress.IPv4Address("127.0.0.1"),
+                        srv.port,
+                        "other.example",
+                        timeout_s=2.0,
+                        cafile=os.fspath(cert),
+                    ),
+                    "TLS_CERT_ERROR",
+                )
+                # Untrusted self-signed cert (default host CA) -> TLS_CERT_ERROR
+                self.assertEqual(
+                    verify_upstream_tls(
+                        ipaddress.IPv4Address("127.0.0.1"),
+                        srv.port,
+                        "registry.npmjs.org",
+                        timeout_s=2.0,
+                    ),
+                    "TLS_CERT_ERROR",
+                )
+                # Non-TLS TCP server closing immediately -> UNREACHABLE
+                plain_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                plain_srv.bind(("127.0.0.1", 0))
+                plain_srv.listen(1)
+                plain_port = int(plain_srv.getsockname()[1])
+
+                def close_peer() -> None:
+                    c, _ = plain_srv.accept()
+                    c.close()
+
+                t_p = threading.Thread(target=close_peer, daemon=True)
+                t_p.start()
+                try:
+                    res = verify_upstream_tls(
+                        ipaddress.IPv4Address("127.0.0.1"),
+                        plain_port,
+                        "registry.npmjs.org",
+                        timeout_s=1.0,
+                        cafile=os.fspath(cert),
+                    )
+                    self.assertIn(res, ("TLS_CERT_ERROR", "UNREACHABLE"))
+                finally:
+                    t_p.join(timeout=1.0)
+                    plain_srv.close()
+
+                # Unreachable port -> UNREACHABLE
+                self.assertEqual(
+                    verify_upstream_tls(
+                        ipaddress.IPv4Address("127.0.0.1"),
+                        1,
+                        "registry.npmjs.org",
+                        timeout_s=0.2,
+                    ),
+                    "UNREACHABLE",
+                )
+                # IPv6 IPV6_V6ONLY path exercised cleanly (unreachable port -> None)
+                self.assertIsNone(connect_pinned_ip(ipaddress.IPv6Address("::1"), 1, timeout_s=0.2))
+                # OSError during wrap/handshake returns UNREACHABLE
+                with patch("oc_egress.tls_inspect.ssl.SSLContext.wrap_socket", side_effect=OSError("reset")):
+                    self.assertEqual(
+                        verify_upstream_tls(
+                            ipaddress.IPv4Address("127.0.0.1"),
+                            srv.port,
+                            "registry.npmjs.org",
+                            timeout_s=1.0,
+                            cafile=os.fspath(cert),
+                        ),
+                        "UNREACHABLE",
+                    )
+            finally:
+                srv.close()
+
+
+class HttpParserAndHelpersTests(unittest.TestCase):
+    def test_strict_http11_head_parser_corpus(self) -> None:
+        limits = RelayLimits(max_request_line=64, max_header_bytes=256, max_header_count=4, head_timeout_s=0.2, refusal_floor_s=0.0)
+
+        def parse_bytes(raw: bytes) -> object:
+            s1, s2 = socket.socketpair()
+            try:
+                if raw:
+                    s2.sendall(raw)
+                s2.close()
+                return parse_strict_http11_head(s1, limits)
+            finally:
+                s1.close()
+
+        ok = parse_bytes(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+        self.assertIsNone(ok.error)  # type: ignore[attr-defined]
+
+        bad_cases = (
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\nEXTRA", "http_pipelined_bytes_rejected"),
+            (b"CONNECT " + b"a" * 70 + b":443 HTTP/1.1\r\nHost: a\r\n\r\n", "http_request_line_invalid"),
+            (b"CONNECT a:443 HTTP/1.1\x01\r\nHost: a:443\r\n\r\n", "http_malformed_request"),
+            (b"ONLYTWO HTTP/1.1\r\nHost: a\r\n\r\n", "http_malformed_request"),
+            (b"CONNECT \xff HTTP/1.1\r\nHost: a\r\n\r\n", "http_malformed_request"),
+            (b"CONNECT a:443 HTTP/1.0\r\nHost: a:443\r\n\r\n", "http_version_rejected"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\nX-A: " + b"x" * 260 + b"\r\n\r\n", "http_headers_too_large"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\n\r\n", "http_too_many_headers"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n folded: 1\r\n\r\n", "http_obs_fold_rejected"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\nX: 1\r\n\r\n", "http_malformed_request"),
+            (b"CONNECT a:443 HTTP/1.1\r\nNoColon\r\n\r\n", "http_malformed_request"),
+            (b"CONNECT a:443 HTTP/1.1\r\n\xff: val\r\n\r\n", "http_malformed_request"),
+            (b"CONNECT a:443 HTTP/1.1\r\nBad Name: val\r\n\r\n", "http_malformed_request"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n", "http_upgrade_rejected"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", "http_duplicate_host"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", "http_duplicate_content_length"),
+            (b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", "http_cl_te_rejected"),
+            (b"CONNECT a:443 HTTP/1.1\r\nX-Only: 1\r\n\r\n", "http_missing_host"),
+            (b"CONNECT a:443 HTTP/1.1\r\n", "http_eof_in_head"),
+            (b"A" * 400, "http_head_too_large"),
+        )
+        for raw, exp_err in bad_cases:
+            res = parse_bytes(raw)
+            self.assertEqual(res.error, exp_err, f"case {raw!r}")  # type: ignore[attr-defined]
+
+        # Head timeout path (wait > 0 and left <= 0)
+        s1, s2 = socket.socketpair()
+        try:
+            res_to = parse_strict_http11_head(s1, RelayLimits(head_timeout_s=0.02, refusal_floor_s=0.0))
+            self.assertEqual(res_to.error, "http_head_timeout")
+            with patch("oc_egress.relay.time.monotonic", side_effect=[10.0, 20.0]):
+                res_to2 = parse_strict_http11_head(s1, RelayLimits(head_timeout_s=1.0, refusal_floor_s=0.0))
+                self.assertEqual(res_to2.error, "http_head_timeout")
+        finally:
+            s1.close()
+            s2.close()
+
+    def test_authority_and_http_get_target_parsers(self) -> None:
+        self.assertEqual(parse_strict_authority("Registry.NPMJS.org:443", "registry.npmjs.org"), ("registry.npmjs.org", 443))
+        self.assertEqual(parse_strict_authority("registry.npmjs.org:8443", "registry.npmjs.org:8443"), ("registry.npmjs.org", 8443))
+        for target, host_hdr in (
+            ("registry.npmjs.org/path:443", "registry.npmjs.org:443"),
+            ("registry.npmjs.org", "registry.npmjs.org"),
+            ("1.1.1.1:443", "1.1.1.1:443"),
+            ("registry.npmjs.org:0443", "registry.npmjs.org:443"),
+            ("registry.npmjs.org:99999", "registry.npmjs.org:99999"),
+            ("registry.npmjs.org:abc", "registry.npmjs.org:abc"),
+            ("registry.npmjs.org:443", "other.example:443"),
+            ("registry.npmjs.org:8443", "registry.npmjs.org"),
+        ):
+            self.assertEqual(parse_strict_authority(target, host_hdr), (None, None))
+
+        self.assertEqual(
+            parse_strict_http_get_target("http://registry.npmjs.org/pkg?x=1", "registry.npmjs.org"),
+            ("registry.npmjs.org", "/pkg?x=1"),
+        )
+        self.assertEqual(
+            parse_strict_http_get_target("http://registry.npmjs.org:80", "registry.npmjs.org:80"),
+            ("registry.npmjs.org", "/"),
+        )
+        for target, host_hdr in (
+            ("https://registry.npmjs.org/pkg", "registry.npmjs.org"),
+            ("http://registry.npmjs.org/pkg#frag", "registry.npmjs.org"),
+            ("http://user:pass@registry.npmjs.org/pkg", "registry.npmjs.org"),
+            ("http://[::1]/pkg", "[::1]"),
+            ("http://1.1.1.1/pkg", "1.1.1.1"),
+            ("http://registry.npmjs.org:/pkg", "registry.npmjs.org"),
+            ("http://registry.npmjs.org:080/pkg", "registry.npmjs.org:80"),
+            ("http://registry.npmjs.org:bad/pkg", "registry.npmjs.org"),
+            ("http://registry.npmjs.org:8080/pkg", "registry.npmjs.org:8080"),
+            ("http://registry.npmjs.org/pkg", "other.example"),
+        ):
+            self.assertEqual(parse_strict_http_get_target(target, host_hdr), (None, None))
+
+        # Path not starting with /
+        fake_split = MagicMock(scheme="http", username=None, password=None, netloc="registry.npmjs.org", hostname="registry.npmjs.org", port=None, path="rel", query="")
+        with patch("oc_egress.relay.urlsplit", return_value=fake_split):
+            self.assertEqual(parse_strict_http_get_target("http://registry.npmjs.org/x", "registry.npmjs.org"), (None, None))
+
+        # Misc helpers: _is_redirect_status (1xx + 3xx + missing CRLF + non-HTTP/1.x), _read_response_status_chunk deadline
+        self.assertTrue(_is_redirect_status(b"HTTP/1.1 302 Found\r\n"))
+        self.assertTrue(_is_redirect_status(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 302 Found\r\n"))
+        self.assertTrue(_is_redirect_status(b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\nHTTP/1.1 302 Found\r\n"))
+        self.assertTrue(_is_redirect_status(b"HTTP/1.1 200 OK"))
+        self.assertTrue(_is_redirect_status(b"HTTP/2 200 OK\r\n"))
+        self.assertTrue(_is_redirect_status(b"HTTP/1.1 20 OK\r\n"))
+        self.assertTrue(_is_redirect_status(b"MALFORMED\r\n"))
+        self.assertFalse(_is_redirect_status(b"HTTP/1.1 200 OK\r\n"))
+
+        fake_slow_tls = MagicMock()
+        fake_slow_tls.recv.side_effect = [b"HTTP/1.1 ", TimeoutError()]
+        self.assertIsNone(_read_response_status_chunk(fake_slow_tls, timeout_s=0.1))
+        fake_expired_tls = MagicMock()
+        self.assertIsNone(_read_response_status_chunk(fake_expired_tls, timeout_s=0.0))
+
+        with patch("oc_egress.relay.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]):
+            self.assertEqual(default_dns_resolver("registry.npmjs.org", 443), [ipaddress.IPv4Address("1.1.1.1")])
+        with patch("oc_egress.relay.sys.stderr") as fake_err:
+            _default_audit_sink({"verdict": "deny"})
+            fake_err.write.assert_called_once()
+
+        # ActiveStreamRegistry revoke_all & revoke_disallowed shutdown WITHOUT closing FD (owning thread closes!)
+        reg = ActiveStreamRegistry()
+        sa, sb = socket.socketpair()
+        sc, sd = socket.socketpair()
+        reg.register(sa, pinned_ip=ipaddress.IPv4Address("1.1.1.1"), hostname="a.example", port=443)
+        reg.register(sc, pinned_ip=ipaddress.IPv4Address("9.9.9.9"), hostname="b.example", port=8443)
+        self.assertEqual(reg.revoke_disallowed(lambda ip, host, port: (str(ip), host, port) == ("1.1.1.1", "a.example", 443)), 1)
+        self.assertNotEqual(sc.fileno(), -1)  # Shut down only; owner still closes FD
+        self.assertEqual(reg.revoke_all(), 2)
+        self.assertNotEqual(sa.fileno(), -1)
+        reg.unregister_and_close(sa)
+        reg.unregister_and_close(sc)
+        self.assertEqual(sa.fileno(), -1)
+        self.assertEqual(sc.fileno(), -1)
+        sb.close()
+        sd.close()
+
+        # sendall_bounded edge cases (deadline expired, not writable, send==0)
+        stop_ev = threading.Event()
+        fake_dst = MagicMock()
+        self.assertFalse(sendall_bounded(fake_dst, b"abc", idle_timeout_s=0.0, stop_event=stop_ev))
+        with (
+            patch("oc_egress.shim.select.select", side_effect=[([], [], []), ([], [fake_dst], [])]),
+            patch.object(fake_dst, "send", return_value=0),
+        ):
+            self.assertFalse(sendall_bounded(fake_dst, b"abc", idle_timeout_s=1.0, stop_event=stop_ev))
+
+        # Splice byte cap & idle timeout & stop_event
+        s1, s2 = socket.socketpair()
+        s3, s4 = socket.socketpair()
+        try:
+            s2.sendall(b"0123456789")
+            stop = threading.Event()
+            copied = splice_bounded_bidirectional(s1, s3, idle_timeout_s=1.0, max_bytes=5, stop_event=stop)
+            self.assertEqual(copied, 5)
+            self.assertEqual(s4.recv(16), b"01234")
+            self.assertEqual(s1.recv(16), b"56789")
+            # Idle timeout exit
+            self.assertEqual(splice_bounded_bidirectional(s1, s3, idle_timeout_s=0.05, max_bytes=100, stop_event=stop), 0)
+            # Zero max_bytes exit when ready
+            s2.sendall(b"x")
+            self.assertEqual(splice_bounded_bidirectional(s1, s3, idle_timeout_s=1.0, max_bytes=0, stop_event=stop), 0)
+            # Stop event immediate exit
+            stop.set()
+            self.assertEqual(splice_bounded_bidirectional(s1, s3, idle_timeout_s=1.0, max_bytes=100, stop_event=stop), 0)
+            stop.clear()
+            # Established tunnel exits immediately when relay-local snapshot expiry flips is_active() to False!
+            self.assertEqual(
+                splice_bounded_bidirectional(
+                    s1, s3, idle_timeout_s=5.0, max_bytes=100, stop_event=stop, is_active=lambda: False
+                ),
+                0,
+            )
+        finally:
+            for s in (s1, s2, s3, s4):
+                s.close()
+
+
+class RelayAndShimEndToEndTests(unittest.TestCase):
+    def test_connect_full_flow_shim_sni_ech_and_revocation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
+            root = Path(tmp)
+            cert, key = _generate_test_cert(root, "registry.npmjs.org")
+            upstream = _LoopbackTlsServer(cert, key)
+            audits: list[dict[str, object]] = []
+            sleeps: list[float] = []
+            revoked = threading.Event()
+            snap = _stub_snapshot(100.0)
+            policy = EgressPolicy(
+                mode="registries-only",
+                allowlist=StepAllowlist("resolve", frozenset({"registry.npmjs.org"}), frozenset({upstream.port})),
+            )
+            limits = RelayLimits(
+                max_concurrent_conns=2,
+                refusal_floor_s=0.025,
+                idle_timeout_s=2.0,
+                head_timeout_s=1.0,
+                upstream_timeout_s=2.0,
+            )
+            relay_sock = root / "relay.sock"
+            relay_sock.write_text("stale", encoding="ascii")
+            relay = RelayServer(
+                listen_sock_path=relay_sock,
+                instance_id="inst-1",
+                policy=policy,
+                get_snapshot=lambda: snap,
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=limits,
+                resolver=lambda _h, _p: [ipaddress.IPv4Address("1.1.1.1")],
+                cafile=os.fspath(cert),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+                sleeper=sleeps.append,
+            )
+
+            # Patch connect_pinned_ip in relay & tls_inspect so synthetic global 1.1.1.1 connects to loopback TLS server
+            real_connect = connect_pinned_ip
+
+            def redirect_connect(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, port: int, timeout_s: float = 5.0) -> socket.socket | None:
+                if str(ip) == "1.1.1.1":
+                    return real_connect(ipaddress.IPv4Address("127.0.0.1"), upstream.port, timeout_s=timeout_s)
+                return None
+
+            shim = LoopbackUdsShim(relay_sock, max_conns=4, idle_timeout_s=2.0)
+            try:
+                relay.start()
+                shim_port = shim.start()
+                with (
+                    patch("oc_egress.relay.connect_pinned_ip", side_effect=redirect_connect),
+                    patch("oc_egress.tls_inspect.connect_pinned_ip", side_effect=redirect_connect),
+                ):
+                    # 1. Valid CONNECT via LoopbackUdsShim + real TLS handshake + payload echo
+                    ctx = ssl.create_default_context(cafile=os.fspath(cert))
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                    with socket.create_connection(("127.0.0.1", shim_port), timeout=2.0) as cli:
+                        cli.sendall(
+                            f"CONNECT registry.npmjs.org:{upstream.port} HTTP/1.1\r\n"
+                            f"Host: registry.npmjs.org:{upstream.port}\r\n\r\n".encode("ascii")
+                        )
+                        self.assertEqual(cli.recv(1024), CONNECT_ESTABLISHED_RESPONSE)
+                        with ctx.wrap_socket(cli, server_hostname="registry.npmjs.org") as tls_cli:
+                            tls_cli.sendall(b"hello-registry")
+                            self.assertEqual(tls_cli.recv(1024), b"ECHO:hello-registry")
+
+                    # 2. Disallowed host returns uniform 403 + post-slot 25ms timing floor
+                    sleeps.clear()
+                    with socket.create_connection(("127.0.0.1", shim_port), timeout=2.0) as cli:
+                        cli.sendall(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+                        self.assertEqual(cli.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                    self.assertEqual(sleeps, [0.025])
+
+                    # 3. Phase 2 ECH 0xfe0d rejected with ZERO bytes sent upstream!
+                    upstream.received_requests.clear()
+                    with socket.create_connection(("127.0.0.1", shim_port), timeout=2.0) as cli:
+                        cli.sendall(
+                            f"CONNECT registry.npmjs.org:{upstream.port} HTTP/1.1\r\n"
+                            f"Host: registry.npmjs.org:{upstream.port}\r\n\r\n".encode("ascii")
+                        )
+                        self.assertEqual(cli.recv(1024), CONNECT_ESTABLISHED_RESPONSE)
+                        ech_hello = _wrap_tls_records(
+                            _build_client_hello_handshake("registry.npmjs.org", extra_exts=[(0xFE0D, b"\x00")])
+                        )
+                        cli.sendall(ech_hello)
+                        self.assertEqual(cli.recv(1024), b"")
+                    self.assertEqual(upstream.received_requests, [])
+
+                    # 4. Verify payload-free audit log keys
+                    for entry in audits:
+                        self.assertEqual(set(entry.keys()), {"instance", "policy", "host", "port", "verdict", "reason"})
+
+                    # 5. Live network-change snapshot update preserves IntranetPermit tunnels and revokes disallowed ones
+                    permit_policy = EgressPolicy(
+                        mode="registries-only",
+                        allowlist=StepAllowlist("resolve", frozenset({"git.corp.internal", "registry.npmjs.org"}), frozenset({443, 8443})),
+                        intranet_permits=(
+                            IntranetPermit(
+                                hostname="git.corp.internal",
+                                cidrs=(ipaddress.ip_network("10.20.0.0/16"),),
+                                ports=frozenset({8443}),
+                                expires_at=200.0,
+                            ),
+                        ),
+                    )
+                    relay._policy = permit_policy
+                    s_x, s_y = socket.socketpair()
+                    s_p1, s_p2 = socket.socketpair()
+                    relay.streams.register(s_x, pinned_ip=ipaddress.IPv4Address("1.1.1.1"), hostname="registry.npmjs.org", port=443)
+                    relay.streams.register(s_p1, pinned_ip=ipaddress.IPv4Address("10.20.1.5"), hostname="git.corp.internal", port=8443)
+                    bad_snap = HostSnapshot(
+                        captured_at=101.0,
+                        host_ips=frozenset({ipaddress.IPv4Address("1.1.1.1")}),
+                        host_and_onlink_prefixes=(),
+                        ipv6_only_nat64=False,
+                        network_specific_pref64s=(),
+                        ref_v4_low=snap.ref_v4_low,
+                        ref_v4_high=snap.ref_v4_high,
+                        ref_v6_low=snap.ref_v6_low,
+                        ref_v6_high=snap.ref_v6_high,
+                    )
+                    # Only 1.1.1.1 is revoked; permitted intranet tunnel (10.20.1.5, git.corp.internal, 8443) stays open!
+                    self.assertEqual(relay.on_snapshot_updated(bad_snap), 1)
+                    relay.streams.unregister_and_close(s_x)
+                    relay.streams.unregister_and_close(s_p1)
+                    s_y.close()
+                    s_p2.close()
+            finally:
+                shim.stop()
+                relay.stop()
+                upstream.close()
+
+    def test_https_only_upgrade_strips_sensitive_headers_and_blocks_redirects(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
+            root = Path(tmp)
+            cert, key = _generate_test_cert(root, "registry.npmjs.org")
+            ok_srv = _LoopbackTlsServer(cert, key, response_bytes=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            redir_srv = _LoopbackTlsServer(cert, key, response_bytes=b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\n\r\n")
+            audits: list[dict[str, object]] = []
+            revoked = threading.Event()
+            snap = _stub_snapshot(100.0)
+            policy = EgressPolicy(
+                mode="registries-only",
+                allowlist=StepAllowlist("resolve", frozenset({"registry.npmjs.org"}), frozenset({443})),
+                allow_http_get_upgrade=True,
+            )
+            limits = RelayLimits(refusal_floor_s=0.0, head_timeout_s=1.0, upstream_timeout_s=2.0, idle_timeout_s=1.0)
+            relay = RelayServer(
+                listen_sock_path=root / "r.sock",
+                instance_id="inst-2",
+                policy=policy,
+                get_snapshot=lambda: snap,
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=limits,
+                resolver=lambda _h, _p: [ipaddress.IPv4Address("1.1.1.1")],
+                cafile=os.fspath(cert),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            real_connect = connect_pinned_ip
+            target_port = [ok_srv.port]
+
+            def redirect_connect(_ip: object, _port: int, timeout_s: float = 5.0) -> socket.socket | None:
+                return real_connect(ipaddress.IPv4Address("127.0.0.1"), target_port[0], timeout_s=timeout_s)
+
+            try:
+                with patch("oc_egress.relay.connect_pinned_ip", side_effect=redirect_connect):
+                    # 1. Valid GET upgrades to HTTPS, strips Authorization/Cookie/Proxy-Authorization/Expect, keeps Accept
+                    s1, s2 = socket.socketpair()
+                    s2.sendall(
+                        b"GET http://registry.npmjs.org/pkg HTTP/1.1\r\n"
+                        b"Host: registry.npmjs.org\r\n"
+                        b"Authorization: Bearer SECRET\r\n"
+                        b"Cookie: sid=SECRET\r\n"
+                        b"Proxy-Authorization: Basic SECRET\r\n"
+                        b"Expect: 100-continue\r\n"
+                        b"Accept: application/json\r\n\r\n"
+                    )
+                    relay.handle_client_conn(s1)
+                    resp = s2.recv(4096)
+                    s2.close()
+                    self.assertIn(b"200 OK", resp)
+                    self.assertIn(b"Accept: application/json", ok_srv.received_requests[0])
+                    self.assertNotIn(b"SECRET", ok_srv.received_requests[0])
+                    self.assertNotIn(b"Expect:", ok_srv.received_requests[0])
+
+                    # 2. 302 redirect from upstream -> uniform 403!
+                    target_port[0] = redir_srv.port
+                    s1, s2 = socket.socketpair()
+                    s2.sendall(b"HEAD http://registry.npmjs.org/redir HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n")
+                    relay.handle_client_conn(s1)
+                    self.assertEqual(s2.recv(4096), UNIFORM_REFUSAL_RESPONSE)
+                    s2.close()
+
+                    # 3. Upgrade rejects body headers, disallowed host, DNS error, TLS cert error, unreachable
+                    s1, s2 = socket.socketpair()
+                    s2.sendall(b"GET http://registry.npmjs.org/x HTTP/1.1\r\nHost: registry.npmjs.org\r\nContent-Length: 5\r\n\r\n")
+                    relay.handle_client_conn(s1)
+                    self.assertEqual(s2.recv(4096), UNIFORM_REFUSAL_RESPONSE)
+                    s2.close()
+
+                    s1, s2 = socket.socketpair()
+                    s2.sendall(b"GET http://evil.example/x HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+                    relay.handle_client_conn(s1)
+                    self.assertEqual(s2.recv(4096), UNIFORM_REFUSAL_RESPONSE)
+                    s2.close()
+
+                    # Cert failure on upgrade
+                    relay._cafile = None
+                    s1, s2 = socket.socketpair()
+                    s2.sendall(b"GET http://registry.npmjs.org/x HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n")
+                    relay.handle_client_conn(s1)
+                    self.assertEqual(s2.recv(4096), UNIFORM_REFUSAL_RESPONSE)
+                    s2.close()
+            finally:
+                relay.stop()
+                ok_srv.close()
+                redir_srv.close()
+
+    def test_relay_and_shim_edge_and_refusal_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
+            root = Path(tmp)
+            audits: list[dict[str, object]] = []
+            sleeps: list[float] = []
+            revoked = threading.Event()
+            snap: list[HostSnapshot | None] = [_stub_snapshot(100.0)]
+            policy = EgressPolicy(
+                mode="registries-only",
+                allowlist=StepAllowlist("resolve", frozenset({"registry.npmjs.org"}), frozenset({443})),
+                allow_http_get_upgrade=True,
+            )
+            limits = RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.05, head_timeout_s=0.5, upstream_timeout_s=0.5)
+            relay = RelayServer(
+                listen_sock_path=root / "e.sock",
+                instance_id="inst-edge",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=limits,
+                resolver=lambda _h, _p: [ipaddress.IPv4Address("1.1.1.1")],
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+                sleeper=sleeps.append,
+            )
+
+            # 1. conn_limit closes IMMEDIATELY without sleeping!
+            relay._slots.acquire()
+            s1, s2 = socket.socketpair()
+            relay.handle_client_conn(s1)
+            self.assertEqual(s2.recv(64), b"")
+            self.assertEqual(sleeps, [])
+            self.assertEqual(audits[-1]["reason"], "conn_limit")
+            s2.close()
+            relay._slots.release()
+
+            # 2. Inactive relay (revoked / stale snapshot) -> uniform 403
+            revoked.set()
+            s1, s2 = socket.socketpair()
+            relay.handle_client_conn(s1)
+            self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+            s2.close()
+            revoked.clear()
+
+            # 3. Malformed HTTP head & denied method (POST) & CONNECT with body header
+            for payload in (
+                b"BAD\r\n\r\n",
+                b"POST / HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n",
+                b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\nContent-Length: 0\r\n\r\n",
+            ):
+                s1, s2 = socket.socketpair()
+                s2.sendall(payload)
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                s2.close()
+
+            # 4. DNS lookup failure (both CONNECT and GET upgrade)
+            relay._resolver = MagicMock(side_effect=OSError("nxdomain"))
+            for payload in (
+                b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n",
+                b"GET http://registry.npmjs.org/x HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n",
+            ):
+                s1, s2 = socket.socketpair()
+                s2.sendall(payload)
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                s2.close()
+
+            # 5. CONNECT Phase 1 TLS_CERT_ERROR fails immediately without retry; UNREACHABLE exhausts attempts;
+            #    mid-flight inactive check & connect_pinned_ip failure & tunnel OSError
+            relay._resolver = lambda _h, _p: [ipaddress.IPv4Address("1.1.1.1"), ipaddress.IPv4Address("8.8.8.8")]
+            with patch("oc_egress.relay.verify_upstream_tls", return_value="TLS_CERT_ERROR") as m_tls:
+                s1, s2 = socket.socketpair()
+                s2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                self.assertEqual(m_tls.call_count, 1)  # Zero retry on TLS cert error!
+                s2.close()
+
+            with patch("oc_egress.relay.verify_upstream_tls", return_value="UNREACHABLE") as m_tls:
+                s1, s2 = socket.socketpair()
+                s2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                self.assertEqual(m_tls.call_count, 2)
+                s2.close()
+
+            with (
+                patch("oc_egress.relay.verify_upstream_tls", return_value="OK"),
+                patch.object(relay, "is_active", side_effect=[True, True, False]),
+            ):
+                s1, s2 = socket.socketpair()
+                s2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                s2.close()
+
+            with (
+                patch("oc_egress.relay.verify_upstream_tls", return_value="OK"),
+                patch("oc_egress.relay.connect_pinned_ip", return_value=None),
+            ):
+                s1, s2 = socket.socketpair()
+                s2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                s2.close()
+
+            # Tunnel post-connect revocation, bounded send failures, and OSError covered cleanly
+            s_c1, s_c2 = socket.socketpair()
+            s_u1, s_u2 = socket.socketpair()
+            revoked.set()
+            relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
+            self.assertEqual(audits[-1]["reason"], "target_revoked_post_connect")
+            revoked.clear()
+            s_c1.close()
+            s_c2.close()
+            s_u2.close()
+
+            s_c1, s_c2 = socket.socketpair()
+            s_u1, s_u2 = socket.socketpair()
+            with patch("oc_egress.relay.sendall_bounded", return_value=False):
+                relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
+            s_c1.close()
+            s_c2.close()
+            s_u2.close()
+
+            s_c1, s_c2 = socket.socketpair()
+            s_u1, s_u2 = socket.socketpair()
+            with (
+                patch("oc_egress.relay.sendall_bounded", side_effect=[True, False]),
+                patch("oc_egress.relay.read_and_validate_client_hello", return_value=(b"hello", None)),
+            ):
+                relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
+            s_c1.close()
+            s_c2.close()
+            s_u2.close()
+
+            s_c1, s_c2 = socket.socketpair()
+            s_u1, s_u2 = socket.socketpair()
+            with patch("oc_egress.relay.sendall_bounded", side_effect=OSError("broken")):
+                relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
+            s_c1.close()
+            s_c2.close()
+            s_u2.close()
+
+            # Upgrade unreachable, OSError during wrap, empty response, max_bytes exceeded, streaming timeout/idle
+            with patch("oc_egress.relay.connect_pinned_ip", return_value=None):
+                s1, s2 = socket.socketpair()
+                s2.sendall(b"GET http://registry.npmjs.org/x HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n")
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                s2.close()
+
+            fake_raw = MagicMock()
+            with (
+                patch("oc_egress.relay.connect_pinned_ip", return_value=fake_raw),
+                patch("oc_egress.relay.ssl.SSLContext.wrap_socket", side_effect=OSError("reset")),
+            ):
+                s1, s2 = socket.socketpair()
+                s2.sendall(b"GET http://registry.npmjs.org/x HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n")
+                relay.handle_client_conn(s1)
+                self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                s2.close()
+
+            # _forward_upgrade_response post-connect revocation, bounded send failure, empty response, oversized first chunk, OSError
+            fake_tls_rev = MagicMock()
+            s1, s2 = socket.socketpair()
+            req_parsed = MagicMock(method="GET", headers=())
+            revoked.set()
+            relay._forward_upgrade_response(s1, fake_tls_rev, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+            revoked.clear()
+            s1.close()
+            s2.close()
+
+            fake_tls_stalled = MagicMock()
+            fake_tls_stalled.recv.return_value = b"HTTP/1.1 200 OK\r\n\r\n"
+            s1, s2 = socket.socketpair()
+            with patch("oc_egress.relay.sendall_bounded", return_value=False):
+                relay._forward_upgrade_response(s1, fake_tls_stalled, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+            s1.close()
+            s2.close()
+
+            fake_tls = MagicMock()
+            fake_tls.recv.return_value = b""
+            s1, s2 = socket.socketpair()
+            relay._forward_upgrade_response(s1, fake_tls, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+            self.assertEqual(s2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+            s1.close()
+            s2.close()
+
+            fake_tls2 = MagicMock()
+            fake_tls2.sendall.side_effect = OSError("broken")
+            s1, s2 = socket.socketpair()
+            relay._forward_upgrade_response(s1, fake_tls2, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+            s1.close()
+            s2.close()
+
+            # Oversized first chunk exits without sending
+            relay_tiny = RelayServer(
+                listen_sock_path=root / "tiny.sock",
+                instance_id="inst-tiny",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_bytes_per_conn=5, refusal_floor_s=0.0, idle_timeout_s=0.05),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            fake_tls3 = MagicMock()
+            fake_tls3.recv.return_value = b"HTTP/1.1 200 OK\r\n\r\n"
+            s1, s2 = socket.socketpair()
+            try:
+                relay_tiny._forward_upgrade_response(s1, fake_tls3, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+            finally:
+                relay_tiny.stop()
+                s1.close()
+                s2.close()
+
+            # Multi-chunk stream with TimeoutError then idle exit + active-snapshot expiry teardown in _stream_remaining_tls
+            revoked.clear()
+            relay_idle = RelayServer(
+                listen_sock_path=root / "idle.sock",
+                instance_id="inst-idle",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_bytes_per_conn=100, refusal_floor_s=0.0, idle_timeout_s=0.05),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            fake_tls4 = MagicMock()
+            fake_tls4.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\n", b"part1", TimeoutError(), TimeoutError(), TimeoutError()]
+            s1, s2 = socket.socketpair()
+            ticks = [0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 0.02, 0.02, 1.0, 1.0]
+            try:
+                with patch("oc_egress.relay.time.monotonic", side_effect=lambda: ticks.pop(0) if ticks else 1.0):
+                    relay_idle._forward_upgrade_response(s1, fake_tls4, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+                self.assertIn(b"part1", s2.recv(1024))
+                # _stream_remaining_tls exits immediately when is_active() becomes False (snapshot expired while open)
+                fake_tls_exp = MagicMock()
+                fake_tls_exp.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\n", b"should-not-stream"]
+                s_e1, s_e2 = socket.socketpair()
+                try:
+                    with patch.object(relay_idle, "is_active", return_value=False):
+                        relay_idle._forward_upgrade_response(s_e1, fake_tls_exp, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+                    self.assertEqual(s_e2.recv(1024), b"HTTP/1.1 200 OK\r\n\r\n")
+                finally:
+                    s_e1.close()
+                    s_e2.close()
+            finally:
+                relay_idle.stop()
+                s1.close()
+                s2.close()
+
+            # Bounded isolated DNS resolution: stalled lookup retires without starving healthy lookups,
+            # hard retirement cap fails closed (dns_resolver_saturated), worker.start() failure releases slot,
+            # revocation aborts wait, and closed resolver fails closed!
+            revoked.clear()
+            dns_release = threading.Event()
+
+            def mixed_resolver(host: str, _p: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+                if host == "registry.npmjs.org":
+                    dns_release.wait(timeout=2.0)
+                return [ipaddress.IPv4Address("1.1.1.1")]
+
+            relay_dns = RelayServer(
+                listen_sock_path=root / "dns.sock",
+                instance_id="inst-dns",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.0, upstream_timeout_s=0.12),
+                resolver=mixed_resolver,
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            try:
+                # 1. Stalled lookup times out and releases client connection slot
+                s_d1, s_d2 = socket.socketpair()
+                s_d2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                relay_dns.handle_client_conn(s_d1)
+                self.assertEqual(s_d2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                self.assertEqual(audits[-1]["reason"], "dns_lookup_timeout")
+                s_d2.close()
+                self.assertTrue(relay_dns._slots.acquire(blocking=False))
+                relay_dns._slots.release()
+
+                # 2. Healthy lookup STILL SUCCEEDS immediately even while stalled worker #1 is still blocked!
+                self.assertEqual(
+                    relay_dns._resolve_with_deadline("healthy.example", 443),
+                    ([ipaddress.IPv4Address("1.1.1.1")], None),
+                )
+
+                # 3. Exhaust remaining retired worker slots (4 total for max_concurrent_conns=1) -> dns_resolver_saturated!
+                for _ in range(3):
+                    self.assertEqual(
+                        relay_dns._resolve_with_deadline("registry.npmjs.org", 443),
+                        ([], "dns_lookup_timeout"),
+                    )
+                self.assertEqual(
+                    relay_dns._resolve_with_deadline("healthy.example", 443),
+                    ([], "dns_resolver_saturated"),
+                )
+
+                # Release stalled workers and wait for worker slots to be reclaimed
+                dns_release.set()
+                reclaim_deadline = time.monotonic() + 2.0
+                while time.monotonic() < reclaim_deadline:
+                    ips_ok, err_ok = relay_dns._resolve_with_deadline("healthy.example", 443)
+                    if err_ok is None:
+                        self.assertEqual(ips_ok, [ipaddress.IPv4Address("1.1.1.1")])
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("DNS worker slots were not reclaimed after stalled lookups finished")
+
+                # 4. Thread.start failure inside _BoundedDnsResolver routes through uniform 403 + denial audit & releases slots!
+                s_st1, s_st2 = socket.socketpair()
+                s_st2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                with patch("oc_egress.relay.threading.Thread.start", side_effect=RuntimeError("no threads")):
+                    relay_dns.handle_client_conn(s_st1)
+                self.assertEqual(s_st2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                self.assertEqual(audits[-1]["reason"], "dns_lookup_failed")
+                s_st2.close()
+                self.assertTrue(relay_dns._slots.acquire(blocking=False))
+                relay_dns._slots.release()
+
+                # 5. Revocation aborts in-flight DNS wait immediately
+                revoked.set()
+                ips_rev, err_rev = relay_dns._resolve_with_deadline("healthy.example", 443)
+                self.assertEqual((ips_rev, err_rev), ([], "relay_inactive"))
+                revoked.clear()
+
+                # 6. Lookup that stays blocked PAST relay.stop() does not hang shutdown!
+                stuck_forever = threading.Event()
+                relay_dns._resolver = lambda _h, _p: (stuck_forever.wait(timeout=5.0), [ipaddress.IPv4Address("1.1.1.1")])[1]
+                self.assertEqual(
+                    relay_dns._resolve_with_deadline("registry.npmjs.org", 443),
+                    ([], "dns_lookup_timeout"),
+                )
+            finally:
+                relay_dns.stop()
+                dns_release.set()
+            # Unblock background daemon thread only AFTER stop() has already returned cleanly
+            stuck_forever.set()
+            # 7. Closed DNS runner fails closed without raising
+            self.assertEqual(relay_dns._resolve_with_deadline("registry.npmjs.org", 443), ([], "dns_resolver_closed"))
+            revoked.clear()
+
+            # 8. Production default_dns_resolver uses recyclable subprocess workers that KILL stalled lookups & reclaim 100% of slots!
+            relay_default_dns = RelayServer(
+                listen_sock_path=root / "subproc_dns.sock",
+                instance_id="inst-subproc",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.0, upstream_timeout_s=2.0),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            try:
+                # Default resolver resolves numeric 127.0.0.1 in --network=none via recyclable subprocess & reuses idle worker
+                ips_sub, err_sub = relay_default_dns._resolve_with_deadline("127.0.0.1", 443)
+                self.assertEqual((ips_sub, err_sub), ([ipaddress.IPv4Address("127.0.0.1")], None))
+                ips_sub2, err_sub2 = relay_default_dns._resolve_with_deadline("127.0.0.1", 443)
+                self.assertEqual((ips_sub2, err_sub2), ([ipaddress.IPv4Address("127.0.0.1")], None))
+            finally:
+                relay_default_dns.stop()
+
+            # Subprocess DNS recycling under repeated stalls (max_workers=1!) & kill-on-close while blocked
+            stall_worker_script = (
+                "import json,sys,time\n"
+                "for line in sys.stdin:\n"
+                " req=json.loads(line)\n"
+                " if req['host']=='stalled.example':\n"
+                "  time.sleep(60)\n"
+                " elif req['host']=='err.example':\n"
+                "  sys.stdout.write(json.dumps({'err':'dns_lookup_failed'})+'\\n')\n"
+                "  sys.stdout.flush()\n"
+                " elif req['host']=='eof.example':\n"
+                "  break\n"
+                " else:\n"
+                "  sys.stdout.write(json.dumps({'ips':['1.1.1.1']})+'\\n')\n"
+                "  sys.stdout.flush()\n"
+            )
+            sub_dns = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
+            try:
+                # 3 consecutive stalled lookups with max_workers=1 are each killed & recycled -> 4th healthy lookup SUCCEEDS!
+                for _ in range(3):
+                    self.assertEqual(
+                        sub_dns.resolve("stalled.example", 443, 0.12, lambda: True),
+                        ([], "dns_lookup_timeout"),
+                    )
+                self.assertEqual(
+                    sub_dns.resolve("healthy.example", 443, 2.0, lambda: True),
+                    ([ipaddress.IPv4Address("1.1.1.1")], None),
+                )
+                # Valid error reply keeps worker healthy; EOF kills & cleans up worker
+                self.assertEqual(sub_dns.resolve("err.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+                self.assertEqual(sub_dns.resolve("eof.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+
+                # Dead idle worker is cleaned up and replaced cleanly on next checkout
+                dead_proc = MagicMock()
+                dead_proc.poll.return_value = 1
+                sub_dns._idle.append(dead_proc)
+                self.assertEqual(
+                    sub_dns.resolve("healthy.example", 443, 2.0, lambda: True),
+                    ([ipaddress.IPv4Address("1.1.1.1")], None),
+                )
+
+                # Saturation & Popen OSError & broken stdin pipe paths
+                sub_dns._slots.acquire()
+                self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_resolver_saturated"))
+                sub_dns._slots.release()
+
+                sub_popen_err = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
+                with patch("oc_egress.relay.subprocess.Popen", side_effect=OSError("emfile")):
+                    self.assertEqual(sub_popen_err.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_lookup_failed"))
+                sub_popen_err.close()
+
+                broken_proc = MagicMock()
+                broken_proc.poll.return_value = None
+                broken_proc.stdin.write.side_effect = OSError("epipe")
+                sub_dns._idle.append(broken_proc)
+                self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_lookup_failed"))
+
+                # Blocked subprocess lookup killed immediately when close() is called WITHOUT closing active streams cross-thread!
+                blocked_res: list[tuple[list[object], str | None]] = []
+                t_blk = threading.Thread(
+                    target=lambda: blocked_res.append(sub_dns.resolve("stalled.example", 443, 30.0, lambda: True)),
+                    daemon=True,
+                )
+                t_blk.start()
+                wait_act = time.monotonic() + 2.0
+                while not sub_dns._active and time.monotonic() < wait_act:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+                active_proc = next(iter(sub_dns._active))
+                # Verify close() sends SIGKILL while leaving stream closing & reaping exclusively to resolve()'s owner thread!
+                from oc_egress import relay as _relay_mod
+                real_term = _relay_mod._terminate_dns_proc
+                term_callers: list[tuple[int, object]] = []
+
+                def track_term(p: object) -> None:
+                    term_callers.append((threading.get_ident(), p))
+                    real_term(p)  # type: ignore[arg-type]
+
+                main_tid = threading.get_ident()
+                with patch("oc_egress.relay._terminate_dns_proc", side_effect=track_term):
+                    sub_dns.close()
+                    t_blk.join(timeout=2.0)
+                self.assertFalse(t_blk.is_alive())
+                self.assertEqual(blocked_res, [([], "relay_inactive")])
+                # close() (main_tid) NEVER closed/reaped active_proc; ONLY resolve()'s owner thread (t_blk) did!
+                self.assertFalse(any(tid == main_tid and p is active_proc for tid, p in term_callers))
+                self.assertTrue(any(tid != main_tid and p is active_proc for tid, p in term_callers))
+                # Owner thread (_release_worker) closed streams & reaped active_proc cleanly!
+                assert active_proc.stdout is not None and active_proc.stdin is not None
+                self.assertTrue(active_proc.stdout.closed)
+                self.assertTrue(active_proc.stdin.closed)
+                self.assertIsNotNone(active_proc.returncode)
+            finally:
+                sub_dns.close()
+            self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_resolver_closed"))
+
+            # Checkout passes minimal allowlisted env (never leaks parent secrets) & racing close() terminates worker outside lock
+            sub_race = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
+            real_popen = subprocess.Popen
+            seen_envs: list[dict[str, str]] = []
+
+            def popen_then_close(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                seen_envs.append(dict(kwargs.get("env") or {}))  # type: ignore[arg-type]
+                p = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+                sub_race._closed.set()
+                return p
+
+            with (
+                patch.dict(os.environ, {"OC_TEST_SECRET_TOKEN": "top-secret"}),
+                patch("oc_egress.relay.subprocess.Popen", side_effect=popen_then_close),
+            ):
+                self.assertIsNone(sub_race._checkout_worker())
+            self.assertEqual(len(seen_envs), 1)
+            self.assertEqual(set(seen_envs[0].keys()), {"PATH", "LC_ALL"})
+            self.assertNotIn("OC_TEST_SECRET_TOKEN", seen_envs[0])
+            sub_race.close()
+
+            # _read_dns_reply_line multi-chunk, trailing-bytes, reply-during-revoke, oversized, and inactive paths
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, b"part1")
+                t_part2 = threading.Timer(0.02, lambda: os.write(w_fd, b"part2\n"))
+                t_part2.start()
+                self.assertEqual(
+                    _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                    (b"part1part2", None),
+                )
+                t_part2.join(timeout=2.0)
+                # Unexpected trailing bytes after '\n' rejected!
+                os.write(w_fd, b'{"ips":["1.1.1.1"]}\nextra')
+                self.assertEqual(
+                    _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                    (None, "dns_lookup_failed"),
+                )
+                # Reply arriving concurrently with revocation fails closed as relay_inactive!
+                os.write(w_fd, b'{"ips":["1.1.1.1"]}\n')
+                active_ticks = [True, False]
+                self.assertEqual(
+                    _read_dns_reply_line(
+                        r_fd, time.monotonic() + 2.0, threading.Event(), lambda: active_ticks.pop(0) if active_ticks else False
+                    ),
+                    (None, "relay_inactive"),
+                )
+                # Boundary checks for _MAX_DNS_REPLY_BYTES: exact limit accepted; limit+1 complete frame rejected and bounded read!
+                exact_frame = b"a" * 15 + b"\n"  # 16 bytes == limit
+                os.write(w_fd, exact_frame)
+                with patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16):
+                    self.assertEqual(
+                        _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                        (b"a" * 15, None),
+                    )
+                over_frame = b"b" * 16 + b"\n"  # 17 bytes == limit + 1 (complete frame!)
+                os.write(w_fd, over_frame + b"TRAILING")
+                read_sizes: list[int] = []
+                real_os_read = os.read
+
+                def spy_read(fd_arg: int, n_arg: int) -> bytes:
+                    read_sizes.append(n_arg)
+                    return real_os_read(fd_arg, n_arg)
+
+                with (
+                    patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16),
+                    patch("oc_egress.relay.os.read", side_effect=spy_read),
+                ):
+                    self.assertEqual(
+                        _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                        (None, "dns_lookup_failed"),
+                    )
+                # Read was bounded to remaining allowance (17 bytes), leaving TRAILING untouched on pipe!
+                self.assertEqual(read_sizes, [17])
+                self.assertEqual(os.read(r_fd, 64), b"TRAILING")
+
+                os.write(w_fd, b"x" * 32)
+                with patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16):
+                    self.assertEqual(
+                        _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                        (None, "dns_lookup_failed"),
+                    )
+                os.read(r_fd, 64)
+                self.assertEqual(
+                    _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: False),
+                    (None, "relay_inactive"),
+                )
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
+            self.assertEqual(_parse_dns_reply_line(b"not-json"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b"[]"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b"{}"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"dns_lookup_failed"}'), ([], "dns_lookup_failed", True))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"unexpected"}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"dns_lookup_failed","extra":1}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":["1.1.1.1"],"extra":1}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":["1.1.1.1"],"ips":["2.2.2.2"]}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"err":"bad","err":"dns_lookup_failed"}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":"bad"}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":[2130706433]}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":[true]}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":["not-an-ip"]}'), ([], "dns_lookup_failed", False))
+
+            # Malformed-envelope and duplicate-key worker replies retire (kill) worker instead of returning it to _idle!
+            for bad_reply in (
+                '{"err":"unexpected"}',
+                '{"ips":["1.1.1.1"],"ips":["2.2.2.2"]}',
+            ):
+                malformed_script = (
+                    "import sys\n"
+                    "for _ in sys.stdin:\n"
+                    f" sys.stdout.write({bad_reply + chr(10)!r})\n"
+                    " sys.stdout.flush()\n"
+                )
+                sub_mal = _SubprocessDnsResolver(max_workers=1, worker_script=malformed_script)
+                try:
+                    self.assertEqual(sub_mal.resolve("healthy.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+                    self.assertEqual(sub_mal._idle, [])
+                finally:
+                    sub_mal.close()
+
+            # Relay start chmod failure, unstarted stop, accept timeout + clean stop, _accept_loop None guard
+            with patch("oc_egress.relay.os.chmod", side_effect=OSError("chmod")):
+                with self.assertRaises(OSError):
+                    relay.start()
+            relay._accept_loop()
+            relay.stop()  # unstarted stop covers _srv is None and _thread is None
+            revoked.clear()
+            relay.start()
+            # Exhaust single slot before connecting -> _accept_loop closes immediately without spawning a thread!
+            relay._slots.acquire()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as flood_cli:
+                flood_cli.connect(os.fspath(root / "e.sock"))
+                self.assertEqual(flood_cli.recv(64), b"")
+            relay._slots.release()
+            time.sleep(0.25)  # hits accept TimeoutError and loops cleanly
+            relay.stop()
+            # _accept_loop releases slot & closes socket if worker.start() raises RuntimeError
+            s_acc1, s_acc2 = socket.socketpair()
+            fake_srv = MagicMock()
+            fake_srv.accept.return_value = (s_acc1, "")
+            relay._srv = fake_srv
+            revoked.clear()
+            with (
+                patch("oc_egress.relay.threading.Thread.start", side_effect=RuntimeError("no threads")),
+                self.assertRaises(RuntimeError),
+            ):
+                relay._accept_loop()
+            relay._srv = None
+            self.assertEqual(s_acc1.fileno(), -1)
+            self.assertTrue(relay._slots.acquire(blocking=False))
+            relay._slots.release()
+            s_acc2.close()
+
+            # _accept_loop with _srv set and _revoked_event already set exits loop immediately
+            revoked.set()
+            relay._srv = MagicMock()
+            relay._accept_loop()
+            relay._srv = None
+
+            # _stream_remaining_tls exact byte-cap exit (left == 0)
+            revoked.clear()
+            relay_cap = RelayServer(
+                listen_sock_path=root / "cap.sock",
+                instance_id="inst-cap",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_bytes_per_conn=24, refusal_floor_s=0.0, idle_timeout_s=1.0),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            fake_tls5 = MagicMock()
+            fake_tls5.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\n", b"12345"]
+            s1, s2 = socket.socketpair()
+            try:
+                relay_cap._forward_upgrade_response(s1, fake_tls5, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+                self.assertEqual(s2.recv(1024), b"HTTP/1.1 200 OK\r\n\r\n12345")
+            finally:
+                relay_cap.stop()
+                s1.close()
+                s2.close()
+
+            # Shim validation, unstarted bound_port/stop, connect failure, slot full, idle timeout, active-stop
+            with self.assertRaises(ValueError):
+                LoopbackUdsShim(root / "missing.sock", max_conns=0)
+            with self.assertRaises(ValueError):
+                LoopbackUdsShim(root / "missing.sock", idle_timeout_s=0.0)
+            shim_unstarted = LoopbackUdsShim(root / "missing.sock", max_conns=1, idle_timeout_s=0.05)
+            shim_unstarted.stop()
+            # Shim _accept_loop releases slot & closes socket if worker.start() raises RuntimeError
+            s_sh1, s_sh2 = socket.socketpair()
+            fake_shim_srv = MagicMock()
+            fake_shim_srv.accept.return_value = (s_sh1, "")
+            shim_unstarted._stop.clear()
+            shim_unstarted._srv = fake_shim_srv
+            with (
+                patch("oc_egress.shim.threading.Thread.start", side_effect=RuntimeError("no threads")),
+                self.assertRaises(RuntimeError),
+            ):
+                shim_unstarted._accept_loop()
+            shim_unstarted._srv = None
+            self.assertEqual(s_sh1.fileno(), -1)
+            self.assertTrue(shim_unstarted._slots.acquire(blocking=False))
+            shim_unstarted._slots.release()
+            s_sh2.close()
+            shim_unstarted._stop.set()
+            shim_unstarted._srv = MagicMock()
+            shim_unstarted._accept_loop()
+            shim_unstarted._srv = None
+            pre_stop = threading.Event()
+            pre_stop.set()
+            sp1, sp2 = socket.socketpair()
+            _splice_pair(sp1, sp2, idle_timeout_s=1.0, stop_event=pre_stop)
+            sp1.close()
+            sp2.close()
+            shim_bad = LoopbackUdsShim(root / "missing.sock", max_conns=1, idle_timeout_s=0.05)
+            with self.assertRaises(RuntimeError):
+                _ = shim_bad.bound_port
+            shim_bad._accept_loop()
+            port = shim_bad.start()
+            try:
+                # Connect to missing relay UDS closes cleanly
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as c:
+                    self.assertEqual(c.recv(16), b"")
+                # Exhaust single slot -> second connection immediately closed
+                shim_bad._slots.acquire()
+                with socket.create_connection(("127.0.0.1", port), timeout=1.0) as c:
+                    self.assertEqual(c.recv(16), b"")
+                shim_bad._slots.release()
+                # Wait > 0.2s so shim accept hits TimeoutError, then stop cleanly
+                time.sleep(0.25)
+                # Splice idle timeout + stop while active inside shim
+                shim_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                shim_sock = root / "idle_shim.sock"
+                shim_srv.bind(os.fspath(shim_sock))
+                shim_srv.listen(4)
+                shim_idle = LoopbackUdsShim(shim_sock, max_conns=2, idle_timeout_s=0.05)
+                p_idle = shim_idle.start()
+                try:
+                    c_idle = socket.create_connection(("127.0.0.1", p_idle), timeout=1.0)
+                    u_peer, _ = shim_srv.accept()
+                    time.sleep(0.15)
+                    self.assertEqual(c_idle.recv(16), b"")
+                    c_idle.close()
+                    u_peer.close()
+                finally:
+                    shim_idle.stop()
+                # Stop shim while a connection is actively spliced (covers active socket teardown & stop_event)
+                shim_active = LoopbackUdsShim(shim_sock, max_conns=2, idle_timeout_s=5.0)
+                p_act = shim_active.start()
+                c_act = socket.create_connection(("127.0.0.1", p_act), timeout=1.0)
+                u_act, _ = shim_srv.accept()
+                time.sleep(0.05)
+                shim_active.stop()
+                c_act.close()
+                u_act.close()
+                shim_srv.close()
+            finally:
+                shim_bad.stop()
 
 
 if __name__ == "__main__":
