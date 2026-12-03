@@ -249,6 +249,10 @@ SUITES = (
     discover('Workflow Wave 2A supervision policies and host metering', 'test_oc_workflow_supervision_policy.py'),
     discover('Workflow Wave 2A supervision throttler and fairness', 'test_oc_workflow_supervision_throttler.py'),
     discover('Workflow Wave 2A observe-only supervisor runtime', 'test_oc_workflow_supervision_runtime.py'),
+    discover('Egress policy and config engine', 'test_oc_egress_policy.py'),
+    discover('Egress host view and control IPC', 'test_oc_egress_host_view.py'),
+    discover('Egress L7 relay, TLS inspection, and shim', 'test_oc_egress_relay.py'),
+    discover('Egress seccomp profile and launcher args', 'test_oc_egress_seccomp_launcher.py'),
 )
 
 SHELL_FILES = (
@@ -462,6 +466,10 @@ PYTHON_FILES = (
     'tests/google_picker_guest.py',
     'tests/test_google_picker_fixture.py',
     'tests/test_mixed_provider_launch.py',
+    'tests/test_oc_egress_host_view.py',
+    'tests/test_oc_egress_policy.py',
+    'tests/test_oc_egress_relay.py',
+    'tests/test_oc_egress_seccomp_launcher.py',
     'tests/test_oc_workflow_builtin_pipeline.py',
     'tests/test_oc_workflow_controller_adapter.py',
     'tests/test_oc_workflow_engine.py',
@@ -691,8 +699,8 @@ def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
     scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
-              (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_google', '**/'), (ROOT / 'oc_openai', '**/'),
-              (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
+              (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_egress', '**/'), (ROOT / 'oc_google', '**/'),
+              (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:
         for pattern in ('*.sh', '*.py'):
             for path in sorted(directory.glob(prefix + pattern)):

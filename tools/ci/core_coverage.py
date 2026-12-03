@@ -158,6 +158,12 @@ PACKAGES = {
         'test_openai_shell_e2e_harness.py',
         'test_openai_worker.py',
     ),
+    'oc_egress': (
+        'test_oc_egress_policy.py',
+        'test_oc_egress_host_view.py',
+        'test_oc_egress_relay.py',
+        'test_oc_egress_seccomp_launcher.py',
+    ),
     'tools': (
         'test_ci_module_edges.py',
         'test_ci.py',
