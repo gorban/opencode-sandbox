@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -354,14 +355,41 @@ def _subtest_1b_preserve_fds(tag: str, nl_fd: int, host_lo_port: int) -> dict[st
         run_cmd([PODMAN_BIN, "rm", "-f", cname], check=False)
 
 
-def _serve_4d_rpc(ctrl_sock: Path, nl_host: socket.socket, errors: list[str]) -> None:
+def _connect_uds_nofollow(sock_dir: Path, sock_name: str, expected_pid: int) -> socket.socket:
+    """Open sock_dir and sock_name with O_NOFOLLOW, verify S_ISSOCK + UID, connect via /proc/self/fd, verify SO_PEERCRED."""
+    dir_fd = os.open(sock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    sock_fd = -1
+    try:
+        sock_fd = os.open(sock_name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        st = os.fstat(sock_fd)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+            raise PermissionError("control socket mode or owner mismatch")
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(10.0)
+        try:
+            client.connect(f"/proc/self/fd/{sock_fd}")
+            peer_pid, peer_uid, _peer_gid = struct.unpack("=3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if peer_uid != os.getuid() or (expected_pid > 0 and peer_pid != expected_pid):
+                raise PermissionError(f"peercred mismatch: pid={peer_pid} uid={peer_uid}")
+        except BaseException:
+            client.close()
+            raise
+        return client
+    finally:
+        if sock_fd >= 0:
+            os.close(sock_fd)
+        os.close(dir_fd)
+
+
+def _serve_4d_rpc(ctrl_dir: Path, cname: str, nl_host: socket.socket, errors: list[str]) -> None:
+    ctrl_sock = ctrl_dir / "hostview.sock"
     if not wait_for_path(ctrl_sock):
         errors.append("ctrl_sock_timeout")
         return
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(10.0)
-            client.connect(str(ctrl_sock))
+        pid_str = run_cmd([PODMAN_BIN, "inspect", "--format", "{{.State.Pid}}", cname], check=False).stdout.strip()
+        expected_pid = int(pid_str) if pid_str.isdigit() else 0
+        with _connect_uds_nofollow(ctrl_dir, "hostview.sock", expected_pid) as client:
             with client.makefile("rwb", buffering=0) as stream:
                 for _ in range(2):
                     line = stream.readline()
@@ -386,20 +414,19 @@ def _subtest_1c_placement_4d(tag: str, nl_host: socket.socket) -> dict[str, obje
         "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
         "srv.bind('/run/l1a-ctrl/hostview.sock'); os.chmod('/run/l1a-ctrl/hostview.sock', 0o600)\n"
         "srv.listen(1); srv.settimeout(15.0)\n"
-        "conn, _ = srv.accept()\n"
+        "conn, _ = srv.accept(); srv.close()\n"
         "with conn:\n"
         "    f = conn.makefile('rwb', buffering=0)\n"
         "    f.write(b'{\"op\":\"check_route\",\"dst\":\"1.1.1.1\"}\\n')\n"
         "    r1 = json.loads(f.readline().decode())\n"
         "    f.write(b'{\"op\":\"check_route\",\"dst\":\"127.0.0.1\"}\\n')\n"
         "    r2 = json.loads(f.readline().decode())\n"
-        "srv.close()\n"
         "print(json.dumps({'rpc_1_1_1_1': r1, 'rpc_127_0_0_1': r2}))\n"
     )
     with tempfile.TemporaryDirectory(prefix="oc-l1a-p1c-") as tmp:
         os.chmod(tmp, 0o700)
         rpc_err: list[str] = []
-        t = threading.Thread(target=_serve_4d_rpc, args=(Path(tmp) / "hostview.sock", nl_host, rpc_err), daemon=True)
+        t = threading.Thread(target=_serve_4d_rpc, args=(Path(tmp), cname, nl_host, rpc_err), daemon=True)
         t.start()
         try:
             proc = run_cmd(
@@ -494,19 +521,30 @@ def probe_2_selinux_cross_container_uds() -> dict[str, object]:
 
 def derive_socket_family_seccomp(source_path: Path) -> dict[str, object]:
     base = json.loads(source_path.read_text())
+    if base.get("defaultAction") != "SCMP_ACT_ERRNO":
+        raise ValueError("base seccomp defaultAction must be SCMP_ACT_ERRNO")
     denied = {"keyctl", "add_key", "request_key", "io_uring_setup", "io_uring_enter", "io_uring_register"}
-    filtered = {"socket", "socketpair"}
+    filtered = {"socket", "socketpair", "socketcall"}
     rules = []
     for rule in base["syscalls"]:
         names = [n for n in rule.get("names", []) if n not in denied and n not in filtered]
         if names:
             rules.append({**rule, "names": names})
-    for af in (1, 2, 10, 16):
+    for af in (1, 2, 10):
         rules.append({
             "names": ["socket", "socketpair"],
             "action": "SCMP_ACT_ALLOW",
             "args": [{"index": 0, "value": af, "op": "SCMP_CMP_EQ"}],
         })
+    # Preserve host default NETLINK_AUDIT (protocol 9) block on AF_NETLINK (family 16).
+    rules.append({
+        "names": ["socket", "socketpair"],
+        "action": "SCMP_ACT_ALLOW",
+        "args": [
+            {"index": 0, "value": 16, "op": "SCMP_CMP_EQ"},
+            {"index": 2, "value": 9, "op": "SCMP_CMP_NE"},
+        ],
+    })
     rules.append({"names": sorted(denied), "action": "SCMP_ACT_ERRNO", "errnoRet": errno.EPERM})
     return {**base, "syscalls": rules}
 
@@ -519,11 +557,17 @@ def probe_3_socket_family_seccomp() -> dict[str, object]:
     test_code = (
         "import ctypes, errno, json, os, socket\n"
         "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
-        "def s_call(dom, st=socket.SOCK_STREAM):\n"
+        "def s_call(dom, st=socket.SOCK_STREAM, proto=0):\n"
         "    ctypes.set_errno(0)\n"
-        "    fd = libc.syscall(ctypes.c_long(41), ctypes.c_uint64(dom), ctypes.c_long(st), ctypes.c_long(0))\n"
+        "    fd = libc.syscall(ctypes.c_long(41), ctypes.c_uint64(dom), ctypes.c_long(st), ctypes.c_long(proto))\n"
         "    err = ctypes.get_errno()\n"
         "    if fd >= 0: os.close(fd); return {'ok': True}\n"
+        "    return {'ok': False, 'errno': err, 'name': errno.errorcode.get(err, str(err))}\n"
+        "def sp_call(dom):\n"
+        "    ctypes.set_errno(0); pair = (ctypes.c_int * 2)()\n"
+        "    rc = libc.syscall(ctypes.c_long(53), ctypes.c_uint64(dom), ctypes.c_long(socket.SOCK_STREAM), ctypes.c_long(0), pair)\n"
+        "    err = ctypes.get_errno()\n"
+        "    if rc == 0: os.close(pair[0]); os.close(pair[1]); return {'ok': True}\n"
         "    return {'ok': False, 'errno': err, 'name': errno.errorcode.get(err, str(err))}\n"
         "def u_call():\n"
         "    ctypes.set_errno(0); buf = ctypes.create_string_buffer(120)\n"
@@ -534,8 +578,10 @@ def probe_3_socket_family_seccomp() -> dict[str, object]:
         "print(json.dumps({\n"
         "    'af_vsock': s_call(40), 'af_vsock_highbits': s_call((1 << 32) | 40),\n"
         "    'af_packet': s_call(17, socket.SOCK_RAW), 'af_packet_highbits': s_call((1 << 32) | 17, socket.SOCK_RAW),\n"
-        "    'af_inet_highbits': s_call((1 << 32) | 2), 'io_uring_setup': u_call(),\n"
-        "    'af_unix': s_call(1), 'af_inet': s_call(2), 'af_inet6': s_call(10), 'af_netlink': s_call(16, socket.SOCK_RAW),\n"
+        "    'af_inet_highbits': s_call((1 << 32) | 2), 'netlink_audit': s_call(16, socket.SOCK_RAW, 9),\n"
+        "    'socketpair_vsock': sp_call(40), 'io_uring_setup': u_call(),\n"
+        "    'af_unix': s_call(1), 'socketpair_unix': sp_call(1), 'af_inet': s_call(2),\n"
+        "    'af_inet6': s_call(10), 'af_netlink_route': s_call(16, socket.SOCK_RAW, 0),\n"
         "}))\n"
     )
     with tempfile.TemporaryDirectory(prefix="oc-l1a-p3-") as tmp:
@@ -766,8 +812,11 @@ def verify_all_results(
     _require(p1["subtest_1c_placement_4d_rpc"]["parsed"]["rpc_127_0_0_1"]["type"] == "LOCAL", "4D RPC loopback failed")
     _require(p2["same_mcs"]["connected"] is True and p2["same_mcs"]["ifaces"] == ["lo"], "same MCS failed")
     _require(p2["other_mcs"]["connected"] is False and p2["other_mcs"]["errno"] == errno.EACCES, "other MCS not denied")
-    denied_keys = ("af_vsock", "af_vsock_highbits", "af_packet", "af_packet_highbits", "af_inet_highbits", "io_uring_setup")
-    allowed_keys = ("af_unix", "af_inet", "af_inet6", "af_netlink")
+    denied_keys = (
+        "af_vsock", "af_vsock_highbits", "af_packet", "af_packet_highbits",
+        "af_inet_highbits", "netlink_audit", "socketpair_vsock", "io_uring_setup",
+    )
+    allowed_keys = ("af_unix", "socketpair_unix", "af_inet", "af_inet6", "af_netlink_route")
     _require(all(not p3[k]["ok"] for k in denied_keys), "seccomp allowed a denied family/syscall")
     _require(all(p3[k]["ok"] for k in allowed_keys), "seccomp blocked an allowed family")
     _require(p4["build_ns_rc"] == 0 and p4["verified_marker"] is True, "podman build --network=ns failed")
