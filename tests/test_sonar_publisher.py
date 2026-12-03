@@ -658,7 +658,19 @@ class SandboxTest(unittest.TestCase):
         self.assertIn('--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777', args[1])
         # The passwd home is private and user-owned, as the runner's is, not the read-only tree.
         self.assertIn('--passwd-entry=measure:*:$UID:$GID:measure:/home/measure:/bin/sh', args[1])
-        self.assertIn('--tmpfs=/home/measure:rw,nosuid,nodev,size=128m,mode=0700,U', args[1])
+        self.assertIn('--tmpfs=/home/measure:rw,nosuid,nodev,noexec,size=128m,mode=0700,U', args[1])
+        # The suites run from a copy in a private, user-owned tmpfs directly under the root-owned /:
+        # code that pins its own checkout refuses a copy under the world-writable /measure.
+        self.assertIn('--tmpfs=/src:rw,exec,nosuid,nodev,size=256m,mode=0700,U', args[1])
+        script = args[2][1]
+        self.assertIn('tar -C /src/work -xf /measure/tree.tar', script)
+        self.assertIn('chmod -R a-w /src/work', script)
+        self.assertIn('cd /src/work', script)
+        self.assertNotIn('/measure/home/work', script)
+        # HOME is still /measure/home (mounts()), so the script creates it: oc-sandbox resolves its
+        # default sandbox directory under HOME and refuses to run if that cannot be resolved.
+        self.assertIn('mkdir /measure/home /src/work', script)
+        self.assertIn('--env=HOME=/measure/home', args[1])
         self.assertEqual([arg for arg in args[1] if arg.startswith('--network')], ['--network=none'])
         self.assertEqual(options['timeout'], sandbox.MEASURE_TIMEOUT)
         self.assertIn('/source:/work:ro,Z', args[1])
@@ -741,7 +753,7 @@ class BaselineTest(unittest.TestCase):
         for name, measures, accepted in (
             ('cores and a package file', {**cores, 'oc_claude/text_turn.py': COUNTS}, True),
             ('a core missing', {'oc_controller.py': COUNTS, 'oc_claude/text_turn.py': COUNTS}, False),
-            ('an unmeasured path', {**cores, 'oc_openai/session_broker.py': COUNTS}, False),
+            ('an unmeasured path', {**cores, 'examples/session_broker.py': COUNTS}, False),
         ):
             old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                    'result': {'analysis': ANALYSIS, 'measures': measures}}
