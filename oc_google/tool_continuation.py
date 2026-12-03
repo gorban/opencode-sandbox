@@ -133,6 +133,8 @@ def _validate_tool_binding(binding):
     _require(binding.call_id != binding.item_id)
     _require(_bounded_text(binding.worker_path, MAX_ANSWER_BYTES))
     _require(_bounded_text(binding.expected_output, MAX_ANSWER_BYTES))
+    # The request ID is still unknown. Reserve space for its longest accepted encoding.
+    _mcp_reply(_MCP_ID_LIMIT, binding.expected_output)
 
 
 def _model_body(raw, binding, tools_digest):

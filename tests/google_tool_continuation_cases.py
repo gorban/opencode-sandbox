@@ -1,4 +1,4 @@
-"""Exact one-read continuation and fail-closed controls without external effects."""
+"""One-read continuation cases loaded by the registered Google adapter suite."""
 
 from dataclasses import replace
 from hashlib import sha256
@@ -275,6 +275,14 @@ class ToolContinuationTests(unittest.TestCase):
                 with self.assertRaises(ContinuationRefused):
                     turn.begin(INITIAL, FIRST)
                 self.assertIs(turn.state, TurnState.FAILED)
+        self.assertFalse(self.claims)
+
+    def test_expected_output_must_fit_encoded_mcp_reply_before_claim(self):
+        # 4,095 UTF-8 bytes but 8,190 ASCII-escaped bytes before the MCP envelope.
+        turn = self.turn(replace(BINDING, expected_output="界" * 1365))
+        with self.assertRaises(ContinuationRefused):
+            turn.begin(INITIAL, FIRST)
+        self.assertIs(turn.state, TurnState.FAILED)
         self.assertFalse(self.claims)
 
     def test_caught_reentry_still_retires_the_outer_step(self):
