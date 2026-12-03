@@ -23,6 +23,11 @@ from oc_claude import text_turn
 from oc_claude.session_adapter import ClaudeTextAdapter
 from oc_claude.text_protocol import NativeText, TextWireError
 from oc_claude.text_turn import RetirementWitness, StockRequestTarget, TurnRefused
+from oc_providers.catalog import ResolvedLaunchPlan
+from oc_providers.contracts import (
+    ActiveBinding, ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState,
+)
+from oc_providers.prepared_route import PreparedRouteBinding, build_prepared_worker_config, project_prepared_route
 
 
 def checkpoint():
@@ -752,6 +757,130 @@ class ClaudeTextAdapterTests(unittest.TestCase):
             with self.subTest(port=port, token=token), \
                     self.assertRaisesRegex(ValueError, "^Invalid Claude fixture relay metadata$"):
                 route.provider_entry(port=port, worker_token=token)
+
+
+class _StringSubclass(str):
+    pass
+
+
+class ClaudePreparedConfigTests(unittest.TestCase):
+    port = 8401
+    token = "fixture-worker-only"
+
+    def setUp(self):
+        self.registration = ActiveBinding("claude", "fixture-registration", "generation-a", "personal", "epoch-a")
+        self.binding = PreparedRouteBinding(
+            registration=self.registration, auth_mode="subscription", model="claude-fixture",
+            route_policy="synthetic Claude", worker_incarnation="fixture-worker", turn="fixture-turn",
+            config_digest="a" * 64, placement_digest="b" * 64, exposure_digest=None,
+        )
+        self.spec = ProviderInstanceSpec("claude", "personal", True, "subscription")
+        self.preflight = InstancePreflight(
+            self.spec, ReadinessState.READY, ("claude-fixture",), route_policy=self.binding.route_policy,
+            handle=self.registration,
+        )
+
+    def adapter(self, binding=None):
+        return ClaudeTextAdapter("personal", "claude-fixture", prepared_binding=self.binding if binding is None else binding)
+
+    def test_shared_projection_builds_one_tool_denied_claude_worker(self):
+        adapter = self.adapter()
+        chosen = replace(self.preflight, models=("claude-fixture", "another-claude"))
+        same_model_sibling = replace(self.preflight, spec=replace(self.spec, label="team"))
+        plan = ResolvedLaunchPlan(
+            (chosen, same_model_sibling), (), {}, "claude--personal", "claude-fixture", "full", "cli",
+        )
+
+        projection = project_prepared_route(plan, self.binding)
+        config = build_prepared_worker_config(
+            projection, {"claude": adapter}, {"claude--personal": self.port}, {"claude--personal": self.token},
+        )
+
+        self.assertEqual(config["model"], "claude--personal/claude-fixture")
+        legacy = ClaudeTextAdapter("personal", "claude-fixture").provider_entry(port=self.port, worker_token=self.token)
+        self.assertEqual(config["providers"], {"claude--personal": legacy})
+        self.assertEqual(legacy["settings"]["baseURL"], "http://127.0.0.1:8401/v1")
+        self.assertEqual(legacy["settings"]["apiKey"], self.token)
+        self.assertFalse(legacy["models"]["claude-fixture"]["capabilities"]["tools"])
+        self.assertEqual(config["permissions"], [{"action": "*", "resource": "*", "effect": "deny"}])
+        self.assertEqual(config["plugins"], ["-opencode.tool.*"])
+        self.assertIn({"action": "integration.connect", "resource": "*", "effect": "deny"}, config["policies"])
+        self.assertFalse(config["snapshots"])
+        self.assertNotIn("mcp", config)
+
+    def assert_config_refused(self, adapter, preflight, *, display_label=None):
+        with patch.object(ClaudeTextAdapter, "provider_entry") as legacy:
+            with self.assertRaisesRegex(ProviderIntegrityError, "^claude_prepared_config_refused$"):
+                adapter.provider_config_entry(
+                    preflight, port=self.port, worker_token=self.token, display_label=display_label,
+                )
+            legacy.assert_not_called()
+
+    def test_prepared_config_refuses_other_routes_or_invalid_shape(self):
+        for field, value in (
+            ("kind", "google"), ("kind", _StringSubclass("claude")), ("label", "team"),
+            ("label", _StringSubclass("personal")), ("enabled", 1),
+            ("auth_mode", "api_key"), ("auth_mode", _StringSubclass("subscription")),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assert_config_refused(self.adapter(), replace(self.preflight, spec=replace(self.spec, **{field: value})))
+        for field, value in (
+            ("spec", object()), ("readiness", ReadinessState.DISCONNECTED),
+            ("readiness", ReadinessState.READY.value), ("models", ("another-claude",)),
+            ("models", ("claude-fixture", "another-claude")), ("models", ["claude-fixture"]),
+            ("models", (_StringSubclass("claude-fixture"),)), ("route_policy", "other"),
+            ("route_policy", _StringSubclass("synthetic Claude")),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assert_config_refused(self.adapter(), replace(self.preflight, **{field: value}))
+        self.assert_config_refused(self.adapter(), object())
+        self.assert_config_refused(self.adapter(), self.preflight, display_label="claude/personal")
+        self.assert_config_refused(self.adapter(), self.preflight, display_label=_StringSubclass("personal"))
+
+    def test_prepared_config_refuses_changed_registration(self):
+        for field, value in (
+            ("provider", "google"), ("label", "team"), ("registration_id", "other-registration"),
+            ("generation", "generation-b"), ("selection_epoch", "epoch-b"),
+            ("selection_epoch", _StringSubclass("epoch-a")),
+        ):
+            with self.subTest(field=field):
+                handle = replace(self.registration, **{field: value})
+                self.assert_config_refused(self.adapter(), replace(self.preflight, handle=handle))
+        for missing in (None, object()):
+            with self.subTest(handle=missing):
+                self.assert_config_refused(self.adapter(), replace(self.preflight, handle=missing))
+
+    def test_prepared_config_requires_matching_exposure(self):
+        held = ExposureHoldSummary("fixture-scope", 1, 1, "c" * 64)
+        binding = replace(self.binding, exposure_digest=held.digest)
+        row = replace(self.preflight, exposure_hold=held)
+        self.assertEqual(
+            self.adapter(binding).provider_config_entry(row, port=self.port, worker_token=self.token),
+            self.adapter().provider_entry(port=self.port, worker_token=self.token),
+        )
+        self.assert_config_refused(self.adapter(), row)
+        for replacement in (
+            None, object(), replace(held, digest="d" * 64), replace(held, digest=_StringSubclass(held.digest)),
+        ):
+            with self.subTest(hold=replacement):
+                self.assert_config_refused(self.adapter(binding), replace(row, exposure_hold=replacement))
+
+    def test_binding_is_optional_private_and_checked_at_construction(self):
+        unbound = ClaudeTextAdapter("personal", "claude-fixture")
+        self.assert_config_refused(unbound, self.preflight)
+        for binding in (
+            object(), replace(self.binding, auth_mode="api_key"), replace(self.binding, model="another-claude"),
+            replace(self.binding, registration=replace(self.registration, label="team")),
+            replace(self.binding, registration=replace(self.registration, provider="google")),
+        ):
+            with self.subTest(binding=binding):
+                with self.assertRaisesRegex(ProviderIntegrityError, "^claude_prepared_config_refused$"):
+                    self.adapter(binding)
+        adapter = self.adapter()
+        self.assertEqual(repr(adapter), repr(unbound))
+        for method in ("is_qualified", "preflight_instance", "open_slot"):
+            with self.subTest(method=method):
+                self.assertFalse(hasattr(adapter, method))
 
 
 class HostGrantEdgeTests(unittest.TestCase):
