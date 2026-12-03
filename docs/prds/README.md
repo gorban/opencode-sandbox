@@ -204,9 +204,9 @@ reservation explicitly in this index.
   ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) — **Shared UI contract**
   (`ui-contract-design`, then `ui-contract`; design
   [walkthrough](spikes/m/ui-contract/WALKTHROUGH.md)). It owns
-  `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`. It drafts in its
-  own branch from the start and merges into `apps/dashboard/` only after the base is seeded
-  (step 2). The client is built on its work in step 5.
+  `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/` (core contract and
+  fixtures merged on `main`; Step 2A overlays clean scratch-generated scaffolding around them with
+  zero collision). The client is built on its work in step 5.
 - [*] Common egress relay and credential broker ([prd_l1a](prd_l1a.md)) — **Common egress relay &
   credential broker** (`l1a-egress-reserve`). Owns [prd_l1a](prd_l1a.md), its spikes under
   `docs/prds/spikes/l1a/`, and the new shared address-policy library, egress relay, sandbox shim,

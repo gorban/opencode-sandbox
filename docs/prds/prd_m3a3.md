@@ -177,8 +177,9 @@ Decided by the operator on 2026-11-28.
 
 The foundation is built in three parts, which are steps 2 to 4 of
 [Wave 0](prd_m.md#wave-0-prove-and-decide). Step 5 then joins it to the contract. Gate 1 design
-walkthrough and draft style guide (staged outside `apps/dashboard/` until step 2 seeds the empty
-code home): [WALKTHROUGH.md](spikes/m/frontend-foundation/WALKTHROUGH.md) and
+walkthrough and draft style guide (staged under `docs/prds/spikes/m/frontend-foundation/` prior to
+step 2 scratch-and-overlay scaffolding around the already-merged `apps/dashboard/src/lib/{contract,fixtures}/`
+trees): [WALKTHROUGH.md](spikes/m/frontend-foundation/WALKTHROUGH.md) and
 [STYLE_GUIDE.md](spikes/m/frontend-foundation/STYLE_GUIDE.md).
 
 1. **Seed the common base.** After the toolchain pins are set, generate the project in the
@@ -212,9 +213,10 @@ code home): [WALKTHROUGH.md](spikes/m/frontend-foundation/WALKTHROUGH.md) and
 
 Who may start, and when:
 
-- The contract lane drafts from the start, in its own branch. It does not wait for any spike
-  result. It merges into the code home only after the base is seeded, so the generator runs in
-  an empty directory and the manifest covers generator-owned files only.
+- The contract lane owns `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`
+  (already merged on `main`). Step 2 runs `sv create` in a clean scratch directory so
+  `GENERATOR.manifest` covers generator-owned files only, asserts zero path collision, and overlays
+  generator-owned files into `apps/dashboard/` without touching `src/lib/{contract,fixtures}/`.
 - The [conversion lane](#conversion-lane) starts when part 3 is done. It builds presentational
   components, which read no data.
 - Every other UI stream starts when part 4 is done.

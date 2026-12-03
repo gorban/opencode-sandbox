@@ -254,9 +254,11 @@ Who starts when:
   they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (Slice 1A
   `oc_egress/` merged in `#305`; Slice 1B `tools/dashboard/box.py` wiring queued behind PR `#235`;
   operator decided on `2026-12-03` to wait for the `registries-only` slice rather than take an
-  interim trusted-fetcher exception). The contract and fixtures merge into the code home only after
-  step 2, and every later UI stream waits for step 4 or 5, so they wait too. Contract, fixture,
-  design, host, and non-networked Gate 1 / style-guide drafting work do not wait
+  interim trusted-fetcher exception). Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
+  are already merged on `main` (Step 2A generates `sv create` in scratch, captures
+  `GENERATOR.manifest` from clean generator output, asserts zero path collision, and overlays
+  generator-owned files into `apps/dashboard/`). Every later UI stream waits for step 4 or 5.
+  Contract, fixture, design, host, and non-networked Gate 1 / style-guide drafting work do not wait
   ([Wave 0 Steps 2–5 Gate 1 walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md),
   [draft style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md)).
 - Drafting the style guide can begin during steps 2 and 3. It is finished in step 4.
@@ -316,9 +318,11 @@ In parallel with those steps:
               2 to 3 for the prefetch. Neither changes PR #235's refusal.
 - [ ] **Shared UI contract and one fixture set**
       ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)). Every view stream builds against the
-      fixtures and every host stream against the contract. The lane drafts in its own branch
-      from the start. It merges into the code home only after step 2, so the generator runs in
-      an empty directory. It owns the contract and the fixtures. The typed client is step 5.
+      fixtures and every host stream against the contract. Core contract and fixture files under
+      `apps/dashboard/src/lib/{contract,fixtures}/` are already merged on `main` (Step 2A generates
+      `sv create` in a clean scratch directory so `GENERATOR.manifest` covers generator-owned files
+      only, asserts zero path collision, and overlays generator-owned files into `apps/dashboard/`).
+      It owns the contract and the fixtures. The typed client is step 5.
 - [ ] **Design supplement** ([prd_m3a1](prd_m3a1.md#design-supplement)) for the screens the
       locked design lacks. [Reserved: Dashboard design.]
 - The workflow-side Wave 0 items in [prd_n](prd_n.md#wave-0-prove-and-decide).

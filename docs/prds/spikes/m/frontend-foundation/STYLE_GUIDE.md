@@ -1,8 +1,10 @@
 # Dashboard Frontend Style Guide (Draft)
 
-- **Status:** Draft under `docs/prds/spikes/m/frontend-foundation/` while `apps/dashboard/` remains
-  empty prior to Wave 0 Step 2 (`sv create`). Promoted to `apps/dashboard/STYLE_GUIDE.md` in Wave 0
-  Step 4 with exact qualified Svelte / SvelteKit / Vite / Storybook version pins filled in.
+- **Status:** Draft under `docs/prds/spikes/m/frontend-foundation/` prior to Wave 0 Step 2
+  (`sv create` scratch-and-overlay scaffolding into `apps/dashboard/`, where Shared UI contract
+  files under `src/lib/{contract,fixtures}/` are already merged on `main`). Promoted to
+  `apps/dashboard/STYLE_GUIDE.md` in Wave 0 Step 4 with exact qualified Svelte / SvelteKit / Vite /
+  Storybook version pins filled in.
 - **Authority:** Implements [prd_m3a3](../../../prd_m3a3.md#style-guide). Where any bundled tool
   note (such as generated `ai-tools` guidance) conflicts with this guide, **this style guide wins**
   (`SG-11.4`). Where this guide conflicts with root [`AGENTS.md`](../../../../../AGENTS.md) or a
@@ -48,7 +50,7 @@
 | **SG-02.3** | **Explicit boundaries on every `await`.** Every component `await` (or async query consumption) must sit inside an explicit boundary rendering both a **pending** state and a **failed** state (never an unhandled rejection or silent blank region). | `Test`, `Review` |
 | **SG-02.4** | **No fetching inside components.** Direct `fetch()`, `WebSocket`, `EventSource`, or Tauri `invoke()` calls are forbidden outside `src/lib/client/`. All reads, writes, and live streams flow through `DashboardClient`. | `Lint`, `Review` |
 | **SG-02.5** | **No SvelteKit remote functions; mirror their shape.** Remote functions require a runtime server and are never used. `DashboardClient` mirrors their ergonomics with three primitives: deduplicated awaitable **queries** with `refresh()`, typed operator **commands**, and an async-iterable **live query** backed by the single event stream. | `Typecheck`, `Build/CI`, `Review` |
-| **SG-02.6** | **Strict single decode & fail-closed frames.** Every wire frame passes through `src/lib/client/decode.ts` (byte cap before UTF-8 decode, strict JSON profile, closed Ajv standalone validator, semantic rules, session echo). Any invalid frame fails whole (`PROTOCOL_ERROR`, "data unavailable", commands disabled) — never render partial lists or dropped approvals. | `Test` (100% unit + negative corpus) |
+| **SG-02.6** | **Strict single decode & fail-closed frames.** Every wire frame passes through `src/lib/client/decode.ts`, which composes the single merged contract stack directly (`$lib/contract/parse.ts` `parseFrame`, `$lib/contract/guards.ts`, `$lib/contract/semantic.ts` `validateFrame`, exact `contract`/`minor`, and session echo) with zero duplicate JSON parser or inline semantic table. Any invalid frame fails whole (`PROTOCOL_ERROR`, "data unavailable", commands disabled) — never render partial lists or dropped approvals. | `Test` (100% unit + negative corpus) |
 | **SG-02.7** | **Evidence pager is visible-only and non-prefetching.** `inbox.artifact` pages are fetched strictly on explicit trusted operator pager activation (`event.isTrusted === true`) while visible; zero automatic refetch, zero background prefetch, and zero dispatch from agent continuations. | `Test`, `Review` |
 
 ---
@@ -177,7 +179,7 @@
 | Rule ID | Rule | Enforcement |
 |---|---|---|
 | **SG-12.1** | **Prescriptive rule citation.** Every review finding against frontend code, styles, tests, or stories cites the exact `SG-XX.Y` rule ID (e.g. `SG-06.5`, `SG-08.1`). | `Review` |
-| **SG-12.2** | **Inline exception format.** Any justified departure from a non-security style rule is recorded inline directly above the offending line/block as `// SG-EXCEPTION(<SG-XX.Y>): <concrete reason> — follow-up: <prd_file#anchor or issue>` (or CSS `/* SG-EXCEPTION(...): ... */`) and listed in `DEVIATIONS.md` if it affects tooling/config. Security invariants (`SG-01.8`, `SG-03.3`, `SG-03.4`, `SG-05.3`, `SG-06.5`, `SG-08.1`–`SG-08.6`, `SG-11.2`, `SG-11.3`) cannot be waived by inline comment — they require explicit security review and PRD amendment. | `Review` |
+| **SG-12.2** | **Inline exception format.** Any justified departure from a non-security style rule is recorded inline directly above the offending line/block as `// SG-EXCEPTION(<SG-XX.Y>): <concrete reason> — follow-up: <prd_file#anchor or issue>` (or CSS `/* SG-EXCEPTION(...): ... */`) and listed in `DEVIATIONS.md` if it affects tooling/config. Security invariants (`SG-01.8`, `SG-01.9`, `SG-01.10`, `SG-02.4`, `SG-02.6`, `SG-02.7`, `SG-03.2`, `SG-03.3`, `SG-03.4`, `SG-03.5`, `SG-03.6`, `SG-04.4`, `SG-04.5`, `SG-05.3`, `SG-06.4`, `SG-06.5`, `SG-06.6`, `SG-07.5`, `SG-08.1`–`SG-08.6`, `SG-11.2`, `SG-11.3`, `SG-11.6`, `SG-11.7`) cannot be waived by inline comment — they require explicit security review and PRD amendment. | `Review` |
 | **SG-12.3** | **Mandatory Story Review Checklist.** Every PR adding or modifying any `*.stories.ts` or UI component must be checked against **Appendix A** below (both in general review and external adversarial security review) before merge. | `Review` |
 | **SG-12.4** | **Two-gate discipline.** Structural frontend changes, new primitives, and security-sensitive interaction surfaces follow Gate 1 (walkthrough) and Gate 2 (exact diff + test evidence) per [`docs/prds/README.md`](../../../README.md#implementation-review-gates). | `Review` |
 

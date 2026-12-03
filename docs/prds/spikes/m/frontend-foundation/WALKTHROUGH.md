@@ -4,7 +4,7 @@
 - **Scope:** Wave 0 Steps 2 to 5 ([prd_m](../../../prd_m.md#wave-0-prove-and-decide),
   [prd_m3a3](../../../prd_m3a3.md), [prd_m3b](../../../prd_m3b.md#tech-stack-spike))
 - **Companion draft:** [Frontend Style Guide & Story Review Checklist](STYLE_GUIDE.md)
-  (drafted here while `apps/dashboard/` remains empty; promoted to `apps/dashboard/STYLE_GUIDE.md` in Step 4)
+  (drafted here prior to Wave 0 Step 2 scaffolding; promoted to `apps/dashboard/STYLE_GUIDE.md` in Step 4)
 - **State:** Gate 1 design walkthrough for independent security and general PR review before any
   Wave 0 Step 2–5 code is generated or written.
 - **Operator decision recorded (`2026-12-03`):** **Option A** — wait for the
@@ -24,7 +24,7 @@
 | **Step 2B** | `dashboard-docs` | `apps/dashboard/svelte-docs/` (lock, manifest, `sections.json`, pages) verified via second-party re-derivation and `svelte_docs.py compare` | Step 2A (`dashboard-base`) merged |
 | **Step 3** | `wave0-tech-stack-spike` (throwaway spike; retained findings & probes in docs PR) | `docs/prds/spikes/m/tech-stack/` only (never edits `apps/dashboard/`); records Shared Frontend Qualification + `devtools` Qualification + feeds UI SDK decision + Tauri Qualification handoff | Step 2A merged (plus Rust toolchain pin under `prd_f` before Tauri half runs) |
 | **Step 4** | `dashboard-foundation-finish` | Promoted Storybook framework (and `devtools` only if every Step 3 & Step 4 check passes), `GENERATOR.finish.manifest`, updated production `package-lock.json` + review stamp, two-engine Chromium + WebKit test harness, ESLint rules (`apps/dashboard/eslint-rules/`), fixture-exclusion checks, `apps/dashboard/STYLE_GUIDE.md` | Step 3 Shared Frontend Qualification must-pass checks green |
-| **Step 5** | `dashboard-client-join` | `apps/dashboard/src/lib/client/` (typed transport-neutral `DashboardClient`, `(generation, link)` fence, strict JSON decoder, `loopback`/`native`/`fixture` transports), `apps/dashboard/scripts/fixture-server.mjs`, conformance & negative tests | Step 4 merged AND **Shared UI contract** (`apps/dashboard/src/lib/{contract,fixtures}/`) merged |
+| **Step 5** | `dashboard-client-join` | `apps/dashboard/src/lib/client/` (typed transport-neutral `DashboardClient`, `(generation, link)` fence, shared `$lib/contract/` decoder wrapper, `loopback`/`native`/`fixture` transports), `apps/dashboard/scripts/fixture-server.mjs`, conformance & negative tests | Step 4 merged (Shared UI contract `apps/dashboard/src/lib/{contract,fixtures}/` is already on `main`; any pending contract guard-set PR such as `#264` merged or aligned) |
 
 ### Strict non-overlap seams (never edited by Steps 2–5)
 
@@ -32,13 +32,19 @@
   `.github/workflows/dashboard*.yml`, `.sonarcloud.properties`, `tools/ci/sonar-project.properties`.
   Every Step 2–5 PR satisfies **Precondition 1** (touches nothing under `.github/`, `tools/dashboard/`,
   `tools/ci/`, or `.sonarcloud.properties`), verified via the GitHub PR files API command before merge.
-  If a Step 4 or Step 5 requirement needs a new CI job or gate update (for example, the `jsonschema`
-  4.26.0 differential job or `EXPECTED_HOST` bundle diff in `.github/workflows/dashboard.yml`), that
-  change is landed first as a separate reviewed tooling PR, never mixed into an `apps/dashboard/` PR.
-- **Shared UI contract:** `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`.
-  That lane merges into `apps/dashboard/` only **after Step 2A (`dashboard-base`) merges**, so
-  `sv create` runs in an empty `apps/dashboard/` directory and `GENERATOR.manifest` covers
-  generator-owned files exclusively.
+  If a Step 2, Step 4, or Step 5 requirement needs a tooling or CI update (for example, aligning
+  `tools/dashboard/generate.py`'s precheck for pre-existing `apps/dashboard/src/lib/{contract,fixtures}/`,
+  or adding the `jsonschema` 4.26.0 differential job and `EXPECTED_HOST` bundle diff in
+  `.github/workflows/dashboard.yml`), that change is landed first as a separate reviewed tooling PR,
+  never mixed into an `apps/dashboard/` PR.
+- **Shared UI contract:** `apps/dashboard/src/lib/contract/` (`49` files) and
+  `apps/dashboard/src/lib/fixtures/` (`194` files) are **already merged on `main`**. Step 2A
+  (`dashboard-base`) never edits those directories: `sv create --no-install` runs in a clean scratch
+  directory, captures `GENERATOR.md` and `GENERATOR.manifest` strictly from that clean generator
+  output, asserts zero path collision with `apps/dashboard/src/lib/{contract,fixtures}/`, and
+  overlays only generator-owned files into `apps/dashboard/`. Any Step 5 update to
+  `apps/dashboard/src/lib/fixtures/auth-file.schema.json` (which notes that the foundation lane owns
+  its final form) is coordinated explicitly with **Shared UI contract**.
 - **Host/daemon & launcher code:** `oc-sandbox`, `oc-bridge.py`, `oc_*`, `tests/`.
 - **Production Rust Tauri shell:** `apps/dashboard/src-tauri/` belongs to Wave 1 Tauri packaging
   after Step 3 Tauri Qualification passes; Step 3 probes Tauri exclusively in throwaway scratch under
@@ -51,17 +57,15 @@
 flowchart LR
     P235["PR #235\ndashboard-gates\n(Step 1)"] --> L1B["PRD L1a Slice 1B\nbox.py registries-only\n(uses merged #305 oc_egress)"]
     P235 --> REQ["Enable required check:\noc-sandbox dashboard / required"]
-    L1B --> S2A["Step 2A: dashboard-base\n(sv create in empty apps/dashboard/)"]
+    L1B --> S2A["Step 2A: dashboard-base\n(sv create in scratch + zero-collision\noverlay onto apps/dashboard/)"]
     REQ --> S2A
     S2A --> S2B["Step 2B: dashboard-docs\n(svelte-docs snapshot + 2nd-party compare)"]
-    S2A --> UIC["Shared UI contract merges\nsrc/lib/{contract,fixtures}/"]
     S2A --> S3["Step 3: Tech-Stack Spike\n(docs/prds/spikes/m/tech-stack/)"]
     S3 -->|"Shared Frontend Qual PASS"| S4["Step 4: Foundation Finish\n(Storybook, 2-engine harness,\nESLint rules, STYLE_GUIDE.md)"]
     S3 -->|"Shared Frontend Qual FAIL"| STOP["STOP all UI work;\nreturn to operator"]
     S3 -->|"Tauri Qual (after Shared PASS)"| SHELL["Settle shell order in prd_m\n& UI SDK choice in prd_m3a2"]
     S4 --> CONV["Conversion lane starts\n(presentational components)"]
-    S4 --> S5["Step 5: Typed Client Join\n(apps/dashboard/src/lib/client/)"]
-    UIC --> S5
+    S4 --> S5["Step 5: Typed Client Join\n(apps/dashboard/src/lib/client/\nover merged src/lib/{contract,fixtures}/)"]
     S5 --> W1UI["Wave 1 UI streams start"]
 ```
 
@@ -78,11 +82,19 @@ Host `npm`/`node` are never invoked directly against `apps/dashboard/`.
 
 ```text
 procedure seed_dashboard_base():
-    assert directory_absent_or_empty("apps/dashboard")
+    # Pre-existing files under apps/dashboard/ MUST be strictly limited to the merged
+    # Shared UI contract & fixtures trees (src/lib/contract/** and src/lib/fixtures/**).
+    # Any other file at apps/dashboard/ root or under src/ causes immediate refusal.
+    assert only_allowed_preexisting_trees(
+        "apps/dashboard",
+        allowed=["src/lib/contract/", "src/lib/fixtures/"],
+    )
     assert required_check_enabled("oc-sandbox dashboard / required")
     assert l1a_slice1b_registries_only_active()
 
-    # 1. Generate stock skeleton WITHOUT installing
+    # 1. Generate stock skeleton WITHOUT installing in a clean scratch directory
+    #    (align tools/dashboard/generate.py precheck in a prerequisite tooling PR if PR #235
+    #     requires strict emptiness of apps/dashboard/ rather than scratch-and-overlay)
     #    - Exact pinned tool: sv@<pinned_exact_version> (e.g., 1.7.1, subject to 7-day cooldown)
     #    - Template: minimal, TypeScript
     #    - Base add-ons ONLY: eslint, prettier, vitest (unit+component), playwright,
@@ -91,12 +103,20 @@ procedure seed_dashboard_base():
     #    - Explicitly OMITTED from base: storybook, devtools, tailwindcss, drizzle,
     #      better-auth, mdsvex, paraglide, enhanced-img
     #    - Flags: non-interactive (all answers on CLI) + --no-install
-    run_in_box(policy="registries-only", cmd=tools/dashboard/generate.py run ...)
+    scratch_gen = create_empty_scratch_dir()
+    run_in_box(policy="registries-only", cmd=tools/dashboard/generate.py run --out scratch_gen ...)
 
-    # 2. Capture generator manifest BEFORE any manual edit
-    #    Covers generator-owned files ONLY (exact relative paths + SHA-256 + command sequence)
-    run_in_box(policy="none", cmd=tools/dashboard/generate.py capture-manifest)
-    # Produces apps/dashboard/GENERATOR.md and apps/dashboard/GENERATOR.manifest
+    # 2. Capture generator manifest BEFORE overlay and BEFORE any manual edit
+    #    Covers generator-owned files ONLY (never includes src/lib/{contract,fixtures}/)
+    run_in_box(policy="none", cmd=tools/dashboard/generate.py capture-manifest scratch_gen)
+    # Produces GENERATOR.md and GENERATOR.manifest
+
+    # 2b. Assert zero path collision against existing apps/dashboard/src/lib/{contract,fixtures}/
+    #     and overlay generator-owned files + GENERATOR.{md,manifest} into apps/dashboard/
+    assert disjoint_paths(scratch_gen, existing_files("apps/dashboard"))
+    overlay_files(scratch_gen -> "apps/dashboard")
+    assert unchanged_tree("apps/dashboard/src/lib/contract")
+    assert unchanged_tree("apps/dashboard/src/lib/fixtures")
 
     # 3. Apply ONLY recorded departures (each logged with rationale in apps/dashboard/DEVIATIONS.md)
     apply_recorded_departures():
@@ -143,7 +163,7 @@ verify with `tools/dashboard/svelte_docs.py compare` from a `main` checkout.
 
 | Failure | Behavior (fail closed) | Recovery |
 |---|---|---|
-| `apps/dashboard/` non-empty before `sv create` | `generate.py` refuses immediately before invoking `sv` | Ensure Shared UI contract has not merged into `apps/dashboard/` yet; clean untracked scratch |
+| Unexpected files in `apps/dashboard/` outside `src/lib/{contract,fixtures}/`, or generator path collision with `src/lib/{contract,fixtures}/` | Precheck or collision check refuses immediately before overlay | Remove untracked/stray files; if a generator path collides with `src/lib/{contract,fixtures}/`, stop and coordinate before overlaying; if PR `#235`'s `generate.py` rejects `src/lib/{contract,fixtures}/`, land a small tooling PR updating its precheck to scratch-and-overlay first |
 | Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run `generate.py` and `gate.py` |
 | Candidate lockfile fails 7-day `--before` cooldown, OSV advisory, licence check, or non-registry spec | `lock_review.py` fails; zero packages installed | Pick newest version passing `--before` or wait for cooldown; never bypass with unreviewed override |
 | Precondition 1 check detects edit to `.github/`, `tools/dashboard/`, `tools/ci/`, or `.sonarcloud.properties` | Merge blocked | Split tooling changes into their own reviewed PR first |
@@ -330,15 +350,19 @@ with ESLint `RuleTester` in Vitest):
 | `oc/no-persistent-private-storage` | Forbids `localStorage`, `sessionStorage`, `indexedDB`, `document.cookie`, and `navigator.serviceWorker` in `src/` | `SG-03.3` |
 | `oc/no-devtools-auth-bypass` | Static check rejecting disabled `devtools` auth, static tokens, remote docks, or auth-disable env vars in committed files | `SG-11.6` |
 | Rollup `ocFixtureExclusionPlugin` | Fails any release build if `moduleParsed` sees any id under `src/lib/fixtures/` or `transport-fixture`, or if `VITE_OC_TRANSPORT=fixture` or `EXPECTED_HOST !== 'daemon'` in release mode | `SG-01.8`, `SG-11.7` |
-| Post-build check + positive control | Greps `build/` & sourcemaps for fixture marker and `fx6c1d` canary prefix; checks `static/` has no unexpected files; runs positive-control probe build importing 1 fixture frame to prove both build-graph and grep checks fail; diffs E2E vs release build proving only `EXPECTED_HOST` differs and release `EXPECTED_HOST === "daemon"` | `SG-01.8`, `SG-10.7` |
+| Post-build check + positive control | Greps `build/` & sourcemaps for fixture marker and `fx6c1d` canary prefix; checks `static/` has no unexpected files; runs positive-control probe build importing 1 fixture frame to prove both build-graph and grep checks fail; diffs E2E vs release build proving only `EXPECTED_HOST` differs and release `EXPECTED_HOST === "daemon"` | `SG-01.8`, `SG-11.7` |
 
 ---
 
 ## 4. Step 5: Typed Client Join (`apps/dashboard/src/lib/client/`)
 
-Step 5 begins only after **both** Step 4 (`dashboard-foundation-finish`) and **Shared UI contract**
-(`apps/dashboard/src/lib/{contract,fixtures}/`) are merged on `main`. It implements the exact client
-contract specified in [Shared UI contract §1.7, §1.8, §1.10, §2.5, §3.6, and §5](../ui-contract/WALKTHROUGH.md#17-client-shape-for-the-foundation-lane).
+Step 5 begins once Step 4 (`dashboard-foundation-finish`) is merged on `main` (the **Shared UI
+contract** files under `apps/dashboard/src/lib/{contract,fixtures}/` are already merged on `main`,
+and any pending contract guard-set PR such as `#264` is aligned before Step 5 merges). It
+implements the exact client contract specified in
+[Shared UI contract §1.7, §1.8, §1.10, §2.5, §3.6, and §5](../ui-contract/WALKTHROUGH.md#17-client-shape-for-the-foundation-lane),
+composing the merged contract parser, type guards, and semantic validator directly with zero
+duplicated parsing or semantic logic.
 
 ### 4.1 Module layout (all `.ts` modules held to 100% line and branch coverage)
 
@@ -347,65 +371,100 @@ apps/dashboard/src/lib/client/
   index.ts                 Public DashboardClient factory & re-exports
   types.ts                 Client-side types (Query<T>, SessionState, ClientEvent, Outcome<C>, ClientError)
   transport-select.ts      Compile-time transport & EXPECTED_HOST selection (fails release build on fixture)
-  parse-profile.ts         Strict JSON parsing profile (BOM, dup keys, floats, depth 16, surrogates, byte caps)
-  decode.ts                Single shared decoder: parse-profile -> envelope -> Ajv standalone -> semantic rules -> session echo
+  decode.ts                Single shared decoder composing $lib/contract/{parse,guards,semantic}.ts + envelope/session echo
   fence.ts                 Session-generation & link fence, monotonic+wall deadline tracker, retire()/bump_link()
   query-cache.ts           In-flight dedup (op+canonical+gen+link), stale-join state machine, 250ms pacing, backoff
-  client.ts                DashboardClient implementation: query(), live(), command(), events(), fetchPage(), pump()
+  client.ts                DashboardClient: shared contract.describe handshake + HOST_REFUSED latch, query(), live(), command(), events(), fetchPage(), pump()
   transport-loopback.ts    Loopback HTTP + NDJSON stream + serialized auth controller + throttled activity touch
-  transport-native.ts      Tauri v2 invoke/Channel adapter (dashboard_open, dashboard_read, per-op commands, HOST_REFUSED latch)
+  transport-native.ts      Tauri v2 invoke/Channel adapter (dashboard_open, dashboard_read, per-op commands, HOST_REFUSED bridge pass-through)
   transport-fixture.ts     In-process fixture transport (accepts frames as args; NEVER imports $lib/fixtures/**; excluded from release)
   *.spec.ts                Colocated 100% line + branch unit tests + cross-transport conformance suite
 
 apps/dashboard/scripts/
-  fixture-server.mjs       Loopback HTTP fixture server (outside src/; binds 127.0.0.1:0; refuses real $STATE)
-  fixture-server.spec.ts   Unit & negative tests (Content-Length, canary substitution, byte-for-byte faults, bootstrap code)
+  fixture-server.mjs       Loopback HTTP fixture server (outside src/; binds 127.0.0.1:0; refuses real $STATE; validates session/*.json against auth-file.schema.json)
+  fixture-server.spec.ts   Unit & negative tests (Content-Length, auth-file.schema.json validation, canary substitution, byte-for-byte faults, bootstrap code)
 ```
 
 ### 4.2 Core runtime flows (pseudocode)
 
-#### A. Strict single decoder (`decode.ts`)
+#### A. Single shared decoder composing `$lib/contract/` (`decode.ts`)
 
-Every transport passes raw `Uint8Array` bytes (already length-capped while streaming before UTF-8
-decoding: Request 20 KiB, Response 256 KiB, Event 64 KiB, Cursor 512 B) into `decodeFrame`:
+Per `$lib/contract/parse.ts` and
+[Shared UI contract §2.5](../ui-contract/WALKTHROUGH.md#25-parsing-one-profile-three-implementations),
+there is **exactly one TypeScript frame parser and semantic layer**. `decode.ts` never implements a
+second JSON scanner or inline semantic rule table; every transport passes raw `Uint8Array` bytes
+(already length-capped while streaming using `$lib/contract/schema/index.json` `limits`:
+`request_bytes: 20480`, `response_bytes: 262144`, `event_bytes: 65536`; cursor cap `512` bytes) into
+`decodeFrame`:
 
 ```text
-function decodeFrame(rawBytes, expectedKind, expectedSession, maxBytes):
-    if rawBytes.byteLength > maxBytes:
-        raise ProtocolError("FRAME_TOO_LARGE")
-    if starts_with_utf8_bom(rawBytes) or contains_nul(rawBytes):
-        raise ProtocolError("FRAME_INVALID")
-    text = strict_utf8_decode(rawBytes)            # fatal: true (rejects invalid UTF-8)
-    parsed = strict_json_parse(text, maxDepth=16): # custom scanner + parser over tokens:
-        - reject duplicate object keys at any depth (even when values match)
-        - reject any float / exponent / non-integer number; reject integers outside +/-(2^53 - 1)
-        - reject lone surrogate escapes (\uD800..\uDFFF unpaired)
-        - reject trailing tokens / depth > 16
-    assert closed_envelope(parsed, expectedKind)
-    assert compiled_ajv_validator(expectedKind)(parsed)  # from $lib/contract/ generated validators
-    assert semantic_rules(parsed):
-        - if response and !parsed.ok:
-            (field != undefined || reason != undefined) iff code == "START_INPUTS_INVALID"
-        - all string bounds verified by ucs2length (code points) + UTF-8 byte length (never .length)
-        - contract == "oc.dashboard@1", minor == PINNED_MINOR
+import { parseFrame } from '$lib/contract/parse';
+import { errorGuard, eventGuards, guardFor, requestGuards, responseGuards } from '$lib/contract/guards';
+import { validateFrame } from '$lib/contract/semantic';
+import schemaIndex from '$lib/contract/schema/index.json';
+
+function decodeFrame(rawBytes, expectedKind, requestOp, expectedSession, maxBytes):
+    # 1. Exact single strict parse profile (stage order fixed in parse.ts:
+    #    size -> encoding -> depth -> scan -> build; rejects empty, oversize, BOM,
+    #    invalid UTF-8, depth > 16, duplicate keys, floats, unsafe ints, lone surrogates)
+    parsedResult = parseFrame(rawBytes, maxBytes)
+    if !parsedResult.ok:
+        raise ProtocolError(parsedResult.code, parsedResult.reason)
+    parsed = parsedResult.value
+
+    # 2. Envelope kind & dispatch ref lookup from schemaIndex.dispatch
+    #    - request:  ref = schemaIndex.dispatch.requests[parsed.op],  guard = guardFor(requestGuards, parsed.op)
+    #    - response (ok === true):  ref = schemaIndex.dispatch.responses[requestOp], guard = guardFor(responseGuards, requestOp)
+    #    - response (ok === false): ref = schemaIndex.dispatch.errors,               guard = errorGuard
+    #    - event:    ref = schemaIndex.dispatch.events[parsed.event], guard = guardFor(eventGuards, parsed.event)
+    (ref, guard) = resolve_dispatch_and_guard(parsed, expectedKind, requestOp)
+    if ref == null:
+        raise ProtocolError("FRAME_INVALID", "dispatch")
+
+    # 3. Single schema + full semantic validation via $lib/contract/semantic.ts:validateFrame
+    #    Runs Ajv standalone guard FIRST, then the complete semantic.ts rule table
+    #    (OperatorIdent, HostUrl, x-oc-max-bytes, exact error.field + error.reason iff
+    #    START_INPUTS_INVALID, checkActions, checkStartInputs, unicode-policy.json, etc.)
+    semResult = validateFrame(parsed, ref, requestOp, (_ref, frame) => guard(frame))
+    if !semResult.ok:
+        raise ProtocolError(semResult.code, semResult.rule)
+
+    # 4. Exact contract & minor pin check (no skew tolerance per DP-02)
+    if parsed.contract != schemaIndex.contract or parsed.minor != schemaIndex.minor:
+        raise ProtocolError("FRAME_INVALID", "version")
+
+    # 5. Exact session echo verification (stateful; intentionally outside semantic.ts)
     if expectedSession != null and !deep_equal(parsed.session, expectedSession):
         raise SessionEchoMismatch()                # caller MUST retire() immediately
     return parsed
 ```
 
-#### B. Fence, stale-join reads, commands, and event pump (`fence.ts`, `query-cache.ts`, `client.ts`)
+#### B. Shared session handshake, fence, stale-join reads, commands, and event pump (`fence.ts`, `query-cache.ts`, `client.ts`)
 
 The client implements the exact pseudocode of
 [Shared UI contract §1.10](../ui-contract/WALKTHROUGH.md#110-pseudocode) with these non-negotiable
 invariants:
 
-1. **Synchronous retirement (`retire()`):** increments `fence.generation` synchronously BEFORE any
+1. **Shared `contract.describe` startup verification & `HOST_REFUSED` latch (all transports):**
+   Immediately after `transport.open()` establishes a session on **either `loopback` or `native`**
+   (and `fixture` in test builds), `client.ts` issues `query.contract.describe` before marking the
+   session `ready` or dispatching any view query, command, or event stream:
+   - Requires exact equality on `contract === schemaIndex.contract` (`"oc.dashboard@1"`),
+     `minor === schemaIndex.minor`, `schema_sha256 === PINNED_SCHEMA_SHA256` (from
+     `$lib/contract/schema/DIGEST`), and `host === EXPECTED_HOST`.
+   - If `host !== EXPECTED_HOST` (or the native Rust bridge returns `HOST_REFUSED`), `client.ts`
+     latches `HOST_REFUSED` for the lifetime of the process, closes/retires the session, refuses
+     all subsequent queries, commands, and stream reconnects (zero retries), and exposes
+     `host_unavailable` / refused state.
+   - If `contract`, `minor`, or `schema_sha256` mismatches, `client.ts` retires the session and
+     enters unrecoverable `CONTRACT_MISMATCH` / `host_unavailable` without retrying.
+2. **Synchronous retirement (`retire()`):** increments `fence.generation` synchronously BEFORE any
    `await`; aborts all `AbortController`s; closes the event stream; cancels every pace/backoff/expiry
    timer; clears all cached query data, drafts, and pending confirmations; rejects in-flight commands
    as `OUTCOME_UNKNOWN`; triggers `onRetire` (views use Svelte `flushSync` on `pagehide`/hide so no
    private rows survive in bfcache). Every `await` captures `gen = fence.generation` and drops
    results silently if `gen !== fence.generation`.
-2. **Link bump vs `stream.reset` (`bump_link()` / `mark_stale()`):**
+3. **Link bump vs `stream.reset` (`bump_link()` / `mark_stale()`):**
    - Reconnect calls `bump_link()` (increments `fence.link`, cancels open confirmation modals, calls
      `mark_stale()`).
    - `stream.reset` calls `mark_stale()` directly without incrementing `fence.link`.
@@ -414,7 +473,7 @@ invariants:
      pre-event fetch even on non-abortable transports like Tauri `invoke`), drops held
      `inbox.artifact` pages without refetching them, and schedules bounded refetch (`bound views`
      first, 250 ms pace floor, 250 ms..8 s jittered backoff).
-3. **Keyed invalidation & bound-view arming:**
+4. **Keyed invalidation & bound-view arming:**
    - Each query entry tracks `pending_seq`, `snapshot_seq`, `topics`, and optional exact `key`
      (`request_id` for `approval.get`, `item_id` for `inbox.get`/`inbox.artifact`).
    - A concerning invalidate (`seq > snapshot_seq`) raises `pending_seq` and immediately clears
@@ -429,19 +488,19 @@ invariants:
      normal Tier B leaf), arming is restored with accumulated dwell kept; any change requires a
      fresh `event.isTrusted === true` activation and 750 ms visible dwell via shared
      `src/lib/contract/arming.ts`.
-4. **Evidence pager (`fetchPage()`):** The ONLY caller of `load()` outside `request_cycle()`.
+5. **Evidence pager (`fetchPage()`):** The ONLY caller of `load()` outside `request_cycle()`.
    Invoked exclusively from a trusted (`event.isTrusted === true`) pager activation on a visible
    page (zero prefetch; pager is `data-agent-hidden`). Refuses dispatch from agent continuations.
    On `STALE_ITEM_REVISION`, leaves the page unfetched, keeps Approve disabled, shows host-voice
    error text, and schedules `request_cycle` for `inbox.get`.
-5. **Operator-only commands (`command()`):** Refuses agent-originated continuations and withholds
+6. **Operator-only commands (`command()`):** Refuses agent-originated continuations and withholds
    CSRF there. Mints one 22–64 char base64url `idempotency_key` per operator activation, echoes the
    exact displayed `binding`, retries up to 3 attempts within 60 s ONLY on `OPERATION_UNSETTLED`,
    `CONTROLLER_UNAVAILABLE`, `NetworkError`, or `Timeout` with identical key and body, and maps
    ambiguous failures or generation bumps to `OUTCOME_UNKNOWN`. Never retries conflicts or
    validation refusals (`START_INPUTS_INVALID`, `STALE_APPROVAL_REVISION`, `STALE_ITEM_REVISION`,
    `DIGEST_MISMATCH`, `TARGET_CHANGED`, `EVIDENCE_NOT_VIEWED`, `CONTENT_TOO_LARGE_NO_APPROVE`).
-6. **Event pump (`pump()`):** Single stream per generation, multicast to consumer queues (64-frame
+7. **Event pump (`pump()`):** Single stream per generation, multicast to consumer queues (64-frame
    bound; overflow yields `stream.reset` to that consumer). 15 s heartbeat, 45 s silence ->
    disconnect + `bump_link()`. Partial trailing bytes discarded unparsed -> `disconnected`. Three
    consecutive malformed frames -> `stream_failed` (stops reconnect loop). `epoch` change ->
@@ -464,6 +523,8 @@ invariants:
   `\n` discards trailing bytes unparsed and emits `disconnected`.
 - Trusted operator input triggers throttled `POST /api/auth/activity` (at most once per 60 s; never
   from agent continuations).
+- Runs the shared `contract.describe` startup verification and `HOST_REFUSED` latch in `client.ts`
+  (§4.2 B.1) before exposing a `ready` session.
 
 #### D. Native Tauri transport (`transport-native.ts`)
 
@@ -471,8 +532,9 @@ invariants:
   `dashboard_read` (queries only), and one command per privileged op (`dashboard_approval_decide`,
   `dashboard_inbox_resolve`, `dashboard_workflow_start`).
 - Event stream arrives over a Tauri `Channel` (one whole frame per message).
-- Validates `contract.describe.host === EXPECTED_HOST`; on mismatch (or Rust `HOST_REFUSED`),
-  latches `HOST_REFUSED` for the process with no retry.
+- Propagates Rust bridge `HOST_REFUSED` errors directly into `client.ts`'s process-wide latch, and
+  runs the shared `contract.describe` verification (§4.2 B.1) as defense in depth after
+  `bridge.hello_begin` / `bridge.hello`.
 
 #### E. Fixture transport (`transport-fixture.ts`) & loopback fixture server (`scripts/fixture-server.mjs`)
 
@@ -483,6 +545,12 @@ invariants:
   - binds one ephemeral loopback port (`127.0.0.1:0`),
   - refuses to start if pointed at any real `$STATE`, real daemon socket, or host runtime path,
   - loads ONLY scenarios listed in `apps/dashboard/src/lib/fixtures/manifest.json`,
+  - validates loaded auth-plane fixtures (`session/*.json`) against
+    `apps/dashboard/src/lib/fixtures/auth-file.schema.json` (strict closed object, `_fixture_marker`,
+    32-char `read_session_id` / `canary`, 43-char `csrf_token` / bootstrap `code`, bounded
+    `expires_in_ms`; `auth-file.schema.json` is already on `main` noting that the foundation lane
+    owns its final form — any Step 5 refinement to that schema is coordinated with **Shared UI
+    contract**),
   - mints a fresh CSPRNG single-use bootstrap code per server run,
   - rejects negative, non-numeric, or oversized `Content-Length` (> 20 KiB for requests, > 4 KiB
     for auth/CSP reports) before reading the body and escapes all logged fields,
@@ -526,7 +594,7 @@ invariants:
 |---|---|---|---|
 | **Gate / Tooling** | `tools/dashboard/gate.py`, `lock_review.py`, `box.py mcp` | 0 findings, exact pins, 7-day cooldown, offline MCP | Disallowed agent file fails; semver range fails; inline Sonar suppression / CR fails; `playground-link` dropped |
 | **ESLint Rules** | Vitest + ESLint `RuleTester` | 100% line & branch on `apps/dashboard/eslint-rules/*.mjs` | Positive & negative cases for every rule (`SG-01`..`SG-11`) |
-| **Unit (`*.spec.ts`)** | Vitest (Node) | **100% line & 100% branch** on `src/lib/client/*.ts`, `scripts/fixture-server.mjs`, and `src/lib/contract/*.ts` | Every `parse-profile` rejection (BOM, dup key, float, unsafe int, depth 17, lone surrogate, NUL, oversize); every fence/stale-join/backoff/retry/idempotency/clock-jump case; V7/V9/V11–V14/V16 conformance over all 3 transports |
+| **Unit (`*.spec.ts`)** | Vitest (Node) | **100% line & 100% branch** on `src/lib/client/*.ts`, `scripts/fixture-server.mjs`, and `src/lib/contract/*.ts` | Every `$lib/contract/parse.ts` (`parseFrame`) and `semantic.ts` (`validateFrame`) refusal path wired through `decode.ts`; shared `contract.describe` version/digest/host check + `HOST_REFUSED` latch on both `loopback` and `native`; every fence/stale-join/backoff/retry/idempotency/clock-jump case; V7/V9/V11–V14/V16 conformance over all 3 transports; `auth-file.schema.json` validation |
 | **Component (`*.svelte.spec.ts`)** | Storybook + Vitest Browser (**Chromium + WebKit**) | Every state on states sheet + both themes + both densities + hostile fixtures + axe a11y | Async `await` boundary story; early-action test under CPU throttling proving 0 lost clicks; synthetic (`isTrusted=false`) activation rejected; keyboard/AT activation passes |
 | **E2E (`*.e2e.ts`)** | Playwright (**Chromium + WebKit**) against built static SPA + `fixture-server.mjs` | Primary jobs, enforcing CSP (0 violations), `TZ=America/Chicago`, `retries: 0`, zero banned waits | Held reply across logout & fresh login; held reply across reconnect (`bump_link`); mid-frame stream cut; `pagehide` + Back/Forward showing zero private rows; 320 px reflow |
 | **Release & Artifact Checks** | Build pipeline + CI | Fixture exclusion + `EXPECTED_HOST` + `devtools` absence | Positive-control fixture-import build MUST fail; release build with `EXPECTED_HOST=fixture` MUST fail; E2E vs release diff allows ONLY `EXPECTED_HOST` |
