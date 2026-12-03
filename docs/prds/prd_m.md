@@ -223,9 +223,11 @@ In order:
       [prd_k](prd_k.md#later-runtime-layout) and is needed before the Wave 1 daemon port, not
       before steps 2 to 5.
 - [ ] **Step 2: seed the common base** ([prd_m3a3](prd_m3a3.md#skeleton)). Generate the stock
-      `sv create` project in that home with the settled add-ons only, without installing, and
-      with async Svelte on. Record the pinned command sequence and the generator manifest.
-      Resolve the base into a candidate lockfile, review that exact graph under
+      `sv create` project in a clean scratch directory with the settled add-ons only, without
+      installing, and with async Svelte on; record the pinned command sequence and generator
+      manifest from that clean output, assert zero path collision with the already-merged
+      `apps/dashboard/src/lib/{contract,fixtures}/` trees, and overlay generator-owned files into
+      `apps/dashboard/`. Resolve the base into a candidate lockfile, review that exact graph under
       [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
       not in the base. Nothing is built on it yet. The resolve is a networked step: it waits for
       the [egress relay](#wave-0-egress-relay) below.

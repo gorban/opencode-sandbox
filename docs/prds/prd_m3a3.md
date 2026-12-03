@@ -227,19 +227,25 @@ Who may start, and when:
 
 ### Skeleton
 
-- [ ] **Generate without installing.** Generate the base in the [code home](#code-home) with a
-      recorded sequence of commands: `sv create` (the `minimal` template, TypeScript) with the
-      base add-ons. Every command names its tool at an exact version, gives every answer on the
-      command line, and passes the option that skips installation, which is `--no-install` for
-      `sv create`. None may resolve `@latest` or a version range, none may prompt, and none may
-      install. Installing is always a separate, explicit step.
+- [ ] **Generate without installing (scratch-and-overlay around merged contract/fixtures).** Verify
+      that any pre-existing files in the [code home](#code-home) lie strictly under the already-merged
+      `apps/dashboard/src/lib/{contract,fixtures}/` trees, then run the recorded command sequence
+      (`sv create`, `minimal` template, TypeScript, base add-ons) in a clean empty scratch directory.
+      Every command names its tool at an exact version, gives every answer on the command line, and
+      passes the option that skips installation, which is `--no-install` for `sv create`. None may
+      resolve `@latest` or a version range, none may prompt, and none may install. Installing is
+      always a separate, explicit step.
 - [ ] **`ai-tools` is answered for Claude Code only**: individual tools, the local MCP setup, the
       instruction file, and no opt-in skill. No other client is selected. The OpenCode client is
       never selected, because selecting it writes a project configuration that loads its plugin
       ([decisions below](#open-decisions)).
-- [ ] **Capture the generator manifest.** Straight after generation and before any edit, record
-      a manifest of the generated files with their hashes, beside the command sequence. It
-      covers generator-owned files only. The spike reruns the commands and compares against it.
+- [ ] **Capture the generator manifest and overlay without collision.** Straight after generation in
+      the clean scratch directory and before overlay or any edit, record `GENERATOR.md` and
+      `GENERATOR.manifest` with file hashes beside the command sequence so the manifest covers
+      generator-owned files only (never `src/lib/{contract,fixtures}/`). Assert zero path collision
+      against `apps/dashboard/src/lib/{contract,fixtures}/`, then overlay the generator-owned files
+      into `apps/dashboard/` without modifying `src/lib/{contract,fixtures}/`. The spike reruns the
+      commands in scratch and compares against `GENERATOR.manifest`.
 - [ ] **Apply the recorded departures.** Then make the changes the deviation register lists.
       They include exact version pins in `package.json` and the locally installed MCP package,
       so the lockfile is produced from the project as it will be committed.
