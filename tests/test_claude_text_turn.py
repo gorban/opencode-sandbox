@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 from threading import Event, Thread
 import time
+from typing import cast
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ from e2e.claude_named_text_launcher import FixtureTurn
 from oc_claude import text_turn
 from oc_claude.session_adapter import ClaudeTextAdapter
 from oc_claude.text_protocol import NativeText, TextWireError
-from oc_claude.text_turn import RetirementWitness, StockRequestTarget, TurnRefused
+from oc_claude.text_turn import RetirementWitness, StockRequestTarget, TurnRefused, WriteWitness
 from oc_providers.catalog import ResolvedLaunchPlan
 from oc_providers.contracts import (
     ActiveBinding, ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState,
@@ -41,10 +42,10 @@ class PrivateClaudeTextTests(unittest.TestCase):
         self.root = Path(private.name)
         self.route = ClaudeTextAdapter("personal", "claude-fixture")
 
-    def issue(self, *, route=None, deadline=None):
+    def issue(self, *, route=None, deadline=None, generation="generation-1", epoch="epoch-1", exposure="0" * 64):
         route = self.route if route is None else route
         return route.issue_grant(
-            self.root, credential_generation="generation-1", selection_epoch="epoch-1", exposure_digest="0" * 64,
+            self.root, credential_generation=generation, selection_epoch=epoch, exposure_digest=exposure,
             deadline=time.monotonic() + 10 if deadline is None else deadline,
             request_target=StockRequestTarget(
                 port=8401, token="fixture-only-token", instructions_digest=sha256(b"fixture instructions").hexdigest(),
@@ -743,6 +744,380 @@ class PrivateClaudeTextTests(unittest.TestCase):
         self.assertIsNone(grant.receive())
         with self.assertRaisesRegex(TurnRefused, "delivery_closed"):
             self.commit(grant, checkpoint)
+
+    def prepared_binding(self):
+        return PreparedRouteBinding(
+            registration=ActiveBinding(
+                provider="claude", registration_id="registration-1", generation="generation-1",
+                label="personal", selection_epoch="epoch-1",
+            ),
+            auth_mode="subscription", model=self.route.model, route_policy="fixture-text",
+            worker_incarnation="worker-1", turn="turn-1", config_digest="a" * 64,
+            placement_digest="b" * 64, exposure_digest="0" * 64,
+        )
+
+    def issue_prepared(self, *, binding=None, **issuance):
+        approved = self.prepared_binding() if binding is None else binding
+        route = replace(self.route, prepared_binding=approved)
+        return self.issue(route=route, **issuance)
+
+    def prepared_grant(self):
+        grant = self.issue_prepared()
+        self.addCleanup(grant.close)
+        return grant
+
+    def prepared_turn(self, grant, holder, *, binding=None, check=checkpoint, raw=None):
+        return text_turn.run_prepared_text_turn(
+            self.stock_request("Describe a notebook") if raw is None else raw,
+            binding=self.prepared_binding() if binding is None else binding,
+            grant=grant, run_holder=holder, checkpoint=check,
+        )
+
+    def fixture_holder(self, grant, request, check):
+        check()
+        result = FixtureTurn(grant.workspace, _grant=grant).run(request)
+        check()
+        return result.reply, result.retirement
+
+    def send_prepared_fixture(self, grant, child, pidfd, request, check):
+        return grant.send(
+            request=request, session="1" * 32, challenge="2" * 32, fd=child.stdin.fileno(),
+            pid=child.pid, pidfd=pidfd, verify=checkpoint, checkpoint=check, local_cancelled=lambda: False,
+        )
+
+    def assert_no_prepared_delivery(self, grant, *, expect_claim=False, expect_settlement=False):
+        self.assertEqual(self.record(grant, grant.claim_name).exists(), expect_claim)
+        self.assertEqual(self.record(grant, grant.settlement_name).exists(), expect_settlement)
+        self.assertIsNone(grant.receive())
+
+    def test_prepared_turn_uses_one_holder_and_returns_only_the_settled_reply(self):
+        grant = self.prepared_grant()
+        holder_calls = []
+
+        def hold(request, check):
+            holder_calls.append(grant.verify_request(request))
+            return self.fixture_holder(grant, request, check)
+
+        approved = self.prepared_binding()
+        copied = replace(approved, registration=replace(approved.registration))
+        answer = self.prepared_turn(grant, hold, binding=copied)
+        self.assertEqual(holder_calls, ["Describe a notebook"])
+        self.assertIn(b"fixture: Describe a notebook", answer)
+        claim = self.record(grant, grant.claim_name).read_bytes()
+        settlement = json.loads(self.record(grant, grant.settlement_name).read_bytes())
+        recorded_scope = json.loads(claim)["binding"]
+        self.assertEqual(set(recorded_scope), {
+            "route", "model", "job", "lease", "credential_generation", "selection_epoch", "exposure_digest",
+        })
+        self.assertEqual(settlement["claim_digest"], sha256(claim).hexdigest())
+        self.assertEqual(settlement["reply_digest"], sha256(answer).hexdigest())
+        self.assertIsNone(grant.receive())
+
+    def test_prepared_turn_refuses_other_authority_before_callbacks(self):
+        grant = self.prepared_grant()
+        binding = self.prepared_binding()
+        wrong_registrations = (
+            replace(binding.registration, provider="google"),
+            replace(binding.registration, label="work"),
+            replace(binding.registration, generation="generation-2"),
+            replace(binding.registration, selection_epoch="epoch-2"),
+        )
+        wrong_bindings = [replace(binding, registration=record) for record in wrong_registrations]
+        wrong_bindings.extend((
+            replace(binding, auth_mode="api_key"), replace(binding, model="wrong-model"),
+            replace(binding, exposure_digest=None), replace(binding, exposure_digest="f" * 64),
+        ))
+        with patch.object(grant, "_authorize_request") as authorize:
+            for wrong in wrong_bindings:
+                with self.subTest(wrong=wrong):
+                    with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                        self.prepared_turn(grant, self.fail, binding=wrong)
+            authorize.assert_not_called()
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_refuses_all_changes_to_full_approval_before_callbacks(self):
+        approved = self.prepared_binding()
+        changed = {
+            "registration": replace(approved.registration, registration_id="registration-2"),
+            "route_policy": "different-policy",
+            "worker_incarnation": "worker-2",
+            "turn": "turn-2",
+            "config_digest": "c" * 64,
+            "placement_digest": "d" * 64,
+        }
+        for field, value in changed.items():
+            with self.subTest(field=field), self.issue_prepared(binding=approved) as grant:
+                other = replace(approved, **{field: value})
+                with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                    self.prepared_turn(grant, self.fail, binding=other, check=self.fail)
+                self.assertFalse(grant.is_set())
+                self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_issuance_refuses_stale_grant_values_without_opening_resources(self):
+        changes = ({"generation": "generation-2"}, {"epoch": "epoch-2"}, {"exposure": "f" * 64})
+        with patch.object(text_turn.HostGrant, "_open") as open_grant:
+            for values in changes:
+                with self.subTest(values=values):
+                    with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                        self.issue_prepared(**values)
+            open_grant.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_prepared_issuance_requires_exposure_and_rejects_an_invalid_direct_binding(self):
+        approved = replace(self.prepared_binding(), exposure_digest=None)
+        target = StockRequestTarget(8401, "fixture-only-token", "a" * 64, 1024)
+        with patch.object(text_turn.HostGrant, "_open") as open_grant:
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                self.issue_prepared(binding=approved)
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                text_turn.HostGrant(
+                    self.root, route=self.route.scoped_id, model=self.route.model, credential_generation="generation-1",
+                    selection_epoch="epoch-1", exposure_digest="0" * 64, deadline=1, request_target=target,
+                    prepared_binding=object(),
+                )
+            open_grant.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_prepared_and_legacy_grants_refuse_crossed_authorization(self):
+        legacy = self.grant()
+        prepared = self.prepared_grant()
+        with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+            self.prepared_turn(legacy, self.fail, check=self.fail)
+        raw = self.stock_request("Legacy fixture prompt")
+        request = self.route.lower_request(raw, grant=legacy)
+        self.assertEqual(legacy.verify_request(request), "Legacy fixture prompt")
+        with patch.object(text_turn, "lower_stock_request") as lower:
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_required"):
+                self.route.lower_request(raw, grant=prepared)
+            lower.assert_not_called()
+        self.assertFalse(prepared.is_set())
+        self.assert_no_prepared_delivery(prepared)
+
+    def test_prepared_turn_refuses_invalid_arguments_and_wire_without_claim(self):
+        grant = self.prepared_grant()
+        with self.assertRaisesRegex(TurnRefused, "prepared_turn_callbacks_invalid"):
+            self.prepared_turn(grant, None, check=self.fail)
+        with self.assertRaisesRegex(TurnRefused, "prepared_turn_callbacks_invalid"):
+            self.prepared_turn(grant, self.fail, check=False)
+        with self.assertRaises(TextWireError):
+            self.prepared_turn(grant, self.fail, raw=b"malformed")
+        self.assertFalse(grant.is_set())
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_requires_exact_binding_and_grant_objects(self):
+        grant = self.prepared_grant()
+        binding = self.prepared_binding()
+        for supplied_binding, supplied_grant in ((object(), grant), (binding, object())):
+            with self.subTest(binding_type=type(supplied_binding), grant_type=type(supplied_grant)):
+                with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                    self.prepared_turn(supplied_grant, self.fail, binding=supplied_binding, check=self.fail)
+        with patch.object(grant, "binding", object()):
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_binding_mismatch"):
+                self.prepared_turn(grant, self.fail, check=self.fail)
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_checks_authority_before_binding_and_before_holder(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage), self.issue_prepared() as grant:
+                checks = 0
+
+                def veto():
+                    nonlocal checks
+                    checks += 1
+                    if checks == stage:
+                        raise TurnRefused("fixture_owner_veto")
+
+                with self.assertRaisesRegex(TurnRefused, "fixture_owner_veto"):
+                    self.prepared_turn(grant, self.fail, check=veto)
+                self.assertEqual(grant.is_set(), stage == 2)
+                self.assert_no_prepared_delivery(grant)
+                if stage == 2:
+                    with self.assertRaisesRegex(TurnRefused, "grant_issuer_retired"):
+                        self.prepared_turn(grant, self.fail)
+
+    def test_prepared_turn_veto_in_send_checkpoint_writes_nothing(self):
+        grant = self.prepared_grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        claim = self.record(grant, grant.claim_name)
+
+        def veto():
+            if claim.exists():
+                raise TurnRefused("fixture_owner_veto")
+
+        def hold(request, check):
+            try:
+                return self.send_prepared_fixture(grant, child, pidfd, request, check)
+            finally:
+                child.stdin.close()
+                child.wait(3)
+
+        with self.assertRaisesRegex(TurnRefused, "fixture_owner_veto"):
+            self.prepared_turn(grant, hold, check=veto)
+        self.assertEqual(child.stdout.read(), b"")
+        self.assertTrue(grant.is_set())
+        self.assert_no_prepared_delivery(grant, expect_claim=True)
+
+    def test_prepared_turn_veto_at_final_checkpoint_exports_nothing(self):
+        grant = self.prepared_grant()
+        settlement = self.record(grant, grant.settlement_name)
+
+        def veto():
+            if settlement.exists():
+                raise TurnRefused("fixture_owner_veto")
+
+        def hold(request, check):
+            return self.fixture_holder(grant, request, check)
+
+        with self.assertRaisesRegex(TurnRefused, "fixture_owner_veto"):
+            self.prepared_turn(grant, hold, check=veto)
+        self.assertTrue(grant.is_set())
+        self.assert_no_prepared_delivery(grant, expect_claim=True, expect_settlement=True)
+
+    def test_prepared_turn_malformed_holder_result_and_failure_close_the_grant(self):
+        reply = NativeText("synthetic", 1, 1, "a" * 64)
+        malformed = RetirementWitness(cast(WriteWitness, None))
+        for result in (None, (reply,), [reply, malformed], (None, malformed), (reply, None), (reply, malformed)):
+            with self.subTest(result_type=type(result)), self.issue_prepared() as grant:
+                with self.assertRaisesRegex(TurnRefused, "native_retirement_unverified"):
+                    self.prepared_turn(grant, lambda *_: result)
+                self.assertTrue(grant.is_set())
+                self.assert_no_prepared_delivery(grant)
+
+        with self.issue_prepared() as grant:
+            def failed_holder(*_):
+                raise OSError("fixture failure")
+
+            with self.assertRaisesRegex(OSError, "fixture failure"):
+                self.prepared_turn(grant, failed_holder)
+            self.assertTrue(grant.is_set())
+            self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_refuses_wrong_retirement_after_a_real_claim(self):
+        for error in ("native_retirement_unverified", "grant_reply_mismatch"):
+            with self.subTest(error=error), self.issue_prepared() as grant:
+                def hold(request, check):
+                    reply, retirement = self.fixture_holder(grant, request, check)
+                    written = (cast(WriteWitness, None) if error == "native_retirement_unverified"
+                               else replace(retirement.write, claim_digest="f" * 64))
+                    return reply, RetirementWitness(written)
+
+                with self.assertRaisesRegex(TurnRefused, error):
+                    self.prepared_turn(grant, hold)
+                self.assertTrue(grant.is_set())
+                self.assert_no_prepared_delivery(grant, expect_claim=True)
+
+    def test_prepared_turn_missing_committed_reply_is_a_fixed_refusal(self):
+        grant = self.prepared_grant()
+
+        def hold(request, check):
+            return self.fixture_holder(grant, request, check)
+
+        with patch.object(grant, "receive", return_value=None) as receive:
+            with self.assertRaisesRegex(TurnRefused, "prepared_turn_reply_missing"):
+                self.prepared_turn(grant, hold)
+            receive.assert_called_once_with()
+        settlement = self.record(grant, grant.settlement_name)
+        self.assertTrue(settlement.exists())
+        self.assertIn(b"fixture: Describe a notebook", grant.receive())
+        self.assertIsNone(grant.receive())
+
+    def test_prepared_turn_ordinary_cleanup_error_preserves_the_primary_failure(self):
+        grant = self.prepared_grant()
+
+        def fail(*_):
+            raise TurnRefused("fixture_holder_failed")
+
+        with patch.object(grant, "_cancel_prepared_request", side_effect=OSError("private fixture detail")):
+            with self.assertRaisesRegex(TurnRefused, "fixture_holder_failed") as failure:
+                self.prepared_turn(grant, fail)
+        self.assertEqual(failure.exception.__notes__, ["prepared_turn_cancellation_failed"])
+        self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_turn_interrupt_cancels_only_after_atomic_publication(self):
+        original = text_turn.HostGrant.__setattr__
+        for published in (False, True):
+            with self.subTest(published=published), self.issue_prepared() as grant:
+                def interrupt(instance, name, value):
+                    if instance is grant and name == "_request":
+                        if published:
+                            original(instance, name, value)
+                        raise KeyboardInterrupt("fixture authorization interrupt")
+                    original(instance, name, value)
+
+                with patch.object(text_turn.HostGrant, "__setattr__", interrupt):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "fixture authorization interrupt"):
+                        self.prepared_turn(grant, self.fail)
+                self.assertEqual(grant.is_set(), published)
+                self.assert_no_prepared_delivery(grant)
+
+    def test_prepared_duplicate_does_not_cancel_or_take_the_first_turn(self):
+        grant = self.prepared_grant()
+        child, pidfd = self.open_stdin_child(grant.workspace)
+        ready, resume = Event(), Event()
+        answers, errors = [], []
+
+        def hold(request, check):
+            ready.set()
+            if not resume.wait(5):
+                raise RuntimeError("fixture holder release missing")
+            written = self.send_prepared_fixture(grant, child, pidfd, request, check)
+            child.stdin.close()
+            self.assertEqual(child.wait(3), 0)
+            self.assertIn(b"Describe a notebook", child.stdout.read())
+            reply = NativeText("synthetic first reply", 1, 1, "a" * 64)
+            return reply, grant.confirm_retirement(written, pidfd, reply, check_reaped=lambda: child.returncode == 0)
+
+        def first():
+            try:
+                answers.append(self.prepared_turn(grant, hold))
+            except Exception as error:
+                errors.append(error)
+
+        thread = Thread(target=first)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(5))
+            with self.assertRaisesRegex(TurnRefused, "grant_request_already_bound"):
+                self.prepared_turn(grant, self.fail)
+            self.assertFalse(grant.is_set())
+            self.assert_no_prepared_delivery(grant)
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(answers), 1)
+        self.assertIn(b"synthetic first reply", answers[0])
+        self.assertIsNone(grant.receive())
+
+    def test_conditional_cancel_rejects_a_nonissuer_with_the_exact_marker(self):
+        grant = self.prepared_grant()
+
+        def hold(request, check):
+            marker = grant._request.marker
+            child = os.fork()
+            if child == 0:
+                try:
+                    with self.assertRaisesRegex(TurnRefused, "grant_issuer_required"):
+                        self.prepared_turn(grant, self.fail, check=self.fail)
+                    with self.assertRaisesRegex(TurnRefused, "grant_issuer_required"):
+                        grant._cancel_prepared_request(marker)
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            self.assertEqual(os.waitpid(child, 0), (child, 0))
+            return self.fixture_holder(grant, request, check)
+
+        answer = self.prepared_turn(grant, hold)
+        self.assertIn(b"fixture: Describe a notebook", answer)
+
+    def test_conditional_cancel_does_not_own_a_legacy_request(self):
+        grant = self.grant()
+        raw = self.stock_request("Describe a notebook")
+        request = self.route.lower_request(raw, grant=grant)
+        grant._cancel_prepared_request(None)
+        self.assertFalse(grant.is_set())
+        self.assertEqual(grant.verify_request(request), "Describe a notebook")
 
 
 class ClaudeTextAdapterTests(unittest.TestCase):
