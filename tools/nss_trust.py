@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ _OUTCOME_FAILED_PENDING = "failed_pending_recovery"
 _OUTCOME_FAILED_REMOVE = "failed_remove"
 _UTF8 = "utf-8"
 _REPLACE = "replace"
+_CA_PEM_SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
 
 
 class NssTrustError(RuntimeError):
@@ -177,9 +179,28 @@ def is_allowlisted_nss_db(physical_db: Path, home_real: Path, xdg_data_real: Pat
     return physical_db.parent in _firefox_profile_roots(home_real) and bool(name) and name not in (".", "..")
 
 
+def _create_sealed_pem_memfd(pem_bytes: bytes) -> int:
+    """Create a private, read-only, kernel-sealed in-memory snapshot of `pem_bytes`."""
+    mem_fd = os.memfd_create("oc-ca-pem", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        with os.fdopen(mem_fd, "wb", closefd=False) as stream:
+            stream.write(pem_bytes)
+            stream.flush()
+        os.lseek(mem_fd, 0, os.SEEK_SET)
+        os.fchmod(mem_fd, 0o400)
+        fcntl.fcntl(mem_fd, fcntl.F_ADD_SEALS, _CA_PEM_SEALS)
+        seals = fcntl.fcntl(mem_fd, fcntl.F_GET_SEALS)
+        if (seals & _CA_PEM_SEALS) != _CA_PEM_SEALS:
+            raise HostStateError("failed to seal private CA PEM snapshot")
+        return mem_fd
+    except BaseException:
+        os.close(mem_fd)
+        raise
+
+
 @contextmanager
 def open_pinned_ca_pem(ca_pem: Path, sb_roots: Sequence[Path]) -> Iterator[PinnedPem]:
-    """Validate and pin a single-certificate CA PEM file by open file descriptor."""
+    """Validate a single-certificate CA PEM and pin an immutable sealed snapshot."""
     walk = ht.trusted_walk(
         ca_pem,
         sb_roots,
@@ -201,10 +222,14 @@ def open_pinned_ca_pem(ca_pem: Path, sb_roots: Sequence[Path]) -> Iterator[Pinne
             text = data.decode(_UTF8)
         except UnicodeDecodeError as exc:
             raise NssQueryError(f"CA PEM is not valid UTF-8: {exc}") from exc
-        extract_strict_pem_blocks(text, require_single=True)
-        yield PinnedPem(path=leaf, proc_path=f"/proc/{os.getpid()}/fd/{fd}", data=data)
+        pem_bytes = extract_strict_pem_blocks(text, require_single=True)[0]
     finally:
         os.close(fd)
+    mem_fd = _create_sealed_pem_memfd(pem_bytes)
+    try:
+        yield PinnedPem(path=leaf, proc_path=f"/proc/{os.getpid()}/fd/{mem_fd}", data=pem_bytes)
+    finally:
+        os.close(mem_fd)
 
 
 def verify_db_files_in_dir_fd(dir_fd: int, *, allow_absent: bool) -> bool:

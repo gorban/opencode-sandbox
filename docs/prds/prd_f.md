@@ -206,16 +206,48 @@ Recommended setup:
   1. *Fingerprint*: `openssl x509 -in ca.pem -noout -fingerprint -sha256` (DER SHA-256) is the identity
      of our CA. Use a nickname that includes it (`oc-sandbox-CA-<first 12 hex>`), but never rely on the
      nickname alone.
-  2. *Before `-A`*: export whatever already has that nickname (`certutil -L -d sql:DB -n NICK -a`) and
-     compare fingerprints. Same fingerprint: leave it unchanged and preserve any existing ownership record; never claim a pre-existing certificate merely because it matches. Anything else: **refuse** that
-     db with a clear message and leave it as is. Otherwise `certutil -A -d sql:DB -t "C,," -n NICK -i
-     ca.pem`, then re-read and check the stored fingerprint and the `C,,` trust.
-  3. *Record* each db this installation changed in host state (`db`, `nickname`, `fingerprint`), under
-     `~/.local/share/oc-sandbox/ca/` (trusted path), written after the verified add. Hold one exclusive lock in trusted state across validation, all NSS reads and writes, and every ownership-record update for both install and uninstall; do not unlink or replace the lock while it may be in use. The probe refuses database paths and nicknames containing control characters before touching a database, and validates the entire record file before any removal; malformed records are retained for recovery. A production implementation may instead use an unambiguous encoding that safely round-trips arbitrary POSIX paths. A crash between add and record can leave an unrecorded certificate; leave it untouched on uninstall and surface it for manual recovery.
-  4. *Before `-D`*: for each recorded db only, read the cert currently under that nickname. Fingerprint
-     equals the recorded one: `certutil -D -d sql:DB -n NICK`, then check it is gone. Different
-     fingerprint (replaced by something else): print `left untouched` and do not delete. Absent: nothing
-     to do. Never iterate over the target list for removal, and never delete by nickname alone.
+  2. *Before `-A`*: validate the CA PEM as a single strict certificate and materialize it into a
+     private, read-only, kernel-sealed `memfd` snapshot (`F_SEAL_WRITE | F_SEAL_SHRINK |
+     F_SEAL_GROW | F_SEAL_SEAL`, mode `0400`) so the exact validated and fingerprinted bytes are
+     immutable when handed to `certutil -A -i /proc/<pid>/fd/<mem_fd>`. Pin the allowlisted target
+     NSS DB directory via an open `dir_fd` (`sql:/proc/<pid>/fd/<dir_fd>`). Export whatever already
+     has that nickname (`certutil -L -d sql:DB -n NICK -a`) and compare fingerprints. Same
+     fingerprint with `C,,` trust: leave it unchanged and preserve any existing ownership record
+     (or promote a matching `"pending"` record to `"installed"` via `recovered_installed`); never
+     claim an unrecorded pre-existing certificate merely because it matches. Anything else:
+     **refuse** that db with a clear message and leave it as is.
+  3. *Two-phase write-ahead record and recovery*: store host ownership records in
+     `~/.local/share/oc-sandbox/ca/trust-record.json` (trusted private `0700` dir, file `0600`,
+     atomic temp + `fsync` + `os.replace` + dir `fsync`, entries `{db, nickname, fingerprint, state}`
+     where `state` is `"pending"` or `"installed"`). Hold one persistent exclusive `flock`
+     (`trust-record.lock`, never unlinked) across validation, all NSS reads and writes, and every
+     record update for both install and uninstall. Refuse malformed, duplicate-key, or unsafe
+     records without mutating the file.
+     - *Write-ahead*: persist `"pending"` **before** invoking `certutil -A`, then re-verify the live
+       allowlisted path still resolves to the pinned `dir_fd` inode immediately before `-A`.
+     - *Mutate and verify*: run `certutil -A -d sql:/proc/<pid>/fd/<dir_fd> -t "C,," -n NICK -i
+       /proc/<pid>/fd/<mem_fd>`, verify the stored fingerprint equals `want_fp`, verify exact `C,,`
+       trust, and re-verify the live path still matches the pinned inode. On failure, run verified
+       rollback (re-check `dir_fd` files, delete only if the fingerprint matches, re-verify absence)
+       and remove `"pending"` only when rollback is verified (`failed_rolled_back`); otherwise keep
+       `"pending"` (`failed_pending_recovery`).
+     - *Promote*: promote `"pending"` -> `"installed"` only after verification succeeds. If promotion
+       raises `HostStateError`, attempt verified rollback and propagate while durable `"pending"`
+       remains on disk.
+     - *Recovery at each interruption point*:
+       - Interrupted after `"pending"` and before `-A`: next `install_ca` sees the cert absent and
+         completes install; `uninstall_all` sees the cert absent and clears `"pending"`.
+       - Interrupted after `-A` and before promotion to `"installed"`: next `install_ca` promotes a
+         verified `C,,` cert (`recovered_installed`) or performs verified rollback on trust mismatch;
+         `uninstall_all` treats `"pending"` and `"installed"` identically and removes only a
+         fingerprint-matching cert.
+  4. *Before `-D`*: for each recorded db only (both `"installed"` and `"pending"` entries, checked
+     against the canonical allowlist), read the cert currently under that nickname. Fingerprint
+     equals the recorded one: re-verify live path == pinned `dir_fd` inode, run `certutil -D`,
+     verify absence, and re-verify the live path (retaining the entry in `kept` on any error or
+     drift). Different fingerprint (replaced by something else): report `left_untouched` and do not
+     delete. Absent: report `already_gone` and drop the record. Never iterate over the target list
+     for removal, and never delete by nickname alone.
   5. Skip any db that is missing or not writable and say so; never use `sudo` for NSS. Do not touch
      `/etc/pki/nssdb`. Run certutil with the real `HOME`/`XDG_*` only for these explicit paths.
 - **CA and leaves**: create the CA with the pinned OpenSSL (use `openssl genpkey -algorithm EC
@@ -291,8 +323,10 @@ Recommended setup:
       `MISE_NO_HOOKS` set only for the script's mise calls. (`prd-f-impl`: `tools/host_tools.py`
       isolates all 9 `MISE_*_DIR` variables, fixed private `0700` `TMPDIR`/`MISE_TMP_DIR`,
       `MISE_CEILING_PATHS`, `MISE_NO_ENV`, `MISE_NO_HOOKS`, `MISE_PARANOID`, `MISE_LOCKED`)
-- [x] `mise install` on first use of a TLS feature (not per call, not `lazy`), with a one-line notice
-      and the failure messages above. (`prd-f-impl`: `HostToolsRunner.ensure_installed`)
+- [ ] `mise install` on first use of a TLS feature (not per call, not `lazy`), with a one-line notice
+      and the failure messages above. *(Standalone once-per-command runner implemented and tested in
+      `prd-f-impl`: `tools/host_tools.py` `HostToolsRunner.ensure_installed`; wiring into an actual
+      TLS caller in `oc-sandbox` with end-to-end caller coverage remains open for PRD E.)*
 - [ ] Trust installation with the pinned certutil directly, not `mkcert -install`; no sudo; never
       `/etc/pki/nssdb`. Targets (existing dbs only): `~/.pki/nssdb`, `~/.local/share/pki/nssdb`,
       Flatpak Chromium family `~/.var/app/<allowlisted id>/data/pki/nssdb`

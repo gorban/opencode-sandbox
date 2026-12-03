@@ -189,6 +189,30 @@ class NssTrustTests(unittest.TestCase):
             with nt.open_pinned_ca_pem(bad_utf8, sb):
                 pass
 
+        # Sealed snapshot decouples proc_path from in-place mutation of ca_pem and blocks writes.
+        mutable_ca = self.root / "mutable-ca.pem"
+        mutable_ca.write_text(PEM_A, encoding="utf-8")
+        mutable_ca.chmod(0o600)
+        with nt.open_pinned_ca_pem(mutable_ca, sb) as pinned_ca:
+            mutable_ca.write_text(PEM_B, encoding="utf-8")
+            self.assertEqual(Path(pinned_ca.proc_path).read_bytes(), PEM_A.encode("ascii"))
+            self.assertEqual(pinned_ca.data, PEM_A.encode("ascii"))
+            with self.assertRaises(PermissionError):
+                os.open(pinned_ca.proc_path, os.O_WRONLY)
+
+        # Kernel failing to apply required seals fails closed with HostStateError.
+        real_fcntl = nt.fcntl.fcntl
+
+        def fake_missing_seals(fd: int, cmd: int, *args: int) -> int:
+            if cmd == nt.fcntl.F_GET_SEALS:
+                return 0
+            return real_fcntl(fd, cmd, *args)
+
+        with mock.patch("tools.nss_trust.fcntl.fcntl", side_effect=fake_missing_seals):
+            with self.assertRaisesRegex(nt.HostStateError, "failed to seal"):
+                with nt.open_pinned_ca_pem(self.ca_pem, sb):
+                    pass
+
         # Discovery finds allowlisted Flatpak + non-Flatpak DBs, ignores Zoom, deduplicates, skips symlinks/bad entries.
         db_pki = self._make_db(self.home / ".pki/nssdb")
         db_xdg = self._make_db(self.xdg_data / "pki/nssdb")
