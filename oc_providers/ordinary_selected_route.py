@@ -6,6 +6,7 @@ from hashlib import sha256
 from .catalog import (
     DiscoveryCatalog,
     DiscoveryPlacement,
+    DiscoveryRow,
     DiscoveryTarget,
     LaunchRefusedError,
     ResolvedLaunchPlan,
@@ -26,6 +27,7 @@ from .contracts import (
 from .ordinary_discovery_config import (
     StockDiscoveryConfig,
     _MAX_BYTES,
+    _check_row,
     _encode_config,
     _valid_model_target,
 )
@@ -102,12 +104,23 @@ def _validate_display(collected: StockDiscoveryConfig, held: HeldOrdinaryDiscove
     _require(_encode_config(held.catalog) == raw)
 
 
-def _validate_selection(selection: OrdinarySelection, held: HeldOrdinaryDiscovery) -> None:
+def _resolve_ordinary_row(
+    collected: StockDiscoveryConfig,
+    *,
+    held: HeldOrdinaryDiscovery,
+    selection: OrdinarySelection,
+) -> DiscoveryRow:
+    _require(type(held) is HeldOrdinaryDiscovery and type(selection) is OrdinarySelection)
+    _validate_context(held.context)
+    _validate_display(collected, held)
     _validate_context(selection.context)
     _require(selection.context == held.context and _opaque_id(selection.event_id)
              and _valid_model_target(selection.target))
-    # The encoder has already checked uniqueness and excluded contradictory scopes.
-    _require(any(row.target == selection.target for row in held.catalog.rows))
+    matching = tuple(row for row in held.catalog.rows if row.target == selection.target)
+    _require(len(matching) == 1)
+    row, = matching
+    _check_row(row)
+    return row
 
 
 def _validate_approval(approval: PreparedSelectionApproval, selection: OrdinarySelection) -> None:
@@ -164,11 +177,8 @@ def project_ordinary_selected_route(
     no event state and leaves dispatch authorization with PreparedRouteGrant.
     """
     try:
-        _require(type(held) is HeldOrdinaryDiscovery and type(selection) is OrdinarySelection
-                 and type(approval) is PreparedSelectionApproval)
-        _validate_context(held.context)
-        _validate_display(collected, held)
-        _validate_selection(selection, held)
+        _require(type(approval) is PreparedSelectionApproval)
+        _resolve_ordinary_row(collected, held=held, selection=selection)
         _validate_approval(approval, selection)
         _validate_plan(approval.plan, selection)
         return project_prepared_route(approval.plan, approval.binding)
