@@ -1155,6 +1155,8 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'docs/prds/spikes/m/ui-contract/harness',
              '-p', 'test_generated.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'bridge_merge_core.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests',
+             '-p', 'test_bridge_unit_and_setup_lock.py'),
             ('python3', '-B', 'tests/setup-lifecycle.py'),
             ('python3', '-B', 'tests/host_state_leaves.py'),
             ('bash', 'tests/worktrees.sh'),

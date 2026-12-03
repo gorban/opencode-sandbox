@@ -3885,31 +3885,27 @@ NODE_SLOT = Slot(NODE_DESTINATION, ('ro,z', 'ro,Z'), 'node')
 APP_SLOT = Slot('/app', ('O',), 'app')
 
 
-def _step(step):
-    return step.name, step
-
-
-STEPS = dict([
+STEPS = {
     # the MCP server of decision 3 (r11 step 2a, item 6) and the skill CLI of decision 3b
-    _step(Step('mcp', 'userspace', 'none', interactive=True,
-               slots=(Slot(SVELTE_DOCS_DESTINATION, ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT))),
-    _step(Step('mcp-cli', 'userspace', 'none', timeout=CLI_TIMEOUT, workdir='/app',
-               slots=(Slot(SVELTE_DOCS_DESTINATION, ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT,
-                      Slot(CLI_INPUT_DIR, ('ro,Z',), 'session-input', required=False)))),
+    'mcp': Step('mcp', 'userspace', 'none', interactive=True,
+                slots=(Slot(SVELTE_DOCS_DESTINATION, ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT)),
+    'mcp-cli': Step('mcp-cli', 'userspace', 'none', timeout=CLI_TIMEOUT, workdir='/app',
+                    slots=(Slot(SVELTE_DOCS_DESTINATION, ('ro,Z',), 'session'), NODE_SLOT, APP_SLOT,
+                           Slot(CLI_INPUT_DIR, ('ro,Z',), 'session-input', required=False))),
     # r11 step 3 table, "package code" row: sync, prettier, lint, check, vitest server, the MCP probe, build evidence
-    _step(Step('package', 'userspace', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT))),
-    _step(Step('browsers', 'browsers', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT), shm=SHM_SIZE)),
+    'package': Step('package', 'userspace', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT)),
+    'browsers': Step('browsers', 'browsers', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT), shm=SHM_SIZE),
     # step 2: the generator, no network, an empty work directory and the generator mount
-    _step(Step('generate', 'userspace', 'none', timeout=GENERATE_TIMEOUT, env=GENERATE_ENV,
-               slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch')))),
+    'generate': Step('generate', 'userspace', 'none', timeout=GENERATE_TIMEOUT, env=GENERATE_ENV,
+                     slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch'))),
     # Appendix C.2: the docs refresh sync box (the install box has a network and is refused, NETWORKED_STEPS)
-    _step(Step('refresh-sync', 'userspace', 'none', timeout=REFRESH_SYNC_TIMEOUT,
-               slots=(NODE_SLOT, Slot(WORK_SVELTE_DEV, ('O',), 'scratch'),
-                      *(Slot(REPOS_DIR + '/' + name, ('ro,Z',), 'scratch') for name in REPO_LINKS),
-                      Slot(OUT_DIR, ('rw,Z',), 'scratch')))),
+    'refresh-sync': Step('refresh-sync', 'userspace', 'none', timeout=REFRESH_SYNC_TIMEOUT,
+                         slots=(NODE_SLOT, Slot(WORK_SVELTE_DEV, ('O',), 'scratch'),
+                                *(Slot(REPOS_DIR + '/' + name, ('ro,Z',), 'scratch') for name in REPO_LINKS),
+                                Slot(OUT_DIR, ('rw,Z',), 'scratch'))),
     # the canary of `box.py canary`: a scratch directory stands in for the app (the networked canary box is gone, NETWORKED_STEPS)
-    _step(Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),))),
-])
+    'canary-none': Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),)),
+}
 
 
 @dataclasses.dataclass(frozen=True)
