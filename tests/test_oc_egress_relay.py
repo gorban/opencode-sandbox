@@ -28,8 +28,11 @@ from oc_egress.relay import (
     UNIFORM_REFUSAL_RESPONSE,
     ActiveStreamRegistry,
     RelayServer,
+    _SubprocessDnsResolver,
     _default_audit_sink,
     _is_redirect_status,
+    _parse_dns_reply_line,
+    _read_dns_reply_line,
     _read_response_status_chunk,
     default_dns_resolver,
     parse_strict_authority,
@@ -1133,24 +1136,177 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 else:
                     self.fail("DNS worker slots were not reclaimed after stalled lookups finished")
 
-                # 4. Thread.start failure inside _BoundedDnsResolver releases worker slot cleanly
-                with (
-                    patch("oc_egress.relay.threading.Thread.start", side_effect=RuntimeError("no threads")),
-                    self.assertRaises(RuntimeError),
-                ):
-                    relay_dns._resolve_with_deadline("healthy.example", 443)
+                # 4. Thread.start failure inside _BoundedDnsResolver routes through uniform 403 + denial audit & releases slots!
+                s_st1, s_st2 = socket.socketpair()
+                s_st2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                with patch("oc_egress.relay.threading.Thread.start", side_effect=RuntimeError("no threads")):
+                    relay_dns.handle_client_conn(s_st1)
+                self.assertEqual(s_st2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                self.assertEqual(audits[-1]["reason"], "dns_lookup_failed")
+                s_st2.close()
+                self.assertTrue(relay_dns._slots.acquire(blocking=False))
+                relay_dns._slots.release()
 
                 # 5. Revocation aborts in-flight DNS wait immediately
                 revoked.set()
                 ips_rev, err_rev = relay_dns._resolve_with_deadline("healthy.example", 443)
                 self.assertEqual((ips_rev, err_rev), ([], "relay_inactive"))
                 revoked.clear()
+
+                # 6. Lookup that stays blocked PAST relay.stop() does not hang shutdown!
+                stuck_forever = threading.Event()
+                relay_dns._resolver = lambda _h, _p: (stuck_forever.wait(timeout=5.0), [ipaddress.IPv4Address("1.1.1.1")])[1]
+                self.assertEqual(
+                    relay_dns._resolve_with_deadline("registry.npmjs.org", 443),
+                    ([], "dns_lookup_timeout"),
+                )
             finally:
-                dns_release.set()
                 relay_dns.stop()
-            # 6. Closed DNS runner fails closed without raising
+                dns_release.set()
+            # Unblock background daemon thread only AFTER stop() has already returned cleanly
+            stuck_forever.set()
+            # 7. Closed DNS runner fails closed without raising
             self.assertEqual(relay_dns._resolve_with_deadline("registry.npmjs.org", 443), ([], "dns_resolver_closed"))
             revoked.clear()
+
+            # 8. Production default_dns_resolver uses recyclable subprocess workers that KILL stalled lookups & reclaim 100% of slots!
+            relay_default_dns = RelayServer(
+                listen_sock_path=root / "subproc_dns.sock",
+                instance_id="inst-subproc",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.0, upstream_timeout_s=2.0),
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            try:
+                # Default resolver resolves numeric 127.0.0.1 in --network=none via recyclable subprocess & reuses idle worker
+                ips_sub, err_sub = relay_default_dns._resolve_with_deadline("127.0.0.1", 443)
+                self.assertEqual((ips_sub, err_sub), ([ipaddress.IPv4Address("127.0.0.1")], None))
+                ips_sub2, err_sub2 = relay_default_dns._resolve_with_deadline("127.0.0.1", 443)
+                self.assertEqual((ips_sub2, err_sub2), ([ipaddress.IPv4Address("127.0.0.1")], None))
+            finally:
+                relay_default_dns.stop()
+
+            # Subprocess DNS recycling under repeated stalls (max_workers=1!) & kill-on-close while blocked
+            stall_worker_script = (
+                "import json,sys,time\n"
+                "for line in sys.stdin:\n"
+                " req=json.loads(line)\n"
+                " if req['host']=='stalled.example':\n"
+                "  time.sleep(60)\n"
+                " elif req['host']=='err.example':\n"
+                "  sys.stdout.write(json.dumps({'err':'dns_lookup_failed'})+'\\n')\n"
+                "  sys.stdout.flush()\n"
+                " elif req['host']=='eof.example':\n"
+                "  break\n"
+                " else:\n"
+                "  sys.stdout.write(json.dumps({'ips':['1.1.1.1']})+'\\n')\n"
+                "  sys.stdout.flush()\n"
+            )
+            sub_dns = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
+            try:
+                # 3 consecutive stalled lookups with max_workers=1 are each killed & recycled -> 4th healthy lookup SUCCEEDS!
+                for _ in range(3):
+                    self.assertEqual(
+                        sub_dns.resolve("stalled.example", 443, 0.12, lambda: True),
+                        ([], "dns_lookup_timeout"),
+                    )
+                self.assertEqual(
+                    sub_dns.resolve("healthy.example", 443, 2.0, lambda: True),
+                    ([ipaddress.IPv4Address("1.1.1.1")], None),
+                )
+                # Valid error reply keeps worker healthy; EOF kills & cleans up worker
+                self.assertEqual(sub_dns.resolve("err.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+                self.assertEqual(sub_dns.resolve("eof.example", 443, 2.0, lambda: True), ([], "dns_lookup_failed"))
+
+                # Dead idle worker is cleaned up and replaced cleanly on next checkout
+                dead_proc = MagicMock()
+                dead_proc.poll.return_value = 1
+                sub_dns._idle.append(dead_proc)
+                self.assertEqual(
+                    sub_dns.resolve("healthy.example", 443, 2.0, lambda: True),
+                    ([ipaddress.IPv4Address("1.1.1.1")], None),
+                )
+
+                # Saturation & Popen OSError & broken stdin pipe paths
+                sub_dns._slots.acquire()
+                self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_resolver_saturated"))
+                sub_dns._slots.release()
+
+                sub_popen_err = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
+                with patch("oc_egress.relay.subprocess.Popen", side_effect=OSError("emfile")):
+                    self.assertEqual(sub_popen_err.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_lookup_failed"))
+                sub_popen_err.close()
+
+                broken_proc = MagicMock()
+                broken_proc.poll.return_value = None
+                broken_proc.stdin.write.side_effect = OSError("epipe")
+                sub_dns._idle.append(broken_proc)
+                self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_lookup_failed"))
+
+                # Blocked subprocess lookup killed immediately when close() is called (lookup stays blocked past shutdown)
+                blocked_res: list[tuple[list[object], str | None]] = []
+                t_blk = threading.Thread(
+                    target=lambda: blocked_res.append(sub_dns.resolve("stalled.example", 443, 30.0, lambda: True)),
+                    daemon=True,
+                )
+                t_blk.start()
+                wait_act = time.monotonic() + 2.0
+                while not sub_dns._active and time.monotonic() < wait_act:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+                sub_dns.close()
+                t_blk.join(timeout=2.0)
+                self.assertFalse(t_blk.is_alive())
+                self.assertEqual(blocked_res, [([], "relay_inactive")])
+            finally:
+                sub_dns.close()
+            self.assertEqual(sub_dns.resolve("healthy.example", 443, 1.0, lambda: True), ([], "dns_resolver_closed"))
+
+            # Checkout racing with close() terminates spawned worker cleanly
+            sub_race = _SubprocessDnsResolver(max_workers=1, worker_script=stall_worker_script)
+            real_popen = subprocess.Popen
+
+            def popen_then_close(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                p = real_popen(*args, **kwargs)  # type: ignore[call-overload]
+                sub_race._closed.set()
+                return p
+
+            with patch("oc_egress.relay.subprocess.Popen", side_effect=popen_then_close):
+                self.assertIsNone(sub_race._checkout_worker())
+            sub_race.close()
+
+            # _read_dns_reply_line multi-chunk, oversized, and inactive paths + _parse_dns_reply_line adversarial JSON edges
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, b"part1")
+                t_part2 = threading.Timer(0.02, lambda: os.write(w_fd, b"part2\n"))
+                t_part2.start()
+                self.assertEqual(
+                    _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                    (b"part1part2", None),
+                )
+                t_part2.join(timeout=2.0)
+                os.write(w_fd, b"x" * 32)
+                with patch("oc_egress.relay._MAX_DNS_REPLY_BYTES", 16):
+                    self.assertEqual(
+                        _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: True),
+                        (None, "dns_lookup_failed"),
+                    )
+                self.assertEqual(
+                    _read_dns_reply_line(r_fd, time.monotonic() + 2.0, threading.Event(), lambda: False),
+                    (None, "relay_inactive"),
+                )
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
+            self.assertEqual(_parse_dns_reply_line(b"not-json"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b"[]"), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":"bad"}'), ([], "dns_lookup_failed", False))
+            self.assertEqual(_parse_dns_reply_line(b'{"ips":["not-an-ip"]}'), ([], "dns_lookup_failed", False))
 
             # Relay start chmod failure, unstarted stop, accept timeout + clean stop, _accept_loop None guard
             with patch("oc_egress.relay.os.chmod", side_effect=OSError("chmod")):

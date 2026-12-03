@@ -12,6 +12,7 @@ import re
 import select
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -66,6 +67,24 @@ _STRIPPED_UPGRADE_HEADERS: frozenset[str] = frozenset({
     "x-auth-token",
 })
 _ERR_MALFORMED_HTTP = "http_malformed_request"
+_ERR_DNS_FAILED = "dns_lookup_failed"
+_ERR_DNS_TIMEOUT = "dns_lookup_timeout"
+_ERR_DNS_CLOSED = "dns_resolver_closed"
+_ERR_DNS_SATURATED = "dns_resolver_saturated"
+_ERR_RELAY_INACTIVE = "relay_inactive"
+_MAX_DNS_REPLY_BYTES = 65536
+_DNS_WORKER_SCRIPT = (
+    "import json,socket,sys\n"
+    "for line in sys.stdin:\n"
+    " req=json.loads(line)\n"
+    " try:\n"
+    "  infos=socket.getaddrinfo(req['host'],req['port'],0,socket.SOCK_STREAM)\n"
+    "  out={'ips':[info[4][0] for info in infos]}\n"
+    " except OSError:\n"
+    "  out={'err':'dns_lookup_failed'}\n"
+    " sys.stdout.write(json.dumps(out)+'\\n')\n"
+    " sys.stdout.flush()\n"
+)
 
 
 @dataclass(frozen=True)
@@ -417,8 +436,154 @@ def _default_audit_sink(record: dict[str, Any]) -> None:
     sys.stderr.flush()
 
 
+def _terminate_dns_proc(proc: subprocess.Popen[bytes]) -> None:
+    with suppress(OSError):
+        proc.kill()
+    for stream in (proc.stdin, proc.stdout):
+        with suppress(AttributeError, OSError):
+            stream.close()
+    with suppress(subprocess.SubprocessError, OSError):
+        proc.wait(timeout=1.0)
+
+
+def _read_dns_reply_line(
+    fd: int,
+    deadline: float,
+    closed: threading.Event,
+    is_active: Callable[[], bool],
+) -> tuple[bytes | None, str | None]:
+    buf = bytearray()
+    while not closed.is_set() and is_active():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None, _ERR_DNS_TIMEOUT
+        ready, _, _ = select.select([fd], [], [], min(0.1, left))
+        if not ready:
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            return None, _ERR_DNS_FAILED
+        buf.extend(chunk)
+        nl = buf.find(b"\n")
+        if nl != -1:
+            return bytes(buf[:nl]), None
+        if len(buf) > _MAX_DNS_REPLY_BYTES:
+            return None, _ERR_DNS_FAILED
+    return None, _ERR_RELAY_INACTIVE
+
+
+def _parse_dns_reply_line(line: bytes) -> tuple[list[IPAddress], str | None, bool]:
+    try:
+        payload = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return [], _ERR_DNS_FAILED, False
+    if not isinstance(payload, dict):
+        return [], _ERR_DNS_FAILED, False
+    if "err" in payload:
+        return [], _ERR_DNS_FAILED, True
+    raw_ips = payload.get("ips")
+    if not isinstance(raw_ips, list):
+        return [], _ERR_DNS_FAILED, False
+    try:
+        return [ipaddress.ip_address(item) for item in raw_ips], None, True
+    except ValueError:
+        return [], _ERR_DNS_FAILED, False
+
+
+class _SubprocessDnsResolver:
+    """Recyclable isolated subprocess DNS runner so stalled getaddrinfo() calls are killed and reclaimed."""
+
+    def __init__(self, max_workers: int, worker_script: str = _DNS_WORKER_SCRIPT) -> None:
+        self._slots = threading.BoundedSemaphore(max_workers)
+        self._worker_script = worker_script
+        self._lock = threading.Lock()
+        self._idle: list[subprocess.Popen[bytes]] = []
+        self._active: set[subprocess.Popen[bytes]] = set()
+        self._closed = threading.Event()
+
+    def close(self) -> None:
+        self._closed.set()
+        with self._lock:
+            procs = [*self._idle, *self._active]
+            self._idle.clear()
+            self._active.clear()
+        for proc in procs:
+            _terminate_dns_proc(proc)
+
+    def _checkout_worker(self) -> subprocess.Popen[bytes] | None:
+        with self._lock:
+            while self._idle:
+                proc = self._idle.pop()
+                if proc.poll() is None:
+                    self._active.add(proc)
+                    return proc
+                _terminate_dns_proc(proc)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-IB", "-c", self._worker_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except OSError:
+            return None
+        with self._lock:
+            if self._closed.is_set():
+                _terminate_dns_proc(proc)
+                return None
+            self._active.add(proc)
+        return proc
+
+    def _release_worker(self, proc: subprocess.Popen[bytes], healthy: bool) -> None:
+        with self._lock:
+            self._active.discard(proc)
+            reuse = healthy and not self._closed.is_set() and proc.poll() is None
+            if reuse:
+                self._idle.append(proc)
+        if not reuse:
+            _terminate_dns_proc(proc)
+
+    def resolve(
+        self,
+        host: str,
+        port: int,
+        timeout_s: float,
+        is_active: Callable[[], bool],
+    ) -> tuple[list[IPAddress], str | None]:
+        if self._closed.is_set():
+            return [], _ERR_DNS_CLOSED
+        if not self._slots.acquire(blocking=False):
+            return [], _ERR_DNS_SATURATED
+        try:
+            proc = self._checkout_worker()
+            if proc is None:
+                return [], _ERR_DNS_CLOSED if self._closed.is_set() else _ERR_DNS_FAILED
+            healthy = False
+            try:
+                req = (json.dumps({"host": host, "port": port}) + "\n").encode("utf-8")
+                proc.stdin.write(req)  # type: ignore[union-attr]
+                proc.stdin.flush()  # type: ignore[union-attr]
+                line, err = _read_dns_reply_line(
+                    proc.stdout.fileno(),  # type: ignore[union-attr]
+                    time.monotonic() + timeout_s,
+                    self._closed,
+                    is_active,
+                )
+                if err is not None:
+                    return [], err
+                ips, parse_err, healthy = _parse_dns_reply_line(line)  # type: ignore[arg-type]
+                return ips, parse_err
+            except (OSError, ValueError):
+                return [], _ERR_RELAY_INACTIVE if self._closed.is_set() else _ERR_DNS_FAILED
+            finally:
+                self._release_worker(proc, healthy)
+        finally:
+            self._slots.release()
+
+
 class _BoundedDnsResolver:
-    """Isolated per-lookup DNS runner with bounded worker retirement so stalls cannot starve healthy lookups."""
+    """Isolated per-lookup thread DNS runner for custom callables with bounded worker retirement."""
 
     def __init__(
         self,
@@ -442,7 +607,7 @@ class _BoundedDnsResolver:
         try:
             outcome[0] = self._resolver(host, port)
         except Exception:
-            outcome[1] = "dns_lookup_failed"
+            outcome[1] = _ERR_DNS_FAILED
         finally:
             done.set()
             self._worker_slots.release()
@@ -455,9 +620,9 @@ class _BoundedDnsResolver:
         is_active: Callable[[], bool],
     ) -> tuple[list[IPAddress], str | None]:
         if self._closed.is_set():
-            return [], "dns_resolver_closed"
+            return [], _ERR_DNS_CLOSED
         if not self._worker_slots.acquire(blocking=False):
-            return [], "dns_resolver_saturated"
+            return [], _ERR_DNS_SATURATED
         outcome: list[object] = [[], None]
         done = threading.Event()
         worker = threading.Thread(
@@ -468,9 +633,9 @@ class _BoundedDnsResolver:
         )
         try:
             worker.start()
-        except BaseException:
+        except (RuntimeError, OSError):
             self._worker_slots.release()
-            raise
+            return [], _ERR_DNS_FAILED
         return self._wait_for_outcome(outcome, done, timeout_s, is_active)
 
     def _wait_for_outcome(
@@ -484,10 +649,10 @@ class _BoundedDnsResolver:
         while not self._closed.is_set() and is_active():
             left = deadline - time.monotonic()
             if left <= 0:
-                return [], "dns_lookup_timeout"
+                return [], _ERR_DNS_TIMEOUT
             if done.wait(timeout=min(0.1, left)):
                 return outcome[0], outcome[1]  # type: ignore[return-value]
-        return [], "relay_inactive"
+        return [], _ERR_RELAY_INACTIVE
 
 
 class RelayServer:
@@ -522,6 +687,9 @@ class RelayServer:
         self._sleeper = sleeper
         self._slots = threading.BoundedSemaphore(self._limits.max_concurrent_conns)
         self._streams = ActiveStreamRegistry()
+        self._subprocess_dns = _SubprocessDnsResolver(
+            max_workers=min(16, self._limits.max_concurrent_conns),
+        )
         self._dns_runner = _BoundedDnsResolver(
             lambda host, port: self._resolver(host, port),
             max_workers=max(4, min(32, self._limits.max_concurrent_conns * 2)),
@@ -595,6 +763,7 @@ class RelayServer:
                 self._srv.close()
             self._srv = None
         self._streams.revoke_all()
+        self._subprocess_dns.close()
         self._dns_runner.close()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -676,7 +845,10 @@ class RelayServer:
             self._slots.release()
 
     def _resolve_with_deadline(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
-        return self._dns_runner.resolve(host, port, self._limits.upstream_timeout_s, self.is_active)
+        runner: _SubprocessDnsResolver | _BoundedDnsResolver = (
+            self._subprocess_dns if self._resolver is default_dns_resolver else self._dns_runner
+        )
+        return runner.resolve(host, port, self._limits.upstream_timeout_s, self.is_active)
 
     def _resolve_and_filter(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
         snap = self._get_snapshot()
