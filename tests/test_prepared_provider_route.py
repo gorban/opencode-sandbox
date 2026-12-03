@@ -3,14 +3,18 @@
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import ctypes
+import errno
 from hashlib import sha256
 import os
 import socket
 from threading import Event, Lock
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from oc_providers import ordinary_entry_transport as transport
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
     DiscoveryBilling,
@@ -35,6 +39,7 @@ from oc_providers.contracts import (
     scoped_provider_id,
 )
 from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _MAX_BYTES, _encode_config
+from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
 from oc_providers.ordinary_selected_route import (
     HeldOrdinaryDiscovery,
     OrdinarySelection,
@@ -956,6 +961,281 @@ class _HandoffFixture:
         return receive_original_worker(
             self.receiver, self.binding, self.key, relay_credentials=self.peer, deadline=self.deadline,
         )
+
+
+class OrdinaryEntryTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.intent = parse_ordinary_launch_args(("--mini", "--provider=claude/work"))
+        self.payload = encode_ordinary_launch_intent(self.intent)
+
+    def pair(self, kind=socket.SOCK_SEQPACKET):
+        left, right = socket.socketpair(socket.AF_UNIX, kind)
+        for endpoint in (left, right):
+            endpoint.setblocking(False)
+            self.addCleanup(endpoint.close)
+        return left, right
+
+    def receive(self, endpoint, deadline=200):
+        return transport.receive_ordinary_request(endpoint, deadline_boottime_ns=deadline)
+
+    def send(self, endpoint, deadline=200):
+        return transport.send_ordinary_request(endpoint, self.intent, deadline_boottime_ns=deadline)
+
+    def check_closed(self, endpoint, action):
+        with self.assertRaisesRegex(transport.OrdinaryEntryTransportRefused, "^ordinary_entry_transport_refused$"):
+            action(endpoint)
+        self.assertEqual(endpoint.fileno(), -1)
+
+    def test_real_native_round_trip_preserves_identity_and_next_packet(self):
+        sender, receiver = self.pair()
+        for argv in ((), ("--mini",), ("--provider=claude/work",), ("--no-mini", "--provider", "google")):
+            with self.subTest(argv=argv):
+                intended = parse_ordinary_launch_args(argv)
+                deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 1_000_000_000
+                self.assertIs(transport.send_ordinary_request(sender, intended, deadline_boottime_ns=deadline), sender)
+                returned, actual = self.receive(receiver, deadline)
+                self.assertIs(returned, receiver)
+                self.assertEqual(actual, intended)
+                self.assertFalse(returned.getblocking())
+                self.assertFalse(os.get_blocking(returned.fileno()))
+                self.assertFalse(os.get_inheritable(returned.fileno()))
+        sender.send(self.payload)
+        sender.send(b"second record for owner")
+        deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 1_000_000_000
+        self.assertIs(self.receive(receiver, deadline)[0], receiver)
+        self.assertEqual(receiver.recv(128), b"second record for owner")
+        with self.assertRaises(BlockingIOError):
+            sender.recv(128)
+
+    def test_real_empty_unready_truncated_or_invalid_records_close_receiver(self):
+        cases = (None, b"", b"x" * 129, self.payload[:-1], self.payload + b"{}", b"shutdown")
+        with patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            for record in cases:
+                with self.subTest(record=record):
+                    sender, receiver = self.pair()
+                    if record == b"shutdown":
+                        sender.shutdown(socket.SHUT_WR)
+                    elif record is not None:
+                        sender.send(record)
+                    self.check_closed(receiver, self.receive)
+
+    def test_real_unexpected_rights_and_credentials_do_not_leak_descriptors(self):
+        with patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            for count in (0, 1, 2):
+                with self.subTest(count=count):
+                    sender, receiver = self.pair()
+                    if count == 0:
+                        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                        sender.send(self.payload)
+                    else:
+                        descriptors = os.pipe()
+                        for descriptor in descriptors:
+                            self.addCleanup(os.close, descriptor)
+                        sender.sendmsg([self.payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                                         array("i", descriptors[:count]))])
+                    before = len(os.listdir("/proc/self/fd"))
+                    self.check_closed(receiver, self.receive)
+                    self.assertEqual(len(os.listdir("/proc/self/fd")), before - 1)
+
+    def test_wrong_socket_modes_and_kernel_identity_refuse_before_io(self):
+        with patch.object(transport, "_native_calls") as native:
+            for setting in (True, 0.5, "blocking fd", "inheritable"):
+                with self.subTest(setting=setting):
+                    _, receiver = self.pair()
+                    if setting == "blocking fd":
+                        os.set_blocking(receiver.fileno(), True)
+                    elif setting == "inheritable":
+                        os.set_inheritable(receiver.fileno(), True)
+                    elif setting is True:
+                        receiver.setblocking(True)
+                    else:
+                        receiver.settimeout(setting)
+                    self.check_closed(receiver, self.receive)
+            _, stream = self.pair(socket.SOCK_STREAM)
+            self.check_closed(stream, self.receive)
+            unconnected = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            unconnected.setblocking(False)
+            self.addCleanup(unconnected.close)
+            self.check_closed(unconnected, self.receive)
+            closed = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            closed.close()
+            self.check_closed(closed, self.receive)
+            native.assert_not_called()
+
+    def test_wrong_kernel_domain_or_listener_refuses(self):
+        for option, invalid in ((socket.SO_DOMAIN, socket.AF_INET), (socket.SO_ACCEPTCONN, 1)):
+            with self.subTest(option=option):
+                _, receiver = self.pair()
+                original = receiver.getsockopt
+
+                def metadata(level, name):
+                    return invalid if name == option else original(level, name)
+
+                with patch.object(socket.socket, "getsockopt", side_effect=metadata), \
+                        patch.object(transport, "_native_calls") as native:
+                    self.check_closed(receiver, self.receive)
+                    native.assert_not_called()
+
+    def test_exact_type_gate_never_calls_subclass_methods(self):
+        class ForeignSocket(socket.socket):
+            def close(self):
+                raise AssertionError("foreign close called")
+
+        foreign = ForeignSocket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(socket.socket.close, foreign)
+        for value in (foreign, object()):
+            with self.subTest(value_type=type(value)):
+                with self.assertRaises(transport.OrdinaryEntryTransportRefused):
+                    self.receive(value)
+        self.assertGreaterEqual(foreign.fileno(), 0)
+
+    def test_bad_deadline_and_intent_are_inside_single_close_custody(self):
+        real_close = socket.socket.close
+        for choice in ("deadline", "intent"):
+            with self.subTest(choice=choice):
+                endpoint, _ = self.pair()
+                with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close:
+                    if choice == "deadline":
+                        self.check_closed(endpoint, lambda sock: self.receive(sock, True))
+                    else:
+                        self.check_closed(endpoint, lambda sock: transport.send_ordinary_request(
+                            sock, object(), deadline_boottime_ns=200,
+                        ))
+                    close.assert_called_once_with(endpoint)
+
+    def test_native_attempt_is_not_retried_on_eintr_or_short_send(self):
+        for operation, result in ((self.send, -1), (self.receive, -1), (self.send, 2), (self.send, True)):
+            with self.subTest(operation=operation.__name__, result=result):
+                endpoint, _ = self.pair()
+                calls = []
+
+                def native(*args):
+                    calls.append((args[0], ctypes.get_errno()))
+                    ctypes.set_errno(errno.EINTR)
+                    return result if len(calls) == 1 else len(self.payload)
+
+                descriptor = endpoint.fileno()
+                ctypes.set_errno(errno.EAGAIN)
+                with patch.object(transport, "_native_calls", return_value=(native, native)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100):
+                    self.check_closed(endpoint, operation)
+                self.assertEqual(calls, [(descriptor, 0)])
+
+    def test_wrong_clock_samples_refuse_before_or_after_single_attempt(self):
+        for samples, calls in (
+            ([200], 0), ([0], 0), ([True], 0), ([OSError("clock unavailable")], 0),
+            ([100, 200], 1), ([100, 99], 1), ([100, OSError("clock lost")], 1),
+        ):
+            with self.subTest(samples=samples):
+                self.check_clock_refusal(self.send, samples, calls)
+                self.check_clock_refusal(self.receive, samples, calls)
+
+    def check_clock_refusal(self, operation, samples, calls):
+        endpoint, _ = self.pair()
+
+        def receive(fd, message, flags):
+            header = ctypes.cast(message, ctypes.POINTER(transport._MessageHeader)).contents
+            ctypes.memmove(header.iov.contents.base, self.payload, len(self.payload))
+            return len(self.payload)
+
+        send = Mock(return_value=len(self.payload))
+        received = Mock(side_effect=receive)
+        with patch.object(transport, "_native_calls", return_value=(send, received)), \
+                patch.object(transport.time, "clock_gettime_ns", side_effect=samples):
+            self.check_closed(endpoint, operation)
+        self.assertEqual(send.call_count + received.call_count, calls)
+
+    def test_malformed_native_counts_flags_and_metadata_refuse(self):
+        length = len(self.payload)
+        invalid = (
+            (129, "flags", 0), (0, "flags", 0), (True, "flags", 0),
+            (length, "flags", -0x80000000), (length, "flags", int(socket.MSG_OOB)),
+            (length, "control_length", 1), (length, "control", 1),
+            (length, "name_length", 1), (length, "name", 1),
+        )
+        for count, field, value in invalid:
+            with self.subTest(count=count, field=field):
+                _, receiver = self.pair()
+
+                def native(fd, message, flags):
+                    header = ctypes.cast(message, ctypes.POINTER(transport._MessageHeader)).contents
+                    setattr(header, field, value)
+                    ctypes.memmove(header.iov.contents.base, self.payload, len(self.payload))
+                    return count
+
+                with patch.object(transport, "_native_calls", return_value=(None, native)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                        patch.object(transport, "decode_ordinary_launch_intent") as decode:
+                    self.check_closed(receiver, self.receive)
+                    decode.assert_not_called()
+
+    def test_failed_or_deferred_close_is_distinct_quarantine(self):
+        self.assertFalse(issubclass(transport.OrdinaryEntryTransportCloseUncertain,
+                                    transport.OrdinaryEntryTransportRefused))
+        _, receiver = self.pair()
+        with receiver.makefile("rb"):
+            with self.assertRaisesRegex(transport.OrdinaryEntryTransportCloseUncertain,
+                                        "^ordinary_entry_transport_close_uncertain$"):
+                self.receive(receiver, True)
+            self.assertGreaterEqual(receiver.fileno(), 0)
+        self.assertEqual(receiver.fileno(), -1)
+
+        _, receiver = self.pair()
+        with patch.object(socket.socket, "close", side_effect=OSError("private path")) as close:
+            with self.assertRaisesRegex(transport.OrdinaryEntryTransportCloseUncertain,
+                                        "^ordinary_entry_transport_close_uncertain$"):
+                self.receive(receiver, True)
+            close.assert_called_once()
+        self.assertGreaterEqual(receiver.fileno(), 0)
+
+    def test_original_interrupt_survives_secondary_cleanup_error(self):
+        for secondary in (OSError("close failed"), SystemExit(9)):
+            with self.subTest(secondary=type(secondary)):
+                _, receiver = self.pair()
+                interrupted = KeyboardInterrupt()
+                fake = Mock(side_effect=interrupted)
+                with patch.object(socket.socket, "close", side_effect=secondary) as close, \
+                        patch.object(transport, "_native_calls", return_value=(None, fake)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100):
+                    with self.assertRaises(KeyboardInterrupt) as observed:
+                        self.receive(receiver)
+                    self.assertIs(observed.exception, interrupted)
+                    close.assert_called_once()
+
+    def test_system_exit_survives_successful_single_close(self):
+        _, receiver = self.pair()
+        stop = SystemExit(9)
+        receive = Mock(side_effect=stop)
+        real_close = socket.socket.close
+        with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                patch.object(transport, "_native_calls", return_value=(None, receive)), \
+                patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            with self.assertRaises(SystemExit) as result:
+                self.receive(receiver)
+            self.assertIs(result.exception, stop)
+            close.assert_called_once_with(receiver)
+        self.assertEqual(receiver.fileno(), -1)
+
+    def test_qualified_platform_and_native_loading_required(self):
+        for owner, field, value in (
+            (transport, "sys", SimpleNamespace(platform="other")),
+            (transport.os, "uname", Mock(return_value=SimpleNamespace(machine="other"))),
+            (transport.os, "confstr", Mock(return_value="different libc")),
+            (transport.ctypes, "sizeof", Mock(return_value=1)),
+            (transport, "_layout_matches", Mock(return_value=False)),
+            (transport, "socket", SimpleNamespace()),
+            (transport.ctypes, "CDLL", Mock(side_effect=OSError("native library absent"))),
+        ):
+            with self.subTest(field=field), patch.object(owner, field, value):
+                if field == "socket":
+                    action = transport._native_calls
+                    with self.assertRaises(transport.OrdinaryEntryTransportRefused):
+                        action()
+                else:
+                    _, receiver = self.pair()
+                    self.check_closed(receiver, self.receive)
+        self.assertFalse(transport._layout_matches(transport._Iovec, 15, (0, 8)))
+        self.assertFalse(transport._layout_matches(transport._Iovec, 16, (8, 0)))
 
 
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
