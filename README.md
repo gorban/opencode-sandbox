@@ -30,6 +30,9 @@ before relying on the isolation.
   `/dev/net/tun` on the host.
 - From a Distrobox session with `CONTAINER_ID` set, the launcher uses `distrobox-host-exec` for
   Podman and systemd. Run `curl` against published ports from the host.
+- Host [`mise`](https://mise.jdx.dev) (version `2026.10.21` or newer) for local HTTPS host tools
+  (`tools/mise.toml` pins `conda:nss` 3.118 and `conda:openssl` 3.5.9). `mise` is never installed
+  automatically; if missing, local HTTPS helpers fail with an explicit prerequisite message.
 
 ## Install
 
@@ -115,6 +118,25 @@ Set all four Postgres values before running `oc-sandbox -p`.
 ### Uninstall
 
 [Uninstall and see which data is removed.](docs/operations.md#uninstall)
+
+### Host tools (`tools/mise.toml`)
+
+Local HTTPS helpers (`tools/host_tools.py`, `tools/nss_trust.py`) install pinned `conda:nss`
+(`certutil`) and `conda:openssl` from [tools/mise.toml](tools/mise.toml) and
+[tools/mise.lock](tools/mise.lock) into an isolated, private `mise` root under
+`~/.local/share/oc-sandbox/mise`.
+
+To regenerate `tools/mise.lock` after an intentional pin update (requires network access to
+`conda.anaconda.org`; `lockfile_platforms` targets `linux-x64` and `linux-arm64`):
+
+```bash
+mise --cd tools lock
+python3 -I tools/lockcmp.py --strict tools/mise.lock <previous-lock>
+bash tests/host-tools-mise.sh
+```
+
+Review every lockfile diff before committing; checksum mismatches during `mise install --locked`
+fail closed and are never retried unlocked.
 
 ### Tests
 

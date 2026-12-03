@@ -1486,7 +1486,7 @@ class QualityTests(unittest.TestCase):
             return '/binary/bash version\n' if command[0].endswith('/bash') else 'version: 0.9.0\n'
 
         shell_files = (
-            'oc-sandbox', 'tests/parallel.sh', 'tests/postgres-host.sh',
+            'oc-sandbox', 'tests/host-tools-mise.sh', 'tests/parallel.sh', 'tests/postgres-host.sh',
             'tests/bridge-manager-fixture.sh', 'tests/security.sh', 'tests/worktrees.sh',
         )
         with patch.dict(os.environ, {'BASH_ENV': '/host/bashenv', 'SHELLCHECK_OPTS': '-x'}), \
@@ -1509,7 +1509,7 @@ class QualityTests(unittest.TestCase):
             archive.mkdir(parents=True)
             (archive / 'probe.py').touch()
             ci.validate_scope()
-            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_workflow/new.py'):
+            for name in ('new.sh', 'tests/fixtures/new.py', 'tools/new.py', 'tools/ci/new.py', 'oc_openai/new.py', 'oc_workflow/new.py'):
                 with self.subTest(name=name):
                     path = ci.ROOT / name
                     path.parent.mkdir(parents=True, exist_ok=True)

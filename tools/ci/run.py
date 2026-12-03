@@ -260,6 +260,7 @@ SUITES = (
 
 SHELL_FILES = (
     'oc-sandbox',
+    'tests/host-tools-mise.sh',
     'tests/parallel.sh',
     'tests/postgres-host.sh',
     'tests/bridge-manager-fixture.sh',
@@ -568,6 +569,9 @@ PYTHON_FILES = (
     'tests/worktree_state_regressions.py',
     'tests/test_opencode_supervisor.py',
     'tests/test_opencode_update.py',
+    'tools/host_tools.py',
+    'tools/lockcmp.py',
+    'tools/nss_trust.py',
     'tools/ci/core_coverage.py',
     'tools/ci/coverage_check.py',
     'tools/ci/run.py',
@@ -704,7 +708,7 @@ def tests(supervisor):
 def validate_scope():
     # Keep additions to the active source directories visible without scanning archived probes.
     declared = set(SHELL_FILES + PYTHON_FILES)
-    scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools/ci', '**/'),
+    scopes = ((ROOT, ''), (ROOT / 'tests', '**/'), (ROOT / 'tools', ''), (ROOT / 'tools/ci', '**/'),
               (ROOT / 'oc_claude', '**/'), (ROOT / 'oc_egress', '**/'), (ROOT / 'oc_google', '**/'),
               (ROOT / 'oc_openai', '**/'), (ROOT / 'oc_providers', '**/'), (ROOT / 'oc_workflow', '**/'))
     for directory, prefix in scopes:

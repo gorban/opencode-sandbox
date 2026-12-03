@@ -279,18 +279,20 @@ Recommended setup:
 - [x] Spike: `conda:nss` gives a working `certutil` (3.118, no missing libs) that edits NSS SQL
       databases and works with mkcert; tested on scratch dbs only (branch spike-f). Real `~/.pki/nssdb`
       and Firefox profiles were deliberately not edited.
-- [ ] `tools/mise.toml` + `tools/mise.lock` in this repo for host-side tools: certutil (`conda:nss`
+- [x] `tools/mise.toml` + `tools/mise.lock` in this repo for host-side tools: certutil (`conda:nss`
       3.118) and OpenSSL (`conda:openssl` 3.5.9, needed: the devbox has none). `mkcert` is dropped per
       the 2026-12-02 Option A decision below. Start from `docs/prds/spikes/f/`. The script calls them
-      through `mise --cd "$TOOLS_DIR" exec --`, never from `~/opencode-sandbox`.
-- [ ] mise itself is a prerequisite (documented in the README; already installed here at
+      through `mise --cd "$TOOLS_DIR" exec --`, never from `~/opencode-sandbox`. (`prd-f-impl`)
+- [x] mise itself is a prerequisite (documented in the README; already installed here at
       `~/.local/bin/mise`). The script fails clearly if it's missing (message above) and never
-      auto-installs mise.
-- [ ] Keep the mise data dir in a trusted path (`~/.local/share/oc-sandbox/mise`, checked like
+      auto-installs mise. (`prd-f-impl`)
+- [x] Keep the mise data dir in a trusted path (`~/.local/share/oc-sandbox/mise`, checked like
       `$STATE`), with all four `MISE_*_DIR` variables, `MISE_CEILING_PATHS`, `MISE_NO_ENV`,
-      `MISE_NO_HOOKS` set only for the script's mise calls.
-- [ ] `mise install` on first use of a TLS feature (not per call, not `lazy`), with a one-line notice
-      and the failure messages above.
+      `MISE_NO_HOOKS` set only for the script's mise calls. (`prd-f-impl`: `tools/host_tools.py`
+      isolates all 9 `MISE_*_DIR` variables, fixed private `0700` `TMPDIR`/`MISE_TMP_DIR`,
+      `MISE_CEILING_PATHS`, `MISE_NO_ENV`, `MISE_NO_HOOKS`, `MISE_PARANOID`, `MISE_LOCKED`)
+- [x] `mise install` on first use of a TLS feature (not per call, not `lazy`), with a one-line notice
+      and the failure messages above. (`prd-f-impl`: `HostToolsRunner.ensure_installed`)
 - [ ] Trust installation with the pinned certutil directly, not `mkcert -install`; no sudo; never
       `/etc/pki/nssdb`. Targets (existing dbs only): `~/.pki/nssdb`, `~/.local/share/pki/nssdb`,
       Flatpak Chromium family `~/.var/app/<allowlisted id>/data/pki/nssdb`
@@ -298,22 +300,30 @@ Recommended setup:
       io.github.ungoogled_software.ungoogled_chromium, com.microsoft.Edge), Flatpak Firefox
       `~/.var/app/org.mozilla.firefox/{config/mozilla,.mozilla}/firefox/*`, and the non-Flatpak
       `~/.mozilla/firefox/*`, `~/.config/mozilla/firefox/*`. Not a blind `~/.var/app/*` glob (Zoom has
-      an nssdb). Test with real Flatpak Firefox and Chrome that the CA is honoured.
+      an nssdb). Test with real Flatpak Firefox and Chrome that the CA is honoured. *(Implementation
+      and scratch SQL NSS DB live tests done in `prd-f-impl`: `tools/nss_trust.py`,
+      `tests/test_nss_trust.py`, `tests/host-tools-mise.sh`; interactive verification with real
+      Flatpak Firefox and Chrome remains open for PRD E attended testing.)*
 - [x] **Coordinator** (`prd-f-reserve`): correct [prd_e1](prd_e1.md): "the user NSS database
       (`~/.pki/nssdb`, used by Chrome)" is wrong on this host (Flatpak Chrome uses
       `~/.var/app/com.google.Chrome/data/pki/nssdb`, Flatpak Firefox its profile under
       `~/.var/app/org.mozilla.firefox/config/mozilla/firefox/`); point it at the target list above.
-- [ ] Trust uninstall removes only certificates this installation added and whose SHA-256 fingerprint
+- [x] Trust uninstall removes only certificates this installation added and whose SHA-256 fingerprint
       still matches (record kept in host state); install refuses a nickname collision (section 5b).
-- [ ] CA name constraints always include IP subtrees — open profile choice decided in
+      (`prd-f-impl`: `tools/nss_trust.py`, `tests/test_nss_trust.py`, `tests/host-tools-mise.sh`)
+- [x] CA name constraints always include IP subtrees — open profile choice decided in
       [prd_e1](prd_e1.md): recommended **variant E** (no IPs), **variant C** (`prd_f` variant L,
       loopback IPs only), or still-open **fallback variant D** (loopback IPs + `localhost`); a test
-      that a leaf for `192.0.2.7` fails verification.
-- [ ] Lock check by content (`lockcmp.py`) plus the recorded generator version; do not diff lock files.
-- [ ] Tests run tools with a scratch `HOME` and scratch `XDG_*_HOME` and fingerprint the real NSS
-      locations (listed above) before and after.
-- [ ] `mise lock` regeneration procedure in the README (`lockfile_platforms` is set; needs network
+      that a leaf for `192.0.2.7` fails verification. (`prd-f-impl`: `tests/host-tools-mise.sh`
+      verifies Variant E and Variant L reject `192.0.2.7` and `example.com` in OpenSSL and NSS;
+      final profile choice stays open in `prd_e1.md`)
+- [x] Lock check by content (`lockcmp.py`) plus the recorded generator version; do not diff lock files.
+      (`prd-f-impl`: `tools/lockcmp.py`, `tests/test_lockcmp.py`, `tests/host-tools-mise.sh`)
+- [x] Tests run tools with a scratch `HOME` and scratch `XDG_*_HOME` and fingerprint the real NSS
+      locations (listed above) before and after. (`prd-f-impl`: `tests/host-tools-mise.sh`)
+- [x] `mise lock` regeneration procedure in the README (`lockfile_platforms` is set; needs network
       access to `conda.anaconda.org`); a CI or test check that `mise.lock` matches `mise.toml`.
+      (`prd-f-impl`: `README.md`, `tests/test_lockcmp.py`, `tests/host-tools-mise.sh`)
 - [x] **Decision (2026-12-02, Option A, `prd-f-reserve`):** Leaf issuance and NSS trust use **OpenSSL +
       `certutil` directly** (`mkcert` dropped from `tools/mise.toml` and `tools/mise.lock`).
       - **mkcert** (not chosen; about 0.25 day on top of the common work): one command, but fixed 2y3m
