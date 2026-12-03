@@ -298,6 +298,7 @@ PYTHON_FILES = (
     'oc-openai.py',
     'oc-openai-session.py',
     'oc_claude/__init__.py',
+    'oc_claude/agent_text_envelope.py',
     'oc_claude/fixture.py',
     'oc_claude/fixture_custody.py',
     'oc_claude/fixture_protocol.py',
