@@ -1,5 +1,8 @@
 from contextlib import ExitStack
+from dataclasses import replace
 import errno
+from hashlib import sha256
+import json
 import os
 import secrets
 import stat
@@ -11,6 +14,10 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
+from oc_claude.agent_text_envelope import (
+    AgentTextPlacement, AgentTextProfile, AgentTextRefused, AgentTextStartupObservation,
+    validate_text_spawn, validate_text_startup,
+)
 from oc_claude.fixture import (
     FixtureAuthority, Unavailable, probe_fixture, run_fixture_text,
 )
@@ -25,6 +32,199 @@ _A, _B, _C = (character * 32 for character in "abc")
 _ACCOUNT = "d" * 64
 _BINARY = "e" * 64
 _PROMPT = "  Compris? \N{WAVING HAND SIGN}\n\"\\  "
+
+
+class AgentTextEnvelopeTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = AgentTextProfile(
+            schema="claude-agent-text-fixture-v1", sdk_digest="a" * 64, native_digest="b" * 64,
+            version="2.1.334", model="haiku", efforts=("low", "medium"), output_cap=64,
+            argv=("--output-format", "stream-json", "--input-format", "stream-json", "--model=haiku",
+                  "--tools=", "--setting-sources=", "--strict-mcp-config", "--permission-mode=dontAsk",
+                  "--no-session-persistence"),
+            env=(("DISABLE_AUTOUPDATER", "1"), ("DISABLE_TELEMETRY", "1")),
+        )
+        self.placement = AgentTextPlacement(
+            "worker-a", "turn-a", "holder-a", "095b0e22-e1b0-4bed-a680-9ff0289e1d9f", "sdk-init-a",
+        )
+        self.native_session = "c4a9a9ab-46cb-45a4-a459-64b37bcdcb1d"
+        self.frame = {
+            "schema": self.profile.schema, "sdk_digest": self.profile.sdk_digest,
+            "native_digest": self.profile.native_digest, "worker": self.placement.worker,
+            "turn": self.placement.turn, "holder": self.placement.holder, "alias": self.placement.alias,
+            "argv": list(self.profile.argv), "env": self.profile.env, "model": self.profile.model,
+            "effort": "low", "max_output_tokens": 32,
+            "system_prompt": {"type": "preset", "preset": "claude_code", "snapshot": False, "append": "Private fixture"},
+        }
+        self.initialize = {"type": "control_response", "response": {
+            "subtype": "success", "request_id": "native-init-a", "response": {
+                "claude_code_version": self.profile.version, "models": [{"value": self.profile.model}],
+                "commands": [], "agents": [],
+            },
+        }}
+        self.system = {
+            "type": "system", "subtype": "init", "session_id": self.native_session, "model": self.profile.model,
+            "claude_code_version": self.profile.version, "permissionMode": "dontAsk",
+            "tools": [], "mcp_servers": [], "plugins": [],
+        }
+        self.observation = AgentTextStartupObservation(
+            self.placement.worker, self.placement.turn, self.placement.holder, self.placement.alias,
+            self.placement.sdk_request_id, self.native_session, "native-init-a", True,
+            self.wire(self.initialize), self.wire(self.system),
+        )
+
+    @staticmethod
+    def wire(data):
+        return json.dumps(data, ensure_ascii=True).encode("utf-8")
+
+    def spawn(self, raw=None, **updates):
+        return validate_text_spawn(self.wire(self.frame) if raw is None else raw,
+                                   **({"profile": self.profile, "placement": self.placement} | updates))
+
+    def startup(self, accepted=None, **updates):
+        accepted = self.spawn() if accepted is None else accepted
+        return validate_text_startup(accepted, **({"profile": self.profile, "placement": self.placement,
+                                                  "observation": self.observation} | updates))
+
+    def test_bounded_spawn_and_two_observations_return_only_inert_evidence(self):
+        raw = self.wire(self.frame)
+        accepted = self.spawn(raw)
+        self.assertEqual(accepted.spawn_digest, sha256(raw).hexdigest())
+        self.assertEqual((accepted.model, accepted.effort, accepted.max_output_tokens), ("haiku", "low", 32))
+        self.assertNotIn("Private fixture", repr(accepted))
+        self.assertFalse(hasattr(accepted, "argv"))
+        self.assertFalse(hasattr(accepted, "env"))
+        delivered = self.startup(accepted)
+        self.assertEqual(delivered.placement, self.placement)
+        self.assertEqual(delivered.spawn_digest, accepted.spawn_digest)
+        self.assertEqual(delivered.system_init_digest, sha256(self.observation.system_init).hexdigest())
+        self.assertFalse(hasattr(delivered, "native_session"))
+
+    def test_optional_values_can_be_omitted_only_at_the_declared_fixture_shape(self):
+        frame = dict(self.frame)
+        del frame["effort"], frame["max_output_tokens"]
+        minimal = replace(self.profile, output_cap=None, efforts=())
+        accepted = self.spawn(self.wire(frame), profile=minimal)
+        self.assertIsNone(accepted.effort)
+        self.assertIsNone(accepted.max_output_tokens)
+        self.assertEqual(self.startup(accepted, profile=minimal).placement, self.placement)
+        for update in ({"effort": "low"}, {"max_output_tokens": 1}):
+            with self.subTest(update=update):
+                with self.assertRaises(AgentTextRefused):
+                    self.spawn(self.wire(frame | update), profile=minimal)
+
+    def test_spoofed_profile_and_placement_shapes_refuse(self):
+        for delta in (
+            {"schema": "physical"}, {"schema": True}, {"sdk_digest": "short"}, {"native_digest": "short"},
+            {"version": " "}, {"model": "../haiku"}, {"argv": ("--tools=Shell",)},
+            {"argv": [*self.profile.argv]}, {"env": (("ANTHROPIC_API_KEY", "fixture"),)},
+            {"env": (("DISABLE_TELEMETRY", "1"),) * 2}, {"env": (("DISABLE_TELEMETRY", True),)},
+            {"env": ("DISABLE_TELEMETRY=1",)}, {"efforts": ("unknown",)}, {"efforts": ("low", "low")},
+            {"output_cap": True}, {"output_cap": 65537},
+        ):
+            with self.subTest(fields=tuple(delta)):
+                profile = replace(self.profile, **delta)
+                with self.assertRaises(AgentTextRefused):
+                    self.spawn(profile=profile)
+        with self.assertRaises(AgentTextRefused):
+            self.spawn(profile=object())
+        for delta in ({"worker": False}, {"turn": "../turn"}, {"holder": ""}, {"alias": "bad"},
+                      {"sdk_request_id": "too long " * 12}):
+            with self.subTest(fields=tuple(delta)):
+                placement = replace(self.placement, **delta)
+                with self.assertRaises(AgentTextRefused):
+                    self.spawn(placement=placement)
+
+    def test_raw_spawn_scope_and_finite_options_cannot_change(self):
+        for delta in (
+            {"schema": "other"}, {"sdk_digest": "c" * 64}, {"native_digest": "c" * 64},
+            {"worker": "other"}, {"turn": "other"}, {"holder": "other"}, {"alias": self.native_session},
+            {"model": "other"}, {"argv": list(reversed(self.profile.argv))},
+            {"argv": (*self.profile.argv, "--model=haiku")},
+            {"env": (*self.profile.env, self.profile.env[0])}, {"env": (("LD_PRELOAD", "fixture"),)},
+            {"resume": "old-session"}, {"settings": {"tools": "Shell"}}, {"mcpServers": {"other": {}}},
+            {"effort": "max"}, {"effort": False}, {"max_output_tokens": True}, {"max_output_tokens": 0},
+            {"max_output_tokens": 65}, {"max_output_tokens": None},
+        ):
+            with self.subTest(fields=tuple(delta)):
+                raw = self.wire(self.frame | delta)
+                with self.assertRaises(AgentTextRefused):
+                    self.spawn(raw)
+
+    def test_prompt_schema_or_text_cannot_expand_fixture_controls(self):
+        original = self.frame["system_prompt"]
+        for prompt in (
+            None, "side job", original | {"type": "other"}, original | {"preset": "custom"},
+            original | {"snapshot": 0}, original | {"append": []}, original | {"append": "bad\0text"},
+            original | {"append": "\ud800"}, original | {"append": "界" * 200000}, original | {"settings": {}},
+        ):
+            raw = json.dumps(self.frame | {"system_prompt": prompt}, ensure_ascii=False).encode("utf-8", "surrogatepass")
+            with self.assertRaises(AgentTextRefused):
+                self.spawn(raw)
+
+    def test_malformed_json_is_bounded_for_all_three_frames(self):
+        accepted = self.spawn()
+        bad_inputs = (
+            bytearray(b"{}"), b"", b" " * 786433, b"\xff", b"{}\n{}", b"[]", b'{"a":1,"a":2}',
+            b'{"a":NaN}', b'{"a":1.2}', b'{"a":12345678901}', b'{"a":"\\ud800"}',
+            self.wire({"k" * 97: 0}), self.wire({str(key): 0 for key in range(25)}),
+            self.wire({"a": [None] * 33}), self.wire({"a": [[[[[[[[]]]]]]]]}),
+        )
+        for raw in bad_inputs:
+            with self.subTest(raw_type=type(raw), size=len(raw)):
+                with self.assertRaises(AgentTextRefused):
+                    self.spawn(raw)
+                for field in ("initialize_reply", "system_init"):
+                    changed = replace(self.observation, **{field: raw})
+                    with self.assertRaises(AgentTextRefused):
+                        self.startup(accepted, observation=changed)
+
+    def test_startup_refuses_mixed_placement_status_and_correlation(self):
+        accepted = self.spawn()
+        for delta in (
+            {"worker": "worker-b"}, {"turn": "turn-b"}, {"holder": "holder-b"}, {"alias": self.native_session},
+            {"sdk_request_id": "other"}, {"native_request_id": "other"}, {"native_session": self.placement.alias},
+            {"native_session": "not-fresh"}, {"native_request_id": 7}, {"before_user": False}, {"before_user": 1},
+            {"worker": b"worker-a"},
+        ):
+            with self.subTest(fields=tuple(delta)):
+                observation = replace(self.observation, **delta)
+                with self.assertRaises(AgentTextRefused):
+                    self.startup(accepted, observation=observation)
+        with self.assertRaises(AgentTextRefused):
+            self.startup(accepted, observation=object())
+
+    def test_initialize_success_is_not_system_init_or_proof_of_tools_off(self):
+        accepted = self.spawn()
+        for delta in (
+            {"tools": ["Read"]}, {"tools": ["mcp__opencode__read"]}, {"mcp_servers": ["opencode"]},
+            {"plugins": ["fixture"]}, {"permissionMode": "bypassPermissions"}, {"session_id": self.placement.alias},
+            {"claude_code_version": "different-version"}, {"model": "other"}, {"account": {"token": "fixture"}},
+        ):
+            with self.subTest(fields=tuple(delta)):
+                observation = replace(self.observation, system_init=self.wire(self.system | delta))
+                with self.assertRaises(AgentTextRefused):
+                    self.startup(accepted, observation=observation)
+        wrong_phase = replace(self.observation, system_init=self.observation.initialize_reply)
+        with self.assertRaises(AgentTextRefused):
+            self.startup(accepted, observation=wrong_phase)
+
+    def test_startup_rechecks_accepted_spawn_and_profile(self):
+        accepted = self.spawn()
+        for delta in (
+            {"placement": replace(self.placement, turn="other")}, {"model": "other"},
+            {"effort": "max"}, {"max_output_tokens": True}, {"profile_digest": "0" * 64},
+            {"spawn_digest": b"bad"}, {"primary_append": "\ud800"}, {"primary_append": []},
+        ):
+            with self.subTest(fields=tuple(delta)):
+                other = replace(accepted, **delta)
+                with self.assertRaises(AgentTextRefused):
+                    self.startup(other)
+        other_profile = replace(self.profile, native_digest="d" * 64)
+        with self.assertRaises(AgentTextRefused):
+            self.startup(accepted, profile=other_profile)
+        with self.assertRaises(AgentTextRefused):
+            self.startup(object())
 
 
 def _fail(reason):
