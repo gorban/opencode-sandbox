@@ -31,14 +31,13 @@ from oc_egress.relay import (
     _default_audit_sink,
     _is_redirect_status,
     _read_response_status_chunk,
-    _sendall_bounded,
     default_dns_resolver,
     parse_strict_authority,
     parse_strict_http11_head,
     parse_strict_http_get_target,
     splice_bounded_bidirectional,
 )
-from oc_egress.shim import LoopbackUdsShim, _sendall_bounded as _shim_sendall_bounded, _splice_pair
+from oc_egress.shim import LoopbackUdsShim, _splice_pair, sendall_bounded
 from oc_egress.tls_inspect import (
     connect_pinned_ip,
     parse_client_hello_sni,
@@ -552,21 +551,15 @@ class HttpParserAndHelpersTests(unittest.TestCase):
         sb.close()
         sd.close()
 
-        # _sendall_bounded edge cases in both relay and shim (deadline expired, not writable, send==0)
+        # sendall_bounded edge cases (deadline expired, not writable, send==0)
         stop_ev = threading.Event()
         fake_dst = MagicMock()
-        self.assertFalse(_sendall_bounded(fake_dst, b"abc", idle_timeout_s=0.0, stop_event=stop_ev))
-        self.assertFalse(_shim_sendall_bounded(fake_dst, b"abc", idle_timeout_s=0.0, stop_event=stop_ev))
-        with (
-            patch("oc_egress.relay.select.select", side_effect=[([], [], []), ([], [fake_dst], [])]),
-            patch.object(fake_dst, "send", return_value=0),
-        ):
-            self.assertFalse(_sendall_bounded(fake_dst, b"abc", idle_timeout_s=1.0, stop_event=stop_ev))
+        self.assertFalse(sendall_bounded(fake_dst, b"abc", idle_timeout_s=0.0, stop_event=stop_ev))
         with (
             patch("oc_egress.shim.select.select", side_effect=[([], [], []), ([], [fake_dst], [])]),
             patch.object(fake_dst, "send", return_value=0),
         ):
-            self.assertFalse(_shim_sendall_bounded(fake_dst, b"abc", idle_timeout_s=1.0, stop_event=stop_ev))
+            self.assertFalse(sendall_bounded(fake_dst, b"abc", idle_timeout_s=1.0, stop_event=stop_ev))
 
         # Splice byte cap & idle timeout & stop_event
         s1, s2 = socket.socketpair()
@@ -586,6 +579,14 @@ class HttpParserAndHelpersTests(unittest.TestCase):
             # Stop event immediate exit
             stop.set()
             self.assertEqual(splice_bounded_bidirectional(s1, s3, idle_timeout_s=1.0, max_bytes=100, stop_event=stop), 0)
+            stop.clear()
+            # Established tunnel exits immediately when relay-local snapshot expiry flips is_active() to False!
+            self.assertEqual(
+                splice_bounded_bidirectional(
+                    s1, s3, idle_timeout_s=5.0, max_bytes=100, stop_event=stop, is_active=lambda: False
+                ),
+                0,
+            )
         finally:
             for s in (s1, s2, s3, s4):
                 s.close()
@@ -808,6 +809,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                     self.assertEqual(s2.recv(4096), UNIFORM_REFUSAL_RESPONSE)
                     s2.close()
             finally:
+                relay.stop()
                 ok_srv.close()
                 redir_srv.close()
 
@@ -901,7 +903,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
 
             with (
                 patch("oc_egress.relay.verify_upstream_tls", return_value="OK"),
-                patch.object(relay, "is_active", side_effect=[True, False]),
+                patch.object(relay, "is_active", side_effect=[True, True, False]),
             ):
                 s1, s2 = socket.socketpair()
                 s2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
@@ -932,7 +934,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
 
             s_c1, s_c2 = socket.socketpair()
             s_u1, s_u2 = socket.socketpair()
-            with patch("oc_egress.relay._sendall_bounded", return_value=False):
+            with patch("oc_egress.relay.sendall_bounded", return_value=False):
                 relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
             s_c1.close()
             s_c2.close()
@@ -941,7 +943,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             s_c1, s_c2 = socket.socketpair()
             s_u1, s_u2 = socket.socketpair()
             with (
-                patch("oc_egress.relay._sendall_bounded", side_effect=[True, False]),
+                patch("oc_egress.relay.sendall_bounded", side_effect=[True, False]),
                 patch("oc_egress.relay.read_and_validate_client_hello", return_value=(b"hello", None)),
             ):
                 relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
@@ -951,7 +953,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
 
             s_c1, s_c2 = socket.socketpair()
             s_u1, s_u2 = socket.socketpair()
-            with patch("oc_egress.relay._sendall_bounded", side_effect=OSError("broken")):
+            with patch("oc_egress.relay.sendall_bounded", side_effect=OSError("broken")):
                 relay._run_connect_tunnel(s_c1, s_u1, "registry.npmjs.org", 443, ipaddress.IPv4Address("1.1.1.1"))
             s_c1.close()
             s_c2.close()
@@ -989,7 +991,7 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             fake_tls_stalled = MagicMock()
             fake_tls_stalled.recv.return_value = b"HTTP/1.1 200 OK\r\n\r\n"
             s1, s2 = socket.socketpair()
-            with patch("oc_egress.relay._sendall_bounded", return_value=False):
+            with patch("oc_egress.relay.sendall_bounded", return_value=False):
                 relay._forward_upgrade_response(s1, fake_tls_stalled, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
             s1.close()
             s2.close()
@@ -1024,11 +1026,15 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             fake_tls3 = MagicMock()
             fake_tls3.recv.return_value = b"HTTP/1.1 200 OK\r\n\r\n"
             s1, s2 = socket.socketpair()
-            relay_tiny._forward_upgrade_response(s1, fake_tls3, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
-            s1.close()
-            s2.close()
+            try:
+                relay_tiny._forward_upgrade_response(s1, fake_tls3, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+            finally:
+                relay_tiny.stop()
+                s1.close()
+                s2.close()
 
-            # Multi-chunk stream with TimeoutError then idle exit
+            # Multi-chunk stream with TimeoutError then idle exit + active-snapshot expiry teardown in _stream_remaining_tls
+            revoked.clear()
             relay_idle = RelayServer(
                 listen_sock_path=root / "idle.sock",
                 instance_id="inst-idle",
@@ -1044,11 +1050,68 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             fake_tls4.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\n", b"part1", TimeoutError(), TimeoutError(), TimeoutError()]
             s1, s2 = socket.socketpair()
             ticks = [0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 0.02, 0.02, 1.0, 1.0]
-            with patch("oc_egress.relay.time.monotonic", side_effect=lambda: ticks.pop(0) if ticks else 1.0):
-                relay_idle._forward_upgrade_response(s1, fake_tls4, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
-            self.assertIn(b"part1", s2.recv(1024))
-            s1.close()
-            s2.close()
+            try:
+                with patch("oc_egress.relay.time.monotonic", side_effect=lambda: ticks.pop(0) if ticks else 1.0):
+                    relay_idle._forward_upgrade_response(s1, fake_tls4, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+                self.assertIn(b"part1", s2.recv(1024))
+                # _stream_remaining_tls exits immediately when is_active() becomes False (snapshot expired while open)
+                fake_tls_exp = MagicMock()
+                fake_tls_exp.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\n", b"should-not-stream"]
+                s_e1, s_e2 = socket.socketpair()
+                try:
+                    with patch.object(relay_idle, "is_active", return_value=False):
+                        relay_idle._forward_upgrade_response(s_e1, fake_tls_exp, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+                    self.assertEqual(s_e2.recv(1024), b"HTTP/1.1 200 OK\r\n\r\n")
+                finally:
+                    s_e1.close()
+                    s_e2.close()
+            finally:
+                relay_idle.stop()
+                s1.close()
+                s2.close()
+
+            # Bounded DNS resolution: slow resolver times out cleanly, revocation aborts DNS, closed pool fails closed
+            revoked.clear()
+            dns_release = threading.Event()
+
+            def slow_resolver(_h: str, _p: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+                dns_release.wait(timeout=2.0)
+                return [ipaddress.IPv4Address("1.1.1.1")]
+
+            relay_dns = RelayServer(
+                listen_sock_path=root / "dns.sock",
+                instance_id="inst-dns",
+                policy=policy,
+                get_snapshot=lambda: snap[0],
+                route_checker=_AllowRouteChecker(),
+                revoked_event=revoked,
+                limits=RelayLimits(max_concurrent_conns=1, refusal_floor_s=0.0, upstream_timeout_s=0.15),
+                resolver=slow_resolver,
+                audit_sink=audits.append,
+                clock=lambda: 101.0,
+            )
+            try:
+                s_d1, s_d2 = socket.socketpair()
+                s_d2.sendall(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\nHost: registry.npmjs.org:443\r\n\r\n")
+                relay_dns.handle_client_conn(s_d1)
+                self.assertEqual(s_d2.recv(1024), UNIFORM_REFUSAL_RESPONSE)
+                self.assertEqual(audits[-1]["reason"], "dns_lookup_timeout")
+                s_d2.close()
+                # Connection slot was released cleanly!
+                self.assertTrue(relay_dns._slots.acquire(blocking=False))
+                relay_dns._slots.release()
+
+                # Revocation aborts in-flight DNS lookup immediately
+                revoked.set()
+                ips_rev, err_rev = relay_dns._resolve_with_deadline("registry.npmjs.org", 443)
+                self.assertEqual((ips_rev, err_rev), ([], "relay_inactive"))
+                revoked.clear()
+            finally:
+                dns_release.set()
+                relay_dns.stop()
+            # Closed DNS pool fails closed without raising
+            self.assertEqual(relay_dns._resolve_with_deadline("registry.npmjs.org", 443), ([], "dns_resolver_closed"))
+            revoked.clear()
 
             # Relay start chmod failure, unstarted stop, accept timeout + clean stop, _accept_loop None guard
             with patch("oc_egress.relay.os.chmod", side_effect=OSError("chmod")):
@@ -1066,7 +1129,25 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             relay._slots.release()
             time.sleep(0.25)  # hits accept TimeoutError and loops cleanly
             relay.stop()
+            # _accept_loop releases slot & closes socket if worker.start() raises RuntimeError
+            s_acc1, s_acc2 = socket.socketpair()
+            fake_srv = MagicMock()
+            fake_srv.accept.return_value = (s_acc1, "")
+            relay._srv = fake_srv
+            revoked.clear()
+            with (
+                patch("oc_egress.relay.threading.Thread.start", side_effect=RuntimeError("no threads")),
+                self.assertRaises(RuntimeError),
+            ):
+                relay._accept_loop()
+            relay._srv = None
+            self.assertEqual(s_acc1.fileno(), -1)
+            self.assertTrue(relay._slots.acquire(blocking=False))
+            relay._slots.release()
+            s_acc2.close()
+
             # _accept_loop with _srv set and _revoked_event already set exits loop immediately
+            revoked.set()
             relay._srv = MagicMock()
             relay._accept_loop()
             relay._srv = None
@@ -1087,10 +1168,13 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
             fake_tls5 = MagicMock()
             fake_tls5.recv.side_effect = [b"HTTP/1.1 200 OK\r\n\r\n", b"12345"]
             s1, s2 = socket.socketpair()
-            relay_cap._forward_upgrade_response(s1, fake_tls5, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
-            self.assertEqual(s2.recv(1024), b"HTTP/1.1 200 OK\r\n\r\n12345")
-            s1.close()
-            s2.close()
+            try:
+                relay_cap._forward_upgrade_response(s1, fake_tls5, "registry.npmjs.org", "/", req_parsed, ipaddress.IPv4Address("1.1.1.1"), 101.0)
+                self.assertEqual(s2.recv(1024), b"HTTP/1.1 200 OK\r\n\r\n12345")
+            finally:
+                relay_cap.stop()
+                s1.close()
+                s2.close()
 
             # Shim validation, unstarted bound_port/stop, connect failure, slot full, idle timeout, active-stop
             with self.assertRaises(ValueError):
@@ -1099,6 +1183,23 @@ class RelayAndShimEndToEndTests(unittest.TestCase):
                 LoopbackUdsShim(root / "missing.sock", idle_timeout_s=0.0)
             shim_unstarted = LoopbackUdsShim(root / "missing.sock", max_conns=1, idle_timeout_s=0.05)
             shim_unstarted.stop()
+            # Shim _accept_loop releases slot & closes socket if worker.start() raises RuntimeError
+            s_sh1, s_sh2 = socket.socketpair()
+            fake_shim_srv = MagicMock()
+            fake_shim_srv.accept.return_value = (s_sh1, "")
+            shim_unstarted._stop.clear()
+            shim_unstarted._srv = fake_shim_srv
+            with (
+                patch("oc_egress.shim.threading.Thread.start", side_effect=RuntimeError("no threads")),
+                self.assertRaises(RuntimeError),
+            ):
+                shim_unstarted._accept_loop()
+            shim_unstarted._srv = None
+            self.assertEqual(s_sh1.fileno(), -1)
+            self.assertTrue(shim_unstarted._slots.acquire(blocking=False))
+            shim_unstarted._slots.release()
+            s_sh2.close()
+            shim_unstarted._stop.set()
             shim_unstarted._srv = MagicMock()
             shim_unstarted._accept_loop()
             shim_unstarted._srv = None

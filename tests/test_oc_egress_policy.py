@@ -501,6 +501,12 @@ class PolicyBypassCorpusTests(unittest.TestCase):
         self.assertEqual(ips, [])
         self.assertEqual(err, "route_mismatch")
 
+        # Over-limit DNS answer set refused outright (never truncated to hide trailing forbidden IP!)
+        over_limit = ["1.1.1.1"] * 32 + ["127.0.0.1"]
+        ips, err = filter_dns_answers(over_limit, snap, checker, policy, "registry.npmjs.org", 443, now=105.0)
+        self.assertEqual(ips, [])
+        self.assertEqual(err, "dns_too_many_answers")
+
 
 if __name__ == "__main__":
     unittest.main()

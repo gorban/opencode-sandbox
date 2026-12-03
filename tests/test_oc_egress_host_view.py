@@ -266,6 +266,9 @@ class FakeNetlinkSocketsTests(unittest.TestCase):
             def getsockname(self) -> tuple[int, int]:
                 return (pid, 0)
 
+            def settimeout(self, _timeout: float) -> None:
+                return None
+
             def send(self, packet: bytes) -> int:
                 _, msg_type, _, seq, _ = struct.unpack_from("=IHHII", packet, 0)
                 self.sent_seqs.append((msg_type, seq))
@@ -363,6 +366,20 @@ class FakeNetlinkSocketsTests(unittest.TestCase):
         self.assertIn("deadline", to_res.error or "")
         self.assertEqual(resets[0], 2)
         view._clock = lambda: 50.0
+
+        # _dump resets _req_sock on TimeoutError or EMSGSIZE (MSG_TRUNC), and re-raises other OSError without reset
+        req.responses.append((b"trunc", MSG_TRUNC_FLAG))
+        with self.assertRaises(OSError):
+            view._dump(RTM_NEWADDR, b"")
+        self.assertEqual(resets[0], 3)
+
+        with patch.object(req, "recvmsg", side_effect=TimeoutError("timed out")), self.assertRaises(TimeoutError):
+            view._dump(RTM_NEWADDR, b"")
+        self.assertEqual(resets[0], 4)
+
+        with patch.object(req, "recvmsg", side_effect=OSError(errno.EPERM, "eperm")), self.assertRaises(OSError):
+            view._dump(RTM_NEWADDR, b"")
+        self.assertEqual(resets[0], 4)
 
         # Multicast watcher: timeout -> False; event -> True; EOF -> False; ENOBUFS -> True; other OSError -> raises
         with patch("oc_egress.host_view.select.select", return_value=([], [], [])):
@@ -642,6 +659,18 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
                     ch._authenticate_connection(s_srv)
                 s_cli.close()
 
+            # Authenticated channel with on_snapshot=None before first snapshot stays closed (not ready)
+            s_ns1, s_ns2 = socket.socketpair()
+            ch_ns = RelayControlChannel(root / "ns.sock", nonce, expected_peer_uid=os.getuid())
+            s_ns2.sendall(encode_control_frame({"op": "hello", "nonce": nonce}))
+            try:
+                ch_ns._authenticate_connection(s_ns1)
+                self.assertFalse(ch_ns.is_ready())
+                self.assertIsNone(ch_ns.latest_snapshot())
+            finally:
+                s_ns2.close()
+                ch_ns.close()
+
             # Dispatch frame errors & unknown/duplicate waiter
             ch2 = RelayControlChannel(root / "d.sock", nonce, expected_peer_uid=os.getuid())
             with self.assertRaises(ValueError):
@@ -775,6 +804,89 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
         cli4.serve_forever()
         s8.close()
         cli4.close()
+
+    def test_on_snapshot_callback_check_route_no_deadlock_and_relay_local_expiry(self) -> None:
+        nonce = "aa" * 32
+        with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
+            ctrl_dir = Path(tmp)
+            sock_path = ctrl_dir / "hostview.sock"
+            with self.assertRaises(ValueError):
+                RelayControlChannel(sock_path, expected_nonce=nonce, max_snapshot_age_s=0.0)
+
+            callback_results: list[RouteLookupResult | None] = []
+            callback_done = threading.Event()
+            revoked_reasons: list[str] = []
+            revoke_done = threading.Event()
+            clock_now = [100.0]
+
+            class _Backend:
+                def capture_snapshot(self) -> HostSnapshot:
+                    return _sample_snapshot(captured_at=999999.0)
+
+                def check_route(self, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> RouteLookupResult | None:
+                    return _sample_route(4) if str(ip) == "1.1.1.1" else None
+
+                def close(self) -> None:
+                    return None
+
+            channel: RelayControlChannel
+
+            def on_snapshot(_snap: HostSnapshot) -> None:
+                # Re-entering check_route from on_snapshot MUST NOT deadlock _reader_loop!
+                res = channel.check_route(ipaddress.IPv4Address("1.1.1.1"))
+                callback_results.append(res)
+                callback_done.set()
+
+            def on_revoke(reason: str) -> None:
+                revoked_reasons.append(reason)
+                revoke_done.set()
+
+            channel = RelayControlChannel(
+                sock_path,
+                expected_nonce=nonce,
+                expected_peer_uid=os.getuid(),
+                rpc_timeout_s=1.0,
+                max_snapshot_age_s=0.25,
+                on_snapshot=on_snapshot,
+                on_revoke=on_revoke,
+                clock=lambda: clock_now[0],
+            )
+            self.assertFalse(channel._is_snapshot_expired())
+            channel.bind()
+            t_acc = threading.Thread(target=channel.accept_once_and_authenticate, args=(2.0,), daemon=True)
+            t_acc.start()
+            cli_sock = connect_control_uds_safe(ctrl_dir, "hostview.sock", os.getpid())
+            client = HostViewControlClient(cli_sock, _Backend(), nonce=nonce, heartbeat_interval_s=60.0)
+            t_srv: threading.Thread | None = None
+            try:
+                client.authenticate_and_push_initial()
+                t_acc.join(timeout=2.0)
+                t_srv = threading.Thread(target=client.serve_forever, daemon=True)
+                t_srv.start()
+
+                # Callback ran off-thread and got route_result back cleanly!
+                self.assertTrue(callback_done.wait(timeout=2.0))
+                self.assertEqual(len(callback_results), 1)
+                assert callback_results[0] is not None
+                self.assertEqual(callback_results[0].gateway, "192.0.2.1")
+                self.assertTrue(channel.is_ready())
+                self.assertIsNotNone(channel.latest_snapshot())
+
+                # Wait > 0.2s so _snapshot_dispatch_loop also exercises its idle timeout branch cleanly
+                time.sleep(0.25)
+
+                # Advance relay-local monotonic clock past max_snapshot_age_s while peer stays OPEN and idle!
+                clock_now[0] = 101.0
+                self.assertFalse(channel.is_ready())
+                self.assertIsNone(channel.latest_snapshot())
+                self.assertTrue(channel.revoked_event.wait(timeout=1.5))
+                self.assertTrue(revoke_done.wait(timeout=1.5))
+                self.assertEqual(revoked_reasons, ["control_snapshot_stale"])
+            finally:
+                client.close()
+                if t_srv is not None:
+                    t_srv.join(timeout=2.0)
+                channel.close()
 
 
 if __name__ == "__main__":

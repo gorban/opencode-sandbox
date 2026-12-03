@@ -366,14 +366,22 @@ class LinuxNetlinkHostView:
         with self._seq_lock:
             seq = self._next_seq()
             packet = build_nlmsg(msg_type, NLM_F_REQUEST | NLM_F_DUMP, seq, self._local_pid, body)
-            self._req_sock.send(packet)
-            collected: list[tuple[int, bytes]] = []
-            while True:
-                raw = self._recv_checked(self._req_sock)
-                batch, done = parse_nlmsg_stream(raw, seq, self._local_pid)
-                collected.extend(batch)
-                if done:
-                    return collected
+            try:
+                self._req_sock.send(packet)
+                collected: list[tuple[int, bytes]] = []
+                while True:
+                    raw = self._recv_checked(self._req_sock)
+                    batch, done = parse_nlmsg_stream(raw, seq, self._local_pid)
+                    collected.extend(batch)
+                    if done:
+                        return collected
+            except TimeoutError:
+                self._reset_req_socket()
+                raise
+            except OSError as exc:
+                if exc.errno == errno.EMSGSIZE:
+                    self._reset_req_socket()
+                raise
 
     def _route_error(self, version: int, message: str) -> RouteLookupResult:
         return RouteLookupResult(
@@ -388,7 +396,11 @@ class LinuxNetlinkHostView:
         )
 
     def _recv_matching_route(self, seq: int, family: int, deadline: float) -> RouteLookupResult | None:
-        while self._clock() < deadline:
+        while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise TimeoutError("netlink route lookup deadline exceeded")
+            self._req_sock.settimeout(max(0.01, remaining))
             raw = self._recv_checked(self._req_sock)
             messages, done = parse_nlmsg_stream(raw, seq, self._local_pid)
             for msg_type, body in messages:
@@ -396,7 +408,6 @@ class LinuxNetlinkHostView:
                     return parse_single_route(body, family)
             if done:
                 return None
-        raise TimeoutError("netlink route lookup deadline exceeded")
 
     def check_route(self, ip: IPAddress) -> RouteLookupResult | None:
         """Query kernel FIB for ip using RTM_GETROUTE | RTM_F_FIB_MATCH + RTA_UID."""

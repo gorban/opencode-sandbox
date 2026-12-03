@@ -14,12 +14,13 @@ DEFAULT_SHIM_MAX_CONNS = 64
 DEFAULT_SHIM_IDLE_TIMEOUT_S = 60.0
 
 
-def _sendall_bounded(
+def sendall_bounded(
     dst: socket.socket,
     data: bytes,
     idle_timeout_s: float,
     stop_event: threading.Event,
 ) -> bool:
+    """Write all bytes to dst using select() readiness polling bounded by idle_timeout_s and stop_event."""
     view = memoryview(data)
     sent = 0
     deadline = time.monotonic() + idle_timeout_s
@@ -54,7 +55,7 @@ def _splice_pair(
         for src in ready:
             dst = uds_sock if src is client_sock else client_sock
             data = src.recv(65536)
-            if not data or not _sendall_bounded(dst, data, idle_timeout_s, stop_event):
+            if not data or not sendall_bounded(dst, data, idle_timeout_s, stop_event):
                 return
             last_activity = time.monotonic()
 
@@ -124,7 +125,13 @@ class LoopbackUdsShim:
                 name="oc-egress-shim-conn",
                 daemon=True,
             )
-            worker.start()
+            try:
+                worker.start()
+            except BaseException:
+                with suppress(OSError):
+                    client_sock.close()
+                self._slots.release()
+                raise
 
     def _register(self, sock: socket.socket) -> None:
         with self._active_lock:

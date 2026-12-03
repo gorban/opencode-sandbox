@@ -277,13 +277,15 @@ def filter_dns_answers(
     now: float | None = None,
     max_answers: int = 32,
 ) -> tuple[list[IPAddress], str | None]:
-    """Rule 3 multi-answer aggregation: hard-fail denies all; route-only drops that answer."""
+    """Rule 3 multi-answer aggregation: refuse over-limit sets; hard-fail denies all; route-only drops that answer."""
     if not raw_ips:
         return [], "dns_no_answers"
+    if len(raw_ips) > max_answers:
+        return [], "dns_too_many_answers"
     passing: list[IPAddress] = []
     seen: set[IPAddress] = set()
     last_soft_reason: str | None = None
-    for raw_ip in raw_ips[:max_answers]:
+    for raw_ip in raw_ips:
         verdict = classify_ip(raw_ip, snapshot, route_checker, policy, hostname, port, now=now)
         if not verdict.allow:
             if verdict.hard_fail:

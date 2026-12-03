@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import posixpath
 import re
 import secrets
 import subprocess
@@ -15,6 +16,17 @@ SANDBOX_NETWORK_ARG = "--network=none"
 RELAY_EGRESS_MOUNT_TARGET = "/run/egress"
 RELAY_CTRL_MOUNT_TARGET = "/run/egress-ctrl"
 RELAY_NONCE_MOUNT_TARGET = "/run/egress-nonce"
+ALLOWED_SANDBOX_MOUNT_OPTIONS: frozenset[str] = frozenset({"ro", "rw", "noexec", "nosuid", "nodev"})
+PROTECTED_SANDBOX_DESTINATIONS: tuple[str, ...] = (
+    RELAY_EGRESS_MOUNT_TARGET,
+    RELAY_CTRL_MOUNT_TARGET,
+    RELAY_NONCE_MOUNT_TARGET,
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/run/secrets",
+)
 
 _DEFAULT_PODMAN_CMD: tuple[str, ...] = ("podman",)
 _LABEL_LEVEL_OPT = "--security-opt=label=level:"
@@ -101,26 +113,86 @@ def _validate_env_or_build_pairs(pairs: tuple[tuple[str, str], ...], label: str)
             raise ValueError(f"invalid {label} entry: {key!r}")
 
 
-def _validate_sandbox_extra_mounts(extra_mounts: tuple[str, ...], egress: str) -> None:
-    forbidden_targets = (
-        RELAY_EGRESS_MOUNT_TARGET,
-        RELAY_CTRL_MOUNT_TARGET,
-        RELAY_NONCE_MOUNT_TARGET,
-    )
+@dataclass(frozen=True)
+class SandboxMount:
+    """Typed, validated extra bind mount for a --network=none sandbox container."""
+
+    source: Path
+    destination: Path
+    options: frozenset[str] = frozenset({"ro"})
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, Path) or not isinstance(self.destination, Path):
+            raise ValueError("SandboxMount source and destination must be Path instances")
+        _validate_abs_path(self.source, "mount source")
+        _validate_abs_path(self.destination, "mount destination")
+        if ".." in self.source.parts or ".." in self.destination.parts:
+            raise ValueError("SandboxMount paths cannot contain '..' segments")
+        if not isinstance(self.options, frozenset) or not self.options:
+            raise ValueError("SandboxMount options must be a non-empty frozenset")
+        if not self.options.issubset(ALLOWED_SANDBOX_MOUNT_OPTIONS):
+            raise ValueError(f"unsafe SandboxMount options: {sorted(self.options)}")
+        if "ro" in self.options and "rw" in self.options:
+            raise ValueError("SandboxMount options cannot specify both 'ro' and 'rw'")
+
+
+def _norm_abs_posix(path_str: str) -> str:
+    norm = posixpath.normpath(path_str)
+    while norm.startswith("//"):
+        norm = norm[1:]
+    return norm
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    if path_a == path_b or path_a == "/" or path_b == "/":
+        return True
+    return path_a.startswith(path_b + "/") or path_b.startswith(path_a + "/")
+
+
+def _resolve_trusted_mount_source(source: Path, expected_uid: int) -> str:
+    src_str = os.fspath(source)
+    lstat_res = os.lstat(src_str)
+    if lstat_res.st_uid != expected_uid:
+        raise PermissionError(f"untrusted mount source owner uid {lstat_res.st_uid} != {expected_uid}: {src_str}")
+    resolved = _norm_abs_posix(os.path.realpath(src_str))
+    if ":" in resolved or "," in resolved or any(ord(c) < 0x20 or ord(c) == 0x7F for c in resolved):
+        raise ValueError(f"invalid resolved mount source: {resolved!r}")
+    if resolved == "/":
+        raise ValueError("sandbox mount source cannot resolve to filesystem root")
+    st = os.stat(resolved)
+    if st.st_uid != expected_uid:
+        raise PermissionError(f"untrusted mount source owner uid {st.st_uid} != {expected_uid}: {resolved}")
+    return resolved
+
+
+def _render_validated_sandbox_mounts(
+    extra_mounts: tuple[SandboxMount, ...],
+    egress: str,
+    protected_sources: tuple[Path, ...],
+    expected_uid: int,
+) -> list[str]:
+    protected_norm = [_norm_abs_posix(os.path.realpath(egress))]
+    for p in protected_sources:
+        protected_norm.append(_norm_abs_posix(os.path.realpath(os.fspath(p))))
+    rendered: list[str] = []
     for mount in extra_mounts:
-        if not mount or mount.startswith("-") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in mount):
-            raise ValueError(f"invalid sandbox extra_mount: {mount!r}")
-        parts = mount.split(":")
-        src = parts[0]
-        dst = parts[1] if len(parts) >= 2 else ""
-        if any(target in dst for target in forbidden_targets) or src == egress:
-            raise ValueError("sandbox extra_mounts cannot target relay egress, control, or nonce directories")
+        if not isinstance(mount, SandboxMount):
+            raise ValueError("sandbox extra_mounts entries must be SandboxMount instances")
+        src_resolved = _resolve_trusted_mount_source(mount.source, expected_uid)
+        dst_norm = _norm_abs_posix(os.fspath(mount.destination))
+        if any(_paths_overlap(dst_norm, t) for t in PROTECTED_SANDBOX_DESTINATIONS):
+            raise ValueError(f"sandbox mount destination targets protected path: {dst_norm!r}")
+        if any(_paths_overlap(src_resolved, p) for p in protected_norm):
+            raise ValueError(f"sandbox mount source overlaps protected host path: {src_resolved!r}")
+        opts = ",".join(sorted(mount.options))
+        rendered.append(f"{src_resolved}:{dst_norm}:{opts}")
+    return rendered
 
 
 def _validate_abs_path(path: Path, label: str) -> str:
     text = os.fspath(path)
-    if not path.is_absolute() or ":" in text or "," in text:
-        raise ValueError(f"{label} must be an absolute path without ':' or ',': {text!r}")
+    if not path.is_absolute() or ":" in text or "," in text or any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+        raise ValueError(f"{label} must be an absolute path without ':', ',' or control chars: {text!r}")
     return text
 
 
@@ -186,7 +258,9 @@ class SandboxContainerSpec:
     egress_dir: Path
     command: tuple[str, ...]
     podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
-    extra_mounts: tuple[str, ...] = ()
+    extra_mounts: tuple[SandboxMount, ...] = ()
+    protected_sources: tuple[Path, ...] = ()
+    expected_source_uid: int | None = None
     env: tuple[tuple[str, str], ...] = ()
 
 
@@ -199,7 +273,13 @@ def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
         raise ValueError("sandbox spec requires non-empty command")
     seccomp = _validate_abs_path(spec.seccomp_profile, _SECCOMP_LABEL)
     egress = _validate_abs_path(spec.egress_dir, "egress_dir")
-    _validate_sandbox_extra_mounts(spec.extra_mounts, egress)
+    owner_uid = os.getuid() if spec.expected_source_uid is None else spec.expected_source_uid
+    validated_mounts = _render_validated_sandbox_mounts(
+        spec.extra_mounts,
+        egress,
+        spec.protected_sources,
+        owner_uid,
+    )
     _validate_env_or_build_pairs(spec.env, "env")
     args = [
         *spec.podman_cmd,
@@ -216,7 +296,7 @@ def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
         "-v",
         f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:ro",
     ]
-    for mount in spec.extra_mounts:
+    for mount in validated_mounts:
         args.extend(["-v", mount])
     for key, val in spec.env:
         args.extend(["-e", f"{key}={val}"])

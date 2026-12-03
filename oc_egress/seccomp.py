@@ -137,14 +137,14 @@ def write_seccomp_profile(
     dest_path: Path,
     base_path: Path = DEFAULT_BASE_SECCOMP,
 ) -> Path:
-    """Generate and atomically write the socket-family seccomp JSON profile (mode 0644)."""
+    """Generate and atomically write the socket-family seccomp JSON profile (mode 0600)."""
     profile = build_socket_family_seccomp(load_base_seccomp(base_path))
     encoded = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
     tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(tmp_path), flags, 0o644)
+    fd = os.open(os.fspath(tmp_path), flags, 0o600)
     try:
-        os.fchmod(fd, 0o644)
+        os.fchmod(fd, 0o600)
         view = memoryview(encoded)
         written = 0
         while written < len(view):

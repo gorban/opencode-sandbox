@@ -18,6 +18,7 @@ from oc_egress.launcher import (
     SANDBOX_NETWORK_ARG,
     RelayContainerSpec,
     SandboxContainerSpec,
+    SandboxMount,
     allocate_mcs_pair,
     build_image_podman_args,
     build_relay_podman_args,
@@ -114,7 +115,7 @@ class SeccompProfileTests(unittest.TestCase):
             dest = root / "out.json"
             written = write_seccomp_profile(dest, base_path=base_file)
             self.assertEqual(written, dest)
-            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
             loaded = json.loads(dest.read_text(encoding="utf-8"))
             self.assertEqual(loaded["defaultAction"], "SCMP_ACT_ERRNO")
 
@@ -200,124 +201,245 @@ class LauncherTests(unittest.TestCase):
                 write_launch_nonce(nonce_dir)
 
     def test_relay_sandbox_and_build_podman_args(self) -> None:
-        seccomp = Path("/run/user/1000/seccomp.json")
-        egress = Path("/run/user/1000/egress")
-        ctrl = Path("/run/user/1000/ctrl")
-        nonce = Path("/run/user/1000/nonce")
+        with tempfile.TemporaryDirectory(prefix="oc-eg-") as tmp:
+            root = Path(tmp)
+            seccomp = root / "seccomp.json"
+            egress = root / "egress"
+            ctrl = root / "ctrl"
+            nonce = root / "nonce"
+            work = root / "work"
+            for d in (egress, ctrl, nonce, work):
+                d.mkdir()
+            work_resolved = os.path.realpath(os.fspath(work))
 
-        relay_args = build_relay_podman_args(
-            RelayContainerSpec(
-                name="oc-egress-relay-1",
-                image="registry.example/relay:latest",
+            relay_args = build_relay_podman_args(
+                RelayContainerSpec(
+                    name="oc-egress-relay-1",
+                    image="registry.example/relay:latest",
+                    mcs_level="s0:c10,c20",
+                    seccomp_profile=seccomp,
+                    egress_dir=egress,
+                    ctrl_dir=ctrl,
+                    nonce_dir=nonce,
+                    command=("python3", "-m", "oc_egress.relay"),
+                )
+            )
+            self.assertIn("--read-only", relay_args)
+            self.assertIn("--cap-drop=ALL", relay_args)
+            self.assertIn("--security-opt=no-new-privileges", relay_args)
+            self.assertIn("--security-opt=label=level:s0:c10,c20", relay_args)
+            self.assertIn(RELAY_NETWORK_ARG, relay_args)
+            self.assertIn(f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z", relay_args)
+            self.assertIn(f"{ctrl}:{RELAY_CTRL_MOUNT_TARGET}:rw,Z", relay_args)
+            self.assertIn(f"{nonce}:{RELAY_NONCE_MOUNT_TARGET}:ro,Z", relay_args)
+
+            sandbox_args = build_sandbox_podman_args(
+                SandboxContainerSpec(
+                    name="oc-box-1",
+                    image="registry.example/box:latest",
+                    mcs_level="s0:c10,c20",
+                    seccomp_profile=seccomp,
+                    egress_dir=egress,
+                    command=("npm", "ci"),
+                    extra_mounts=(SandboxMount(work, Path("/work"), frozenset({"ro", "noexec"})),),
+                    protected_sources=(ctrl, nonce),
+                    env=(("HTTPS_PROXY", "http://127.0.0.1:8080"),),
+                )
+            )
+            self.assertIn(SANDBOX_NETWORK_ARG, sandbox_args)
+            self.assertIn(f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:ro", sandbox_args)
+            self.assertIn(f"{work_resolved}:/work:noexec,ro", sandbox_args)
+            # Sandbox NEVER mounts :Z on egress, NEVER mounts ctrl or nonce dirs!
+            self.assertFalse(any(RELAY_CTRL_MOUNT_TARGET in arg for arg in sandbox_args))
+            self.assertFalse(any(RELAY_NONCE_MOUNT_TARGET in arg for arg in sandbox_args))
+            self.assertFalse(any(arg.endswith(f"{RELAY_EGRESS_MOUNT_TARGET}:ro,Z") for arg in sandbox_args))
+            self.assertIn("HTTPS_PROXY=http://127.0.0.1:8080", sandbox_args)
+
+            build_args = build_image_podman_args(
+                sandbox_key="/run/user/1000/netns/netns-abc",
                 mcs_level="s0:c10,c20",
                 seccomp_profile=seccomp,
-                egress_dir=egress,
-                ctrl_dir=ctrl,
-                nonce_dir=nonce,
-                command=("python3", "-m", "oc_egress.relay"),
+                context_dir=Path("/tmp/ctx"),
+                containerfile=Path("/tmp/ctx/Containerfile"),
+                tag="local/test:1",
+                build_args=(("HTTPS_PROXY", "http://127.0.0.1:8080"),),
             )
-        )
-        self.assertIn("--read-only", relay_args)
-        self.assertIn("--cap-drop=ALL", relay_args)
-        self.assertIn("--security-opt=no-new-privileges", relay_args)
-        self.assertIn("--security-opt=label=level:s0:c10,c20", relay_args)
-        self.assertIn(RELAY_NETWORK_ARG, relay_args)
-        self.assertIn(f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z", relay_args)
-        self.assertIn(f"{ctrl}:{RELAY_CTRL_MOUNT_TARGET}:rw,Z", relay_args)
-        self.assertIn(f"{nonce}:{RELAY_NONCE_MOUNT_TARGET}:ro,Z", relay_args)
+            self.assertIn("--pull=never", build_args)
+            self.assertIn("--network=ns:/run/user/1000/netns/netns-abc", build_args)
+            self.assertIn("--build-arg", build_args)
 
-        sandbox_args = build_sandbox_podman_args(
-            SandboxContainerSpec(
-                name="oc-box-1",
-                image="registry.example/box:latest",
-                mcs_level="s0:c10,c20",
-                seccomp_profile=seccomp,
-                egress_dir=egress,
-                command=("npm", "ci"),
-                extra_mounts=("/work:/work:ro",),
-                env=(("HTTPS_PROXY", "http://127.0.0.1:8080"),),
-            )
-        )
-        self.assertIn(SANDBOX_NETWORK_ARG, sandbox_args)
-        self.assertIn(f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:ro", sandbox_args)
-        # Sandbox NEVER mounts :Z on egress, NEVER mounts ctrl or nonce dirs!
-        self.assertFalse(any(RELAY_CTRL_MOUNT_TARGET in arg for arg in sandbox_args))
-        self.assertFalse(any(RELAY_NONCE_MOUNT_TARGET in arg for arg in sandbox_args))
-        self.assertFalse(any(arg.endswith(f"{RELAY_EGRESS_MOUNT_TARGET}:ro,Z") for arg in sandbox_args))
-        self.assertIn("HTTPS_PROXY=http://127.0.0.1:8080", sandbox_args)
-
-        build_args = build_image_podman_args(
-            sandbox_key="/run/user/1000/netns/netns-abc",
-            mcs_level="s0:c10,c20",
-            seccomp_profile=seccomp,
-            context_dir=Path("/tmp/ctx"),
-            containerfile=Path("/tmp/ctx/Containerfile"),
-            tag="local/test:1",
-            build_args=(("HTTPS_PROXY", "http://127.0.0.1:8080"),),
-        )
-        self.assertIn("--pull=never", build_args)
-        self.assertIn("--network=ns:/run/user/1000/netns/netns-abc", build_args)
-        self.assertIn("--build-arg", build_args)
-
-        # Validation failures
-        with self.assertRaises(ValueError):
-            build_relay_podman_args(
-                RelayContainerSpec("bad/name", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
-            )
-        with self.assertRaises(ValueError):
-            build_relay_podman_args(
-                RelayContainerSpec("ok", "", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
-            )
-        with self.assertRaises(ValueError):
-            build_relay_podman_args(
-                RelayContainerSpec("ok", "--privileged", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
-            )
-        with self.assertRaises(ValueError):
-            build_relay_podman_args(
-                RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ())
-            )
-        with self.assertRaises(ValueError):
-            build_relay_podman_args(
-                RelayContainerSpec("ok", "img", "s0:c1,c2", Path("rel/seccomp.json"), egress, ctrl, nonce, ("cmd",))
-            )
-        with self.assertRaises(ValueError):
-            build_relay_podman_args(
-                RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, egress, nonce, ("cmd",))
-            )
-        with self.assertRaises(ValueError):
-            build_sandbox_podman_args(
-                SandboxContainerSpec("ok", "", "s0:c1,c2", seccomp, egress, ("cmd",))
-            )
-        with self.assertRaises(ValueError):
-            build_sandbox_podman_args(
-                SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ())
-            )
-        # extra_mounts targeting ctrl, nonce, egress, relabeling egress_dir, or leading '-' rejected
-        for bad_mount in (
-            f"/x:{RELAY_CTRL_MOUNT_TARGET}:ro",
-            f"/x:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z",
-            f"{egress}:/alt:rw,Z",
-            "--privileged",
-        ):
+            # Validation failures
+            with self.assertRaises(ValueError):
+                build_relay_podman_args(
+                    RelayContainerSpec("bad/name", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
+                )
+            with self.assertRaises(ValueError):
+                build_relay_podman_args(
+                    RelayContainerSpec("ok", "", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
+                )
+            with self.assertRaises(ValueError):
+                build_relay_podman_args(
+                    RelayContainerSpec("ok", "--privileged", "s0:c1,c2", seccomp, egress, ctrl, nonce, ("cmd",))
+                )
+            with self.assertRaises(ValueError):
+                build_relay_podman_args(
+                    RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ctrl, nonce, ())
+                )
+            with self.assertRaises(ValueError):
+                build_relay_podman_args(
+                    RelayContainerSpec("ok", "img", "s0:c1,c2", Path("rel/seccomp.json"), egress, ctrl, nonce, ("cmd",))
+                )
+            with self.assertRaises(ValueError):
+                build_relay_podman_args(
+                    RelayContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, egress, nonce, ("cmd",))
+                )
             with self.assertRaises(ValueError):
                 build_sandbox_podman_args(
-                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), extra_mounts=(bad_mount,))
+                    SandboxContainerSpec("ok", "", "s0:c1,c2", seccomp, egress, ("cmd",))
                 )
-        # CLI option injection via env keys/values or build tag/build_args rejected
-        with self.assertRaises(ValueError):
-            build_sandbox_podman_args(
-                SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("-BAD", "1"),))
-            )
-        with self.assertRaises(ValueError):
-            build_sandbox_podman_args(
-                SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("A=B", "1"),))
-            )
-        with self.assertRaises(ValueError):
-            build_image_podman_args("relative", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "t:1")
-        with self.assertRaises(ValueError):
-            build_image_podman_args("/run/ns", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "bad tag")
-        with self.assertRaises(ValueError):
-            build_image_podman_args("/run/ns", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "--flag")
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ())
+                )
+
+            # Typed SandboxMount validation rejects non-Path, relative, '..', ':', ',', control chars, bad/conflicting opts
+            with self.assertRaises(ValueError):
+                SandboxMount("/work", Path("/work"))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                SandboxMount(Path("rel"), Path("/work"))
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work/../etc"))
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work:rw"))
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work\n"))
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work"), frozenset())
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work"), frozenset({"ro", "Z"}))
+            with self.assertRaises(ValueError):
+                SandboxMount(work, Path("/work"), frozenset({"ro", "rw"}))
+
+            # Non-SandboxMount entries in extra_mounts rejected
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec(
+                        "ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), extra_mounts=("/work:/work:ro",)  # type: ignore[arg-type]
+                    )
+                )
+
+            # Protected destinations (including '/', '//run/egress', ancestor '/run', child '/run/egress/sub', '/etc', '/proc', etc.) rejected
+            for bad_dst in (
+                Path("/"),
+                Path("/run"),
+                Path(RELAY_EGRESS_MOUNT_TARGET),
+                Path("//run/egress"),
+                Path("/run/./egress/relay.sock"),
+                Path(RELAY_CTRL_MOUNT_TARGET),
+                Path(RELAY_NONCE_MOUNT_TARGET),
+                Path("/proc"),
+                Path("/sys/fs"),
+                Path("/dev"),
+                Path("/etc/ssl"),
+                Path("/run/secrets"),
+            ):
+                with self.assertRaises(ValueError):
+                    build_sandbox_podman_args(
+                        SandboxContainerSpec(
+                            "ok",
+                            "img",
+                            "s0:c1,c2",
+                            seccomp,
+                            egress,
+                            ("cmd",),
+                            extra_mounts=(SandboxMount(work, bad_dst),),
+                        )
+                    )
+
+            # Protected host sources (egress, child, ancestor, symlink to ctrl/root/colon-dir, protected '/') rejected
+            egress_sub = egress / "sub"
+            egress_sub.mkdir()
+            link_to_ctrl = root / "link_ctrl"
+            link_to_ctrl.symlink_to(ctrl)
+            link_to_root = root / "link_root"
+            link_to_root.symlink_to(Path("/"))
+            colon_dir = root / "bad:dir"
+            colon_dir.mkdir()
+            link_to_colon = root / "link_colon"
+            link_to_colon.symlink_to(colon_dir)
+            for bad_src in (egress, egress_sub, root, link_to_ctrl, link_to_root, link_to_colon):
+                with self.assertRaises(ValueError):
+                    build_sandbox_podman_args(
+                        SandboxContainerSpec(
+                            "ok",
+                            "img",
+                            "s0:c1,c2",
+                            seccomp,
+                            egress,
+                            ("cmd",),
+                            extra_mounts=(SandboxMount(bad_src, Path("/alt")),),
+                            protected_sources=(ctrl, nonce),
+                        )
+                    )
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec(
+                        "ok",
+                        "img",
+                        "s0:c1,c2",
+                        seccomp,
+                        egress,
+                        ("cmd",),
+                        extra_mounts=(SandboxMount(work, Path("/alt")),),
+                        protected_sources=(Path("/"),),
+                    )
+                )
+
+            # Untrusted source owner UID rejected (both lstat and resolved target stat)
+            with self.assertRaises(PermissionError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec(
+                        "ok",
+                        "img",
+                        "s0:c1,c2",
+                        seccomp,
+                        egress,
+                        ("cmd",),
+                        extra_mounts=(SandboxMount(work, Path("/alt")),),
+                        expected_source_uid=os.getuid() + 9999,
+                    )
+                )
+            with (
+                patch("oc_egress.launcher.os.stat", return_value=MagicMock(st_uid=os.getuid() + 9999)),
+                self.assertRaises(PermissionError),
+            ):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec(
+                        "ok",
+                        "img",
+                        "s0:c1,c2",
+                        seccomp,
+                        egress,
+                        ("cmd",),
+                        extra_mounts=(SandboxMount(work, Path("/alt")),),
+                    )
+                )
+
+            # CLI option injection via env keys/values or build tag/build_args rejected
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("-BAD", "1"),))
+                )
+            with self.assertRaises(ValueError):
+                build_sandbox_podman_args(
+                    SandboxContainerSpec("ok", "img", "s0:c1,c2", seccomp, egress, ("cmd",), env=(("A=B", "1"),))
+                )
+            with self.assertRaises(ValueError):
+                build_image_podman_args("relative", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "t:1")
+            with self.assertRaises(ValueError):
+                build_image_podman_args("/run/ns", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "bad tag")
+            with self.assertRaises(ValueError):
+                build_image_podman_args("/run/ns", "s0:c1,c2", seccomp, Path("/tmp/c"), Path("/tmp/f"), "--flag")
 
     def test_remove_containers_by_id(self) -> None:
         cid = "a" * 64

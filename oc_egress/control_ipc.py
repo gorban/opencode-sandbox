@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from .config import (
     CONTROL_RPC_TIMEOUT_S,
+    MAX_SNAPSHOT_AGE_S,
     HostSnapshot,
     IPAddress,
     RouteLookupResult,
@@ -140,41 +141,58 @@ class RelayControlChannel:
         expected_nonce: str,
         expected_peer_uid: int = 0,
         rpc_timeout_s: float = CONTROL_RPC_TIMEOUT_S,
+        max_snapshot_age_s: float = MAX_SNAPSHOT_AGE_S,
         on_snapshot: Callable[[HostSnapshot], None] | None = None,
         on_revoke: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._sock_path = sock_path
         self._expected_nonce = _validate_nonce_hex(expected_nonce)
         self._expected_peer_uid = expected_peer_uid
         self._rpc_timeout_s = rpc_timeout_s
+        if max_snapshot_age_s <= 0:
+            raise ValueError("max_snapshot_age_s must be positive")
+        self._max_snapshot_age_s = max_snapshot_age_s
         self._on_snapshot = on_snapshot
         self._on_revoke = on_revoke
+        self._clock = clock
         self._listen_sock: socket.socket | None = None
         self._conn: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._snapshot: HostSnapshot | None = None
+        self._snapshot_received_at: float | None = None
         self._authenticated = False
         self._revoked = threading.Event()
         self._pending_lock = threading.Lock()
         self._pending: dict[int, queue.Queue[RouteLookupResult | None]] = {}
         self._next_req_id = 1
         self._reader_thread: threading.Thread | None = None
+        self._snapshot_dispatch_lock = threading.Lock()
+        self._pending_snapshot: HostSnapshot | None = None
+        self._snapshot_dispatch_event = threading.Event()
+        self._snapshot_thread: threading.Thread | None = None
 
     @property
     def revoked_event(self) -> threading.Event:
         """Event set immediately when revoked, disconnected, or failed closed."""
         return self._revoked
 
+    def _is_snapshot_fresh_locked(self) -> bool:
+        if self._snapshot_received_at is None:
+            return False
+        age = self._clock() - self._snapshot_received_at
+        return 0.0 <= age <= self._max_snapshot_age_s
+
     def is_ready(self) -> bool:
-        """Return True iff control channel is authenticated, open, and not revoked."""
+        """Return True iff control channel is authenticated, open, not revoked, and snapshot is fresh."""
         with self._state_lock:
-            return self._authenticated and not self._revoked.is_set() and self._snapshot is not None
+            return self._authenticated and not self._revoked.is_set() and self._is_snapshot_fresh_locked()
 
     def latest_snapshot(self) -> HostSnapshot | None:
-        """Return the latest HostSnapshot received from the host view."""
+        """Return the latest HostSnapshot if authenticated, active, and within relay-local freshness."""
         with self._state_lock:
-            if self._revoked.is_set() or not self._authenticated:
+            if self._revoked.is_set() or not self._authenticated or not self._is_snapshot_fresh_locked():
                 return None
             return self._snapshot
 
@@ -233,6 +251,14 @@ class RelayControlChannel:
         with self._state_lock:
             self._conn = conn
             self._authenticated = True
+        if self._on_snapshot is not None:
+            self._snapshot_thread = threading.Thread(
+                target=self._snapshot_dispatch_loop,
+                args=(self._on_snapshot,),
+                name="oc-egress-ctrl-snap",
+                daemon=True,
+            )
+            self._snapshot_thread.start()
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
             args=(conn, buf),
@@ -241,12 +267,32 @@ class RelayControlChannel:
         )
         self._reader_thread.start()
 
+    def _snapshot_dispatch_loop(self, callback: Callable[[HostSnapshot], None]) -> None:
+        while not self._revoked.is_set():
+            self._snapshot_dispatch_event.wait(timeout=0.2)
+            self._snapshot_dispatch_event.clear()
+            with self._snapshot_dispatch_lock:
+                snap = self._pending_snapshot
+                self._pending_snapshot = None
+            if snap is not None and not self._revoked.is_set():
+                callback(snap)
+
+    def _is_snapshot_expired(self) -> bool:
+        with self._state_lock:
+            if self._snapshot_received_at is None:
+                return False
+            age = self._clock() - self._snapshot_received_at
+            return age < 0.0 or age > self._max_snapshot_age_s
+
     def _reader_loop(self, conn: socket.socket, buf: bytearray) -> None:
         reason = "control_eof"
         try:
             while not self._revoked.is_set():
+                if self._is_snapshot_expired():
+                    reason = "control_snapshot_stale"
+                    break
                 try:
-                    line = read_control_line(conn, buf, timeout_s=0.5)
+                    line = read_control_line(conn, buf, timeout_s=0.2)
                 except TimeoutError:
                     continue
                 if line is None:
@@ -269,10 +315,15 @@ class RelayControlChannel:
         if set(frame.keys()) != {"op", _OP_SNAPSHOT}:
             raise ValueError("invalid snapshot frame keys")
         snap = HostSnapshot.from_dict(frame[_OP_SNAPSHOT])
+        now = self._clock()
         with self._state_lock:
             self._snapshot = snap
+            self._snapshot_received_at = now
         if self._on_snapshot is not None:
-            self._on_snapshot(snap)
+            # Hand off off-thread so _reader_loop stays available to dispatch route_result replies!
+            with self._snapshot_dispatch_lock:
+                self._pending_snapshot = snap
+            self._snapshot_dispatch_event.set()
 
     def _handle_route_result_frame(self, frame: dict[str, Any]) -> None:
         if set(frame.keys()) != {"op", "id", "result"}:
@@ -333,6 +384,7 @@ class RelayControlChannel:
     def _trigger_revoke(self, reason: str) -> None:
         first = not self._revoked.is_set()
         self._revoked.set()
+        self._snapshot_dispatch_event.set()
         with self._state_lock:
             conn = self._conn
         if conn is not None:
@@ -356,6 +408,8 @@ class RelayControlChannel:
         self._trigger_revoke("control_closed")
         if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
             self._reader_thread.join(timeout=2.0)
+        if self._snapshot_thread is not None and self._snapshot_thread is not threading.current_thread():
+            self._snapshot_thread.join(timeout=2.0)
         with self._state_lock:
             conn = self._conn
             self._conn = None

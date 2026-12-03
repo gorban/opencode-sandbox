@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from dataclasses import dataclass
 import ipaddress
@@ -26,6 +27,7 @@ from .config import (
     normalize_hostname,
 )
 from .policy import RouteChecker, classify_ip, filter_dns_answers
+from .shim import sendall_bounded
 from .tls_inspect import (
     connect_pinned_ip,
     read_and_validate_client_hello,
@@ -333,36 +335,13 @@ class ActiveStreamRegistry:
         """Shut down any active upstream socket whose target is no longer allowed."""
         to_shutdown: list[socket.socket] = []
         with self._lock:
-            for sock, meta in list(self._streams.items()):
+            for sock, meta in self._streams.items():
                 if meta.pinned_ip is not None and not is_allowed(meta.pinned_ip, meta.hostname, meta.port):
                     to_shutdown.append(sock)
         for sock in to_shutdown:
             with suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
         return len(to_shutdown)
-
-
-def _sendall_bounded(
-    dst: socket.socket,
-    data: bytes,
-    idle_timeout_s: float,
-    stop_event: threading.Event,
-) -> bool:
-    view = memoryview(data)
-    sent = 0
-    deadline = time.monotonic() + idle_timeout_s
-    while sent < len(view) and not stop_event.is_set():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return False
-        _, writable, _ = select.select([], [dst], [], min(0.1, left))
-        if not writable:
-            continue
-        written = dst.send(view[sent:])
-        if written <= 0:
-            return False
-        sent += written
-    return sent == len(view)
 
 
 def _forward_one_chunk(
@@ -373,7 +352,7 @@ def _forward_one_chunk(
     stop_event: threading.Event,
 ) -> int:
     data = src.recv(min(65536, remaining))
-    if not data or not _sendall_bounded(dst, data, idle_timeout_s, stop_event):
+    if not data or not sendall_bounded(dst, data, idle_timeout_s, stop_event):
         return 0
     return len(data)
 
@@ -404,12 +383,15 @@ def splice_bounded_bidirectional(
     idle_timeout_s: float,
     max_bytes: int,
     stop_event: threading.Event,
+    is_active: Callable[[], bool] | None = None,
 ) -> int:
-    """Splice bytes bidirectionally until EOF, idle timeout, byte cap, or stop_event."""
+    """Splice bytes bidirectionally until EOF, idle timeout, byte cap, stop_event, or snapshot expiry."""
     total_bytes = 0
     last_activity = time.monotonic()
     sockets = [client_sock, up_sock]
     while not stop_event.is_set() and total_bytes < max_bytes:
+        if is_active is not None and not is_active():
+            return total_bytes
         if time.monotonic() - last_activity > idle_timeout_s:
             return total_bytes
         ready, _, _ = select.select(sockets, [], [], 0.1)
@@ -468,6 +450,10 @@ class RelayServer:
         self._sleeper = sleeper
         self._slots = threading.BoundedSemaphore(self._limits.max_concurrent_conns)
         self._streams = ActiveStreamRegistry()
+        self._dns_pool = ThreadPoolExecutor(
+            max_workers=min(16, self._limits.max_concurrent_conns),
+            thread_name_prefix="oc-egress-dns",
+        )
         self._srv: socket.socket | None = None
         self._thread: threading.Thread | None = None
 
@@ -530,13 +516,14 @@ class RelayServer:
         self._thread.start()
 
     def stop(self) -> None:
-        """Stop accepting, revoke all active streams, and join accept thread."""
+        """Stop accepting, revoke all active streams, cancel queued DNS, and join accept thread."""
         self._revoked_event.set()
         if self._srv is not None:
             with suppress(OSError):
                 self._srv.close()
             self._srv = None
         self._streams.revoke_all()
+        self._dns_pool.shutdown(wait=False, cancel_futures=True)
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
@@ -564,7 +551,13 @@ class RelayServer:
                 name="oc-egress-relay-conn",
                 daemon=True,
             )
-            worker.start()
+            try:
+                worker.start()
+            except BaseException:
+                with suppress(OSError):
+                    client_sock.close()
+                self._slots.release()
+                raise
 
     def _send_uniform_refusal(
         self,
@@ -610,12 +603,31 @@ class RelayServer:
             self._streams.unregister_and_close(client_sock)
             self._slots.release()
 
+    def _resolve_with_deadline(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
+        try:
+            future = self._dns_pool.submit(self._resolver, host, port)
+        except RuntimeError:
+            return [], "dns_resolver_closed"
+        deadline = time.monotonic() + self._limits.upstream_timeout_s
+        while self.is_active():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                future.cancel()
+                return [], "dns_lookup_timeout"
+            try:
+                return future.result(timeout=min(0.1, left)), None
+            except FutureTimeoutError:
+                continue
+            except OSError:
+                return [], "dns_lookup_failed"
+        future.cancel()
+        return [], "relay_inactive"
+
     def _resolve_and_filter(self, host: str, port: int) -> tuple[list[IPAddress], str | None]:
         snap = self._get_snapshot()
-        try:
-            resolved = self._resolver(host, port)
-        except OSError:
-            return [], "dns_lookup_failed"
+        resolved, err = self._resolve_with_deadline(host, port)
+        if err is not None:
+            return [], err
         return filter_dns_answers(
             resolved,
             snap,
@@ -726,7 +738,7 @@ class RelayServer:
             if not self._reverify_pinned_target(pinned_ip, host, port):
                 self.audit(host=host, port=port, verdict="deny", reason="target_revoked_post_connect")
                 return
-            if not _sendall_bounded(
+            if not sendall_bounded(
                 client_sock,
                 CONNECT_ESTABLISHED_RESPONSE,
                 self._limits.head_timeout_s,
@@ -743,7 +755,7 @@ class RelayServer:
                 self.audit(host=host, port=port, verdict="deny", reason=hello_err or "client_hello_rejected")
                 return
             self.audit(host=host, port=port, verdict="allow", reason="connect_sni_verified")
-            if not _sendall_bounded(
+            if not sendall_bounded(
                 up_sock,
                 hello_bytes,
                 self._limits.upstream_timeout_s,
@@ -756,6 +768,7 @@ class RelayServer:
                 idle_timeout_s=self._limits.idle_timeout_s,
                 max_bytes=self._limits.max_bytes_per_conn,
                 stop_event=self._revoked_event,
+                is_active=self.is_active,
             )
         except OSError:
             return
@@ -849,7 +862,7 @@ class RelayServer:
             total = len(first)
             if total > self._limits.max_bytes_per_conn:
                 return
-            if not _sendall_bounded(client_sock, first, self._limits.idle_timeout_s, self._revoked_event):
+            if not sendall_bounded(client_sock, first, self._limits.idle_timeout_s, self._revoked_event):
                 return
             _stream_remaining_tls(
                 tls_sock,
@@ -857,6 +870,7 @@ class RelayServer:
                 self._limits.max_bytes_per_conn - total,
                 self._limits.idle_timeout_s,
                 self._revoked_event,
+                is_active=self.is_active,
             )
         except OSError:
             return
@@ -901,18 +915,21 @@ def _stream_remaining_tls(
     remaining_bytes: int,
     idle_timeout_s: float,
     stop_event: threading.Event,
+    is_active: Callable[[], bool] | None = None,
 ) -> None:
     tls_sock.settimeout(0.2)
     last_activity = time.monotonic()
     left = remaining_bytes
     while left > 0 and not stop_event.is_set():
+        if is_active is not None and not is_active():
+            return
         if time.monotonic() - last_activity > idle_timeout_s:
             return
         try:
             chunk = tls_sock.recv(min(65536, left))
         except TimeoutError:
             continue
-        if not chunk or not _sendall_bounded(client_sock, chunk, idle_timeout_s, stop_event):
+        if not chunk or not sendall_bounded(client_sock, chunk, idle_timeout_s, stop_event):
             return
         left -= len(chunk)
         last_activity = time.monotonic()
