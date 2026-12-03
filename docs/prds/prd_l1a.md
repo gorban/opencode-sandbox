@@ -1074,14 +1074,17 @@ gives options with pros, cons and a rough time, including cons of the recommende
       [slice2_probe.py](spikes/l1a/slice2_probe.py): proved SELinux Enforcing blocks `container_t`
       direct `/dev/net/tun` open with `EACCES` and strips `tun_tap_device_t` over `SCM_RIGHTS`
       (`MSG_CTRUNC`), motivating a thin host-side `podman unshare nsenter` `tun0 <-> AF_UNIX
-      SOCK_SEQPACKET` zero-parsing byte pump into the confined Placement 4-D router; proved IPv4
-      TCP:443, UDP:443, DNS:53 + reply, unprivileged ICMP echo with `ping_group_range=0 65534`,
-      IPv6 UDP:443, trusted `--cap-drop=ALL` in-pod loopback splicing for `127.0.0.1`-only apps,
-      nested `dind` Compose bridge networking over `tun0` using a dedicated `dind` seccomp profile
-      adding only `NETLINK_NETFILTER=12` + `keyring=false` + read-only `/etc/resolv.conf`, and
-      5/5 real cached workloads (`python3`, `node`/`npm`, `golang`, `oc-agent`/`git`, headless
-      Chromium) passing under the `0o600` socket-family seccomp profile with zero Podman store
-      drift.)*
+      SOCK_SEQPACKET` zero-parsing byte pump into a distinct-MCS (`router_mcs != pod_mcs`)
+      confined Placement 4-D router; proved IPv4 TCP:443, UDP:443, DNS:53 + reply, unprivileged
+      ICMPv4 & ICMPv6 echo (`ping_group_range=0 65534`), router-side `SOCK_DGRAM` ICMPv4/ICMPv6
+      under `pasta` + seccomp, IPv6 UDP:443, trusted `--cap-drop=ALL` in-pod loopback splicing for
+      `127.0.0.1`-only apps without `route_localnet=1`, nested `dind` Compose bridge networking
+      over `tun0` under a dedicated `dind` seccomp profile (+`NETLINK_NETFILTER=12`,
+      `keyring=false`, read-only `/etc/resolv.conf`, directly confirming `AF_VSOCK`, `AF_PACKET`,
+      `NETLINK_AUDIT`, `(1<<32)|9`, `io_uring_setup`, and `keyctl` denied inside the nested
+      container), and 5/5 real cached workloads (`python3`, `node`/`npm`, `golang`,
+      `oc-agent`/`git`, headless Chromium) passing under the `0o600` socket-family seccomp profile
+      with zero Podman store drift.)*
 - [ ] **Spike (1 to 2 days)** for the credential broker: the E1 matrix extended to ODBC, JDBC,
       tedious and the MongoDB drivers for a logical name and a per-source loopback address;
       underscore and literal-name behaviour; a Chromium cross-protocol probe against an adapter
