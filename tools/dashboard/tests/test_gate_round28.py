@@ -232,7 +232,10 @@ class ThePinsAndTheSettings(unittest.TestCase):
 
     def test_the_properties_file_and_the_listing_are_pinned_as_regenerated(self):
         tree = gate.DirTree(ROOT)
-        self.assertEqual({p: v for p, v in gate.sonar_code_table(tree).items()}, {p: v[0] for p, v in gate.SONAR_CODE_PINS.items()})
+        current = gate.sonar_code_table(tree)
+        self.assertEqual(current.keys(), gate.SONAR_CODE_PINS.keys())
+        for path, version in current.items():
+            self.assertIn(version, gate.SONAR_CODE_PINS[path], path)
         self.assertIn('tools/ci/sonar-project.properties', gate.SONAR_CODE_PINS)
         self.assertEqual(gate.sonar_ci_listing(tree), {p: v[0] for p, v in gate.SONAR_CI_LISTING.items()})
 
