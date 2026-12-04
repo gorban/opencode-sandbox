@@ -5448,7 +5448,7 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar-project.properties': (('af207e9861bd155345253f6f94239f8e19bdfb9f1df5b3311e9d5936e5349092', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
     'tools/ci/sonar_ci.py': (('9c74f652dcc554fbbef6cb6e555c3429708cd04aa45bc912b2969ab20b684b6f', '100644'),
-                            ('a07620b1b898144448dc7e2df72b25d5f880a22d6718a584dc7d21b9bedb4d73', '100644')),
+                            ('93993665e18aaefa031aebe2c330de621134a0d0a4f25cfae002aa4d613f688b', '100644')),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
     'tools/ci/sonar_coverage.py': (('17042ec53a1578a62fc597ccf9d69ae7780e7649c21545ddaf3532d9d119e906', '100644'),
                                   ('b6f89e2939099257ff722131871d185e96209f86b5702bece62877b77f3bf3fb', '100644')),
