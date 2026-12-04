@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
+from os import getpid
 from threading import current_thread
 
 from .catalog import DiscoveryRow
@@ -202,14 +203,21 @@ class _Owner:
         _require(callable(consume_opening) and callable(require_current))
         self._consume_opening = consume_opening
         self._require_current = require_current
+        self._pid = getpid()
         self._thread = current_thread()
         self._opening_attempted = False
         self._active = False
         self._reentered = False
 
+    def _same_owner(self) -> bool:
+        return getpid() == self._pid and current_thread() is self._thread
+
+    def _require_owner(self) -> None:
+        _require(self._same_owner())
+
     @contextmanager
     def _operation(self):
-        _require(current_thread() is self._thread)
+        self._require_owner()
         if self._active:
             self._reentered = True
             raise _ComposerRefused()
@@ -218,27 +226,35 @@ class _Owner:
         try:
             yield
         except _EditRefused:
+            self._require_owner()
             _require(not self._reentered)
             raise
         else:
+            self._require_owner()
             _require(not self._reentered)
         finally:
-            self._active = False
+            if self._same_owner():
+                self._active = False
 
     def _call(self, callback, *values) -> _BootMoment:
+        self._require_owner()
         try:
             moment = callback(*values)
         except Exception:
+            self._require_owner()
             raise _ComposerRefused() from None
+        self._require_owner()
         _require(not self._reentered)
         return moment
 
     def consume_opening(self, opening: _Opening, *, selection: OrdinarySelection, pins: _Pins) -> _BootMoment:
+        self._require_owner()
         _require(not self._opening_attempted)
         self._opening_attempted = True
         return self._call(self._consume_opening, opening, selection, pins)
 
     def require_current(self, selection: OrdinarySelection, pins: _Pins) -> _BootMoment:
+        self._require_owner()
         return self._call(self._require_current, selection, pins)
 
 
@@ -273,18 +289,22 @@ class _Composer:
 
     @contextmanager
     def _operation(self, owner: _Owner):
-        _require(current_thread() is self._owner._thread)
+        self._owner._require_owner()
         try:
             with self._owner._operation():
                 _require(owner is self._owner and self._state is not _State.CLOSED)
                 yield
+                self._owner._require_owner()
         except _EditRefused:
+            self._owner._require_owner()
             raise
         except Exception:
-            self._discard()
+            if self._owner._same_owner():
+                self._discard()
             raise _ComposerRefused() from None
         except BaseException:
-            self._discard()
+            if self._owner._same_owner():
+                self._discard()
             raise
 
     def _current(self) -> int:
@@ -367,7 +387,7 @@ class _Composer:
             return submission
 
     def close(self, owner: _Owner) -> None:
-        _require(current_thread() is self._owner._thread)
+        self._owner._require_owner()
         if self._state is _State.CLOSED:
             _require(owner is self._owner)
             return
