@@ -1,14 +1,19 @@
-"""Explicit offline regressions for the TypeScript standalone proof."""
+"""Explicit offline regressions for the TypeScript standalone proof.
+
+Set OC_TS_PROOF_TARBALLS to an already verified tarball directory to run the
+static import fixtures with the pinned TypeScript parser as well.
+"""
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from email.message import Message
-from hashlib import sha512
+from hashlib import sha256, sha512
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -123,6 +128,13 @@ class ReportTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'reviewed native identity'):
                 self.parse(edit(self.raw, LOAD, changes))
 
+    def test_a_branchless_source_cannot_invent_a_denominator(self):
+        target = f'{run.LIB}/contract/ucs2length.ts'
+        line = min(self.inventory[target][0])
+        raw = edit(self.raw, target, [(b'BRF:0\nBRH:0\n', f'BRDA:{line},0,0,1\nBRF:1\nBRH:1\n'.encode())])
+        with self.assertRaisesRegex(ValueError, 'reviewed native identity'):
+            self.parse(raw)
+
     def test_path_tags_and_byte_limits(self):
         for raw in (self.raw + self.raw, self.raw + b'extra\n', self.raw[:-1],
                     self.raw.replace(b'SF:repo/', b'SF:repo/../', 1),
@@ -132,6 +144,117 @@ class ReportTests(unittest.TestCase):
                     self.raw + b'x\n' * 8192, self.raw + b'x' * run.LCOV_LIMIT + b'\n'):
             with self.subTest(length=len(raw)), self.assertRaises(ValueError):
                 self.parse(raw)
+
+
+GUARD_CONTROL = r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { checkImports } = require(process.argv[1]);
+const actualCompiler = process.argv[2] ? require(process.argv[2]) : null;
+const root = '/work/repo/apps/dashboard/src/lib';
+const file = root + '/contract/current.ts';
+
+function compilerFixture(source, node) {
+  const predicate = (kind) => (value) => value.kind === kind;
+  return {
+    ScriptTarget: { Latest: 'latest' }, ScriptKind: { TS: 'ts' }, SyntaxKind: { ImportKeyword: 'import-keyword' },
+    createSourceFile(name, text) {
+      assert.equal(name, file);
+      assert.equal(text, source);
+      return { kind: 'unit', parseDiagnostics: [], children: [node] };
+    },
+    isImportDeclaration: predicate('import'), isExportDeclaration: predicate('export'),
+    isExternalModuleReference: predicate('external'), isImportTypeNode: predicate('import-type'),
+    isLiteralTypeNode: predicate('literal-type'), isCallExpression: predicate('call'),
+    isIdentifier: predicate('identifier'), isStringLiteralLike: predicate('string'),
+    forEachChild(node, visit) { for (const item of node.children || []) visit(item); }
+  };
+}
+
+function fixture(form, name) {
+  const literal = { kind: 'string', text: name };
+  const variable = { kind: 'identifier', text: 'target' };
+  const value = JSON.stringify(name);
+  switch (form) {
+    case 'import': return [`import ${value};`, { kind: 'import', moduleSpecifier: literal }];
+    case 'export': return [`export * from ${value};`, { kind: 'export', moduleSpecifier: literal }];
+    case 'equals': return [`import fixture = require(${value});`, { kind: 'external', expression: literal }];
+    case 'type': return [`type Shape = import(${value}).Shape;`,
+      { kind: 'import-type', argument: { kind: 'literal-type', literal } }];
+    case 'import-literal': return [`void import(${value});`,
+      { kind: 'call', expression: { kind: 'import-keyword' }, arguments: [literal] }];
+    case 'import-dynamic': return ['void import(target);',
+      { kind: 'call', expression: { kind: 'import-keyword' }, arguments: [variable] }];
+    case 'require-dynamic': return ['void require(target);',
+      { kind: 'call', expression: { kind: 'identifier', text: 'require' }, arguments: [variable] }];
+    default: throw Error('Unknown AST fixture');
+  }
+}
+
+const rejected = /imports a test or excluded generator/;
+const url = /Query, fragment or URL/;
+const dynamic = /Dynamic module reference/;
+const cases = [
+  ...['', '.ts', '.js', '.mts', '.mjs', '.cts', '.cjs'].map((suffix) => ['import', './load.spec' + suffix, rejected]),
+  ...['?v=1', '?raw', '#frag'].map((suffix) => ['import', './load.spec.ts' + suffix, url]),
+  ['import', 'file://' + root + '/fixtures/generate/tasks.mjs', url],
+  ['import', 'https://example.invalid/synthetic.ts', url],
+  ['import', 'data:text/plain,synthetic', url],
+  ['import', 'node:fs?synthetic', url],
+  ['import', root + '/fixtures/sub/../generate/tasks.mjs', rejected],
+  ['import', '../fixtures/sub/../generate/tasks.mjs', rejected],
+  ['import', 'synthetic-fixture-alias', rejected, root + '/fixtures/sub/../generate/main.ts'],
+  ['equals', './load.spec', rejected],
+  ['export', '../fixtures/generate/exported', rejected],
+  ['type', './load.spec.ts', rejected],
+  ['import-literal', './load.spec.mts', rejected],
+  ['import-dynamic', null, dynamic],
+  ['require-dynamic', null, dynamic],
+  ['import', 'node:fs'],
+  ['import', './generated/frozen'],
+  ['import', '../fixtures/load'],
+  ['export', './generated/frozen'],
+];
+
+for (const [form, name, error, resolved] of cases) {
+  const [source, ast] = fixture(form, name);
+  const compiler = actualCompiler || compilerFixture(source, ast);
+  const check = () => checkImports(compiler, file, source, () => resolved);
+  const label = `${form} ${name}`;
+  if (error) assert.throws(check, error, label);
+  else assert.doesNotThrow(check, label);
+}
+process.stdout.write(String(cases.length));
+'''
+
+
+class StaticGuardTests(unittest.TestCase):
+    def test_import_forms_are_checked_without_executing_source(self):
+        node = Path('/usr/bin/node')
+        if not node.is_file():
+            self.skipTest('The static guard unit test requires a local Node executable')
+        script = str(run.TOOLING / 'guard.cjs')
+        command = [str(node), '-e', GUARD_CONTROL, script]
+        result = subprocess.run(command, capture_output=True, check=True, timeout=15)
+        self.assertEqual(result.stdout, b'27')
+        self.assertFalse(result.stderr)
+        provided = os.environ.get('OC_TS_PROOF_TARBALLS')
+        if provided:
+            # Exercise the same fixture strings with the native pinned parser when pre-staged
+            # tarballs are supplied. Load only the reviewed compiler and never resolve a fixture import.
+            pins = run.package_pins(run.lock_data())
+            digest = pins[f'{run.ORIGIN}/typescript/-/typescript-5.9.3.tgz']
+            tarball = run.bytes_at(Path(provided) / (digest.hex() + '.tgz'), run.TARBALL_LIMIT)
+            self.assertEqual(sha512(tarball).digest(), digest)
+            with tempfile.TemporaryDirectory() as temporary, tarfile.open(fileobj=BytesIO(tarball), mode='r:gz') as tar:
+                compiler = Path(temporary) / 'typescript.js'
+                with tar.extractfile('package/lib/typescript.js') as member:
+                    module = member.read(run.TARBALL_LIMIT + 1)
+                self.assertLessEqual(len(module), run.TARBALL_LIMIT)
+                compiler.write_bytes(module)
+                result = subprocess.run([*command, str(compiler)], capture_output=True, check=True, timeout=15)
+                self.assertEqual(result.stdout, b'27')
+                self.assertFalse(result.stderr)
 
 
 class InputTests(unittest.TestCase):
@@ -194,6 +317,56 @@ class InputTests(unittest.TestCase):
                          'GIT_NO_REPLACE_OBJECTS', 'GIT_TERMINAL_PROMPT')},
                          {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
                           'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'})
+
+    def test_source_entries_limit_and_admission(self):
+        good = [('100644', 'blob', root if root.endswith('.md') else root + '/fixture.dat', 0)
+                for root in run.SOURCE_ROOTS]
+        prefix = run.SOURCE_ROOTS[0]
+        cases = [
+            (good + [('100644', 'blob', f'{prefix}/file-{i}.ts', 0) for i in range(315)], 'exceeded'),
+            (good + [('100644', 'blob', f'{prefix}/large.ts', run.SOURCE_LIMIT + 1)], 'exceeded'),
+            (good + [('100644', 'blob', f'{prefix}/large-{i}.ts', run.SOURCE_LIMIT) for i in range(7)], 'exceeded'),
+            (good + [('100755', 'blob', f'{prefix}/executable.ts', 1)], 'Unexpected path or mode'),
+            (good + [('120000', 'blob', f'{prefix}/symlink.ts', 1)], 'Unexpected path or mode'),
+            (good + [('160000', 'commit', f'{prefix}/submodule', '-')], 'Unexpected path or mode'),
+            (good + [good[0]], 'Unexpected path or mode'),
+            (good + [('100644', 'blob', 'outside.ts', 1)], 'Unexpected path or mode'),
+            (good[:-1], 'source root is missing'),
+        ]
+        for records, error in cases:
+            with self.subTest(error=error, last=records[-1]):
+                listing = ''.join(f'{mode} {kind} {"a" * 40} {size}\t{path}\0'
+                                  for mode, kind, path, size in records).encode('ascii')
+                with patch.object(run, 'git', side_effect=[b'commit\n', listing]), self.assertRaisesRegex(ValueError, error):
+                    run.source_entries(run.ROOT, 'a' * 40)
+
+    def test_stage_source_changes_only_exact_declining_spec(self):
+        target = f'{run.LIB}/contract/synthetic.ts'
+        spec = (run.ROOT / run.SKIP_SPEC).read_bytes()
+        source = b'export const line = 1;\n'
+        fixture = {target: ('a' * 40, len(source)), run.SKIP_SPEC: (run.SKIP_BLOB, len(spec))}
+        fixture.update({f'{run.LIB}/fixtures/synthetic-{i}.spec.ts': ('b' * 40, 0) for i in range(25)})
+        blobs = {'a' * 40: source, 'b' * 40: b'', run.SKIP_BLOB: spec}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inventory = {target: ({1}, set())}
+            with patch.object(run, 'git', side_effect=lambda *args, **_: blobs[args[-1]]):
+                with patch.object(run, 'source_entries', return_value=fixture):
+                    before = run.stage_source(run.ROOT, 'a' * 40, root / 'positive', inventory, False)
+                    after = run.stage_source(run.ROOT, 'a' * 40, root / 'declining', inventory, True)
+                self.assertEqual(before[target]['lines'], 1)
+                self.assertEqual({name for name in before if before[name] != after[name]}, {run.SKIP_SPEC})
+                self.assertEqual(after[run.SKIP_SPEC]['sha256'], run.SKIP_AFTER)
+                self.assertEqual(sha256((root / 'declining' / run.SKIP_SPEC).read_bytes()).hexdigest(), run.SKIP_AFTER)
+                changed_blob = {**fixture, run.SKIP_SPEC: ('c' * 40, len(spec))}
+                blobs['c' * 40] = spec
+                with (patch.object(run, 'source_entries', return_value=changed_blob),
+                      self.assertRaisesRegex(ValueError, 'reviewed TypeScript declining control')):
+                    run.stage_source(run.ROOT, 'a' * 40, root / 'wrong-blob', inventory, True)
+                changed_specs = {name: fields for name, fields in fixture.items() if name != run.SKIP_SPEC}
+                with (patch.object(run, 'source_entries', return_value=changed_specs),
+                      self.assertRaisesRegex(ValueError, 'specification inventory')):
+                    run.stage_source(run.ROOT, 'a' * 40, root / 'missing-spec', inventory, True)
 
     def test_staging_checks_exact_hashes_names_optional_manifest_and_size(self):
         data = b'pin'
@@ -304,26 +477,63 @@ class TransportTests(unittest.TestCase):
         pins = {run.ORIGIN + '/demo/-/demo-1.0.0.tgz': sha512(b'known').digest()}
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / 'new'
-            with patch.object(fetch, 'capture', return_value=(2, b'', b'')) as transport:
-                with self.assertRaisesRegex(ValueError, 'Isolated npm tarball acquisition failed'):
+            for result in ((2, b'', b''), (0, b'unexpected output', b'')):
+                with (self.subTest(status=result[0]), patch.object(fetch, 'capture', return_value=result) as transport,
+                      self.assertRaisesRegex(ValueError, 'Isolated npm tarball acquisition failed')):
                     fetch.acquire(output, pins)
-            command, = transport.call_args.args
-            self.assertEqual(command[:3], ['/usr/bin/python3', '-IB', str(Path(fetch.__file__).resolve())])
-            self.assertEqual(transport.call_args.kwargs['env'], fetch.CLEAN_ENV)
-            self.assertEqual(transport.call_args.kwargs['timeout'], 260)
-            self.assertFalse(output.exists())
-            self.assertFalse(Path(command[-1]).parent.exists())
+                command, = transport.call_args.args
+                self.assertEqual(command[:3], ['/usr/bin/python3', '-IB', str(Path(fetch.__file__).resolve())])
+                self.assertEqual(transport.call_args.kwargs['env'], fetch.CLEAN_ENV)
+                self.assertEqual(transport.call_args.kwargs['timeout'], 260)
+                self.assertFalse(output.exists())
+                self.assertFalse(Path(command[-1]).parent.exists())
 
     def test_acquisition_aggregate_limit_and_refusal_of_ambient_authority(self):
         pins = {'example-1': sha512(b'first').digest(), 'example-2': sha512(b'second').digest()}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with patch.dict(os.environ, {**fetch.CLEAN_ENV, 'NPM_TOKEN': 'local-sentinel'}, clear=True),                     patch.object(fetch, 'fetch_pin') as remote, self.assertRaisesRegex(ValueError, 'token-free'):
+            with (patch.dict(os.environ, {**fetch.CLEAN_ENV, 'NPM_TOKEN': 'local-sentinel'}, clear=True),
+                  patch.object(fetch, 'fetch_pin') as remote, self.assertRaisesRegex(ValueError, 'token-free')):
                 fetch.download_pins(root, pins)
             remote.assert_not_called()
-            with patch.dict(os.environ, fetch.CLEAN_ENV, clear=True),                     patch.object(fetch, 'fetch_pin', side_effect=[b'first', b'second']),                     patch.object(fetch, 'TARBALL_TOTAL', 10), self.assertRaisesRegex(ValueError, 'aggregate'):
+            with (patch.dict(os.environ, fetch.CLEAN_ENV, clear=True),
+                  patch.object(fetch, 'fetch_pin', side_effect=[b'first', b'second']),
+                  patch.object(fetch, 'TARBALL_TOTAL', 10), self.assertRaisesRegex(ValueError, 'aggregate')):
                 fetch.download_pins(root, pins)
             self.assertFalse((root / 'selected.json').exists())
+
+    def test_publish_output_preserves_existing_path_and_rolls_back_new_partial_output(self):
+        pins = {'first': sha512(b'first').digest(), 'second': sha512(b'second').digest()}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original, existing, new = (root / name for name in ('incoming', 'existing', 'new'))
+            original.mkdir(mode=0o700)
+            existing.mkdir(mode=0o700)
+            (existing / 'keep').write_bytes(b'unchanged')
+            for value, digest in pins.items():
+                (original / (digest.hex() + '.tgz')).write_bytes(value.encode())
+            (original / 'selected.json').write_text(json.dumps(run.pin_manifest(pins)))
+            with self.assertRaises(FileExistsError):
+                fetch.publish_output(original, existing, pins)
+            self.assertEqual({path.name for path in existing.iterdir()}, {'keep'})
+            self.assertEqual((existing / 'keep').read_bytes(), b'unchanged')
+            actual_write = fetch.write_at
+            second = pins['second'].hex() + '.tgz'
+
+            def fail_second(directory, name, content):
+                if name == second:
+                    self.assertEqual(os.listdir(directory), [pins['first'].hex() + '.tgz'])
+                    raise OSError('induced second write failure')
+                actual_write(directory, name, content)
+
+            original_contents = {path.name: path.read_bytes() for path in original.iterdir()}
+            with (patch.object(fetch, 'write_at', side_effect=fail_second),
+                  self.assertRaisesRegex(OSError, 'induced second write failure')):
+                fetch.publish_output(original, new, pins)
+            self.assertFalse(new.exists())
+            self.assertEqual({path.name: path.read_bytes() for path in original.iterdir()}, original_contents)
+            fetch.publish_output(original, new, pins)
+            self.assertEqual({path.name: path.read_bytes() for path in new.iterdir()}, original_contents)
 
     def test_wrong_lock_fails_before_transport(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -19,12 +19,20 @@ async function seed() {
     if (selected[resolved] !== integrity) throw Error('npm lock pin mismatch');
     const digest = Buffer.from(integrity.slice('sha512-'.length), 'base64').toString('hex');
     const file = '/tarballs/' + digest + '.tgz';
-    const info = fs.lstatSync(file);
-    if (!info.isFile() || info.nlink !== 1 || info.size === 0 || info.size > 16 * 1024 ** 2) {
-      throw Error('Unexpected npm tarball type or size');
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    let data;
+    try {
+      const info = fs.fstatSync(fd);
+      if (!info.isFile() || info.nlink !== 1 || info.size === 0 || info.size > 16 * 1024 ** 2) {
+        throw Error('Unexpected npm tarball type or size');
+      }
+      data = fs.readFileSync(fd);
+      if (data.length !== info.size || createHash('sha512').update(data).digest('hex') !== digest) {
+        throw Error('npm tarball digest mismatch');
+      }
+    } finally {
+      fs.closeSync(fd);
     }
-    const data = fs.readFileSync(file, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
-    if (createHash('sha512').update(data).digest('hex') !== digest) throw Error('npm tarball digest mismatch');
     await pipeline(Readable.from([data]), cacache.put.stream('/cache/npm/_cacache',
       'oc-coverage-pinned:' + resolved, { integrity, algorithms: ['sha512'] }));
   }

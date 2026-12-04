@@ -125,10 +125,10 @@ def acquire(output, pins):
         scratch = Path(work)
         incoming = scratch / 'download'
         incoming.mkdir(mode=0o700)
-        status, _, stderr = capture(['/usr/bin/python3', '-IB', str(Path(__file__).resolve()),
+        status, stdout, stderr = capture(['/usr/bin/python3', '-IB', str(Path(__file__).resolve()),
                                      '--isolated-download', str(incoming)], cwd=scratch, env=CLEAN_ENV,
                                     limit=8192, timeout=260)
-        require(status == 0 and not stderr, 'Isolated npm tarball acquisition failed')
+        require(status == 0 and not stdout and not stderr, 'Isolated npm tarball acquisition failed')
         checked = scratch / 'checked'
         stage_tarballs(incoming, checked, pins)
         write_file(checked / 'selected.json', json.dumps(pin_manifest(pins), ensure_ascii=True).encode('ascii'))

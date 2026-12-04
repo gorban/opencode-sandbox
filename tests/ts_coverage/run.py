@@ -250,7 +250,8 @@ def stage_source(root, revision, target, inventory, declining):
         if path in inventory:
             text = data.decode('utf-8')
             require(not PRAGMA.search(text), 'Coverage-ignore directive in measured TypeScript')
-            lines = len(re.split(r'\r\n|[\r\n\u2028\u2029]', text))
+            parts = re.split(r'\r\n|[\r\n\u2028\u2029]', text)
+            lines = len(parts) - (parts[-1] == '')
         else:
             lines = None
         manifest[path] = {'sha256': sha256(data).hexdigest(), 'bytes': len(data), 'lines': lines}
@@ -406,12 +407,18 @@ set -eu
 umask 077
 [ "$(id -u):$(id -g)" = 1000:1000 ]
 [ ! -s /etc/resolv.conf ]
-awk '$5 ~ /^\/(var\/)?run\/secrets(\/|$)/ { bad=1 }
-     $5 == "/etc/resolv.conf" && $6 ~ /^ro,/ { resolver=1 }
-     END { exit bad || !resolver }' /proc/self/mountinfo
-for point in /inputs /tarballs /work/repo; do
-    awk -v point="$point" '$5 == point && $6 ~ /^ro,/ { ok=1 } END { exit !ok }' /proc/self/mountinfo
-done
+awk 'BEGIN {
+         needed["/etc/resolv.conf"]; needed["/inputs"]; needed["/tarballs"]; needed["/work/repo"]
+     }
+     $5 ~ /^\/(var\/)?run\/secrets(\/|$)/ { bad=1 }
+     $5 in needed {
+         if ($6 == "ro" || $6 ~ /^ro,/) seen[$5]=1
+         else bad=1
+     }
+     END {
+         for (point in needed) if (!(point in seen)) bad=1
+         exit bad
+     }' /proc/self/mountinfo
 [ -x /lib/ld-musl-x86_64.so.1 ]
 node -e 'if (process.version !== "v24.22.3" || process.platform !== "linux" || process.arch !== "x64" || process.report.getReport().header.glibcVersionRuntime) process.exit(1)'
 [ "$(npm --version)" = 11.19.1 ]
@@ -507,7 +514,8 @@ def run_container(scratch, archive, inputs, tarballs, source, declining):
     resolver = scratch / 'resolv.conf'
     write_file(resolver, b'')
     with private_store(scratch / 'store') as store:
-        for directory in (Path(store.env['HOME']) / '.config/containers', Path(store.env['XDG_CONFIG_HOME']) / 'containers'):
+        directories = (Path(store.env['HOME']) / '.config/containers', Path(store.env['XDG_CONFIG_HOME']) / 'containers')
+        for directory in dict.fromkeys(directories):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             (directory / 'mounts.conf').touch(mode=0o600, exist_ok=False)
         store.require('load', '--input', str(archive), timeout=90, limit=128 * 1024)
