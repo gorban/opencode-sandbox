@@ -1,10 +1,23 @@
 """Check bounded ordinary pool projection from synthetic protected inputs."""
 
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
+from dataclasses import asdict, replace
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import cast
 import unittest
+from unittest.mock import patch
 
-from oc_providers.contracts import MAX_PROVIDER_SLOTS
+from oc_providers import ordinary_exposure_reservation as reservation
+from oc_providers.contracts import ActiveBinding, MAX_PROVIDER_SLOTS
+from oc_providers.ordinary_composer import _BootMoment
+from oc_providers.prepared_route import PreparedRouteBinding
+from oc_providers.standing_policy_fs import ObjectIdentity
 from oc_providers.exposure_accounting import (
     OutstandingDebit, PoolBinding, PoolSnapshot, SettledDebit, SettlementOutcome, project_exposure,
 )
@@ -250,3 +263,531 @@ class ExposureAccountingTests(unittest.TestCase):
         ):
             with self.subTest(record_type=type(record)):
                 self.assertNotIn(identifier, repr(record))
+
+
+class _Witness:
+    """Independent synthetic state through both durable decision edges."""
+
+    def __init__(self, head):
+        self.head = head
+        self.events = []
+        self.hooks = {}
+        self.spent_submissions = set()
+        self.spent_grants = set()
+
+    def _mark(self, phase):
+        self.events.append(phase)
+        if phase in self.hooks:
+            self.hooks[phase]()
+
+    def readback(self):
+        self._mark(f"read-{self.events.count('read')}")
+        self.events.append("read")
+        return self.head
+
+    def prepare(self, proposal):
+        self._mark("prepare")
+        if (self.head != proposal.base or proposal.submission_commitment in self.spent_submissions
+                or proposal.grant_commitment in self.spent_grants):
+            raise PolicyError("synthetic witness refused")
+        self.spent_submissions.add(proposal.submission_commitment)
+        self.spent_grants.add(proposal.grant_commitment)
+        self.head = reservation._WitnessHead(reservation._Phase.PREPARED_BLOCKING, proposal, "8" * 64)
+        self._mark("prepared")
+        return self.head
+
+    def complete(self, prepared):
+        self._mark("complete")
+        if self.head != prepared:
+            raise AssertionError("witness refused")
+        self.head = replace(prepared, phase=reservation._Phase.RECORDED_UNRESOLVED, commit_id="9" * 64)
+        self._mark("completed")
+        return self.head
+
+
+class _ReservationCase:
+    """Fixture-only provisioner. The leaf itself receives existing descriptors."""
+
+    _PACKET = b"final synthetic provider buffer"
+    _DIGEST = sha256(_PACKET).hexdigest()
+
+    def __init__(self, stack, *, snapshot=EMPTY, limits=LIMITS):
+        self.root = Path(stack.enter_context(TemporaryDirectory()))
+        self.root.chmod(0o700)
+        self.witness_file = self.root / reservation._JOURNAL
+        self.lock_path = self.root / reservation._LOCK
+        self.binding, self.base = self._base(snapshot, limits)
+        self.snapshot = replace(snapshot, binding=self.binding)
+        self.witness_file.write_bytes(self.base)
+        self.lock_path.touch()
+        self.witness_file.chmod(0o600)
+        self.lock_path.chmod(0o600)
+        directory = self._open(stack, self.root, os.O_RDONLY | os.O_DIRECTORY)
+        append_fd = self._open(stack, self.witness_file, os.O_WRONLY | os.O_APPEND)
+        read_fd = self._open(stack, self.witness_file, os.O_RDONLY)
+        lock_fd = self._open(stack, self.lock_path, os.O_RDWR)
+        self.files = reservation._HeldFiles(
+            directory, append_fd, read_fd, lock_fd, os.geteuid(),
+            self.measure(directory), self.measure(read_fd), self.measure(lock_fd),
+        )
+        self.intent = reservation.ReservationIntent(
+            PreparedRouteBinding(ActiveBinding("google", "registered", "credential-gen", "work", "selection"),
+                                 "subscription", "synthetic-model", "owner policy", "worker-id", "turn-id",
+                                 "2" * 64, "3" * 64, "4" * 64),
+            self.binding, "f" * 64, "private-owner", "lease-generation", "cohort", "a" * 64, "b" * 64,
+            "c" * 64, "d" * 64, "e" * 64, "0" * 64, 1, 4,
+        )
+        self.wire = reservation.FinalProviderWrite(self._PACKET, self._DIGEST, len(self._PACKET), "egress-id", "1" * 64)
+        self.approved = reservation._ApprovedWire(self._DIGEST, len(self._PACKET), "egress-id", "1" * 64, True)
+        self.prior = reservation._BaseHead("7" * 64, self.binding, sha256(self.base).hexdigest(), self.intent.cohort)
+        self.witness = _Witness(self.prior)
+        self.authority = reservation._Authority(
+            self.intent, self.approved, self.files, "6" * 64, self.snapshot, limits, (limits,), self.prior,
+            _BootMoment(100, "boot", "resume"),
+        )
+        self.observe_override = {}
+        self.observations = 0
+
+    @staticmethod
+    def _open(stack, path, flags):
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+        return fd
+
+    @staticmethod
+    def _base(snapshot, limits):
+        binding = snapshot.binding
+        record = {
+            "pool": dict(scope=binding.scope, units=binding.units, window=binding.window,
+                         revision=binding.revision, epoch=binding.epoch),
+            "limits": asdict(limits),
+            "settled": sorted((dict(asdict(debit), outcome=debit.outcome.value) for debit in snapshot.settled),
+                              key=lambda row: row["operation"]),
+            "outstanding": sorted((asdict(debit) for debit in snapshot.outstanding), key=lambda row: row["operation"]),
+            "held": snapshot.held,
+        }
+        encode = lambda value: (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+        normalized = sha256(b"ordinary-exposure-pool-snapshot-v1\0" + encode(record)).hexdigest()
+        return replace(binding, snapshot_digest=normalized), encode(dict(record, version=1, kind="base", cohort="cohort"))
+
+    @staticmethod
+    def measure(fd):
+        info = os.fstat(fd)
+        return ObjectIdentity("synthetic-mount", info.st_dev, info.st_ino, "fixture-incarnation")
+
+    def observe(self, authority):
+        self.observations += 1
+        return replace(reservation._Current(authority, _BootMoment(self.observations, "boot", "resume"), False),
+                       **self.observe_override)
+
+    def held(self, **kwargs):
+        current = kwargs.pop("current", self.observe)
+        measure = kwargs.pop("measure", self.measure)
+        return reservation.HeldExposureAppend._from_owner(
+            replace(self.authority, **kwargs), require_current=current, measure=measure, continuity=self.witness,
+        )
+
+    def append(self, held=None, intent=None, wire=None):
+        return reservation.record_possible_send(held or self.held(), intent or self.intent, wire or self.wire)
+
+
+class ExposureReservationTests(unittest.TestCase):
+    def case(self, **kwargs):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        return _ReservationCase(stack, **kwargs)
+
+    def assert_append_refused(self, call, *args, **kwargs):
+        with self.assertRaisesRegex(PolicyError, "^ordinary_exposure_reservation_refused$") as caught:
+            call(*args, **kwargs)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def assert_pristine(self, case):
+        self.assertEqual(case.witness_file.read_bytes(), case.base)
+        self.assertEqual(case.witness.head, case.prior)
+        self.assertNotIn("prepare", case.witness.events)
+
+    def test_exact_single_append_sync_and_normalized_readback(self):
+        case = self.case(snapshot=replace(EMPTY, settled=(UNSENT, CHARGED)))
+        writes = []
+        syncs = []
+        write, fsync = os.write, os.fsync
+
+        def append(fd, data):
+            self.assertEqual(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING)
+            self.assertEqual(case.witness.events[:4], ["read-0", "read", "prepare", "prepared"])
+            self.assertEqual(case.witness.events[-2:], ["read-1", "read"])
+            writes.append((fd, data))
+            return write(fd, data)
+
+        def sync_file(fd):
+            self.assertEqual(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING)
+            syncs.append(fd)
+            fsync(fd)
+
+        held = case.held()
+        with patch.object(reservation.os, "write", side_effect=append), patch.object(
+            reservation.os, "fsync", side_effect=sync_file,
+        ), patch.object(reservation.os, "open", side_effect=AssertionError), patch.object(
+            reservation.fcntl, "flock", side_effect=AssertionError,
+        ):
+            result = case.append(held)
+        raw = case.witness_file.read_bytes()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(syncs, [case.files.append_fd])
+        self.assertEqual(raw, case.base + writes[0][1])
+        frame = json.loads(writes[0][1])
+        self.assertEqual(frame["operation"], case.intent.operation)
+        self.assertEqual(frame["prior_file_sha256"], case.prior.file_sha256)
+        self.assertEqual(frame["provider_application_request_sha256"], case._DIGEST)
+        self.assertEqual(frame["worker_body_sha256"], case.intent.worker_body_sha256)
+        self.assertEqual(frame["reserved_usage"], 4)
+        view = replace(case.snapshot, binding=replace(case.binding, revision=1),
+                       outstanding=(OutstandingDebit(case.intent.operation, case.binding.epoch, 1, 4, True),))
+        normalized, _ = case._base(view, LIMITS)
+        self.assertEqual(result.pool, normalized)
+        self.assertEqual(result.file_sha256, sha256(raw).hexdigest())
+        self.assertEqual(result.frame_sha256, sha256(writes[0][1]).hexdigest())
+        self.assertEqual(result.commit_id, case.witness.head.commit_id)
+        self.assertIs(case.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        self.assertEqual(case.witness.events, ["read-0", "read", "prepare", "prepared", "read-1", "read",
+                                              "complete", "completed", "read-2", "read"])
+        for value in (case.intent, case.wire, case.files, case.approved, case.prior, case.authority,
+                      held, case.witness.head, case.witness.head.proposal, result):
+            self.assertNotIn(case.intent.owner, repr(value))
+            self.assertNotIn(case.intent.operation, repr(value))
+            self.assertNotIn(case._PACKET.decode(), repr(value))
+        self.assertNotIn(case._PACKET, raw)
+        self.assertNotIn(case.intent.owner.encode(), raw)
+        self.assertNotIn(case.intent.submission_commitment.encode(), writes[0][1])
+        self.assert_append_refused(case.append, held)
+        self.assertEqual(os.fstat(case.files.read_fd).st_size, len(raw))
+        self.assertEqual(case.witness_file.read_bytes(), raw)
+
+    def test_exact_inputs_and_no_replay_under_new_caller_ids(self):
+        case = self.case()
+        candidates = {
+            "owner": "foreign",
+            "generation": "other-lease",
+            "cohort": "another-cohort",
+            "operation": "0" * 64,
+            "grant_commitment": "6" * 64,
+            "submission_commitment": "6" * 64,
+            "retirement_commitment": "6" * 64,
+            "custody_commitment": "6" * 64,
+            "worker_body_sha256": "6" * 64,
+            "worker_transfer_commitment": "6" * 64,
+            "attempts": True,
+            "reserved_usage": 3,
+            "route": replace(case.intent.route, model="other-model"),
+            "pool": replace(case.binding, revision=1),
+        }
+        for field, wrong in candidates.items():
+            with self.subTest(field=field):
+                self.assert_append_refused(case.append, None, replace(case.intent, **{field: wrong}))
+                self.assert_pristine(case)
+        self.assert_append_refused(reservation.record_possible_send, case.held(), object(), case.wire)
+        self.assert_append_refused(reservation.record_possible_send, object(), case.intent, case.wire)
+        self.assert_append_refused(reservation.HeldExposureAppend)
+        self.assert_append_refused(reservation.HeldExposureAppend._from_owner, object(),
+                                   require_current=case.observe, measure=case.measure, continuity=case.witness)
+        self.assert_pristine(case)
+
+    def test_wire_attestation_binds_packet_before_hashing_and_endpoint(self):
+        case = self.case()
+        wire = case.wire
+        for invalid in (replace(wire, packet=b"x" * len(wire.packet)), replace(wire, packet_sha256="2" * 64),
+                        replace(wire, endpoint_commitment="2" * 64), replace(wire, egress_evidence="other-id"),
+                        replace(wire, packet_size=1), replace(wire, packet=bytearray(wire.packet))):
+            with self.subTest(wire=invalid):
+                self.assert_append_refused(case.append, None, None, invalid)
+                self.assert_pristine(case)
+        for packet in (b"", b"x" * (reservation._MAX_BYTES + 1)):
+            oversized = replace(wire, packet_size=len(packet), packet=packet)
+            with patch.object(reservation, "digest", side_effect=AssertionError) as digest_call:
+                self.assert_append_refused(case.append, None, None, oversized)
+            digest_call.assert_not_called()
+        self.assert_append_refused(case.append, case.held(wire=replace(case.approved, tool_free=False)))
+        self.assert_pristine(case)
+
+    def test_headroom_held_mapping_and_duplicate_normalized_operation(self):
+        case = self.case()
+        self.assert_append_refused(case.append, case.held(rule_limits=(replace(LIMITS, usage=31),)))
+        self.assert_append_refused(case.append, case.held(prior=replace(case.prior, file_sha256="6" * 64)))
+        self.assert_pristine(case)
+        for snapshot in (
+            replace(EMPTY, held=True),
+            replace(EMPTY, outstanding=(replace(ACTIVE, unresolved=True),)),
+            replace(EMPTY, outstanding=(ACTIVE, replace(ACTIVE, operation="e" * 64))),
+            replace(EMPTY, settled=(replace(CHARGED, reserved_usage=30, usage=29),)),
+            replace(EMPTY, settled=(replace(CHARGED, reserved_attempts=8, attempts=8),)),
+            replace(EMPTY, settled=(replace(UNSENT, operation="f" * 64),)),
+        ):
+            with self.subTest(snapshot=snapshot):
+                candidate = self.case(snapshot=snapshot)
+                self.assert_append_refused(candidate.append)
+                self.assert_pristine(candidate)
+        too_small = self.case(limits=replace(LIMITS, delegated_units=3))
+        self.assert_append_refused(too_small.append)
+        self.assert_pristine(too_small)
+
+    def test_preprepare_row_revision_and_file_bounds(self):
+        def rows(n):
+            return tuple(replace(UNSENT, operation=f"{index:064x}") for index in range(n))
+
+        candidates = (
+            self.case(snapshot=replace(EMPTY, settled=rows(4096))),
+            self.case(snapshot=replace(EMPTY, binding=replace(BINDING, revision=MAX_NUMBER))),
+            self.case(snapshot=replace(EMPTY, settled=rows(800))),
+        )
+        for case in candidates:
+            self.assert_append_refused(case.append)
+            self.assert_pristine(case)
+        close = next(self.case(snapshot=replace(EMPTY, settled=rows(n))) for n in range(600, 800)
+                     if reservation._MAX_BYTES - 850 < len(_ReservationCase._base(
+                         replace(EMPTY, settled=rows(n)), LIMITS)[1]) <= reservation._MAX_BYTES)
+        self.assertLessEqual(len(close.base), reservation._MAX_BYTES)
+        self.assert_append_refused(close.append)
+        self.assert_pristine(close)
+
+    def test_base_refuses_partial_noncanonical_duplicates_and_extra_records(self):
+        for corrupt in (
+            lambda base: base.rstrip(b"\n"),
+            lambda base: b" " + base[:-1],
+            lambda base: base + b"{}\n",
+            lambda base: base.replace(b'"v', b'"version":1,"v', 1),
+            lambda base: base.replace(b"cohort", b"COHORT", 1),
+        ):
+            case = self.case()
+            bad = corrupt(case.base)
+            case.witness_file.write_bytes(bad)
+            self.assert_append_refused(case.append)
+            self.assertEqual(case.witness_file.read_bytes(), bad)
+            self.assertEqual(case.witness.head, case.prior)
+            self.assertNotIn("prepare", case.witness.events)
+
+    def test_fd_flags_identity_and_private_inode_checks(self):
+        for change in ("cloexec", "append", "journal-mode", "directory-mode", "lock-mode", "rename",
+                       "symlink", "hardlink", "measurement", "reader-rights", "read-short"):
+            with self.subTest(change=change):
+                case = self.case()
+                if change == "cloexec":
+                    os.set_inheritable(case.files.lock_fd, True)
+                elif change == "append":
+                    fcntl.fcntl(case.files.append_fd, fcntl.F_SETFL, 0)
+                elif change == "journal-mode":
+                    case.witness_file.chmod(0o644)
+                elif change == "directory-mode":
+                    case.root.chmod(0o755)
+                elif change == "lock-mode":
+                    case.lock_path.chmod(0o644)
+                elif change in ("rename", "symlink"):
+                    former = case.root / "former"
+                    case.witness_file.rename(former)
+                    if change == "symlink":
+                        case.witness_file.symlink_to(former)
+                    else:
+                        case.witness_file.write_bytes(case.base)
+                        case.witness_file.chmod(0o600)
+                elif change == "hardlink":
+                    os.link(case.witness_file, case.root / "extra-link")
+                if change == "measurement":
+                    held = case.held(measure=lambda fd: replace(case.measure(fd), incarnation="new"))
+                elif change == "reader-rights":
+                    stack = ExitStack()
+                    self.addCleanup(stack.close)
+                    reader = case._open(stack, case.witness_file, os.O_RDWR)
+                    held = case.held(files=replace(case.files, read_fd=reader))
+                else:
+                    held = case.held()
+                with patch.object(reservation.os, "pread", return_value=b"") if change == "read-short" else nullcontext():
+                    self.assert_append_refused(case.append, held)
+                self.assert_pristine(case)
+
+    def test_unknown_context_and_duplicate_descriptor_refuse_before_storage(self):
+        case = self.case()
+        for files in (None, replace(case.files, owner_uid=True), replace(case.files, read_fd=-1),
+                      replace(case.files, read_fd=case.files.append_fd), replace(case.files, lock=None),
+                      replace(case.files, lock=case.files.journal)):
+            self.assert_append_refused(case.append, case.held(files=files))
+        self.assert_append_refused(case.append, case.held(ancestry="wrong"))
+        self.assert_append_refused(case.append, case.held(cutoff=None))
+        self.assert_pristine(case)
+
+    def test_coherent_restore_without_current_witness_cannot_authorize(self):
+        case = self.case()
+        case.append()
+        case.witness_file.write_bytes(case.base)
+        self.assert_append_refused(case.append)
+        self.assertEqual(case.witness_file.read_bytes(), case.base)
+        self.assertEqual(case.witness.events.count("prepare"), 1)
+        self.assertIs(case.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        for observed in (None, replace(case.prior, pool=replace(case.binding, revision=1))):
+            blocked = self.case()
+            blocked.witness.head = observed
+            self.assert_append_refused(blocked.append)
+            self.assertEqual(blocked.witness_file.read_bytes(), blocked.base)
+            self.assertNotIn("prepare", blocked.witness.events)
+
+    def test_independent_spend_fence_rejects_new_operation_for_used_submission_or_grant(self):
+        for reused in ("submission_commitment", "grant_commitment"):
+            with self.subTest(reused=reused):
+                original = self.case()
+                original.append()
+                subsequent = self.case()
+                subsequent.witness.spent_submissions = original.witness.spent_submissions
+                subsequent.witness.spent_grants = original.witness.spent_grants
+                fresh = "0" * 64
+                other = "grant_commitment" if reused == "submission_commitment" else "submission_commitment"
+                intent = replace(subsequent.intent, owner="new-owner", generation="new-lease",
+                                 operation=fresh, **{other: "5" * 64})
+                held = subsequent.held(intent=intent)
+                self.assert_append_refused(subsequent.append, held, intent)
+                self.assertEqual(subsequent.witness.head, subsequent.prior)
+                self.assertEqual(subsequent.witness_file.read_bytes(), subsequent.base)
+                self.assertNotIn("prepared", subsequent.witness.events)
+
+    def test_thread_reentry_and_clock_scope(self):
+        case = self.case()
+        held = case.held()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_append_refused, case.append, held).result()
+        self.assert_pristine(case)
+
+        def try_reentry():
+            self.assert_append_refused(case.append, held)
+
+        case.witness.hooks["prepared"] = try_reentry
+        self.assert_append_refused(case.append, held)
+        self.assertIs(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING)
+        self.assertEqual(case.witness_file.read_bytes(), case.base)
+        for clock in (_BootMoment(100, "boot", "resume"), _BootMoment(1, "changed", "resume"),
+                      _BootMoment(1, "boot", "changed"), _BootMoment(1, "boot", "resume", "CLOCK_MONOTONIC")):
+            stopped = self.case()
+            stopped.observe_override["moment"] = clock
+            self.assert_append_refused(stopped.append)
+            self.assert_pristine(stopped)
+
+        def rewind(authority):
+            moment = 40 if case.observations < 2 else 10
+            return replace(case.observe(authority), moment=_BootMoment(moment, "boot", "resume"))
+
+        case = self.case()
+        self.assert_append_refused(case.append, case.held(current=rewind))
+        self.assert_pristine(case)
+
+    def test_stop_and_lease_checks_remain_closed_at_each_persistence_boundary(self):
+        for boundary in ("read-0", "prepared", "read-1", "completed", "read-2"):
+            with self.subTest(boundary=boundary):
+                case = self.case()
+                case.witness.hooks[boundary] = lambda: case.observe_override.update(stopped=True)
+                held = case.held()
+                self.assert_append_refused(case.append, held)
+                self.assert_append_refused(case.append, held)
+                if boundary == "read-0":
+                    self.assert_pristine(case)
+                elif boundary in ("prepared", "read-1"):
+                    self.assertIs(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING)
+                    self.assertEqual(case.witness_file.read_bytes(), case.base)
+                else:
+                    self.assertIs(case.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                    self.assertGreater(case.witness_file.stat().st_size, len(case.base))
+        for update in ({"stopped": True}, {"authority": object()}):
+            case = self.case()
+            case.observe_override.update(update)
+            self.assert_append_refused(case.append)
+            self.assert_pristine(case)
+
+    def test_prepared_prefix_retained_on_short_append_fsync_or_final_byte_failure(self):
+        real_write, real_pread = os.write, os.pread
+        for boundary in ("short-write", "write-error", "fsync-error", "readback-error", "replaced"):
+            with self.subTest(boundary=boundary):
+                case = self.case()
+                held = case.held()
+
+                def write(fd, data):
+                    if boundary == "short-write":
+                        return real_write(fd, data[:19])
+                    if boundary == "write-error":
+                        raise OSError("private fault")
+                    return real_write(fd, data)
+
+                def sync(_fd):
+                    if boundary == "fsync-error":
+                        raise OSError("private fault")
+                    if boundary == "replaced":
+                        former = case.root / "former"
+                        case.witness_file.rename(former)
+                        case.witness_file.write_bytes(case.base)
+                        case.witness_file.chmod(0o600)
+
+                def read(fd, size, offset):
+                    raw = real_pread(fd, size, offset)
+                    return raw[:-1] if boundary == "readback-error" and raw != case.base else raw
+
+                with patch.object(reservation.os, "write", side_effect=write) as write_call, patch.object(
+                    reservation.os, "fsync", side_effect=sync,
+                ), patch.object(reservation.os, "pread", side_effect=read):
+                    self.assert_append_refused(case.append, held)
+                write_call.assert_called_once()
+                self.assertIs(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING)
+                self.assertNotIn("complete", case.witness.events)
+                if boundary == "short-write":
+                    self.assertEqual(case.witness_file.stat().st_size, len(case.base) + 19)
+                self.assert_append_refused(case.append, held)
+                self.assert_append_refused(case.append)
+
+    def test_late_stop_during_final_normalization_and_reused_witness_id(self):
+        case = self.case()
+        decode = json.loads
+
+        def decode_and_stop(frame):
+            parsed = decode(frame)
+            if case.witness.head.phase is reservation._Phase.RECORDED_UNRESOLVED:
+                case.observe_override["stopped"] = True
+            return parsed
+
+        with patch.object(reservation.json, "loads", side_effect=decode_and_stop):
+            self.assert_append_refused(case.append)
+        self.assertIs(case.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        self.assertGreater(case.witness_file.stat().st_size, len(case.base))
+        another = self.case()
+        another.witness.hooks["completed"] = lambda: setattr(
+            another.witness, "head", replace(another.witness.head, commit_id=another.prior.commit_id),
+        )
+        self.assert_append_refused(another.append)
+        self.assertGreater(another.witness_file.stat().st_size, len(another.base))
+
+    def test_continuity_lost_ack_corrupt_readback_and_primary_interrupt(self):
+        for boundary in ("prepared", "completed"):
+            for failure in (OSError("private message"), KeyboardInterrupt("primary"), SystemExit(7)):
+                with self.subTest(boundary=boundary, error=type(failure)):
+                    case = self.case()
+                    held = case.held()
+
+                    def fail():
+                        raise failure
+
+                    case.witness.hooks[boundary] = fail
+                    if type(failure) is OSError:
+                        self.assert_append_refused(case.append, held)
+                    else:
+                        with self.assertRaises(type(failure)) as interrupted:
+                            case.append(held)
+                        self.assertIs(interrupted.exception, failure)
+                    self.assert_append_refused(case.append, held)
+                    self.assertIs(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING if boundary == "prepared"
+                                  else reservation._Phase.RECORDED_UNRESOLVED)
+        for boundary in ("read-1", "read-2"):
+            case = self.case()
+            case.witness.hooks[boundary] = lambda: setattr(
+                case.witness, "head", replace(case.witness.head, commit_id="5" * 64),
+            )
+            self.assert_append_refused(case.append)
+            self.assertEqual(case.witness.head.commit_id, "5" * 64)
+            if boundary == "read-1":
+                self.assertEqual(case.witness_file.read_bytes(), case.base)
+
+
+if __name__ == "__main__":
+    unittest.main()
