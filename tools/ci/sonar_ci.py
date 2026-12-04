@@ -49,7 +49,7 @@ BASELINE_KEYS = {'schema', 'main', 'identity', 'policy', 'task', 'analysis', 'da
 META_LIMIT = 1024
 # A receipt and a main baseline record name every measured file with its counters. The plan holds
 # every production Python file to 100%, so size them for all of those, with room to grow.
-RECEIPT_LIMIT = 65_536
+RECEIPT_LIMIT = 131_072
 # Long enough for the bound main's own run, queued behind the previous main's run, to publish.
 BASELINE_WAIT = 900
 REPORT = 'report.xml'
