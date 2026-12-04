@@ -237,6 +237,8 @@ class NewCoverableTest(unittest.TestCase):
                   '</lines></class></classes></package></packages></coverage>'.encode()
             env = checkout.git_env(repo / '.home')
             revision = checkout.Revision(head, base, 7, 'x', FORK)
+            # The required-file inventory remains byte-sensitive, even for the whitespace test.
+            self.assertEqual(checkout.changed_cores(repo, env, base, revision, ['core.py']), {'core.py'})
             return ci.new_coverable(repo, env, base, revision, xml)
 
     def test_counts_only_changed_lines_the_report_marks_coverable(self):
@@ -244,6 +246,22 @@ class NewCoverableTest(unittest.TestCase):
         self.assertEqual(self.count(before, 'a = 1\n# changed\nb = 2\n', [1, 3]), 0)
         self.assertEqual(self.count(before, 'a = 1\n# note\nb = 3\nc = 4\n', [1, 3, 4]), 2)
         self.assertEqual(self.count(before, 'a = 1\nb = 2\n', [1, 2]), 0)
+
+    def test_reindented_existing_lines_are_not_new_coverable_lines(self):
+        before = ('def close():\n'
+                  '    self._active = False\n'
+                  '    self._discard()\n')
+        after = ('def close():\n'
+                 '    if self._same_owner():\n'
+                 '        self._active = False\n'
+                 '        self._discard()\n')
+        edited = after.replace('self._discard()', 'self._discard("changed")')
+        for head, expected in ((after, 1), (edited, 2)):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.count(before, head, [2, 3, 4]), expected)
+
+    def test_whitespace_only_edit_still_requires_its_measured_file(self):
+        self.assertEqual(self.count('value = 1\n', '  value = 1\n', [1]), 0)
 
     def test_pr_branched_from_an_older_main_is_compared_with_the_current_main(self):
         # Main advanced after the PR branched, and touched the measured file. The checkout's merge
@@ -460,8 +478,12 @@ class GenericReportTest(unittest.TestCase):
         python = b'<coverage><class filename="oc_controller.py"><line number="2"/></class></coverage>'
         generic = (b'<coverage version="1"><file path="app/main.ts"><lineToCover lineNumber="1" covered="true"/>'
                    b'<lineToCover lineNumber="5" covered="false"/></file></coverage>')
-        with patch.object(checkout, 'git', side_effect=[b'@@ -1 +1 @@\n', b'@@ -2 +2 @@\n']):
+        with patch.object(checkout, 'git', side_effect=[b'@@ -1 +1 @@\n', b'@@ -2 +2 @@\n']) as diff:
             self.assertEqual(ci.new_coverable(None, None, OLD, PR_REVISION, python, generic), 2)
+        self.assertEqual([call.args[-1] for call in diff.call_args_list], [self.NAME, 'oc_controller.py'])
+        for call in diff.call_args_list:
+            with self.subTest(path=call.args[-1]):
+                self.assertIn('-w', call.args)
 
     def test_live_404_is_relaxed_only_for_unchanged_pr_files(self):
         expected = {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS}
@@ -1043,12 +1065,24 @@ class CoverageRuleTest(unittest.TestCase):
         for name, kwargs in {
             'no value': {'conditions': [self.coverage()], 'sonar_count': 2, 'coverable': 2},
             'no condition': {'conditions': [], 'sonar_count': 2, 'coverable': 2},
-            'counts disagree': {'conditions': [self.coverage('100.0')], 'sonar_count': 3, 'coverable': 2},
             'ignored': {'conditions': [self.coverage('100.0')], 'sonar_count': 2, 'coverable': 2,
                         'ignored': True},
         }.items():
             with self.subTest(name), self.assertRaises(PublishError):
                 self.gate(**kwargs)
+
+    def test_local_and_live_new_coverable_counts_must_agree_exactly(self):
+        for count in (1, 3):
+            with self.subTest(count=count), self.assertRaisesRegex(
+                    PublishError, '^Sonar and the consumer disagree on new lines to cover$'):
+                self.gate([self.coverage('100.0')], sonar_count=count, coverable=2)
+
+    def test_full_coverage_preserves_an_independent_native_error(self):
+        issues = {'metricKey': 'new_violations', 'status': 'ERROR', 'actualValue': '1'}
+        conditions = [self.coverage('100.0'), issues]
+        result = self.gate(conditions, sonar_count=2, coverable=2, status='ERROR')
+        self.assertEqual(result['status'], 'ERROR')
+        self.assertEqual(result['conditions'], conditions)
 
     def test_publisher_path_is_unchanged_without_a_count(self):
         with patch.object(cloud, 'sonar', return_value={'projectStatus': {

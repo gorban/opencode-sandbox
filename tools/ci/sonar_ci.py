@@ -204,7 +204,8 @@ def new_coverable(repo, env, merge_base, revision, report_xml, generic_xml=None)
             coverable[entry.get('path')] = {int(line.get('lineNumber')) for line in entry.iter('lineToCover')}
     total = 0
     for name, lines in sorted(coverable.items()):
-        diff = checkout.git(repo, env, 'diff', '-U0', '--no-ext-diff', '--no-textconv', '--no-renames',
+        # Sonar's changed-line diff ignores whitespace when deciding whether a line is new.
+        diff = checkout.git(repo, env, 'diff', '-U0', '-w', '--no-ext-diff', '--no-textconv', '--no-renames',
                             '--no-color', merge_base, revision.head, '--', name, limit=4_000_000)
         for match in HUNK.finditer(diff):
             start, count = int(match[1]), int(match[2] or 1)
