@@ -103,6 +103,17 @@ EXPECTED_PATHS = tuple(sorted((
 ), key=lambda p: p.encode()))
 
 RECORD_FILES = (GENERATOR_MANIFEST, GENERATOR_MD, 'DEVIATIONS.md')
+PRESEED_PREFIXES = ('src/lib/contract/', 'src/lib/fixtures/')
+PRESEED_ANCESTORS = ('src', 'src/lib', 'src/lib/contract', 'src/lib/fixtures')
+PRESEED_MAX_ENTRIES = 2000
+PRESEED_PART_PATTERN = r'[A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?'
+PRESEED_FORBIDDEN_DIR_PATTERN = r'(?i)node_modules'
+PRESEED_FORBIDDEN_BASE_PATTERN = (
+    r'(?i)(?:.*\.config\..*|(?:ts|js)config(?:\..+)?\.json|'
+    r'package\.(?:json|yaml|json5)|package-lock\.json|npm-shrinkwrap\.json|'
+    r'pnpm-(?:lock\.yaml|workspace\.yaml)|yarn\.lock|bun\.lock.*|bunfig\.toml|'
+    r'deno\.(?:lock|jsonc?))'
+)
 ANCESTOR_FORBIDDEN = (PACKAGE_JSON, 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb',
                       'deno.lock', 'pnpm-workspace.yaml', NPMRC, 'node_modules')     # bun.lock* is matched by prefix in the launcher
 OUTPUT_REQUIRED = ('Project created',
@@ -691,31 +702,155 @@ def generate_once(ctx, scratch, tag, tarballs):
     return header_lines(m.group(1), m.group(2)), entries
 
 
-def copy_generated(src_root, entries, dest):
-    """Write the generated files under dest (which must not exist), modes 644 or 755, never through a link."""
+def _is_preseed_relpath(rel):
+    """True when `rel` is a valid ASCII regular-file path under the pre-seeded contract/fixtures trees."""
+    if not rel.startswith(PRESEED_PREFIXES):
+        return False
+    parts = rel.split('/')
+    for part in parts:
+        if not re.fullmatch(PRESEED_PART_PATTERN, part) or re.fullmatch(PRESEED_FORBIDDEN_DIR_PATTERN, part):
+            return False
+    return re.fullmatch(PRESEED_FORBIDDEN_BASE_PATTERN, parts[-1]) is None
+
+
+def _read_preseed_file(dir_fd, name, rel):
+    """Read and hash one regular non-executable pre-seeded file relative to dir_fd without following links."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise GenError('pre-seed tree holds a non-regular file: ' + ascii(rel))
+        if st.st_mode & 0o111:
+            raise GenError('pre-seed file is executable: ' + ascii(rel))
+        with os.fdopen(fd, 'rb', closefd=False) as fh:
+            data = fh.read(MAX_FILE + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_FILE:
+        raise GenError('pre-seed file too large: ' + ascii(rel))
+    return sha256_hex(data)
+
+
+def _scan_preseed_entry(dir_fd, name, child_rel, hashes):
+    """Validate one directory entry inside a pre-seeded apps/dashboard tree without following links."""
+    try:
+        os.fsencode(child_rel).decode('utf-8')
+    except UnicodeError as exc:
+        raise GenError('pre-seed path is not UTF-8: ' + ascii(child_rel)) from exc
+    st = os.lstat(name, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise GenError('pre-seed tree holds a symlink: ' + ascii(child_rel))
+    if stat.S_ISDIR(st.st_mode):
+        if child_rel not in PRESEED_ANCESTORS and not _is_preseed_relpath(child_rel + '/_'):
+            raise GenError('pre-seed tree holds unexpected directory: ' + ascii(child_rel))
+        sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            _walk_preseed_dir(sub_fd, child_rel, hashes)
+        finally:
+            os.close(sub_fd)
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise GenError('pre-seed tree holds a non-regular file: ' + ascii(child_rel))
+    if not _is_preseed_relpath(child_rel):
+        raise GenError('pre-seed tree holds unexpected file: ' + ascii(child_rel))
+    if len(hashes) >= PRESEED_MAX_ENTRIES:
+        raise GenError('pre-seed tree exceeds entry limit')
+    hashes.append((child_rel, _read_preseed_file(dir_fd, name, child_rel)))
+
+
+def _walk_preseed_dir(dir_fd, rel, hashes):
+    """Recursively validate a pre-seeded apps/dashboard tree without following symlinks."""
+    for name in sorted(os.listdir(dir_fd), key=os.fsencode):
+        child_rel = rel + '/' + name if rel else name
+        _scan_preseed_entry(dir_fd, name, child_rel, hashes)
+
+
+def scan_preseed_tree(dest):
+    """Validate an existing pre-seeded apps/dashboard holding only src/lib/{contract,fixtures}/ regular files."""
     parent = os.path.dirname(dest)
-    if os.path.lexists(dest):
-        raise GenError('target exists: ' + ascii(dest))
     for part in (os.path.dirname(parent), parent):
         if os.path.islink(part):
             raise GenError('a parent of the target is a link')
+    try:
+        root_fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise GenError('target is a link or not a directory: ' + ascii(dest)) from exc
+    hashes = []
+    try:
+        _walk_preseed_dir(root_fd, '', hashes)
+    finally:
+        os.close(root_fd)
+    if not hashes:
+        raise GenError('apps/dashboard exists and has no GENERATOR.manifest; the first run needs it absent or pre-seeded with src/lib/{contract,fixtures}/')
+    return hashes
+
+
+def _open_dir_chain_nofollow(dest, rel_parts):
+    """Open or create each directory component below dest without following links; caller closes returned fd."""
+    cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for part in rel_parts:
+            created = False
+            try:
+                os.mkdir(part, 0o755, dir_fd=cur)
+                created = True
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+            if created:
+                os.fchmod(nxt, 0o755)
+            os.close(cur)
+            cur = nxt
+    except BaseException:
+        os.close(cur)
+        raise
+    return cur
+
+
+def _prepare_copy_dest(dest, entries, allow_overlay):
+    """Prepare dest for generated files; returns pre-seed (rel, sha256) pairs when overlaying, or None."""
+    parent = os.path.dirname(dest)
+    for part in (os.path.dirname(parent), parent):
+        if os.path.islink(part):
+            raise GenError('a parent of the target is a link')
+    if os.path.lexists(dest):
+        if not allow_overlay:
+            raise GenError('target exists: ' + ascii(dest))
+        preseed = scan_preseed_tree(dest)
+        for rel in [e[0] for e in entries] + list(RECORD_FILES):
+            if os.path.lexists(os.path.join(dest, *rel.split('/'))):
+                raise GenError('generated path collides with existing path: ' + ascii(rel))
+        return preseed
     parent_existed = os.path.isdir(parent)
     os.makedirs(parent, mode=0o755, exist_ok=True)
     if not parent_existed:
         os.chmod(parent, 0o755)
     os.mkdir(dest, 0o755)
-    for rel, sha, size, mode in entries:
-        path = os.path.join(dest, *rel.split('/'))
-        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    os.chmod(dest, 0o755)
+    return None
+
+
+def copy_generated(src_root, entries, dest, allow_overlay=False):
+    """Write the generated files under dest (absent, or pre-seeded contract/fixtures when allow_overlay is True), never through a link."""
+    preseed = _prepare_copy_dest(dest, entries, allow_overlay)
+    for rel, sha, _size, mode in entries:
         data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
         if sha256_hex(data) != sha:
             raise GenError('a generated file changed while it was copied: ' + ascii(rel))
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, int(mode, 8))
+        parts = rel.split('/')
+        dir_fd = _open_dir_chain_nofollow(dest, parts[:-1])
+        try:
+            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, int(mode, 8), dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
         with os.fdopen(fd, 'wb') as fh:
             fh.write(data)
             os.fchmod(fh.fileno(), int(mode, 8))
-    for root, dirs, files in os.walk(dest):
-        os.chmod(root, 0o755)
+    if preseed is not None:
+        for rel, want_sha in preseed:
+            got = _read_app_file(dest, rel)
+            if got is None or sha256_hex(got) != want_sha:
+                raise GenError('pre-seed file changed during overlay: ' + ascii(rel))
 
 
 def write_new(path, data, mode=0o644):
@@ -729,9 +864,13 @@ def run_generator(repo, ctx, out):
     """The `run` command. Returns the exit status."""
     app = pathlib.Path(repo) / 'apps' / 'dashboard'
     manifest_path = app / GENERATOR_MANIFEST
-    first = not os.path.lexists(app)
-    if not first and not os.path.lexists(manifest_path):
-        raise GenError('apps/dashboard exists and has no GENERATOR.manifest; the first run needs it absent')
+    app_exists = os.path.lexists(app)
+    first = not app_exists
+    overlay = False
+    if app_exists and not os.path.lexists(manifest_path):
+        scan_preseed_tree(str(app))
+        first = True
+        overlay = True
     tarballs = verified_tarballs(ctx.fetch, ctx.cache)
     scratch = ctx.new_scratch()
     try:
@@ -744,7 +883,7 @@ def run_generator(repo, ctx, out):
                 for d in diffs:
                     out.write('  ' + d + '\n')
                 return 1
-            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app))
+            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay)
             write_new(str(manifest_path), render_manifest(headers, entries).encode())
             write_new(str(app / GENERATOR_MD), generator_md(ctx.node_version).encode())
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
@@ -871,8 +1010,11 @@ def _record_problems(repo, manifest, rel_tracked, node, problems):
         if record != generator_md(node.group(1)).encode():
             problems.append('GENERATOR.md is not the record the generator writes')
     for path in sorted(rel_tracked):
-        if path not in manifest and path not in RECORD_FILES:
-            problems.append('tracked path outside the manifest: ' + ascii(path))
+        if path in manifest or path in RECORD_FILES:
+            continue
+        if _is_preseed_relpath(path) and rel_tracked[path][0] == '100644':
+            continue
+        problems.append('tracked path outside the manifest: ' + ascii(path))
 
 
 def _index_problems(repo, manifest_blob, manifest, rel_tracked, problems):

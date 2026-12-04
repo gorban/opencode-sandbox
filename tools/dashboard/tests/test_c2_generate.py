@@ -346,3 +346,224 @@ class TheCommandLine(Env):
                 mock.patch.object(images, 'local_record', side_effect=AssertionError('the record must not be read')):
             ctx = gen.default_context(types.SimpleNamespace(image_id='e' * 64, cache=None))
         self.assertEqual((ctx.image_id, ctx.cache), ('e' * 64, None))
+
+
+class PreSeedOverlay(Env):
+    """Scratch-and-overlay seeding around pre-merged apps/dashboard/src/lib/{contract,fixtures}/ trees."""
+
+    def seed_preseed(self, repo=None, files=None):
+        base = (repo or self.repo) / 'apps' / 'dashboard'
+        items = files if files is not None else {
+            'src/lib/contract/parse.ts': b'export const ok = true;\n',
+            'src/lib/contract/schema/index.json': b'{"contract":"oc.dashboard@1"}\n',
+            'src/lib/fixtures/design/sample.json': b'{"_fixture_marker":"OC-FIXTURE-DO-NOT-SHIP-6c1d"}\n',
+        }
+        for rel, data in items.items():
+            path = base / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            os.chmod(path, 0o644)
+        return base, items
+
+    def test_first_run_overlays_around_preseeded_contract_and_fixtures_and_passes_commit_check(self):
+        from tools.dashboard.tests.test_generate import restrictive_umask, tree_files
+        repo = pathlib.Path(box.make_scratch_dir('oc-box-scratch-'))
+        self.addCleanup(shutil.rmtree, repo, True)
+        box.run_git_writer(repo, ['init', '-q', '-b', 'main'])
+        app, items = self.seed_preseed(repo)
+        os.chmod(app / 'src' / 'lib' / 'contract', 0o700)
+        box_runner = FakeBox()
+        out = io.StringIO()
+        with restrictive_umask():
+            code = gen.run_generator(str(repo), self.ctx(box_runner), out)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(len(box_runner.specs), 2)
+        # All 38 generated files + records written; pre-seeded files untouched and absent from GENERATOR.manifest
+        for rel, data in items.items():
+            self.assertEqual((app / rel).read_bytes(), data)
+        self.assertEqual(os.stat(app / 'src' / 'lib' / 'contract').st_mode & 0o777, 0o700)
+        headers, entries = gen.parse_manifest((app / 'GENERATOR.manifest').read_text())
+        self.assertEqual(sorted(entries), list(gen.EXPECTED_PATHS))
+        self.assertEqual(headers, gen.header_lines('26.13.1'))
+        for rel in tree_files():
+            self.assertEqual((app / rel).read_bytes(), tree_files()[rel])
+        # Commit check passes in both index and commit modes with pre-seeded 100644 files present
+        box.run_git_writer(repo, ['add', '-f', '--', 'apps/dashboard'])
+        self.assertEqual(gen.commit_check(str(repo)), [])
+        box.run_git_writer(repo, ['commit', '-q', '-m', 'seed'])
+        self.assertEqual(gen.commit_check(str(repo), 'HEAD'), [])
+        # Subsequent run verifies manifest without writing
+        later = FakeBox()
+        out2 = io.StringIO()
+        self.assertEqual(gen.run_generator(str(repo), self.ctx(later), out2), 0, out2.getvalue())
+        self.assertEqual(len(later.specs), 1)
+
+    def test_scan_preseed_tree_accepts_actual_repository_apps_dashboard(self):
+        app = ROOT / 'apps' / 'dashboard'
+        if (app / 'GENERATOR.manifest').exists():
+            self.skipTest('apps/dashboard is already seeded')
+        hashes = gen.scan_preseed_tree(str(app))
+        self.assertGreaterEqual(len(hashes), 200)
+        self.assertTrue(all(rel.startswith(gen.PRESEED_PREFIXES) for rel, _ in hashes))
+
+    def test_preseed_rejects_empty_unexpected_symlink_executable_oversize_nonutf8_and_fifo(self):
+        # Empty contract directory (zero files)
+        (self.repo / 'apps' / 'dashboard' / 'src' / 'lib' / 'contract').mkdir(parents=True)
+        with self.assertRaisesRegex(gen.GenError, 'needs it absent'):
+            self.run_gen(FakeBox())
+
+        # Unexpected file at root, under src/lib/index.ts, or forbidden filename inside contract/
+        bad_files = (
+            'README.md',
+            'src/lib/index.ts',
+            'src/lib/other/foo.ts',
+            'src/lib/contract/.env',
+            'src/lib/contract/vite.config.ts',
+            'src/lib/contract/tsconfig.json',
+            'src/lib/contract/tsconfig.base.json',
+            'src/lib/contract/jsconfig.json',
+            'src/lib/contract/PACKAGE.JSON',
+            'src/lib/contract/package-lock.json',
+            'src/lib/contract/deno.json',
+            'src/lib/contract/node_modules/x.js',
+            'src/lib/contract/trailing.',
+            'src/lib/contract/caf\u00e9.ts',
+        )
+        for rel in bad_files:
+            sub = scratch(self) / 'repo'
+            self.seed_preseed(sub, {rel: b'x\n'})
+            with self.assertRaisesRegex(gen.GenError, 'unexpected (file|directory)', msg=rel):
+                gen.scan_preseed_tree(str(sub / 'apps' / 'dashboard'))
+
+        # Unexpected empty directory
+        for bad_dir in ('src/routes', 'src/lib/other', 'src/lib/contract/.hidden', 'src/lib/contract/node_modules'):
+            sub = scratch(self) / 'repo'
+            self.seed_preseed(sub)
+            (sub / 'apps' / 'dashboard' / bad_dir).mkdir(parents=True)
+            with self.assertRaisesRegex(gen.GenError, 'unexpected directory', msg=bad_dir):
+                gen.scan_preseed_tree(str(sub / 'apps' / 'dashboard'))
+
+        # Symlink parent, symlink target, non-dir target, internal symlink
+        sub = scratch(self)
+        real_apps = sub / 'real-apps'
+        (real_apps / 'dashboard' / 'src' / 'lib' / 'contract').mkdir(parents=True)
+        (real_apps / 'dashboard' / 'src' / 'lib' / 'contract' / 'a.ts').write_bytes(b'x')
+        (sub / 'apps-link').symlink_to(real_apps)
+        with self.assertRaisesRegex(gen.GenError, 'a parent of the target is a link'):
+            gen.scan_preseed_tree(str(sub / 'apps-link' / 'dashboard'))
+
+        sub2 = scratch(self) / 'repo'
+        (sub2 / 'apps').mkdir(parents=True)
+        (sub2 / 'apps' / 'dashboard').write_bytes(b'not a dir')
+        with self.assertRaisesRegex(gen.GenError, 'target is a link or not a directory'):
+            gen.scan_preseed_tree(str(sub2 / 'apps' / 'dashboard'))
+
+        sub3 = scratch(self) / 'repo'
+        app3, _ = self.seed_preseed(sub3)
+        (app3 / 'src' / 'lib' / 'contract' / 'link.ts').symlink_to(app3 / 'src' / 'lib' / 'contract' / 'parse.ts')
+        with self.assertRaisesRegex(gen.GenError, 'holds a symlink'):
+            gen.scan_preseed_tree(str(app3))
+
+        # Executable file
+        sub4 = scratch(self) / 'repo'
+        app4, _ = self.seed_preseed(sub4)
+        os.chmod(app4 / 'src' / 'lib' / 'contract' / 'parse.ts', 0o755)
+        with self.assertRaisesRegex(gen.GenError, 'pre-seed file is executable'):
+            gen.scan_preseed_tree(str(app4))
+
+        # Oversize file
+        sub5 = scratch(self) / 'repo'
+        app5, _ = self.seed_preseed(sub5)
+        with mock.patch.object(gen, 'MAX_FILE', 4):
+            with self.assertRaisesRegex(gen.GenError, 'pre-seed file too large'):
+                gen.scan_preseed_tree(str(app5))
+
+        # Entry limit exceeded
+        sub6 = scratch(self) / 'repo'
+        app6, _ = self.seed_preseed(sub6)
+        with mock.patch.object(gen, 'PRESEED_MAX_ENTRIES', 2):
+            with self.assertRaisesRegex(gen.GenError, 'exceeds entry limit'):
+                gen.scan_preseed_tree(str(app6))
+
+        # Non-regular file (FIFO in directory walk AND direct _read_preseed_file TOCTOU guard)
+        sub7 = scratch(self) / 'repo'
+        app7, _ = self.seed_preseed(sub7)
+        fifo = app7 / 'src' / 'lib' / 'contract' / 'pipe'
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(gen.GenError, 'non-regular file'):
+            gen.scan_preseed_tree(str(app7))
+        dir_fd = os.open(str(app7 / 'src' / 'lib' / 'contract'), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            with self.assertRaisesRegex(gen.GenError, 'non-regular file'):
+                gen._read_preseed_file(dir_fd, 'pipe', 'src/lib/contract/pipe')
+        finally:
+            os.close(dir_fd)
+
+        # Non-UTF-8 filename
+        sub8 = scratch(self) / 'repo'
+        app8, _ = self.seed_preseed(sub8)
+        bad_bytes = os.fsencode(str(app8 / 'src' / 'lib' / 'contract')) + b'/bad\xff.ts'
+        with open(bad_bytes, 'wb') as fh:
+            fh.write(b'x')
+        with self.assertRaisesRegex(gen.GenError, 'not UTF-8'):
+            gen.scan_preseed_tree(str(app8))
+
+    def test_overlay_collision_dir_chain_error_and_post_overlay_tamper_detection(self):
+        top = scratch(self)
+        (top / 'src').mkdir()
+        (top / 'src' / 'src' / 'lib' / 'contract').mkdir(parents=True)
+        (top / 'src' / 'src' / 'lib' / 'contract' / 'parse.ts').write_bytes(b'clash')
+        (top / 'src' / 'README.md').write_bytes(b'readme')
+        app, _ = self.seed_preseed(top / 'repo')
+
+        # Collision with pre-seeded path is refused before any write
+        collide_entries = [('src/lib/contract/parse.ts', gen.sha256_hex(b'clash'), 5, '644')]
+        with self.assertRaisesRegex(gen.GenError, 'generated path collides'):
+            gen.copy_generated(str(top / 'src'), collide_entries, str(app), True)
+
+        # _open_dir_chain_nofollow fails closed on non-directory component and closes fd
+        with self.assertRaises(OSError):
+            gen._open_dir_chain_nofollow(str(app), ['src', 'lib', 'contract', 'parse.ts', 'child'])
+
+        # Post-overlay tamper detection catches modified or vanished pre-seed file
+        ok_entries = [('README.md', gen.sha256_hex(b'readme'), 6, '644')]
+        with mock.patch.object(gen, '_read_app_file', return_value=b'tampered'):
+            with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
+                gen.copy_generated(str(top / 'src'), ok_entries, str(app), True)
+
+        top2 = scratch(self)
+        (top2 / 'src').mkdir()
+        (top2 / 'src' / 'README.md').write_bytes(b'readme')
+        app2, _ = self.seed_preseed(top2 / 'repo')
+        with mock.patch.object(gen, '_read_app_file', return_value=None):
+            with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
+                gen.copy_generated(str(top2 / 'src'), ok_entries, str(app2), True)
+
+    def test_commit_check_rejects_bad_mode_or_forbidden_name_in_preseed_trees(self):
+        from tools.dashboard.tests.test_generate import tree_files
+        repo = pathlib.Path(box.make_scratch_dir('oc-box-scratch-'))
+        self.addCleanup(shutil.rmtree, repo, True)
+        box.run_git_writer(repo, ['init', '-q', '-b', 'main'])
+        files = tree_files()
+        app = repo / 'apps' / 'dashboard'
+        for rel, data in files.items():
+            p = app / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        entries = [(p, gen.sha256_hex(d), len(d), '644') for p, d in sorted(files.items(), key=lambda kv: kv[0].encode())]
+        (app / 'GENERATOR.manifest').write_text(gen.render_manifest(gen.header_lines('26.13.1'), entries))
+        (app / 'GENERATOR.md').write_text(gen.generator_md('26.13.1'))
+        self.seed_preseed(repo)
+        (app / 'src' / 'lib' / 'contract' / 'package.json').write_bytes(b'{}\n')
+        (app / 'src' / 'lib' / 'contract' / 'bun.lock.bak').write_bytes(b'lock\n')
+        (app / 'src' / 'lib' / 'other').mkdir(parents=True)
+        (app / 'src' / 'lib' / 'other' / 'x.ts').write_bytes(b'x\n')
+        box.run_git_writer(repo, ['add', '-f', '--', 'apps/dashboard'])
+        oid = box.run_git_writer(repo, ['hash-object', '-w', '--', 'apps/dashboard/src/lib/contract/parse.ts']).stdout.decode().strip()
+        box.run_git_writer(repo, ['update-index', '--cacheinfo', '100755,%s,apps/dashboard/src/lib/contract/parse.ts' % oid])
+        problems = '\n'.join(gen.commit_check(str(repo)))
+        self.assertIn("tracked path outside the manifest: 'src/lib/contract/parse.ts'", problems)
+        self.assertIn("tracked path outside the manifest: 'src/lib/contract/package.json'", problems)
+        self.assertIn("tracked path outside the manifest: 'src/lib/contract/bun.lock.bak'", problems)
+        self.assertIn("tracked path outside the manifest: 'src/lib/other/x.ts'", problems)
+        self.assertNotIn("src/lib/fixtures/design/sample.json", problems)
