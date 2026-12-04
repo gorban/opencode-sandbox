@@ -45,6 +45,7 @@ from oc_providers.contracts import (
     ReadinessState,
     scoped_provider_id,
 )
+from oc_providers import ordinary_active_turn as active_turn
 from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _MAX_BYTES, _encode_config
 from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
 from oc_providers.ordinary_first_request import (
@@ -107,6 +108,539 @@ class _GrantFixture:
         if isinstance(self.current, BaseException):
             raise self.current
         return self.current
+
+
+class _ActiveTurnCase:
+    def __init__(self, binding, stop):
+        self.acceptance = composer._BootMoment(10, "synthetic-boot", "synthetic-resume")
+        self.moment = replace(self.acceptance, nanoseconds=20)
+        self.cutoff = replace(self.acceptance, nanoseconds=60)
+        self.stop = stop
+        self.key = active_turn._TurnKey(
+            binding, "synthetic-owner", "synthetic-holder", "synthetic-attempt",
+            self.digest(b"spent-grant"), self.digest(b"owned-endpoint"),
+        )
+        self.accepted = active_turn._AcceptedSpend(
+            self.key, self.digest(b"durable reservation"), self.digest(b"confirmed full first write"),
+            self.digest(b"final provider application"), self.acceptance,
+        )
+        self.terminal = active_turn._Terminal("synthetic-terminal", self.digest(b"terminal observation"))
+        self.observe = Mock(side_effect=lambda key, ordinal: self.observation(ordinal))
+        self.clock = Mock(side_effect=lambda: self.moment)
+        self.issued = False
+
+    @staticmethod
+    def digest(data):
+        return sha256(data).hexdigest()
+
+    def observation(self, ordinal, /, **overrides):
+        fields = dict(accepted=self.accepted, ordinal=ordinal, state=active_turn._ObservedState.ACTIVE,
+                      at=self.moment, terminal=None)
+        fields.update(overrides)
+        return active_turn._TurnObservation(**fields)
+
+    def open(self, **overrides):
+        fields = dict(accepted=self.accepted, cutoff=self.cutoff, stop=self.stop,
+                      clock=self.clock, observe=self.observe)
+        fields.update(overrides)
+        accepted = fields.pop("accepted")
+        return active_turn._open_active_turn(accepted, **fields)
+
+    def open_once_under_owner_fence(self, accepted):
+        if self.issued or accepted is not self.accepted:
+            raise ProviderIntegrityError("synthetic_owner_refused")
+        self.issued = True
+        return self.open()
+
+
+class OrdinaryActiveTurnTests(_GrantFixture, unittest.TestCase):
+    def make_turn(self, binding=None):
+        return _ActiveTurnCase(self.binding if binding is None else binding, Event())
+
+    def assert_turn_refused(self, operation, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_active_turn_refused$") as raised:
+            operation(*args, **kwargs)
+        self.assertTrue(raised.exception.__suppress_context__)
+
+    def assert_turn_closed(self, case, view):
+        observed = case.observe.call_count
+        sampled = case.clock.call_count
+        self.assert_turn_refused(view.check, case.key)
+        self.assert_turn_refused(view.confirm_terminal, case.key, case.terminal)
+        self.assertIsNone(view.close())
+        self.assertEqual(case.observe.call_count, observed)
+        self.assertEqual(case.clock.call_count, sampled)
+
+    def test_stable_readback_after_one_consumed_prepared_grant_under_held_fence(self):
+        case = self.make_turn()
+        application = case.accepted.provider_application_sha256
+        self.assertNotEqual(application, self.request_digest)
+        effects = []
+
+        def record(binding, digest):
+            effects.append((binding, digest))
+
+        def write():
+            self.assertEqual(effects, [(self.binding, application)])
+            effects.append("first confirmed write")
+
+        def dispatch():
+            self.grant.dispatch_once(
+                self.grant.reference, self.binding, application, record_possibly_sent=record, write=write,
+            )
+
+        dispatch()
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            self.grant.require_prepared(self.grant.reference, self.binding)
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            dispatch()
+        fence = Lock()
+        operations = []
+
+        def clock():
+            self.assertTrue(fence.locked())
+            operations.append("sample")
+            return case.moment
+
+        def observe(key, ordinal):
+            self.assertTrue(fence.locked())
+            self.assertEqual(key, case.key)
+            operations.append(ordinal)
+            return case.observation(ordinal)
+
+        case.clock.side_effect = clock
+        case.observe.side_effect = observe
+        fd_count = len(os.listdir("/proc/self/fd"))
+        with patch.object(PreparedRouteGrant, "retire") as retire, patch.object(socket, "socket") as new_socket:
+            with fence:
+                view = case.open_once_under_owner_fence(case.accepted)
+                self.assertIsNone(view.check(case.key))
+                self.assertIsNone(view.check(case.key))
+                self.assertIsNone(view.close())
+            retire.assert_not_called()
+            new_socket.assert_not_called()
+        self.assertEqual(operations, ["sample", 1, "sample", "sample", 2, "sample", "sample", 3, "sample"])
+        self.assertEqual(len(os.listdir("/proc/self/fd")), fd_count)
+        self.assertEqual(effects, [(self.binding, application), "first confirmed write"])
+        self.assert_turn_closed(case, view)
+        with self.assertRaisesRegex(ProviderIntegrityError, "synthetic_owner_refused"):
+            with fence:
+                case.open_once_under_owner_fence(replace(case.accepted))
+
+    def test_open_only_accepts_exact_complete_ordinary_subscription_evidence(self):
+        class EventSubclass(Event):
+            pass
+
+        case = self.make_turn()
+        binding = case.key.binding
+        malformed_binding = object.__new__(PreparedRouteBinding)
+        for field, candidates in {
+            "accepted": (
+                True, self.grant, object.__new__(active_turn._AcceptedSpend),
+                replace(case.accepted, key=True),
+                replace(case.accepted, key=replace(case.key, binding=malformed_binding)),
+                replace(case.accepted, key=replace(case.key, owner="bad/owner")),
+                replace(case.accepted, key=replace(case.key, holder="")),
+                replace(case.accepted, key=replace(case.key, attempt=False)),
+                replace(case.accepted, key=replace(case.key, grant_commitment="wrong")),
+                replace(case.accepted, key=replace(case.key, endpoint_commitment=None)),
+                replace(case.accepted, key=replace(case.key, binding=replace(binding, auth_mode="api_key"))),
+                replace(case.accepted, key=replace(case.key, binding=replace(
+                    binding, registration=replace(binding.registration, provider="openai")))),
+                replace(case.accepted, durable_spend_receipt=None),
+                replace(case.accepted, first_write_receipt=False),
+                replace(case.accepted, provider_application_sha256="A" * 64),
+                replace(case.accepted, provider_application_sha256=case.key.endpoint_commitment),
+                replace(case.accepted, accepted_at=replace(case.acceptance, domain="CLOCK_MONOTONIC")),
+            ),
+            "cutoff": (None, replace(case.cutoff, nanoseconds=True)),
+            "stop": (None, EventSubclass(), SimpleNamespace(is_set=lambda: False)),
+            "clock": (False,),
+            "observe": (False,),
+        }.items():
+            for candidate in candidates:
+                with self.subTest(field=field, candidate=type(candidate).__name__):
+                    self.assert_turn_refused(case.open, **{field: candidate})
+        self.assert_turn_refused(active_turn._ActiveTurnView)
+        case.observe.assert_not_called()
+        case.clock.assert_not_called()
+
+        claude_binding = replace(binding, registration=replace(binding.registration, provider="claude"))
+        claude = self.make_turn(claude_binding)
+        view = claude.open()
+        self.assertIsNone(view.check(claude.key))
+        self.assertIsNone(view.close())
+
+    def test_spent_or_retired_grant_alone_cannot_authorize_active_readback(self):
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                case = self.make_turn()
+                grant = PreparedRouteGrant(case.key.binding, fence=Lock(), pending_stop=case.stop,
+                                           current_binding=self.current_binding, deadline=time.monotonic() + 5)
+                if confirmed:
+                    grant.dispatch_once(
+                        grant.reference, case.key.binding, case.accepted.provider_application_sha256,
+                        record_possibly_sent=lambda *_: None, write=lambda: None,
+                    )
+                else:
+                    grant.retire()
+                with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+                    grant.require_prepared(grant.reference, case.key.binding)
+                case.observe.side_effect = None
+                case.observe.return_value = True
+                self.assert_turn_refused(case.open)
+                case.observe.assert_called_once()
+
+    def test_wrong_expected_key_refuses_before_clock_or_observation(self):
+        seed = self.make_turn()
+        key = seed.key
+        binding = key.binding
+        registration = binding.registration
+        candidates = (
+            None, object.__new__(active_turn._TurnKey), replace(key, owner="different-owner"),
+            replace(key, holder="different-holder"), replace(key, attempt="different-attempt"),
+            replace(key, grant_commitment=seed.digest(b"another grant")),
+            replace(key, endpoint_commitment=seed.digest(b"another endpoint")),
+            *[replace(key, binding=replace(binding, **change)) for change in (
+                {"registration": replace(registration, registration_id="other-registration")},
+                {"registration": replace(registration, generation="other-generation")},
+                {"registration": replace(registration, selection_epoch="other-selection")},
+                {"worker_incarnation": "other-worker"}, {"turn": "other-turn"}, {"model": "other-model"},
+                {"route_policy": "other-policy"}, {"config_digest": seed.digest(b"other config")},
+                {"placement_digest": seed.digest(b"other placement")}, {"exposure_digest": seed.digest(b"other exposure")},
+            )],
+        )
+        for wrong in candidates:
+            with self.subTest(wrong_type=type(wrong).__name__):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+                self.assert_turn_refused(view.check, wrong)
+                self.assert_turn_closed(case, view)
+                case.clock.assert_not_called()
+                case.observe.assert_not_called()
+
+    def test_independent_readback_rejects_crossed_acceptance_and_digest_domain(self):
+        seed = self.make_turn()
+        accepted = seed.accepted
+        candidates = (
+            None, object.__new__(active_turn._AcceptedSpend), replace(accepted, first_write_receipt=None),
+            replace(accepted, accepted_at=replace(accepted.accepted_at, nanoseconds=11)),
+            replace(accepted, key=replace(seed.key, attempt="another-attempt")),
+            replace(accepted, key=replace(seed.key, holder="another-holder")),
+            replace(accepted, durable_spend_receipt=seed.digest(b"different reservation")),
+            replace(accepted, first_write_receipt=seed.digest(b"not the confirmed first write")),
+            replace(accepted, provider_application_sha256=self.request_digest),
+            replace(accepted, provider_application_sha256=seed.digest(b"native helper frame")),
+        )
+        for crossed in candidates:
+            with self.subTest(crossed_type=type(crossed).__name__):
+                case = self.make_turn()
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, accepted=crossed)
+                self.assert_turn_refused(case.open)
+                case.observe.assert_called_once()
+
+    def test_clock_window_uses_boot_resume_and_exact_before_and_after_samples(self):
+        seed = self.make_turn()
+        good = seed.moment
+        cutoff = seed.cutoff
+        view = seed.open(cutoff=replace(cutoff, nanoseconds=good.nanoseconds + 1))
+        self.assertIsNone(view.check(seed.key))
+        view.close()
+        for name, before, observed, after, expected_reads in (
+            ("before accepted", replace(good, nanoseconds=9), good, good, 0),
+            ("before wrong boot", replace(good, boot_id="substituted"), good, good, 0),
+            ("before unknown", None, good, good, 0),
+            ("at cutoff", cutoff, good, good, 0),
+            ("after at cutoff", good, good, cutoff, 1),
+            ("after resumed", good, good, replace(good, resume_epoch="new-resume"), 1),
+            ("after wrong clock", good, good, replace(good, domain="CLOCK_MONOTONIC"), 1),
+            ("observation predates sample", good, replace(good, nanoseconds=19), good, 1),
+            ("observation follows sample", good, replace(good, nanoseconds=21), good, 1),
+            ("wrong observation boot", good, replace(good, boot_id="substituted"), good, 1),
+            ("wrong observation resume", good, replace(good, resume_epoch="new-resume"), good, 1),
+            ("after rewinds", good, good, replace(good, nanoseconds=19), 1),
+        ):
+            with self.subTest(name=name):
+                case = self.make_turn()
+                case.clock.side_effect = (before, after)
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, at=observed)
+                self.assert_turn_refused(case.open)
+                self.assertEqual(case.observe.call_count, expected_reads)
+
+        case = self.make_turn()
+        case.clock.side_effect = (case.acceptance, replace(good, nanoseconds=21), good)
+        view = case.open()
+        self.assert_turn_refused(view.check, case.key)
+        case.observe.assert_called_once()
+        self.assert_turn_closed(case, view)
+        self.assert_turn_refused(case.open, cutoff=case.acceptance)
+        self.assert_turn_refused(case.open, cutoff=replace(case.cutoff, resume_epoch="other-resume"))
+        case.observe.assert_called_once()
+
+    def test_ordinal_must_be_fresh_exact_and_bounded(self):
+        case = self.make_turn()
+        case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, ordinal=True)
+        self.assert_turn_refused(case.open)
+        case.observe.assert_called_once_with(case.key, 1)
+        for ordinal in (0, 1, 3):
+            with self.subTest(ordinal=ordinal):
+                case = self.make_turn()
+                view = case.open()
+                case.observe.side_effect = lambda key, requested: case.observation(requested, ordinal=ordinal)
+                self.assert_turn_refused(view.check, case.key)
+                self.assertEqual(case.observe.call_args.args, (case.key, 2))
+                self.assert_turn_closed(case, view)
+
+        case = self.make_turn()
+        view = case.open()
+        self.assertEqual(active_turn._MAX_ORDINAL, (1 << 31) - 1)
+        view._ordinal = active_turn._MAX_ORDINAL - 1
+        self.assertIsNone(view.check(case.key))
+        self.assertEqual(case.observe.call_args.args, (case.key, active_turn._MAX_ORDINAL))
+        self.assert_turn_refused(view.check, case.key)
+        self.assertEqual(case.observe.call_count, 2)
+        self.assertEqual(case.clock.call_count, 4)
+        self.assert_turn_closed(case, view)
+
+    def test_stop_before_during_or_after_observation_closes_without_retry(self):
+        case = self.make_turn()
+        case.stop.set()
+        self.assert_turn_refused(case.open)
+        case.clock.assert_not_called()
+        case.observe.assert_not_called()
+
+        for stage, expected_clocks, expected_reads in (("before", 1, 0), ("observe", 1, 1), ("after", 2, 1)):
+            with self.subTest(stage=stage):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+
+                def clock():
+                    if stage == "before" or stage == "after" and case.clock.call_count == 2:
+                        case.stop.set()
+                    return case.moment
+
+                def observe(key, ordinal):
+                    if stage == "observe":
+                        case.stop.set()
+                    return case.observation(ordinal)
+
+                case.clock.side_effect = clock
+                case.observe.side_effect = observe
+                self.assert_turn_refused(view.check, case.key)
+                self.assertEqual(case.clock.call_count, expected_clocks)
+                self.assertEqual(case.observe.call_count, expected_reads)
+                case.stop.clear()
+                self.assert_turn_closed(case, view)
+
+    def test_terminal_confirmation_is_exact_one_time_readback_and_clears_references(self):
+        case = self.make_turn()
+        observed_state = active_turn._ObservedState
+        view = case.open_once_under_owner_fence(case.accepted)
+        case.observe.side_effect = lambda key, ordinal: case.observation(
+            ordinal, state=observed_state.TERMINAL, terminal=case.terminal,
+        )
+        self.assertIsNone(view.confirm_terminal(replace(case.key), replace(case.terminal)))
+        self.assertEqual(case.observe.call_args.args, (case.key, 2))
+        for held in (view._accepted, view._cutoff, view._stop, view._clock, view._observe):
+            self.assertIsNone(held)
+        for private in (case.key, case.accepted, case.terminal, case.observation(1), view):
+            for value in (case.key.owner, case.key.holder, case.key.attempt, case.terminal.terminal_id,
+                          case.accepted.durable_spend_receipt, case.accepted.provider_application_sha256):
+                self.assertNotIn(value, repr(private))
+        self.assert_turn_closed(case, view)
+        with self.assertRaisesRegex(ProviderIntegrityError, "synthetic_owner_refused"):
+            case.open_once_under_owner_fence(case.accepted)
+
+    def test_live_check_refuses_terminal_or_malformed_observation(self):
+        seed = self.make_turn()
+        observed_state = active_turn._ObservedState
+        for fields in (
+            {"state": True}, {"state": observed_state.TERMINAL, "terminal": seed.terminal},
+            {"state": observed_state.TERMINAL}, {"terminal": seed.terminal},
+        ):
+            with self.subTest(fields=tuple(fields)):
+                case = self.make_turn()
+                view = case.open()
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, **fields)
+                self.assert_turn_refused(view.check, case.key)
+                self.assert_turn_closed(case, view)
+        for malformed in (None, object.__new__(active_turn._TurnObservation)):
+            case = self.make_turn()
+            case.observe.side_effect = None
+            case.observe.return_value = malformed
+            self.assert_turn_refused(case.open)
+            case.observe.assert_called_once()
+
+    def test_terminal_check_refuses_wrong_expected_or_observed_evidence(self):
+        seed = self.make_turn()
+        terminal = seed.terminal
+        observed_state = active_turn._ObservedState
+        for wrong in (None, replace(terminal, terminal_id=""), object.__new__(active_turn._Terminal)):
+            case = self.make_turn()
+            view = case.open()
+            self.assert_turn_refused(view.confirm_terminal, case.key, wrong)
+            case.observe.assert_called_once()
+            self.assert_turn_closed(case, view)
+        for fields in (
+            {"state": observed_state.ACTIVE, "terminal": terminal},
+            {"terminal": None},
+            {"terminal": replace(terminal, observation_sha256="bad")},
+            {"terminal": replace(terminal, terminal_id="wrong-terminal")},
+            {"terminal": replace(terminal, observation_sha256=seed.digest(b"alternate proof"))},
+            {"accepted": replace(seed.accepted, key=replace(seed.key, attempt="other-attempt"))},
+            {"ordinal": 1},
+        ):
+            with self.subTest(fields=tuple(fields)):
+                case = self.make_turn()
+                view = case.open()
+                details = dict(state=observed_state.TERMINAL, terminal=case.terminal)
+                details.update(fields)
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, **details)
+                self.assert_turn_refused(view.confirm_terminal, case.key, case.terminal)
+                self.assert_turn_closed(case, view)
+
+    def test_cross_thread_operations_leave_owner_view_and_ordinal_unchanged(self):
+        case = self.make_turn()
+        view = case.open()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for operation, args in (
+                (view.check, (case.key,)), (view.confirm_terminal, (case.key, case.terminal)), (view.close, ()),
+            ):
+                executor.submit(self.assert_turn_refused, operation, *args).result(timeout=5)
+        case.observe.assert_called_once_with(case.key, 1)
+        self.assertEqual(case.clock.call_count, 2)
+        self.assertIsNone(view.check(case.key))
+        self.assertEqual(case.observe.call_args.args, (case.key, 2))
+        self.assertIsNone(view.close())
+        self.assert_turn_closed(case, view)
+
+    def test_copied_thread_identity_does_not_authorize_a_different_process(self):
+        case = self.make_turn()
+        view = case.open()
+        with patch.object(active_turn, "getpid", return_value=os.getpid() + 1):
+            self.assert_turn_refused(view.check, case.key)
+            self.assert_turn_refused(view.confirm_terminal, case.key, case.terminal)
+            self.assert_turn_refused(view.close)
+        case.observe.assert_called_once_with(case.key, 1)
+        self.assertEqual(case.clock.call_count, 2)
+        self.assertIsNone(view.check(case.key))
+        self.assertEqual(case.observe.call_args.args, (case.key, 2))
+        self.assertIsNone(view.close())
+
+    def test_process_drift_inside_callbacks_refuses_before_next_read(self):
+        pid = os.getpid()
+        for stage, expected_reads in (("clock", 0), ("observe", 1)):
+            with self.subTest(stage=stage):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+                with patch.object(active_turn, "getpid", return_value=pid) as identity:
+                    def clock():
+                        if stage == "clock":
+                            identity.return_value = pid + 1
+                        return case.moment
+
+                    def observe(key, ordinal):
+                        identity.return_value = pid + 1
+                        return case.observation(ordinal)
+
+                    case.clock.side_effect = clock
+                    case.observe.side_effect = observe
+                    self.assert_turn_refused(view.check, case.key)
+                case.clock.assert_called_once()
+                self.assertEqual(case.observe.call_count, expected_reads)
+                self.assert_turn_closed(case, view)
+
+    def test_swallowed_nested_operations_poison_before_return_and_hide_context(self):
+        for stage, operation in (("before", "check"), ("observe", "confirm_terminal"),
+                                 ("observe", "close"), ("after", "close")):
+            with self.subTest(stage=stage, operation=operation):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+                args = {
+                    "check": (case.key,), "confirm_terminal": (case.key, case.terminal), "close": (),
+                }[operation]
+
+                def handle_nested_refusal():
+                    try:
+                        raise OSError("private observer path")
+                    except OSError:
+                        self.assert_turn_refused(getattr(view, operation), *args)
+
+                def clock():
+                    if stage == "before" or stage == "after" and case.clock.call_count == 2:
+                        handle_nested_refusal()
+                    return case.moment
+
+                def observe(key, ordinal):
+                    if stage == "observe":
+                        handle_nested_refusal()
+                    return case.observation(ordinal)
+
+                case.clock.side_effect = clock
+                case.observe.side_effect = observe
+                self.assert_turn_refused(view.check, case.key)
+                self.assertEqual(case.observe.call_count, int(stage != "before"))
+                self.assertEqual(case.clock.call_count, 2 if stage == "after" else 1)
+                self.assert_turn_closed(case, view)
+
+    def test_callback_failures_and_primary_interrupts_permanently_close_the_view(self):
+        for stage, error in (
+            ("observe", OSError("private observer origin")),
+            ("first clock", KeyboardInterrupt("synthetic interrupt")),
+            ("observe", SystemExit("synthetic exit")),
+            ("last clock", KeyboardInterrupt("synthetic after-read interrupt")),
+        ):
+            with self.subTest(stage=stage, error=type(error).__name__):
+                case = self.make_turn()
+                view = case.open()
+
+                def fail(*args):
+                    try:
+                        raise ValueError("private callback context")
+                    except ValueError:
+                        raise error
+
+                if stage == "observe":
+                    case.observe.side_effect = fail
+                elif stage == "first clock":
+                    case.clock.side_effect = fail
+                else:
+                    case.clock.reset_mock()
+                    case.clock.side_effect = lambda: case.moment if case.clock.call_count == 1 else fail()
+                if isinstance(error, Exception):
+                    self.assert_turn_refused(view.check, case.key)
+                else:
+                    with self.assertRaises(type(error)) as interrupted:
+                        view.check(case.key)
+                    self.assertIs(interrupted.exception, error)
+                    self.assertTrue(interrupted.exception.__suppress_context__)
+                self.assert_turn_closed(case, view)
+
+    def test_open_validation_preserves_primary_interrupt_before_any_callbacks(self):
+        case = self.make_turn()
+        primary = KeyboardInterrupt("synthetic validation interrupt")
+
+        def interrupt(_accepted):
+            try:
+                raise ValueError("private validation context")
+            except ValueError:
+                raise primary
+
+        with patch.object(active_turn, "_validate_accepted", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt) as interrupted:
+                case.open()
+        self.assertIs(interrupted.exception, primary)
+        self.assertTrue(interrupted.exception.__suppress_context__)
+        case.clock.assert_not_called()
+        case.observe.assert_not_called()
 
 
 class _OrdinarySelectionFixture:
