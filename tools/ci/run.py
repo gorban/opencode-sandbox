@@ -310,6 +310,7 @@ PYTHON_FILES = (
     'oc_claude/session_adapter.py',
     'oc_claude/text_protocol.py',
     'oc_claude/text_turn.py',
+    'oc_claude/tool_continuation.py',
     'oc_google/__init__.py',
     'oc_egress/__init__.py',
     'oc_egress/config.py',
