@@ -282,6 +282,7 @@ SHELL_FILES = (
     'tests/bridge-manager-fixture.sh',
     'tests/security.sh',
     'tests/worktrees.sh',
+    'tools/ordinary-entry/oc-sandbox',
 )
 
 PYTHON_FILES = (
@@ -371,6 +372,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_entry_client.py',
     'oc_providers/ordinary_entry_codec.py',
     'oc_providers/ordinary_entry_transport.py',
+    'oc_providers/ordinary_first_request.py',
     'oc_providers/ordinary_selected_route.py',
     'oc_providers/prepared_route.py',
     'oc_providers/registry.py',

@@ -42,6 +42,246 @@ pg_secret_functions() {
 SECRET=TOP-SECRET-HOST-DATA
 
 # ================================================================================================
+echo "protected ordinary shell entry"
+ordinary_entry="$REPO/tools/ordinary-entry/oc-sandbox"
+if [[ -f $ordinary_entry && ! -L $ordinary_entry && $(/usr/bin/stat -c %a -- "$ordinary_entry") == 755 ]] \
+        && /usr/bin/cmp -s -- "$ordinary_entry" - <<'EXPECTED_ENTRY'
+#!/usr/bin/bash -p
+set -euo pipefail
+exec -c -- /usr/libexec/oc-sandbox/ordinary-client "$@" </dev/null >/dev/null 2>&1
+EXPECTED_ENTRY
+then
+    ok "ordinary entry has the exact executable envelope"
+else
+    bad "ordinary entry has the exact executable envelope"
+fi
+
+if [[ ${OC_TEST_NO_PODMAN:-} == 1 ]]; then
+    echo "  skip  (ordinary entry namespace fixture unqualified in stub mode)"
+else
+    cat > "$T/ordinary-entry-probe.py" <<'PYCODE'
+import errno
+import json
+import os
+from pathlib import Path
+import select
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+LIBEXEC = Path("/usr/libexec")
+CLIENT = LIBEXEC / "oc-sandbox/ordinary-client"
+NAMESPACES = ("user", "mnt", "pid")
+BASH = "/usr/bin/bash"
+MOUNT = "/usr/bin/mount"
+UMOUNT = "/usr/bin/umount"
+PYTHON = "/usr/bin/python3"
+
+STUB = """#!/usr/bin/python3 -I
+import json
+import os
+from pathlib import Path
+import sys
+
+def identity(value):
+    return value.st_dev, value.st_ino
+
+assert Path("/proc/self/environ").read_bytes() == b""
+null = identity(os.stat("/dev/null"))
+assert all(identity(os.fstat(fd)) == null for fd in (0, 1, 2))
+assert os.read(0, 32) == b""
+for fd in (1, 2):
+    assert os.write(fd, b"fixture output") == len(b"fixture output")
+with Path({sentinel!r}).open("x", encoding="ascii") as receipt:
+    json.dump([os.getpid(), os.getcwd(), [os.fsencode(arg).hex() for arg in sys.argv[1:]]], receipt)
+raise SystemExit(41 if sys.argv[1:] == ["--invalid"] else 0)
+"""
+
+
+def identity(file):
+    state = file.lstat()
+    return state.st_dev, state.st_ino, state.st_mode
+
+
+def outside_view():
+    directory = identity(LIBEXEC)
+    assert stat.S_ISDIR(directory[2])
+    try:
+        client = identity(CLIENT)
+    except FileNotFoundError:
+        client = None
+    return directory, client
+
+
+def namespaces():
+    return tuple(os.readlink(f"/proc/self/ns/{name}") for name in NAMESPACES)
+
+
+def mount_rows():
+    for row in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        head, _ = row.split(b" - ", 1)
+        yield head.split()
+
+
+def require_private_mounts():
+    for row in mount_rows():
+        assert all(not field.startswith((b"shared:", b"master:", b"propagate_from:")) for field in row[6:])
+
+
+def require_readonly_view(source):
+    assert identity(source) == identity(LIBEXEC)
+    assert any(row[4] == os.fsencode(LIBEXEC) and b"ro" in row[5].split(b",") for row in mount_rows())
+    try:
+        with (LIBEXEC / "ordinary-entry-canary").open("xb"):
+            pass
+    except OSError as error:
+        assert error.errno == errno.EROFS
+    else:
+        (LIBEXEC / "ordinary-entry-canary").unlink()
+        raise AssertionError("ordinary entry fixture view is writable")
+
+
+def hostile_environment(case):
+    marker = case / "hook-ran"
+    touch = f"/usr/bin/touch -- {shlex.quote(str(marker))}"
+    hook = case / "hook"
+    hook.write_text(touch + "\n", encoding="ascii")
+    decoys = case / "decoys"
+    decoys.mkdir()
+    for name in ("oc-sandbox", "ordinary-client", "podman", "systemctl"):
+        decoy = decoys / name
+        decoy.write_text(f"#!/usr/bin/bash\n{touch}\n", encoding="ascii")
+        decoy.chmod(0o755)
+    function = "() { " + touch + "; }"
+    for command, variables in (
+        ([BASH, "-c", ":"], {"BASH_ENV": str(hook)}),
+        ([BASH, "-c", "exec"], {"BASH_FUNC_exec%%": function}),
+        ([str(decoys / "ordinary-client")], {}),
+    ):
+        subprocess.run(command, env=variables, check=True, timeout=2)
+        assert marker.is_file()
+        marker.unlink()
+    return marker, {
+        "BASH_ENV": str(hook), "ENV": str(hook), "BASH_FUNC_exec%%": function,
+        "SHELLOPTS": "xtrace:noclobber:noexec:posix", "BASHOPTS": "extdebug:expand_aliases",
+        "PS4": "$(" + touch + ") ", "POSIXLY_CORRECT": "1", "IFS": "x", "CDPATH": str(decoys),
+        "HOME": str(case / "absent-home"), "XDG_CONFIG_HOME": str(case / "absent-xdg"),
+        "PWD": str(decoys), "PATH": str(decoys),
+    }
+
+
+def close_stdio():
+    for descriptor in (0, 1, 2):
+        os.close(descriptor)
+
+
+def check_exec(case, argv, *, status, sentinel, client_present, closed=False):
+    marker, environment = hostile_environment(case)
+    cwd = case / "cwd"
+    cwd.mkdir()
+    with subprocess.Popen(
+        [str(case / "oc-sandbox"), *argv], cwd=cwd, env=environment,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        preexec_fn=close_stdio if closed else None,
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(b"fixture input", timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate(timeout=2)
+            raise
+        assert child.returncode == status and stdout == stderr == b""
+        assert not marker.exists()
+        if client_present:
+            expected = [child.pid, str(cwd), [os.fsencode(arg).hex() for arg in argv]]
+            assert json.loads(sentinel.read_bytes()) == expected
+            sentinel.unlink()
+        else:
+            assert not sentinel.exists()
+
+
+def run_inside(case, source, outside, client_present):
+    assert os.getpid() == 1
+    inside = namespaces()
+    assert all(outer != inner for outer, inner in zip(outside, inside, strict=True))
+    assert os.readlink("/proc/1/ns/pid") == inside[2]
+    assert stat.S_ISDIR(identity(LIBEXEC)[2])
+    subprocess.run([MOUNT, "--make-rprivate", "/"], check=True, timeout=2)
+    require_private_mounts()
+    subprocess.run([MOUNT, "--bind", str(source), str(LIBEXEC)], check=True, timeout=2)
+    try:
+        subprocess.run([MOUNT, "-o", "remount,bind,ro", str(LIBEXEC)], check=True, timeout=2)
+        require_readonly_view(source)
+        if client_present:
+            assert identity(CLIENT) == identity(source / CLIENT.relative_to(LIBEXEC))
+            cases = (
+                ([], 0, False), (["--no-mini"], 0, False),
+                (["--mini"], 0, True), (["--provider", "claude/work"], 0, False),
+                (["-c", "-a", "--", "", "*", "two words", "x\ny"], 0, False),
+                (["--invalid"], 41, False),
+            )
+        else:
+            assert not os.path.lexists(CLIENT)
+            cases = (([], 127, False),)
+        for index, (argv, status, closed) in enumerate(cases):
+            run = case / f"call-{index}"
+            run.mkdir()
+            shutil.copy2(case / "oc-sandbox", run / "oc-sandbox")
+            # Each namespace exposes exactly one fixed client. Its baked sentinel is consumed between cases.
+            check_exec(run, argv, status=status, sentinel=case / "client-receipt",
+                       client_present=client_present, closed=closed)
+    finally:
+        subprocess.run([UMOUNT, str(LIBEXEC)], check=True, timeout=2)
+
+
+def run_case(scratch, entry, *, client_present):
+    case = scratch / ("present" if client_present else "absent")
+    case.mkdir()
+    source = case / "libexec"
+    source.mkdir()
+    shutil.copy2(entry, case / "oc-sandbox")
+    if client_present:
+        client = source / CLIENT.relative_to(LIBEXEC)
+        client.parent.mkdir()
+        client.write_text(STUB.format(sentinel=str(case / "client-receipt")), encoding="ascii")
+        client.chmod(0o755)
+    pinned_view = outside_view()
+    owner = subprocess.Popen([
+        "/usr/bin/unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork",
+        "--kill-child=SIGKILL", "--mount-proc", PYTHON, "-I", __file__,
+        str(case), str(source), str(int(client_present)), *namespaces(),
+    ], env={"PATH": "/usr/bin:/bin"})
+    try:
+        with os.fdopen(os.pidfd_open(owner.pid), "rb") as handle:
+            exit_poll = select.poll()
+            exit_poll.register(handle, select.POLLIN)
+            status = owner.wait(timeout=20)
+            ((descriptor, flags),) = exit_poll.poll(0)
+            assert descriptor == handle.fileno() and flags in (select.POLLIN, select.POLLIN | select.POLLHUP)
+        assert status == 0
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=3)
+        assert outside_view() == pinned_view
+
+
+if len(sys.argv) == 3:
+    scratch = Path(sys.argv[1]) / "ordinary-entry"
+    scratch.mkdir()
+    entry = Path(sys.argv[2])
+    run_case(scratch, entry, client_present=True)
+    run_case(scratch, entry, client_present=False)
+else:
+    run_inside(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4:], sys.argv[3] == "1")
+PYCODE
+    check "ordinary entry isolates native exec, argv, stdio and refusal" \
+        /usr/bin/python3 -I "$T/ordinary-entry-probe.py" "$T" "$ordinary_entry"
+fi
+
+# ================================================================================================
 echo "host Python invocation (source audit)"
 # The launcher inherits the caller's directory and PATH, and an agent can influence both. Every host
 # Python call must name the system interpreter by absolute path and pass isolated mode where it is

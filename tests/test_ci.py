@@ -2031,6 +2031,7 @@ class QualityTests(unittest.TestCase):
         shell_files = (
             'oc-sandbox', 'tests/host-tools-mise.sh', 'tests/parallel.sh', 'tests/postgres-host.sh',
             'tests/bridge-manager-fixture.sh', 'tests/security.sh', 'tests/worktrees.sh',
+            'tools/ordinary-entry/oc-sandbox',
         )
         with patch.dict(os.environ, {'BASH_ENV': '/host/bashenv', 'SHELLCHECK_OPTS': '-x'}), \
                 patch.object(ci, 'tool_required', side_effect=lambda name, path: f'/binary/{name}'), \

@@ -6,6 +6,7 @@ from dataclasses import replace
 import ctypes
 import errno
 from hashlib import sha256
+import json
 import os
 import socket
 from threading import Event, Lock
@@ -14,6 +15,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from oc_claude.text_protocol import _WIRE_BYTES
+from oc_google.text_protocol import MAX_HTTP_BODY
+from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
 from oc_providers.catalog import (
@@ -36,11 +40,20 @@ from oc_providers.contracts import (
     InstancePreflight,
     ProviderInstanceSpec,
     ProviderIntegrityError,
+    RELAY_PORT_MAX,
+    RELAY_PORT_MIN,
     ReadinessState,
     scoped_provider_id,
 )
 from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _MAX_BYTES, _encode_config
 from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
+from oc_providers.ordinary_first_request import (
+    ApprovedFirstWorkerTurn,
+    FirstWorkerTextTarget,
+    ObservedFirstWorkerRequest,
+    VerifiedFirstWorkerRequest,
+    verify_ordinary_first_request,
+)
 from oc_providers.ordinary_selected_route import (
     HeldOrdinaryDiscovery,
     OrdinarySelection,
@@ -345,6 +358,211 @@ class _ComposerCase:
 
     def enter_event(self):
         return composer._Enter(self.observe(), self.generation, self.draft.revision, self.draft.digest)
+
+
+class OrdinaryFirstWorkerRequestTests(_OrdinarySelectionFixture, unittest.TestCase):
+    prompt = "  café sandbox  "
+    instructions = "Synthetic stock instruction"
+
+    def make_turn(self, kind="google", mode=DiscoveryUiMode.FULL):
+        collected, held, selection, approval = self.make_case(kind, mode)
+        case = _ComposerCase(collected, held, selection)
+        case.arm()
+        case.replace_prompt(self.prompt.encode())
+        case.session.enter(case.owner, case.enter_event())
+        submission = case.session.take_submission(case.owner)
+        target = FirstWorkerTextTarget(RELAY_PORT_MIN, "synthetic-bearer", sha256(self.instructions.encode()).hexdigest(), 512)
+        approved = ApprovedFirstWorkerTurn(approval, selection, submission.row, submission.draft.digest, "transfer-a", target)
+        raw = self.wire(self.request_body())
+        observed = ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, approval.binding, approved.transfer_id, sha256(raw).hexdigest(),
+        )
+        return raw, submission, approved, observed
+
+    def request_body(self, text=None):
+        return {
+            "model": "shared", "input": [{
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": self.prompt if text is None else text}],
+            }],
+            "instructions": self.instructions, "max_output_tokens": 512,
+            "include": ["reasoning.encrypted_content"], "prompt_cache_key": "ses_synthetic",
+            "store": False, "stream": True,
+        }
+
+    @staticmethod
+    def wire(body, *, route=b"POST /v1/responses", token=b"synthetic-bearer", port=RELAY_PORT_MIN, header=b""):
+        payload = body if type(body) is bytes else json.dumps(body, ensure_ascii=False).encode()
+        return b"\r\n".join((
+            route + b" HTTP/1.1",
+            f"Host: 127.0.0.1:{port}".encode(),
+            b"Authorization: Bearer " + token,
+            b"Content-Type: application/json",
+            f"Content-Length: {len(payload)}".encode() + header,
+            b"", payload,
+        ))
+
+    def assert_refused(self, raw, submission, approved, observed):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_request_refused$") as caught:
+            verify_ordinary_first_request(raw, submission=submission, approved=approved, observed=observed)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def assert_refused_wire(self, raw, submission, approved, observed):
+        self.assert_refused(raw, submission, approved, replace(observed, request_sha256=sha256(raw).hexdigest()))
+
+    def test_projects_exact_first_text_evidence_without_consuming_or_dispatching(self):
+        for kind, mode in (("google", DiscoveryUiMode.FULL), ("claude", DiscoveryUiMode.MINI)):
+            with self.subTest(kind=kind):
+                raw, submission, approved, observed = self.make_turn(kind, mode)
+                with patch.object(PreparedRouteGrant, "project_launch") as grant, \
+                        patch.object(composer._Composer, "take_submission") as take:
+                    def verify():
+                        return verify_ordinary_first_request(
+                            raw, submission=submission, approved=approved, observed=observed,
+                        )
+
+                    result = verify()
+                    self.assertEqual(result, verify())
+                grant.assert_not_called()
+                take.assert_not_called()
+                self.assertEqual(result, VerifiedFirstWorkerRequest(
+                    observed.request_id, observed.event_id, observed.binding, observed.transfer_id,
+                    observed.request_sha256, approved.prompt_sha256,
+                ))
+                for evidence in (approved, approved.target, observed, result):
+                    self.assertEqual(repr(evidence), f"{type(evidence).__name__}(<redacted>)")
+
+    def test_requires_exact_owner_types_and_submission_chronology(self):
+        raw, submission, approved, observed = self.make_turn()
+        self.assert_refused(raw, None, approved, observed)
+        self.assert_refused(raw, submission, None, observed)
+        self.assert_refused(raw, submission, approved, None)
+        changes = {
+            "selection": None,
+            "pins": replace(submission.pins, seat="bad pin"),
+            "draft": replace(submission.draft, revision=True),
+            "render_generation": submission.pins.initial_render_generation,
+            "displayed_at": submission.draft_displayed_at,
+            "draft_displayed_at": submission.submitted_at,
+            "submitted_at": submission.pins.cutoff,
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                self.assert_refused(raw, replace(submission, **{field: value}), approved, observed)
+        for moment in (replace(submission.submitted_at, resume_epoch="later"),
+                       replace(submission.submitted_at, domain="CLOCK_MONOTONIC")):
+            self.assert_refused(raw, replace(submission, submitted_at=moment), approved, observed)
+
+    def test_missing_fields_on_exact_slotted_evidence_have_a_redacted_refusal(self):
+        raw, submission, approved, observed = self.make_turn()
+        for incomplete in (
+            (object.__new__(composer._Submission), approved, observed),
+            (submission, object.__new__(ApprovedFirstWorkerTurn), observed),
+            (submission, approved, object.__new__(ObservedFirstWorkerRequest)),
+            (submission, replace(approved, target=object.__new__(FirstWorkerTextTarget)), observed),
+        ):
+            with self.subTest(evidence=tuple(type(value).__name__ for value in incomplete)):
+                self.assert_refused(raw, *incomplete)
+
+    def test_refuses_changed_prompt_even_with_consistent_wire_receipts(self):
+        for kind in ("google", "claude"):
+            _, submission, approved, observed = self.make_turn(kind)
+            for text in ("", " ", "x\t", "x\u202e"):
+                with self.subTest(kind=kind, forged_text=text):
+                    raw = self.wire(self.request_body(text))
+                    digest = sha256(text.encode()).hexdigest()
+                    draft = replace(submission.draft, prompt=text.encode(), digest=digest)
+                    self.assert_refused_wire(
+                        raw, replace(submission, draft=draft), replace(approved, prompt_sha256=digest), observed,
+                    )
+            for text in (self.prompt.replace("é", "e\u0301"), self.prompt.strip()):
+                with self.subTest(kind=kind, changed_wire=text):
+                    self.assert_refused_wire(self.wire(self.request_body(text)), submission, approved, observed)
+
+    def test_refuses_stale_or_crossed_owner_evidence_even_over_same_bytes(self):
+        raw, submission, approved, observed = self.make_turn()
+        for field, value in (
+            ("request_id", "older-request"), ("event_id", "stale-event"), ("transfer_id", "crossed-transfer"),
+            ("binding", None), ("request_sha256", "x" * 64),
+        ):
+            with self.subTest(field=field):
+                self.assert_refused(raw, submission, approved, replace(observed, **{field: value}))
+        for field, value in (
+            ("worker_incarnation", "new-worker"), ("turn", "old-turn"), ("config_digest", "c" * 64),
+            ("placement_digest", "c" * 64), ("exposure_digest", "c" * 64),
+            ("registration", replace(observed.binding.registration, generation="new-generation")),
+        ):
+            with self.subTest(binding=field):
+                self.assert_refused(raw, submission, approved, replace(observed, binding=replace(observed.binding, **{field: value})))
+        stale = replace(approved.selection, context=replace(approved.selection.context, request_id="another-request"))
+        self.assert_refused(raw, submission, replace(approved, selection=stale), observed)
+        self.assert_refused(raw, submission, replace(approved, row=replace(approved.row, credit=DiscoveryBilling.KNOWN_CHARGE)), observed)
+        self.assert_refused(raw, submission, replace(approved, prompt_sha256="c" * 64), observed)
+        equivalent = self.wire(json.dumps(self.request_body(), ensure_ascii=True).encode())
+        self.assert_refused(equivalent, submission, approved, observed)
+        result = verify_ordinary_first_request(
+            equivalent, submission=submission, approved=approved,
+            observed=replace(observed, request_sha256=sha256(equivalent).hexdigest()),
+        )
+        self.assertEqual(result.request_sha256, sha256(equivalent).hexdigest())
+
+    def test_refuses_unavailable_wrong_mode_and_unapproved_bindings(self):
+        raw, submission, approved, observed = self.make_turn()
+        approval = approved.approval
+        for plan in (replace(approval.plan, admitted=()), replace(approval.plan, ui_mode="mini")):
+            self.assert_refused(raw, submission, replace(approved, approval=replace(approval, plan=plan)), observed)
+        for binding in (replace(approval.binding, exposure_digest="c" * 64),
+                        replace(approval.binding, auth_mode="api_key"),
+                        replace(approval.binding, placement_digest=approved.selection.context.placement_digest)):
+            with self.subTest(binding=binding):
+                replacement = replace(approval, binding=binding, prepared_placement_digest=binding.placement_digest)
+                self.assert_refused(raw, submission, replace(approved, approval=replacement), replace(observed, binding=binding))
+        openai = DiscoveryTarget("openai", "personal", "shared")
+        row = DiscoveryRow(openai, scoped_provider_id(openai.kind, openai.label), "shared - personal",
+                           DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE)
+        self.assert_refused(raw, replace(submission, row=row), replace(approved, row=row), observed)
+        selection = replace(approved.selection, target=openai)
+        binding = replace(approval.binding, registration=replace(approval.binding.registration, provider="openai", label="personal"))
+        replacement = replace(approval, target=openai, binding=binding)
+        self.assert_refused(
+            raw, replace(submission, row=row, selection=selection),
+            replace(approved, row=row, selection=selection, approval=replacement), replace(observed, binding=binding),
+        )
+
+    def test_refuses_non_text_payloads_on_both_providers(self):
+        extra_fields = (
+            {"tools": []},
+            {"tools": [{"type": "function", "name": "synthetic", "parameters": {"type": "object"}}]},
+            {"tool_choice": "none"}, {"previous_response_id": "response_1"},
+            {"continuation": "second"}, {"reasoning": {"effort": "medium"}}, {"model": "other"},
+            {"instructions": "changed"}, {"max_output_tokens": 511},
+        )
+        for kind in ("google", "claude"):
+            _, submission, approved, observed = self.make_turn(kind)
+            for extra in extra_fields:
+                with self.subTest(kind=kind, extra=extra):
+                    self.assert_refused_wire(self.wire(self.request_body() | extra), submission, approved, observed)
+            body = self.request_body()
+            body["input"].append({"type": "message", "role": "user", "content": []})
+            self.assert_refused_wire(self.wire(body), submission, approved, observed)
+
+    def test_refuses_bad_framing_and_unpinned_target(self):
+        body = self.request_body()
+        raw, submission, approved, observed = self.make_turn()
+        for port in (RELAY_PORT_MIN - 1, RELAY_PORT_MAX + 1, True):
+            target = replace(approved.target, port=port)
+            self.assert_refused(raw, submission, replace(approved, target=target), observed)
+        for wire in (
+            b"missing separator", self.wire(b"\xff"), self.wire(body, token=b"wrong"),
+            self.wire(body, port=RELAY_PORT_MIN + 1), self.wire(body, route=b"POST /v1/other"),
+            self.wire(b"", route=b"GET /v1/models"), raw + b"\r\nextra",
+            self.wire(body, header=b"\r\nUser-Agent: " + b"x" * MAX_INTERACTIVE_HEADER),
+            self.wire(b" " * (MAX_HTTP_BODY + 1)),
+            b" " * (MAX_INTERACTIVE_HEADER + MAX_HTTP_BODY + 5),
+        ):
+            self.assert_refused_wire(wire, submission, approved, observed)
+        _, submission, approved, observed = self.make_turn("claude")
+        self.assert_refused_wire(b" " * (_WIRE_BYTES + 1), submission, approved, observed)
 
 
 class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
