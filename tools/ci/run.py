@@ -484,6 +484,7 @@ PYTHON_FILES = (
     'tests/fixtures/claude_native_fixture.py',
     'tests/go-tls-coverage/prove.py',
     'tests/host_state_leaves.py',
+    'tests/js-generator-coverage/prove.py',
     'tests/orchestrator-owner-loss.py',
     'tests/parallel-isolated-test.py',
     'tests/parallel-isolated.py',
