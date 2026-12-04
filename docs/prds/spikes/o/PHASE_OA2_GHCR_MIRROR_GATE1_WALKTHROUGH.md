@@ -21,7 +21,7 @@ Mirror the exact upstream digest-pinned OCI images from Docker Hub into **one pu
 
 Why one single public GHCR package (`ghcr.io/gorban/opencode-sandbox/ci-mirror`):
 - **Free unlimited OSS bandwidth and storage** on public GHCR packages (zero `10 GB` GitHub Actions cache quota pressure and zero 7-day idle eviction).
-- **One-time owner visibility flip:** Newly created GHCR packages default to Private even on public repositories. Storing all mirrored CI images under distinct descriptive tags inside one package (`ci-mirror`) means the owner clicks **Change visibility -> Public** **once ever**; any future mirrored images (e.g., `golang` and `node` from open PR `#334`) land in the already-public package automatically with zero further manual steps.
+- **One-time owner visibility flip:** Newly created GHCR packages default to Private even on public repositories. Storing all mirrored CI images under unique digest-bound tags inside one package (`ci-mirror`) means the owner clicks **Change visibility -> Public** **once ever**; any future mirrored images (e.g., `golang` and `node` from open PR `#334`) land in the already-public package automatically with zero further manual steps.
 - **Bit-for-bit upstream cryptographic equivalence:** `skopeo copy --all --preserve-digests` refuses to push if the manifest/index digest changes by even 1 bit, so consumers verify the exact same upstream `@sha256:` digest on every pull.
 - **Zero PR write surface & zero auth on pulls:** Only `main` holds `packages: write`; PRs (including forks) pull anonymously from public `ghcr.io` by immutable `@sha256:` digest with no token and zero cache-poisoning surface.
 
@@ -29,7 +29,7 @@ Why one single public GHCR package (`ghcr.io/gorban/opencode-sandbox/ci-mirror`)
 - Does **not** remove any test suite or weaken any coverage or SonarCloud gate.
 - Does **not** alter `tools/ci/sonar_ci.py`, `tools/ci/sonar_cloud.py`, `.github/workflows/sonar-coverage.yml`, or `.github/workflows/sonar-analysis.yml` trust boundaries.
 - Does **not** modify `tools/ci/sonar_sandbox.py` until **after** open PR `#334` merges and `ghcr.io/gorban/opencode-sandbox/ci-mirror` is verified publicly pullable without authentication.
-- Does **not** add `actions/cache` OCI tarballs (Option 2B/2C deferred) or build custom container images from scratch.
+- Does **not** add `actions/cache` OCI tarballs (Option 2B/2C deferred), custom container builds, or silent runtime fallback to Docker Hub.
 
 ---
 
@@ -37,20 +37,21 @@ Why one single public GHCR package (`ghcr.io/gorban/opencode-sandbox/ci-mirror`)
 
 Verified empirically on 2026-12-04:
 
-1. **Preinstalled `ubuntu-24.04` GitHub Actions runner tools:** Both `/usr/bin/skopeo` (`1.13.3`) and `/usr/bin/podman` (`4.9.3`) are preinstalled on `ubuntu-24.04` runners (`actions/runner-images` `Ubuntu2404-Readme.md`), requiring zero third-party tool installation or GitHub Action marketplace downloads in the mirror workflow.
+1. **Preinstalled `ubuntu-24.04` GitHub Actions runner tools:** Both `/usr/bin/skopeo` (`1.13.3`) and `/usr/bin/podman` (`4.9.3`) are preinstalled on `ubuntu-24.04` runners (`actions/runner-images` `Ubuntu2404-Readme.md`), requiring zero third-party tool installation or GitHub Action marketplace downloads in the mirror workflow. The mirror workflow also logs `/usr/bin/skopeo --version` explicitly so any future runner-image removal fails immediately with a clear diagnostic.
 2. **Upstream manifest formats & exact `sha256:` verification (`skopeo inspect --raw`):**
    - `PYTHON`: `docker.io/library/python@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6` (`3.12-bookworm`) -> `application/vnd.oci.image.index.v1+json` (10 manifests), `sha256(raw) == 5f0cc9bc...`.
    - `PYTHON_OWN`: `docker.io/library/python@sha256:7742c7daca5b166a5a81795531dee9701c032bc0ea00027740e5e9eabfed17c6` (`3.14.9-bookworm`) -> `application/vnd.oci.image.index.v1+json` (10 manifests), `sha256(raw) == 7742c7da...`.
    - `SCANNER`: `docker.io/sonarsource/sonar-scanner-cli@sha256:6e6eca4d552695a98fb7dab84f0c1bd0885ebbfe272654d1552e24bd7f452d51` -> `application/vnd.docker.distribution.manifest.v2+json` (single-arch), `sha256(raw) == 6e6eca4d...`.
    - **Verified `skopeo` parsing rule:** `skopeo` rejects Docker references combining both `:tag` and `@sha256:...` (`Docker references with both a tag and digest are currently not supported`), and accepts `--` before positional refs (`skopeo inspect --raw --tls-verify=true --retry-times=1 -- docker://<repo>@sha256:<hex>`). Therefore the mirror manifest stores tagless `upstream_repo` separately from informational `upstream_tag` and passes strictly `docker://<upstream_repo>@sha256:<hex>` to `skopeo`.
 3. **Future images in open PR `#334`:** PR `#334` adds `docker.io/library/golang:1.27.4@sha256:e65b9442d27a8cbb2fde9128832d75154664528d8ab6b5b6e951800d613cc12a` and `docker.io/library/node:24.22.3-alpine@sha256:d8d97e479cdc64f052f81f129362168717c59783ade8dcc1abd22e1cca8dbd7c` in `tests/go-tls-coverage/prove.py` and `tests/js-generator-coverage/prove.py` (no new images in `sonar_sandbox.py`). Those can be added to `tools/ci_images.json` in a follow-up entry once PR `#334` lands.
-4. **Live `tools/dashboard/gate.py` invariants (`cd97d7d3`):**
+4. **Live `tools/dashboard/gate.py` & `tools/dashboard/tests/` invariants (`cd97d7d3`):**
    - `oc-sandbox dashboard-trusted / required` (`pull_request_target`) evaluates every PR against **`main`'s `tools/dashboard/gate.py`**:
-     - `WORKFLOWS_ALLOWED` (`gate.py:169`) is a closed tuple of allowed `.github/workflows/*.yml` filenames (`docs/prds/prd_k1.md` is asserted to list them in order by `tools/dashboard/tests/test_workflows.py:1857`).
-     - `JOB_WRITE_ALLOWED` (`gate.py:5193`) is a closed tuple of `(workflow_path, job_id, permission)` triples permitted to hold `write` (`tools/dashboard/tests/test_gate_round25.py:366-377`).
-     - `PINNED_WORKFLOWS` (`gate.py:5245`) holds byte-pinned workflows (currently `sonar-analysis.yml`) to committed templates under `tools/dashboard/`, evaluated via per-workflow shape checks.
-     - `SONAR_CODE_PINS` (`gate.py:5446`) pins exact SHA-256 hashes of `tools/ci/core_coverage.py` and `tools/ci/sonar_sandbox.py` (requiring a two-PR `(current, next)` transition).
-     - `SONAR_CI_LISTING` (`gate.py:5476`) is a closed listing of every file under `tools/ci/`. Placing the mirror helper and manifest at `tools/ci_image_mirror.py` and `tools/ci_images.json` (outside `tools/ci/`) keeps `SONAR_CI_LISTING` completely untouched while still keeping `tools/ci_image_mirror.py` under `PACKAGES['tools']` 100.0% statement and branch coverage.
+     - `WORKFLOWS_ALLOWED` (`gate.py:169`) is a closed tuple of allowed `.github/workflows/*.yml` filenames. `tools/dashboard/tests/test_workflows.py:1857-1865` asserts `docs/prds/prd_k1.md` lists all entries of `WORKFLOWS_ALLOWED` in exact order, and `test_workflows.py:1850` asserts the `tools/dashboard/README.md` table entry for pinned workflow templates.
+     - `JOB_WRITE_ALLOWED` (`gate.py:5193`) is a closed tuple of `(workflow_path, job_id, permission)` triples permitted to hold `write`. `tools/dashboard/tests/test_gate_round25.py:366-377` asserts exact equality against `.github/workflows/*.yml` on disk, and `tools/dashboard/tests/test_gate_round28.py:55` asserts `gate.JOB_WRITE_ALLOWED[-1] == (ANALYSIS_PATH, 'retry', 'actions')`.
+     - `PINNED_WORKFLOWS` (`gate.py:5245`) is a tuple of `(workflow_path, template_path)` 2-tuples unpacked at `gate.py:5252, 5328, 5428` and asserted by `tools/dashboard/tests/test_gate_round17.py:62, 126`, with `_check_pinned_copy` (`gate.py:5297`) currently hardcoding `sonar_analysis_problems(doc)`.
+     - `SONAR_CODE_PINS` (`gate.py:5446`) pins exact `(sha256, mode)` pairs of `tools/ci/core_coverage.py` and `tools/ci/sonar_sandbox.py` (requiring a two-PR `(current, next)` transition).
+     - **Privileged mirror code/manifest pinning (`MIRROR_CODE_PINS`):** Because `.github/workflows/ci-images-mirror.yml` executes `tools/ci_image_mirror.py` and reads `tools/ci_images.json` under `packages: write`, leaving either file unpinned would create a single-PR bypass of the workflow byte-pin. Therefore `tools/dashboard/gate.py` pins **both** `tools/ci_image_mirror.py` and `tools/ci_images.json` in a new `MIRROR_CODE_PINS` table using the exact same two-PR `(current, next)` `(sha256, mode)` mechanism and `SA-CHANGED` advisory reporting as `SONAR_CODE_PINS`, while requiring `tools/ci_image_mirror.py` to import stdlib modules only (zero local repo imports, enforced by dashboard tests).
+     - `SONAR_CI_LISTING` (`gate.py:5476`) stays untouched because `tools/ci_image_mirror.py` and `tools/ci_images.json` live under `tools/` (outside `tools/ci/`), while `tools/ci/run.py:validate_scope()` (`L1044`) scans `tools/*.py` and `tools/ci/core_coverage.py:PACKAGES['tools']` measures `tools/ci_image_mirror.py` to 100.0% statement and branch coverage.
      - `_other_chars_refused` (`gate.py:5825`) requires every `.github/` file to be printable ASCII + LF (`WF-OTHER-CHARS`).
 
 ---
@@ -61,17 +62,19 @@ Because `dashboard-trusted` judges PRs using **`main`'s** `gate.py`, introducing
 
 | Stage | Scope | Files Changed | Gate Invariants Preserved |
 |---|---|---|---|
-| **Stage 2A-0 (this PR)** | Record Option 2A decision + Gate 1 walkthrough | `docs/prds/prd_o.md`, `docs/prds/prd_o3.md`, `docs/prds/spikes/o/PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md` | Docs-only; zero code or workflow edits |
-| **Stage 2A-1a (Gate admission & pin staging)** | Admit `ci-images-mirror.yml` in `gate.py` (closed list, single `packages: write` job, byte-pinned template `tools/dashboard/ci-images-mirror.yml.template` with shape validator `ci_images_mirror_problems(doc)`), stage `next` SHA-256 of `tools/ci/core_coverage.py` in `SONAR_CODE_PINS`, update `docs/prds/prd_k1.md` and `tools/dashboard/tests/` | `tools/dashboard/gate.py`, `tools/dashboard/ci-images-mirror.yml.template`, `tools/dashboard/README.md`, `tools/dashboard/tests/*`, `docs/prds/prd_k1.md` | `main`'s `gate.py` admits the new workflow and `core_coverage.py` hash before either lands; `test_gate_round25.py` handles the staged template cleanly until Stage 2A-1b adds the workflow |
-| **Stage 2A-1b (Mirror tool, manifest, tests & workflow)** | Add `tools/ci_images.json`, `tools/ci_image_mirror.py`, `tests/test_ci_image_mirror.py`, `.github/workflows/ci-images-mirror.yml` (byte-identical to pinned template), register suite in `tools/ci/run.py` + `tools/ci/core_coverage.py` (matching staged `next` pin), promote `core_coverage.py` pin in `gate.py` | `tools/ci_images.json`, `tools/ci_image_mirror.py`, `tests/test_ci_image_mirror.py`, `.github/workflows/ci-images-mirror.yml`, `tools/ci/run.py`, `tools/ci/core_coverage.py`, `tools/dashboard/gate.py`, `tools/dashboard/tests/*` | 100.0% statement & branch coverage on `tools/ci_image_mirror.py`; zero edits to `tools/ci/sonar_sandbox.py` (zero conflict with PR `#334`) |
-| **One-time Owner Action** | After Stage 2A-1b merges to `main`, `ci-images-mirror.yml` runs on `main` and publishes all 3 images to `ghcr.io/gorban/opencode-sandbox/ci-mirror`. Owner flips `ci-mirror` visibility to **Public** once in GitHub Packages UI and links it to `gorban/opencode-sandbox`. Verify unauthenticated `skopeo inspect --raw` on all 3 digests matches upstream SHA-256 bit-for-bit | GitHub Packages UI (one-time) | Unauthenticated pull verified before any consumer switches away from Docker Hub |
-| **Stage 2A-2a & 2A-2b (Consumer cutover — strictly after PR `#334` merges & `ci-mirror` verified public)** | **2A-2a:** Stage `next` SHA-256 of `tools/ci/sonar_sandbox.py` in `gate.py:SONAR_CODE_PINS`. **2A-2b:** Switch `PYTHON`, `PYTHON_OWN`, `SCANNER` in `tools/ci/sonar_sandbox.py` to `ghcr.io/gorban/opencode-sandbox/ci-mirror@sha256:<exact-upstream-digest>`, update `tests/test_sonar_publisher.py`, promote `SONAR_CODE_PINS` | `tools/dashboard/gate.py`, `tools/ci/sonar_sandbox.py`, `tests/test_sonar_publisher.py` | Preserves exact upstream digests, private VFS Podman store, and zero-auth PR pulls; Sonar `main` baseline updates cleanly on merge |
+| **Stage 2A-0 (this branch)** | Record Option 2A decision + Gate 1 walkthrough | `docs/prds/prd_o.md`, `docs/prds/prd_o3.md`, `docs/prds/spikes/o/PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md` | Docs-only; zero code or workflow edits |
+| **Stage 2A-1a (Gate admission & pin staging)** | 1. Add `'ci-images-mirror.yml'` to `gate.py:WORKFLOWS_ALLOWED` and `('.github/workflows/ci-images-mirror.yml', 'mirror', 'packages')` to `JOB_WRITE_ALLOWED` (placed before `(SONAR_ANALYSIS_PATH, SONAR_RETRY_JOB, 'actions')` or updating `test_gate_round28.py:55` to membership check).<br>2. Keep `PINNED_WORKFLOWS` as 2-tuples (preserving `gate.py:5252,5328,5428`) and add `PINNED_WORKFLOW_VALIDATORS` mapping each pinned path to its shape judge (`sonar_analysis_problems` / `ci_images_mirror_problems`) used in `_check_pinned_copy` (`L5297`) and `_spoof_workflow` (`L5851`); commit `tools/dashboard/ci-images-mirror.yml.template.next` (or `.template` ready for Stage 2A-1b).<br>3. Add `MIRROR_CODE_PINS` in `gate.py` staging `next` `(sha256, '100644')` pins for `tools/ci_image_mirror.py` and `tools/ci_images.json` (plus `SA-CHANGED` reporting and stdlib-only import closure test).<br>4. Stage `next` SHA-256 of `tools/ci/core_coverage.py` in `SONAR_CODE_PINS` (for adding `'test_ci_image_mirror.py'` to `PACKAGES['tools']`).<br>5. Update `tools/dashboard/README.md`, `docs/prds/prd_k1.md`, `tools/dashboard/tests/test_gate_round17.py:62,126`, `test_gate_round25.py:366-377` (recognizing staged template writes cleanly during 2A-1a until 2A-1b adds the live workflow), `test_gate_round28.py:55`, and `test_workflows.py:1850-1872`. | `tools/dashboard/gate.py`, `tools/dashboard/ci-images-mirror.yml.template`, `tools/dashboard/README.md`, `tools/dashboard/tests/*`, `docs/prds/prd_k1.md` | `main`'s `gate.py` admits the new workflow, its `packages: write` job, its pinned template, `MIRROR_CODE_PINS`, and `core_coverage.py`'s `next` hash before any of them land; all dashboard tests stay green |
+| **Stage 2A-1b (Mirror tool, manifest, tests & workflow)** | Add `tools/ci_images.json`, `tools/ci_image_mirror.py`, `tests/test_ci_image_mirror.py`, and `.github/workflows/ci-images-mirror.yml` (byte-identical to `tools/dashboard/ci-images-mirror.yml.template`); register `tools/ci_image_mirror.py` and `tests/test_ci_image_mirror.py` in `tools/ci/run.py:PYTHON_FILES` + `SUITES`, and `'test_ci_image_mirror.py'` in `tools/ci/core_coverage.py:PACKAGES['tools']`; promote `core_coverage.py` in `SONAR_CODE_PINS` and `ci_image_mirror.py`/`ci_images.json` in `MIRROR_CODE_PINS`, and tighten `test_gate_round25.py:377` back to exact live-workflow equality. | `tools/ci_images.json`, `tools/ci_image_mirror.py`, `tests/test_ci_image_mirror.py`, `.github/workflows/ci-images-mirror.yml`, `tools/ci/run.py`, `tools/ci/core_coverage.py`, `tools/dashboard/gate.py`, `tools/dashboard/tests/test_gate_round25.py` | 100.0% statement & branch coverage on `tools/ci_image_mirror.py`; zero edits to `tools/ci/sonar_sandbox.py` (zero conflict with PR `#334`) |
+| **One-time Owner Action** | After Stage 2A-1b merges to `main`, `ci-images-mirror.yml` runs on `main` and publishes all 3 images to `ghcr.io/gorban/opencode-sandbox/ci-mirror`. Owner flips `ci-mirror` visibility to **Public** once in GitHub Packages UI and links it to `gorban/opencode-sandbox`. Verify unauthenticated `python3 -IB tools/ci_image_mirror.py verify --public` succeeds for all 3 digests. | GitHub Packages UI (one-time) | Unauthenticated pull (`--no-creds`) verified before any consumer switches away from Docker Hub |
+| **Stage 2A-2a & 2A-2b (Consumer cutover — strictly after PR `#334` merges & `ci-mirror` verified public)** | **2A-2a:** Stage `next` SHA-256 of `tools/ci/sonar_sandbox.py` in `gate.py:SONAR_CODE_PINS`. **2A-2b:** Switch `PYTHON`, `PYTHON_OWN`, `SCANNER` in `tools/ci/sonar_sandbox.py` to `ghcr.io/gorban/opencode-sandbox/ci-mirror@sha256:<exact-upstream-digest>`, update `tests/test_sonar_publisher.py:826,828,900-902` (plus explicit `SCANNER` pin-format assertion), and promote `SONAR_CODE_PINS`. | `tools/dashboard/gate.py`, `tools/ci/sonar_sandbox.py`, `tests/test_sonar_publisher.py` | Preserves exact upstream digests, private VFS Podman store, and zero-auth PR pulls; Sonar `main` baseline updates cleanly on merge |
 
 ---
 
 ## 4. Exact Design & Pseudocode
 
 ### 4.1 Canonical Mirror Manifest: `tools/ci_images.json`
+
+Every `mirror_tag` is **digest-bound** (suffix `'-' + digest_hex[:12]`) so future upstream digest rotations create a new immutable tag instead of overwriting an existing tag and leaving prior digests untagged:
 
 ```json
 {
@@ -82,21 +85,21 @@ Because `dashboard-trusted` judges PRs using **`main`'s** `gate.py`, introducing
       "name": "python",
       "upstream_repo": "docker.io/library/python",
       "upstream_tag": "3.12-bookworm",
-      "mirror_tag": "python-3.12-bookworm",
+      "mirror_tag": "python-3.12-bookworm-5f0cc9bc924d",
       "digest": "sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6"
     },
     {
       "name": "python_own",
       "upstream_repo": "docker.io/library/python",
       "upstream_tag": "3.14.9-bookworm",
-      "mirror_tag": "python-3.14.9-bookworm",
+      "mirror_tag": "python-3.14.9-bookworm-7742c7daca5b",
       "digest": "sha256:7742c7daca5b166a5a81795531dee9701c032bc0ea00027740e5e9eabfed17c6"
     },
     {
       "name": "scanner",
       "upstream_repo": "docker.io/sonarsource/sonar-scanner-cli",
       "upstream_tag": "latest",
-      "mirror_tag": "sonar-scanner-cli",
+      "mirror_tag": "sonar-scanner-cli-6e6eca4d5526",
       "digest": "sha256:6e6eca4d552695a98fb7dab84f0c1bd0885ebbfe272654d1552e24bd7f452d51"
     }
   ]
@@ -104,22 +107,31 @@ Because `dashboard-trusted` judges PRs using **`main`'s** `gate.py`, introducing
 ```
 
 Validation rules enforced by `load_manifest(path)`:
-- Open `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verify regular file (`stat.S_ISREG`) and size `<= 65_536` bytes (`MANIFEST_LIMIT`), decode strict UTF-8, parse JSON with no unknown top-level or entry keys.
-- `schema == 1`.
+- Open `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`, verify regular file (`stat.S_ISREG`) and size `<= 65_536` bytes (`MANIFEST_LIMIT`), decode strict UTF-8, parse JSON with `object_pairs_hook=_reject_duplicate_keys` (refusing duplicate keys at any level) and closed key sets (no unknown top-level or entry keys).
+- `type(doc.get('schema')) is int and doc['schema'] == 1` (rejecting `True == 1`).
 - `mirror_repo == 'ghcr.io/gorban/opencode-sandbox/ci-mirror'` (strict constant equality — cannot be redirected to an arbitrary registry or account).
 - `images`: non-empty list (`<= 32` entries). Each entry has:
   - `name`: `^[a-z][a-z0-9_]{0,31}$`, unique across manifest.
   - `upstream_repo`: `^docker\.io/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*){1,2}$` (allowlisted `docker.io/` registry only; no tag, no digest, no query/fragment/port/whitespace).
   - `upstream_tag`: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (informational/audit label only; never passed to `skopeo`).
-  - `mirror_tag`: `^[a-z0-9][a-z0-9._-]{0,63}$`, unique across manifest.
   - `digest`: `^sha256:[0-9a-f]{64}$`, unique across manifest.
+  - `mirror_tag`: `^[a-z0-9][a-z0-9._-]{0,63}$`, unique across manifest, AND **must end with `'-' + digest_hex[:12]`** (enforcing digest-bound immutability).
 
-### 4.2 Mirror CLI: `tools/ci_image_mirror.py`
+### 4.2 Mirror CLI: `tools/ci_image_mirror.py` (Stdlib-Only)
+
+Imports Python standard library modules only (zero local repo imports, verified by dashboard tests so `MIRROR_CODE_PINS` is a complete import closure).
 
 Subcommands:
-- `python3 -IB tools/ci_image_mirror.py check`: offline manifest validation + consistency check asserting every digest in `tools/ci/sonar_sandbox.py` (`PYTHON`, `PYTHON_OWN`, `SCANNER`) is present in `tools/ci_images.json` with the exact same `sha256:` digest.
-- `python3 -IB tools/ci_image_mirror.py verify [--public]`: runs `/usr/bin/skopeo inspect --raw --tls-verify=true --retry-times=3` against `ghcr.io/gorban/opencode-sandbox/ci-mirror@<digest>` (and `:<mirror_tag>`) for every manifest entry (without auth when `--public`, proving unauthenticated pullability), and asserts `hashlib.sha256(raw).hexdigest() == expected_hex` and `len(raw) <= MANIFEST_RAW_LIMIT` (`4 MiB`).
-- `python3 -IB tools/ci_image_mirror.py mirror`: requires `GHCR_TOKEN` (non-empty single-line token without control characters) in environment, mirrors any missing or tag-drifted entries, and verifies every entry's post-push raw manifest digest.
+- `python3 -IB tools/ci_image_mirror.py check`:
+  - Validates `tools/ci_images.json` via `load_manifest`.
+  - Performs **side-effect-free AST literal extraction** (`ast.parse` on `tools/ci/sonar_sandbox.py`, opened with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` and regular-file/size check — never importing `sonar_sandbox.py`) to read top-level string constants `PYTHON`, `PYTHON_OWN`, and `SCANNER`.
+  - Accepts both pre-cutover format (`^docker\.io/[a-z0-9._/-]+(?::[A-Za-z0-9._-]+)?@sha256:([0-9a-f]{64})$`, Stage 2A-1b) and post-cutover format (`^ghcr\.io/gorban/opencode-sandbox/ci-mirror@sha256:([0-9a-f]{64})$`, Stage 2A-2b), and fails closed if any of the 3 constants is missing, malformed, or absent from `tools/ci_images.json` with the exact same `sha256:` digest.
+- `python3 -IB tools/ci_image_mirror.py verify [--public]`:
+  - Runs `/usr/bin/skopeo inspect --raw --tls-verify=true --retry-times=3` against `ghcr.io/gorban/opencode-sandbox/ci-mirror@<digest>` and `ghcr.io/gorban/opencode-sandbox/ci-mirror:<mirror_tag>` for every manifest entry.
+  - With `--public`, passes `--no-creds` explicitly (and never creates an authfile, with `REGISTRY_AUTH_FILE` absent from the scrubbed env), proving unauthenticated public pullability.
+  - Asserts `hashlib.sha256(raw).hexdigest() == expected_hex` and `len(raw) <= RAW_MANIFEST_LIMIT` (`4 MiB`).
+- `python3 -IB tools/ci_image_mirror.py mirror`:
+  - Requires `GHCR_TOKEN` (non-empty single-line token without control characters) in environment, mirrors any missing entries, refuses to overwrite any tag pointing to a different digest, and verifies every entry's post-push raw manifest digest.
 
 Exact credential & subprocess handling (pseudocode):
 
@@ -132,6 +144,23 @@ RAW_MANIFEST_LIMIT = 4 * 1024 * 1024  # 4 MiB cap on raw OCI index/manifest byte
 STDERR_LIMIT = 16 * 1024
 
 
+def _wipe_authfile(path):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0:
+            with os.fdopen(fd, 'wb') as handle:
+                fd = None
+                handle.write(b'\x00' * info.st_size)
+                handle.flush()
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 @contextmanager
 def mirror_scratch(token):
     root = Path(tempfile.mkdtemp(prefix='oc-mirror-'))
@@ -139,6 +168,7 @@ def mirror_scratch(token):
     try:
         for name in ('home', 'tmp', 'run'):
             (root / name).mkdir(mode=0o700)
+        # Fresh 5-key env: GHCR_TOKEN, GITHUB_TOKEN, and REGISTRY_AUTH_FILE are strictly absent.
         env = {
             'PATH': '/usr/bin:/bin',
             'LC_ALL': 'C.UTF-8',
@@ -153,15 +183,13 @@ def mirror_scratch(token):
             encoded = base64.b64encode(f'x-access-token:{token}'.encode('utf-8')).decode('ascii')
             payload = json.dumps({'auths': {'ghcr.io': {'auth': encoded}}}).encode('ascii')
             fd = os.open(authfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(payload)
         yield env, authfile
     finally:
-        if authfile is not None and authfile.exists():
+        if authfile is not None:
             with suppress(OSError):
-                authfile.write_bytes(b'\x00' * authfile.stat().st_size)
+                _wipe_authfile(authfile)
         shutil.rmtree(root, ignore_errors=False)
 
 
@@ -169,9 +197,11 @@ def inspect_digest(ref, env, authfile):
     cmd = [SKOPEO, 'inspect', '--raw', '--tls-verify=true', '--retry-times=3']
     if authfile is not None:
         cmd.append(f'--authfile={authfile}')
+    else:
+        cmd.append('--no-creds')
     cmd.extend(['--', f'docker://{ref}'])
-    # Bounded stdout/stderr capture (`RAW_MANIFEST_LIMIT + 1` / `STDERR_LIMIT + 1`) via temp files
-    # or bounded subprocess capture; returns (returncode, sha256_hex_or_None).
+    # Bounded stdout/stderr capture (`RAW_MANIFEST_LIMIT + 1` / `STDERR_LIMIT + 1`) via temp files;
+    # returns None on non-zero inspect exit, or sha256(raw).hexdigest() on success.
     ...
 
 
@@ -180,8 +210,10 @@ def mirror_entry(entry, mirror_repo, env, authfile):
     digest_ref = f'{mirror_repo}@{entry.digest}'
     tag_ref = f'{mirror_repo}:{entry.mirror_tag}'
 
-    # Fast idempotent skip: both @digest and :mirror_tag already resolve to the exact digest.
-    if inspect_digest(digest_ref, env, authfile) == expected_hex and inspect_digest(tag_ref, env, authfile) == expected_hex:
+    tag_digest = inspect_digest(tag_ref, env, authfile)
+    if tag_digest is not None and tag_digest != expected_hex:
+        raise MirrorError(f'Refusing to overwrite existing tag {tag_ref} (points to sha256:{tag_digest})')
+    if tag_digest == expected_hex and inspect_digest(digest_ref, env, authfile) == expected_hex:
         print(f'OK already mirrored {entry.name} ({entry.mirror_tag} -> {entry.digest})', flush=True)
         return
 
@@ -190,7 +222,8 @@ def mirror_entry(entry, mirror_repo, env, authfile):
     cmd = [
         SKOPEO, 'copy', '--all', '--preserve-digests',
         '--src-tls-verify=true', '--dest-tls-verify=true',
-        '--retry-times=3', f'--dest-authfile={authfile}',
+        '--src-no-creds', '--retry-times=3',
+        f'--dest-authfile={authfile}',
         '--', src_ref, dst_ref,
     ]
     run_bounded(cmd, env=env, timeout=COPY_TIMEOUT)
@@ -204,8 +237,8 @@ def mirror_entry(entry, mirror_repo, env, authfile):
 ```
 
 Note on bounded capture & secret redaction:
-- `run_bounded` uses `stdin=subprocess.DEVNULL`, `shell=False`, explicit `timeout`, and reads stdout/stderr up to `RAW_MANIFEST_LIMIT + 1` / `STDERR_LIMIT + 1` (never unbounded `capture_output=True`), raising `MirrorError` on overflow, timeout, or non-zero exit without echoing `token` or `auth.json` contents.
-- When `token` is read from `os.environ.get('GHCR_TOKEN')`, `mirror_scratch` constructs a fresh minimal 5-key `env` dict so `GHCR_TOKEN` / `GITHUB_TOKEN` is **never** passed to `skopeo` in its environment or argv.
+- `run_bounded` uses `stdin=subprocess.DEVNULL`, `shell=False`, explicit `timeout`, and temp-file stdout/stderr capture bounded to `RAW_MANIFEST_LIMIT + 1` / `STDERR_LIMIT + 1` (never unbounded `capture_output=True`), raising `MirrorError` on overflow, timeout, or non-zero exit without echoing `token` or `auth.json` contents.
+- Every function stays within SonarCloud's default complexity and parameter limits (`<= 15` cognitive complexity, `<= 7` parameters for `python:S107`).
 
 ### 4.3 Mirror Workflow: `.github/workflows/ci-images-mirror.yml` (and Pinned Template)
 
@@ -245,27 +278,31 @@ jobs:
           persist-credentials: false
       - name: Verify checked-out revision matches GITHUB_SHA
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Validate image manifest and mirror to GHCR
+      - name: Verify skopeo and mirror pinned CI images to GHCR
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
+          /usr/bin/skopeo --version
           python3 -IB tools/ci_image_mirror.py check
           exec python3 -IB tools/ci_image_mirror.py mirror
 ```
 
-### 4.4 `tools/dashboard/gate.py` Shape Validator (`ci_images_mirror_problems(doc)`)
+### 4.4 `tools/dashboard/gate.py` Shape Validator & Privileged Code Pinning
 
-Generalize `PINNED_WORKFLOWS` in `gate.py` from 2-tuples `(path, template_path)` to 3-tuples `(path, template_path, shape_fn)` (or map path -> validator), enforcing for `ci-images-mirror.yml`:
-- `on` contains ONLY `push` (`branches: ['main']`, `paths` restricted to mirror files) and `workflow_dispatch` (`{}` with zero inputs); rejects `pull_request`, `pull_request_target`, `workflow_run`, or `schedule`.
-- Top-level `permissions == {}`.
-- Single job `mirror` with `permissions == {'contents': 'read', 'packages': 'write'}`, `if == "${{ github.ref == 'refs/heads/main' }}"`, non-cancelling `concurrency`, zero `secrets.` references, zero `environment`, full-SHA pinned `actions/checkout`, and zero `${{` inside `run:`.
+1. **Keep `PINNED_WORKFLOWS` as 2-tuples** `((SONAR_ANALYSIS_PATH, SONAR_ANALYSIS_TEMPLATE_PATH), (CI_IMAGES_MIRROR_PATH, CI_IMAGES_MIRROR_TEMPLATE_PATH))` so existing unpack sites (`gate.py:5252, 5328, 5428`) stay unchanged, and add `PINNED_WORKFLOW_VALIDATORS = {SONAR_ANALYSIS_PATH: sonar_analysis_problems, CI_IMAGES_MIRROR_PATH: ci_images_mirror_problems}` dispatched in `_check_pinned_copy` (`gate.py:5297`) and `_spoof_workflow` (`gate.py:5851`).
+2. **`ci_images_mirror_problems(doc)`** enforces:
+   - `on` contains ONLY `push` (`branches: ['main']`, `paths` restricted to mirror files) and `workflow_dispatch` (`{}` with zero inputs); rejects `pull_request`, `pull_request_target`, `workflow_run`, or `schedule`.
+   - Top-level `permissions == {}`.
+   - Single job `mirror` with `permissions == {'contents': 'read', 'packages': 'write'}`, `if == "${{ github.ref == 'refs/heads/main' }}"`, non-cancelling `concurrency`, zero `secrets.` references, zero `environment`, full-SHA pinned `actions/checkout`, and zero `${{` inside `run:`.
+3. **`MIRROR_CODE_PINS`** in `tools/dashboard/gate.py` pins `tools/ci_image_mirror.py` and `tools/ci_images.json` with `(current, next)` `(sha256, '100644')` entries checked alongside `SONAR_CODE_PINS` and reported via `SA-CHANGED` (with a dashboard unit test asserting `tools/ci_image_mirror.py` imports stdlib only).
 
-### 4.5 Consumer Cutover (Stage 2A-2b — After PR `#334` + Verified Public `ci-mirror`)
+### 4.5 Consumer Cutover & Rollback Policy (Stage 2A-2a & 2A-2b — After PR `#334` + Verified Public `ci-mirror`)
 
 In `tools/ci/sonar_sandbox.py`:
 - Update `PYTHON`, `PYTHON_OWN`, and `SCANNER` to reference `ghcr.io/gorban/opencode-sandbox/ci-mirror@sha256:<exact-same-upstream-digest>`, keeping the upstream source/cooldown documentation comments intact.
 - Preserve every existing `sonar_sandbox.py` invariant: private rootless VFS Podman store, `--pull=never` on `store.run`, `PULL_TIMEOUT = 600`, zero registry credentials in `podman_environment` (`auth.json` stays `{"auths":{}}`), and exact `identity` tracking in `sonar_ci.py:284` / `sonar_publish.py:198`.
-- Update `tests/test_sonar_publisher.py:828` regex to validate the exact `ghcr.io/gorban/opencode-sandbox/ci-mirror@sha256:[0-9a-f]{64}` pin format (and keep `tests/test_ci_image_mirror.py` asserting exact digest parity between `tools/ci_images.json` and `tools/ci/sonar_sandbox.py`).
+- Update **all** consumer pin assertions in `tests/test_sonar_publisher.py`: lines `826, 828` (`test_the_images_are_pinned_by_digest_and_the_own_one_can_measure_branches_by_monitoring`), lines `900-902` (`test_measurement_image_is_a_pinned_debian_python`), AND add an explicit regex check for `sandbox.SCANNER` (`^ghcr\.io/gorban/opencode-sandbox/ci-mirror@sha256:[0-9a-f]{64}$`).
+- **Explicit two-PR rollback policy on GHCR outage:** `tools/ci/sonar_sandbox.py` intentionally performs **zero** runtime fallback to Docker Hub (preserving deterministic image identity and preventing silent registry downgrade). If GHCR experiences a prolonged outage, rollback is executed cleanly via the reviewed two-PR `SONAR_CODE_PINS` transition reverting `PYTHON`, `PYTHON_OWN`, and `SCANNER` to the exact same `@sha256:` digests on `docker.io`.
 
 ---
 
@@ -273,26 +310,28 @@ In `tools/ci/sonar_sandbox.py`:
 
 | Threat / Failure Mode | Mitigation |
 |---|---|
-| **PR hijacks `packages: write` to push malicious image to GHCR** | Workflow has no `pull_request` / `pull_request_target` / `workflow_run` trigger, enforces `if: ${{ github.ref == 'refs/heads/main' }}`, and is byte-pinned in `gate.py` `PINNED_WORKFLOWS` + `JOB_WRITE_ALLOWED` (`dashboard-trusted` runs from `main`). |
-| **Token leak via argv, child env, or error logs** | `GHCR_TOKEN` is read only by Python in the `mirror` step, stripped from `skopeo`'s child env, written to a `0600` `O_NOFOLLOW|O_EXCL` `auth.json` inside a `0700` temp dir, wiped and deleted in `finally:`, and never printed. |
+| **PR hijacks `packages: write` via workflow OR mirror script/manifest edits** | Workflow has no `pull_request` / `pull_request_target` / `workflow_run` trigger, enforces `if: ${{ github.ref == 'refs/heads/main' }}`, and **all three** privileged files (`.github/workflows/ci-images-mirror.yml`, `tools/ci_image_mirror.py`, `tools/ci_images.json`) are byte-/SHA-256-pinned in `gate.py` (`PINNED_WORKFLOWS` + `MIRROR_CODE_PINS` + `JOB_WRITE_ALLOWED` + stdlib-only import closure). |
+| **Token leak via argv, child env, symlink wipe, or error logs** | `GHCR_TOKEN` is read only by Python in the `mirror` step, stripped from `skopeo`'s child env (alongside `GITHUB_TOKEN` and `REGISTRY_AUTH_FILE`), written completely via `os.fdopen` to a `0600` `O_NOFOLLOW|O_EXCL` `auth.json` inside a `0700` temp dir, wiped via `O_WRONLY|O_NOFOLLOW|O_CLOEXEC` + `fstat` and removed in `finally:`, and never printed. |
+| **Ambient credential leakage in `verify --public` or upstream pull** | `inspect_digest` passes `--no-creds` when `authfile is None`; `skopeo copy` passes `--src-no-creds` for Docker Hub; `REGISTRY_AUTH_FILE` is excluded from the fresh 5-key subprocess `env`. |
+| **Mutable tag overwrite or untagged dangling digest on rotation** | `load_manifest` requires `mirror_tag` to end with `'-' + digest_hex[:12]`; `mirror_entry` fails closed if `tag_ref` already exists with a different digest. |
 | **Upstream or mirror digest tampering / silent re-encoding** | Source pull is digest-only (`docker://<upstream_repo>@sha256:<hex>`), copy uses `--all --preserve-digests --src-tls-verify=true --dest-tls-verify=true`, and post-push `skopeo inspect --raw` recomputes `sha256(raw_manifest)` locally on both `@digest` and `:mirror_tag`, failing closed on any mismatch. |
-| **Manifest injection / SSRF / arbitrary destination repo** | `tools/ci_images.json` is opened with `O_NOFOLLOW` + `64 KiB` cap, enforces closed JSON schema, hardcoded `mirror_repo == 'ghcr.io/gorban/opencode-sandbox/ci-mirror'`, strict `docker.io/` upstream regex, strict tag/digest regexes, and `--` before positional `skopeo` arguments. |
-| **Unbounded `skopeo` stdout/stderr OOM or hang** | Bounded read caps (`4 MiB` raw manifest / `16 KiB` stderr) and explicit subprocess timeouts (`60s` inspect, `600s` copy). |
-| **Consumer switched before package is Public (breaks fork/PR pulls)** | Stage 2A-2 is explicitly gated on verifying unauthenticated `python3 -IB tools/ci_image_mirror.py verify --public` succeeds for all 3 digests after the owner flips `ci-mirror` to Public. |
-| **Drift between `tools/ci_images.json` and `tools/ci/sonar_sandbox.py`** | Offline `check` subcommand and `tests/test_ci_image_mirror.py` fail CI if any digest in `sonar_sandbox.py` is absent from `tools/ci_images.json`. |
+| **Manifest injection / duplicate JSON keys / boolean `schema` / SSRF** | `tools/ci_images.json` is opened with `O_NOFOLLOW` + `64 KiB` cap, parsed with duplicate-key refusal and `type(schema) is int`, enforces closed schema, hardcoded `mirror_repo`, strict `docker.io/` upstream regex, strict tag/digest regexes, and `--` before positional `skopeo` arguments. |
+| **Unbounded `skopeo` stdout/stderr OOM or hang** | Bounded temp-file capture (`4 MiB` raw manifest / `16 KiB` stderr) and explicit subprocess timeouts (`60s` inspect, `600s` copy). |
+| **Consumer switched before package is Public (breaks fork/PR pulls)** | Stage 2A-2 is gated on verifying unauthenticated `python3 -IB tools/ci_image_mirror.py verify --public` (`--no-creds`) succeeds for all 3 digests after the owner flips `ci-mirror` to Public. |
+| **Drift between `tools/ci_images.json` and `tools/ci/sonar_sandbox.py`** | Side-effect-free AST `check` subcommand and `tests/test_ci_image_mirror.py` fail CI if any digest in `sonar_sandbox.py` is absent from `tools/ci_images.json`. |
 
 ---
 
 ## 6. Verification Plan (Gate 2)
 
 1. **Stage 2A-1a (`gate.py` admission & pin staging):**
-   - Full `tools/dashboard/tests/` suite green (100% statement and branch coverage on `tools/dashboard/gate.py`), `docs/prds/prd_k1.md` closed-list test green, negative tests verifying `ci_images_mirror_problems` rejects `pull_request` / `pull_request_target`, extra write permissions, missing `main` branch guard, `secrets.` references, and unpinned actions.
+   - Full `tools/dashboard/tests/` suite green (100% statement and branch coverage on `tools/dashboard/gate.py`), including updated `test_gate_round17.py:62,126`, `test_gate_round25.py:366-377`, `test_gate_round28.py:55`, `test_workflows.py:1850-1872` (`tools/dashboard/README.md` + `docs/prds/prd_k1.md`), `MIRROR_CODE_PINS` two-PR staging & `SA-CHANGED` tests, and negative tests verifying `ci_images_mirror_problems` rejects `pull_request` / `pull_request_target`, extra write permissions, missing `main` branch guard, `secrets.` references, and unpinned actions.
 2. **Stage 2A-1b (Mirror tool, manifest & workflow):**
-   - `tests/test_ci_image_mirror.py`: manifest schema validation (valid, unknown keys, wrong `mirror_repo`, non-`docker.io` upstream, tag/digest regex failures, duplicate tags/digests, symlink/oversized file rejection), `auth.json` `0600` creation + cleanup + control-char token rejection + token absent from `skopeo` argv & env, idempotent skip on matching `@digest` + `:mirror_tag`, copy + post-push readback verification (pass, digest mismatch fail-closed, tag mismatch fail-closed, bounded output overflow, timeout), `verify --public` without authfile, and `sonar_sandbox.py` digest-parity check.
-   - Exact **100.0% statement and 100.0% branch coverage** on `tools/ci_image_mirror.py` (measured in `PACKAGES['tools']` via `coverage_check.py`), SonarCloud Quality Gate `OK` (`0` violations, `<= 15` cognitive complexity, `<= 13` params), `toolchain.py` quality green, `dashboard-trusted` green, real Podman `bash tests/security.sh` green.
+   - `tests/test_ci_image_mirror.py`: manifest schema validation (valid, unknown keys, duplicate JSON keys, `schema: true`, wrong `mirror_repo`, non-`docker.io` upstream, tag/digest regex failures, missing digest-suffix in `mirror_tag`, duplicate tags/digests, symlink/oversized file rejection), `auth.json` `0600` creation + `O_NOFOLLOW` wipe + cleanup + control-char token rejection + token/`REGISTRY_AUTH_FILE` absent from `skopeo` argv & env, `--no-creds` on public inspect and `--src-no-creds` on copy, idempotent skip on matching `@digest` + `:mirror_tag`, fail-closed refusal when existing tag points to a different digest, copy + post-push readback verification (pass, digest mismatch fail-closed, tag mismatch fail-closed, bounded output overflow, timeout), and side-effect-free AST `sonar_sandbox.py` parity check across both pre-cutover `docker.io` and post-cutover `ghcr.io` formats.
+   - `tools/ci_image_mirror.py` and `tests/test_ci_image_mirror.py` registered in `tools/ci/run.py:PYTHON_FILES` + `SUITES` and `tools/ci/core_coverage.py:PACKAGES['tools']`; exact **100.0% statement and 100.0% branch coverage** on `tools/ci_image_mirror.py` (`coverage_check.py`), SonarCloud Quality Gate `OK` (`0` violations, `<= 15` cognitive complexity, `<= 7` parameters for `python:S107`), `toolchain.py` quality green, `dashboard-trusted` green, real Podman `bash tests/security.sh` green.
 3. **One-time Owner Public Flip & Live Verification:**
-   - Observe `oc-sandbox ci-images-mirror` succeed on `main`.
+   - Observe `oc-sandbox ci-images-mirror` succeed on `main` (logging `/usr/bin/skopeo --version` and mirroring all 3 images).
    - Owner flips `ghcr.io/gorban/opencode-sandbox/ci-mirror` to **Public** once in GitHub Packages UI.
-   - Run `python3 -IB tools/ci_image_mirror.py verify --public` locally without any GHCR credentials and confirm `3/3` digests match upstream SHA-256 bit-for-bit.
+   - Run `python3 -IB tools/ci_image_mirror.py verify --public` locally (`--no-creds`, zero GHCR credentials) and confirm `3/3` digests match upstream SHA-256 bit-for-bit.
 4. **Stage 2A-2a & 2A-2b (Consumer cutover — post-PR `#334`):**
-   - Verify `Python coverage baseline` and `oc-sandbox sonar analysis` (`Measure coverage` + `Publish coverage to SonarQube Cloud`) pull all 3 images cleanly from `ghcr.io/gorban/opencode-sandbox/ci-mirror@sha256:...` with zero Docker Hub requests and record before/after pull timings.
+   - Verify `tests/test_sonar_publisher.py` (`L826, 828, 900-902` + `SCANNER`), `Python coverage baseline`, and `oc-sandbox sonar analysis` (`Measure coverage` + `Publish coverage to SonarQube Cloud`) pull all 3 images cleanly from `ghcr.io/gorban/opencode-sandbox/ci-mirror@sha256:...` with zero Docker Hub requests and record before/after pull timings.
