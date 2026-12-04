@@ -130,6 +130,8 @@ when inspected. This establishes the check identity and a scope gap. PR qualific
   - [x] Ordering ([section 4](prd_k1.md#4--ordering)): the owner chose on 2026-11-30 to
         implement K1-A before `dashboard-gates` merges. It is on `sonar-ci-coverage`, dormant
         until the owner switches it on ([CI coverage for SonarQube Cloud](../sonar-ci.md)).
+        Done on branch `dashboard-gates`: it adds both workflow files to its closed list and
+        mirrors its `.sonarcloud.properties` changes in `tools/ci/sonar-project.properties`.
         Change this item and that list together.
 
 [Sonar GitHub analysis](https://docs.sonarsource.com/sonarqube-cloud/getting-started/github) ·

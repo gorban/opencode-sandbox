@@ -1,0 +1,348 @@
+"""generate.py: the fetch (through a real opener that is given canned answers, no network), the cached and the unpacked tarballs, the
+tree walk, the copy of the generated files, the committed manifest, the index readers and the command line run in this process."""
+import email.message
+import io
+import os
+import pathlib
+import shutil
+import sys
+import types
+import unittest
+import urllib.error
+import urllib.request
+import urllib.response
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+from tools.dashboard import box, generate as gen, images, toolchain  # noqa: E402
+from tools.dashboard.tests.test_generate import Env, FakeBox, make_tgz  # noqa: E402
+
+
+def scratch(testcase):
+    """A fresh directory below a scratch directory of this process (which holds its own owner marker beside it)."""
+    path = box.make_scratch_dir('oc-box-scratch-')
+    testcase.addCleanup(shutil.rmtree, path, True)
+    work = pathlib.Path(path) / 'w'
+    work.mkdir()
+    return work
+
+
+class CannedHttps(urllib.request.BaseHandler):
+    """The https handler of an opener that answers from a function and never opens a socket (it is asked before the opener's own)."""
+
+    handler_order = 100
+
+    def __init__(self, respond):
+        self.respond = respond
+
+    def https_open(self, request):
+        return self.respond(request)
+
+
+def reply(code, headers=None, body=b''):
+    message = email.message.Message()
+    for name, value in (headers or {}).items():
+        message[name] = value
+    response = urllib.response.addinfourl(io.BytesIO(body), message, gen.SV_URL, code)
+    response.msg = 'canned'
+    return response
+
+
+class TheFetch(unittest.TestCase):
+    def fetch_with(self, respond, url=gen.SV_URL):
+        real = urllib.request.build_opener
+
+        def build(*handlers):
+            return real(*handlers, CannedHttps(respond))
+        with mock.patch.object(gen.urllib.request, 'build_opener', build):
+            return gen.http_fetch(url)
+
+    def test_the_answer_of_the_registry_is_returned(self):
+        seen = []
+
+        def respond(request):
+            seen.append((request.full_url, request.get_header('User-agent')))
+            return reply(200, body=b'tarball bytes')
+        self.assertEqual(self.fetch_with(respond), b'tarball bytes')
+        self.assertEqual(seen, [(gen.SV_URL, gen.USER_AGENT)])
+
+    def test_a_redirect_is_not_followed_and_cannot_be_checked(self):
+        seen = []
+
+        def respond(request):
+            seen.append(request.full_url)
+            return reply(302, {'Location': 'https://registry.npmjs.org/elsewhere'})
+        with self.assertRaisesRegex(gen.CannotCheck, r'cannot fetch https://registry.npmjs.org/sv/-/sv-1.7.1.tgz: HTTPError'):
+            self.fetch_with(respond)
+        self.assertEqual(seen, [gen.SV_URL])
+
+    def test_the_error_that_is_dropped_is_closed_first(self):
+        def respond(request):
+            return reply(302, {'Location': 'https://registry.npmjs.org/elsewhere'})
+        with self.assertRaises(gen.CannotCheck) as caught:
+            self.fetch_with(respond)
+        dropped = caught.exception.__context__
+        self.assertIsInstance(dropped, urllib.error.HTTPError)
+        self.assertTrue(dropped.closed, "the HTTPError holds the response and is released before only its type is kept")
+        self.assertTrue(dropped.fp.closed)
+
+    def test_the_handler_refuses_to_build_the_follow_up_request(self):
+        handler = gen._NoRedirect()
+        request = urllib.request.Request(gen.SV_URL)
+        self.assertIsNone(handler.redirect_request(request, None, 302, 'Found', {}, 'https://registry.npmjs.org/elsewhere'))
+
+    def test_a_network_error_and_a_malformed_answer_cannot_be_checked_and_are_named_by_type_only(self):
+        for error, kind in ((urllib.error.URLError('connection refused to 10.0.0.1'), 'URLError'), (ValueError('private detail'), 'ValueError'),
+                            (TimeoutError('slow'), 'TimeoutError')):
+            def respond(request, error=error):
+                raise error
+            with self.assertRaises(gen.CannotCheck) as caught:
+                self.fetch_with(respond)
+            self.assertEqual(str(caught.exception), 'cannot fetch %s: %s' % (gen.SV_URL, kind))
+
+
+class TheCachedTarballs(Env):
+    SPEC = {'file': 'sv-1.7.1.tgz'}
+
+    def cache(self):
+        directory = self.tmp / 'cache'
+        directory.mkdir()
+        return directory
+
+    def test_a_cache_that_is_not_given_or_has_no_regular_file_holds_nothing(self):
+        directory = self.cache()
+        self.assertIsNone(gen._cached_tarball(None, self.SPEC))
+        self.assertIsNone(gen._cached_tarball(str(directory), self.SPEC))
+        (directory / 'real').write_bytes(b'data')
+        (directory / self.SPEC['file']).symlink_to(directory / 'real')
+        self.assertIsNone(gen._cached_tarball(str(directory), self.SPEC))
+
+    def test_a_cached_file_is_read_and_one_over_the_cap_is_refused(self):
+        directory = self.cache()
+        (directory / self.SPEC['file']).write_bytes(b'0123456789')
+        self.assertEqual(gen._cached_tarball(str(directory), self.SPEC), b'0123456789')
+        with mock.patch.object(gen, 'TARBALL_CAP', 5):
+            with self.assertRaisesRegex(gen.GenError, 'cached tarball too large: sv-1.7.1.tgz'):
+                gen._cached_tarball(str(directory), self.SPEC)
+
+    def test_a_linked_cache_entry_falls_back_to_the_fetch(self):
+        directory = self.cache()
+        (directory / 'real').write_bytes(b'not the tarball')
+        for spec, _data in self.specs:
+            (directory / spec['file']).symlink_to(directory / 'real')
+        asked = []
+
+        def fetch(url, cap=0):
+            asked.append(url)
+            return self.data[url]
+        got = gen.verified_tarballs(fetch, str(directory))
+        self.assertEqual(asked, [spec['url'] for spec, _ in self.specs])
+        self.assertEqual([data for _spec, data in got], [data for _spec, data in self.specs])
+
+
+class TheUnpackedTarballs(unittest.TestCase):
+    def test_a_tarball_that_stops_in_the_middle_of_a_member_is_unreadable(self):
+        whole = make_tgz([('package/a', os.urandom(20000)), ('package/b', b'x')])
+        with self.assertRaisesRegex(gen.GenError, 'unreadable tarball'):
+            gen.safe_members(whole[:1000])
+        self.assertEqual([m[0] for m in gen.safe_members(whole)], [('a',), ('b',)])
+
+    def test_a_member_shorter_than_its_header_says_is_truncated(self):
+        short = types.SimpleNamespace(extractfile=lambda info: io.BytesIO(b'abc'))
+        with self.assertRaisesRegex(gen.GenError, "member 'package/x' is truncated"):
+            gen._read_member(short, types.SimpleNamespace(name='package/x', size=5))
+        self.assertEqual(gen._read_member(short, types.SimpleNamespace(name='package/x', size=3)), b'abc')
+
+    def test_a_member_without_a_file_object_reads_as_empty_and_is_truncated_if_it_has_a_size(self):
+        nothing = types.SimpleNamespace(extractfile=lambda info: None)
+        self.assertEqual(gen._read_member(nothing, types.SimpleNamespace(name='package/x', size=0)), b'')
+        with self.assertRaisesRegex(gen.GenError, 'is truncated'):
+            gen._read_member(nothing, types.SimpleNamespace(name='package/x', size=1))
+
+    def test_a_directory_that_already_exists_is_kept_when_it_is_listed_again(self):
+        destination = scratch(self) / 'gen'
+        gen.extract_to([(('a',), True, None), (('a',), True, None), (('a', 'f'), False, b'body')], str(destination))
+        self.assertEqual((destination / 'a' / 'f').read_bytes(), b'body')
+        self.assertEqual(sorted(p.name for p in destination.iterdir()), ['a'])
+
+
+class TheTreeWalk(unittest.TestCase):
+    def test_a_root_that_cannot_be_listed_is_a_problem_and_has_no_entries(self):
+        entries, problems = gen.collect_tree(str(scratch(self) / 'missing'))
+        self.assertEqual(entries, [])
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("cannot list '.': "), problems)
+
+    def test_more_entries_than_the_limit_are_a_problem(self):
+        top = scratch(self)
+        for name in ('a', 'b', 'c'):
+            (top / name).write_text(name)
+        with mock.patch.object(gen, 'MAX_ENTRIES', 2):
+            entries, problems = gen.collect_tree(str(top))
+        self.assertIn('too many entries', problems)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(gen.collect_tree(str(top))[1], [])
+
+    def test_a_file_over_the_size_limit_is_a_problem_and_is_not_read(self):
+        top = scratch(self)
+        (top / 'big').write_bytes(b'12345')
+        (top / 'small').write_bytes(b'1')
+        with mock.patch.object(gen, 'MAX_FILE', 3):
+            entries, problems = gen.collect_tree(str(top))
+        self.assertEqual(problems, ["file too large 'big'"])
+        self.assertEqual([e[0] for e in entries], ['small'])
+
+
+class TheCopyOfTheGeneratedFiles(unittest.TestCase):
+    def source(self):
+        top = scratch(self)
+        (top / 'src').mkdir()
+        (top / 'src' / 'f').write_bytes(b'content')
+        entries = [('f', gen.sha256_hex(b'content'), 7, '644')]
+        return top, entries
+
+    def test_a_target_that_exists_is_never_written_into(self):
+        top, entries = self.source()
+        (top / 'dest').mkdir()
+        with self.assertRaisesRegex(gen.GenError, 'target exists'):
+            gen.copy_generated(str(top / 'src'), entries, str(top / 'dest'))
+        self.assertEqual(list((top / 'dest').iterdir()), [])
+
+    def test_a_target_below_a_link_is_refused_at_either_level(self):
+        top, entries = self.source()
+        (top / 'real').mkdir()
+        (top / 'link').symlink_to(top / 'real')
+        with self.assertRaisesRegex(gen.GenError, 'a parent of the target is a link'):
+            gen.copy_generated(str(top / 'src'), entries, str(top / 'link' / 'dest'))
+        with self.assertRaisesRegex(gen.GenError, 'a parent of the target is a link'):
+            gen.copy_generated(str(top / 'src'), entries, str(top / 'link' / 'apps' / 'dest'))
+        self.assertEqual(list((top / 'real').iterdir()), [])
+
+    def test_a_file_that_changed_since_it_was_hashed_is_refused_before_it_is_written(self):
+        top, entries = self.source()
+        (top / 'src' / 'f').write_bytes(b'changed')
+        with self.assertRaisesRegex(gen.GenError, "a generated file changed while it was copied: 'f'"):
+            gen.copy_generated(str(top / 'src'), entries, str(top / 'out' / 'dest'))
+        self.assertFalse((top / 'out' / 'dest' / 'f').exists())
+
+    def test_the_files_are_written_with_their_modes(self):
+        top, entries = self.source()
+        gen.copy_generated(str(top / 'src'), entries, str(top / 'out' / 'dest'))
+        self.assertEqual((top / 'out' / 'dest' / 'f').read_bytes(), b'content')
+
+
+class TheRunOfTheGenerator(Env):
+    def test_the_work_directory_can_be_prepared_and_a_stray_file_there_fails_the_run(self):
+        planted = []
+
+        def plant(work):
+            planted.append(work)
+            pathlib.Path(work, 'stray').write_text('x')
+        with self.assertRaisesRegex(gen.GenError, 'the work directory holds more than apps/dashboard'):
+            self.run_gen(FakeBox(), prepare_work=plant)
+        self.assertEqual(len(planted), 1)
+        self.assertEqual(os.path.basename(planted[0]), 'work-a')
+        self.assertFalse((self.repo / 'apps').exists())
+
+    def first(self):
+        self.assertEqual(self.run_gen(FakeBox())[0], 0)
+
+    def test_a_committed_manifest_that_cannot_be_read_is_refused(self):
+        self.first()
+        manifest = self.repo / 'apps' / 'dashboard' / 'GENERATOR.manifest'
+        manifest.write_bytes(b'\xff\xfe')
+        with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
+            self.run_gen(FakeBox())
+        manifest.unlink()
+        manifest.mkdir()
+        with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
+            self.run_gen(FakeBox())
+
+    def test_a_committed_manifest_that_is_not_what_the_writer_renders_is_refused(self):
+        self.first()
+        box_ = FakeBox()
+        with mock.patch.object(gen, 'render_manifest', return_value='something else\n'):
+            with self.assertRaisesRegex(gen.GenError, 'not in the canonical form the generator writes'):
+                self.run_gen(box_)
+
+    def test_a_directory_listed_in_the_register_without_records_gives_empty_hashes(self):
+        directory = scratch(self)
+        self.assertEqual(gen.register_skeleton(str(directory)), gen.register_skeleton(None))
+
+
+class TheIndexReaders(unittest.TestCase):
+    def repo(self):
+        path = pathlib.Path(box.make_scratch_dir('oc-box-scratch-'))
+        self.addCleanup(shutil.rmtree, path, True)
+        box.run_git_writer(path, ['init', '-q', '-b', 'main'])
+        return path
+
+    def test_paths_with_conflict_stages_are_reported_unmerged_and_not_tracked(self):
+        repo = self.repo()
+        blob = box.run_git_writer(repo, ['hash-object', '-w', '--stdin'], input=b'x').stdout.decode().strip()
+        index_info = ''.join('100644 %s %d\tapps/dashboard/conflict.txt\n' % (blob, stage) for stage in (1, 2, 3))
+        index_info += '100644 %s 0\tapps/dashboard/fine.txt\n' % blob
+        box.run_git_writer(repo, ['update-index', '--index-info'], input=index_info.encode())
+        tracked, unmerged = gen.read_tracked(str(repo), None)
+        self.assertEqual(tracked, {'apps/dashboard/fine.txt': ('100644', blob)})
+        self.assertEqual(unmerged, ['apps/dashboard/conflict.txt'] * 3)
+        problems = gen.commit_check(str(repo))
+        self.assertEqual(problems[:3], ['unmerged index entry: ' + ascii('apps/dashboard/conflict.txt')] * 3)
+
+    def test_a_staged_manifest_that_is_not_utf8_is_refused(self):
+        with self.assertRaisesRegex(gen.GenError, 'the staged manifest is not UTF-8'):
+            gen._manifest_text(b'\xff\xfe')
+        self.assertEqual(gen._manifest_text(b'text\n'), 'text\n')
+
+    def test_a_working_tree_without_a_manifest_differs_from_the_staged_one(self):
+        top = scratch(self)
+        problems = []
+        gen._index_problems(str(top), b'staged\n', {}, {}, problems)
+        self.assertEqual(problems, ['the staged GENERATOR.manifest differs from the working-tree copy'])
+        problems = []
+        gen._index_problems(str(top), b'', {}, {}, problems)           # even an empty staged manifest is not the absence of the copy
+        self.assertEqual(problems, ['the staged GENERATOR.manifest differs from the working-tree copy'])
+        (top / 'apps' / 'dashboard').mkdir(parents=True)
+        (top / 'apps' / 'dashboard' / 'GENERATOR.manifest').write_bytes(b'staged\n')
+        problems = []
+        gen._index_problems(str(top), b'staged\n', {}, {}, problems)
+        self.assertEqual(problems, [])
+
+
+class TheCommandLine(Env):
+    def run_main(self, *argv, context=None):
+        out = io.StringIO()
+        status = gen.main(list(argv), stdout=out, context=context)
+        return status, out.getvalue()
+
+    def test_record_prints_the_record_of_the_pinned_node(self):
+        self.assertEqual(self.run_main('record'), (0, gen.generator_md(toolchain.NODE_VERSION)))
+
+    def test_a_broken_rule_of_the_generator_is_printed_on_one_line_and_exits_one(self):
+        (self.repo / 'apps' / 'dashboard').mkdir(parents=True)
+        status, out = self.run_main('run', '--repo', str(self.repo), context=self.ctx(FakeBox()))
+        self.assertEqual(status, 1)
+        self.assertTrue(out.startswith('FAIL apps/dashboard exists and has no GENERATOR.manifest'), out)
+        self.assertEqual(out.count('\n'), 1)
+
+    def test_a_command_the_parser_does_not_know_is_refused_with_status_two(self):
+        parser = types.SimpleNamespace(parse_args=lambda argv: types.SimpleNamespace(command='bogus', repo=str(self.repo)))
+        with mock.patch.object(gen, 'build_parser', return_value=parser):
+            self.assertEqual(self.run_main('bogus'), (2, ''))
+
+    def test_the_default_context_is_the_provisioned_node_the_local_image_and_the_persistent_directory(self):
+        persistent = str(self.tmp / 'no-persistent-directory')
+        with mock.patch.object(toolchain, 'node_dir', return_value=pathlib.Path('/provisioned/node')), \
+                mock.patch.object(images, 'local_record', return_value={'id': 'f' * 64}):
+            ctx = gen.default_context(types.SimpleNamespace(image_id=None, cache='/cache'))
+        self.assertEqual((ctx.node_dir, ctx.image_id, ctx.node_version, ctx.persistent, ctx.cache),
+                         ('/provisioned/node', 'f' * 64, toolchain.NODE_VERSION, persistent, '/cache'))
+
+    def test_an_image_id_on_the_command_line_is_not_looked_up(self):
+        with mock.patch.object(toolchain, 'node_dir', return_value='/provisioned/node'), \
+                mock.patch.object(images, 'local_record', side_effect=AssertionError('the record must not be read')):
+            ctx = gen.default_context(types.SimpleNamespace(image_id='e' * 64, cache=None))
+        self.assertEqual((ctx.image_id, ctx.cache), ('e' * 64, None))

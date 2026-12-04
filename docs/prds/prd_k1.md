@@ -666,17 +666,17 @@ GitHub's own coverage and Code Quality results, not Sonar's.
 Change this list together with the matching item in
 [prd_k](prd_k.md#first-merge-gate--sonarqube-cloud).
 
-1. Planned: the `dashboard-gates` PR merges first. On 2026-11-30 the owner chose to implement
-   K1-A first (`sonar-ci-coverage`). So when `dashboard-gates` rebases, it adds both workflow
-   files to its closed list. It also mirrors its `.sonarcloud.properties` changes in
+1. Done on branch `dashboard-gates`. On 2026-11-30 the owner chose to implement K1-A first
+   (`sonar-ci-coverage`). So when `dashboard-gates` rebased onto current `main`, it added
+   both workflow files to its closed list. It also mirrors its `.sonarcloud.properties` changes in
    `tools/ci/sonar-project.properties`, and a contract test keeps the shared keys equal.
 2. The owner decides sections 1 to 3. K1-A was chosen on 2026-11-30. The
    [walkthrough](#6--k1-a-gate-1-walkthrough) proposes a resolution for each choice still open.
    The walkthrough gets both reviews, and the owner confirms the proposals.
 3. A feature PR from current `main`: the producer keeps the report, the consumer is added in its
-   dormant state, scanner settings are added, and contract tests are added. If `dashboard-gates`
-   has merged by then, its closed list of workflow files gains the two new files first, in a
-   change to `tools/dashboard/` ([section 5](#5--restrictions-on-new-workflows)).
+   dormant state, scanner settings are added, and contract tests are added. The `dashboard-gates`
+   closed list of workflow files already holds the two new files (item 1), so no change to
+   `tools/dashboard/` is needed for them ([section 5](#5--restrictions-on-new-workflows)).
 4. External and human review, then merge.
 5. The merge-time current-base gate is in place: (b) is turned on, or (c) is reviewed and merged.
    Or a revised Gate 1 verdict accepting the owner's deferral is recorded (recorded at
@@ -715,14 +715,22 @@ cutover.
   - **`tests/test_ci.py`** pins the triggers, permissions and action SHAs of `ci-baselines.yml`.
   - **The `dashboard-gates` lane, not yet on `main`.** Its `tools/dashboard/gate.py` judges every
     PR from the base commit. Its judges allow workflow files only from a closed list (`pr.yml`,
-    `ci-baselines.yml`, `dashboard.yml`, `dashboard-trusted.yml`). They also reject any other
-    workflow that can write `checks` or `statuses`, or whose text holds the dashboard control
-    names.
-- [ ] Before the implementing PR, add `sonar-coverage.yml` and `sonar-analysis.yml` to the
+    `ci-baselines.yml`, `dashboard.yml`, `dashboard-trusted.yml`, `sonar-coverage.yml`,
+    `sonar-analysis.yml`). `sonar-analysis.yml` is held byte for byte to the pinned copy
+    `tools/dashboard/sonar-analysis.yml.template`, so a change to it takes two pull requests (the
+    template first, then the workflow). It alone is admitted with `workflow_run`, the name
+    `oc-sandbox sonar coverage` is reserved for `sonar-coverage.yml`, and a `workflow_run` trigger
+    in any other workflow is red. The code the consumer runs is pinned in the same two-pull-request
+    way, and so is the listing of `tools/ci/`: a new path there is a two-pull-request change too.
+    They also reject any other workflow that can write `checks` or `statuses`, or whose text
+    holds the dashboard control names.
+- [x] Before the implementing PR, add `sonar-coverage.yml` and `sonar-analysis.yml` to the
   `dashboard-gates` closed list, if that lane is on `main` by then. Its judges run from the base
   commit, so the list must change on `main` before the PR that adds the files. Neither K1-A
   workflow needs `checks` or `statuses` write. Option (c), the merge-time verifier, would need
-  `statuses: write` and conflicts with that judge. This is one more reason for (b).
+  `statuses: write` and conflicts with that judge. This is one more reason for (b). Done on branch
+  `dashboard-gates`, together with the mirror of its `.sonarcloud.properties` changes in
+  `tools/ci/sonar-project.properties`.
 - [ ] `(decision needed)` **Actions policy for the consumer.** (i) Change nothing. The current
   block policy already allows `workflow_run`. About 0 hours. (ii) Mirror the `dashboard-trusted`
   pattern: add an allow policy for `.github/workflows/sonar-analysis.yml` with only
