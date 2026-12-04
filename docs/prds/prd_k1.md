@@ -644,6 +644,9 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   - Estimate: about 2 to 3 days, for little signal.
   - Instead: keep ShellCheck, the real Podman gates in `AGENTS.md`, and the behavior tests.
     Revisit if launcher logic moves into Python under `src/oc_sandbox/`.
+  - [Standalone Bash qualification replay](spikes/k1/bash-qualification/README.md) records
+    the local paired-build and synthetic parse evidence. Shipped runtime measurement, hosted
+    collection, and scanner registration remain open.
 
 ## 3 · GitHub's own coverage and code quality rules
 
