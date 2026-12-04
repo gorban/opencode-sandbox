@@ -20,6 +20,9 @@ WORK_HOME = '/work/home'
 BASH = '/usr/bin/bash'
 FIXTURE_PATH = '/proof/fixture'
 SANDBOX_TMP = '/tmp'  # NOSONAR(S5443) — a fresh private tmpfs inside the unshared mount namespace
+ARCHIVE_NAME = Path('bash-5.3.tar.gz')
+SIGNATURE_NAME = Path('bash-5.3.tar.gz.sig')
+KEYRING_NAME = Path('gnu-keyring.gpg')
 
 
 class ProofError(RuntimeError):
@@ -31,9 +34,9 @@ def require(condition, message):
         raise ProofError(message)
 
 
-def read_regular(path, limit):
+def read_regular(path, limit, *, dir_fd=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, flags), 'rb') as source:
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), 'rb') as source:
         info = os.fstat(source.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_size <= limit,
                 f'Expected a bounded regular file for {path.name}')
@@ -46,8 +49,8 @@ def check_digest(data, expected, label):
     require(hashlib.sha256(data).hexdigest() == expected, f'Digest mismatch for {label}')
 
 
-def stage(path, target, pin, limit):
-    data = read_regular(path, limit)
+def stage(path, target, pin, limit, *, dir_fd=None):
+    data = read_regular(path, limit, dir_fd=dir_fd)
     check_digest(data, pin, target.name)
     target.write_bytes(data)
 
@@ -93,15 +96,15 @@ def check_tools(pins):
         check_digest(read_regular(path, 64 * MIB), digest, filename)
 
 
-def stage_inputs(args, scratch, pins):
-    archive = scratch / 'bash-5.3.tar.gz'
-    signature = scratch / 'bash-5.3.tar.gz.sig'
-    keyring = scratch / 'gnu-keyring.gpg'
+def stage_inputs(input_dir, scratch, pins):
+    archive = scratch / ARCHIVE_NAME
+    signature = scratch / SIGNATURE_NAME
+    keyring = scratch / KEYRING_NAME
     patch = scratch / 'parse-probe.patch'
     fixture = scratch / 'fixture'
-    stage(args.archive, archive, pins['archive'], 24 * MIB)
-    stage(args.signature, signature, pins['signature'], 16 * 1024)
-    stage(args.keyring, keyring, pins['keyring'], 8 * MIB)
+    stage(ARCHIVE_NAME, archive, pins['archive'], 24 * MIB, dir_fd=input_dir)
+    stage(SIGNATURE_NAME, signature, pins['signature'], 16 * 1024, dir_fd=input_dir)
+    stage(KEYRING_NAME, keyring, pins['keyring'], 8 * MIB, dir_fd=input_dir)
     stage(HERE / 'parse-probe.patch', patch, pins['patch'], 16 * 1024)
     stage(HERE / 'fixture.bash', fixture, pins['fixture'], 16 * 1024)
     fixture.chmod(0o500)
@@ -184,9 +187,9 @@ def refuse(action, error):
         raise ProofError(f'Expected refusal for {error}')
 
 
-def replay(args, pins, scratch):
+def replay(input_dir, pins, scratch):
     check_tools(pins['tools'])
-    archive, patch, fixture = stage_inputs(args, scratch, pins)
+    archive, patch, fixture = stage_inputs(input_dir, scratch, pins)
     sources = {role: build(scratch, archive, patch, role)
                for role in ('stock', 'probe', 'stock-repeat', 'probe-repeat')}
     check_tools(pins['tools'])
@@ -220,14 +223,19 @@ def replay(args, pins, scratch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('archive', 'signature', 'keyring'):
-        parser.add_argument(f'--{name}', type=Path, required=True)
-    args = parser.parse_args()
+    parser.parse_args()
     pins = json.loads((HERE / 'pins.json').read_text())
     try:
         require(os.geteuid() != 0, 'Replay requires an unprivileged user')
-        with tempfile.TemporaryDirectory(prefix='oc-bash-qualification-') as directory:
-            replay(args, pins, Path(directory))
+        input_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(input_dir)
+            require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+                    'Current directory must be owned by the caller and private')
+            with tempfile.TemporaryDirectory(prefix='oc-bash-qualification-') as directory:
+                replay(input_dir, pins, Path(directory))
+        finally:
+            os.close(input_dir)
     except (OSError, ProofError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f'Qualification refused: {error}\n')
 

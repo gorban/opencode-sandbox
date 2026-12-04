@@ -2,11 +2,13 @@
 
 This local spike tests a narrow parse observer and verifies stock behavior for one synthetic privileged Bash script. Run it with Python 3 on the pinned x86-64 toolchain and a host that allows unprivileged Bubblewrap namespaces. Use local copies of GNU `bash-5.3.tar.gz`, its detached signature and the GNU keyring. [pins.json](pins.json) records their SHA-256 digests, the signing fingerprint, the build-tool pins and both expected executable digests.
 
+Place the three files in a directory you own with mode `0700`, using the exact names
+`bash-5.3.tar.gz`, `bash-5.3.tar.gz.sig`, and `gnu-keyring.gpg`. Change into that directory and call
+the replay by its absolute path, without input path arguments.
+
 ```bash
-python3 -B docs/prds/spikes/k1/bash-qualification/replay.py \
-  --archive /path/to/bash-5.3.tar.gz \
-  --signature /path/to/bash-5.3.tar.gz.sig \
-  --keyring /path/to/gnu-keyring.gpg
+cd /path/to/private-archive-stage
+python3 -B /absolute/path/to/oc-sandbox/docs/prds/spikes/k1/bash-qualification/replay.py
 ```
 
 The replay works offline with a fresh temporary directory and a cleared child environment. It copies only verified inputs, builds stock and instrumented Bash twice each at the same internal path, and checks generated configurations, version counters and executable digests. Stock comes from the signed archive. The instrumented variant adds only [the no-exec parse patch](parse-probe.patch). The same configure flags, tool binaries and environment apply to both. The host-tool pins specify the local replay environment. A hosted build needs its own reviewed, immutable image and provenance receipt.
