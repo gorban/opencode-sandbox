@@ -407,9 +407,14 @@ class PreSeedOverlay(Env):
         self.assertTrue(all(rel.startswith(gen.PRESEED_PREFIXES) for rel, _ in hashes))
 
     def test_preseed_rejects_empty_unexpected_symlink_executable_oversize_nonutf8_and_fifo(self):
-        # Empty contract directory (zero files)
-        (self.repo / 'apps' / 'dashboard' / 'src' / 'lib' / 'contract').mkdir(parents=True)
+        # Empty apps/dashboard (zero entries) still fails closed before launching a box
+        (self.repo / 'apps' / 'dashboard').mkdir(parents=True)
         with self.assertRaisesRegex(gen.GenError, 'needs it absent'):
+            self.run_gen(FakeBox())
+
+        # Empty contract directory (zero files inside a directory) is rejected
+        (self.repo / 'apps' / 'dashboard' / 'src' / 'lib' / 'contract').mkdir(parents=True)
+        with self.assertRaisesRegex(gen.GenError, 'holds empty directory'):
             self.run_gen(FakeBox())
 
         # Unexpected file at root, under src/lib/index.ts, or forbidden filename inside contract/
@@ -420,10 +425,13 @@ class PreSeedOverlay(Env):
             'src/lib/contract/.env',
             'src/lib/contract/vite.config.ts',
             'src/lib/contract/tsconfig.json',
+            'src/lib/contract/tsconfig..json',
             'src/lib/contract/tsconfig.base.json',
             'src/lib/contract/jsconfig.json',
+            'src/lib/contract/jsconfig..json',
             'src/lib/contract/PACKAGE.JSON',
             'src/lib/contract/package-lock.json',
+            'src/lib/contract/bun.lock.bak',
             'src/lib/contract/deno.json',
             'src/lib/contract/node_modules/x.js',
             'src/lib/contract/trailing.',
@@ -435,13 +443,37 @@ class PreSeedOverlay(Env):
             with self.assertRaisesRegex(gen.GenError, 'unexpected (file|directory)', msg=rel):
                 gen.scan_preseed_tree(str(sub / 'apps' / 'dashboard'))
 
-        # Unexpected empty directory
-        for bad_dir in ('src/routes', 'src/lib/other', 'src/lib/contract/.hidden', 'src/lib/contract/node_modules'):
+        # Unexpected or forbidden-name directories
+        for bad_dir in (
+            'src/routes',
+            'src/lib/other',
+            'src/lib/contract/.hidden',
+            'src/lib/contract/node_modules',
+            'src/lib/contract/package.json',
+            'src/lib/contract/vite.config.ts',
+        ):
             sub = scratch(self) / 'repo'
             self.seed_preseed(sub)
             (sub / 'apps' / 'dashboard' / bad_dir).mkdir(parents=True)
             with self.assertRaisesRegex(gen.GenError, 'unexpected directory', msg=bad_dir):
                 gen.scan_preseed_tree(str(sub / 'apps' / 'dashboard'))
+
+        # Empty subdirectory inside pre-seed tree is rejected
+        sub_empty = scratch(self) / 'repo'
+        app_empty, _ = self.seed_preseed(sub_empty)
+        (app_empty / 'src' / 'lib' / 'contract' / 'empty_sub').mkdir(parents=True)
+        with self.assertRaisesRegex(gen.GenError, 'holds empty directory'):
+            gen.scan_preseed_tree(str(app_empty))
+
+        # Depth limit exceeded
+        sub_depth = scratch(self) / 'repo'
+        app_depth, _ = self.seed_preseed(sub_depth)
+        deep = app_depth / 'src' / 'lib' / 'contract' / 'a' / 'b' / 'c'
+        deep.mkdir(parents=True)
+        (deep / 'leaf.ts').write_bytes(b'x\n')
+        with mock.patch.object(gen, 'PRESEED_MAX_DEPTH', 4):
+            with self.assertRaisesRegex(gen.GenError, 'exceeds depth limit'):
+                gen.scan_preseed_tree(str(app_depth))
 
         # Symlink parent, symlink target, non-dir target, internal symlink
         sub = scratch(self)
@@ -521,12 +553,48 @@ class PreSeedOverlay(Env):
         with self.assertRaisesRegex(gen.GenError, 'generated path collides'):
             gen.copy_generated(str(top / 'src'), collide_entries, str(app), True)
 
+        # File-as-ancestor collision (generated entry nested under a pre-seeded regular file) is refused before any write
+        nested_collide = [
+            ('README.md', gen.sha256_hex(b'readme'), 6, '644'),
+            ('src/lib/contract/parse.ts/nested.txt', gen.sha256_hex(b'clash'), 5, '644'),
+        ]
+        with self.assertRaisesRegex(gen.GenError, 'generated path collides'):
+            gen.copy_generated(str(top / 'src'), nested_collide, str(app), True)
+        self.assertFalse((app / 'README.md').exists())
+
+        # Disappeared pre-seed target refuses overlay instead of recreating dest
+        missing_app = top / 'vanished' / 'apps' / 'dashboard'
+        missing_app.parent.mkdir(parents=True)
+        ok_entries = [('README.md', gen.sha256_hex(b'readme'), 6, '644')]
+        with self.assertRaisesRegex(gen.GenError, 'pre-seed target disappeared'):
+            gen.copy_generated(str(top / 'src'), ok_entries, str(missing_app), True)
+        self.assertFalse(missing_app.exists())
+
+        # Snapshot drift between initial scan and overlay is refused before any write
+        with self.assertRaisesRegex(gen.GenError, 'pre-seed tree changed before overlay'):
+            gen.copy_generated(str(top / 'src'), ok_entries, str(app), True, [('src/lib/contract/parse.ts', '0' * 64)])
+        self.assertFalse((app / 'README.md').exists())
+
         # _open_dir_chain_nofollow fails closed on non-directory component and closes fd
         with self.assertRaises(OSError):
             gen._open_dir_chain_nofollow(str(app), ['src', 'lib', 'contract', 'parse.ts', 'child'])
 
+        # _open_dir_chain_nofollow closes newly opened fd when os.fchmod raises (no fd leak)
+        closed_fds = []
+        real_close = os.close
+
+        def track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with mock.patch.object(os, 'fchmod', side_effect=OSError('fchmod denied')), \
+                mock.patch.object(os, 'close', side_effect=track_close):
+            with self.assertRaises(OSError):
+                gen._open_dir_chain_nofollow(str(app), ['fresh_dir_for_fchmod'])
+        self.assertEqual(len(closed_fds), 2)
+        (app / 'fresh_dir_for_fchmod').rmdir()
+
         # Post-overlay tamper detection catches modified or vanished pre-seed file
-        ok_entries = [('README.md', gen.sha256_hex(b'readme'), 6, '644')]
         with mock.patch.object(gen, '_read_app_file', return_value=b'tampered'):
             with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
                 gen.copy_generated(str(top / 'src'), ok_entries, str(app), True)
@@ -555,6 +623,8 @@ class PreSeedOverlay(Env):
         (app / 'GENERATOR.md').write_text(gen.generator_md('26.13.1'))
         self.seed_preseed(repo)
         (app / 'src' / 'lib' / 'contract' / 'package.json').write_bytes(b'{}\n')
+        (app / 'src' / 'lib' / 'contract' / 'tsconfig..json').write_bytes(b'{}\n')
+        (app / 'src' / 'lib' / 'contract' / 'jsconfig..json').write_bytes(b'{}\n')
         (app / 'src' / 'lib' / 'contract' / 'bun.lock.bak').write_bytes(b'lock\n')
         (app / 'src' / 'lib' / 'other').mkdir(parents=True)
         (app / 'src' / 'lib' / 'other' / 'x.ts').write_bytes(b'x\n')
@@ -564,6 +634,8 @@ class PreSeedOverlay(Env):
         problems = '\n'.join(gen.commit_check(str(repo)))
         self.assertIn("tracked path outside the manifest: 'src/lib/contract/parse.ts'", problems)
         self.assertIn("tracked path outside the manifest: 'src/lib/contract/package.json'", problems)
+        self.assertIn("tracked path outside the manifest: 'src/lib/contract/tsconfig..json'", problems)
+        self.assertIn("tracked path outside the manifest: 'src/lib/contract/jsconfig..json'", problems)
         self.assertIn("tracked path outside the manifest: 'src/lib/contract/bun.lock.bak'", problems)
         self.assertIn("tracked path outside the manifest: 'src/lib/other/x.ts'", problems)
         self.assertNotIn("src/lib/fixtures/design/sample.json", problems)
