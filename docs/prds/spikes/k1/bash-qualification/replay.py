@@ -13,6 +13,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 MIB = 1024 * 1024
+RO_BIND = '--ro-bind'
+SETENV = '--setenv'
+SYMLINK = '--symlink'
+WORK_HOME = '/work/home'
+BASH = '/usr/bin/bash'
+FIXTURE_PATH = '/proof/fixture'
+SANDBOX_TMP = '/tmp'  # NOSONAR(S5443) — a fresh private tmpfs inside the unshared mount namespace
 
 
 class ProofError(RuntimeError):
@@ -45,14 +52,14 @@ def stage(path, target, pin, limit):
     target.write_bytes(data)
 
 
-def run(command, *, name, time_limit=30, output_limit=MIB // 4, write_limit=None):
+def run(command, *, scratch, name, time_limit=30, output_limit=MIB // 4, write_limit=None):
     # Temporary files bound memory use. The child limit also caps writes to disk.
     def limits():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         ceiling = write_limit or output_limit
         resource.setrlimit(resource.RLIMIT_FSIZE, (ceiling, ceiling))
 
-    with tempfile.TemporaryFile(dir='/tmp') as out, tempfile.TemporaryFile(dir='/tmp') as err:
+    with tempfile.TemporaryFile(dir=scratch) as out, tempfile.TemporaryFile(dir=scratch) as err:
         result = subprocess.run(
             command, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
             env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, preexec_fn=limits,
@@ -68,15 +75,15 @@ def run(command, *, name, time_limit=30, output_limit=MIB // 4, write_limit=None
 def namespace(home, extras=()):
     return [
         '/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
-        '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'HOME', '/work/home',
-        '--setenv', 'LC_ALL', 'C', '--setenv', 'TZ', 'UTC',
-        '--setenv', 'SOURCE_DATE_EPOCH', '1751328000',
-        '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
-        '--symlink', 'usr/lib64', '/lib64', '--symlink', 'usr/lib', '/lib',
-        '--ro-bind', '/etc/passwd', '/etc/passwd', '--ro-bind', '/etc/group', '/etc/group',
-        '--ro-bind', '/etc/alternatives', '/etc/alternatives',
-        '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
-        '--bind', str(home), '/work/home', *extras, '--',
+        SETENV, 'PATH', '/usr/bin:/bin', SETENV, 'HOME', WORK_HOME,
+        SETENV, 'LC_ALL', 'C', SETENV, 'TZ', 'UTC',
+        SETENV, 'SOURCE_DATE_EPOCH', '1751328000',
+        RO_BIND, '/usr', '/usr', SYMLINK, 'usr/bin', '/bin',
+        SYMLINK, 'usr/lib64', '/lib64', SYMLINK, 'usr/lib', '/lib',
+        RO_BIND, '/etc/passwd', '/etc/passwd', RO_BIND, '/etc/group', '/etc/group',
+        RO_BIND, '/etc/alternatives', '/etc/alternatives',
+        '--proc', '/proc', '--dev', '/dev', '--tmpfs', SANDBOX_TMP,
+        '--bind', str(home), WORK_HOME, *extras, '--',
     ]
 
 
@@ -100,7 +107,8 @@ def stage_inputs(args, scratch, pins):
     fixture.chmod(0o500)
     status, _ = run(
         ['/usr/bin/gpgv', '--homedir', str(scratch), '--status-fd=1',
-         '--keyring', str(keyring), str(signature), str(archive)], name='GNU archive signature',
+         '--keyring', str(keyring), str(signature), str(archive)],
+        scratch=scratch, name='GNU archive signature',
     )
     signers = [line.split()[2].decode('ascii') for line in status.splitlines()
                if line.startswith(b'[GNUPG:] VALIDSIG ')]
@@ -116,13 +124,13 @@ def build(scratch, archive, patch, role):
     run(
         ['/usr/bin/tar', '-xzf', str(archive), '--strip-components=1',
          '--no-same-owner', '-C', str(source)],
-        name=f'{role} archive extraction', write_limit=16 * MIB,
+        scratch=scratch, name=f'{role} archive extraction', write_limit=16 * MIB,
     )
     if role.startswith('probe'):
         run(
             ['/usr/bin/patch', '--batch', '--forward', '--fuzz=0', '--no-backup-if-mismatch',
              '-p1', '-d', str(source), '-i', str(patch)],
-            name=f'{role} reviewed parse probe',
+            scratch=scratch, name=f'{role} reviewed parse probe',
         )
     # Both copies use the release's generated parser with the same mtimes.
     os.utime(source / 'parse.y', (1751328000, 1751328000))
@@ -133,8 +141,8 @@ def build(scratch, archive, patch, role):
     )
     run(
         namespace(home, ('--bind', str(source), '/work/source', '--chdir', '/work/source'))
-        + ['/usr/bin/bash', '-c', command],
-        name=f'{role} private build', time_limit=180, output_limit=4 * MIB, write_limit=16 * MIB,
+        + [BASH, '-c', command],
+        scratch=scratch, name=f'{role} private build', time_limit=180, output_limit=4 * MIB, write_limit=16 * MIB,
     )
     return source
 
@@ -152,13 +160,13 @@ def admit_pair(sources, pins):
     require(b'#define BUILDVERSION 1\n' in version, 'Expected a fresh Bash build counter')
 
 
-def probe_fixture(home, binary, expected, fixture, fixture_pin, args):
+def probe_fixture(home, binary, expected, fixture, fixture_pin, args, *, scratch):
     check_digest(read_regular(binary, 8 * MIB), expected, 'fixture interpreter')
     check_digest(read_regular(fixture, 16 * 1024), fixture_pin, 'synthetic fixture')
     return run(
-        namespace(home, ('--ro-bind', str(binary), '/usr/bin/bash',
-                         '--ro-bind', str(fixture), '/proof/fixture', '--chdir', '/work/home'))
-        + args, name='private fixture',
+        namespace(home, (RO_BIND, str(binary), BASH,
+                         RO_BIND, str(fixture), FIXTURE_PATH, '--chdir', WORK_HOME))
+        + args, scratch=scratch, name='private fixture',
     )
 
 
@@ -188,9 +196,9 @@ def replay(args, pins, scratch):
 
     def execute(role, flags, digest=None):
         return probe_fixture(home, sources[role] / 'bash', digest or pins[role],
-                             fixture, pins['fixture'], flags)
+                             fixture, pins['fixture'], flags, scratch=scratch)
 
-    no_exec = ['/usr/bin/bash', '-pn', '/proof/fixture']
+    no_exec = [BASH, '-pn', FIXTURE_PATH]
     refuse(lambda: execute('stock', no_exec, '0' * 64), 'Digest mismatch for fixture interpreter')
     require(execute('stock', no_exec) == (b'', b''), 'Unexpected stock no-exec output')
     ast, diagnostics = execute('probe', no_exec)
@@ -201,7 +209,7 @@ def replay(args, pins, scratch):
 
     for answer in ('yes', 'no'):
         expected = f'privileged:p\nbranch:{answer}\nexit:0\n'.encode('ascii')
-        flags = ['/proof/fixture', answer]
+        flags = [FIXTURE_PATH, answer]
         require(execute('stock', flags) == execute('probe', flags) == (expected, b''),
                 f'Synthetic stock parity mismatch for {answer}')
     # Recheck the bound pair after both parity cases.
@@ -218,7 +226,7 @@ def main():
     pins = json.loads((HERE / 'pins.json').read_text())
     try:
         require(os.geteuid() != 0, 'Replay requires an unprivileged user')
-        with tempfile.TemporaryDirectory(prefix='oc-bash-qualification-', dir='/tmp') as directory:
+        with tempfile.TemporaryDirectory(prefix='oc-bash-qualification-') as directory:
             replay(args, pins, Path(directory))
     except (OSError, ProofError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f'Qualification refused: {error}\n')
