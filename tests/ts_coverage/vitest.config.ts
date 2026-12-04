@@ -16,7 +16,7 @@ export default defineConfig({
       provider: 'v8',
       allowExternal: true,
       include: [`${relativeSource}/contract/**/*.ts`, `${relativeSource}/fixtures/**/*.ts`],
-      exclude: ['**/*.spec.ts', '**/*.d.ts', '**/contract/generated/**', '**/fixtures/generate/**'],
+      exclude: ['**/*.[sS][pP][eE][cC].*', '**/*.d.ts', '**/contract/generated/**', '**/fixtures/generate/**'],
       reportsDirectory: '/reports/vitest'
     }
   }

@@ -6,19 +6,32 @@ const path = require('node:path').posix;
 
 const root = '/work/repo/';
 const generator = root + 'apps/dashboard/src/lib/fixtures/generate';
-const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const modulePart = /^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$/;
+const plainPart = (part) => modulePart.exec(part)?.[0] === part;
 
 function forbidden(file) {
-  return /\.spec(?:\.[cm]?[jt]s)?$/.test(file) || file === generator || file.startsWith(generator + '/');
+  return /\.spec(?:\.|$)/i.test(path.basename(file)) || file === generator || file.startsWith(generator + '/');
+}
+
+function supportedSpecifier(name, relative) {
+  const parts = name.split('/');
+  if (relative) {
+    return plainPart(parts.at(-1)) && parts.every((part) => part === '.' || part === '..' || plainPart(part));
+  }
+  if (name.startsWith('node:')) parts[0] = parts[0].slice(5);
+  else if (name.startsWith('@')) {
+    if (parts.length < 2) return false;
+    parts[0] = parts[0].slice(1);
+  }
+  return parts.every(plainPart);
 }
 
 function checkSpecifier(file, name, resolve) {
-  if (/[?#]/.test(name) || (scheme.test(name) && !name.startsWith('node:'))) {
-    throw Error('Query, fragment or URL in measured TypeScript module reference');
-  }
+  const relative = name.startsWith('./') || name.startsWith('../');
+  // Keep one spelling for each path segment before any loader can reinterpret the name.
+  if (!supportedSpecifier(name, relative)) throw Error('Unsupported or ambiguous TypeScript module reference');
   if (name.startsWith('node:')) return;
-  const normalized = name.startsWith('.') || path.isAbsolute(name)
-    ? path.resolve(path.dirname(file), name) : path.normalize(name);
+  const normalized = relative ? path.resolve(path.dirname(file), name) : name;
   if (forbidden(normalized)) throw Error('Measured TypeScript imports a test or excluded generator');
   const resolved = resolve(name, file);
   if (resolved && forbidden(path.normalize(resolved))) {
@@ -27,7 +40,7 @@ function checkSpecifier(file, name, resolve) {
 }
 
 function checkImports(ts, file, source, resolve) {
-  const unit = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const unit = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   if (unit.parseDiagnostics.length) throw Error('Measured TypeScript has syntax errors');
 
   function check(value) {
@@ -42,9 +55,17 @@ function checkImports(ts, file, source, resolve) {
       check(node.expression);
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       check(node.argument.literal);
-    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
-      || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
-      check(node.arguments[0]);
+    } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+      // The harness uses the source URL. Other import.meta forms may be loader macros.
+      const access = node.parent;
+      if (!ts.isPropertyAccessExpression(access) || access.name.text !== 'url') {
+        throw Error('Only import.meta.url is supported in measured TypeScript');
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = ts.skipOuterExpressions(node.expression);
+      if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) {
+        check(node.arguments[0]);
+      }
     }
     ts.forEachChild(node, visit);
   }

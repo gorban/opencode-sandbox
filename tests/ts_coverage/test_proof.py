@@ -11,6 +11,7 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -167,16 +168,31 @@ function compilerFixture(source, node) {
     isExternalModuleReference: predicate('external'), isImportTypeNode: predicate('import-type'),
     isLiteralTypeNode: predicate('literal-type'), isCallExpression: predicate('call'),
     isIdentifier: predicate('identifier'), isStringLiteralLike: predicate('string'),
+    isMetaProperty: predicate('meta'), isPropertyAccessExpression: predicate('dot'),
+    skipOuterExpressions(node) {
+      while (node.kind === 'wrapper') node = node.expression;
+      return node;
+    },
     forEachChild(node, visit) { for (const item of node.children || []) visit(item); }
   };
+}
+
+function metaAccess(kind, name) {
+  const meta = { kind: 'meta', keywordToken: 'import-keyword' };
+  meta.parent = { kind, name: { text: name }, children: [meta] };
+  return meta.parent;
 }
 
 function fixture(form, name) {
   const literal = { kind: 'string', text: name };
   const variable = { kind: 'identifier', text: 'target' };
   const value = JSON.stringify(name);
+  const requireName = { kind: 'identifier', text: 'require' };
+  const wrappedRequire = { kind: 'wrapper', expression: { kind: 'wrapper', expression: requireName } };
   switch (form) {
     case 'import': return [`import ${value};`, { kind: 'import', moduleSpecifier: literal }];
+    case 'escaped-import': return [`import ${value.replace('.spec', '\\u002espec')};`,
+      { kind: 'import', moduleSpecifier: literal }];
     case 'export': return [`export * from ${value};`, { kind: 'export', moduleSpecifier: literal }];
     case 'equals': return [`import fixture = require(${value});`, { kind: 'external', expression: literal }];
     case 'type': return [`type Shape = import(${value}).Shape;`,
@@ -186,22 +202,42 @@ function fixture(form, name) {
     case 'import-dynamic': return ['void import(target);',
       { kind: 'call', expression: { kind: 'import-keyword' }, arguments: [variable] }];
     case 'require-dynamic': return ['void require(target);',
-      { kind: 'call', expression: { kind: 'identifier', text: 'require' }, arguments: [variable] }];
+      { kind: 'call', expression: requireName, arguments: [variable] }];
+    case 'wrapped-require': return [`void ((require))(${value});`,
+      { kind: 'call', expression: wrappedRequire, arguments: [literal] }];
+    case 'wrapped-dynamic-require': return ['void ((require as Function))(target);',
+      { kind: 'call', expression: wrappedRequire, arguments: [variable] }];
+    case 'meta-dot': return [`void import.meta.${name};`, metaAccess('dot', name)];
+    case 'meta-call': {
+      const access = metaAccess('dot', name);
+      return [`void import.meta.${name}('./synthetic/*.ts');`,
+        { kind: 'call', expression: access, children: [access] }];
+    }
+    case 'meta-bracket': return [`void import.meta[${value}];`, metaAccess('bracket', name)];
+    case 'meta-bare': return ['const metadata = import.meta;', metaAccess('initializer', name)];
     default: throw Error('Unknown AST fixture');
   }
 }
 
 const rejected = /imports a test or excluded generator/;
-const url = /Query, fragment or URL/;
+const specifier = /Unsupported or ambiguous TypeScript module reference/;
+const meta = /Only import.meta.url is supported/;
 const dynamic = /Dynamic module reference/;
 const cases = [
-  ...['', '.ts', '.js', '.mts', '.mjs', '.cts', '.cjs'].map((suffix) => ['import', './load.spec' + suffix, rejected]),
-  ...['?v=1', '?raw', '#frag'].map((suffix) => ['import', './load.spec.ts' + suffix, url]),
-  ['import', 'file://' + root + '/fixtures/generate/tasks.mjs', url],
-  ['import', 'https://example.invalid/synthetic.ts', url],
-  ['import', 'data:text/plain,synthetic', url],
-  ['import', 'node:fs?synthetic', url],
-  ['import', root + '/fixtures/sub/../generate/tasks.mjs', rejected],
+  ...['', '.ts', '.js', '.mts', '.mjs', '.cts', '.cjs', '.tsx', '.jsx', '.d.ts', '.fixture.ts']
+    .map((suffix) => ['import', './load.spec' + suffix, rejected]),
+  ['import', './load.SpEc.TsX', rejected],
+  ['escaped-import', './load.spec.jsx', rejected],
+  ['import', 'synthetic-spec-alias', rejected, root + '/fixtures/load.SPEC.jsx'],
+  ...['?v=1', '?raw', '#frag'].map((suffix) => ['import', './load.spec.ts' + suffix, specifier]),
+  ['import', 'file://' + root + '/fixtures/generate/tasks.mjs', specifier],
+  ['import', 'https://example.invalid/synthetic.ts', specifier],
+  ['import', 'data:text/plain,synthetic', specifier],
+  ['import', 'node:fs?synthetic', specifier],
+  ['import', root + '/fixtures/sub/../generate/tasks.mjs', specifier],
+  ...['./unit.%73pec.ts', './unit%20test.mjs', './neutral/%67enerated.ts', './neutral\\file.ts',
+    '/repo/synthetic.ts', '/@fs/work/repo/synthetic.ts', '/@id/synthetic', '', ' ./neutral.ts',
+    './neutral.ts\n', './neu\u0000tral.ts', './neutral//file.ts'].map((name) => ['import', name, specifier]),
   ['import', '../fixtures/sub/../generate/tasks.mjs', rejected],
   ['import', 'synthetic-fixture-alias', rejected, root + '/fixtures/sub/../generate/main.ts'],
   ['equals', './load.spec', rejected],
@@ -210,9 +246,22 @@ const cases = [
   ['import-literal', './load.spec.mts', rejected],
   ['import-dynamic', null, dynamic],
   ['require-dynamic', null, dynamic],
+  ['wrapped-require', './load.spec.ts', rejected],
+  ['wrapped-dynamic-require', null, dynamic],
+  ['wrapped-require', './generated/frozen'],
+  ['meta-call', 'glob', meta],
+  ['meta-call', 'globEager', meta],
+  ['meta-bracket', 'glob', meta],
+  ['meta-bare', null, meta],
+  ['meta-dot', 'url'],
   ['import', 'node:fs'],
+  ['import', 'node:fs/promises'],
+  ['import', 'ajv/dist/2020.js'],
+  ['import', '@scope/pkg/subpath'],
   ['import', './generated/frozen'],
   ['import', '../fixtures/load'],
+  ['import', './load.specimen.ts'],
+  ['import', './directory.spec/load.ts'],
   ['export', './generated/frozen'],
 ];
 
@@ -230,13 +279,12 @@ process.stdout.write(String(cases.length));
 
 class StaticGuardTests(unittest.TestCase):
     def test_import_forms_are_checked_without_executing_source(self):
-        node = Path('/usr/bin/node')
-        if not node.is_file():
-            self.skipTest('The static guard unit test requires a local Node executable')
+        node = shutil.which('node', path='/usr/bin:/usr/local/bin') or shutil.which('node')
+        self.assertIsNotNone(node, 'The static guard unit test requires an installed Node executable')
         script = str(run.TOOLING / 'guard.cjs')
-        command = [str(node), '-e', GUARD_CONTROL, script]
+        command = [node, '-e', GUARD_CONTROL, script]
         result = subprocess.run(command, capture_output=True, check=True, timeout=15)
-        self.assertEqual(result.stdout, b'27')
+        self.assertEqual(result.stdout, b'59')
         self.assertFalse(result.stderr)
         provided = os.environ.get('OC_TS_PROOF_TARBALLS')
         if provided:
@@ -253,7 +301,7 @@ class StaticGuardTests(unittest.TestCase):
                 self.assertLessEqual(len(module), run.TARBALL_LIMIT)
                 compiler.write_bytes(module)
                 result = subprocess.run([*command, str(compiler)], capture_output=True, check=True, timeout=15)
-                self.assertEqual(result.stdout, b'27')
+                self.assertEqual(result.stdout, b'59')
                 self.assertFalse(result.stderr)
 
 
@@ -286,6 +334,15 @@ class InputTests(unittest.TestCase):
             self.assertFalse(run.safe_source_path(path))
         for pragma in ('// V8 IgNoRe Next', '/* c8\nignore */', '// istanbul ignore file', '// node:coverage ignore'):
             self.assertIsNotNone(run.PRAGMA.search(pragma))
+
+    def test_spec_filename_marker_excludes_coverage_sources(self):
+        root = f'{run.LIB}/contract'
+        for filename in ('load.spec', 'load.spec.ts', 'load.spec.tsx', 'load.SPEC.jsx', 'load.SpEc.fixture.ts'):
+            with self.subTest(filename=filename):
+                self.assertFalse(run.measured_path(f'{root}/{filename}'))
+        for filename in ('load.specimen.ts', 'directory.spec/load.ts'):
+            with self.subTest(filename=filename):
+                self.assertTrue(run.measured_path(f'{root}/{filename}'))
 
     def test_multiline_coverage_ignore_pragmas(self):
         for pragma in ('/* v8\n * ignore next */', '/* C8\r\n** IGNORE start */',

@@ -47,6 +47,7 @@ SHA = re.compile(r'[0-9a-f]{40}', re.ASCII)
 COMPONENT = re.compile(r'[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]*', re.ASCII)
 PACKAGE = re.compile(r'(?:@[a-z0-9_][a-z0-9_.-]*/)?[a-z0-9_][a-z0-9_.-]*', re.ASCII)
 VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?', re.ASCII)
+SPEC_FILENAME = re.compile(r'\.spec(?:\.|$)', re.IGNORECASE | re.ASCII)
 PRAGMA = re.compile(r'\b(?:v8|c8|istanbul)[ \t\r\n*]+ignore\b|\bnode[ \t]*:[ \t]*coverage\b', re.IGNORECASE | re.ASCII)
 GIT_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0'}
@@ -203,7 +204,7 @@ def safe_source_path(path):
 
 def measured_path(path):
     return any(belongs(path, root) for root in CODE_ROOTS) and path.endswith('.ts') and not (
-        path.endswith(('.spec.ts', '.d.ts')) or path.startswith(EXCLUDED_CODE))
+        path.endswith('.d.ts') or SPEC_FILENAME.search(PurePosixPath(path).name) or path.startswith(EXCLUDED_CODE))
 
 
 def source_entries(root, revision):
