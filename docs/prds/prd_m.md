@@ -223,9 +223,11 @@ In order:
       [prd_k](prd_k.md#later-runtime-layout) and is needed before the Wave 1 daemon port, not
       before steps 2 to 5.
 - [ ] **Step 2: seed the common base** ([prd_m3a3](prd_m3a3.md#skeleton)). Generate the stock
-      `sv create` project in that home with the settled add-ons only, without installing, and
-      with async Svelte on. Record the pinned command sequence and the generator manifest.
-      Resolve the base into a candidate lockfile, review that exact graph under
+      `sv create` project in a clean scratch directory with the settled add-ons only, without
+      installing, and with async Svelte on; record the pinned command sequence and generator
+      manifest from that clean output, assert zero path collision with the already-merged
+      `apps/dashboard/src/lib/{contract,fixtures}/` trees, and overlay generator-owned files into
+      `apps/dashboard/`. Resolve the base into a candidate lockfile, review that exact graph under
       [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
       not in the base. Nothing is built on it yet. The resolve is a networked step: it waits for
       the [egress relay](#wave-0-egress-relay) below.
@@ -251,13 +253,16 @@ In order:
 Who starts when:
 
 - **Critical path.** Steps 2 to 4 each resolve or install packages, which are networked steps, and
-  they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (about 3 to 5
-  weeks of work and about 4 to 7 calendar weeks on Linux, counting its first spike and the Gate 1
-  and Gate 2 reviews with their fix rounds; rough, from the
-  [Part 1 estimate](prd_l1a.md#estimate-for-part-1)). The contract and fixtures merge
-  into the code home only after step 2, and every later UI stream waits for step 4 or 5, so they
-  wait too. Contract, fixture, design and host work does not. Whether to wait or to take an interim
-  path for the lockfile-only resolve is a decision for the operator (see the relay item below).
+  they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (Slice 1A
+  `oc_egress/` merged in `#305`; Slice 1B `tools/dashboard/box.py` wiring queued behind PR `#235`;
+  operator decided on `2026-12-03` to wait for the `registries-only` slice rather than take an
+  interim trusted-fetcher exception). Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
+  are already merged on `main` (Step 2A generates `sv create` in scratch, captures
+  `GENERATOR.manifest` from clean generator output, asserts zero path collision, and overlays
+  generator-owned files into `apps/dashboard/`). Every later UI stream waits for step 4 or 5.
+  Contract, fixture, design, host, and non-networked Gate 1 / style-guide drafting work do not wait
+  ([Wave 0 Steps 2–5 Gate 1 walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md),
+  [draft style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md)).
 - Drafting the style guide can begin during steps 2 and 3. It is finished in step 4.
 - The conversion lane starts after step 4. It builds presentational components, which read no
   data.
@@ -276,46 +281,50 @@ In parallel with those steps:
       ([prd_i](prd_i.md)), so it is built once for both. It has open decisions and a first spike
       in [prd_l1a](prd_l1a.md#decisions-and-open-items). Steps that need no network (the scaffold
       without install, the contract, fixtures, design) do not wait.
-      - [ ] (decision needed) **Interim path for the lockfile review.** What is wrong with
-            running a resolve now: a package manager's own fetches are chosen by third-party
-            registry data. A dependency can be a tarball URL, a git URL or a file or link spec, so
-            "it runs no package code" does not make the network safe. Registry data **chooses
-            destinations**. The narrowest network `box.py` uses today is none, and a resolve
-            cannot run without network. So until the relay exists it cannot run in a box at all.
+      - [x] **Interim path for the lockfile review (decided 2026-12-03: wait for `PRD L1a`
+            Slice 1 `registries-only` proxy).** What is wrong with running a resolve now: a package
+            manager's own fetches are chosen by third-party registry data. A dependency can be a
+            tarball URL, a git URL or a file or link spec, so "it runs no package code" does not
+            make the network safe. Registry data **chooses destinations**. The narrowest network
+            `box.py` uses today is none, and a resolve cannot run without network. So until the
+            relay exists it cannot run in a box at all.
             Two options:
-            - **Wait for the relay's `registries-only` slice** (recommended: that slice is exactly
-              the control, and the generator and the installs of steps 3 and 4 need it anyway).
-              Pros: every step runs in a box. Cons: steps 2 to 5 and the UI streams start about
-              4 to 7 weeks later; no extra work.
-            - **A trusted-fetcher exception**, recorded as a one-off and not a box: a pinned
-              package-manager image with an **empty `HOME`** and no host `~/.npmrc` or other host
-              file, the registry pinned, `--package-lock-only --ignore-scripts` (no package code),
-              and **non-registry specs refused anywhere in the tree**: git URLs, **GitHub-style
-              shorthand** (`user/repo`, `github:`, `gitlab:`, `bitbucket:`), tarball URLs, file and
-              `link:` specs. Refuse them by package-manager configuration where it exists (pnpm has
-              a setting for exotic transitive specs; **npm's support is unverified** and must be
-              checked first), or by scanning the package metadata before any fetch. The scan is
-              **resolver-grade work**: it has to check every version a range could select, so it is
-              estimated separately below. It still needs network, so it runs with
-              the network a trusted fetcher needs, which is the residual PR #235 refuses for its
-              own boxes. The generator (`sv create`, which downloads and runs a package) is not
-              part of it: it waits, or runs from a reviewed, pinned tarball with its dependency
-              closure inside a `--network none` box. Optionally the trusted side prefetches the
-              reviewed lockfile's tarballs so steps 3 and 4 install offline in `--network none`
-              boxes; the prefetch fetches **only the lockfile's `resolved` URLs on the pinned
-              registry host**, checks **every integrity hash**, and never follows a redirect off
-              that host. It unblocks the lockfile resolve and review of steps 2 and 4 and, with the
-              prefetch, the installs of steps 3 and 4. It does not unblock the generator, browser
-              downloads or image builds. Pros: starts the lockfile review now. Cons: a package
-              manager runs with network outside the relay; the refusal of non-registry specs
-              narrows but does not remove the residual; extra trusted-side code. Time: 2 to 3 days
-              for the resolve with a package manager that can refuse the specs, or 4 to 6 days with
-              the pre-scan, plus 2 to 3 for the prefetch. Neither changes PR #235's refusal.
+            - **Wait for the relay's `registries-only` slice (chosen 2026-12-03; recommended)** —
+              that slice is exactly the control, and the generator and the installs of steps 3 and
+              4 need it anyway. `oc_egress/` Slice 1A is merged in `#305`; Slice 1B (`box.py`
+              wiring) follows PR `#235`. Every networked step runs in a box with zero trusted-fetcher
+              exception.
+            - **A trusted-fetcher exception (not chosen)**, recorded as a one-off and not a box: a
+              pinned package-manager image with an **empty `HOME`** and no host `~/.npmrc` or other
+              host file, the registry pinned, `--package-lock-only --ignore-scripts` (no package
+              code), and **non-registry specs refused anywhere in the tree**: git URLs,
+              **GitHub-style shorthand** (`user/repo`, `github:`, `gitlab:`, `bitbucket:`), tarball
+              URLs, file and `link:` specs. Refuse them by package-manager configuration where it
+              exists (pnpm has a setting for exotic transitive specs; **npm's support is unverified**
+              and must be checked first), or by scanning the package metadata before any fetch. The
+              scan is **resolver-grade work**: it has to check every version a range could select,
+              so it is estimated separately below. It still needs network, so it runs with the
+              network a trusted fetcher needs, which is the residual PR #235 refuses for its own
+              boxes. The generator (`sv create`, which downloads and runs a package) is not part of
+              it: it waits, or runs from a reviewed, pinned tarball with its dependency closure
+              inside a `--network none` box. Optionally the trusted side prefetches the reviewed
+              lockfile's tarballs so steps 3 and 4 install offline in `--network none` boxes; the
+              prefetch fetches **only the lockfile's `resolved` URLs on the pinned registry host**,
+              checks **every integrity hash**, and never follows a redirect off that host. It
+              unblocks the lockfile resolve and review of steps 2 and 4 and, with the prefetch, the
+              installs of steps 3 and 4. It does not unblock the generator, browser downloads or
+              image builds. Pros: starts the lockfile review now. Cons: a package manager runs with
+              network outside the relay; the refusal of non-registry specs narrows but does not
+              remove the residual; extra trusted-side code. Time: 2 to 3 days for the resolve with
+              a package manager that can refuse the specs, or 4 to 6 days with the pre-scan, plus
+              2 to 3 for the prefetch. Neither changes PR #235's refusal.
 - [ ] **Shared UI contract and one fixture set**
       ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)). Every view stream builds against the
-      fixtures and every host stream against the contract. The lane drafts in its own branch
-      from the start. It merges into the code home only after step 2, so the generator runs in
-      an empty directory. It owns the contract and the fixtures. The typed client is step 5.
+      fixtures and every host stream against the contract. Core contract and fixture files under
+      `apps/dashboard/src/lib/{contract,fixtures}/` are already merged on `main` (Step 2A generates
+      `sv create` in a clean scratch directory so `GENERATOR.manifest` covers generator-owned files
+      only, asserts zero path collision, and overlays generator-owned files into `apps/dashboard/`).
+      It owns the contract and the fixtures. The typed client is step 5.
 - [ ] **Design supplement** ([prd_m3a1](prd_m3a1.md#design-supplement)) for the screens the
       locked design lacks. [Reserved: Dashboard design.]
 - The workflow-side Wave 0 items in [prd_n](prd_n.md#wave-0-prove-and-decide).
@@ -438,9 +447,10 @@ Decisions:
   reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
 - Whether the managed-tier workspace lockout should cover only the product floor: open, for
   the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
-- Network egress: the relay and credential broker decisions are open in
-  [prd_l1a](prd_l1a.md#decisions-and-open-items), and the interim path for the Wave 0 lockfile
-  review is open in [Wave 0](#wave-0-egress-relay). Both are for the operator.
+- Network egress: Part 1 relay decisions are recorded in
+  [prd_l1a](prd_l1a.md#decisions-and-open-items) (Part 2 credential broker decisions remain open),
+  and the Wave 0 lockfile interim path is decided (`2026-12-03`: wait for `PRD L1a` Slice 1
+  `registries-only` proxy, no trusted-fetcher exception; [Wave 0](#wave-0-egress-relay)).
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).
