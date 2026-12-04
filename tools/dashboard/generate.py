@@ -107,6 +107,7 @@ PRESEED_PREFIXES = ('src/lib/contract/', 'src/lib/fixtures/')
 PRESEED_ANCESTORS = ('src', 'src/lib', 'src/lib/contract', 'src/lib/fixtures')
 PRESEED_MAX_ENTRIES = 2000
 PRESEED_MAX_DEPTH = 32
+PRESEED_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 PRESEED_PART_CHARS = r'[A-Za-z0-9._-]+'
 PRESEED_FORBIDDEN_DIR_PATTERN = r'(?i)node_modules'
 PRESEED_FORBIDDEN_BASE_PATTERN = (
@@ -726,7 +727,7 @@ def _is_preseed_relpath(rel):
     return True
 
 
-def _read_preseed_file(dir_fd, name, rel):
+def _read_preseed_file(dir_fd, name, rel, max_bytes=MAX_FILE):
     """Read and hash one regular non-executable pre-seeded file relative to dir_fd without following links."""
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
@@ -735,16 +736,32 @@ def _read_preseed_file(dir_fd, name, rel):
             raise GenError('pre-seed tree holds a non-regular file: ' + ascii(rel))
         if st.st_mode & 0o111:
             raise GenError('pre-seed file is executable: ' + ascii(rel))
+        cap = min(MAX_FILE, max_bytes)
         with os.fdopen(fd, 'rb', closefd=False) as fh:
-            data = fh.read(MAX_FILE + 1)
+            data = fh.read(cap + 1)
     finally:
         os.close(fd)
     if len(data) > MAX_FILE:
         raise GenError('pre-seed file too large: ' + ascii(rel))
-    return sha256_hex(data)
+    if len(data) > max_bytes:
+        raise GenError('pre-seed tree exceeds total size limit')
+    return sha256_hex(data), stat.S_IMODE(st.st_mode), len(data)
 
 
-def _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, depth):
+def _read_bounded_dir_names(dir_fd, seen):
+    """Enumerate directory entries incrementally via scandir up to the remaining entry budget, then sort."""
+    names = []
+    with os.scandir(dir_fd) as it:
+        for entry in it:
+            if len(seen) >= PRESEED_MAX_ENTRIES:
+                raise GenError('pre-seed tree exceeds entry limit')
+            seen.append(None)
+            names.append(entry.name)
+    names.sort(key=os.fsencode)
+    return names
+
+
+def _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, sizes, depth):
     """Validate and descend into one directory inside a pre-seeded apps/dashboard tree."""
     if depth >= PRESEED_MAX_DEPTH:
         raise GenError('pre-seed tree exceeds depth limit')
@@ -753,40 +770,40 @@ def _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, depth):
     before = len(hashes)
     sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
-        _walk_preseed_dir(sub_fd, child_rel, hashes, seen, depth + 1)
+        _walk_preseed_dir(sub_fd, child_rel, hashes, seen, sizes, depth + 1)
     finally:
         os.close(sub_fd)
     if len(hashes) == before:
         raise GenError('pre-seed tree holds empty directory: ' + ascii(child_rel))
 
 
-def _scan_preseed_entry(dir_fd, name, child_rel, hashes, seen, depth):
+def _scan_preseed_entry(dir_fd, name, child_rel, hashes, seen, sizes, depth):
     """Validate one directory entry inside a pre-seeded apps/dashboard tree without following links."""
     try:
         os.fsencode(child_rel).decode('utf-8')
     except UnicodeError as exc:
         raise GenError('pre-seed path is not UTF-8: ' + ascii(child_rel)) from exc
-    if len(seen) >= PRESEED_MAX_ENTRIES:
-        raise GenError('pre-seed tree exceeds entry limit')
-    seen.append(None)
     st = os.lstat(name, dir_fd=dir_fd)
     if stat.S_ISLNK(st.st_mode):
         raise GenError('pre-seed tree holds a symlink: ' + ascii(child_rel))
     if stat.S_ISDIR(st.st_mode):
-        _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, depth)
+        _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, sizes, depth)
         return
     if not stat.S_ISREG(st.st_mode):
         raise GenError('pre-seed tree holds a non-regular file: ' + ascii(child_rel))
     if not _is_preseed_relpath(child_rel):
         raise GenError('pre-seed tree holds unexpected file: ' + ascii(child_rel))
-    hashes.append((child_rel, _read_preseed_file(dir_fd, name, child_rel)))
+    remaining = PRESEED_MAX_TOTAL_BYTES - sum(sizes)
+    digest, mode, size = _read_preseed_file(dir_fd, name, child_rel, remaining)
+    sizes.append(size)
+    hashes.append((child_rel, digest, mode))
 
 
-def _walk_preseed_dir(dir_fd, rel, hashes, seen, depth):
+def _walk_preseed_dir(dir_fd, rel, hashes, seen, sizes, depth):
     """Recursively validate a pre-seeded apps/dashboard tree without following symlinks."""
-    for name in sorted(os.listdir(dir_fd), key=os.fsencode):
+    for name in _read_bounded_dir_names(dir_fd, seen):
         child_rel = rel + '/' + name if rel else name
-        _scan_preseed_entry(dir_fd, name, child_rel, hashes, seen, depth)
+        _scan_preseed_entry(dir_fd, name, child_rel, hashes, seen, sizes, depth)
 
 
 def scan_preseed_tree(dest):
@@ -801,8 +818,9 @@ def scan_preseed_tree(dest):
         raise GenError('target is a link or not a directory: ' + ascii(dest)) from exc
     hashes = []
     seen = []
+    sizes = []
     try:
-        _walk_preseed_dir(root_fd, '', hashes, seen, 0)
+        _walk_preseed_dir(root_fd, '', hashes, seen, sizes, 0)
     finally:
         os.close(root_fd)
     if not hashes:
@@ -810,9 +828,24 @@ def scan_preseed_tree(dest):
     return hashes
 
 
-def _open_dir_chain_nofollow(dest, rel_parts):
+def _open_existing_dir_chain_nofollow(dest, rel_parts):
+    """Open each existing directory component below dest without following links; caller closes returned fd."""
+    cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for part in rel_parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+            old, cur = cur, nxt
+            os.close(old)
+    except BaseException:
+        os.close(cur)
+        raise
+    return cur
+
+
+def _open_dir_chain_nofollow(dest, rel_parts, created_dirs=None):
     """Open or create each directory component below dest without following links; caller closes returned fd."""
     cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    prefix = []
     try:
         for part in rel_parts:
             created = False
@@ -824,7 +857,11 @@ def _open_dir_chain_nofollow(dest, rel_parts):
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
             old, cur = cur, nxt
             os.close(old)
+            prefix.append(part)
             if created:
+                if created_dirs is not None:
+                    st = os.fstat(cur)
+                    created_dirs.append((tuple(prefix), st.st_dev, st.st_ino))
                 os.fchmod(cur, 0o755)
     except BaseException:
         os.close(cur)
@@ -832,9 +869,78 @@ def _open_dir_chain_nofollow(dest, rel_parts):
     return cur
 
 
+def _unlink_verified(dest, parts, dev, ino, is_dir):
+    """Remove one newly created file or empty dir only if lstat matches its recorded (dev, ino) and type."""
+    try:
+        dir_fd = _open_existing_dir_chain_nofollow(dest, parts[:-1])
+    except OSError:
+        return
+    try:
+        st = os.lstat(parts[-1], dir_fd=dir_fd)
+        want = stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)
+        if want and st.st_dev == dev and st.st_ino == ino:
+            if is_dir:
+                os.rmdir(parts[-1], dir_fd=dir_fd)
+            else:
+                os.unlink(parts[-1], dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _rollback_created(dest, created_files, created_dirs, created_root):
+    """Best-effort rollback of only verified newly created files and directories from a failed publication."""
+    for parts, dev, ino in reversed(created_files):
+        _unlink_verified(dest, parts, dev, ino, False)
+    for parts, dev, ino in reversed(created_dirs):
+        _unlink_verified(dest, parts, dev, ino, True)
+    if created_root is not None:
+        try:
+            st = os.lstat(dest)
+            if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == created_root:
+                os.rmdir(dest)
+        except OSError:
+            pass
+
+
+def _verify_preseed_entries(dest, preseed):
+    """Revalidate every pre-seeded file's regular type, non-executable mode, and SHA-256 without following links."""
+    for rel, want_sha, want_mode in preseed:
+        msg = 'pre-seed file changed during overlay: ' + ascii(rel)
+        parts = rel.split('/')
+        try:
+            dir_fd = _open_existing_dir_chain_nofollow(dest, parts[:-1])
+        except OSError as exc:
+            raise GenError(msg) from exc
+        try:
+            got_sha, got_mode, _size = _read_preseed_file(dir_fd, parts[-1], rel, MAX_FILE)
+        except (OSError, GenError) as exc:
+            raise GenError(msg) from exc
+        finally:
+            os.close(dir_fd)
+        if got_sha != want_sha or got_mode != want_mode:
+            raise GenError(msg)
+
+
+def _write_file_at(dest, rel, data, mode, created_files, created_dirs):
+    """Create one new regular file under dest without following links and record its verified (dev, ino)."""
+    parts = rel.split('/')
+    dir_fd = _open_dir_chain_nofollow(dest, parts[:-1], created_dirs)
+    try:
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(fd, 'wb') as fh:
+        st = os.fstat(fh.fileno())
+        created_files.append((tuple(parts), st.st_dev, st.st_ino))
+        fh.write(data)
+        os.fchmod(fh.fileno(), mode)
+
+
 def _check_overlay_collisions(dest, entries, preseed):
     """Fail closed when any generated or record path collides with an existing entry or nests beneath a pre-seeded file."""
-    preseed_paths = {p for p, _ in preseed}
+    preseed_paths = {p for p, _sha, _mode in preseed}
     for rel in [e[0] for e in entries] + list(RECORD_FILES):
         parts = rel.split('/')
         ancestors = ['/'.join(parts[:i]) for i in range(1, len(parts))]
@@ -843,7 +949,7 @@ def _check_overlay_collisions(dest, entries, preseed):
 
 
 def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed):
-    """Prepare dest for generated files; returns pre-seed (rel, sha256) pairs when overlaying, or None."""
+    """Prepare dest for generated files; returns (preseed, created_root) for verified rollback."""
     parent = os.path.dirname(dest)
     for part in (os.path.dirname(parent), parent):
         if os.path.islink(part):
@@ -855,7 +961,7 @@ def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed):
         if expected_preseed is not None and preseed != expected_preseed:
             raise GenError('pre-seed tree changed before overlay')
         _check_overlay_collisions(dest, entries, preseed)
-        return preseed
+        return preseed, None
     if os.path.lexists(dest):
         raise GenError('target exists: ' + ascii(dest))
     parent_existed = os.path.isdir(parent)
@@ -864,37 +970,52 @@ def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed):
         os.chmod(parent, 0o755)
     os.mkdir(dest, 0o755)
     os.chmod(dest, 0o755)
-    return None
+    st = os.lstat(dest)
+    return None, (st.st_dev, st.st_ino)
 
 
-def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None):
-    """Write the generated files under dest (absent, or pre-seeded contract/fixtures when allow_overlay is True), never through a link."""
-    preseed = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed)
-    for rel, sha, _size, mode in entries:
-        data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
-        if sha256_hex(data) != sha:
-            raise GenError('a generated file changed while it was copied: ' + ascii(rel))
-        parts = rel.split('/')
-        dir_fd = _open_dir_chain_nofollow(dest, parts[:-1])
-        try:
-            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, int(mode, 8), dir_fd=dir_fd)
-        finally:
-            os.close(dir_fd)
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-            os.fchmod(fh.fileno(), int(mode, 8))
-    if preseed is not None:
-        for rel, want_sha in preseed:
-            got = _read_app_file(dest, rel)
-            if got is None or sha256_hex(got) != want_sha:
-                raise GenError('pre-seed file changed during overlay: ' + ascii(rel))
+def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None, records=()):
+    """Write generated files (and optional records) under dest, rolling back only verified new entries on failure."""
+    preseed, created_root = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed)
+    created_files = []
+    created_dirs = []
+    try:
+        for rel, sha, _size, mode in entries:
+            data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
+            if sha256_hex(data) != sha:
+                raise GenError('a generated file changed while it was copied: ' + ascii(rel))
+            _write_file_at(dest, rel, data, int(mode, 8), created_files, created_dirs)
+        for rec_name, rec_data in records:
+            _write_file_at(dest, rec_name, rec_data, 0o644, created_files, created_dirs)
+        if preseed is not None:
+            _verify_preseed_entries(dest, preseed)
+    except BaseException:
+        _rollback_created(dest, created_files, created_dirs, created_root)
+        raise
 
 
-def write_new(path, data, mode=0o644):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
-    with os.fdopen(fd, 'wb') as fh:
-        fh.write(data)
-        os.fchmod(fh.fileno(), mode)
+def _verify_committed_records(app, manifest_path, headers, entries, node_version, out):
+    """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs."""
+    try:
+        committed_text = manifest_path.read_text(encoding='utf-8')
+        committed_headers, committed = parse_manifest(committed_text)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GenError('cannot read the committed manifest: %s' % exc)
+    if render_manifest(committed_headers, [(p, v[0], v[1], v[2]) for p, v in committed.items()]) != committed_text:
+        raise GenError('the committed manifest is not in the canonical form the generator writes')
+    diffs = compare_manifests(committed_headers, committed, headers, entries_dict(entries))
+    if diffs:
+        out.write('FAIL the generator output differs from the committed manifest\n')
+        for d in diffs:
+            out.write('  ' + d + '\n')
+        return 1
+    record_bytes = _read_app_file(str(app), GENERATOR_MD)
+    if record_bytes is None:
+        raise GenError('GENERATOR.md is missing from apps/dashboard')
+    if record_bytes != generator_md(node_version).encode():
+        raise GenError('GENERATOR.md does not match the generator record')
+    out.write('OK the generator output equals the committed manifest (%d files)\n' % len(entries))
+    return 0
 
 
 def run_generator(repo, ctx, out):
@@ -921,26 +1042,14 @@ def run_generator(repo, ctx, out):
                 for d in diffs:
                     out.write('  ' + d + '\n')
                 return 1
-            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed)
-            write_new(str(manifest_path), render_manifest(headers, entries).encode())
-            write_new(str(app / GENERATOR_MD), generator_md(ctx.node_version).encode())
+            records = (
+                (GENERATOR_MANIFEST, render_manifest(headers, entries).encode()),
+                (GENERATOR_MD, generator_md(ctx.node_version).encode()),
+            )
+            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records)
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
             return 0
-        try:
-            committed_text = manifest_path.read_text(encoding='utf-8')
-            committed_headers, committed = parse_manifest(committed_text)
-        except (OSError, UnicodeDecodeError) as exc:
-            raise GenError('cannot read the committed manifest: %s' % exc)
-        if render_manifest(committed_headers, [(p, v[0], v[1], v[2]) for p, v in committed.items()]) != committed_text:
-            raise GenError('the committed manifest is not in the canonical form the generator writes')
-        diffs = compare_manifests(committed_headers, committed, headers, entries_dict(entries))
-        if diffs:
-            out.write('FAIL the generator output differs from the committed manifest\n')
-            for d in diffs:
-                out.write('  ' + d + '\n')
-            return 1
-        out.write('OK the generator output equals the committed manifest (%d files)\n' % len(entries))
-        return 0
+        return _verify_committed_records(app, manifest_path, headers, entries, ctx.node_version, out)
     finally:
         if not ctx.remove_scratch(scratch):
             out.write('NOTICE Podman did not confirm the removal of the generator box; the next box.py start removes it (its reaper)\n')

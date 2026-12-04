@@ -404,7 +404,7 @@ class PreSeedOverlay(Env):
             self.skipTest('apps/dashboard is already seeded')
         hashes = gen.scan_preseed_tree(str(app))
         self.assertGreaterEqual(len(hashes), 200)
-        self.assertTrue(all(rel.startswith(gen.PRESEED_PREFIXES) for rel, _ in hashes))
+        self.assertTrue(all(rel.startswith(gen.PRESEED_PREFIXES) and (mode & 0o111) == 0 for rel, _sha, mode in hashes))
 
     def test_preseed_rejects_empty_unexpected_symlink_executable_oversize_nonutf8_and_fifo(self):
         # Empty apps/dashboard (zero entries) still fails closed before launching a box
@@ -510,12 +510,49 @@ class PreSeedOverlay(Env):
             with self.assertRaisesRegex(gen.GenError, 'pre-seed file too large'):
                 gen.scan_preseed_tree(str(app5))
 
-        # Entry limit exceeded
+        # Entry limit exceeded incrementally via os.scandir without materializing the full directory
         sub6 = scratch(self) / 'repo'
         app6, _ = self.seed_preseed(sub6)
-        with mock.patch.object(gen, 'PRESEED_MAX_ENTRIES', 2):
+        for i in range(15):
+            (app6 / 'src' / 'lib' / 'contract' / ('extra_%02d.ts' % i)).write_bytes(b'x\n')
+        real_scandir = os.scandir
+        yielded = []
+
+        class CountingScan:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                item = next(self._inner)
+                yielded.append(item.name)
+                return item
+
+        with mock.patch.object(gen, 'PRESEED_MAX_ENTRIES', 7), \
+                mock.patch.object(os, 'scandir', side_effect=lambda fd: CountingScan(real_scandir(fd))):
             with self.assertRaisesRegex(gen.GenError, 'exceeds entry limit'):
                 gen.scan_preseed_tree(str(app6))
+        self.assertLessEqual(len(yielded), 8)
+
+        # Cumulative byte budget exceeded even when each individual file is below MAX_FILE
+        sub_bytes = scratch(self) / 'repo'
+        self.seed_preseed(sub_bytes, {
+            'src/lib/contract/a.ts': b'a' * 10,
+            'src/lib/contract/b.ts': b'b' * 10,
+            'src/lib/contract/c.ts': b'c' * 10,
+        })
+        with mock.patch.object(gen, 'PRESEED_MAX_TOTAL_BYTES', 25):
+            with self.assertRaisesRegex(gen.GenError, 'exceeds total size limit'):
+                gen.scan_preseed_tree(str(sub_bytes / 'apps' / 'dashboard'))
 
         # Non-regular file (FIFO in directory walk AND direct _read_preseed_file TOCTOU guard)
         sub7 = scratch(self) / 'repo'
@@ -572,7 +609,7 @@ class PreSeedOverlay(Env):
 
         # Snapshot drift between initial scan and overlay is refused before any write
         with self.assertRaisesRegex(gen.GenError, 'pre-seed tree changed before overlay'):
-            gen.copy_generated(str(top / 'src'), ok_entries, str(app), True, [('src/lib/contract/parse.ts', '0' * 64)])
+            gen.copy_generated(str(top / 'src'), ok_entries, str(app), True, [('src/lib/contract/parse.ts', '0' * 64, 0o644)])
         self.assertFalse((app / 'README.md').exists())
 
         # _open_dir_chain_nofollow fails closed on non-directory component and closes fd
@@ -594,18 +631,95 @@ class PreSeedOverlay(Env):
         self.assertEqual(len(closed_fds), 2)
         (app / 'fresh_dir_for_fchmod').rmdir()
 
-        # Post-overlay tamper detection catches modified or vanished pre-seed file
-        with mock.patch.object(gen, '_read_app_file', return_value=b'tampered'):
-            with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
-                gen.copy_generated(str(top / 'src'), ok_entries, str(app), True)
+        # Post-overlay revalidation catches executable mode drift, non-executable mode drift, byte tamper, vanished file, and vanished parent dir
+        real_write = gen._write_file_at
+        for mutate in (
+            lambda root: os.chmod(root / 'src' / 'lib' / 'contract' / 'parse.ts', 0o755),
+            lambda root: os.chmod(root / 'src' / 'lib' / 'contract' / 'parse.ts', 0o600),
+            lambda root: (root / 'src' / 'lib' / 'contract' / 'parse.ts').write_bytes(b'tampered'),
+            lambda root: (root / 'src' / 'lib' / 'contract' / 'parse.ts').unlink(),
+            lambda root: shutil.rmtree(root / 'src' / 'lib' / 'contract'),
+        ):
+            case_top = scratch(self)
+            (case_top / 'src').mkdir()
+            (case_top / 'src' / 'README.md').write_bytes(b'readme')
+            case_app, _ = self.seed_preseed(case_top / 'repo')
 
-        top2 = scratch(self)
-        (top2 / 'src').mkdir()
-        (top2 / 'src' / 'README.md').write_bytes(b'readme')
-        app2, _ = self.seed_preseed(top2 / 'repo')
-        with mock.patch.object(gen, '_read_app_file', return_value=None):
-            with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
-                gen.copy_generated(str(top2 / 'src'), ok_entries, str(app2), True)
+            def write_then_mutate(dest, rel, data, mode, created_files, created_dirs, _m=mutate, _a=case_app):
+                real_write(dest, rel, data, mode, created_files, created_dirs)
+                _m(_a)
+
+            with mock.patch.object(gen, '_write_file_at', side_effect=write_then_mutate):
+                with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
+                    gen.copy_generated(str(case_top / 'src'), ok_entries, str(case_app), True)
+            # Failed overlay rolls back newly created README.md
+            self.assertFalse((case_app / 'README.md').exists())
+
+    def test_interrupted_overlay_rollback_safe_retry_and_subsequent_record_verification(self):
+        # Simulate failure while writing GENERATOR.md (after generated files and GENERATOR.manifest were written)
+        app, seeded = self.seed_preseed(self.repo)
+        real_write = gen._write_file_at
+
+        def fail_on_generator_md(dest, rel, data, mode, created_files, created_dirs):
+            if rel == gen.GENERATOR_MD:
+                raise OSError('simulated disk full')
+            return real_write(dest, rel, data, mode, created_files, created_dirs)
+
+        with mock.patch.object(gen, '_write_file_at', side_effect=fail_on_generator_md):
+            with self.assertRaisesRegex(OSError, 'simulated disk full'):
+                self.run_gen(FakeBox())
+
+        # Every newly created file and directory was rolled back; pre-seeded files remain untouched
+        self.assertFalse((app / gen.GENERATOR_MANIFEST).exists())
+        self.assertFalse((app / gen.GENERATOR_MD).exists())
+        self.assertFalse((app / 'package.json').exists())
+        self.assertFalse((app / 'src' / 'routes').exists())
+        for rel, body in seeded.items():
+            self.assertEqual((app / rel).read_bytes(), body)
+
+        # Retry succeeds cleanly on the rolled-back tree and publishes both records
+        code, out = self.run_gen(FakeBox())
+        self.assertEqual(code, 0, out)
+        self.assertTrue((app / gen.GENERATOR_MANIFEST).is_file())
+        self.assertTrue((app / gen.GENERATOR_MD).is_file())
+
+        # Subsequent run independently verifies GENERATOR.md (missing or tampered fails closed)
+        (app / gen.GENERATOR_MD).unlink()
+        with self.assertRaisesRegex(gen.GenError, 'GENERATOR.md is missing'):
+            self.run_gen(FakeBox())
+        (app / gen.GENERATOR_MD).write_text('tampered\n', encoding='utf-8')
+        with self.assertRaisesRegex(gen.GenError, 'GENERATOR.md does not match'):
+            self.run_gen(FakeBox())
+
+        # Non-overlay failure rolls back newly created apps/dashboard root, and rollback refuses to unlink mismatched inodes
+        top = scratch(self)
+        (top / 'src').mkdir()
+        (top / 'src' / 'a.txt').write_bytes(b'a')
+        (top / 'src' / 'sub').mkdir()
+        (top / 'src' / 'sub' / 'b.txt').write_bytes(b'b')
+        bad_entries = [
+            ('a.txt', gen.sha256_hex(b'a'), 1, '644'),
+            ('sub/b.txt', '0' * 64, 1, '644'),
+        ]
+        target = top / 'fresh' / 'apps' / 'dashboard'
+        with self.assertRaisesRegex(gen.GenError, 'changed while it was copied'):
+            gen.copy_generated(str(top / 'src'), bad_entries, str(target))
+        self.assertFalse(target.exists())
+
+        # Direct rollback checks: preserves inode-mismatched file, tolerates missing parent/file and non-empty root
+        rb = scratch(self) / 'rb'
+        rb.mkdir()
+        kept = rb / 'kept.txt'
+        kept.write_bytes(b'keep')
+        gen._rollback_created(str(rb), [
+            (('kept.txt',), 0, 0),
+            (('missing_dir', 'x.txt'), 0, 0),
+            (('missing.txt',), 0, 0),
+        ], [], (0, 0))
+        self.assertTrue(kept.exists())
+        st_rb = os.lstat(rb)
+        gen._rollback_created(str(rb), [], [], (st_rb.st_dev, st_rb.st_ino))
+        self.assertTrue(rb.exists())
 
     def test_commit_check_rejects_bad_mode_or_forbidden_name_in_preseed_trees(self):
         from tools.dashboard.tests.test_generate import tree_files

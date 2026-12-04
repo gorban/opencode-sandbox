@@ -237,7 +237,7 @@ isfile islink isreg issparse items iter_child_nodes join keyring keys keyword kw
 lookup lstat lstrip machine makedirs match mkdir mkdtemp module name names new_scratch node node_dir node_opts node_version normpath open parent
 parents parse parse_args partition parts path pending persistent pop port prepare_work pw_dir query quick read read_bytes read_text readline
 readlink realpath refuse_in_sandbox relative_to remove_scratch removeprefix replace repo repo_root request resolve rest rev rmdir rmtree rsplit
-run run_box run_command run_supervised runner scheme scratch_parent search seek session sha1 sha256 sha512 size sort sparse split splitlines
+run run_box run_command run_supervised runner scandir scheme scratch_parent search seek session sha1 sha256 sha512 size sort sparse split splitlines
 st_dev st_ino st_mode st_mtime_ns st_nlink st_size st_uid start startswith stat status stdout strerror strip sub suite_environment
 suite_scratch supervise supervised_start symlink system targets touch type unlink update urlsplit username value values verify_node_root
 walk which with_name write write_bytes
