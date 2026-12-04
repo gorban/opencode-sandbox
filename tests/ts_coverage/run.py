@@ -43,6 +43,14 @@ SKIP_BLOB = 'ac50647c0dcab6b56404eccc262e747919f62c0a'
 SKIP_BEFORE = 'f4919ad5eecdd9b43154779c7bbdb6832bfa4a1f7e016a82dc24568c7fc500e7'
 SKIP_AFTER = '6416074c86625c59bfe9b0ee9c50f826ae6a117bd959f669150e9919652d0692'
 INVENTORY_SHA = 'd8a537959da29ff9ca9efa6b377c7db073a61dca06154b3e8fc1ced990b2b889'
+REVIEWED_SOURCES_SHA = 'd65874caf022ea0a1593eb7ea04704521d3e2f76bad436f8424bbb8d4bf23ad3'
+MAIN_SNAPSHOT = ('651ae33db758feafb19b68fd664350c4637f14718124230474fb9e75c83a6948',
+                 '1f9deb36a29df6565263d29c84407a94518a030ba7d844fa939ea18fe5822022')
+JS_SNAPSHOT = ('31d08cada87b20c9b4f36d1819746e1a0273382f96de1c598be182a2bfb069ab',
+               'e904c51877a275f5b9d655034c2ba7c35a271eb75a979210d91dd128b39453bd')
+JS_OVERLAY = {f'{LIB}/fixtures/generate/{name}.mjs' for name in ('commands', 'crew', 'negative')}
+SOURCE_MODE = '100644'
+SKIP_REPLACEMENT = b'it.skip' + SKIP_TITLE[2:]
 SHA = re.compile(r'[0-9a-f]{40}', re.ASCII)
 COMPONENT = re.compile(r'[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]*', re.ASCII)
 PACKAGE = re.compile(r'(?:@[a-z0-9_][a-z0-9_.-]*/)?[a-z0-9_][a-z0-9_.-]*', re.ASCII)
@@ -216,7 +224,7 @@ def source_entries(root, revision):
     for item in listing.decode('ascii').split('\0')[:-1]:
         fields, path = item.split('\t', 1)
         mode, entry_type, blob, size = fields.split()
-        require(mode == '100644' and entry_type == 'blob' and SHA.fullmatch(blob) and safe_source_path(path)
+        require(mode == SOURCE_MODE and entry_type == 'blob' and SHA.fullmatch(blob) and safe_source_path(path)
                 and any(belongs(path, prefix) for prefix in SOURCE_ROOTS) and path not in entries,
                 'Unexpected path or mode in the reviewed TypeScript source roots')
         length = int(size)
@@ -229,35 +237,98 @@ def source_entries(root, revision):
     return entries
 
 
-def stage_source(root, revision, target, inventory, declining):
+def manifest_digest(identities):
+    rows = [[path, SOURCE_MODE, size, digest] for path, (size, digest) in sorted(identities.items())]
+    document = json.dumps({'files': rows, 'schema': 1}, sort_keys=True, ensure_ascii=True, separators=(',', ':'))
+    return sha256((document + '\n').encode('ascii')).hexdigest()
+
+
+def manifest_identities(rows):
+    require(isinstance(rows, list), 'Reviewed TypeScript source manifest needs file rows')
+    identities = {}
+    previous = ''
+    total = 0
+    for row in rows:
+        require(isinstance(row, list) and len(row) == 4, 'Malformed reviewed TypeScript source row')
+        path, mode, size, digest = row
+        require(isinstance(path, str) and path > previous and safe_source_path(path) and mode == SOURCE_MODE
+                and any(belongs(path, root) for root in SOURCE_ROOTS), 'Invalid reviewed TypeScript source path or mode')
+        require(type(size) is int and 0 <= size <= SOURCE_LIMIT and isinstance(digest, str)
+                and re.fullmatch(r'[0-9a-f]{64}', digest), 'Invalid reviewed TypeScript source length or digest')
+        total += size
+        require(len(identities) < 320 and total <= SOURCE_TOTAL, 'Reviewed TypeScript source manifest exceeds its bounds')
+        identities[path] = size, digest
+        previous = path
+    return identities
+
+
+def reviewed_source_digests():
+    raw = bytes_at(TOOLING / 'reviewed-sources.json', 64 * 1024)
+    require(sha256(raw).hexdigest() == REVIEWED_SOURCES_SHA, 'Unexpected reviewed TypeScript source manifest')
+    document = read_json(raw)
+    require(isinstance(document, dict) and set(document) == {'schema', 'base', 'js_overlay'}
+            and type(document['schema']) is int and document['schema'] == 1, 'Malformed reviewed source manifest')
+    base = manifest_identities(document['base'])
+    overlay = manifest_identities(document['js_overlay'])
+    require(set(overlay) == JS_OVERLAY and all(path in base and base[path] != identity and path != SKIP_SPEC
+            and not measured_path(path) for path, identity in overlay.items()), 'Unexpected reviewed JavaScript overlay')
+    require(SKIP_SPEC in base and base[SKIP_SPEC][1] == SKIP_BEFORE, 'Unexpected reviewed declining preimage')
+    decline_size = base[SKIP_SPEC][0] + len(SKIP_REPLACEMENT) - len(SKIP_TITLE)
+    pairs = {}
+    for (positive, decline), snapshot in ((MAIN_SNAPSHOT, base), (JS_SNAPSHOT, base | overlay)):
+        require(manifest_digest(snapshot) == positive, 'Reviewed positive source manifest digest differs')
+        declining_snapshot = snapshot | {SKIP_SPEC: (decline_size, SKIP_AFTER)}
+        require(manifest_digest(declining_snapshot) == decline, 'Reviewed declining source manifest digest differs')
+        pairs[positive] = decline
+    return pairs
+
+
+def admit_source(root, revision, inventory, declining):
+    reviewed = reviewed_source_digests()
     entries = source_entries(root, revision)
     require({path for path in entries if measured_path(path)} == inventory.keys(),
             'The selected tree changes the reviewed TypeScript file inventory')
     require(sum(path.endswith('.spec.ts') and any(belongs(path, prefix) for prefix in CODE_ROOTS)
                 for path in entries) == 26, 'Unexpected TypeScript specification inventory')
-    target.mkdir(mode=0o700)
-    manifest = {}
+    contents = {}
+    identities = {}
     for path, (blob, size) in entries.items():
         data = git(root, 'cat-file', 'blob', blob, limit=size + 1)
         require(len(data) == size, 'Git source length changed while staging')
-        if declining and path == SKIP_SPEC:
-            require(blob == SKIP_BLOB and sha256(data).hexdigest() == SKIP_BEFORE and data.count(SKIP_TITLE) == 1,
-                    'The reviewed TypeScript declining control no longer matches its source')
-            data = data.replace(SKIP_TITLE, b'it.skip' + SKIP_TITLE[2:])
-            require(sha256(data).hexdigest() == SKIP_AFTER, 'The declining control changed unexpected source bytes')
-        destination = target / path
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_file(destination, data)
+        contents[path] = data
+        identities[path] = size, sha256(data).hexdigest()
+    positive = manifest_digest(identities)
+    require(positive in reviewed, 'Selected Git tree does not match a reviewed TypeScript source snapshot')
+    if declining:
+        data = contents[SKIP_SPEC]
+        require(entries[SKIP_SPEC][0] == SKIP_BLOB and identities[SKIP_SPEC][1] == SKIP_BEFORE
+                and data.count(SKIP_TITLE) == 1, 'The reviewed TypeScript declining control no longer matches its source')
+        data = data.replace(SKIP_TITLE, SKIP_REPLACEMENT)
+        digest = sha256(data).hexdigest()
+        require(digest == SKIP_AFTER, 'The declining control changed unexpected source bytes')
+        contents[SKIP_SPEC] = data
+        identities[SKIP_SPEC] = len(data), digest
+        require(manifest_digest(identities) == reviewed[positive], 'Declining source does not match its reviewed snapshot')
+
+    manifest = {}
+    for path, (size, digest) in identities.items():
+        lines = None
         if path in inventory:
-            text = data.decode('utf-8')
+            text = contents[path].decode('utf-8')
             require(not PRAGMA.search(text), 'Coverage-ignore directive in measured TypeScript')
             parts = re.split(r'\r\n|[\r\n\u2028\u2029]', text)
             lines = len(parts) - (parts[-1] == '')
-        else:
-            lines = None
-        manifest[path] = {'sha256': sha256(data).hexdigest(), 'bytes': len(data), 'lines': lines}
+        manifest[path] = {'sha256': digest, 'bytes': size, 'lines': lines}
+    return contents, manifest
+
+
+def stage_source(target, contents, manifest):
+    target.mkdir(mode=0o700)
+    for path, data in contents.items():
+        destination = target / path
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_file(destination, data)
     verify_stage(target, manifest)
-    return manifest
 
 
 def verify_stage(root, manifest):
@@ -544,10 +615,11 @@ def measure(revision, tarballs, image_archive, declining):
     inventory = native_inventory()
     data = lock_data()
     pins = package_pins(data)
+    contents, manifest = admit_source(ROOT, revision, inventory, declining)
     with tempfile.TemporaryDirectory(prefix='oc-ts-coverage-', dir='/var/tmp') as temp:
         scratch = Path(temp)
         source = scratch / 'source'
-        manifest = stage_source(ROOT, revision, source, inventory, declining)
+        stage_source(source, contents, manifest)
         stage_inputs(scratch / 'inputs', data, pins, manifest)
         stage_tarballs(tarballs, scratch / 'tarballs', pins)
         archive = scratch / 'image.tar'
@@ -577,7 +649,7 @@ def summarize(reports, declining):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tree', required=True, help='full Git commit containing the reviewed source roots')
+    parser.add_argument('--tree', required=True, help='full Git commit matching a reviewed source snapshot')
     parser.add_argument('--tarballs', required=True, type=Path, help='canonical directory of the 58 verified tarballs')
     parser.add_argument('--image-archive', required=True, type=Path,
                         help=f'canonical path to a locally verified archive for {IMAGE_LEAF}')

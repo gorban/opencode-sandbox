@@ -4,7 +4,7 @@ Set OC_TS_PROOF_TARBALLS to an already verified tarball directory to run the
 static import fixtures with the pinned TypeScript parser as well.
 """
 
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from email.message import Message
 from hashlib import sha256, sha512
 from io import BytesIO, StringIO
@@ -404,13 +404,20 @@ class InputTests(unittest.TestCase):
         fixture = {target: ('a' * 40, len(source)), run.SKIP_SPEC: (run.SKIP_BLOB, len(spec))}
         fixture.update({f'{run.LIB}/fixtures/synthetic-{i}.spec.ts': ('b' * 40, 0) for i in range(25)})
         blobs = {'a' * 40: source, 'b' * 40: b'', run.SKIP_BLOB: spec}
+        identities = {path: (size, sha256(blobs[blob]).hexdigest()) for path, (blob, size) in fixture.items()}
+        decline_identity = (len(spec) + 5, run.SKIP_AFTER)
+        positive = run.manifest_digest(identities)
+        negative = run.manifest_digest(identities | {run.SKIP_SPEC: decline_identity})
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             inventory = {target: ({1}, set())}
-            with patch.object(run, 'git', side_effect=lambda *args, **_: blobs[args[-1]]):
+            with (patch.object(run, 'git', side_effect=lambda *args, **_: blobs[args[-1]]),
+                  patch.object(run, 'reviewed_source_digests', return_value={positive: negative})):
                 with patch.object(run, 'source_entries', return_value=fixture):
-                    before = run.stage_source(run.ROOT, 'a' * 40, root / 'positive', inventory, False)
-                    after = run.stage_source(run.ROOT, 'a' * 40, root / 'declining', inventory, True)
+                    pos_bytes, before = run.admit_source(run.ROOT, 'a' * 40, inventory, False)
+                    neg_bytes, after = run.admit_source(run.ROOT, 'a' * 40, inventory, True)
+                run.stage_source(root / 'positive', pos_bytes, before)
+                run.stage_source(root / 'declining', neg_bytes, after)
                 self.assertEqual(before[target]['lines'], 1)
                 self.assertEqual({name for name in before if before[name] != after[name]}, {run.SKIP_SPEC})
                 self.assertEqual(after[run.SKIP_SPEC]['sha256'], run.SKIP_AFTER)
@@ -419,11 +426,95 @@ class InputTests(unittest.TestCase):
                 blobs['c' * 40] = spec
                 with (patch.object(run, 'source_entries', return_value=changed_blob),
                       self.assertRaisesRegex(ValueError, 'reviewed TypeScript declining control')):
-                    run.stage_source(run.ROOT, 'a' * 40, root / 'wrong-blob', inventory, True)
+                    run.admit_source(run.ROOT, 'a' * 40, inventory, True)
                 changed_specs = {name: fields for name, fields in fixture.items() if name != run.SKIP_SPEC}
                 with (patch.object(run, 'source_entries', return_value=changed_specs),
                       self.assertRaisesRegex(ValueError, 'specification inventory')):
-                    run.stage_source(run.ROOT, 'a' * 40, root / 'missing-spec', inventory, True)
+                    run.admit_source(run.ROOT, 'a' * 40, inventory, True)
+
+    @staticmethod
+    def source_fixture(contents):
+        blobs = {sha256(path.encode()).hexdigest()[:40]: data for path, data in contents.items()}
+        entries = {path: (sha256(path.encode()).hexdigest()[:40], len(data)) for path, data in contents.items()}
+        identities = {path: (len(data), sha256(data).hexdigest()) for path, data in contents.items()}
+        return entries, blobs, run.manifest_digest(identities)
+
+    def test_unknown_source_snapshot_refuses_before_writes_or_container(self):
+        prefix = f'{run.LIB}/fixtures'
+        measured = f'{run.LIB}/contract/synthetic.ts'
+        data = prefix + '/data.json'
+        benign = {measured: b'export const mark = 1;\n', data: b'{"number":1}\n'}
+        benign.update({f'{prefix}/case-{i}.spec.ts': b'' for i in range(25)})
+        benign[run.SKIP_SPEC] = (run.ROOT / run.SKIP_SPEC).read_bytes()
+        overlay = {path: b'// reviewed test identity\n' for path in run.JS_OVERLAY}
+        baseline = benign | {path: b'// original test identity\n' for path in overlay}
+        composed = baseline | overlay
+        admitted = {self.source_fixture(baseline)[2]: 'baseline-decline',
+                    self.source_fixture(composed)[2]: 'composed-decline'}
+        fourth_change = {**composed, data: b'{"number":2}\n'}
+        already_declined = {**baseline, run.SKIP_SPEC: baseline[run.SKIP_SPEC].replace(run.SKIP_TITLE, run.SKIP_REPLACEMENT)}
+        missing = {path: blob for path, blob in baseline.items() if path != data}
+        cases = {'added inert script': baseline | {prefix + '/new-helper.mjs': b'// inert\n'},
+                 'same-length bytes': baseline | {data: b'{"number":2}\n'},
+                 'renamed support': missing | {prefix + '/renamed.json': baseline[data]},
+                 'removed support': missing, 'fourth changed path': fourth_change,
+                 'already declined': already_declined}
+        inventory = {measured: ({1}, set())}
+        for label, contents in cases.items():
+            entries, blobs, _ = self.source_fixture(contents)
+            for declining in (False, True):
+                with self.subTest(label=label, declining=declining), ExitStack() as stack:
+                    stack.enter_context(patch.object(run, 'source_entries', return_value=entries))
+                    stack.enter_context(patch.object(run, 'native_inventory', return_value=inventory))
+                    stack.enter_context(patch.object(run, 'git', side_effect=lambda *args, **_: blobs[args[-1]]))
+                    stack.enter_context(patch.object(run, 'reviewed_source_digests', return_value=admitted))
+                    scratch = stack.enter_context(patch.object(run.tempfile, 'TemporaryDirectory'))
+                    side_effects = [stack.enter_context(patch.object(run, name)) for name in
+                                    ('write_file', 'stage_source', 'stage_inputs', 'stage_tarballs', 'stage_archive', 'run_container')]
+                    with self.assertRaisesRegex(ValueError, 'does not match a reviewed TypeScript source snapshot'):
+                        run.measure('a' * 40, Path('/not-read/tarballs'), Path('/not-read/image'), declining)
+                    for action in (scratch, *side_effects):
+                        action.assert_not_called()
+
+    def test_decline_digest_is_bound_to_its_positive_projection(self):
+        prefix = f'{run.LIB}/fixtures'
+        measured = f'{run.LIB}/contract/synthetic.ts'
+        source = {measured: b'export const mark = 1;\n', f'{prefix}/data.json': b'{}\n'}
+        source.update({f'{prefix}/case-{i}.spec.ts': b'' for i in range(25)})
+        source[run.SKIP_SPEC] = (run.ROOT / run.SKIP_SPEC).read_bytes()
+        entries, blobs, positive = self.source_fixture(source)
+        switched = source[run.SKIP_SPEC].replace(run.SKIP_TITLE, run.SKIP_REPLACEMENT)
+        real_decline = self.source_fixture(source | {run.SKIP_SPEC: switched})[2]
+        blobs[run.SKIP_BLOB] = blobs[entries[run.SKIP_SPEC][0]]
+        entries[run.SKIP_SPEC] = run.SKIP_BLOB, len(source[run.SKIP_SPEC])
+        inventory = {measured: ({1}, set())}
+        with (patch.object(run, 'source_entries', return_value=entries),
+              patch.object(run, 'git', side_effect=lambda *args, **_: blobs[args[-1]]),
+              patch.object(run, 'reviewed_source_digests',
+                           return_value={positive: run.JS_SNAPSHOT[1], run.JS_SNAPSHOT[0]: real_decline})):
+            before, _ = run.admit_source(run.ROOT, 'a' * 40, inventory, False)
+            identical, _ = run.admit_source(run.ROOT, 'b' * 40, inventory, False)
+            self.assertEqual(before, identical)
+            with self.assertRaisesRegex(ValueError, 'Declining source does not match its reviewed snapshot'):
+                run.admit_source(run.ROOT, 'a' * 40, inventory, True)
+
+    def test_reviewed_manifest_rejects_file_tampering_and_invalid_overlay(self):
+        self.assertEqual(run.reviewed_source_digests(), dict((run.MAIN_SNAPSHOT, run.JS_SNAPSHOT)))
+        raw = (run.TOOLING / 'reviewed-sources.json').read_bytes()
+        with patch.object(run, 'bytes_at', return_value=raw + b'\n'):
+            with self.assertRaisesRegex(ValueError, 'Unexpected reviewed TypeScript source manifest'):
+                run.reviewed_source_digests()
+        invalid_paths = (f'{run.LIB}/fixtures/other.mjs', run.SKIP_SPEC, f'{run.LIB}/contract/arming.ts')
+        for path in invalid_paths:
+            with self.subTest(path=path):
+                document = json.loads(raw)
+                document['js_overlay'][0][0] = path
+                document['js_overlay'].sort()
+                modified = json.dumps(document).encode()
+                with (patch.object(run, 'bytes_at', return_value=modified),
+                      patch.object(run, 'REVIEWED_SOURCES_SHA', sha256(modified).hexdigest()),
+                      self.assertRaisesRegex(ValueError, 'Unexpected reviewed JavaScript overlay')):
+                    run.reviewed_source_digests()
 
     def test_staging_checks_exact_hashes_names_optional_manifest_and_size(self):
         data = b'pin'
