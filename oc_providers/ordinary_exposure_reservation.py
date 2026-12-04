@@ -352,11 +352,20 @@ class _Append(_Redacted):
 def _candidate(authority: _Authority, intent: ReservationIntent, wire: FinalProviderWrite) -> _Append:
     base = _base_projection(authority, intent)
     prior = authority.prior
-    next_pool = replace(intent.pool, revision=intent.pool.revision + 1)
+    pool = intent.pool
+    next_pool = PoolBinding(
+        scope=pool.scope, units=pool.units, window=pool.window,
+        epoch=pool.epoch, revision=pool.revision + 1,
+        snapshot_digest=pool.snapshot_digest,
+    )
     debit = OutstandingDebit(intent.operation, next_pool.epoch, intent.attempts, intent.reserved_usage, True)
     snapshot = PoolSnapshot(next_pool, authority.snapshot.settled,
                             authority.snapshot.outstanding + (debit,), authority.snapshot.held)
-    next_pool = replace(next_pool, snapshot_digest=_pool_digest(_snapshot_record(snapshot, authority.limits)))
+    next_pool = PoolBinding(
+        scope=next_pool.scope, units=next_pool.units, window=next_pool.window,
+        epoch=next_pool.epoch, revision=next_pool.revision,
+        snapshot_digest=_pool_digest(_snapshot_record(snapshot, authority.limits)),
+    )
     snapshot = PoolSnapshot(next_pool, snapshot.settled, snapshot.outstanding, snapshot.held)
     # The shared projector also rejects a replay across either partition.
     project_exposure(authority.limits, expected=next_pool, rule_limits=authority.rule_limits, snapshot=snapshot)
