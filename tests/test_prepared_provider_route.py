@@ -3,14 +3,22 @@
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import ctypes
+import errno
 from hashlib import sha256
+import json
 import os
 import socket
 from threading import Event, Lock
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from oc_claude.text_protocol import _WIRE_BYTES
+from oc_google.text_protocol import MAX_HTTP_BODY
+from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
+from oc_providers import ordinary_entry_transport as transport
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
     DiscoveryBilling,
@@ -31,10 +39,20 @@ from oc_providers.contracts import (
     InstancePreflight,
     ProviderInstanceSpec,
     ProviderIntegrityError,
+    RELAY_PORT_MAX,
+    RELAY_PORT_MIN,
     ReadinessState,
     scoped_provider_id,
 )
 from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _MAX_BYTES, _encode_config
+from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
+from oc_providers.ordinary_first_request import (
+    ApprovedFirstWorkerTurn,
+    FirstWorkerTextTarget,
+    ObservedFirstWorkerRequest,
+    VerifiedFirstWorkerRequest,
+    verify_ordinary_first_request,
+)
 from oc_providers.ordinary_selected_route import (
     HeldOrdinaryDiscovery,
     OrdinarySelection,
@@ -339,6 +357,211 @@ class _ComposerCase:
 
     def enter_event(self):
         return composer._Enter(self.observe(), self.generation, self.draft.revision, self.draft.digest)
+
+
+class OrdinaryFirstWorkerRequestTests(_OrdinarySelectionFixture, unittest.TestCase):
+    prompt = "  café sandbox  "
+    instructions = "Synthetic stock instruction"
+
+    def make_turn(self, kind="google", mode=DiscoveryUiMode.FULL):
+        collected, held, selection, approval = self.make_case(kind, mode)
+        case = _ComposerCase(collected, held, selection)
+        case.arm()
+        case.replace_prompt(self.prompt.encode())
+        case.session.enter(case.owner, case.enter_event())
+        submission = case.session.take_submission(case.owner)
+        target = FirstWorkerTextTarget(RELAY_PORT_MIN, "synthetic-bearer", sha256(self.instructions.encode()).hexdigest(), 512)
+        approved = ApprovedFirstWorkerTurn(approval, selection, submission.row, submission.draft.digest, "transfer-a", target)
+        raw = self.wire(self.request_body())
+        observed = ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, approval.binding, approved.transfer_id, sha256(raw).hexdigest(),
+        )
+        return raw, submission, approved, observed
+
+    def request_body(self, text=None):
+        return {
+            "model": "shared", "input": [{
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": self.prompt if text is None else text}],
+            }],
+            "instructions": self.instructions, "max_output_tokens": 512,
+            "include": ["reasoning.encrypted_content"], "prompt_cache_key": "ses_synthetic",
+            "store": False, "stream": True,
+        }
+
+    @staticmethod
+    def wire(body, *, route=b"POST /v1/responses", token=b"synthetic-bearer", port=RELAY_PORT_MIN, header=b""):
+        payload = body if type(body) is bytes else json.dumps(body, ensure_ascii=False).encode()
+        return b"\r\n".join((
+            route + b" HTTP/1.1",
+            f"Host: 127.0.0.1:{port}".encode(),
+            b"Authorization: Bearer " + token,
+            b"Content-Type: application/json",
+            f"Content-Length: {len(payload)}".encode() + header,
+            b"", payload,
+        ))
+
+    def assert_refused(self, raw, submission, approved, observed):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_request_refused$") as caught:
+            verify_ordinary_first_request(raw, submission=submission, approved=approved, observed=observed)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def assert_refused_wire(self, raw, submission, approved, observed):
+        self.assert_refused(raw, submission, approved, replace(observed, request_sha256=sha256(raw).hexdigest()))
+
+    def test_projects_exact_first_text_evidence_without_consuming_or_dispatching(self):
+        for kind, mode in (("google", DiscoveryUiMode.FULL), ("claude", DiscoveryUiMode.MINI)):
+            with self.subTest(kind=kind):
+                raw, submission, approved, observed = self.make_turn(kind, mode)
+                with patch.object(PreparedRouteGrant, "project_launch") as grant, \
+                        patch.object(composer._Composer, "take_submission") as take:
+                    def verify():
+                        return verify_ordinary_first_request(
+                            raw, submission=submission, approved=approved, observed=observed,
+                        )
+
+                    result = verify()
+                    self.assertEqual(result, verify())
+                grant.assert_not_called()
+                take.assert_not_called()
+                self.assertEqual(result, VerifiedFirstWorkerRequest(
+                    observed.request_id, observed.event_id, observed.binding, observed.transfer_id,
+                    observed.request_sha256, approved.prompt_sha256,
+                ))
+                for evidence in (approved, approved.target, observed, result):
+                    self.assertEqual(repr(evidence), f"{type(evidence).__name__}(<redacted>)")
+
+    def test_requires_exact_owner_types_and_submission_chronology(self):
+        raw, submission, approved, observed = self.make_turn()
+        self.assert_refused(raw, None, approved, observed)
+        self.assert_refused(raw, submission, None, observed)
+        self.assert_refused(raw, submission, approved, None)
+        changes = {
+            "selection": None,
+            "pins": replace(submission.pins, seat="bad pin"),
+            "draft": replace(submission.draft, revision=True),
+            "render_generation": submission.pins.initial_render_generation,
+            "displayed_at": submission.draft_displayed_at,
+            "draft_displayed_at": submission.submitted_at,
+            "submitted_at": submission.pins.cutoff,
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                self.assert_refused(raw, replace(submission, **{field: value}), approved, observed)
+        for moment in (replace(submission.submitted_at, resume_epoch="later"),
+                       replace(submission.submitted_at, domain="CLOCK_MONOTONIC")):
+            self.assert_refused(raw, replace(submission, submitted_at=moment), approved, observed)
+
+    def test_missing_fields_on_exact_slotted_evidence_have_a_redacted_refusal(self):
+        raw, submission, approved, observed = self.make_turn()
+        for incomplete in (
+            (object.__new__(composer._Submission), approved, observed),
+            (submission, object.__new__(ApprovedFirstWorkerTurn), observed),
+            (submission, approved, object.__new__(ObservedFirstWorkerRequest)),
+            (submission, replace(approved, target=object.__new__(FirstWorkerTextTarget)), observed),
+        ):
+            with self.subTest(evidence=tuple(type(value).__name__ for value in incomplete)):
+                self.assert_refused(raw, *incomplete)
+
+    def test_refuses_changed_prompt_even_with_consistent_wire_receipts(self):
+        for kind in ("google", "claude"):
+            _, submission, approved, observed = self.make_turn(kind)
+            for text in ("", " ", "x\t", "x\u202e"):
+                with self.subTest(kind=kind, forged_text=text):
+                    raw = self.wire(self.request_body(text))
+                    digest = sha256(text.encode()).hexdigest()
+                    draft = replace(submission.draft, prompt=text.encode(), digest=digest)
+                    self.assert_refused_wire(
+                        raw, replace(submission, draft=draft), replace(approved, prompt_sha256=digest), observed,
+                    )
+            for text in (self.prompt.replace("é", "e\u0301"), self.prompt.strip()):
+                with self.subTest(kind=kind, changed_wire=text):
+                    self.assert_refused_wire(self.wire(self.request_body(text)), submission, approved, observed)
+
+    def test_refuses_stale_or_crossed_owner_evidence_even_over_same_bytes(self):
+        raw, submission, approved, observed = self.make_turn()
+        for field, value in (
+            ("request_id", "older-request"), ("event_id", "stale-event"), ("transfer_id", "crossed-transfer"),
+            ("binding", None), ("request_sha256", "x" * 64),
+        ):
+            with self.subTest(field=field):
+                self.assert_refused(raw, submission, approved, replace(observed, **{field: value}))
+        for field, value in (
+            ("worker_incarnation", "new-worker"), ("turn", "old-turn"), ("config_digest", "c" * 64),
+            ("placement_digest", "c" * 64), ("exposure_digest", "c" * 64),
+            ("registration", replace(observed.binding.registration, generation="new-generation")),
+        ):
+            with self.subTest(binding=field):
+                self.assert_refused(raw, submission, approved, replace(observed, binding=replace(observed.binding, **{field: value})))
+        stale = replace(approved.selection, context=replace(approved.selection.context, request_id="another-request"))
+        self.assert_refused(raw, submission, replace(approved, selection=stale), observed)
+        self.assert_refused(raw, submission, replace(approved, row=replace(approved.row, credit=DiscoveryBilling.KNOWN_CHARGE)), observed)
+        self.assert_refused(raw, submission, replace(approved, prompt_sha256="c" * 64), observed)
+        equivalent = self.wire(json.dumps(self.request_body(), ensure_ascii=True).encode())
+        self.assert_refused(equivalent, submission, approved, observed)
+        result = verify_ordinary_first_request(
+            equivalent, submission=submission, approved=approved,
+            observed=replace(observed, request_sha256=sha256(equivalent).hexdigest()),
+        )
+        self.assertEqual(result.request_sha256, sha256(equivalent).hexdigest())
+
+    def test_refuses_unavailable_wrong_mode_and_unapproved_bindings(self):
+        raw, submission, approved, observed = self.make_turn()
+        approval = approved.approval
+        for plan in (replace(approval.plan, admitted=()), replace(approval.plan, ui_mode="mini")):
+            self.assert_refused(raw, submission, replace(approved, approval=replace(approval, plan=plan)), observed)
+        for binding in (replace(approval.binding, exposure_digest="c" * 64),
+                        replace(approval.binding, auth_mode="api_key"),
+                        replace(approval.binding, placement_digest=approved.selection.context.placement_digest)):
+            with self.subTest(binding=binding):
+                replacement = replace(approval, binding=binding, prepared_placement_digest=binding.placement_digest)
+                self.assert_refused(raw, submission, replace(approved, approval=replacement), replace(observed, binding=binding))
+        openai = DiscoveryTarget("openai", "personal", "shared")
+        row = DiscoveryRow(openai, scoped_provider_id(openai.kind, openai.label), "shared - personal",
+                           DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE)
+        self.assert_refused(raw, replace(submission, row=row), replace(approved, row=row), observed)
+        selection = replace(approved.selection, target=openai)
+        binding = replace(approval.binding, registration=replace(approval.binding.registration, provider="openai", label="personal"))
+        replacement = replace(approval, target=openai, binding=binding)
+        self.assert_refused(
+            raw, replace(submission, row=row, selection=selection),
+            replace(approved, row=row, selection=selection, approval=replacement), replace(observed, binding=binding),
+        )
+
+    def test_refuses_non_text_payloads_on_both_providers(self):
+        extra_fields = (
+            {"tools": []},
+            {"tools": [{"type": "function", "name": "synthetic", "parameters": {"type": "object"}}]},
+            {"tool_choice": "none"}, {"previous_response_id": "response_1"},
+            {"continuation": "second"}, {"reasoning": {"effort": "medium"}}, {"model": "other"},
+            {"instructions": "changed"}, {"max_output_tokens": 511},
+        )
+        for kind in ("google", "claude"):
+            _, submission, approved, observed = self.make_turn(kind)
+            for extra in extra_fields:
+                with self.subTest(kind=kind, extra=extra):
+                    self.assert_refused_wire(self.wire(self.request_body() | extra), submission, approved, observed)
+            body = self.request_body()
+            body["input"].append({"type": "message", "role": "user", "content": []})
+            self.assert_refused_wire(self.wire(body), submission, approved, observed)
+
+    def test_refuses_bad_framing_and_unpinned_target(self):
+        body = self.request_body()
+        raw, submission, approved, observed = self.make_turn()
+        for port in (RELAY_PORT_MIN - 1, RELAY_PORT_MAX + 1, True):
+            target = replace(approved.target, port=port)
+            self.assert_refused(raw, submission, replace(approved, target=target), observed)
+        for wire in (
+            b"missing separator", self.wire(b"\xff"), self.wire(body, token=b"wrong"),
+            self.wire(body, port=RELAY_PORT_MIN + 1), self.wire(body, route=b"POST /v1/other"),
+            self.wire(b"", route=b"GET /v1/models"), raw + b"\r\nextra",
+            self.wire(body, header=b"\r\nUser-Agent: " + b"x" * MAX_INTERACTIVE_HEADER),
+            self.wire(b" " * (MAX_HTTP_BODY + 1)),
+            b" " * (MAX_INTERACTIVE_HEADER + MAX_HTTP_BODY + 5),
+        ):
+            self.assert_refused_wire(wire, submission, approved, observed)
+        _, submission, approved, observed = self.make_turn("claude")
+        self.assert_refused_wire(b" " * (_WIRE_BYTES + 1), submission, approved, observed)
 
 
 class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
@@ -956,6 +1179,281 @@ class _HandoffFixture:
         return receive_original_worker(
             self.receiver, self.binding, self.key, relay_credentials=self.peer, deadline=self.deadline,
         )
+
+
+class OrdinaryEntryTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.intent = parse_ordinary_launch_args(("--mini", "--provider=claude/work"))
+        self.payload = encode_ordinary_launch_intent(self.intent)
+
+    def pair(self, kind=socket.SOCK_SEQPACKET):
+        left, right = socket.socketpair(socket.AF_UNIX, kind)
+        for endpoint in (left, right):
+            endpoint.setblocking(False)
+            self.addCleanup(endpoint.close)
+        return left, right
+
+    def receive(self, endpoint, deadline=200):
+        return transport.receive_ordinary_request(endpoint, deadline_boottime_ns=deadline)
+
+    def send(self, endpoint, deadline=200):
+        return transport.send_ordinary_request(endpoint, self.intent, deadline_boottime_ns=deadline)
+
+    def check_closed(self, endpoint, action):
+        with self.assertRaisesRegex(transport.OrdinaryEntryTransportRefused, "^ordinary_entry_transport_refused$"):
+            action(endpoint)
+        self.assertEqual(endpoint.fileno(), -1)
+
+    def test_real_native_round_trip_preserves_identity_and_next_packet(self):
+        sender, receiver = self.pair()
+        for argv in ((), ("--mini",), ("--provider=claude/work",), ("--no-mini", "--provider", "google")):
+            with self.subTest(argv=argv):
+                intended = parse_ordinary_launch_args(argv)
+                deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 1_000_000_000
+                self.assertIs(transport.send_ordinary_request(sender, intended, deadline_boottime_ns=deadline), sender)
+                returned, actual = self.receive(receiver, deadline)
+                self.assertIs(returned, receiver)
+                self.assertEqual(actual, intended)
+                self.assertFalse(returned.getblocking())
+                self.assertFalse(os.get_blocking(returned.fileno()))
+                self.assertFalse(os.get_inheritable(returned.fileno()))
+        sender.send(self.payload)
+        sender.send(b"second record for owner")
+        deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 1_000_000_000
+        self.assertIs(self.receive(receiver, deadline)[0], receiver)
+        self.assertEqual(receiver.recv(128), b"second record for owner")
+        with self.assertRaises(BlockingIOError):
+            sender.recv(128)
+
+    def test_real_empty_unready_truncated_or_invalid_records_close_receiver(self):
+        cases = (None, b"", b"x" * 129, self.payload[:-1], self.payload + b"{}", b"shutdown")
+        with patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            for record in cases:
+                with self.subTest(record=record):
+                    sender, receiver = self.pair()
+                    if record == b"shutdown":
+                        sender.shutdown(socket.SHUT_WR)
+                    elif record is not None:
+                        sender.send(record)
+                    self.check_closed(receiver, self.receive)
+
+    def test_real_unexpected_rights_and_credentials_do_not_leak_descriptors(self):
+        with patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            for count in (0, 1, 2):
+                with self.subTest(count=count):
+                    sender, receiver = self.pair()
+                    if count == 0:
+                        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                        sender.send(self.payload)
+                    else:
+                        descriptors = os.pipe()
+                        for descriptor in descriptors:
+                            self.addCleanup(os.close, descriptor)
+                        sender.sendmsg([self.payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                                         array("i", descriptors[:count]))])
+                    before = len(os.listdir("/proc/self/fd"))
+                    self.check_closed(receiver, self.receive)
+                    self.assertEqual(len(os.listdir("/proc/self/fd")), before - 1)
+
+    def test_wrong_socket_modes_and_kernel_identity_refuse_before_io(self):
+        with patch.object(transport, "_native_calls") as native:
+            for setting in (True, 0.5, "blocking fd", "inheritable"):
+                with self.subTest(setting=setting):
+                    _, receiver = self.pair()
+                    if setting == "blocking fd":
+                        os.set_blocking(receiver.fileno(), True)
+                    elif setting == "inheritable":
+                        os.set_inheritable(receiver.fileno(), True)
+                    elif setting is True:
+                        receiver.setblocking(True)
+                    else:
+                        receiver.settimeout(setting)
+                    self.check_closed(receiver, self.receive)
+            _, stream = self.pair(socket.SOCK_STREAM)
+            self.check_closed(stream, self.receive)
+            unconnected = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            unconnected.setblocking(False)
+            self.addCleanup(unconnected.close)
+            self.check_closed(unconnected, self.receive)
+            closed = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            closed.close()
+            self.check_closed(closed, self.receive)
+            native.assert_not_called()
+
+    def test_wrong_kernel_domain_or_listener_refuses(self):
+        for option, invalid in ((socket.SO_DOMAIN, socket.AF_INET), (socket.SO_ACCEPTCONN, 1)):
+            with self.subTest(option=option):
+                _, receiver = self.pair()
+                original = receiver.getsockopt
+
+                def metadata(level, name):
+                    return invalid if name == option else original(level, name)
+
+                with patch.object(socket.socket, "getsockopt", side_effect=metadata), \
+                        patch.object(transport, "_native_calls") as native:
+                    self.check_closed(receiver, self.receive)
+                    native.assert_not_called()
+
+    def test_exact_type_gate_never_calls_subclass_methods(self):
+        class ForeignSocket(socket.socket):
+            def close(self):
+                raise AssertionError("foreign close called")
+
+        foreign = ForeignSocket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(socket.socket.close, foreign)
+        for value in (foreign, object()):
+            with self.subTest(value_type=type(value)):
+                with self.assertRaises(transport.OrdinaryEntryTransportRefused):
+                    self.receive(value)
+        self.assertGreaterEqual(foreign.fileno(), 0)
+
+    def test_bad_deadline_and_intent_are_inside_single_close_custody(self):
+        real_close = socket.socket.close
+        for choice in ("deadline", "intent"):
+            with self.subTest(choice=choice):
+                endpoint, _ = self.pair()
+                with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close:
+                    if choice == "deadline":
+                        self.check_closed(endpoint, lambda sock: self.receive(sock, True))
+                    else:
+                        self.check_closed(endpoint, lambda sock: transport.send_ordinary_request(
+                            sock, object(), deadline_boottime_ns=200,
+                        ))
+                    close.assert_called_once_with(endpoint)
+
+    def test_native_attempt_is_not_retried_on_eintr_or_short_send(self):
+        for operation, result in ((self.send, -1), (self.receive, -1), (self.send, 2), (self.send, True)):
+            with self.subTest(operation=operation.__name__, result=result):
+                endpoint, _ = self.pair()
+                calls = []
+
+                def native(*args):
+                    calls.append((args[0], ctypes.get_errno()))
+                    ctypes.set_errno(errno.EINTR)
+                    return result if len(calls) == 1 else len(self.payload)
+
+                descriptor = endpoint.fileno()
+                ctypes.set_errno(errno.EAGAIN)
+                with patch.object(transport, "_native_calls", return_value=(native, native)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100):
+                    self.check_closed(endpoint, operation)
+                self.assertEqual(calls, [(descriptor, 0)])
+
+    def test_wrong_clock_samples_refuse_before_or_after_single_attempt(self):
+        for samples, calls in (
+            ([200], 0), ([0], 0), ([True], 0), ([OSError("clock unavailable")], 0),
+            ([100, 200], 1), ([100, 99], 1), ([100, OSError("clock lost")], 1),
+        ):
+            with self.subTest(samples=samples):
+                self.check_clock_refusal(self.send, samples, calls)
+                self.check_clock_refusal(self.receive, samples, calls)
+
+    def check_clock_refusal(self, operation, samples, calls):
+        endpoint, _ = self.pair()
+
+        def receive(fd, message, flags):
+            header = ctypes.cast(message, ctypes.POINTER(transport._MessageHeader)).contents
+            ctypes.memmove(header.iov.contents.base, self.payload, len(self.payload))
+            return len(self.payload)
+
+        send = Mock(return_value=len(self.payload))
+        received = Mock(side_effect=receive)
+        with patch.object(transport, "_native_calls", return_value=(send, received)), \
+                patch.object(transport.time, "clock_gettime_ns", side_effect=samples):
+            self.check_closed(endpoint, operation)
+        self.assertEqual(send.call_count + received.call_count, calls)
+
+    def test_malformed_native_counts_flags_and_metadata_refuse(self):
+        length = len(self.payload)
+        invalid = (
+            (129, "flags", 0), (0, "flags", 0), (True, "flags", 0),
+            (length, "flags", -0x80000000), (length, "flags", int(socket.MSG_OOB)),
+            (length, "control_length", 1), (length, "control", 1),
+            (length, "name_length", 1), (length, "name", 1),
+        )
+        for count, field, value in invalid:
+            with self.subTest(count=count, field=field):
+                _, receiver = self.pair()
+
+                def native(fd, message, flags):
+                    header = ctypes.cast(message, ctypes.POINTER(transport._MessageHeader)).contents
+                    setattr(header, field, value)
+                    ctypes.memmove(header.iov.contents.base, self.payload, len(self.payload))
+                    return count
+
+                with patch.object(transport, "_native_calls", return_value=(None, native)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                        patch.object(transport, "decode_ordinary_launch_intent") as decode:
+                    self.check_closed(receiver, self.receive)
+                    decode.assert_not_called()
+
+    def test_failed_or_deferred_close_is_distinct_quarantine(self):
+        self.assertFalse(issubclass(transport.OrdinaryEntryTransportCloseUncertain,
+                                    transport.OrdinaryEntryTransportRefused))
+        _, receiver = self.pair()
+        with receiver.makefile("rb"):
+            with self.assertRaisesRegex(transport.OrdinaryEntryTransportCloseUncertain,
+                                        "^ordinary_entry_transport_close_uncertain$"):
+                self.receive(receiver, True)
+            self.assertGreaterEqual(receiver.fileno(), 0)
+        self.assertEqual(receiver.fileno(), -1)
+
+        _, receiver = self.pair()
+        with patch.object(socket.socket, "close", side_effect=OSError("private path")) as close:
+            with self.assertRaisesRegex(transport.OrdinaryEntryTransportCloseUncertain,
+                                        "^ordinary_entry_transport_close_uncertain$"):
+                self.receive(receiver, True)
+            close.assert_called_once()
+        self.assertGreaterEqual(receiver.fileno(), 0)
+
+    def test_original_interrupt_survives_secondary_cleanup_error(self):
+        for secondary in (OSError("close failed"), SystemExit(9)):
+            with self.subTest(secondary=type(secondary)):
+                _, receiver = self.pair()
+                interrupted = KeyboardInterrupt()
+                fake = Mock(side_effect=interrupted)
+                with patch.object(socket.socket, "close", side_effect=secondary) as close, \
+                        patch.object(transport, "_native_calls", return_value=(None, fake)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100):
+                    with self.assertRaises(KeyboardInterrupt) as observed:
+                        self.receive(receiver)
+                    self.assertIs(observed.exception, interrupted)
+                    close.assert_called_once()
+
+    def test_system_exit_survives_successful_single_close(self):
+        _, receiver = self.pair()
+        stop = SystemExit(9)
+        receive = Mock(side_effect=stop)
+        real_close = socket.socket.close
+        with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                patch.object(transport, "_native_calls", return_value=(None, receive)), \
+                patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            with self.assertRaises(SystemExit) as result:
+                self.receive(receiver)
+            self.assertIs(result.exception, stop)
+            close.assert_called_once_with(receiver)
+        self.assertEqual(receiver.fileno(), -1)
+
+    def test_qualified_platform_and_native_loading_required(self):
+        for owner, field, value in (
+            (transport, "sys", SimpleNamespace(platform="other")),
+            (transport.os, "uname", Mock(return_value=SimpleNamespace(machine="other"))),
+            (transport.os, "confstr", Mock(return_value="different libc")),
+            (transport.ctypes, "sizeof", Mock(return_value=1)),
+            (transport, "_layout_matches", Mock(return_value=False)),
+            (transport, "socket", SimpleNamespace()),
+            (transport.ctypes, "CDLL", Mock(side_effect=OSError("native library absent"))),
+        ):
+            with self.subTest(field=field), patch.object(owner, field, value):
+                if field == "socket":
+                    action = transport._native_calls
+                    with self.assertRaises(transport.OrdinaryEntryTransportRefused):
+                        action()
+                else:
+                    _, receiver = self.pair()
+                    self.check_closed(receiver, self.receive)
+        self.assertFalse(transport._layout_matches(transport._Iovec, 15, (0, 8)))
+        self.assertFalse(transport._layout_matches(transport._Iovec, 16, (8, 0)))
 
 
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
