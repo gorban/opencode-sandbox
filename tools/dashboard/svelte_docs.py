@@ -1993,11 +1993,11 @@ def box_spec(kind, image_id, scratch, node_root, pnpm_bin=None, label='', name='
     raise DocsError('unknown box kind ' + clean(kind))
 
 
-def box_argv(spec, node_root, persistent, session, repo_root=None):
+def box_argv(spec, node_root, persistent, session, repo_root=None, egress_security=None):
     """`podman run ...` words through box.build_run_args: the closed grammar of the step, every mount source checked."""
     from tools.dashboard import box
     return box.build_run_args(spec, repo_root=repo_root or REPO_ROOT, persistent=persistent, node_root=node_root,
-                              session=session)
+                              session=session, egress_security=egress_security)
 
 
 @contextlib.contextmanager
@@ -2811,14 +2811,18 @@ def print_lines(lines, out=None):
 
 
 def make_runner():
-    """The runner of the real refresh boxes. The first of them, the install box, has a network, and no networked step runs until
-    the egress relay lands (docs/prds/prd_l1.md): this refuses with box.py's one message before the refresh asks the network
-    anything (`refresh` and `rederive` build the runner as an argument of the pipeline, ahead of its first fetch; only
-    `refresh-sync`, which has no network, is still a step of box.py). It returns no runner until then: the construction of a
-    BoxRunner over the verified Node runtime and image is added back with the relay."""
+    """The runner of the real refresh boxes over the verified Node runtime, userspace image and confined egress relay."""
     from tools.dashboard import box
     with box_refusals():
-        box.refuse_networked('refresh-install: the install box of the docs refresh')
+        toolchain = box.import_lane('toolchain')
+        try:
+            base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+            node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
+        except toolchain.CheckError as exc:
+            raise DocsError('toolchain: %s' % clean(exc))
+        box.refuse_in_sandbox(base, node_root)
+        image_id = box.verified_image('userspace')
+        return BoxRunner(node_root, image_id, persistent=base)
 
 
 def default_scratch_root():

@@ -776,16 +776,18 @@ def verify(kind, *, host, directory=None, lock=None, playwright_lock=None):
 # ---------------------------------------------------------------------------------------------
 # build
 
-def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, iidfile=None):
-    """The `podman build` arguments (without the podman path). No mount, no repository, no HOME, and no network: `--network=none`, the one network any box of
-    this lane may have until the egress relay lands (docs/prds/prd_l1.md; the relay PR brings the build network it needs)."""
+def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, iidfile=None,
+               network='--network=none', proxy_args=(), canary_args=()):
+    """The `podman build` arguments (without the podman path). Defaults to `--network=none`; when launched by
+    `box.py image build`, `network` is `--network=ns:<recorded-build-shim>` and `proxy_args` points only at the
+    shim's loopback port inside that `--network=none` namespace."""
     # `--layers=false`: no intermediate image per instruction. Podman's default keeps one, and a build that fails midway (the canary, a lock
     # mismatch) leaves them all with no image to remove them through. The tree and the config the checks compare are those of a layered build; the
     # image ID differs (nothing pins one: images.lock holds none, images.json records the ID of the build it came from).
-    return ['build', '--pull=never', '--no-cache', '--layers=false', '--network=none', '--no-hosts', '--http-proxy=false',
+    return ['build', '--pull=never', '--no-cache', '--layers=false', network, '--no-hosts', '--http-proxy=false',
             *(['--iidfile', str(iidfile)] if iidfile else []),
             '--label', f'oc-dashboard-image={kind}', '--tag', tag, '--file', str(containerfile),
-            *build_args(kind, lock, playwright_lock), str(context)]
+            *build_args(kind, lock, playwright_lock), *proxy_args, *canary_args, str(context)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1037,13 +1039,16 @@ class Created:
                 self.ids.remove(image)
 
 
-def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created):
+def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created,
+              build_network='--network=none', build_proxy_args=(), canary_args=()):
     tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{secrets.token_hex(6)}"
     created.tags.append(tag)
     # the image ID of this build comes from --iidfile, a file next to the Containerfile that only this build writes
     iidfile = containerfile.with_suffix('.iid')
     result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
-                                    playwright_lock=playwright_lock, iidfile=iidfile), timeout=BUILD_TIMEOUT, cwd=str(context))
+                                    playwright_lock=playwright_lock, iidfile=iidfile,
+                                    network=build_network, proxy_args=build_proxy_args, canary_args=canary_args),
+                         timeout=BUILD_TIMEOUT, cwd=str(context))
     identifier = inspect_id(host, tag)
     host_ok(result, f'podman build of the {kind} image')
     if identifier is None:
@@ -1350,11 +1355,40 @@ def _build_record(kind, first, version):
     return record
 
 
-def _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created):
+BuildEgress = collections.namedtuple('BuildEgress', 'network proxy_args canary', defaults=('--network=none', (), False))
+
+
+def _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created,
+                       egress=None):
+    egress = egress or BuildEgress()
+    attempts = builds or (2 if kind == 'browsers' else 1)
     results = []
-    for _attempt in range(builds or (2 if kind == 'browsers' else 1)):
+    if egress.canary:
+        limit = attempts * BUILD_TIMEOUT + 600
+        with CanaryListener(host, context, limit=limit) as listener:
+            canary_args = ('--build-arg', 'NETWORK_CANARY=required', '--build-arg', f'CANARY_PORT={listener.port}',
+                           '--build-arg', f'CANARY_NONCE={listener.nonce}')
+            for _attempt in range(attempts):
+                listener.require_running(BUILD_TIMEOUT)
+                identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
+                                             playwright_lock=arguments, created=created,
+                                             build_network=egress.network, build_proxy_args=egress.proxy_args,
+                                             canary_args=canary_args)
+                outcome = examine(kind, host, identifier, values, playwright_version=version,
+                                  browsers_json=browsers_json, initialize=initialize)
+                outcome['id'] = identifier
+                results.append(outcome)
+            hits = listener.finish()
+            lost = listener.lost()
+            if lost is not None:
+                raise CheckError(lost)
+            if hits:
+                raise CheckError(f'The build box reached the host canary listener ({len(hits)} connection(s))')
+        return results
+    for _attempt in range(attempts):
         identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
-                                     playwright_lock=arguments, created=created)
+                                     playwright_lock=arguments, created=created,
+                                     build_network=egress.network, build_proxy_args=egress.proxy_args)
         outcome = examine(kind, host, identifier, values, playwright_version=version,
                           browsers_json=browsers_json, initialize=initialize)
         outcome['id'] = identifier
@@ -1363,13 +1397,9 @@ def _build_and_examine(kind, host, context, containerfile, lock, arguments, valu
 
 
 def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browsers_json=None, modules=None,
-          initialize=False, builds=None, inventory=None):
-    """Build `kind` with no network, check it against its lock, record it in images.json and return the record.
-
-    No networked step runs until the egress relay lands (docs/prds/prd_l1.md), so this module starts nothing networked: the build is `--network=none` (the
-    Containerfiles need packages, so a real build fails at its apt step), the base is never pulled (`--pull=never`: it must be there already), and no canary
-    listener is started (there is no network for it to guard). `box.py image build` refuses before it calls this. The relay PR brings the build network and
-    its check; what is left here is the part that judges an image against its lock, which it will use."""
+          initialize=False, builds=None, inventory=None, egress=None):
+    """Build `kind` (default `--network=none`; or through a recorded confined `oc_egress` build shim netns when
+    launched by `box.py image build`), check it against its lock, record it in images.json and return the record."""
     from tools.dashboard import box
     if kind not in KINDS:
         raise CheckError(f'Unknown image kind {ascii(kind)}')
@@ -1402,7 +1432,8 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         os.chmod(containerfile, 0o600)
         if inputs is not None:
             prepare_browsers_context(context, directory=directory, modules=inputs['modules'], inventory=inputs['inventory'])
-        results = _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created)
+        results = _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created,
+                                     egress=egress)
         first = results[0]
         for other in results[1:]:
             _equal_builds(first, other)

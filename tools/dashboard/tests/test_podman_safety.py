@@ -113,7 +113,13 @@ GUARD_NAMES = frozenset((
     'make_scratch_storage', 'mentions_engine', 'observe_spawns', 'podman_guard', 'podman_run', 'probe_name',
     'probe_tag', 'SCRATCH_DROPPED', 'SCRATCH_ENV', 'SCRATCH_VOUCHER', 'SCRATCH_VOUCHER_PATIENCE', '_scratch_vouched', '_vouch_for_child', '_open_recorded_dir', '_lane_file_child', '_sweep_dead_vouchers', '_remove_vouchers', '_remove_vouchers_when_done', '_MODULE_CODES', '_codes_of', '_cell_values', '_FILE_CODES', '_codes_of_file', '_equal_to_its_files_code', '_is_its_modules_own_code', '_register_module', 'record_lane_modules', 'mount_mode_ok', '_adopt_scratch', '_control_networks', '_inherit_scratch', '_scratch_entry_problem', '_scratch_for_children', 'real_host_attempts', 'real_host_latched', 'real_host_log_path', 'real_host_starts', 'record_read_path',
     'registry_contents', 'remove_scratch_tree', 'run_command', 'run_git_writer', 'run_program', 'spawn', 'stale_scratch_dirs', 'start',
-    'supervised_start', 'sweep_stale_scratch', 'system_tmp',))
+    'supervised_start', 'sweep_stale_scratch', 'system_tmp',
+    'EGRESS_SHIM_SHA256', 'RELAY_EGRESS_MOUNT_TARGET', 'EGRESS_SHIM_MOUNT_TARGET', 'EGRESS_SHIM_ENTRY',
+    'RELAY_NAME_PREFIX', 'SHIM_NAME_PREFIX', 'BUILD_PROXY_KEYS', 'BUILD_NOPROXY_KEYS',
+    '_BUILD_NETNS_PATH', '_MCS_OPT_RE', '_RELAY_CONTAINER_NAME', '_SHIM_CONTAINER_NAME',
+    '_build_arg_allowed', '_build_netns_key', '_build_network_port', '_egress_container_for', '_egress_dirs_for_session',
+    '_expected_egress_create', '_extract_egress_security', '_opt_value', '_recorded_build_netns_port',
+    'clear_build_netns', 'record_build_netns',))
 PATCHERS = {'patch', 'object', 'setattr', 'multiple', 'setitem', 'dict'}
 STRING_FORM = re.compile(r'(?i)\b(podman|buildah)\b.*(\b(rm|rmi|stop|kill)\b.*(\s-[a-z]*a[a-z]*\b|--all\b)|\bprune\b|\bsystem\s+reset\b)')
 

@@ -5,6 +5,7 @@ are scripts in a scratch directory; box.py is pointed at them through its module
 environment (box.py reads no override from the environment).
 """
 
+import collections
 import contextlib
 import faulthandler
 import hashlib
@@ -601,6 +602,7 @@ class Scratch:
         toolchain.node_identity = lambda path: scratch.node_identity(path)
         images = types.ModuleType('tools.dashboard.images')
         images.CheckError = CheckError
+        images.BuildEgress = collections.namedtuple('BuildEgress', 'network proxy_args canary', defaults=('--network=none', (), False))
         images.verified = []
 
         def local_record(kind, **kwargs):
@@ -617,11 +619,13 @@ class Scratch:
         images.verify = verify
         svelte_docs = types.ModuleType('tools.dashboard.svelte_docs')
         svelte_docs.calls = []
+        svelte_docs.main_calls = []
 
         def gate_check(repo_root, **kwargs):
             svelte_docs.calls.append((repo_root, kwargs))
             return list(scratch.docs_problems)
         svelte_docs.gate_check = gate_check
+        svelte_docs.main = lambda argv=None: svelte_docs.main_calls.append(list(argv or ())) or 0
         mcp_filter = types.ModuleType('tools.dashboard.mcp_filter')
         mcp_filter.relay = passthrough_relay
         self.node_error = node_error

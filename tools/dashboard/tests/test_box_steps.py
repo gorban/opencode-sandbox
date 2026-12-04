@@ -269,11 +269,14 @@ class StepTable(StepCase):
 
     def test_every_step_in_the_table_and_its_network(self):
         self.assertEqual({n: s.network for n, s in box.STEPS.items()},
-                         {'mcp': 'none', 'mcp-cli': 'none', 'package': 'none', 'browsers': 'none', 'generate': 'none', 'refresh-sync': 'none', 'canary-none': 'none'})
+                         {'mcp': 'none', 'mcp-cli': 'none', 'package': 'none', 'browsers': 'none', 'generate': 'none',
+                          'resolve': 'none', 'refresh-install': 'none', 'refresh-sync': 'none', 'canary-none': 'none',
+                          'canary-relay': 'none'})
         self.assertEqual(box.STEPS['browsers'].image_kind, 'browsers')
         self.assertEqual({n for n, s in box.STEPS.items() if s.shm}, {'browsers'})
-        self.assertEqual([n for n, s in box.STEPS.items() if s.network != 'none'], [])                # no step has a network (no-network round)
-        self.assertEqual(box.NETWORKED_STEPS, ('resolve', 'refresh-install', 'canary-pasta'))
+        self.assertEqual([n for n, s in box.STEPS.items() if s.network != 'none'], [])                # every step still runs --network=none (relayed steps reach registries only via UDS)
+        self.assertEqual({n for n, s in box.STEPS.items() if s.egress_step}, {'resolve', 'refresh-install', 'canary-relay'})
+        self.assertEqual(box.NETWORKED_STEPS, ('canary-pasta',))
         self.assertFalse(set(box.NETWORKED_STEPS) & set(box.STEPS))
 
     def test_a_networked_step_is_refused_whatever_it_mounts(self):

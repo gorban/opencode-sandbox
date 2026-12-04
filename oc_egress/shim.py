@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 from contextlib import suppress
 import os
 from pathlib import Path
 import select
+import signal
 import socket
+import sys
 import threading
 import time
+from typing import Any, Sequence
 
 DEFAULT_SHIM_MAX_CONNS = 64
 DEFAULT_SHIM_IDLE_TIMEOUT_S = 60.0
@@ -295,3 +299,31 @@ class LoopbackUdsShim:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the untrusted loopback TCP -> relay UDS shim until signalled."""
+    parser = argparse.ArgumentParser(prog="oc_egress.shim")
+    parser.add_argument("--relay-sock", required=True)
+    parser.add_argument("--listen-port", type=int, default=0)
+    args = parser.parse_args(argv)
+    stop_event = threading.Event()
+    previous: dict[int, Any] = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        previous[int(sig)] = signal.signal(sig, lambda _signum, _frame: stop_event.set())
+    shim = LoopbackUdsShim(Path(args.relay_sock), listen_host="127.0.0.1", listen_port=args.listen_port)
+    try:
+        port = shim.start()
+        sys.stdout.write(f"READY port={port}\n")
+        sys.stdout.flush()
+        while not stop_event.is_set():
+            stop_event.wait(timeout=0.5)
+    finally:
+        shim.stop()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

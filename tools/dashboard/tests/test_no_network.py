@@ -24,7 +24,7 @@ import tomllib
 import unittest
 from unittest import mock
 
-from tools.dashboard import box, images
+from tools.dashboard import box, egress, images
 from tools.dashboard.tests import test_podman_guard as guard_tests
 from tools.dashboard.tests.box_support import BoundedTestCase, IMAGE, Scratch, mcp_spec, run_dirs
 from tools.dashboard.tests.test_box import refused
@@ -59,7 +59,7 @@ class EveryNetworkedStepRefusesAtTheRoot(StepCase):
         self.commands = {'resolve': NPM_INSTALL, 'refresh-install': PNPM_INSTALL, 'canary-pasta': ['/bin/bash', '-c', 'true']}
 
     def test_the_three_steps_are_the_ones_named_and_none_is_in_the_table(self):
-        self.assertEqual(box.NETWORKED_STEPS, ('resolve', 'refresh-install', 'canary-pasta'))
+        self.assertEqual(box.NETWORKED_STEPS, ('canary-pasta',))
         for name in box.NETWORKED_STEPS:
             self.assertNotIn(name, box.STEPS)
         self.assertEqual([name for name, step in box.STEPS.items() if step.network != 'none'], [])
@@ -110,6 +110,14 @@ class NoBoxOfTheTableHasANetwork(StepCase):
         work, gen, pnpm, src, out = (os.path.join(root, n) for n in ('w', 'g', 'pnpm', 'src', 'out'))
         for directory in (work, gen, pnpm, src, out):
             os.mkdir(directory, 0o700)
+        session_scratch = box.new_scratch(self.session)
+        egress_root = os.path.join(session_scratch, 'egress')
+        sock_dir, shim_dir = os.path.join(egress_root, 'sock'), os.path.join(egress_root, 'shim')
+        for directory in (egress_root, sock_dir, shim_dir):
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        self._egress_sec = ('s0:c100,c200', os.path.realpath(os.path.join(egress_root, 'seccomp.json')))
+        egress_mounts = (box.Mount(sock_dir, box.RELAY_EGRESS_MOUNT_TARGET, 'ro'),
+                         box.Mount(shim_dir, box.EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'))
         sync = [self.node(), box.Mount(src, box.WORK_SVELTE_DEV, 'O')]
         for name in box.REPO_LINKS:
             d = os.path.join(root, 'link-' + name)
@@ -124,8 +132,17 @@ class NoBoxOfTheTableHasANetwork(StepCase):
                 'browsers': box.RunSpec('browsers', IMAGE, ('/opt/node/bin/node', '--version'), (self.node(), self.app())),
                 'generate': box.RunSpec('generate', IMAGE, ('/opt/node/bin/node', '/opt/gen/launch.mjs'),
                                         (self.node(), box.Mount(work, '/work', 'rw,Z'), box.Mount(gen, '/opt/gen', 'ro,Z'))),
+                'resolve': box.RunSpec('resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *NPM_INSTALL),
+                                       (self.node(), box.Mount(work, '/work', 'rw,Z'), *egress_mounts)),
+                'refresh-install': box.RunSpec('refresh-install', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *PNPM_INSTALL),
+                                               (self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(src, box.WORK_SVELTE_DEV, 'rw,Z'), *egress_mounts)),
                 'refresh-sync': box.RunSpec('refresh-sync', IMAGE, ('/opt/node/bin/node', box.WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts'), tuple(sync)),
-                'canary-none': box.RunSpec('canary-none', IMAGE, ('/bin/bash', '-c', box.CANARY_SCRIPT), (box.Mount(canary_app, '/app', 'O'),))}
+                'canary-none': box.RunSpec('canary-none', IMAGE, ('/bin/bash', '-c', box.CANARY_SCRIPT), (box.Mount(canary_app, '/app', 'O'),)),
+                'canary-relay': box.RunSpec('canary-relay', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary', '18080'),
+                                            (self.node(), *egress_mounts))}
+
+    def _egress_kw(self, name):
+        return {'egress_security': self._egress_sec} if box.STEPS[name].egress_step else {}
 
     def test_every_step_of_the_table_is_covered_by_this_test(self):
         self.assertEqual(sorted(self.specs()), sorted(box.STEPS))
@@ -133,27 +150,29 @@ class NoBoxOfTheTableHasANetwork(StepCase):
     def test_the_argv_of_every_step_has_one_network_word_and_it_is_none(self):
         for name, spec in self.specs().items():
             with self.subTest(step=name):
-                args = box.build_run_args(spec, **self.ctx)
+                kw = self._egress_kw(name)
+                args = box.build_run_args(spec, **self.ctx, **kw)
                 words = [w for w in args if w.startswith('--net')]
                 self.assertEqual(words, ['--network=none'])
                 self.assertFalse([w for w in args if 'pasta' in w or w in ('--network', '--net')])
-                self.assertTrue(box.check_run_args(args, step=name, **self.ctx))
+                self.assertTrue(box.check_run_args(args, step=name, **self.ctx, **kw))
 
     def test_a_network_word_swapped_into_any_argv_is_refused_by_the_step_grammar(self):
         for name, spec in self.specs().items():
-            args = box.build_run_args(spec, **self.ctx)
+            kw = self._egress_kw(name)
+            args = box.build_run_args(spec, **self.ctx, **kw)
             at = args.index('--network=none')
             for word in (box.IMAGE_BUILD_NETWORK, '--network=pasta', '--network=pasta:--map-guest-addr,none,--outbound-if4,eth0,--ipv4-only', '--network=host', '--network=bridge',
                          '--network=slirp4netns', '--net=none', '--net=host'):
                 with self.subTest(step=name, word=word):
-                    message = refused(self, box.check_run_args, [*args[:at], word, *args[at + 1:]], step=name, **self.ctx)
+                    message = refused(self, box.check_run_args, [*args[:at], word, *args[at + 1:]], step=name, **self.ctx, **kw)
                     self.assertIn('--network=none', message)
             with self.subTest(step=name, form='two words'):
-                refused(self, box.check_run_args, [*args[:at], '--network', 'pasta', *args[at + 1:]], step=name, **self.ctx)
+                refused(self, box.check_run_args, [*args[:at], '--network', 'pasta', *args[at + 1:]], step=name, **self.ctx, **kw)
             with self.subTest(step=name, form='a second word'):
-                refused(self, box.check_run_args, [*args[:at], '--network=pasta', *args[at:]], step=name, **self.ctx)
+                refused(self, box.check_run_args, [*args[:at], '--network=pasta', *args[at:]], step=name, **self.ctx, **kw)
             with self.subTest(step=name, form='no word'):
-                refused(self, box.check_run_args, [w for w in args if w != '--network=none'], step=name, **self.ctx)
+                refused(self, box.check_run_args, [w for w in args if w != '--network=none'], step=name, **self.ctx, **kw)
 
     def test_the_create_podman_receives_has_one_network_word_and_a_pasta_read_back_is_refused(self):
         for name, spec in self.specs().items():
@@ -853,47 +872,60 @@ class TheGuardAdmitsNoNetworkButNone(guard_tests.Base):
 
 
 class TheCommandsThatRefuse(BoundedTestCase):
-    """`box.py image build KIND` and `box.py refresh-docs ...` refuse before they look at anything; every command that needs no network still works."""
+    """`box.py image build KIND` and `box.py refresh-docs ...` run through the confined egress relay; pasta, direct network flags and env overrides still refuse."""
 
     def setUp(self):
         self.s = Scratch().__enter__()
         self.addCleanup(self.s.__exit__, None, None, None)
 
-    def test_image_build_refuses_for_both_kinds_before_images_py_is_called(self):
-        calls = []
-        self.s.images.build = lambda kind, **kw: calls.append(kind) or {'id': 'x'}
-        for kind in ('userspace', 'browsers'):
-            with self.subTest(kind=kind):
-                status, out, err = run_main(['image', 'build', kind])
-                self.assertEqual(status, 1)
-                self.assertEqual(out, '')
-                self.assertEqual(err.count('\n'), 1)
-                self.assertIn(box.NETWORKED_REFUSAL, err)
-                self.assertIn(f'image build {kind}', err)
-        self.assertEqual(calls, [])
-        self.assertEqual(self.s.calls(), [])
+    def test_image_build_uses_confined_egress_relay_for_both_kinds(self):
+        calls, relays = [], []
 
-    def test_image_build_refuses_even_where_nothing_else_is_ready(self):
-        with mock.patch.object(box, 'find_app_repo', side_effect=AssertionError('looked around first')), \
-                mock.patch.object(box, 'find_app', side_effect=AssertionError('looked around first')):
-            status, _, err = run_main(['image', 'build', 'browsers'])
-        self.assertEqual(status, 1)
-        self.assertIn(RELAY, err)
+        class FakeRelay:
+            def __init__(self, box_mod, step_name, session, *, with_build_shim=False):
+                self.step_name = step_name
+                self.with_build_shim = with_build_shim
+                self.build_network_arg = '--network=ns:/run/user/1000/netns/netns-deadbeef'
+                self.shim_port = 18080
 
-    def test_refresh_docs_refuses_whatever_it_is_given_and_never_reaches_svelte_docs(self):
-        for argv in ([], ['--help'], ['--app-lock', '/x', '--sv-version', '1.7.1'], ['anything', 'else']):
+            def __enter__(self):
+                relays.append((self.step_name, self.with_build_shim))
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        self.s.images.build = lambda kind, **kw: calls.append((kind, kw['egress'])) or {'id': IMAGE}
+        with mock.patch.object(egress, 'RelaySession', FakeRelay), \
+                mock.patch.object(box, 'check_install_tree', lambda *a, **kw: None):
+            for kind in ('userspace', 'browsers'):
+                with self.subTest(kind=kind):
+                    status, out, err = run_main(['image', 'build', kind])
+                    self.assertEqual(status, 0, err)
+                    self.assertIn(f'build {kind}: ok id={IMAGE}', out)
+        self.assertEqual(relays, [('image-build-userspace', True), ('image-build-browsers', True)])
+        self.assertEqual([c[0] for c in calls], ['userspace', 'browsers'])
+        for _, build_egress in calls:
+            self.assertEqual(build_egress.network, '--network=ns:/run/user/1000/netns/netns-deadbeef')
+            self.assertTrue(build_egress.canary)
+            self.assertIn('http_proxy=http://127.0.0.1:18080', build_egress.proxy_args)
+
+    def test_image_build_refuses_when_toolchain_persistent_dir_fails(self):
+        with mock.patch.object(self.s.toolchain, 'persistent_dir', side_effect=self.s.toolchain.CheckError('no persistent')):
+            status, out, err = run_main(['image', 'build', 'browsers'])
+        self.assertEqual((status, out), (1, ''))
+        self.assertIn('no persistent', err)
+
+    def test_refresh_docs_delegates_to_svelte_docs_main_after_sandbox_check(self):
+        for argv in ([], ['--help'], ['--app-lock', '/x', '--sv-version', '1.7.1']):
             with self.subTest(argv=argv):
-                with mock.patch.object(box, 'import_lane', side_effect=AssertionError('svelte_docs was reached')):
-                    status, out, err = run_main(['refresh-docs', *argv])
-                self.assertEqual(status, 1)
-                self.assertEqual(out, '')
-                self.assertIn(box.NETWORKED_REFUSAL, err)
-                self.assertIn('refresh-docs', err)
-        self.assertEqual(self.s.calls(), [])
+                self.s.svelte_docs.main_calls.clear()
+                status, _, err = run_main(['refresh-docs', *argv])
+                self.assertEqual(status, 0, err)
+                self.assertEqual(self.s.svelte_docs.main_calls, [['refresh', *argv]])
 
     def test_run_canary_starts_no_listener_and_no_host_process_besides_its_one_box(self):
-        """The external review's finding on the canary listener (stopped before the cleanup it was meant to cover): no listener path survives in `run_canary`. It asks Podman for one `canary-none` box and its removal, and
-        starts no `podman unshare` program (the only way the pinned listener runs)."""
+        """When called without `node_root`, `run_canary` runs only the `canary-none` box and starts no listener."""
         self.s.ready(repo=False)
         self.s.set_conf({'stdout': 'env_canary=1\nproxy=0\n'})
         box.run_canary(IMAGE)
@@ -912,7 +944,7 @@ class TheCommandsThatRefuse(BoundedTestCase):
 
     def test_a_flag_or_a_word_that_asks_for_a_network_is_a_usage_error_not_a_way_in(self):
         for argv in (['image', 'build', 'userspace', '--network=pasta'], ['image', 'build', 'userspace', '--allow-network'], ['image', '--network', 'build', 'userspace'],
-                     ['image', 'build', 'network'], ['refresh-docs', '--network=pasta'], ['run', 'resolve', '--', '/opt/node/bin/npm', 'install'],
+                     ['image', 'build', 'network'], ['run', 'resolve', '--', '/opt/node/bin/npm', 'install'],
                      ['run', 'refresh-install', '--', '/opt/node/bin/node'], ['run', 'canary-pasta', '--', '/bin/bash']):
             with self.subTest(argv=argv):
                 status, _, err = run_main(argv)
@@ -922,10 +954,8 @@ class TheCommandsThatRefuse(BoundedTestCase):
     def test_no_environment_variable_re_enables_a_networked_step(self):
         names = ('OC_BOX_NETWORK', 'OC_ALLOW_NETWORK', 'OC_PASTA', 'OC_EGRESS', 'OC_EGRESS_RELAY', 'OC_NETWORKED', 'OC_BUILD_NETWORK', 'OC_SANDBOX_EGRESS', 'OC_PRD_L1')
         with mock.patch.dict(os.environ, {name: '1' for name in names}):
-            for argv in (['image', 'build', 'userspace'], ['image', 'build', 'browsers'], ['refresh-docs']):
-                status, _, err = run_main(argv)
-                self.assertEqual(status, 1, argv)
-                self.assertIn(RELAY, err)
+            with self.assertRaises(box.BoxError):
+                box.build_run_args(box.RunSpec('canary-pasta', IMAGE, ('/bin/bash', '-c', 'true'), ()), repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
             with self.assertRaises(box.BoxError):
                 box.build_run_args(box.RunSpec('resolve', IMAGE, ('/opt/node/bin/npm',), ()), repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
 
@@ -974,9 +1004,12 @@ class NoProductFileWritesANetworkWordButTheOnesListed(BoundedTestCase):
 
     ALLOWED = {
         'box.py': {
-            '--network=none', 'canary-pasta', '--network=pasta:--map-guest-addr,none', '--network', '--net',
+            '--network=none', '--network=ns:', 'canary-pasta', '--network=pasta:--map-guest-addr,none', '--network', '--net',
             r'--net(work)?(=|\Z)', ' --network=', ' build --network=', '--pull=never', '--tag', '--file',
+            ' --network words: `--network=none` or a recorded build egress shim netns is required)',
+            'the build egress shim must be a running --network=none container',
         },
+        'egress.py': {'--network=none', '--network=ns:'},
         'images.py': {'--network=none'},
         'gate.py': {'--network'},
     }

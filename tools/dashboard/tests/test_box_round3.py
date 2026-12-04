@@ -78,31 +78,45 @@ class NetworkedBoxesFetchAndRunNothing(StepCase):
             forms.append([good[0], entry, *good[2:]])                      # `pnpm dlx --dir /work/svelte.dev install ...` by another name
         return forms
 
-    def test_exactly_no_step_has_a_network_and_the_three_that_had_one_are_not_in_the_table(self):
+    def test_exactly_no_step_has_a_network_and_canary_pasta_stays_out_of_the_table(self):
         self.assertEqual(sorted(name for name, step in box.STEPS.items() if step.network != 'none'), [])
-        self.assertEqual(sorted(box.NETWORKED_STEPS), ['canary-pasta', 'refresh-install', 'resolve'])
-        for name in ('mcp', 'mcp-cli', 'package', 'browsers', 'generate', 'refresh-sync', 'canary-none'):
+        self.assertEqual(sorted(box.NETWORKED_STEPS), ['canary-pasta'])
+        for name in ('mcp', 'mcp-cli', 'package', 'browsers', 'generate', 'resolve', 'refresh-install', 'refresh-sync', 'canary-none', 'canary-relay'):
             self.assertEqual(box.STEPS[name].network, 'none', name)
 
-    def test_no_networked_step_runs_a_command_at_all_not_even_the_closed_forms_it_had(self):
-        controls = ((NPM_INSTALL, NPM_CI, NPM_AUDIT, NPM_LS, PNPM_INSTALL))
+    def test_relayed_steps_enforce_pinned_egress_shim_and_refuse_every_unlisted_command_and_canary_pasta(self):
+        controls = (NPM_INSTALL, NPM_CI, NPM_AUDIT, NPM_LS, PNPM_INSTALL)
         for step in box.NETWORKED_STEPS:
             for command in (*controls, *self.NODE_FORMS, *self.NPX_FORMS, *self.NPM_FORMS, *self.pnpm_forms()):
                 with self.subTest(step=step, command=command):
                     message = refused(self, box.check_command, step, tuple(command))
                     self.assertIn('egress relay', message)
+        # Relayed steps (resolve, refresh-install) refuse bare unshimmed commands and every non-allowlisted form.
+        for bad in (NPM_INSTALL, NPM_CI, NPM_AUDIT, NPM_LS, *self.NODE_FORMS, *self.NPX_FORMS, *self.NPM_FORMS):
+            with self.subTest(step='resolve', bad=bad):
+                refused(self, box.check_command, 'resolve', tuple(bad))
+            with self.subTest(step='resolve-shimmed', bad=bad):
+                if bad not in (NPM_INSTALL, NPM_CI, NPM_AUDIT):
+                    refused(self, box.check_command, 'resolve', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *bad))
+        for good in (NPM_INSTALL, NPM_CI, NPM_AUDIT):
+            box.check_command('resolve', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *good))
+        refused(self, box.check_command, 'refresh-install', tuple(PNPM_INSTALL))
+        box.check_command('refresh-install', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *PNPM_INSTALL))
+        for bad in self.pnpm_forms():
+            refused(self, box.check_command, 'refresh-install', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *bad))
 
-    def test_the_builder_refuses_every_networked_step_with_the_mounts_it_had(self):
+    def test_the_builder_refuses_canary_pasta_and_relayed_steps_without_egress_security(self):
         root = self.scratch_root()
         pnpm, svelte_dev, work = (os.path.join(root, n) for n in ('pnpm', 'svelte.dev', 'work'))
         for directory in (pnpm, svelte_dev, work):
             os.mkdir(directory, 0o700)
         refresh = [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')]
         resolve = [self.node(), box.Mount(work, '/work', 'rw,Z')]
-        for step, mounts, command in (('refresh-install', refresh, PNPM_INSTALL), ('resolve', resolve, NPM_INSTALL), ('canary-pasta', [], ['/bin/bash', '-c', 'true'])):
-            message = refused(self, self.build, step, mounts, command)
-            self.assertIn('egress relay', message)
-            self.assertIn(step, message)
+        message = refused(self, self.build, 'canary-pasta', [], ['/bin/bash', '-c', 'true'])
+        self.assertIn('egress relay', message)
+        self.assertIn('canary-pasta', message)
+        for step, mounts, command in (('refresh-install', refresh, PNPM_INSTALL), ('resolve', resolve, NPM_INSTALL)):
+            refused(self, self.build, step, mounts, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *command))
 
 
 class StandardMountNames(StepCase):

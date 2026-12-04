@@ -494,18 +494,43 @@ class BoxArgv(unittest.TestCase):
             self.assertFalse(box.PNPM_BIN.fullmatch(sd.install_command(other)[1]), other)
             self.assertEqual(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other).command, sd.install_command(other))
 
-    def test_the_install_box_is_refused_whatever_its_spec_with_the_one_message(self):
+    def test_the_install_box_requires_egress_security_and_pinned_shim_in_box_argv(self):
+        self.assertIn('refresh-install', box.STEPS)
+        self.assertEqual(box.STEPS['refresh-install'].network, 'none')
+        self.assertEqual(box.STEPS['refresh-install'].egress_step, 'refresh-install')
+        self.assertNotIn('refresh-install', box.NETWORKED_STEPS)
+        # Unshimmed / no egress_security spec is refused fail-closed.
         for other in ('bin/pnpm.mjs', 'bin/pnpx.mjs', 'dist/pnpm.mjs'):
-            message = self.refused_as_networked(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other))
-            self.assertIn('refresh-install', message)
-            self.assertIn('docs/prds/prd_l1.md', message)
-        spec = self.spec('install')
-        for changed in (box.RunSpec(step=spec.step, image=spec.image, command=spec.command, mounts=spec.mounts[:-1]),
-                        box.RunSpec(step=spec.step, image='localhost/image:tag', command=spec.command, mounts=spec.mounts),
-                        box.RunSpec(step=spec.step, image=spec.image, command=('/bin/sh', '-c', 'id'), mounts=spec.mounts)):
-            self.refused_as_networked(changed)
-        self.assertNotIn('refresh-install', box.STEPS)
-        self.assertIn('refresh-install', box.NETWORKED_STEPS)
+            with self.assertRaises(box.BoxError):
+                sd.box_argv(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other),
+                            self.node, str(self.persistent), self.session)
+        # With egress mounts, pinned shim prefix, and session MCS + seccomp, the exact pnpm entry point succeeds.
+        egress_root = self.scratch / 'egress'
+        sock_dir, shim_dir = egress_root / 'sock', egress_root / 'shim'
+        for d in (egress_root, sock_dir, shim_dir):
+            d.mkdir(mode=0o700, exist_ok=True)
+        sec = ('s0:c100,c200', str(egress_root / 'seccomp.json'))
+        base_spec = self.spec('install')
+        relayed = box.RunSpec(
+            step=base_spec.step,
+            image=base_spec.image,
+            command=(box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *base_spec.command),
+            mounts=(*base_spec.mounts,
+                    box.Mount(str(sock_dir), box.RELAY_EGRESS_MOUNT_TARGET, 'ro'),
+                    box.Mount(str(shim_dir), box.EGRESS_SHIM_MOUNT_TARGET, 'ro,Z')),
+        )
+        args = sd.box_argv(relayed, self.node, str(self.persistent), self.session, egress_security=sec)
+        self.assertEqual([w for w in args if w.startswith('--net')], ['--network=none'])
+        self.assertIn('label=level:s0:c100,c200', args)
+        for bad_other in ('bin/pnpx.mjs', 'dist/pnpm.mjs'):
+            bad_spec = box.RunSpec(
+                step='refresh-install',
+                image=self.IMAGE,
+                command=(box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *sd.install_command(bad_other)),
+                mounts=relayed.mounts,
+            )
+            with self.assertRaises(box.BoxError):
+                sd.box_argv(bad_spec, self.node, str(self.persistent), self.session, egress_security=sec)
 
     def spec(self, kind, **kw):
         return sd.box_spec(kind, kw.get('image', self.IMAGE), kw.get('scratch', self.scratch), self.node, 'bin/pnpm.mjs')
@@ -524,8 +549,8 @@ class BoxArgv(unittest.TestCase):
             self.assertEqual(ours, theirs, name)
         self.assertEqual(tuple(sd.REPO_LINK.values()), box.REPO_LINKS)
 
-    def test_the_fetch_and_install_box_is_refused_and_the_sync_box_has_no_network(self):
-        self.refused_as_networked(self.spec('install'))
+    def test_the_fetch_and_install_box_requires_egress_security_and_the_sync_box_has_no_network(self):
+        self.refused(self.spec('install'))
         sync = self.args('sync')
         self.assertIn('--network=none', sync)
         self.assertFalse([w for w in sync if w.startswith('--network=') and w != '--network=none'])
@@ -610,10 +635,10 @@ class BoxArgv(unittest.TestCase):
             kept = tuple(m for m in spec.mounts if m.dst != extra.dst)
             self.refused(box.RunSpec(step=spec.step, image=spec.image, command=spec.command, mounts=kept + (extra,)))
 
-    def test_the_sync_step_does_not_take_a_writable_checkout_and_the_install_step_takes_nothing(self):
+    def test_the_sync_step_does_not_take_a_writable_checkout_and_the_install_step_does_not_take_an_overlay(self):
         install, sync = self.spec('install'), self.spec('sync')
         swapped = tuple(box.Mount(m.src, m.dst, 'O') if m.dst == sd.WORK_SVELTE_DEV else m for m in install.mounts)
-        self.refused_as_networked(box.RunSpec(step='refresh-install', image=self.IMAGE, command=install.command, mounts=swapped))
+        self.refused(box.RunSpec(step='refresh-install', image=self.IMAGE, command=install.command, mounts=swapped))
         swapped = tuple(box.Mount(m.src, m.dst, 'rw,Z') if m.dst == sd.WORK_SVELTE_DEV else m for m in sync.mounts)
         self.refused(box.RunSpec(step='refresh-sync', image=self.IMAGE, command=sync.command, mounts=swapped))
 
@@ -687,8 +712,8 @@ class BoxArgv(unittest.TestCase):
         self.assertEqual(finished, [1])
 
     def test_the_runner_refuses_the_install_box_with_the_one_message_and_no_box_starts(self):
-        """The real run_box on box.py's recording fake Podman: the install box is refused at the builder, before `podman create`, so the fake
-        Podman is never called (not even for `info`), and the refusal reaches the refresh as a DocsError."""
+        """The real run_box on box.py's recording fake Podman: the install box opens the confined `oc_egress` relay for
+        `refresh-install`; if the pinned relay image is missing, the refusal reaches the refresh as a DocsError."""
         with BoxScratch() as host:
             session = box.Session.start(host.base)
             runner = sd.BoxRunner(host.node, self.IMAGE, persistent=str(host.base))
@@ -698,10 +723,8 @@ class BoxArgv(unittest.TestCase):
                 (scratch / name).mkdir(parents=True)
             with self.assertRaises(sd.DocsError) as caught:
                 runner.run('install', scratch, 'bin/pnpm.mjs')
-            self.assertEqual(host.calls(), [])
             self.assertEqual((host.runs(), host.starts(), host.containers()), ([], [], {}))
-            self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
-            self.assertIn('refresh-install', str(caught.exception))
+            self.assertIn('relay', str(caught.exception))
             runner.session = None
             session.finish()
 
@@ -832,16 +855,20 @@ class Cli(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(sd.main(argv2), 1)      # --out must be absent or empty
 
-    def test_the_real_runner_is_refused_before_the_refresh_asks_anything(self):
-        """`make_runner` is what `refresh` and `rederive` call for the real boxes: it refuses with box.py's message before it looks at the
-        toolchain or the image."""
-        with mock.patch.object(box, 'verified_image', side_effect=AssertionError('the image was looked at first')):
+    def test_the_real_runner_builds_box_runner_over_verified_toolchain_and_image(self):
+        """`make_runner` verifies toolchain persistent_dir, node_dir, and the userspace image, returning a BoxRunner."""
+        with BoxScratch() as host:
+            runner = sd.make_runner()
+            self.assertIsInstance(runner, sd.BoxRunner)
+            self.assertEqual(pathlib.Path(runner.node_root), pathlib.Path(os.path.realpath(str(host.node))))
+            self.assertEqual(runner.image_id, 'ab' * 32)
+        with BoxScratch() as host:
+            host.node_error = 'node missing'
             with self.assertRaises(sd.DocsError) as caught:
                 sd.make_runner()
-        self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
-        self.assertIn('refresh-install', str(caught.exception))
+            self.assertIn('node missing', str(caught.exception))
 
-    def test_refresh_through_main_with_the_real_runner_is_refused_with_no_request_and_no_box(self):
+    def test_refresh_through_main_with_the_real_runner_fails_closed_when_image_is_unverified(self):
         with Scratch() as s:
             up = Upstream(s.path)                                # (its git work is the test's own, done before the recording host is up)
             (s.path / 'app.json').write_bytes(APP)
@@ -852,10 +879,11 @@ class Cli(unittest.TestCase):
                     '--remote-base', up.remote_base]
             out, err = io.StringIO(), io.StringIO()
             with BoxScratch() as host, mock.patch.object(sd, 'Net', lambda: net), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                host.image_error = 'userspace image missing'
                 self.assertEqual(sd.main(argv), 1)
                 calls = host.calls()
             self.assertEqual((net.calls, calls, out.getvalue()), ([], [], ''))
-            self.assertIn(box.NETWORKED_REFUSAL, err.getvalue())
+            self.assertIn('userspace image missing', err.getvalue())
             self.assertFalse((s.path / 'out').exists())
 
     def test_a_refresh_under_the_sandbox_directory_is_refused(self):

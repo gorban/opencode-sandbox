@@ -2327,5 +2327,177 @@ class Slice2LoopbackSplicerTests(unittest.TestCase):
                 sys.path[:] = orig_path
 
 
+class Slice1RelayAndShimCliTests(unittest.TestCase):
+    """CLI entrypoint tests covering oc_egress.relay.main and oc_egress.shim.main."""
+
+    def test_relay_cli_main_handshake_snapshot_revoke_and_signal(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        import signal
+        import sys
+        from typing import Any, Callable
+        from oc_egress import relay as relay_mod
+        from oc_egress.control_ipc import encode_control_frame, read_control_line
+        from oc_egress.launcher import write_launch_nonce
+
+        with tempfile.TemporaryDirectory(prefix="oc-egress-rcli-") as tmp:
+            root = Path(tmp)
+            nonce_dir = root / "nonce"
+            nonce = write_launch_nonce(nonce_dir)
+            egress_sock = root / "relay.sock"
+            ctrl_sock = root / "hostview.sock"
+
+            # Run 1: authenticate, push snapshot, send revoke frame (exercises on_snapshot & on_revoke)
+            def _host_client() -> None:
+                deadline = time.monotonic() + 5.0
+                while not ctrl_sock.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(3.0)
+                    s.connect(os.fspath(ctrl_sock))
+                    s.sendall(encode_control_frame({"op": "hello", "nonce": nonce}))
+                    reply = read_control_line(s, bytearray(), timeout_s=2.0)
+                    self.assertIsNotNone(reply)
+                    snap = HostSnapshot(
+                        host_ips=frozenset({ipaddress.IPv4Address("192.0.2.10")}),
+                        host_and_onlink_prefixes=(),
+                        ipv6_only_nat64=False,
+                        network_specific_pref64s=(),
+                        ref_v4_low=None,
+                        ref_v4_high=None,
+                        ref_v6_low=None,
+                        ref_v6_high=None,
+                        captured_at=time.monotonic(),
+                    )
+                    s.sendall(encode_control_frame({"op": "snapshot", "snapshot": snap.to_dict()}))
+                    time.sleep(0.05)
+                    s.sendall(encode_control_frame({"op": "revoke"}))
+
+            t_client = threading.Thread(target=_host_client, daemon=True)
+            t_client.start()
+            rc = relay_mod.main(
+                [
+                    "--instance-id",
+                    "inst-cli",
+                    "--egress-sock",
+                    os.fspath(egress_sock),
+                    "--ctrl-sock",
+                    os.fspath(ctrl_sock),
+                    "--nonce-file",
+                    os.fspath(nonce_dir / "control.nonce"),
+                    "--step",
+                    "resolve",
+                    "--allow-host",
+                    "registry.npmjs.org",
+                    "--auth-timeout",
+                    "5.0",
+                ]
+            )
+            t_client.join(timeout=3.0)
+            self.assertEqual(rc, 0)
+
+            # Run 2: explicit --allow-port and SIGTERM handler wakeup during wait loop
+            installed: dict[int, Callable[[int, object], None]] = {}
+
+            def _capture_sig(sig: int, handler: Callable[[int, object], None]) -> Any:
+                installed[int(sig)] = handler
+                return signal.SIG_DFL
+
+            egress_sock2 = root / "relay2.sock"
+            ctrl_sock2 = root / "hostview2.sock"
+
+            def _host_client_sig() -> None:
+                deadline = time.monotonic() + 5.0
+                while not ctrl_sock2.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(3.0)
+                    s.connect(os.fspath(ctrl_sock2))
+                    s.sendall(encode_control_frame({"op": "hello", "nonce": nonce}))
+                    read_control_line(s, bytearray(), timeout_s=2.0)
+                    time.sleep(0.05)
+                    installed[int(signal.SIGTERM)](signal.SIGTERM, None)
+                    time.sleep(0.1)
+
+            t_sig = threading.Thread(target=_host_client_sig, daemon=True)
+            t_sig.start()
+            with patch("oc_egress.relay.signal.signal", side_effect=_capture_sig):
+                rc2 = relay_mod.main(
+                    [
+                        "--instance-id",
+                        "inst-cli2",
+                        "--egress-sock",
+                        os.fspath(egress_sock2),
+                        "--ctrl-sock",
+                        os.fspath(ctrl_sock2),
+                        "--nonce-file",
+                        os.fspath(nonce_dir / "control.nonce"),
+                        "--step",
+                        "resolve",
+                        "--allow-host",
+                        "registry.npmjs.org",
+                        "--allow-port",
+                        "443",
+                        "--auth-timeout",
+                        "5.0",
+                    ]
+                )
+            t_sig.join(timeout=3.0)
+            self.assertEqual(rc2, 0)
+
+        with (
+            patch.object(sys, "argv", ["oc_egress.relay", "--help"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_module("oc_egress.relay", run_name="__main__")
+            self.assertEqual(cm.exception.code, 0)
+
+    def test_shim_cli_main_prints_ready_and_stops_on_signal(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        import signal
+        import sys
+        from typing import Any, Callable
+        from oc_egress import shim as shim_mod
+
+        with tempfile.TemporaryDirectory(prefix="oc-egress-scli-") as tmp:
+            relay_sock = Path(tmp) / "relay.sock"
+            installed: dict[int, Callable[[int, object], None]] = {}
+
+            def _capture_sig(sig: int, handler: Callable[[int, object], None]) -> Any:
+                installed[int(sig)] = handler
+                return signal.SIG_DFL
+
+            buf = io.StringIO()
+
+            def _trigger() -> None:
+                deadline = time.monotonic() + 3.0
+                while "READY port=" not in buf.getvalue() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                installed[int(signal.SIGTERM)](signal.SIGTERM, None)
+
+            t = threading.Thread(target=_trigger, daemon=True)
+            t.start()
+            with (
+                patch("oc_egress.shim.signal.signal", side_effect=_capture_sig),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = shim_mod.main(["--relay-sock", os.fspath(relay_sock), "--listen-port", "0"])
+            t.join(timeout=3.0)
+            self.assertEqual(rc, 0)
+            self.assertRegex(buf.getvalue().strip(), r"^READY port=[1-9]\d*$")
+
+        with (
+            patch.object(sys, "argv", ["oc_egress.shim", "--help"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_module("oc_egress.shim", run_name="__main__")
+            self.assertEqual(cm.exception.code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

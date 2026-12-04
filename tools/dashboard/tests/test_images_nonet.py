@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.dashboard import box, images
+from tools.dashboard import box, egress, images
 from tools.dashboard.tests import images_support as support
 from tools.dashboard.tests import test_images
 from tools.dashboard.tests import test_podman_guard as guard
@@ -50,7 +50,7 @@ class ABuildOfImagesPyHasNoNetworkAndAPastaBuildIsRefused(guard.Base):
         self.assertFalse([w for w in words if 'pasta' in w], 'no pasta word in a build argv')
         for name in ('BUILD_NETWORK', 'pull_base', 'listener_limit', 'EXAMINE_ALLOWANCE', 'LISTENER_MARGIN'):
             self.assertFalse(hasattr(images, name), name)
-        for call in (lambda: images.build_args('userspace', canary=(1, 'ab' * 16)), lambda: images.build_argv('userspace', containerfile='/a', context='/b', tag='t', canary=(1, 'ab' * 16))):
+        for call in (lambda: images.build_args('userspace', canary=(1, 'ab' * 16)),):
             with self.assertRaises(TypeError):
                 call()
         self.assertIn('docs/prds/prd_l1.md', box.NETWORKED_REFUSAL)
@@ -117,24 +117,42 @@ class ADirectCallerOfImagesBuildDoesNothingNetworked(test_images.Base):
 
 
 class ImageBuildRefuses(BoundedTestCase):
-    """`box.py image build KIND` refuses before it calls images.py, for both kinds; `image verify` is not touched."""
+    """`box.py image build KIND` routes builds exclusively through the confined Placement 4-D egress relay and build shim; `image verify` is not touched."""
 
     def setUp(self):
         self.s = Scratch().__enter__()
         self.addCleanup(self.s.__exit__, None, None, None)
 
-    def test_image_build_refuses_for_both_kinds_and_never_calls_images_py_build(self):
-        calls = []
-        self.s.images.build = lambda kind, **kw: calls.append(kind) or {'id': 'x'}
-        for kind in ('userspace', 'browsers'):
-            with self.subTest(kind):
-                status, out, err = run_main(['image', 'build', kind])
-                self.assertEqual(status, 1)
-                self.assertEqual(out, '')
-                self.assertIn(box.NETWORKED_REFUSAL, err)
-                self.assertIn(f'image build {kind}', err)
-        self.assertEqual(calls, [])
-        self.assertEqual(self.s.calls(), [], 'no process was started')
+    def test_image_build_opens_confined_relay_and_passes_recorded_build_egress(self):
+        calls, relays = [], []
+
+        class FakeRelay:
+            def __init__(self, box_mod, step_name, session, *, with_build_shim=False):
+                self.step_name = step_name
+                self.with_build_shim = with_build_shim
+                self.build_network_arg = '--network=ns:/run/user/1000/netns/netns-abc123'
+                self.shim_port = 18080
+
+            def __enter__(self):
+                relays.append((self.step_name, self.with_build_shim))
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        self.s.images.build = lambda kind, **kw: calls.append((kind, kw['egress'])) or {'id': 'x' * 64}
+        with mock.patch.object(egress, 'RelaySession', FakeRelay), \
+                mock.patch.object(box, 'check_install_tree', lambda *a, **kw: None):
+            for kind in ('userspace', 'browsers'):
+                with self.subTest(kind):
+                    status, out, err = run_main(['image', 'build', kind])
+                    self.assertEqual(status, 0, err)
+                    self.assertIn(f'build {kind}: ok id={"x" * 64}', out)
+        self.assertEqual(relays, [('image-build-userspace', True), ('image-build-browsers', True)])
+        self.assertEqual([c[0] for c in calls], ['userspace', 'browsers'])
+        for _, build_egress in calls:
+            self.assertEqual(build_egress.network, '--network=ns:/run/user/1000/netns/netns-abc123')
+            self.assertTrue(build_egress.canary)
 
 
 class TheRealProbesThatBuildAreSkippedWithAReasonThatPointsToTheRelay(unittest.TestCase):

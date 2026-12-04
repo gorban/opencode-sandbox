@@ -1,0 +1,1015 @@
+"""Unit and integration tests for Slice 1B: confined Placement 4-D oc_egress relay wiring in tools/dashboard."""
+
+import contextlib
+import ipaddress
+import json
+import os
+import pathlib
+import shutil
+import socket
+import stat
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+from oc_egress.host_view import HostSnapshot
+from tools.dashboard import box, egress, images
+from tools.dashboard.tests import test_images, test_podman_guard as guard_tests
+from tools.dashboard.tests.box_support import BoundedTestCase, IMAGE, Scratch, bind_unix
+from tools.dashboard.tests.test_box import refused
+from tools.dashboard.tests.test_box_steps import NPM_INSTALL, PNPM_INSTALL, SID, StepCase
+
+RELAY_IMAGE = 'cd' * 32
+
+
+def _make_snapshot(ips=('127.0.0.1', '192.0.2.50')):
+    return HostSnapshot(
+        captured_at=time.monotonic(),
+        host_ips=frozenset(ipaddress.ip_address(ip) for ip in ips),
+        host_and_onlink_prefixes=(ipaddress.ip_network('192.0.2.0/24'),),
+        ipv6_only_nat64=False,
+        network_specific_pref64s=(),
+        ref_v4_low=None,
+        ref_v4_high=None,
+        ref_v6_low=None,
+        ref_v6_high=None,
+    )
+
+
+class FakeBackend:
+    """Deterministic host-view backend for stubbed RelaySession tests."""
+
+    def __init__(self, snapshot=None, *, poll_once=True):
+        self.snapshot = snapshot or _make_snapshot()
+        self.closed = False
+        self._poll_once = poll_once
+        self._polled = False
+
+    def capture_snapshot(self):
+        return self.snapshot
+
+    def poll_change(self, timeout):
+        if self._poll_once and not self._polled:
+            self._polled = True
+            return False
+        time.sleep(min(timeout, 0.02))
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeControlServer:
+    """In-process control UDS server that speaks the oc_egress control handshake and revoke."""
+
+    def __init__(self, ctrl_dir, nonce, *, fail_auth=False):
+        self.ctrl_dir = pathlib.Path(ctrl_dir)
+        self.nonce = nonce
+        self.fail_auth = fail_auth
+        self.sock_path = self.ctrl_dir / 'hostview.sock'
+        self.revoked = threading.Event()
+        self.messages = []
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bind_unix(self._srv, self.sock_path)
+        self._srv.listen(4)
+        self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = b''
+                while not self._stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b'\n' in buf:
+                        line, buf = buf.split(b'\n', 1)
+                        msg = json.loads(line.decode('utf-8'))
+                        self.messages.append(msg)
+                        if msg.get('op') == 'hello':
+                            if self.fail_auth:
+                                conn.sendall(b'{"op":"error","reason":"bad_nonce"}\n')
+                                return
+                            conn.sendall(b'{"op":"hello_ok"}\n')
+                        elif msg.get('op') == 'revoke':
+                            self.revoked.set()
+                            return
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+def _make_base_seccomp(tmp_dir):
+    path = pathlib.Path(tmp_dir) / 'base-seccomp.json'
+    path.write_text(json.dumps({
+        'defaultAction': 'SCMP_ACT_ERRNO',
+        'syscalls': [{'names': ['read', 'write'], 'action': 'SCMP_ACT_ALLOW'}],
+    }), encoding='utf-8')
+    return path
+
+
+def _make_unix_socket_file(path):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bind_unix(sock, path)
+    sock.listen(1)
+    return sock
+
+
+class ConstantsAndBuildersTests(BoundedTestCase):
+    """Constants stay aligned between box.py and egress.py, and closed argv builders validate every input."""
+
+    def test_box_and_egress_constants_match(self):
+        self.assertEqual(box.EGRESS_SHIM_SHA256, egress.EGRESS_SHIM_SHA256)
+        self.assertEqual(box.RELAY_EGRESS_MOUNT_TARGET, egress.RELAY_EGRESS_MOUNT_TARGET)
+        self.assertEqual(box.EGRESS_SHIM_MOUNT_TARGET, egress.EGRESS_SHIM_MOUNT_TARGET)
+        self.assertEqual(box.EGRESS_SHIM_ENTRY, egress.EGRESS_SHIM_ENTRY)
+        self.assertEqual(box.RELAY_NAME_PREFIX, egress.RELAY_NAME_PREFIX)
+        self.assertEqual(box.SHIM_NAME_PREFIX, egress.SHIM_NAME_PREFIX)
+        self.assertEqual(box.BUILD_PROXY_KEYS, egress.BUILD_PROXY_KEYS)
+        self.assertEqual(box.BUILD_NOPROXY_KEYS, egress.BUILD_NOPROXY_KEYS)
+
+    def test_allowlists_and_command_builders(self):
+        self.assertEqual(egress.allowlist_for('resolve').hosts, frozenset({'registry.npmjs.org'}))
+        self.assertEqual(egress.allowlist_for('image-build-userspace').hosts, frozenset({'snapshot.ubuntu.com'}))
+        self.assertIn('cdn.playwright.dev', egress.allowlist_for('image-build-browsers').hosts)
+        with self.assertRaises(ValueError):
+            egress.allowlist_for('unknown-step')
+
+        cmd = egress.relay_command_for('resolve', SID)
+        self.assertEqual(cmd[:4], (egress.RELAY_PYTHON_BIN, '-I', '-B', egress.RELAY_ENTRY))
+        self.assertIn('--allow-host', cmd)
+        self.assertIn('registry.npmjs.org', cmd)
+        self.assertIn('--allow-port', cmd)
+        self.assertIn('443', cmd)
+
+        shim_cmd = egress.shim_command_for(18080)
+        self.assertEqual(shim_cmd, (
+            egress.RELAY_PYTHON_BIN, '-I', '-B', egress.SHIM_ENTRY,
+            '--relay-sock', egress.RELAY_SOCK_IN_CONTAINER, '--listen-port', '18080',
+        ))
+        for bad_port in (True, False, '18080', 80, 1023, 65536):
+            with self.assertRaises(ValueError):
+                egress.shim_command_for(bad_port)
+
+    def test_create_args_and_proxy_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            dirs = egress.EgressDirs(
+                root=base, sock_dir=base / 'sock', ctrl_dir=base / 'ctrl',
+                nonce_dir=base / 'nonce', pkg_dir=base / 'pkg', shim_dir=base / 'shim',
+                seccomp_path=base / 'seccomp.json', shim_pkg_dir=None,
+            )
+            relay_args = egress.build_relay_create_args('resolve', RELAY_IMAGE, SID, f'{box.LABEL_KEY}={SID}', dirs, 's0:c100,c200')
+            self.assertEqual(relay_args[0], 'create')
+            self.assertIn(egress.RELAY_NETWORK_ARG, relay_args)
+            self.assertIn(f'{egress.RELAY_NAME_PREFIX}{SID}', relay_args)
+            self.assertIn('label=level:s0:c100,c200', relay_args)
+
+            with self.assertRaises(ValueError):
+                egress.build_shim_create_args(RELAY_IMAGE, SID, f'{box.LABEL_KEY}={SID}', dirs, 's0:c100,c200', 18080)
+
+            dirs_with_shim = egress.EgressDirs(
+                root=base, sock_dir=base / 'sock', ctrl_dir=base / 'ctrl',
+                nonce_dir=base / 'nonce', pkg_dir=base / 'pkg', shim_dir=base / 'shim',
+                seccomp_path=base / 'seccomp.json', shim_pkg_dir=base / 'shim-pkg',
+            )
+            shim_args = egress.build_shim_create_args(RELAY_IMAGE, SID, f'{box.LABEL_KEY}={SID}', dirs_with_shim, 's0:c100,c200', 18080)
+            self.assertIn('--network=none', shim_args)
+            self.assertIn(f'{egress.SHIM_NAME_PREFIX}{SID}', shim_args)
+
+            proxy = egress.build_proxy_args(18080)
+            self.assertIn('http_proxy=http://127.0.0.1:18080', proxy)
+            self.assertIn('HTTPS_PROXY=http://127.0.0.1:18080', proxy)
+            self.assertIn('no_proxy=', proxy)
+            self.assertIn('NO_PROXY=', proxy)
+
+    def test_primary_host_ipv4(self):
+        snap = _make_snapshot(('127.0.0.1', '169.254.1.2', '2001:db8::1', '198.51.100.20', '192.0.2.10'))
+        self.assertEqual(egress.primary_host_ipv4(snap), '192.0.2.10')
+        empty = _make_snapshot(('127.0.0.1', '::1'))
+        self.assertEqual(egress.primary_host_ipv4(empty), '')
+
+
+class StagingAndHelpersTests(BoundedTestCase):
+    """Staging copies regular verified files with private modes and refuses symlinks, oversize, and hash mismatches."""
+
+    def test_prepare_egress_dirs_and_staging_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            seccomp = _make_base_seccomp(root)
+
+            # Non-regular file (directory) and oversize file refused by _read_regular_bytes.
+            with self.assertRaises(ValueError):
+                egress._read_regular_bytes(root, 1024)
+            big = root / 'big.bin'
+            big.write_bytes(b'x' * 20)
+            with self.assertRaises(ValueError):
+                egress._read_regular_bytes(big, 10)
+            # Simulated file growth past limit between fstat and read.
+            small = root / 'small.bin'
+            small.write_bytes(b'12345')
+            fake_stat = mock.MagicMock(st_mode=stat.S_IFREG | 0o644, st_size=2)
+            with mock.patch.object(egress.os, 'fstat', return_value=fake_stat):
+                with self.assertRaises(ValueError):
+                    egress._read_regular_bytes(small, 3)
+
+            # Hash mismatch refused by stage_egress_shim.
+            shim_dst = root / 'shim-bad'
+            shim_dst.mkdir()
+            with self.assertRaises(ValueError):
+                egress.stage_egress_shim(shim_dst, expected_sha256='0' * 64)
+
+            # Full staging without and with build shim.
+            s1 = root / 's1'
+            s1.mkdir(mode=0o700)
+            dirs1, nonce1 = egress.prepare_egress_dirs(s1, with_build_shim=False, base_seccomp_path=seccomp)
+            self.assertIsNone(dirs1.shim_pkg_dir)
+            self.assertEqual(len(nonce1), 64)
+            self.assertTrue((dirs1.pkg_dir / 'oc_egress' / 'relay.py').is_file())
+            self.assertTrue((dirs1.shim_dir / 'launch.mjs').is_file())
+            self.assertTrue(dirs1.seccomp_path.is_file())
+
+            s2 = root / 's2'
+            s2.mkdir(mode=0o700)
+            dirs2, _ = egress.prepare_egress_dirs(s2, with_build_shim=True, base_seccomp_path=seccomp)
+            self.assertIsNotNone(dirs2.shim_pkg_dir)
+            self.assertTrue((dirs2.shim_pkg_dir / 'oc_egress' / 'shim.py').is_file())
+
+    def test_wait_for_socket_file_ready_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            missing = root / 'never.sock'
+            with self.assertRaises(TimeoutError):
+                egress._wait_for_socket_file(missing, 0.08)
+            reg = root / 'regular.sock'
+            reg.write_bytes(b'not a socket')
+            with self.assertRaises(TimeoutError):
+                egress._wait_for_socket_file(reg, 0.08)
+            ready = root / 'ready.sock'
+            srv = _make_unix_socket_file(ready)
+            try:
+                egress._wait_for_socket_file(ready, 1.0)
+            finally:
+                srv.close()
+
+    def test_inspect_and_resolve_image_helpers(self):
+        def make_fake(handler):
+            return types.SimpleNamespace(
+                PODMAN='/usr/bin/podman',
+                IMAGE_ID=box.IMAGE_ID,
+                host_command=lambda argv: argv,
+                run_command=handler,
+                refuse=box.refuse,
+            )
+
+        # _inspect_container_doc: ok, nonzero, bad JSON, empty list.
+        self.assertEqual(
+            egress._inspect_container_doc(make_fake(lambda cmd, timeout=20.0: (0, b'[{"Name":"ok"}]', b'')), 'ok'),
+            {'Name': 'ok'},
+        )
+        for bad_out in ((1, b'', b'nope'), (0, b'not-json', b''), (0, b'[]', b'')):
+            with self.assertRaises(box.BoxError):
+                egress._inspect_container_doc(make_fake(lambda cmd, timeout=20.0, r=bad_out: r), 'ok')
+
+        # resolve_relay_image: ok and missing.
+        self.assertEqual(
+            egress.resolve_relay_image(make_fake(lambda cmd, timeout=30.0: (0, (RELAY_IMAGE + '\n').encode('ascii'), b''))),
+            RELAY_IMAGE,
+        )
+        with self.assertRaises(box.BoxError):
+            egress.resolve_relay_image(make_fake(lambda cmd, timeout=30.0: (1, b'', b'not found')))
+
+
+@contextlib.contextmanager
+def _box_scratch():
+    path = box.make_scratch_dir('oc-box-scratch-')
+    try:
+        yield pathlib.Path(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+class RelaySessionLifecycleTests(BoundedTestCase):
+    """End-to-end RelaySession lifecycle with a stubbed box interface and real AF_UNIX control handshake."""
+
+    def _make_stub_box(self, scratch_root, *, create_rc=(0, 0), start_rc=(0, 0),
+                       relay_pid=12345, spawn_sockets=True, fail_auth=False,
+                       sandbox_key='/run/user/1000/netns/netns-deadbeef'):
+        state = {
+            'create_calls': 0,
+            'start_calls': 0,
+            'removed': [],
+            'cleared': [],
+            'recorded': [],
+            'servers': [],
+            'sockets': [],
+            'relay_dirs': None,
+        }
+
+        def run_command(cmd, timeout=30.0):
+            # cmd is [PODMAN, subcmd, ...]
+            sub = cmd[1]
+            if sub == 'image' and cmd[2] == 'inspect':
+                return (0, (RELAY_IMAGE + '\n').encode('ascii'), b'')
+            if sub == 'create':
+                idx = state['create_calls']
+                state['create_calls'] += 1
+                rc = create_rc[idx] if idx < len(create_rc) else 0
+                return (rc, b'cid\n' if rc == 0 else b'', b'create failed' if rc else b'')
+            if sub == 'start':
+                idx = state['start_calls']
+                state['start_calls'] += 1
+                rc = start_rc[idx] if idx < len(start_rc) else 0
+                if rc == 0 and idx == 0 and spawn_sockets:
+                    dirs = state['relay_dirs']
+                    nonce = (dirs.nonce_dir / 'control.nonce').read_text(encoding='ascii').strip()
+                    state['servers'].append(FakeControlServer(dirs.ctrl_dir, nonce, fail_auth=fail_auth))
+                    state['sockets'].append(_make_unix_socket_file(dirs.sock_dir / 'relay.sock'))
+                return (rc, b'', b'start failed' if rc else b'')
+            if sub == 'inspect':
+                name = cmd[-1]
+                if name.startswith(egress.RELAY_NAME_PREFIX):
+                    doc = [{'Name': name, 'State': {'Pid': relay_pid, 'Running': True}}]
+                else:
+                    doc = [{'Name': name, 'State': {'Pid': 22222, 'Running': True},
+                            'HostConfig': {'NetworkMode': 'none'},
+                            'NetworkSettings': {'SandboxKey': sandbox_key}}]
+                return (0, json.dumps(doc).encode('utf-8'), b'')
+            return (1, b'', b'unexpected')
+
+        def record_build_netns(doc, name, port):
+            state['recorded'].append((name, port, doc['NetworkSettings']['SandboxKey']))
+            return doc['NetworkSettings']['SandboxKey']
+
+        fake_box = types.SimpleNamespace(
+            PODMAN='/usr/bin/podman',
+            IMAGE_ID=box.IMAGE_ID,
+            host_command=lambda argv: argv,
+            run_command=run_command,
+            refuse=box.refuse,
+            new_scratch=lambda session: str(scratch_root),
+            host_root=lambda: '',
+            record_build_netns=record_build_netns,
+            clear_build_netns=lambda key: state['cleared'].append(key),
+            remove_named=lambda name, deadline=0: state['removed'].append(name),
+        )
+        return fake_box, state
+
+    def _connect_local(self, ctrl_dir, sock_name, _pid):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(str(pathlib.Path(ctrl_dir) / sock_name))
+        return sock
+
+    def _cleanup_state(self, state):
+        for srv in state['servers']:
+            srv.close()
+        for sock in state['sockets']:
+            sock.close()
+
+    def test_relay_session_full_enter_and_exit_with_and_without_build_shim(self):
+        session = types.SimpleNamespace(id=SID, label=f'{box.LABEL_KEY}={SID}')
+        for with_shim in (False, True):
+            with self.subTest(with_shim=with_shim), _box_scratch() as root:
+                seccomp = _make_base_seccomp(root)
+                scratch = root / 'scratch'
+                scratch.mkdir(mode=0o700)
+                fake_box, state = self._make_stub_box(scratch)
+                backend = FakeBackend()
+                relay = egress.RelaySession(
+                    fake_box,
+                    'image-build-userspace' if with_shim else 'resolve',
+                    session,
+                    with_build_shim=with_shim,
+                    backend_factory=lambda: backend,
+                    connect_control=self._connect_local,
+                    ready_timeout_s=2.0,
+                    base_seccomp_path=seccomp,
+                )
+                orig_prepare = egress.prepare_egress_dirs
+
+                def capture_prepare(*args, **kwargs):
+                    dirs, nonce = orig_prepare(*args, **kwargs)
+                    state['relay_dirs'] = dirs
+                    return dirs, nonce
+
+                try:
+                    with mock.patch.object(egress, 'prepare_egress_dirs', side_effect=capture_prepare):
+                        with relay as active:
+                            self.assertEqual(active.host_canary_ip, '192.0.2.50')
+                            if with_shim:
+                                self.assertEqual(active.build_network_arg, '--network=ns:/run/user/1000/netns/netns-deadbeef')
+                                self.assertEqual(len(state['recorded']), 1)
+                    self.assertTrue(backend.closed)
+                    self.assertTrue(state['servers'][0].revoked.wait(timeout=2.0))
+                    self.assertIn(relay.relay_name, state['removed'])
+                    if with_shim:
+                        self.assertIn(relay.shim_name, state['removed'])
+                        self.assertEqual(state['cleared'], ['/run/user/1000/netns/netns-deadbeef'])
+                    self.assertFalse((scratch / 'egress').exists())
+                    relay.close()  # idempotent second close when dirs is already None
+                finally:
+                    self._cleanup_state(state)
+
+    def test_relay_session_error_branches_clean_up_fail_closed(self):
+        session = types.SimpleNamespace(id=SID, label=f'{box.LABEL_KEY}={SID}')
+        cases = (
+            ('create_relay_fail', dict(create_rc=(1, 0), with_shim=False), 'could not create the egress relay'),
+            ('start_relay_fail', dict(start_rc=(1, 0), with_shim=False), 'could not start the egress relay'),
+            ('bad_pid', dict(relay_pid=0, with_shim=False), 'no running PID'),
+            ('socket_timeout', dict(spawn_sockets=False, with_shim=False), 'timed out waiting for Unix socket'),
+            ('handshake_fail', dict(fail_auth=True, with_shim=False), 'control handshake failed'),
+            ('create_shim_fail', dict(create_rc=(0, 1), with_shim=True), 'could not create the build egress shim'),
+            ('start_shim_fail', dict(start_rc=(0, 1), with_shim=True), 'could not start the build egress shim'),
+        )
+        for label, opts, expected in cases:
+            with self.subTest(label), _box_scratch() as root:
+                seccomp = _make_base_seccomp(root)
+                scratch = root / 'scratch'
+                scratch.mkdir(mode=0o700)
+                with_shim = opts.pop('with_shim')
+                fake_box, state = self._make_stub_box(scratch, **opts)
+                relay = egress.RelaySession(
+                    fake_box,
+                    'image-build-userspace' if with_shim else 'resolve',
+                    session,
+                    with_build_shim=with_shim,
+                    backend_factory=FakeBackend,
+                    connect_control=self._connect_local,
+                    ready_timeout_s=0.1,
+                    base_seccomp_path=seccomp,
+                )
+                orig_prepare = egress.prepare_egress_dirs
+
+                def capture_prepare(*args, **kwargs):
+                    dirs, nonce = orig_prepare(*args, **kwargs)
+                    state['relay_dirs'] = dirs
+                    return dirs, nonce
+
+                try:
+                    with mock.patch.object(egress, 'prepare_egress_dirs', side_effect=capture_prepare):
+                        with self.assertRaisesRegex(box.BoxError, expected):
+                            with relay:
+                                pass
+                    self.assertIn(relay.relay_name, state['removed'])
+                    self.assertFalse((scratch / 'egress').exists())
+                finally:
+                    self._cleanup_state(state)
+
+    def test_relay_session_default_seccomp_path_and_connect_error(self):
+        session = types.SimpleNamespace(id=SID, label=f'{box.LABEL_KEY}={SID}')
+        # Missing host base seccomp triggers staging refusal cleanly.
+        with _box_scratch() as root:
+            scratch = root / 'scratch'
+            scratch.mkdir(mode=0o700)
+            fake_box, state = self._make_stub_box(scratch)
+            fake_box.host_root = lambda: str(root / 'missing-host-root')
+            relay = egress.RelaySession(fake_box, 'resolve', session, backend_factory=FakeBackend,
+                                        connect_control=self._connect_local, ready_timeout_s=0.1)
+            with self.assertRaisesRegex(box.BoxError, 'could not prepare egress relay staging'):
+                with relay:
+                    pass
+
+        # Default backend factory instantiates LinuxNetlinkHostView with dial_uid=os.getuid().
+        with mock.patch.object(egress, 'LinuxNetlinkHostView', return_value='netlink-ok') as nl_cls:
+            relay_default = egress.RelaySession(types.SimpleNamespace(), 'resolve', session)
+            self.assertEqual(relay_default._backend_factory(), 'netlink-ok')
+            nl_cls.assert_called_once_with(dial_uid=os.getuid())
+
+        # connect_control failure triggers auth failure refusal cleanly.
+        with _box_scratch() as root:
+            seccomp = _make_base_seccomp(root)
+            scratch = root / 'scratch'
+            scratch.mkdir(mode=0o700)
+            fake_box, state = self._make_stub_box(scratch)
+            relay = egress.RelaySession(
+                fake_box, 'resolve', session, backend_factory=FakeBackend,
+                connect_control=lambda *_a: (_ for _ in ()).throw(ValueError('peer pid mismatch')),
+                ready_timeout_s=2.0, base_seccomp_path=seccomp,
+            )
+            orig_prepare = egress.prepare_egress_dirs
+
+            def capture_prepare(*args, **kwargs):
+                dirs, nonce = orig_prepare(*args, **kwargs)
+                state['relay_dirs'] = dirs
+                return dirs, nonce
+
+            try:
+                with mock.patch.object(egress, 'prepare_egress_dirs', side_effect=capture_prepare):
+                    with self.assertRaisesRegex(box.BoxError, 'control channel authentication failed'):
+                        with relay:
+                            pass
+            finally:
+                self._cleanup_state(state)
+
+
+class GuardBuildNetnsAndEgressContainersTests(guard_tests.Base):
+    """Podman guard accepts ONLY exact relay/shim container create argvs and recorded build shim netns."""
+
+    def _prepare_session_dirs(self, with_shim=False):
+        base = pathlib.Path(os.path.realpath(box.default_persistent()))
+        root = base / 'scratch' / SID / 'egress'
+        dirs = egress.EgressDirs(
+            root=root, sock_dir=root / 'sock', ctrl_dir=root / 'ctrl',
+            nonce_dir=root / 'nonce', pkg_dir=root / 'pkg', shim_dir=root / 'shim',
+            seccomp_path=root / 'seccomp.json',
+            shim_pkg_dir=(root / 'shim-pkg') if with_shim else None,
+        )
+        for d in (dirs.root, dirs.sock_dir, dirs.ctrl_dir, dirs.nonce_dir, dirs.pkg_dir, dirs.shim_dir):
+            d.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if dirs.shim_pkg_dir is not None:
+            dirs.shim_pkg_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        dirs.seccomp_path.write_text('{}', encoding='utf-8')
+        return dirs
+
+    def test_guard_accepts_exact_relay_and_shim_creates_and_refuses_tampered_variants(self):
+        dirs = self._prepare_session_dirs(with_shim=True)
+        relay_argv = egress.build_relay_create_args('resolve', RELAY_IMAGE, SID, f'{box.LABEL_KEY}={SID}', dirs, 's0:c100,c200')
+        shim_argv = egress.build_shim_create_args(RELAY_IMAGE, SID, f'{box.LABEL_KEY}={SID}', dirs, 's0:c100,c200', 18080)
+        self.assertAllowed(relay_argv)
+        self.assertAllowed(shim_argv)
+
+        # Tampered relay/shim argvs must all be refused.
+        bad_step = [w if w != 'resolve' else 'bogus' for w in relay_argv]
+        self.assertRefused(bad_step)
+        bad_host = [*relay_argv, '--allow-host', 'evil.example']
+        self.assertRefused(bad_host)
+        bad_seccomp = [f'seccomp={self.top}/other.json' if w.startswith('seccomp=') else w for w in relay_argv]
+        self.assertRefused(bad_seccomp)
+        no_image = [w for w in relay_argv if w != RELAY_IMAGE]
+        self.assertRefused(no_image)
+        bad_port = ['notaport' if w == '18080' else w for w in shim_argv]
+        self.assertRefused(bad_port)
+        bad_port_range = ['80' if w == '18080' else w for w in shim_argv]
+        self.assertRefused(bad_port_range)
+        bad_shim_seccomp = [f'seccomp={self.top}/other.json' if w.startswith('seccomp=') else w for w in shim_argv]
+        self.assertRefused(bad_shim_seccomp)
+        wrong_name = [w.replace(egress.RELAY_NAME_PREFIX, 'oc-other-') for w in relay_argv]
+        self.assertRefused(wrong_name)
+
+    def test_record_build_netns_and_build_guard_with_recorded_shim(self):
+        dirs = self._prepare_session_dirs(with_shim=True)
+        shim_name = f'{egress.SHIM_NAME_PREFIX}{SID}'
+        shim_argv = egress.build_shim_create_args(RELAY_IMAGE, SID, f'{box.LABEL_KEY}={SID}', dirs, 's0:c100,c200', 18080)
+
+        # Unregistered container name is refused even if doc looks right.
+        good_doc = {
+            'Name': shim_name,
+            'HostConfig': {'NetworkMode': 'none'},
+            'State': {'Running': True, 'Pid': 4242},
+            'NetworkSettings': {'SandboxKey': '/proc/4242/ns/net'},
+        }
+        with self.assertRaisesRegex(box.PodmanRefused, 'this process created'):
+            box.record_build_netns(good_doc, shim_name, 18080)
+
+        # Bad name, bad port, bad doc, non-none network, stopped state, bad SandboxKey, mismatched PID netns all refused.
+        for bad_call in (
+            lambda: box.record_build_netns(good_doc, 'not-a-shim', 18080),
+            lambda: box.record_build_netns(good_doc, shim_name, 80),
+            lambda: box.record_build_netns(good_doc, shim_name, True),
+            lambda: box.record_build_netns('not-a-dict', shim_name, 18080),
+            lambda: box.record_build_netns({**good_doc, 'Name': 'other'}, shim_name, 18080),
+            lambda: box.record_build_netns({**good_doc, 'HostConfig': {'NetworkMode': 'pasta'}}, shim_name, 18080),
+            lambda: box.record_build_netns({**good_doc, 'State': {'Running': False, 'Pid': 4242}}, shim_name, 18080),
+            lambda: box.record_build_netns({**good_doc, 'NetworkSettings': {'SandboxKey': 'relative/path'}}, shim_name, 18080),
+            lambda: box.record_build_netns({**good_doc, 'NetworkSettings': {'SandboxKey': '/proc/1/ns/net'}}, shim_name, 18080),
+        ):
+            with self.assertRaises(box.PodmanRefused):
+                bad_call()
+
+        # Create the shim container through the guard so it enters _REGISTRY.names, then register its netns.
+        self.assertAllowed(shim_argv)
+        key = box.record_build_netns(good_doc, shim_name, 18080)
+        self.assertEqual(key, '/proc/4242/ns/net')
+        try:
+            proxy_args = egress.build_proxy_args(18080)
+            build_argv = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                          '--tag', guard_tests.BUILD_TAG, '--file', self.cf, *proxy_args, self.top]
+            self.assertAllowed(build_argv)
+            # check_build_args also accepts recorded ns: + matching proxy args, and refuses wrong port or unrecorded ns:.
+            box.check_build_args(build_argv)
+            wrong_port_build = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
+                                '--build-arg', 'http_proxy=http://127.0.0.1:9999', self.top]
+            self.assertRefused(wrong_port_build)
+            with self.assertRaises(box.BoxError):
+                box.check_build_args(wrong_port_build)
+            bad_noproxy = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                           '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
+                           '--build-arg', 'no_proxy=localhost', self.top]
+            self.assertRefused(bad_noproxy)
+            with self.assertRaises(box.BoxError):
+                box.check_build_args(bad_noproxy)
+            unknown_arg_recorded = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                    '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
+                                    '--build-arg', 'UNLISTED=1', self.top]
+            self.assertRefused(unknown_arg_recorded)
+            with self.assertRaises(box.BoxError):
+                box.check_build_args(unknown_arg_recorded)
+            dup_arg_recorded = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
+                                '--build-arg', 'http_proxy=http://127.0.0.1:18080',
+                                '--build-arg', 'http_proxy=http://127.0.0.1:18080', self.top]
+            with self.assertRaises(box.BoxError):
+                box.check_build_args(dup_arg_recorded)
+        finally:
+            box.clear_build_netns(key)
+
+        # Once cleared, the same ns: is refused again, as is an unknown build-arg on --network=none.
+        self.assertRefused(['build', '--pull=never', f'--network=ns:{key}', '--tag', guard_tests.BUILD_TAG,
+                            '--file', self.cf, self.top])
+        self.assertRefused(['build', '--pull=never', '--network=none', '--http-proxy=false',
+                            '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
+                            '--build-arg', 'UNLISTED=1', self.top])
+        with self.assertRaises(box.BoxError):
+            box.check_build_args(['build', '--pull=never', '--network=none', '--http-proxy=false',
+                                  '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
+                                  '--build-arg', 'UNLISTED=1', self.top])
+
+        # Also check scratch-path SandboxKey branch (for stubbed tests).
+        scratch_ns = os.path.join(self.top, 'netns-stub')
+        pathlib.Path(scratch_ns).write_text('', encoding='utf-8')
+        scratch_doc = {
+            'Name': shim_name,
+            'HostConfig': {'NetworkMode': 'none'},
+            'State': {'Running': True, 'Pid': 4242},
+            'NetworkSettings': {'SandboxKey': scratch_ns},
+        }
+        skey = box.record_build_netns(scratch_doc, shim_name, 18081)
+        self.assertEqual(skey, scratch_ns)
+        box.clear_build_netns(skey)
+
+
+class RelayedStepsAndCanaryTests(StepCase):
+    """Relayed step grammars, MCS/seccomp validation, auto-relay run_box, and canary-relay checks."""
+
+    def _egress_setup(self):
+        session_scratch = box.new_scratch(self.session)
+        egress_root = os.path.join(session_scratch, 'egress')
+        sock_dir, shim_dir = os.path.join(egress_root, 'sock'), os.path.join(egress_root, 'shim')
+        for directory in (egress_root, sock_dir, shim_dir):
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        sec = ('s0:c100,c200', os.path.realpath(os.path.join(egress_root, 'seccomp.json')))
+        mounts = (box.Mount(sock_dir, box.RELAY_EGRESS_MOUNT_TARGET, 'ro'),
+                  box.Mount(shim_dir, box.EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'))
+        return sec, mounts
+
+    def test_egress_security_validation_and_command_grammars(self):
+        sec, mounts = self._egress_setup()
+        # Non-relayed step refuses egress_security.
+        refused(self, box.build_run_args,
+                box.RunSpec('package', IMAGE, ('/opt/node/bin/node', '--version'), (self.node(), self.app())),
+                **self.ctx, egress_security=sec)
+
+        # Relayed step validates egress_security tuple, MCS syntax/range, and seccomp path.
+        work = os.path.join(self.scratch_root(), 'w')
+        os.mkdir(work, 0o700)
+        resolve_spec = box.RunSpec(
+            'resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *NPM_INSTALL),
+            (self.node(), box.Mount(work, '/work', 'rw,Z'), *mounts),
+        )
+        for bad_sec in (
+            None,
+            ('only-one',),
+            (123, sec[1]),
+            ('s0:c999', sec[1]),
+            ('s0:c200,c100', sec[1]),
+            ('s0:c100,c2000', sec[1]),
+            ('s0:c100,c200', '/tmp/wrong/seccomp.json'),
+        ):
+            refused(self, box.build_run_args, resolve_spec, **self.ctx, egress_security=bad_sec)
+
+        # Resolve allows lock-only install (with and without --before), ci, and audit signatures.
+        for cmd in (
+            NPM_INSTALL[:-1],
+            NPM_INSTALL,
+            [box.NPM_BIN, 'ci', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'],
+            [box.NPM_BIN, 'audit', 'signatures', '--workspaces=false'],
+        ):
+            spec = box.RunSpec('resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *cmd), resolve_spec.mounts)
+            args = box.build_run_args(spec, **self.ctx, egress_security=sec)
+            self.assertIn('label=level:s0:c100,c200', args)
+            self.assertIn(f'seccomp={sec[1]}', args)
+            self.assertTrue(box.check_run_args(args, step='resolve', **self.ctx, egress_security=sec))
+
+        # Incomplete/reordered security options in check_run_args are refused.
+        good_args = box.build_run_args(resolve_spec, **self.ctx, egress_security=sec)
+        sec_idx = good_args.index(f'seccomp={sec[1]}')
+        missing_seccomp = [*good_args[:sec_idx - 1], *good_args[sec_idx + 1:]]
+        refused(self, box.check_run_args, missing_seccomp, step='resolve', **self.ctx, egress_security=sec)
+
+        # Egress slot source validation: missing session_id, group-writable scratch root, and unknown slot kind.
+        ctx_no_sid = box.Context.make(self.s.repo, self.s.base, self.s.node, '')
+        refused(self, box.check_source, box.EGRESS_SOCK_SLOT, 'ro', mounts[0].src, ctx_no_sid)
+        ctx_with_sid = box.Context.make(self.s.repo, self.s.base, self.s.node, SID)
+        refused(self, box.check_source, box.Slot('/x', ('ro',), 'bogus-kind'), 'ro', mounts[0].src, ctx_with_sid)
+        session_scratch = pathlib.Path(box.new_scratch(self.session))
+        os.chmod(session_scratch, 0o755)
+        try:
+            refused(self, box.check_source, box.EGRESS_SOCK_SLOT, 'ro', mounts[0].src, ctx_with_sid)
+        finally:
+            os.chmod(session_scratch, 0o700)
+
+        # Canary-relay grammar: valid with and without IPv4, refused for bad port or bad IP or wrong prefix.
+        box.check_command('canary-relay', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary', '18080'))
+        box.check_command('canary-relay', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary', '18080', '192.0.2.50'))
+        for bad in (
+            (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary'),
+            (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary', '70000'),
+            (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary', '18080', 'not-an-ip'),
+            (box.NODE_BIN, '/other/shim.mjs', '--canary', '18080'),
+        ):
+            refused(self, box.check_command, 'canary-relay', bad)
+
+    def test_inspect_and_oci_readback_check_mcs_level_for_relayed_steps(self):
+        sec, mounts = self._egress_setup()
+        spec = box.with_session(
+            box.RunSpec('canary-relay', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--canary', '18080'), (self.node(), *mounts)),
+            SID,
+        )
+        # Default fake Podman writes s0:c1,c2 -> mismatches s0:c100,c200!
+        self.s.set_conf({'inspect_patch': {'HostConfig.SecurityOpt': ['no-new-privileges', 'label=level:s0:c100,c200', f'seccomp={sec[1]}']}})
+        msg = refused(self, box.create_box, spec, **self.ctx, egress_security=sec)
+        self.assertIn('SELinux MCS label does not match the egress relay', msg)
+
+        # Matching inspect ProcessLabel + OCI selinuxLabel + Podman egress annotations passes create_box cleanly!
+        self.s.set_conf({
+            'inspect_patch': {
+                'ProcessLabel': 'system_u:system_r:container_t:s0:c100,c200',
+                'HostConfig.SecurityOpt': ['no-new-privileges', 'label=level:s0:c100,c200', f'seccomp={sec[1]}'],
+                'Config.Annotations': {
+                    'io.podman.annotations.autoremove': 'TRUE',
+                    'io.podman.annotations.label': 'level:s0:c100,c200',
+                    'io.podman.annotations.seccomp': sec[1],
+                },
+            },
+            'oci_patch': {
+                'process.selinuxLabel': 'system_u:system_r:container_t:s0:c100,c200',
+                'annotations': {
+                    'io.container.manager': 'libpod',
+                    'io.podman.annotations.autoremove': 'TRUE',
+                    'io.podman.annotations.label': 'level:s0:c100,c200',
+                    'io.podman.annotations.seccomp': sec[1],
+                },
+            },
+        })
+        box.create_box(spec, **self.ctx, egress_security=sec)
+        box.remove_named(spec.name, deadline=time.monotonic() + 10)
+        # Non-relayed boxes still refuse egress label/seccomp annotations, and mismatched values are refused.
+        self.assertTrue(box.annotation_problems({'io.podman.annotations.label': 'level:s0:c100,c200'}))
+        self.assertTrue(box.annotation_problems({'io.podman.annotations.label': 'level:s0:c1,c2'}, egress_security=sec))
+        self.assertEqual(
+            box.annotation_problems({'io.podman.annotations.label': 'level:s0:c100,c200', 'io.podman.annotations.seccomp': sec[1]},
+                                    egress_security=sec),
+            [],
+        )
+
+    def test_run_box_auto_opens_relay_and_wraps_spec(self):
+        sec, mounts = self._egress_setup()
+        egress_root = pathlib.Path(sec[1]).parent
+        fake_dirs = egress.EgressDirs(
+            root=egress_root, sock_dir=egress_root / 'sock', ctrl_dir=egress_root / 'ctrl',
+            nonce_dir=egress_root / 'nonce', pkg_dir=egress_root / 'pkg', shim_dir=egress_root / 'shim',
+            seccomp_path=pathlib.Path(sec[1]),
+        )
+        entered = []
+
+        class StubRelay:
+            def __init__(self, _box_mod, step_name, _session):
+                self.step_name = step_name
+                self.dirs = fake_dirs
+                self.mcs_level = sec[0]
+
+            def __enter__(self):
+                entered.append(self.step_name)
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        work = os.path.join(self.scratch_root(), 'w')
+        os.mkdir(work, 0o700)
+        bare_spec = box.RunSpec('resolve', IMAGE, tuple(NPM_INSTALL), (self.node(), box.Mount(work, '/work', 'rw,Z')))
+        self.s.set_conf({
+            'stdout': 'ok\n',
+            'inspect_patch': {
+                'ProcessLabel': 'system_u:system_r:container_t:s0:c100,c200',
+                'HostConfig.SecurityOpt': ['no-new-privileges', 'label=level:s0:c100,c200', f'seccomp={sec[1]}'],
+            },
+            'oci_patch': {'process.selinuxLabel': 'system_u:system_r:container_t:s0:c100,c200'},
+        })
+        with mock.patch.object(egress, 'RelaySession', StubRelay):
+            status, out, _ = box.run_box(bare_spec, timeout=30, session=self.session,
+                                         repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node)
+        self.assertEqual((status, out, entered), (0, b'ok\n', ['resolve']))
+
+        # Also exercise auto-relay when caller already included egress mounts and shim prefix.
+        prewrapped = box.RunSpec(
+            'resolve', IMAGE, (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *NPM_INSTALL),
+            (self.node(), box.Mount(work, '/work', 'rw,Z'), *mounts),
+        )
+        with mock.patch.object(egress, 'RelaySession', StubRelay):
+            status2, _, _ = box.run_box(prewrapped, timeout=30, session=self.session,
+                                        repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node)
+        self.assertEqual(status2, 0)
+
+    def test_canary_relay_problems_and_run_canary_with_node_root(self):
+        good_none = {
+            'status': '0', 'env_canary': '1', 'proxy': '0', 'shm_entries': '0',
+            'home': '/tmp/home', 'node_options': 'unset',
+            'label': 'system_u:system_r:container_t:s0:c1,c2',
+            'nics': 'lo', 'mounts': '/ /proc', 'write_node_modules': 'ok', 'write_package_json': 'ok',
+        }
+        good_relay = {
+            'status': '0', 'env_canary': '1', 'proxy': '0', 'shm_entries': '0',
+            'home': '/tmp/home', 'node_options': 'unset',
+            'label': 'system_u:system_r:container_t:s0:c100,c200',
+            'nics': 'lo', 'direct_loopback': 'ECONNREFUSED', 'direct_host': 'ENETUNREACH',
+            'proxy_loopback': 'uniform_403', 'proxy_host': 'uniform_403', 'proxy_host_mapped': 'uniform_403',
+            'proxy_metadata': 'uniform_403', 'proxy_rfc1918': 'uniform_403', 'proxy_disallowed': 'uniform_403',
+            'canary_hits': '0', 'canary_lost': 'none',
+        }
+        self.assertEqual(box.canary_problems({'none': good_none, 'app_untouched': {'entries': ''}, 'relay': good_relay}), [])
+
+        # Every negative branch of _canary_relay_problems is reported.
+        bad_relay = {
+            **good_relay,
+            'nics': 'eth0 lo',
+            'direct_loopback': 'connected',
+            'proxy_loopback': 'unexpected:200',
+            'proxy_host': 'unexpected:502',
+            'canary_hits': '1',
+            'canary_lost': 'listener exited early',
+        }
+        problems = box.canary_problems({'none': good_none, 'app_untouched': {'entries': ''}, 'relay': bad_relay})
+        for needle in ('network interface other than lo', 'direct TCP reached', 'proxy_loopback',
+                       'proxy_host', 'recorded hits', 'was lost'):
+            self.assertTrue(any(needle in p for p in problems), (needle, problems))
+
+        # run_canary with node_root invokes _run_relay_canary cleanly.
+        sec, _ = self._egress_setup()
+        egress_root = pathlib.Path(sec[1]).parent
+        fake_dirs = egress.EgressDirs(
+            root=egress_root, sock_dir=egress_root / 'sock', ctrl_dir=egress_root / 'ctrl',
+            nonce_dir=egress_root / 'nonce', pkg_dir=egress_root / 'pkg', shim_dir=egress_root / 'shim',
+            seccomp_path=pathlib.Path(sec[1]),
+        )
+
+        class StubRelay:
+            def __init__(self, _box_mod, _step, session):
+                s_root = pathlib.Path(box.new_scratch(session)) / 'egress'
+                for sub in ('sock', 'shim'):
+                    (s_root / sub).mkdir(parents=True, mode=0o700, exist_ok=True)
+                self.dirs = egress.EgressDirs(
+                    root=s_root, sock_dir=s_root / 'sock', ctrl_dir=s_root / 'ctrl',
+                    nonce_dir=s_root / 'nonce', pkg_dir=s_root / 'pkg', shim_dir=s_root / 'shim',
+                    seccomp_path=pathlib.Path(os.path.realpath(str(s_root / 'seccomp.json'))),
+                )
+                self.mcs_level = 's0:c100,c200'
+                self.host_canary_ip = '192.0.2.50'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class StubListener:
+            def __init__(self, _host, _parent, limit=300):
+                self.port = 18080
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def finish(self):
+                return []
+
+            def lost(self):
+                return None
+
+        self.s.images.CanaryListener = StubListener
+        relay_out = '\n'.join(f'{k}={v}' for k, v in good_relay.items() if k not in ('status', 'canary_hits', 'canary_lost')) + '\n'
+        self.s.set_conf({
+            'stdout': relay_out,
+            'inspect_patch': {
+                'ProcessLabel': 'system_u:system_r:container_t:s0:c100,c200',
+                'HostConfig.SecurityOpt': ['no-new-privileges', 'label=level:s0:c100,c200'],
+            },
+            'oci_patch': {'process.selinuxLabel': 'system_u:system_r:container_t:s0:c100,c200'},
+        })
+        with mock.patch.object(egress, 'RelaySession', StubRelay), \
+                mock.patch.object(box, 'run_box', return_value=(0, relay_out.encode('utf-8'), b'')):
+            res = box.run_canary(IMAGE, node_root=self.s.node)
+        self.assertIn('none', res)
+        self.assertIn('relay', res)
+        self.assertEqual(res['relay']['canary_hits'], '0')
+        self.assertEqual(res['relay']['canary_lost'], 'none')
+
+        # Also exercise _run_relay_canary when host_canary_ip is empty (e.g. IPv6-only host).
+        class StubRelayNoIp(StubRelay):
+            def __init__(self, _box_mod, _step, session):
+                super().__init__(_box_mod, _step, session)
+                self.host_canary_ip = ''
+
+        with mock.patch.object(egress, 'RelaySession', StubRelayNoIp), \
+                mock.patch.object(box, 'run_box', return_value=(0, relay_out.encode('utf-8'), b'')):
+            res2 = box.run_canary(IMAGE, node_root=self.s.node)
+        self.assertEqual(res2['relay']['status'], '0')
+
+        # cmd_image converts images.CheckError into a box.py refusal cleanly.
+        class StubBuildRelay:
+            def __init__(self, _box_mod, _step, _session, *, with_build_shim=False):
+                self.build_network_arg = '--network=ns:/run/user/1000/netns/netns-deadbeef'
+                self.shim_port = 18080
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        self.s.images.build = lambda kind, **kw: (_ for _ in ()).throw(self.s.images.CheckError('lock mismatch'))
+        with mock.patch.object(egress, 'RelaySession', StubBuildRelay):
+            refused(self, box.cmd_image, ['build', 'userspace'])
+
+
+class ImagesBuildEgressTests(test_images.Base):
+    """images.build with BuildEgress(canary=True) runs CanaryListener, passes proxy/canary build-args, and fails closed on hits or lost listener."""
+
+    def _run_build(self, *, hits=(), lost=None):
+        host = test_images.FakeHost(self.tmp, specs=[test_images.userspace_files()])
+        build_egress = images.BuildEgress(
+            '--network=ns:/run/user/1000/netns/netns-deadbeef',
+            tuple(egress.build_proxy_args(18080)),
+            True,
+        )
+
+        class StubListener:
+            def __init__(self, _host, _parent, limit=0):
+                self.port = 19999
+                self.nonce = 'ab' * 16
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def require_running(self, _timeout):
+                return None
+
+            def finish(self):
+                return list(hits)
+
+            def lost(self):
+                return lost
+
+        with mock.patch.object(images, 'CanaryListener', StubListener):
+            record = test_images.build_image('userspace', host=host, directory=self.directory,
+                                             lock=test_images.userspace_lock(), egress=build_egress)
+        return host, record
+
+    def test_build_with_egress_canary_passes_and_wires_build_args(self):
+        host, record = self._run_build()
+        self.assertIn(record['id'], host.built)
+        build_cmd = next(call for call in host.calls if call[0] == 'build')
+        self.assertIn('--network=ns:/run/user/1000/netns/netns-deadbeef', build_cmd)
+        self.assertIn('http_proxy=http://127.0.0.1:18080', build_cmd)
+        self.assertIn('NETWORK_CANARY=required', build_cmd)
+        self.assertIn('CANARY_PORT=19999', build_cmd)
+
+    def test_build_with_egress_canary_refuses_lost_listener_and_hits(self):
+        with self.assertRaisesRegex(images.CheckError, 'listener died'):
+            self._run_build(lost='listener died')
+        with self.assertRaisesRegex(images.CheckError, 'reached the host canary listener'):
+            self._run_build(hits=[('127.0.0.1', 50000)])
+
+
+if __name__ == '__main__':
+    unittest.main()
