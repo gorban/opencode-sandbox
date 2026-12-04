@@ -431,6 +431,21 @@ class CoverageTest(unittest.TestCase):
         with self.assertRaises(PublishError):
             coverage.canonical_report(unframed, self.source, ({PATH}, set()), {PATH})
 
+    def test_attended_publisher_stops_if_the_analyzed_tree_has_scanner_properties(self):
+        opts = SimpleNamespace(head=HEAD, base=BASE, pr=None, publisher=HEAD, prepare_only=True)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'sonar-project.properties').touch()
+            with patch.object(checkout, 'resolve', return_value=REVISION), \
+                    patch.object(checkout, 'checkout', return_value=(root, {}, BASE)), \
+                    self.assertRaisesRegex(PublishError, 'analyzed tree has its own'):
+                publish.publish(opts, root, (None, None), b'config')
+
+    def test_attended_publisher_stops_until_generic_cohorts_are_qualified(self):
+        with patch.object(coverage, 'GENERIC_COHORTS', ((('app.ts',), (), None),)), \
+                self.assertRaisesRegex(PublishError, 'attended publisher has not qualified'):
+            publish.publish(None, None, None, None)
+
 
 class CloudTest(unittest.TestCase):
     def test_exact_ce_task_context_and_timestamps(self):
@@ -593,6 +608,38 @@ class BootstrapTest(unittest.TestCase):
 
 
 class SandboxTest(unittest.TestCase):
+    def test_scan_entry_requires_distinct_sensors_and_exact_report_names_when_generic_is_present(self):
+        log = ['Sensor Cobertura Sensor for Python coverage',
+               "Parsing report '/inputs/coverage.xml'", 'Sensor Generic Coverage Report',
+               'Parsing /inputs/generic-coverage.xml', 'QUALITY GATE STATUS: PASSED']
+        variants = [(log, 0), (log[:3] + log[4:], 22), (log[:2] + log[3:], 22),
+                    (log[:1] + log[2:], 22), (log[1:], 22),
+                    ([line.replace('/inputs/coverage.xml', '/inputs/generic-coverage.xml') for line in log], 22),
+                    ([line.replace('/inputs/generic-coverage.xml', '/other/generic-coverage.xml') for line in log], 22),
+                    (log + ['Coverage data ignored for 2 unknown files'], 22)]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'inputs').mkdir()
+            (root / 'scan/scanner').mkdir(parents=True)
+            (root / 'inputs' / coverage.GENERIC_REPORT).touch()
+            (root / 'scan/scanner/report-task.txt').write_text('ceTaskId=Qualified123\n')
+            scanner = root / 'fake-scanner'
+            scanner.write_text('#!/bin/sh\ncat "$1"\n')
+            scanner.chmod(0o700)
+            entry = (sandbox.SCAN_ENTRY.replace('/scan/', f'{root}/scan/')
+                     .replace('/opt/sonar-scanner/bin/sonar-scanner', str(scanner))
+                     .replace('[ -f /inputs/', f'[ -f {root}/inputs/'))
+            for lines, expected in variants:
+                with self.subTest(log=lines):
+                    result = root / 'result.log'
+                    result.write_text('\n'.join(lines) + '\n')
+                    status, stdout, stderr = capture(['/bin/sh', '-ec', entry, 'fixture', str(result)],
+                                                     cwd=root, env={'PATH': '/usr/bin:/bin'},
+                                                     payload=b'scanner-sentinel\n', limit=1024)
+                    self.assertEqual(status, expected)
+                    self.assertEqual(stdout, b'OK\nQualified123\n' if expected == 0 else b'')
+                    self.assertEqual(stderr, b'')
+
     def test_attached_stdout_and_stderr_share_output_bound(self):
         command = [sys.executable, '-c',
                    'import os; os.write(1, b"o" * 256); os.write(2, b"e" * 256)']

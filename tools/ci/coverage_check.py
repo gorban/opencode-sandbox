@@ -35,7 +35,8 @@ def measure(root, scratch):
     sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
     with sandbox.private_store(scratch / 'store') as store:
         raw = sandbox.measure(store, root, tooling, wheel)
-    return coverage.canonical_report(raw, root, measured, wheel.CORES)
+        report = coverage.canonical_report(raw, root, measured, wheel.CORES)
+        return coverage.with_generic(report, root, store)
 
 
 def main():
