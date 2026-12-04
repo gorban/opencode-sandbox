@@ -2255,6 +2255,227 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIs(collected, result)
 
+    def test_concrete_owner_pid_drift_blocks_reservation_rewrap_and_mutation(self):
+        reservation, owner = self._concrete_owner()
+        invocation = foreground._Invocation(owner)
+        original_state = reservation._state
+        foreign_pid = os.getpid() + 1
+        with make_channel() as (channel, _send, _receive):
+            with patch.object(foreground, "getpid", return_value=foreign_pid, create=True):
+                with self.assertRaises(LaunchRefusedError):
+                    foreground.ReservationOrdinaryAdmissionOwner(reservation)
+                for operation in (
+                    partial(reservation._claim, invocation),
+                    partial(reservation._discard, invocation),
+                    reservation.revoke,
+                ):
+                    with self.assertRaises(LaunchRefusedError) as caught:
+                        operation()
+                    self.assertEqual(caught.exception.code, "ordinary_admission_owner_unavailable")
+                self.assertEqual(
+                    owner._collect(invocation, 0, channel, channel.cancelled),
+                    (1, None),
+                )
+        self.assertIs(reservation._state, original_state)
+        self.assertIsNone(owner._active)
+
+    def test_concrete_owner_pid_drift_closes_callback_and_run_outcomes(self):
+        binding = self._binding()
+        result = self.fixture.build_stock_config()
+        marker = "private forked callback detail"
+
+        for outcome in ("normal", "exception"):
+            with self.subTest(outcome=outcome):
+                reservation, owner = self._concrete_owner(binding)
+                creator_pid = os.getpid()
+                drifted = False
+                callback_refusal = []
+
+                def current_pid():
+                    return creator_pid + int(drifted)
+
+                def invoke(_channel, _terminal, *, ordinary_owner):
+                    nonlocal drifted
+                    deadline = time.monotonic() + 30
+                    ordinary_owner.bind(binding.intent, deadline)
+
+                    def drift():
+                        nonlocal drifted
+                        drifted = True
+                        if outcome == "exception":
+                            raise RuntimeError(marker)
+
+                    try:
+                        ordinary_owner.accept_discovery(binding, result, deadline, drift)
+                    except LaunchRefusedError as caught:
+                        callback_refusal.append(caught)
+                    return 0
+
+                with patch.object(foreground, "getpid", side_effect=current_pid, create=True):
+                    self.assertEqual(self._with_owner_session(owner, invoke), (1, None))
+                self.assertEqual(len(callback_refusal), 1)
+                refusal = callback_refusal[0]
+                self.assertEqual(refusal.code, "ordinary_admission_owner_unavailable")
+                self.assertIsNone(refusal.__cause__)
+                self.assertTrue(refusal.__suppress_context__)
+                self.assertNotIn(marker, str(refusal))
+                self.assertIs(type(reservation._state), foreground._Invocation)
+                self.assertIs(owner._active, reservation._state)
+                reservation.revoke()
+
+        for outcome in ("normal", "exception"):
+            with self.subTest(run_outcome=outcome):
+                reservation, owner = self._concrete_owner(binding)
+                creator_pid = os.getpid()
+                drifted = False
+
+                def current_pid():
+                    return creator_pid + int(drifted)
+
+                def invoke(_channel, _terminal, *, ordinary_owner):
+                    nonlocal drifted
+                    self.assertIs(ordinary_owner, owner)
+                    drifted = True
+                    if outcome == "exception":
+                        raise RuntimeError(marker)
+                    return 0
+
+                with patch.object(foreground, "getpid", side_effect=current_pid, create=True):
+                    self.assertEqual(self._with_owner_session(owner, invoke), (1, None))
+                self.assertIs(type(reservation._state), foreground._Invocation)
+                self.assertIs(owner._active, reservation._state)
+                reservation.revoke()
+
+        for primary in (KeyboardInterrupt(), SystemExit(17)):
+            with self.subTest(primary=type(primary).__name__):
+                reservation, owner = self._concrete_owner(binding)
+                creator_pid = os.getpid()
+                drifted = False
+
+                def current_pid():
+                    return creator_pid + int(drifted)
+
+                def invoke(_channel, _terminal, *, ordinary_owner):
+                    nonlocal drifted
+                    self.assertIs(ordinary_owner, owner)
+                    drifted = True
+                    raise primary
+
+                with patch.object(foreground, "getpid", side_effect=current_pid, create=True):
+                    with self.assertRaises(type(primary)) as caught:
+                        self._with_owner_session(owner, invoke)
+                self.assertIs(caught.exception, primary)
+                self.assertIs(type(reservation._state), foreground._Invocation)
+                self.assertIs(owner._active, reservation._state)
+                reservation.revoke()
+
+    def test_concrete_owner_forked_callback_cannot_publish_or_clean_up_parent(self):
+        binding = self._binding()
+        result = self.fixture.build_stock_config()
+        reservation, owner = self._concrete_owner(binding)
+        parent_pid = os.getpid()
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+
+        def invoke(_channel, _terminal, *, ordinary_owner):
+            nonlocal child_pid
+            deadline = time.monotonic() + 30
+            ordinary_owner.bind(binding.intent, deadline)
+
+            def fork_child():
+                nonlocal child_pid
+                child_pid = os.fork()
+
+            ordinary_owner.accept_discovery(binding, result, deadline, fork_child)
+            return 0
+
+        outcome = caught = None
+        try:
+            try:
+                outcome = self._with_owner_session(owner, invoke)
+            except BaseException as error:
+                caught = error
+            if os.getpid() != parent_pid:
+                try:
+                    valid = outcome == (1, None) and caught is None
+                    valid = valid and type(reservation._state) is foreground._Invocation
+                    valid = valid and owner._active is reservation._state
+                    os.write(write_fd, b"P" if valid else b"F")
+                except BaseException:
+                    os._exit(91)
+                finally:
+                    os._exit(0)
+            self.assertIsNone(caught)
+            self.assertEqual(outcome, (0, result))
+            self.assertIsNotNone(child_pid)
+            os.close(write_fd)
+            write_fd = None
+            self.assertEqual(os.read(read_fd, 1), b"P")
+        finally:
+            for descriptor in (read_fd, write_fd):
+                if descriptor is not None:
+                    with suppress(OSError):
+                        os.close(descriptor)
+            if child_pid not in (None, 0):
+                os.waitpid(child_pid, 0)
+        self.assertIs(reservation._state, foreground._FINISHED)
+        self.assertIsNone(owner._active)
+
+    def test_concrete_owner_forked_control_exception_keeps_identity_and_parent_continues(self):
+        binding = self._binding()
+        result = self.fixture.build_stock_config()
+        reservation, owner = self._concrete_owner(binding)
+        primary = KeyboardInterrupt()
+        parent_pid = os.getpid()
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+
+        def invoke(_channel, _terminal, *, ordinary_owner):
+            nonlocal child_pid
+            deadline = time.monotonic() + 30
+            ordinary_owner.bind(binding.intent, deadline)
+
+            def fork_child():
+                nonlocal child_pid
+                child_pid = os.fork()
+                if child_pid == 0:
+                    raise primary
+
+            ordinary_owner.accept_discovery(binding, result, deadline, fork_child)
+            return 0
+
+        outcome = caught = None
+        try:
+            try:
+                outcome = self._with_owner_session(owner, invoke)
+            except BaseException as error:
+                caught = error
+            if os.getpid() != parent_pid:
+                try:
+                    valid = outcome is None and caught is primary
+                    valid = valid and type(reservation._state) is foreground._Invocation
+                    valid = valid and owner._active is reservation._state
+                    os.write(write_fd, b"P" if valid else b"F")
+                except BaseException:
+                    os._exit(92)
+                finally:
+                    os._exit(0)
+            self.assertIsNone(caught)
+            self.assertEqual(outcome, (0, result))
+            self.assertIsNotNone(child_pid)
+            os.close(write_fd)
+            write_fd = None
+            self.assertEqual(os.read(read_fd, 1), b"P")
+        finally:
+            for descriptor in (read_fd, write_fd):
+                if descriptor is not None:
+                    with suppress(OSError):
+                        os.close(descriptor)
+            if child_pid not in (None, 0):
+                os.waitpid(child_pid, 0)
+        self.assertIs(reservation._state, foreground._FINISHED)
+        self.assertIsNone(owner._active)
+
     def test_concrete_owner_pending_revoke_cannot_retire_before_fenced_acceptance(self):
         binding = self._binding()
         reservation, owner = self._concrete_owner(binding)
