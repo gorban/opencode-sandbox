@@ -691,6 +691,110 @@ class PreSeedOverlay(Env):
         with self.assertRaisesRegex(gen.GenError, 'GENERATOR.md does not match'):
             self.run_gen(FakeBox())
 
+        # Subsequent run reads GENERATOR.manifest through bounded no-follow checks (rejects symlink, FIFO, and oversized manifest)
+        (app / gen.GENERATOR_MD).write_text(gen.generator_md('26.13.1'), encoding='utf-8')
+        manifest_file = app / gen.GENERATOR_MANIFEST
+        manifest_bytes = manifest_file.read_bytes()
+        outside = scratch(self) / 'outside.manifest'
+        outside.write_bytes(manifest_bytes)
+        manifest_file.unlink()
+        manifest_file.symlink_to(outside)
+        with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
+            self.run_gen(FakeBox())
+        manifest_file.unlink()
+        os.mkfifo(manifest_file)
+        with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
+            self.run_gen(FakeBox())
+        manifest_file.unlink()
+        manifest_file.write_bytes(b'#' * (gen.MAX_FILE + 1))
+        with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
+            self.run_gen(FakeBox())
+        manifest_file.write_bytes(manifest_bytes)
+
+        # KeyboardInterrupt during overlay preserves control-exception identity, rolls back cleanly, and allows immediate retry
+        ki_repo = scratch(self) / 'ki-repo'
+        ki_app, ki_seeded = self.seed_preseed(ki_repo)
+
+        def interrupt_on_manifest(dest, rel, data, mode, created_files, created_dirs):
+            if rel == gen.GENERATOR_MANIFEST:
+                raise KeyboardInterrupt('operator cancel')
+            return real_write(dest, rel, data, mode, created_files, created_dirs)
+
+        with mock.patch.object(gen, '_write_file_at', side_effect=interrupt_on_manifest):
+            with self.assertRaises(KeyboardInterrupt):
+                gen.run_generator(str(ki_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertFalse((ki_app / 'package.json').exists())
+        self.assertFalse((ki_app / 'src' / 'routes').exists())
+        for rel, body in ki_seeded.items():
+            self.assertEqual((ki_app / rel).read_bytes(), body)
+        self.assertEqual(gen.run_generator(str(ki_repo), self.ctx(FakeBox()), io.StringIO()), 0)
+
+        # Failed directory reopen after os.mkdir removes the newly created dir and allows immediate retry
+        reopen_repo = scratch(self) / 'reopen-repo'
+        reopen_app, _ = self.seed_preseed(reopen_repo)
+        real_open = os.open
+
+        def fail_reopen_routes(path, flags, *args, **kwargs):
+            if path == 'routes' and 'dir_fd' in kwargs:
+                raise OSError('reopen failed')
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, 'open', side_effect=fail_reopen_routes):
+            with self.assertRaisesRegex(OSError, 'reopen failed'):
+                gen.run_generator(str(reopen_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertFalse((reopen_app / 'src' / 'routes').exists())
+        self.assertEqual(gen.run_generator(str(reopen_repo), self.ctx(FakeBox()), io.StringIO()), 0)
+
+        # Pre-fdopen os.fstat failure in _write_file_at closes fd, unlinks the newly created file, and allows retry
+        fstat_repo = scratch(self) / 'fstat-repo'
+        fstat_app, _ = self.seed_preseed(fstat_repo)
+        real_fstat = os.fstat
+        fstat_seen = []
+
+        def fail_first_write_fstat(fd):
+            st = real_fstat(fd)
+            if gen.stat.S_ISREG(st.st_mode) and st.st_size == 0 and not fstat_seen:
+                fstat_seen.append(fd)
+                raise OSError('fstat failed')
+            return st
+
+        with mock.patch.object(os, 'fstat', side_effect=fail_first_write_fstat):
+            with self.assertRaisesRegex(OSError, 'fstat failed'):
+                gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertFalse((fstat_app / 'package.json').exists())
+        self.assertEqual(gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO()), 0)
+
+        # Root preparation failures (chmod or lstat on fresh dest) roll back newly created dest + parent and allow retry
+        root_repo = scratch(self) / 'root-chmod-repo'
+        root_repo.mkdir()
+        real_chmod = os.chmod
+
+        def fail_dest_chmod(path, mode, *args, **kwargs):
+            if str(path).endswith('/apps/dashboard'):
+                raise OSError('dest chmod failed')
+            return real_chmod(path, mode, *args, **kwargs)
+
+        with mock.patch.object(os, 'chmod', side_effect=fail_dest_chmod):
+            with self.assertRaisesRegex(OSError, 'dest chmod failed'):
+                gen.run_generator(str(root_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertFalse((root_repo / 'apps').exists())
+        self.assertEqual(gen.run_generator(str(root_repo), self.ctx(FakeBox()), io.StringIO()), 0)
+
+        lstat_repo = scratch(self) / 'root-lstat-repo'
+        lstat_repo.mkdir()
+        real_lstat = os.lstat
+
+        def fail_dest_lstat(path, *args, **kwargs):
+            if str(path).endswith('/apps/dashboard'):
+                raise OSError('dest lstat failed')
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'lstat', side_effect=fail_dest_lstat):
+            with self.assertRaisesRegex(OSError, 'dest lstat failed'):
+                gen.run_generator(str(lstat_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertFalse((lstat_repo / 'apps').exists())
+        self.assertEqual(gen.run_generator(str(lstat_repo), self.ctx(FakeBox()), io.StringIO()), 0)
+
         # Non-overlay failure rolls back newly created apps/dashboard root, and rollback refuses to unlink mismatched inodes
         top = scratch(self)
         (top / 'src').mkdir()
@@ -715,11 +819,12 @@ class PreSeedOverlay(Env):
             (('kept.txt',), 0, 0),
             (('missing_dir', 'x.txt'), 0, 0),
             (('missing.txt',), 0, 0),
-        ], [], (0, 0))
+        ], [], [(str(rb), 0, 0)])
         self.assertTrue(kept.exists())
         st_rb = os.lstat(rb)
-        gen._rollback_created(str(rb), [], [], (st_rb.st_dev, st_rb.st_ino))
+        gen._rollback_created(str(rb), [], [], [(str(rb), st_rb.st_dev, st_rb.st_ino)])
         self.assertTrue(rb.exists())
+        gen._cleanup_new_entry(str(rb / 'nonexistent'), True)
 
     def test_commit_check_rejects_bad_mode_or_forbidden_name_in_preseed_trees(self):
         from tools.dashboard.tests.test_generate import tree_files

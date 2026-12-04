@@ -842,27 +842,53 @@ def _open_existing_dir_chain_nofollow(dest, rel_parts):
     return cur
 
 
+def _cleanup_new_entry(name, is_dir, dir_fd=None):
+    """Best-effort removal of a file or directory just created in the current step before tracking."""
+    try:
+        if is_dir:
+            os.rmdir(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _ensure_dir_step(cur, part, prefix, created_dirs):
+    """Open or create one directory component below cur without following links, cleaning up on failed reopen."""
+    created = False
+    try:
+        os.mkdir(part, 0o755, dir_fd=cur)
+        created = True
+    except FileExistsError:
+        pass
+    try:
+        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+    except BaseException:
+        if created:
+            _cleanup_new_entry(part, True, dir_fd=cur)
+        raise
+    prefix.append(part)
+    if created:
+        try:
+            if created_dirs is not None:
+                st = os.fstat(nxt)
+                created_dirs.append((tuple(prefix), st.st_dev, st.st_ino))
+            os.fchmod(nxt, 0o755)
+        except BaseException:
+            os.close(nxt)
+            raise
+    return nxt
+
+
 def _open_dir_chain_nofollow(dest, rel_parts, created_dirs=None):
     """Open or create each directory component below dest without following links; caller closes returned fd."""
     cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     prefix = []
     try:
         for part in rel_parts:
-            created = False
-            try:
-                os.mkdir(part, 0o755, dir_fd=cur)
-                created = True
-            except FileExistsError:
-                pass
-            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+            nxt = _ensure_dir_step(cur, part, prefix, created_dirs)
             old, cur = cur, nxt
             os.close(old)
-            prefix.append(part)
-            if created:
-                if created_dirs is not None:
-                    st = os.fstat(cur)
-                    created_dirs.append((tuple(prefix), st.st_dev, st.st_ino))
-                os.fchmod(cur, 0o755)
     except BaseException:
         os.close(cur)
         raise
@@ -889,17 +915,17 @@ def _unlink_verified(dest, parts, dev, ino, is_dir):
         os.close(dir_fd)
 
 
-def _rollback_created(dest, created_files, created_dirs, created_root):
+def _rollback_created(dest, created_files, created_dirs, created_roots):
     """Best-effort rollback of only verified newly created files and directories from a failed publication."""
     for parts, dev, ino in reversed(created_files):
         _unlink_verified(dest, parts, dev, ino, False)
     for parts, dev, ino in reversed(created_dirs):
         _unlink_verified(dest, parts, dev, ino, True)
-    if created_root is not None:
+    for path, dev, ino in reversed(created_roots):
         try:
-            st = os.lstat(dest)
-            if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == created_root:
-                os.rmdir(dest)
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_ino == ino:
+                os.rmdir(path)
         except OSError:
             pass
 
@@ -929,11 +955,16 @@ def _write_file_at(dest, rel, data, mode, created_files, created_dirs):
     dir_fd = _open_dir_chain_nofollow(dest, parts[:-1], created_dirs)
     try:
         fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            created_files.append((tuple(parts), st.st_dev, st.st_ino))
+        except BaseException:
+            os.close(fd)
+            _cleanup_new_entry(parts[-1], False, dir_fd=dir_fd)
+            raise
     finally:
         os.close(dir_fd)
     with os.fdopen(fd, 'wb') as fh:
-        st = os.fstat(fh.fileno())
-        created_files.append((tuple(parts), st.st_dev, st.st_ino))
         fh.write(data)
         os.fchmod(fh.fileno(), mode)
 
@@ -948,8 +979,26 @@ def _check_overlay_collisions(dest, entries, preseed):
             raise GenError('generated path collides with existing path: ' + ascii(rel))
 
 
-def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed):
-    """Prepare dest for generated files; returns (preseed, created_root) for verified rollback."""
+def _create_fresh_dest(dest, parent, created_roots):
+    """Create parent (if absent) and dest with mode 0755, recording every newly created directory for rollback."""
+    parent_existed = os.path.isdir(parent)
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    if not parent_existed:
+        st_parent = os.lstat(parent)
+        created_roots.append((parent, st_parent.st_dev, st_parent.st_ino))
+        os.chmod(parent, 0o755)
+    os.mkdir(dest, 0o755)
+    try:
+        st_dest = os.lstat(dest)
+    except BaseException:
+        _cleanup_new_entry(dest, True)
+        raise
+    created_roots.append((dest, st_dest.st_dev, st_dest.st_ino))
+    os.chmod(dest, 0o755)
+
+
+def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, created_roots):
+    """Prepare dest for generated files; returns pre-seed entries when overlaying, or None."""
     parent = os.path.dirname(dest)
     for part in (os.path.dirname(parent), parent):
         if os.path.islink(part):
@@ -961,25 +1010,20 @@ def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed):
         if expected_preseed is not None and preseed != expected_preseed:
             raise GenError('pre-seed tree changed before overlay')
         _check_overlay_collisions(dest, entries, preseed)
-        return preseed, None
+        return preseed
     if os.path.lexists(dest):
         raise GenError('target exists: ' + ascii(dest))
-    parent_existed = os.path.isdir(parent)
-    os.makedirs(parent, mode=0o755, exist_ok=True)
-    if not parent_existed:
-        os.chmod(parent, 0o755)
-    os.mkdir(dest, 0o755)
-    os.chmod(dest, 0o755)
-    st = os.lstat(dest)
-    return None, (st.st_dev, st.st_ino)
+    _create_fresh_dest(dest, parent, created_roots)
+    return None
 
 
 def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None, records=()):
     """Write generated files (and optional records) under dest, rolling back only verified new entries on failure."""
-    preseed, created_root = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed)
     created_files = []
     created_dirs = []
+    created_roots = []
     try:
+        preseed = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, created_roots)
         for rel, sha, _size, mode in entries:
             data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
             if sha256_hex(data) != sha:
@@ -990,17 +1034,20 @@ def copy_generated(src_root, entries, dest, allow_overlay=False, expected_presee
         if preseed is not None:
             _verify_preseed_entries(dest, preseed)
     except BaseException:
-        _rollback_created(dest, created_files, created_dirs, created_root)
+        _rollback_created(dest, created_files, created_dirs, created_roots)
         raise
 
 
-def _verify_committed_records(app, manifest_path, headers, entries, node_version, out):
-    """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs."""
+def _verify_committed_records(app, headers, entries, node_version, out):
+    """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs via bounded no-follow reads."""
     try:
-        committed_text = manifest_path.read_text(encoding='utf-8')
-        committed_headers, committed = parse_manifest(committed_text)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise GenError('cannot read the committed manifest: %s' % exc)
+        raw_manifest = _read_app_file(str(app), GENERATOR_MANIFEST)
+        if raw_manifest is None:
+            raise GenError('not a regular file')
+        committed_text = raw_manifest.decode('utf-8')
+    except (GenError, UnicodeDecodeError) as exc:
+        raise GenError('cannot read the committed manifest: %s' % exc) from exc
+    committed_headers, committed = parse_manifest(committed_text)
     if render_manifest(committed_headers, [(p, v[0], v[1], v[2]) for p, v in committed.items()]) != committed_text:
         raise GenError('the committed manifest is not in the canonical form the generator writes')
     diffs = compare_manifests(committed_headers, committed, headers, entries_dict(entries))
@@ -1049,7 +1096,7 @@ def run_generator(repo, ctx, out):
             copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records)
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
             return 0
-        return _verify_committed_records(app, manifest_path, headers, entries, ctx.node_version, out)
+        return _verify_committed_records(app, headers, entries, ctx.node_version, out)
     finally:
         if not ctx.remove_scratch(scratch):
             out.write('NOTICE Podman did not confirm the removal of the generator box; the next box.py start removes it (its reaper)\n')
