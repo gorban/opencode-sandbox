@@ -154,24 +154,30 @@ def _terminal_digest(completion: _TerminalCompletion) -> str:
 
 
 def _validate_scope(scope: _InstalledEntryScope, intent, intent_bytes: bytes) -> None:
+    _validate_scope_shape(scope)
+    _require(not Event.is_set(scope.stop))
+    _require(scope.approval.intent == intent)
+    _connection_fd(scope.connection, scope.approval.deadline_boottime_ns)
+    _require(_invocation_digest(scope, intent_bytes) == scope.invocation_sha256)
+
+
+def _validate_scope_shape(scope: _InstalledEntryScope) -> None:
     _require(type(scope) is _InstalledEntryScope and type(scope.connection) is socket.socket)
     _validate_approval(scope.approval, scope.expected_attempt_id)
-    _require(type(scope.stop) is Event and not Event.is_set(scope.stop))
+    _require(type(scope.stop) is Event)
     identifiers = (
         scope.expected_attempt_id, scope.workspace_id, scope.seat_id,
         scope.foreground_generation, scope.boot_id, scope.resume_epoch,
     )
     _require(all(_opaque_id(value) for value in identifiers) and _digest(scope.invocation_sha256))
-    _require(scope.approval.intent == intent and 0 < scope.approval.deadline_boottime_ns < _MAX_U64)
-    _connection_fd(scope.connection, scope.approval.deadline_boottime_ns)
-    _require(_invocation_digest(scope, intent_bytes) == scope.invocation_sha256)
+    _require(0 < scope.approval.deadline_boottime_ns < _MAX_U64)
 
 
 def _validate_completion(
     completion: _TerminalCompletion, scope: _InstalledEntryScope,
     before: int, observed: int,
 ) -> None:
-    _require(type(completion) is _TerminalCompletion)
+    _require(type(completion) is _TerminalCompletion and type(before) is int and type(observed) is int)
     identifiers = (
         completion.attempt_id, completion.workspace_id, completion.seat_id,
         completion.foreground_generation, completion.boot_id, completion.resume_epoch,
@@ -207,10 +213,16 @@ class _InstalledOrdinaryClient:
     )
 
     def __init__(self, scope: _InstalledEntryScope, owner: _InstalledEntryOwner):
-        _require(type(scope) is _InstalledEntryScope)
-        _require(all(callable(getattr(owner, name, None)) for name in (
-            "require_current", "observe_terminal", "confirm_terminal",
-        )))
+        try:
+            _validate_scope_shape(scope)
+            _require(all(callable(getattr(owner, name, None)) for name in (
+                "require_current", "observe_terminal", "confirm_terminal",
+            )))
+        except Exception:
+            raise OrdinaryInstalledClientRefused() from None
+        except BaseException as error:
+            error.__suppress_context__ = True
+            raise
         self._scope, self._owner = scope, owner
         self._pid, self._thread = getpid(), current_thread()
         self._phase, self._callback = _Phase.FRESH, None
@@ -231,6 +243,8 @@ class _InstalledOrdinaryClient:
 
     def _begin(self) -> None:
         self._require_creator()
+        if self._phase is _Phase.QUARANTINED:
+            raise OrdinaryInstalledClientCloseUncertain() from None
         if self._active:
             self._poisoned = True
             raise OrdinaryInstalledClientRefused() from None
@@ -272,8 +286,10 @@ class _InstalledOrdinaryClient:
         intent = parse_ordinary_launch_args(argv)
         intent_bytes = encode_ordinary_launch_intent(intent)
         _validate_scope(self._scope, intent, intent_bytes)
+        self._require_live(_Phase.FRESH)
         before = _sample(self._scope.approval.deadline_boottime_ns)
         _require(type(before) is int and 0 < before < self._scope.approval.deadline_boottime_ns)
+        self._require_live(_Phase.FRESH)
         self._phase = _Phase.PREPARED
         return before, intent
 
@@ -286,6 +302,7 @@ class _InstalledOrdinaryClient:
         completion = self._call("observe_terminal", receipt, invocation_sha256=self._scope.invocation_sha256)
         self._require_live(_Phase.OBSERVING)
         observed = _sample(self._scope.approval.deadline_boottime_ns)
+        self._require_live(_Phase.OBSERVING)
         _validate_completion(completion, self._scope, before, observed)
         return completion, observed
 
@@ -299,22 +316,47 @@ class _InstalledOrdinaryClient:
         self._phase = _Phase.RETIRING
 
     def _known_closed(self) -> bool:
-        return self._same_owner() and self._scope.connection.fileno() == -1
+        try:
+            return (self._same_owner() and self._scope is not None
+                    and self._scope.connection.fileno() == -1)
+        except BaseException:
+            return False
+
+    def _commit_closed(self) -> None:
+        self._phase = _Phase.CLOSED
+        self._scope = self._owner = None
 
     def _ordinary_failure(self, error: Exception):
-        if not self._known_closed():
+        phase = self._phase
+        if isinstance(error, OrdinaryParentEntryCloseUncertain) or not self._known_closed():
             self._phase = _Phase.QUARANTINED
             raise OrdinaryInstalledClientCloseUncertain() from None
-        phase = self._phase
-        self._phase = _Phase.CLOSED
+        self._commit_closed()
         if isinstance(error, OrdinaryParentEntryRefused) and phase is _Phase.TRANSFERRING:
             raise OrdinaryInstalledClientRefused() from None
         if isinstance(error, OrdinaryParentEntryTransferUncertain) or phase is _Phase.TRANSFERRING:
             raise OrdinaryInstalledClientTransferUncertain() from None
-        if isinstance(error, OrdinaryParentEntryCloseUncertain):
-            self._phase = _Phase.QUARANTINED
-            raise OrdinaryInstalledClientCloseUncertain() from None
         raise OrdinaryInstalledClientTerminalUncertain() from None
+
+    def _fail(self, error: BaseException, parent_constructed: bool) -> None:
+        if not self._same_owner():
+            if isinstance(error, Exception):
+                raise OrdinaryInstalledClientRefused() from None
+            error.__suppress_context__ = True
+            raise error
+        if not isinstance(error, Exception):
+            if not parent_constructed:
+                self._commit_closed()
+            else:
+                self._phase = _Phase.QUARANTINED
+                if self._known_closed():
+                    self._commit_closed()
+            error.__suppress_context__ = True
+            raise error
+        if not parent_constructed:
+            self._commit_closed()
+            raise OrdinaryInstalledClientRefused() from None
+        self._ordinary_failure(error)
 
     def run(self, argv: tuple[str, ...], /) -> _InstalledOutcome:
         self._begin()
@@ -331,24 +373,14 @@ class _InstalledOrdinaryClient:
             with attempt.transfer(argv) as receipt:
                 completion, observed = self._observe(receipt, before)
                 self._confirm(completion, observed)
+            _require(self._phase is _Phase.RETIRING and not self._poisoned)
             _require(self._known_closed() and not Event.is_set(self._scope.stop))
-            self._phase = _Phase.CLOSED
-            return (_InstalledOutcome.COMPLETED if completion.status == "completed"
-                    else _InstalledOutcome.REFUSED)
+            outcome = (_InstalledOutcome.COMPLETED if completion.status == "completed"
+                       else _InstalledOutcome.REFUSED)
+            self._commit_closed()
+            return outcome
         except BaseException as error:
-            if not self._same_owner():
-                if isinstance(error, Exception):
-                    raise OrdinaryInstalledClientRefused() from None
-                error.__suppress_context__ = True
-                raise
-            if not isinstance(error, Exception):
-                self._phase = _Phase.CLOSED if self._known_closed() else _Phase.QUARANTINED
-                error.__suppress_context__ = True
-                raise
-            if not parent_constructed:
-                self._phase = _Phase.CLOSED
-                raise OrdinaryInstalledClientRefused() from None
-            self._ordinary_failure(error)
+            self._fail(error, parent_constructed)
         finally:
             self._leave()
 
@@ -362,5 +394,4 @@ class _InstalledOrdinaryClient:
         if self._phase is _Phase.QUARANTINED:
             raise OrdinaryInstalledClientCloseUncertain() from None
         _require(self._phase is _Phase.FRESH)
-        self._phase = _Phase.CLOSED
-        self._scope = self._owner = None
+        self._commit_closed()

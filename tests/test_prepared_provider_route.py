@@ -1,6 +1,7 @@
 """Offline contracts for shared named-provider admission and original-worker handoff."""
 
 from array import array
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import ctypes
@@ -3800,6 +3801,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         with self.assertRaises(error_class) as raised:
             operation(*args)
         self.assertIs(type(raised.exception), error_class)
+        self.assertIsNone(raised.exception.__cause__)
         self.assertTrue(raised.exception.__suppress_context__)
         self.assertNotIn("private", str(raised.exception))
         return raised.exception
@@ -3851,16 +3853,8 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 driver, owner, scope, _, peer = self.make_driver()
 
                 def reenter(_approval):
-                    try:
-                        getattr(driver, operation)(() if operation == "run" else None)
-                    except TypeError:
-                        driver.close()
-                    except installed_client.OrdinaryInstalledClientRefused:
-                        pass
-                    return None
-
-                if operation == "close":
-                    reenter = lambda _approval: self._swallow(driver.close)
+                    target = (lambda: driver.run(())) if operation == "run" else driver.close
+                    return self._swallow(target)
                 owner.require_current.side_effect = reenter
                 self.assert_installed_error(
                     installed_client.OrdinaryInstalledClientRefused, self.run_driver, driver,
@@ -3885,18 +3879,29 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         def forked_close(_approval):
             child = os.fork()
             if child == 0:
-                os.close(read_fd)
                 try:
-                    driver.close()
-                except installed_client.OrdinaryInstalledClientRefused:
-                    os.write(write_fd, b"refused")
-                finally:
+                    os.close(read_fd)
+                    try:
+                        driver.close()
+                    except installed_client.OrdinaryInstalledClientRefused:
+                        os.write(write_fd, b"refused")
                     os.close(write_fd)
+                except BaseException:
+                    os._exit(91)
                 os._exit(0)
-            os.close(write_fd)
-            _, status = os.waitpid(child, 0)
-            self.assertEqual(status, 0)
-            self.assertEqual(os.read(read_fd, 16), b"refused")
+            parent_write = write_fd
+            try:
+                os.close(parent_write)
+                parent_write = None
+                _, status = os.waitpid(child, 0)
+                child = None
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                self.assertEqual(os.read(read_fd, 16), b"refused")
+            finally:
+                if parent_write is not None:
+                    os.close(parent_write)
+                if child is not None:
+                    os.waitpid(child, 0)
             return None
 
         owner.require_current.side_effect = forked_close
@@ -3941,6 +3946,190 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 self.assertEqual(scope.connection.fileno(), -1)
                 self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
                 self.assertEqual(peer.recv(128), b"")
+
+    def test_close_uncertainty_and_public_fileno_failure_never_look_clean(self):
+        driver, _, scope, _, _ = self.make_driver()
+        scope.connection.close()
+        driver._phase = installed_client._Phase.TRANSFERRING
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain,
+            driver._ordinary_failure, parent_entry.OrdinaryParentEntryCloseUncertain(),
+        )
+        self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain, driver.run, (),
+        )
+
+        for primary in (KeyboardInterrupt("private control"), ValueError("private ordinary")):
+            with self.subTest(primary=type(primary).__name__):
+                driver, owner, scope, _, peer = self.make_driver()
+                fileno_patch = patch.object(
+                    socket.socket, "fileno", autospec=True,
+                    side_effect=OSError("private fileno detail"),
+                )
+
+                def fail_after_export(*_args, **_kwargs):
+                    fileno_patch.start()
+                    raise primary
+
+                owner.observe_terminal.side_effect = fail_after_export
+                try:
+                    with patch.object(installed_client, "_sample", side_effect=(90,)):
+                        if isinstance(primary, Exception):
+                            self.assert_installed_error(
+                                installed_client.OrdinaryInstalledClientCloseUncertain,
+                                driver.run, (),
+                            )
+                        else:
+                            with self.assertRaises(type(primary)) as raised:
+                                driver.run(())
+                            self.assertIs(raised.exception, primary)
+                            self.assertTrue(primary.__suppress_context__)
+                finally:
+                    fileno_patch.stop()
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                self.assertGreaterEqual(scope.connection.fileno(), 0)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+
+    def test_pre_parent_interrupt_and_terminal_paths_clear_private_references(self):
+        driver, _, scope, _, peer = self.make_driver()
+        primary = SystemExit(17)
+        with patch.object(installed_client, "_sample", side_effect=primary):
+            with self.assertRaises(SystemExit) as raised:
+                driver.run(())
+        self.assertIs(raised.exception, primary)
+        self.assertIs(driver._phase, installed_client._Phase.CLOSED)
+        self.assertIsNone(driver._scope)
+        self.assertIsNone(driver._owner)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        with self.assertRaises(BlockingIOError):
+            peer.recv(128)
+
+        driver, _, scope, _, _ = self.make_driver()
+        self.assertIsNone(driver.close())
+        self.assertIsNone(driver._scope)
+        self.assertIsNone(driver._owner)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused, driver.run, (),
+        )
+
+        driver, _, _, _, _ = self.make_driver()
+        self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+        self.assertIsNone(driver._scope)
+        self.assertIsNone(driver._owner)
+
+    def test_post_context_reentry_poison_cannot_publish_success(self):
+        driver, _, scope, _, peer = self.make_driver()
+        original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+
+        @contextmanager
+        def poisoned_exit(attempt, argv):
+            with original_transfer(attempt, argv) as receipt:
+                yield receipt
+                self._swallow(driver.close)
+
+        with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", poisoned_exit):
+            self.assert_installed_error(
+                installed_client.OrdinaryInstalledClientTerminalUncertain,
+                self.run_driver, driver,
+            )
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+    def test_pid_drift_during_prepare_cannot_commit_or_close_caller_socket(self):
+        driver, _, scope, _, peer = self.make_driver()
+        own_pid = os.getpid()
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def drift(_deadline):
+                pid.return_value = own_pid + 1
+                return 90
+
+            with patch.object(installed_client, "_sample", side_effect=drift):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused, driver.run, (),
+                )
+            self.assertIs(driver._phase, installed_client._Phase.FRESH)
+            self.assertTrue(driver._active)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        with self.assertRaises(BlockingIOError):
+            peer.recv(128)
+
+    def test_constructor_scope_shape_and_clock_identity_are_exact(self):
+        driver, owner, scope, completion, _ = self.make_driver()
+        invalid_scopes = (
+            replace(scope, stop=object()),
+            replace(scope, workspace_id="bad id"),
+            replace(scope, invocation_sha256="bad"),
+            replace(scope, approval=replace(scope.approval, deadline_boottime_ns=1 << 64)),
+        )
+        for invalid in invalid_scopes:
+            with self.subTest(invalid=repr(invalid)):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    installed_client._InstalledOrdinaryClient, invalid, owner,
+                )
+
+        primary = KeyboardInterrupt("private constructor stop")
+
+        class InterruptedOwner:
+            def __getattribute__(self, _name):
+                raise primary
+
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            installed_client._InstalledOrdinaryClient(scope, InterruptedOwner())
+        self.assertIs(raised.exception, primary)
+        self.assertTrue(primary.__suppress_context__)
+        driver.close()
+
+        for before, observed in ((True, 120), (90, True), (90, 89), (90, self.deadline)):
+            with self.subTest(before=before, observed=observed):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    installed_client._validate_completion,
+                    completion, scope, before, observed,
+                )
+
+    def test_crossed_completion_and_guard_inputs_refuse_before_later_callbacks(self):
+        fields = {
+            "workspace_id": "workspace-b", "seat_id": "seat-b",
+            "foreground_generation": "generation-b", "boot_id": "boot-b",
+            "resume_epoch": "resume-b", "approval_sha256": "a" * 64,
+            "invocation_sha256": "b" * 64, "terminal_commitment": "c" * 64,
+            "status": "unknown",
+        }
+        for field, value in fields.items():
+            with self.subTest(field=field):
+                driver, _, scope, completion, _ = self.make_driver()
+                crossed = replace(completion, **{field: value})
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    installed_client._validate_completion, crossed, scope, 90, 120,
+                )
+                driver.close()
+
+        driver, owner, scope, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.TRANSFERRING
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            driver._guarded_require_current, replace(scope.approval),
+        )
+        owner.require_current.assert_not_called()
+        scope.stop.set()
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            driver._guarded_require_current, scope.approval,
+        )
+        owner.require_current.assert_not_called()
+
+        driver, owner, scope, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.TRANSFERRING
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(driver._guarded_require_current, scope.approval)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                future.result()
+        owner.require_current.assert_not_called()
 
     def test_invalid_preconstruction_inputs_never_send_or_close_caller_socket(self):
         driver, owner, scope, _, peer = self.make_driver()
