@@ -311,6 +311,14 @@ In parallel with those steps:
               narrows but does not remove the residual; extra trusted-side code. Time: 2 to 3 days
               for the resolve with a package manager that can refuse the specs, or 4 to 6 days with
               the pre-scan, plus 2 to 3 for the prefetch. Neither changes PR #235's refusal.
+      - [x] **Interim dependency fetch for TypeScript coverage** (operator decision,
+            2026-12-03). The [K1 coverage job](prd_k1.md#typescript-coverage-dependency-order)
+            may prefetch the existing UI contract harness lockfile's pinned npm tarballs for a
+            token-free offline install and test. This covers the checked-in harness. The Wave 0
+            lockfile resolve decision above stays open, and dashboard boxes still wait for the
+            relay. Skip the interim fetch if the [Slice 1 relay path](prd_l1a.md#ordering-and-cross-links)
+            is ready for the K1 runner first. If the fetch ships first, the relay migration owns
+            switching the K1 job and deleting the temporary path.
 - [ ] **Shared UI contract and one fixture set**
       ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)). Every view stream builds against the
       fixtures and every host stream against the contract. The lane drafts in its own branch

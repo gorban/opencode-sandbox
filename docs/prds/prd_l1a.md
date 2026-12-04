@@ -1131,6 +1131,12 @@ gives options with pros, cons and a rough time, including cons of the recommende
       Chromium and docker-in-docker (including Compose with a bridge network).
 - [ ] Dashboard box migration to the relay, after PR #235 merges, as a separate feature PR. Until
       then, #235 refuses every networked step.
+- [ ] Qualify the Slice 1 `registries-only` route for the token-free K1 TypeScript coverage job.
+      If it is ready before the [K1 interim fetch](prd_k1.md#typescript-coverage-dependency-order)
+      lands, K1 uses the relay directly. If the interim fetch lands first, this migration owns
+      replacing it and removing its fetch-specific code, cache staging, and CI exception after the
+      offline install and coverage proof pass through the relay. The
+      [M Wave 0 dependency order](prd_m.md#wave-0-egress-relay) records the same decision.
 - [ ] Credential adapters in the order the recommendation gives.
 - [ ] Live host transport and SELinux qualification of the whole path, on Linux and macOS
       (merges with the open item in [prd_l1](prd_l1.md#open-implementation--qualification-checkboxes)).
