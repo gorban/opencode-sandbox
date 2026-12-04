@@ -507,6 +507,14 @@ def production_python_files():
 
 
 class ReceiptTest(unittest.TestCase):
+    def test_writer_keeps_string_contents_in_compact_json(self):
+        value = {'label': 'one field', 'schema': 1}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'receipt.json'
+            ci.write_json(path, value)
+            self.assertEqual(path.read_bytes(), b'{"label":"one field","schema":1}\n')
+            self.assertEqual(ci.read_json(path, ci.RECEIPT_LIMIT, set(value)), value)
+
     def test_the_limit_holds_twice_every_production_file_with_wide_counters(self):
         files = production_python_files()
         self.assertIn('oc_controller.py', files)

@@ -122,7 +122,7 @@ def exact_files(directory, names):
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, sort_keys=True) + '\n', encoding='utf-8')
+    path.write_text(json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
 
 
 def output(name, value):
