@@ -48,6 +48,7 @@ from oc_providers.contracts import (
     ReadinessState,
     scoped_provider_id,
 )
+from oc_providers import ordinary_active_turn as active_turn
 from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _MAX_BYTES, _encode_config
 from oc_providers.ordinary_entry_codec import encode_ordinary_launch_intent, parse_ordinary_launch_args
 from oc_providers.ordinary_first_request import (
@@ -57,6 +58,7 @@ from oc_providers.ordinary_first_request import (
     VerifiedFirstWorkerRequest,
     verify_ordinary_first_request,
 )
+from oc_providers import ordinary_parent_entry as parent_entry
 from oc_providers.ordinary_selected_route import (
     HeldOrdinaryDiscovery,
     OrdinarySelection,
@@ -72,6 +74,7 @@ from oc_providers.prepared_route import (
     project_prepared_route,
 )
 from oc_providers import ordinary_composer as composer
+from oc_providers import ordinary_generation_switch as switch
 from oc_providers import ordinary_selected_route, worker_handoff
 from oc_providers.worker_handoff import (
     WorkerHandoffError,
@@ -110,6 +113,539 @@ class _GrantFixture:
         if isinstance(self.current, BaseException):
             raise self.current
         return self.current
+
+
+class _ActiveTurnCase:
+    def __init__(self, binding, stop):
+        self.acceptance = composer._BootMoment(10, "synthetic-boot", "synthetic-resume")
+        self.moment = replace(self.acceptance, nanoseconds=20)
+        self.cutoff = replace(self.acceptance, nanoseconds=60)
+        self.stop = stop
+        self.key = active_turn._TurnKey(
+            binding, "synthetic-owner", "synthetic-holder", "synthetic-attempt",
+            self.digest(b"spent-grant"), self.digest(b"owned-endpoint"),
+        )
+        self.accepted = active_turn._AcceptedSpend(
+            self.key, self.digest(b"durable reservation"), self.digest(b"confirmed full first write"),
+            self.digest(b"final provider application"), self.acceptance,
+        )
+        self.terminal = active_turn._Terminal("synthetic-terminal", self.digest(b"terminal observation"))
+        self.observe = Mock(side_effect=lambda key, ordinal: self.observation(ordinal))
+        self.clock = Mock(side_effect=lambda: self.moment)
+        self.issued = False
+
+    @staticmethod
+    def digest(data):
+        return sha256(data).hexdigest()
+
+    def observation(self, ordinal, /, **overrides):
+        fields = dict(accepted=self.accepted, ordinal=ordinal, state=active_turn._ObservedState.ACTIVE,
+                      at=self.moment, terminal=None)
+        fields.update(overrides)
+        return active_turn._TurnObservation(**fields)
+
+    def open(self, **overrides):
+        fields = dict(accepted=self.accepted, cutoff=self.cutoff, stop=self.stop,
+                      clock=self.clock, observe=self.observe)
+        fields.update(overrides)
+        accepted = fields.pop("accepted")
+        return active_turn._open_active_turn(accepted, **fields)
+
+    def open_once_under_owner_fence(self, accepted):
+        if self.issued or accepted is not self.accepted:
+            raise ProviderIntegrityError("synthetic_owner_refused")
+        self.issued = True
+        return self.open()
+
+
+class OrdinaryActiveTurnTests(_GrantFixture, unittest.TestCase):
+    def make_turn(self, binding=None):
+        return _ActiveTurnCase(self.binding if binding is None else binding, Event())
+
+    def assert_turn_refused(self, operation, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_active_turn_refused$") as raised:
+            operation(*args, **kwargs)
+        self.assertTrue(raised.exception.__suppress_context__)
+
+    def assert_turn_closed(self, case, view):
+        observed = case.observe.call_count
+        sampled = case.clock.call_count
+        self.assert_turn_refused(view.check, case.key)
+        self.assert_turn_refused(view.confirm_terminal, case.key, case.terminal)
+        self.assertIsNone(view.close())
+        self.assertEqual(case.observe.call_count, observed)
+        self.assertEqual(case.clock.call_count, sampled)
+
+    def test_stable_readback_after_one_consumed_prepared_grant_under_held_fence(self):
+        case = self.make_turn()
+        application = case.accepted.provider_application_sha256
+        self.assertNotEqual(application, self.request_digest)
+        effects = []
+
+        def record(binding, digest):
+            effects.append((binding, digest))
+
+        def write():
+            self.assertEqual(effects, [(self.binding, application)])
+            effects.append("first confirmed write")
+
+        def dispatch():
+            self.grant.dispatch_once(
+                self.grant.reference, self.binding, application, record_possibly_sent=record, write=write,
+            )
+
+        dispatch()
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            self.grant.require_prepared(self.grant.reference, self.binding)
+        with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+            dispatch()
+        fence = Lock()
+        operations = []
+
+        def clock():
+            self.assertTrue(fence.locked())
+            operations.append("sample")
+            return case.moment
+
+        def observe(key, ordinal):
+            self.assertTrue(fence.locked())
+            self.assertEqual(key, case.key)
+            operations.append(ordinal)
+            return case.observation(ordinal)
+
+        case.clock.side_effect = clock
+        case.observe.side_effect = observe
+        fd_count = len(os.listdir("/proc/self/fd"))
+        with patch.object(PreparedRouteGrant, "retire") as retire, patch.object(socket, "socket") as new_socket:
+            with fence:
+                view = case.open_once_under_owner_fence(case.accepted)
+                self.assertIsNone(view.check(case.key))
+                self.assertIsNone(view.check(case.key))
+                self.assertIsNone(view.close())
+            retire.assert_not_called()
+            new_socket.assert_not_called()
+        self.assertEqual(operations, ["sample", 1, "sample", "sample", 2, "sample", "sample", 3, "sample"])
+        self.assertEqual(len(os.listdir("/proc/self/fd")), fd_count)
+        self.assertEqual(effects, [(self.binding, application), "first confirmed write"])
+        self.assert_turn_closed(case, view)
+        with self.assertRaisesRegex(ProviderIntegrityError, "synthetic_owner_refused"):
+            with fence:
+                case.open_once_under_owner_fence(replace(case.accepted))
+
+    def test_open_only_accepts_exact_complete_ordinary_subscription_evidence(self):
+        class EventSubclass(Event):
+            pass
+
+        case = self.make_turn()
+        binding = case.key.binding
+        malformed_binding = object.__new__(PreparedRouteBinding)
+        for field, candidates in {
+            "accepted": (
+                True, self.grant, object.__new__(active_turn._AcceptedSpend),
+                replace(case.accepted, key=True),
+                replace(case.accepted, key=replace(case.key, binding=malformed_binding)),
+                replace(case.accepted, key=replace(case.key, owner="bad/owner")),
+                replace(case.accepted, key=replace(case.key, holder="")),
+                replace(case.accepted, key=replace(case.key, attempt=False)),
+                replace(case.accepted, key=replace(case.key, grant_commitment="wrong")),
+                replace(case.accepted, key=replace(case.key, endpoint_commitment=None)),
+                replace(case.accepted, key=replace(case.key, binding=replace(binding, auth_mode="api_key"))),
+                replace(case.accepted, key=replace(case.key, binding=replace(
+                    binding, registration=replace(binding.registration, provider="openai")))),
+                replace(case.accepted, durable_spend_receipt=None),
+                replace(case.accepted, first_write_receipt=False),
+                replace(case.accepted, provider_application_sha256="A" * 64),
+                replace(case.accepted, provider_application_sha256=case.key.endpoint_commitment),
+                replace(case.accepted, accepted_at=replace(case.acceptance, domain="CLOCK_MONOTONIC")),
+            ),
+            "cutoff": (None, replace(case.cutoff, nanoseconds=True)),
+            "stop": (None, EventSubclass(), SimpleNamespace(is_set=lambda: False)),
+            "clock": (False,),
+            "observe": (False,),
+        }.items():
+            for candidate in candidates:
+                with self.subTest(field=field, candidate=type(candidate).__name__):
+                    self.assert_turn_refused(case.open, **{field: candidate})
+        self.assert_turn_refused(active_turn._ActiveTurnView)
+        case.observe.assert_not_called()
+        case.clock.assert_not_called()
+
+        claude_binding = replace(binding, registration=replace(binding.registration, provider="claude"))
+        claude = self.make_turn(claude_binding)
+        view = claude.open()
+        self.assertIsNone(view.check(claude.key))
+        self.assertIsNone(view.close())
+
+    def test_spent_or_retired_grant_alone_cannot_authorize_active_readback(self):
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                case = self.make_turn()
+                grant = PreparedRouteGrant(case.key.binding, fence=Lock(), pending_stop=case.stop,
+                                           current_binding=self.current_binding, deadline=time.monotonic() + 5)
+                if confirmed:
+                    grant.dispatch_once(
+                        grant.reference, case.key.binding, case.accepted.provider_application_sha256,
+                        record_possibly_sent=lambda *_: None, write=lambda: None,
+                    )
+                else:
+                    grant.retire()
+                with self.assertRaisesRegex(ProviderIntegrityError, "prepared_route_refused"):
+                    grant.require_prepared(grant.reference, case.key.binding)
+                case.observe.side_effect = None
+                case.observe.return_value = True
+                self.assert_turn_refused(case.open)
+                case.observe.assert_called_once()
+
+    def test_wrong_expected_key_refuses_before_clock_or_observation(self):
+        seed = self.make_turn()
+        key = seed.key
+        binding = key.binding
+        registration = binding.registration
+        candidates = (
+            None, object.__new__(active_turn._TurnKey), replace(key, owner="different-owner"),
+            replace(key, holder="different-holder"), replace(key, attempt="different-attempt"),
+            replace(key, grant_commitment=seed.digest(b"another grant")),
+            replace(key, endpoint_commitment=seed.digest(b"another endpoint")),
+            *[replace(key, binding=replace(binding, **change)) for change in (
+                {"registration": replace(registration, registration_id="other-registration")},
+                {"registration": replace(registration, generation="other-generation")},
+                {"registration": replace(registration, selection_epoch="other-selection")},
+                {"worker_incarnation": "other-worker"}, {"turn": "other-turn"}, {"model": "other-model"},
+                {"route_policy": "other-policy"}, {"config_digest": seed.digest(b"other config")},
+                {"placement_digest": seed.digest(b"other placement")}, {"exposure_digest": seed.digest(b"other exposure")},
+            )],
+        )
+        for wrong in candidates:
+            with self.subTest(wrong_type=type(wrong).__name__):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+                self.assert_turn_refused(view.check, wrong)
+                self.assert_turn_closed(case, view)
+                case.clock.assert_not_called()
+                case.observe.assert_not_called()
+
+    def test_independent_readback_rejects_crossed_acceptance_and_digest_domain(self):
+        seed = self.make_turn()
+        accepted = seed.accepted
+        candidates = (
+            None, object.__new__(active_turn._AcceptedSpend), replace(accepted, first_write_receipt=None),
+            replace(accepted, accepted_at=replace(accepted.accepted_at, nanoseconds=11)),
+            replace(accepted, key=replace(seed.key, attempt="another-attempt")),
+            replace(accepted, key=replace(seed.key, holder="another-holder")),
+            replace(accepted, durable_spend_receipt=seed.digest(b"different reservation")),
+            replace(accepted, first_write_receipt=seed.digest(b"not the confirmed first write")),
+            replace(accepted, provider_application_sha256=self.request_digest),
+            replace(accepted, provider_application_sha256=seed.digest(b"native helper frame")),
+        )
+        for crossed in candidates:
+            with self.subTest(crossed_type=type(crossed).__name__):
+                case = self.make_turn()
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, accepted=crossed)
+                self.assert_turn_refused(case.open)
+                case.observe.assert_called_once()
+
+    def test_clock_window_uses_boot_resume_and_exact_before_and_after_samples(self):
+        seed = self.make_turn()
+        good = seed.moment
+        cutoff = seed.cutoff
+        view = seed.open(cutoff=replace(cutoff, nanoseconds=good.nanoseconds + 1))
+        self.assertIsNone(view.check(seed.key))
+        view.close()
+        for name, before, observed, after, expected_reads in (
+            ("before accepted", replace(good, nanoseconds=9), good, good, 0),
+            ("before wrong boot", replace(good, boot_id="substituted"), good, good, 0),
+            ("before unknown", None, good, good, 0),
+            ("at cutoff", cutoff, good, good, 0),
+            ("after at cutoff", good, good, cutoff, 1),
+            ("after resumed", good, good, replace(good, resume_epoch="new-resume"), 1),
+            ("after wrong clock", good, good, replace(good, domain="CLOCK_MONOTONIC"), 1),
+            ("observation predates sample", good, replace(good, nanoseconds=19), good, 1),
+            ("observation follows sample", good, replace(good, nanoseconds=21), good, 1),
+            ("wrong observation boot", good, replace(good, boot_id="substituted"), good, 1),
+            ("wrong observation resume", good, replace(good, resume_epoch="new-resume"), good, 1),
+            ("after rewinds", good, good, replace(good, nanoseconds=19), 1),
+        ):
+            with self.subTest(name=name):
+                case = self.make_turn()
+                case.clock.side_effect = (before, after)
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, at=observed)
+                self.assert_turn_refused(case.open)
+                self.assertEqual(case.observe.call_count, expected_reads)
+
+        case = self.make_turn()
+        case.clock.side_effect = (case.acceptance, replace(good, nanoseconds=21), good)
+        view = case.open()
+        self.assert_turn_refused(view.check, case.key)
+        case.observe.assert_called_once()
+        self.assert_turn_closed(case, view)
+        self.assert_turn_refused(case.open, cutoff=case.acceptance)
+        self.assert_turn_refused(case.open, cutoff=replace(case.cutoff, resume_epoch="other-resume"))
+        case.observe.assert_called_once()
+
+    def test_ordinal_must_be_fresh_exact_and_bounded(self):
+        case = self.make_turn()
+        case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, ordinal=True)
+        self.assert_turn_refused(case.open)
+        case.observe.assert_called_once_with(case.key, 1)
+        for ordinal in (0, 1, 3):
+            with self.subTest(ordinal=ordinal):
+                case = self.make_turn()
+                view = case.open()
+                case.observe.side_effect = lambda key, requested: case.observation(requested, ordinal=ordinal)
+                self.assert_turn_refused(view.check, case.key)
+                self.assertEqual(case.observe.call_args.args, (case.key, 2))
+                self.assert_turn_closed(case, view)
+
+        case = self.make_turn()
+        view = case.open()
+        self.assertEqual(active_turn._MAX_ORDINAL, (1 << 31) - 1)
+        view._ordinal = active_turn._MAX_ORDINAL - 1
+        self.assertIsNone(view.check(case.key))
+        self.assertEqual(case.observe.call_args.args, (case.key, active_turn._MAX_ORDINAL))
+        self.assert_turn_refused(view.check, case.key)
+        self.assertEqual(case.observe.call_count, 2)
+        self.assertEqual(case.clock.call_count, 4)
+        self.assert_turn_closed(case, view)
+
+    def test_stop_before_during_or_after_observation_closes_without_retry(self):
+        case = self.make_turn()
+        case.stop.set()
+        self.assert_turn_refused(case.open)
+        case.clock.assert_not_called()
+        case.observe.assert_not_called()
+
+        for stage, expected_clocks, expected_reads in (("before", 1, 0), ("observe", 1, 1), ("after", 2, 1)):
+            with self.subTest(stage=stage):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+
+                def clock():
+                    if stage == "before" or stage == "after" and case.clock.call_count == 2:
+                        case.stop.set()
+                    return case.moment
+
+                def observe(key, ordinal):
+                    if stage == "observe":
+                        case.stop.set()
+                    return case.observation(ordinal)
+
+                case.clock.side_effect = clock
+                case.observe.side_effect = observe
+                self.assert_turn_refused(view.check, case.key)
+                self.assertEqual(case.clock.call_count, expected_clocks)
+                self.assertEqual(case.observe.call_count, expected_reads)
+                case.stop.clear()
+                self.assert_turn_closed(case, view)
+
+    def test_terminal_confirmation_is_exact_one_time_readback_and_clears_references(self):
+        case = self.make_turn()
+        observed_state = active_turn._ObservedState
+        view = case.open_once_under_owner_fence(case.accepted)
+        case.observe.side_effect = lambda key, ordinal: case.observation(
+            ordinal, state=observed_state.TERMINAL, terminal=case.terminal,
+        )
+        self.assertIsNone(view.confirm_terminal(replace(case.key), replace(case.terminal)))
+        self.assertEqual(case.observe.call_args.args, (case.key, 2))
+        for held in (view._accepted, view._cutoff, view._stop, view._clock, view._observe):
+            self.assertIsNone(held)
+        for private in (case.key, case.accepted, case.terminal, case.observation(1), view):
+            for value in (case.key.owner, case.key.holder, case.key.attempt, case.terminal.terminal_id,
+                          case.accepted.durable_spend_receipt, case.accepted.provider_application_sha256):
+                self.assertNotIn(value, repr(private))
+        self.assert_turn_closed(case, view)
+        with self.assertRaisesRegex(ProviderIntegrityError, "synthetic_owner_refused"):
+            case.open_once_under_owner_fence(case.accepted)
+
+    def test_live_check_refuses_terminal_or_malformed_observation(self):
+        seed = self.make_turn()
+        observed_state = active_turn._ObservedState
+        for fields in (
+            {"state": True}, {"state": observed_state.TERMINAL, "terminal": seed.terminal},
+            {"state": observed_state.TERMINAL}, {"terminal": seed.terminal},
+        ):
+            with self.subTest(fields=tuple(fields)):
+                case = self.make_turn()
+                view = case.open()
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, **fields)
+                self.assert_turn_refused(view.check, case.key)
+                self.assert_turn_closed(case, view)
+        for malformed in (None, object.__new__(active_turn._TurnObservation)):
+            case = self.make_turn()
+            case.observe.side_effect = None
+            case.observe.return_value = malformed
+            self.assert_turn_refused(case.open)
+            case.observe.assert_called_once()
+
+    def test_terminal_check_refuses_wrong_expected_or_observed_evidence(self):
+        seed = self.make_turn()
+        terminal = seed.terminal
+        observed_state = active_turn._ObservedState
+        for wrong in (None, replace(terminal, terminal_id=""), object.__new__(active_turn._Terminal)):
+            case = self.make_turn()
+            view = case.open()
+            self.assert_turn_refused(view.confirm_terminal, case.key, wrong)
+            case.observe.assert_called_once()
+            self.assert_turn_closed(case, view)
+        for fields in (
+            {"state": observed_state.ACTIVE, "terminal": terminal},
+            {"terminal": None},
+            {"terminal": replace(terminal, observation_sha256="bad")},
+            {"terminal": replace(terminal, terminal_id="wrong-terminal")},
+            {"terminal": replace(terminal, observation_sha256=seed.digest(b"alternate proof"))},
+            {"accepted": replace(seed.accepted, key=replace(seed.key, attempt="other-attempt"))},
+            {"ordinal": 1},
+        ):
+            with self.subTest(fields=tuple(fields)):
+                case = self.make_turn()
+                view = case.open()
+                details = dict(state=observed_state.TERMINAL, terminal=case.terminal)
+                details.update(fields)
+                case.observe.side_effect = lambda key, ordinal: case.observation(ordinal, **details)
+                self.assert_turn_refused(view.confirm_terminal, case.key, case.terminal)
+                self.assert_turn_closed(case, view)
+
+    def test_cross_thread_operations_leave_owner_view_and_ordinal_unchanged(self):
+        case = self.make_turn()
+        view = case.open()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for operation, args in (
+                (view.check, (case.key,)), (view.confirm_terminal, (case.key, case.terminal)), (view.close, ()),
+            ):
+                executor.submit(self.assert_turn_refused, operation, *args).result(timeout=5)
+        case.observe.assert_called_once_with(case.key, 1)
+        self.assertEqual(case.clock.call_count, 2)
+        self.assertIsNone(view.check(case.key))
+        self.assertEqual(case.observe.call_args.args, (case.key, 2))
+        self.assertIsNone(view.close())
+        self.assert_turn_closed(case, view)
+
+    def test_copied_thread_identity_does_not_authorize_a_different_process(self):
+        case = self.make_turn()
+        view = case.open()
+        with patch.object(active_turn, "getpid", return_value=os.getpid() + 1):
+            self.assert_turn_refused(view.check, case.key)
+            self.assert_turn_refused(view.confirm_terminal, case.key, case.terminal)
+            self.assert_turn_refused(view.close)
+        case.observe.assert_called_once_with(case.key, 1)
+        self.assertEqual(case.clock.call_count, 2)
+        self.assertIsNone(view.check(case.key))
+        self.assertEqual(case.observe.call_args.args, (case.key, 2))
+        self.assertIsNone(view.close())
+
+    def test_process_drift_inside_callbacks_refuses_before_next_read(self):
+        pid = os.getpid()
+        for stage, expected_reads in (("clock", 0), ("observe", 1)):
+            with self.subTest(stage=stage):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+                with patch.object(active_turn, "getpid", return_value=pid) as identity:
+                    def clock():
+                        if stage == "clock":
+                            identity.return_value = pid + 1
+                        return case.moment
+
+                    def observe(key, ordinal):
+                        identity.return_value = pid + 1
+                        return case.observation(ordinal)
+
+                    case.clock.side_effect = clock
+                    case.observe.side_effect = observe
+                    self.assert_turn_refused(view.check, case.key)
+                case.clock.assert_called_once()
+                self.assertEqual(case.observe.call_count, expected_reads)
+                self.assert_turn_closed(case, view)
+
+    def test_swallowed_nested_operations_poison_before_return_and_hide_context(self):
+        for stage, operation in (("before", "check"), ("observe", "confirm_terminal"),
+                                 ("observe", "close"), ("after", "close")):
+            with self.subTest(stage=stage, operation=operation):
+                case = self.make_turn()
+                view = case.open()
+                case.clock.reset_mock()
+                case.observe.reset_mock()
+                args = {
+                    "check": (case.key,), "confirm_terminal": (case.key, case.terminal), "close": (),
+                }[operation]
+
+                def handle_nested_refusal():
+                    try:
+                        raise OSError("private observer path")
+                    except OSError:
+                        self.assert_turn_refused(getattr(view, operation), *args)
+
+                def clock():
+                    if stage == "before" or stage == "after" and case.clock.call_count == 2:
+                        handle_nested_refusal()
+                    return case.moment
+
+                def observe(key, ordinal):
+                    if stage == "observe":
+                        handle_nested_refusal()
+                    return case.observation(ordinal)
+
+                case.clock.side_effect = clock
+                case.observe.side_effect = observe
+                self.assert_turn_refused(view.check, case.key)
+                self.assertEqual(case.observe.call_count, int(stage != "before"))
+                self.assertEqual(case.clock.call_count, 2 if stage == "after" else 1)
+                self.assert_turn_closed(case, view)
+
+    def test_callback_failures_and_primary_interrupts_permanently_close_the_view(self):
+        for stage, error in (
+            ("observe", OSError("private observer origin")),
+            ("first clock", KeyboardInterrupt("synthetic interrupt")),
+            ("observe", SystemExit("synthetic exit")),
+            ("last clock", KeyboardInterrupt("synthetic after-read interrupt")),
+        ):
+            with self.subTest(stage=stage, error=type(error).__name__):
+                case = self.make_turn()
+                view = case.open()
+
+                def fail(*args):
+                    try:
+                        raise ValueError("private callback context")
+                    except ValueError:
+                        raise error
+
+                if stage == "observe":
+                    case.observe.side_effect = fail
+                elif stage == "first clock":
+                    case.clock.side_effect = fail
+                else:
+                    case.clock.reset_mock()
+                    case.clock.side_effect = lambda: case.moment if case.clock.call_count == 1 else fail()
+                if isinstance(error, Exception):
+                    self.assert_turn_refused(view.check, case.key)
+                else:
+                    with self.assertRaises(type(error)) as interrupted:
+                        view.check(case.key)
+                    self.assertIs(interrupted.exception, error)
+                    self.assertTrue(interrupted.exception.__suppress_context__)
+                self.assert_turn_closed(case, view)
+
+    def test_open_validation_preserves_primary_interrupt_before_any_callbacks(self):
+        case = self.make_turn()
+        primary = KeyboardInterrupt("synthetic validation interrupt")
+
+        def interrupt(_accepted):
+            try:
+                raise ValueError("private validation context")
+            except ValueError:
+                raise primary
+
+        with patch.object(active_turn, "_validate_accepted", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt) as interrupted:
+                case.open()
+        self.assertIs(interrupted.exception, primary)
+        self.assertTrue(interrupted.exception.__suppress_context__)
+        case.clock.assert_not_called()
+        case.observe.assert_not_called()
 
 
 class _OrdinarySelectionFixture:
@@ -2385,6 +2921,838 @@ class OrdinaryEntryClientTests(unittest.TestCase):
         close.assert_called_once_with(endpoint)
 
 
+class _ParentEntryCase:
+    def __init__(self, connection, peer, argv, attempt_id):
+        self.connection, self.peer = connection, peer
+        self.argv = argv
+        info = os.fstat(connection.fileno())
+        self.approval = parent_entry._EntryApproval(
+            parse_ordinary_launch_args(argv), attempt_id, sha256(attempt_id.encode()).hexdigest(),
+            200, info.st_dev, info.st_ino,
+        )
+        self.current = Mock(return_value=None)
+        self.stop = Event()
+
+    def construct(self, connection=None, **overrides):
+        configuration = dict(approval=self.approval, expected_attempt_id=self.approval.attempt_id,
+                             stop=self.stop, require_current=self.current)
+        configuration.update(overrides)
+        return parent_entry._ProtectedParentEntryAttempt(
+            self.connection if connection is None else connection, **configuration,
+        )
+
+
+class OrdinaryProtectedParentEntryTests(unittest.TestCase):
+    pair = OrdinaryEntryClientTests.pair
+
+    def setUp(self):
+        clock = patch.object(transport.time, "clock_gettime_ns", return_value=100)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def make_case(self, argv=(), attempt_id="protected-attempt"):
+        return _ParentEntryCase(*self.pair(), argv, attempt_id)
+
+    def assert_parent_error(self, error_class, operation, *args, **kwargs):
+        with self.assertRaises(error_class) as raised:
+            operation(*args, **kwargs)
+        self.assertIs(type(raised.exception), error_class)
+        self.assertTrue(raised.exception.__suppress_context__)
+        self.assertNotIn("private", str(raised.exception))
+        return raised.exception
+
+    def assert_transfer_refused(self, case, attempt, error_class=parent_entry.OrdinaryParentEntryRefused, *, argv=None):
+        self.assert_parent_error(error_class, self.consume, attempt, case.argv if argv is None else argv)
+
+    @staticmethod
+    def consume(attempt, argv):
+        with attempt.transfer(argv) as receipt:
+            return receipt
+
+    def assert_owns_live_socket(self, case):
+        self.assertGreaterEqual(case.connection.fileno(), 0)
+        with self.assertRaises(BlockingIOError):
+            case.peer.recv(128)
+
+    def assert_no_packet_then_closed(self, case):
+        self.assertEqual(case.connection.fileno(), -1)
+        self.assertEqual(case.peer.recv(128), b"")
+
+    def assert_quarantined(self, case, attempt):
+        uncertain = parent_entry.OrdinaryParentEntryCloseUncertain
+        self.assert_transfer_refused(case, attempt, uncertain)
+        self.assert_parent_error(uncertain, attempt.retire)
+        self.assert_parent_error(uncertain, attempt.claim_entry_attempt, case.approval.intent)
+
+    def test_original_pair_sends_one_canonical_record_then_eof(self):
+        for argv in ((), ("--no-mini",), ("--mini",), ("--provider", "claude/work")):
+            with self.subTest(argv=argv):
+                case = self.make_case(argv)
+                attempt = case.construct()
+                case.current.assert_not_called()
+                fence = Lock()
+
+                def current(approval):
+                    self.assertTrue(fence.locked())
+                    self.assertIs(approval, case.approval)
+                    self.assert_owns_live_socket(case)
+
+                case.current.side_effect = current
+                real_close = socket.socket.close
+                with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                        patch.object(parent_entry, "transfer_ordinary_client_request",
+                                     wraps=entry_client.transfer_ordinary_client_request) as client, fence:
+                    self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused,
+                                             attempt.claim_entry_attempt, case.approval.intent)
+                    with attempt.transfer(argv) as receipt:
+                        self.assertIs(type(receipt), parent_entry._EntryTransferReceipt)
+                        self.assertEqual(receipt.attempt_id, case.approval.attempt_id)
+                        self.assertEqual(receipt.approval_sha256, case.approval.approval_sha256)
+                        self.assertFalse(hasattr(receipt, "connection"))
+                        for item in (attempt, case.approval, receipt):
+                            self.assertNotIn(case.approval.attempt_id, repr(item))
+                            self.assertNotIn(case.approval.approval_sha256, repr(item))
+                        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+                        self.assert_owns_live_socket(case)
+                        close.assert_not_called()
+                    self.assert_no_packet_then_closed(case)
+                    attempt.retire()
+                    self.assert_transfer_refused(case, attempt)
+                    self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused,
+                                             attempt.claim_entry_attempt, case.approval.intent)
+                    close.assert_called_once_with(case.connection)
+                    client.assert_called_once_with(argv, owner=attempt, expected_attempt_id=case.approval.attempt_id)
+                    self.assertIs(client.call_args.args[0], argv)
+                case.current.assert_called_once_with(case.approval)
+
+    def test_constructor_rejects_unaccepted_shape_without_callback_or_close(self):
+        class EventSubclass(Event):
+            pass
+
+        case = self.make_case()
+        approval = case.approval
+        options = {
+            "approval": (
+                None, object.__new__(parent_entry._EntryApproval), replace(approval, intent=object()),
+                replace(approval, intent=object.__new__(type(approval.intent))),
+                replace(approval, attempt_id="bad attempt"), replace(approval, approval_sha256="G" * 64),
+                replace(approval, deadline_boottime_ns=True), replace(approval, deadline_boottime_ns=0),
+                replace(approval, device=True), replace(approval, device=-1), replace(approval, device=1 << 64),
+                replace(approval, inode=True), replace(approval, inode=0), replace(approval, inode=1 << 64),
+                replace(approval, device=approval.device + 1), replace(approval, inode=approval.inode + 1),
+            ),
+            "expected_attempt_id": ("another-attempt", False),
+            "stop": (None, EventSubclass(), SimpleNamespace(is_set=lambda: False)),
+            "require_current": (False,),
+        }
+        with patch.object(socket.socket, "close", autospec=True) as close, \
+                patch.object(socket.socket, "setblocking", autospec=True) as setter:
+            for field, candidates in options.items():
+                for candidate in candidates:
+                    with self.subTest(field=field, candidate_type=type(candidate).__name__):
+                        self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused,
+                                                 case.construct, **{field: candidate})
+            rejected = Mock()
+            self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, case.construct, rejected)
+            self.assertFalse(rejected.mock_calls)
+            setter.assert_not_called()
+            close.assert_not_called()
+        case.current.assert_not_called()
+        self.assert_owns_live_socket(case)
+
+    def test_two_exact_same_intent_approvals_remain_distinct(self):
+        first = self.make_case(attempt_id="first-attempt")
+        second = self.make_case(attempt_id="second-attempt")
+        self.assertEqual(first.approval.intent, second.approval.intent)
+        self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, first.construct,
+                                 expected_attempt_id=second.approval.attempt_id)
+        self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, first.construct,
+                                 approval=second.approval, expected_attempt_id=second.approval.attempt_id)
+        self.assert_owns_live_socket(first)
+        self.assert_owns_live_socket(second)
+        first.current.assert_not_called()
+        second.current.assert_not_called()
+        first_receipt = self.consume(first.construct(), first.argv)
+        second_receipt = self.consume(second.construct(), second.argv)
+        self.assertEqual(first_receipt.attempt_id, first.approval.attempt_id)
+        self.assertEqual(second_receipt.attempt_id, second.approval.attempt_id)
+        self.assertNotEqual(first_receipt.approval_sha256, second_receipt.approval_sha256)
+        for case in (first, second):
+            self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+            self.assert_no_packet_then_closed(case)
+
+    def test_bad_argv_or_wrong_intent_never_reaches_currentness_or_transport(self):
+        for argv in (("--bad-option",), ("--mini",), ["--no-mini"]):
+            with self.subTest(argv=argv):
+                case = self.make_case()
+                attempt = case.construct()
+                with patch.object(parent_entry, "_retire", wraps=transport._retire) as close, \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    self.assert_transfer_refused(case, attempt, argv=argv)
+                    attempt.retire()
+                    self.assert_transfer_refused(case, attempt)
+                    close.assert_called_once_with(case.connection)
+                    send.assert_not_called()
+                case.current.assert_not_called()
+                self.assert_no_packet_then_closed(case)
+
+    def test_stopped_revoked_or_expired_claim_retires_without_sending(self):
+        for stage in ("stop before", "deadline before", "clock missing", "callback refused", "callback non-None",
+                      "stop after", "deadline after", "clock rewinds"):
+            with self.subTest(stage=stage):
+                self.clock.return_value = 100
+                case = self.make_case()
+                attempt = case.construct()
+
+                def current(_approval):
+                    if stage == "callback refused":
+                        raise OSError("private authority unavailable")
+                    if stage == "callback non-None":
+                        return False
+                    if stage == "stop after":
+                        case.stop.set()
+                    if stage == "deadline after":
+                        self.clock.return_value = case.approval.deadline_boottime_ns
+                    if stage == "clock rewinds":
+                        self.clock.return_value = 99
+                    return None
+
+                case.current.side_effect = current
+                if stage == "stop before":
+                    case.stop.set()
+                elif stage == "deadline before":
+                    self.clock.return_value = case.approval.deadline_boottime_ns
+                clock_patch = {"side_effect": OSError("private clock failure")} if stage == "clock missing" else {}
+                with patch.object(parent_entry, "_sample", wraps=transport._sample, **clock_patch), \
+                        patch.object(parent_entry, "_retire", wraps=transport._retire) as close, \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    self.assert_transfer_refused(case, attempt)
+                    close.assert_called_once_with(case.connection)
+                    send.assert_not_called()
+                self.assertEqual(case.current.call_count, int(stage not in ("stop before", "deadline before", "clock missing")))
+                self.assert_no_packet_then_closed(case)
+
+    def test_constructor_proves_socket_mode_and_descriptor_stability(self):
+        case = self.make_case()
+        original_fd = case.connection.fileno()
+        info = os.fstat(original_fd)
+        real_fileno = socket.socket.fileno
+        changed_mode = SimpleNamespace(st_mode=0, st_dev=info.st_dev, st_ino=info.st_ino)
+        with patch.object(parent_entry.os, "fstat", return_value=changed_mode), \
+                patch.object(parent_entry, "_retire") as close:
+            self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, case.construct)
+            close.assert_not_called()
+        association_changed = False
+
+        def fstat(fd):
+            nonlocal association_changed
+            self.assertEqual(fd, original_fd)
+            association_changed = True
+            return info
+
+        def fileno(endpoint):
+            if endpoint is case.connection and association_changed:
+                return real_fileno(case.peer)
+            return real_fileno(endpoint)
+
+        with patch.object(parent_entry.os, "fstat", side_effect=fstat), \
+                patch.object(socket.socket, "fileno", fileno), \
+                patch.object(parent_entry, "_retire") as close:
+            self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, case.construct)
+            close.assert_not_called()
+        self.assertTrue(association_changed)
+        case.current.assert_not_called()
+        self.assert_owns_live_socket(case)
+
+    def test_construct_interruption_keeps_original_custody_and_hides_context(self):
+        case = self.make_case()
+        primary = KeyboardInterrupt("constructor")
+
+        def interrupt(*args):
+            try:
+                raise OSError("private original descriptor")
+            except OSError:
+                raise primary
+
+        with patch.object(parent_entry, "_connection_fd", side_effect=interrupt), \
+                patch.object(parent_entry, "_retire") as close:
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                case.construct()
+        self.assertIs(raised.exception, primary)
+        self.assertTrue(primary.__suppress_context__)
+        close.assert_not_called()
+        case.current.assert_not_called()
+        self.assert_owns_live_socket(case)
+
+    def test_identity_drift_before_export_quarantines_without_touching_a_socket(self):
+        case = self.make_case()
+        attempt = case.construct()
+        original_fd = case.connection.fileno()
+        real_fstat = os.fstat
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if fd == original_fd and case.current.called:
+                return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1)
+            return info
+
+        with patch.object(parent_entry.os, "fstat", side_effect=fstat), \
+                patch.object(parent_entry, "_retire") as close, \
+                patch.object(entry_client, "send_ordinary_request") as send, \
+                patch.object(socket.socket, "setblocking", autospec=True) as setter:
+            self.assert_transfer_refused(case, attempt, parent_entry.OrdinaryParentEntryCloseUncertain)
+            self.assert_parent_error(parent_entry.OrdinaryParentEntryCloseUncertain, attempt.retire)
+            self.assert_transfer_refused(case, attempt, parent_entry.OrdinaryParentEntryCloseUncertain)
+            close.assert_not_called()
+            send.assert_not_called()
+            setter.assert_not_called()
+        case.current.assert_called_once_with(case.approval)
+        self.assert_owns_live_socket(case)
+
+    def test_owned_socket_shape_drift_can_still_close_the_exact_original(self):
+        case = self.make_case()
+        attempt = case.construct()
+        case.current.side_effect = lambda _approval: case.connection.setblocking(True)
+        with patch.object(parent_entry, "_retire", wraps=transport._retire) as close, \
+                patch.object(entry_client, "send_ordinary_request") as send:
+            self.assert_transfer_refused(case, attempt)
+            close.assert_called_once_with(case.connection)
+            send.assert_not_called()
+        self.assert_no_packet_then_closed(case)
+
+    def test_foreign_thread_and_pid_are_inert_before_original_owner_uses_attempt(self):
+        case = self.make_case()
+        attempt = case.construct()
+        operations = (
+            (attempt.claim_entry_attempt, (case.approval.intent,)), (attempt.retire, ()),
+            (self.consume, (attempt, case.argv)),
+        )
+        with patch.object(parent_entry, "_retire") as close, \
+                patch.object(parent_entry, "transfer_ordinary_client_request") as client:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                for operation, args in operations:
+                    executor.submit(self.assert_parent_error, parent_entry.OrdinaryParentEntryRefused,
+                                    operation, *args).result(timeout=5)
+            with patch.object(parent_entry.os, "getpid", return_value=os.getpid() + 1):
+                for operation, args in operations:
+                    self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, operation, *args)
+            close.assert_not_called()
+            client.assert_not_called()
+        case.current.assert_not_called()
+        self.assert_owns_live_socket(case)
+        self.consume(attempt, case.argv)
+        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+        self.assert_no_packet_then_closed(case)
+
+    def test_copied_process_cannot_export_or_close_after_callback(self):
+        for primary in (None, KeyboardInterrupt("synthetic copied caller")):
+            with self.subTest(primary=type(primary).__name__):
+                case = self.make_case()
+                attempt = case.construct()
+                with patch.object(parent_entry.os, "getpid", return_value=os.getpid()) as pid, \
+                        patch.object(parent_entry, "_retire") as close, \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    original_pid = pid.return_value
+
+                    def current(_approval):
+                        pid.return_value = original_pid + 1
+                        if primary is not None:
+                            raise primary
+
+                    case.current.side_effect = current
+                    if primary is None:
+                        self.assert_transfer_refused(case, attempt, parent_entry.OrdinaryParentEntryCloseUncertain)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            self.consume(attempt, case.argv)
+                        self.assertIs(raised.exception, primary)
+                        self.assertTrue(primary.__suppress_context__)
+                    close.assert_not_called()
+                    send.assert_not_called()
+                self.assert_owns_live_socket(case)
+
+    def test_swallowed_reentry_in_authority_check_poison_closes_once_without_send(self):
+        for action in ("claim", "retire", "transfer"):
+            with self.subTest(action=action):
+                case = self.make_case()
+                attempt = case.construct()
+                operation, args = {
+                    "claim": (attempt.claim_entry_attempt, (case.approval.intent,)), "retire": (attempt.retire, ()),
+                    "transfer": (self.consume, (attempt, case.argv)),
+                }[action]
+
+                def current(_approval):
+                    try:
+                        raise ValueError("private reentrant context")
+                    except ValueError:
+                        self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, operation, *args)
+                    self.assert_owns_live_socket(case)
+
+                case.current.side_effect = current
+                with patch.object(parent_entry, "_retire", wraps=transport._retire) as close, \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    self.assert_transfer_refused(case, attempt)
+                    close.assert_called_once_with(case.connection)
+                    send.assert_not_called()
+                case.current.assert_called_once_with(case.approval)
+                self.assert_no_packet_then_closed(case)
+
+
+    def test_pre_export_failure_or_interrupt_has_one_parent_close(self):
+        for location in ("driver", "authority"):
+            for error in (OSError("private dependency problem"), KeyboardInterrupt("synthetic interrupt")):
+                with self.subTest(location=location, error=type(error).__name__):
+                    case = self.make_case()
+                    attempt = case.construct()
+
+                    def fail(*args, **kwargs):
+                        try:
+                            raise ValueError("private prior context")
+                        except ValueError:
+                            raise error
+
+                    driver = entry_client.transfer_ordinary_client_request
+                    if location == "driver":
+                        driver = fail
+                    else:
+                        case.current.side_effect = fail
+                    with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=driver), \
+                            patch.object(parent_entry, "_retire", wraps=transport._retire) as close, \
+                            patch.object(entry_client, "send_ordinary_request") as send:
+                        if isinstance(error, Exception):
+                            self.assert_transfer_refused(case, attempt)
+                        else:
+                            with self.assertRaises(KeyboardInterrupt) as raised:
+                                self.consume(attempt, case.argv)
+                            self.assertIs(raised.exception, error)
+                            self.assertTrue(error.__suppress_context__)
+                        attempt.retire()
+                        close.assert_called_once_with(case.connection)
+                        send.assert_not_called()
+                    self.assert_no_packet_then_closed(case)
+
+    def test_pre_export_cleanup_interrupt_discards_context_and_quarantines(self):
+        for original in (ValueError("private driver rejection"), SystemExit("synthetic driver stop")):
+            with self.subTest(original=type(original).__name__):
+                case = self.make_case()
+                attempt = case.construct()
+                cleanup = KeyboardInterrupt("secondary cleanup")
+                primary = cleanup if isinstance(original, Exception) else original
+                with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=original), \
+                        patch.object(parent_entry, "_retire", side_effect=cleanup) as close:
+                    with self.assertRaises(type(primary)) as raised:
+                        self.consume(attempt, case.argv)
+                    self.assertIs(raised.exception, primary)
+                    self.assertTrue(primary.__suppress_context__)
+                    self.assert_quarantined(case, attempt)
+                    close.assert_called_once_with(case.connection)
+                self.assert_owns_live_socket(case)
+
+    def test_interrupt_at_export_preserves_primary_and_never_recloses(self):
+        for close_inner in (False, True):
+            with self.subTest(close_inner=close_inner):
+                case = self.make_case()
+                attempt = case.construct()
+                primary = KeyboardInterrupt("export")
+
+                def client(argv, *, owner, expected_attempt_id):
+                    claim = owner.claim_entry_attempt(parse_ordinary_launch_args(argv))
+                    self.assertIs(claim.connection, case.connection)
+                    self.assertIs(claim.intent, case.approval.intent)
+                    self.assertEqual(claim.attempt_id, expected_attempt_id)
+                    self.assertEqual(claim.deadline_boottime_ns, case.approval.deadline_boottime_ns)
+                    if close_inner:
+                        claim.connection.close()
+                    try:
+                        raise OSError("private claim return context")
+                    except OSError:
+                        raise primary
+
+                real_close = socket.socket.close
+                with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=client) as drive, \
+                        patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    with self.assertRaises(KeyboardInterrupt) as raised:
+                        self.consume(attempt, case.argv)
+                    self.assertIs(raised.exception, primary)
+                    self.assertTrue(primary.__suppress_context__)
+                    self.assert_quarantined(case, attempt)
+                    drive.assert_called_once()
+                    send.assert_not_called()
+                    if close_inner:
+                        close.assert_called_once_with(case.connection)
+                        self.assert_no_packet_then_closed(case)
+                    else:
+                        close.assert_not_called()
+                        self.assert_owns_live_socket(case)
+
+    def test_native_send_failure_and_interrupt_never_trigger_parent_close(self):
+        for error in (OSError("private send detail"), KeyboardInterrupt("native send")):
+            with self.subTest(error=type(error).__name__):
+                case = self.make_case()
+                attempt = case.construct()
+                native = Mock(side_effect=error)
+                real_close = socket.socket.close
+                with patch.object(transport, "_native_calls", return_value=(native, None)), \
+                        patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                        patch.object(parent_entry, "_retire") as outer_close:
+                    if isinstance(error, Exception):
+                        self.assert_transfer_refused(case, attempt, parent_entry.OrdinaryParentEntryTransferUncertain)
+                        attempt.retire()
+                        self.assert_transfer_refused(case, attempt)
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            self.consume(attempt, case.argv)
+                        self.assertIs(raised.exception, error)
+                        self.assertTrue(error.__suppress_context__)
+                        self.assert_quarantined(case, attempt)
+                    outer_close.assert_not_called()
+                    close.assert_called_once_with(case.connection)
+                    native.assert_called_once()
+                self.assert_no_packet_then_closed(case)
+
+    def test_exported_typed_errors_need_independent_closure_corroboration(self):
+        variants = (
+            (entry_client.OrdinaryEntryClientRefused, parent_entry.OrdinaryParentEntryRefused, "closed"),
+            (entry_client.OrdinaryEntryClientTransferUncertain, parent_entry.OrdinaryParentEntryTransferUncertain, "closed"),
+            (entry_client.OrdinaryEntryClientRefused, parent_entry.OrdinaryParentEntryCloseUncertain, "live"),
+            (entry_client.OrdinaryEntryClientTransferUncertain, parent_entry.OrdinaryParentEntryCloseUncertain, "readback lost"),
+            (entry_client.OrdinaryEntryClientCloseUncertain, parent_entry.OrdinaryParentEntryCloseUncertain, "closed"),
+            (ValueError, parent_entry.OrdinaryParentEntryCloseUncertain, "live"),
+        )
+        for client_error, parent_error, state in variants:
+            with self.subTest(error=client_error.__name__, state=state):
+                case = self.make_case()
+                attempt = case.construct()
+                exported = False
+                real_fileno = socket.socket.fileno
+
+                def client(argv, *, owner, expected_attempt_id):
+                    nonlocal exported
+                    claimed = owner.claim_entry_attempt(parse_ordinary_launch_args(argv))
+                    if state != "live":
+                        claimed.connection.close()
+                    exported = True
+                    raise client_error()
+
+                def fileno(endpoint):
+                    if endpoint is case.connection and exported and state == "readback lost":
+                        raise OSError("private close observation failure")
+                    return real_fileno(endpoint)
+
+                with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=client), \
+                        patch.object(socket.socket, "fileno", fileno), \
+                        patch.object(parent_entry, "_retire") as close:
+                    self.assert_transfer_refused(case, attempt, parent_error)
+                    if parent_error is parent_entry.OrdinaryParentEntryCloseUncertain:
+                        self.assert_quarantined(case, attempt)
+                    else:
+                        attempt.retire()
+                        self.assert_transfer_refused(case, attempt)
+                    close.assert_not_called()
+                if state == "live":
+                    self.assert_owns_live_socket(case)
+                else:
+                    self.assert_no_packet_then_closed(case)
+
+    def test_interruption_during_exported_close_corroboration_never_recloses(self):
+        case = self.make_case()
+        attempt = case.construct()
+        primary = KeyboardInterrupt("synthetic corroboration stop")
+        exported = False
+        real_fileno = socket.socket.fileno
+
+        def client(argv, *, owner, expected_attempt_id):
+            nonlocal exported
+            claim = owner.claim_entry_attempt(parse_ordinary_launch_args(argv))
+            claim.connection.close()
+            exported = True
+            raise entry_client.OrdinaryEntryClientRefused()
+
+        def fileno(endpoint):
+            if endpoint is case.connection and exported:
+                raise primary
+            return real_fileno(endpoint)
+
+        with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=client), \
+                patch.object(socket.socket, "fileno", fileno), patch.object(parent_entry, "_retire") as close:
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                self.consume(attempt, case.argv)
+            self.assertIs(raised.exception, primary)
+            self.assertTrue(primary.__suppress_context__)
+            self.assert_quarantined(case, attempt)
+            close.assert_not_called()
+        self.assert_no_packet_then_closed(case)
+
+    def test_returned_result_without_a_claim_closes_retained_owner_socket(self):
+        case = self.make_case()
+        attempt = case.construct()
+        fake_success = entry_client.TransferredOrdinaryClientRequest(case.connection, case.approval.attempt_id)
+        with patch.object(parent_entry, "transfer_ordinary_client_request", return_value=fake_success), \
+                patch.object(parent_entry, "_retire", wraps=transport._retire) as close:
+            self.assert_transfer_refused(case, attempt)
+            close.assert_called_once_with(case.connection)
+        case.current.assert_not_called()
+        self.assert_no_packet_then_closed(case)
+
+    def test_exact_returned_type_socket_attempt_and_live_identity_are_required(self):
+        for field in ("duck type", "missing fields", "foreign socket", "crossed attempt", "closed original", "changed fd"):
+            with self.subTest(field=field):
+                case = self.make_case()
+                foreign, _ = self.pair()
+                attempt = case.construct()
+                sent = False
+                real_check = parent_entry._connection_fd
+                real_close = socket.socket.close
+
+                def client(argv, *, owner, expected_attempt_id):
+                    nonlocal sent
+                    result = entry_client.transfer_ordinary_client_request(
+                        argv, owner=owner, expected_attempt_id=expected_attempt_id,
+                    )
+                    sent = True
+                    if field == "closed original":
+                        case.connection.close()
+                    candidates = {
+                        "duck type": SimpleNamespace(connection=case.connection, attempt_id=expected_attempt_id),
+                        "missing fields": object.__new__(entry_client.TransferredOrdinaryClientRequest),
+                        "foreign socket": replace(result, connection=foreign),
+                        "crossed attempt": replace(result, attempt_id="another-valid-attempt"),
+                    }
+                    return candidates.get(field, result)
+
+                def descriptor(connection, deadline):
+                    if sent and field == "changed fd":
+                        return foreign.fileno()
+                    return real_check(connection, deadline)
+
+                with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=client) as drive, \
+                        patch.object(parent_entry, "_connection_fd", side_effect=descriptor), \
+                        patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                        patch.object(socket.socket, "setblocking", autospec=True) as setter:
+                    self.assert_transfer_refused(case, attempt, parent_entry.OrdinaryParentEntryCloseUncertain)
+                    self.assert_quarantined(case, attempt)
+                    drive.assert_called_once()
+                    setter.assert_not_called()
+                    if field == "closed original":
+                        close.assert_called_once_with(case.connection)
+                    else:
+                        close.assert_not_called()
+                self.assertTrue(sent)
+                self.assertGreaterEqual(foreign.fileno(), 0)
+                self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+                if field == "closed original":
+                    self.assert_no_packet_then_closed(case)
+                else:
+                    self.assert_owns_live_socket(case)
+
+    def test_interruption_between_success_and_readoption_preserves_uncertain_custody(self):
+        case = self.make_case()
+        attempt = case.construct()
+        primary = SystemExit("interrupted return")
+        returned = False
+        real_check = parent_entry._connection_fd
+
+        def client(argv, *, owner, expected_attempt_id):
+            nonlocal returned
+            result = entry_client.transfer_ordinary_client_request(
+                argv, owner=owner, expected_attempt_id=expected_attempt_id,
+            )
+            returned = True
+            return result
+
+        def descriptor(connection, deadline):
+            if returned:
+                try:
+                    raise OSError("private re-adoption readback")
+                except OSError:
+                    raise primary
+            return real_check(connection, deadline)
+
+        with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=client), \
+                patch.object(parent_entry, "_connection_fd", side_effect=descriptor), \
+                patch.object(parent_entry, "_retire") as close:
+            with self.assertRaises(SystemExit) as raised:
+                self.consume(attempt, case.argv)
+            self.assertIs(raised.exception, primary)
+            self.assertTrue(primary.__suppress_context__)
+            self.assert_quarantined(case, attempt)
+            close.assert_not_called()
+        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+        self.assert_owns_live_socket(case)
+
+    def test_late_or_stopped_after_real_send_is_possible_send_and_single_close(self):
+        for stop_after in (False, True):
+            with self.subTest(stop_after=stop_after):
+                self.clock.return_value = 100
+                case = self.make_case()
+                attempt = case.construct()
+
+                def client(argv, *, owner, expected_attempt_id):
+                    result = entry_client.transfer_ordinary_client_request(
+                        argv, owner=owner, expected_attempt_id=expected_attempt_id,
+                    )
+                    if stop_after:
+                        case.stop.set()
+                    else:
+                        self.clock.return_value = case.approval.deadline_boottime_ns
+                    return result
+
+                with patch.object(parent_entry, "transfer_ordinary_client_request", side_effect=client) as drive, \
+                        patch.object(parent_entry, "_retire", wraps=transport._retire) as close:
+                    self.assert_transfer_refused(case, attempt, parent_entry.OrdinaryParentEntryTransferUncertain)
+                    attempt.retire()
+                    self.assert_transfer_refused(case, attempt)
+                    close.assert_called_once_with(case.connection)
+                    drive.assert_called_once()
+                self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+                self.assert_no_packet_then_closed(case)
+
+    def test_interruption_after_receipt_construction_retires_verified_adopted_socket(self):
+        case = self.make_case()
+        attempt = case.construct()
+        original_receipt = parent_entry._EntryTransferReceipt
+        primary = KeyboardInterrupt("before receipt can escape")
+        generated = []
+
+        def interrupted_receipt(*params):
+            generated.append(original_receipt(*params))
+            raise primary
+
+        with patch.object(parent_entry, "_EntryTransferReceipt", side_effect=interrupted_receipt), \
+                patch.object(parent_entry, "_retire", wraps=transport._retire) as close:
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                self.consume(attempt, case.argv)
+            self.assertIs(raised.exception, primary)
+            self.assertTrue(primary.__suppress_context__)
+            attempt.retire()
+            close.assert_called_once_with(case.connection)
+        self.assertEqual(generated, [original_receipt(case.approval.attempt_id, case.approval.approval_sha256)])
+        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+        self.assert_no_packet_then_closed(case)
+
+    def test_interrupt_at_yield_boundary_never_publishes_receipt_or_leaks_owned_socket(self):
+        import sys
+
+        case = self.make_case()
+        attempt = case.construct()
+        manager = attempt.transfer(case.argv)
+        frame = manager.gen.gi_frame
+        prior_trace = sys.gettrace()
+        primary = KeyboardInterrupt("synthetic yield boundary")
+        observed_receipts = []
+
+        def at_boundary(current, event, argument):
+            if event == "line" and "receipt" in current.f_locals:
+                observed_receipts.append(current.f_locals["receipt"])
+                raise primary
+            return at_boundary
+
+        def trace(current, event, argument):
+            return at_boundary if current is frame else None
+
+        with patch.object(parent_entry, "_retire", wraps=transport._retire) as close:
+            try:
+                sys.settrace(trace)
+                with self.assertRaises(KeyboardInterrupt) as raised:
+                    with manager:
+                        self.fail("interrupted attempt published a receipt")
+            finally:
+                sys.settrace(prior_trace)
+            self.assertIs(raised.exception, primary)
+            self.assertTrue(primary.__suppress_context__)
+            attempt.retire()
+            close.assert_called_once_with(case.connection)
+        self.assertEqual(observed_receipts, [parent_entry._EntryTransferReceipt(
+            case.approval.attempt_id, case.approval.approval_sha256,
+        )])
+        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+        self.assert_no_packet_then_closed(case)
+
+    def test_with_body_preserves_ordinary_and_primary_exceptions_with_exact_cleanup(self):
+        for body_kind, close_kind in (("ordinary", "ok"), ("ordinary", "false"), ("ordinary", "interrupt"),
+                                      ("primary", "ok"), ("primary", "false"), ("primary", "interrupt")):
+            with self.subTest(body=body_kind, close=close_kind):
+                case = self.make_case()
+                attempt = case.construct()
+                body = ValueError("private caller exception") if body_kind == "ordinary" else SystemExit("caller stop")
+                secondary = KeyboardInterrupt("cleanup stop")
+                close = Mock(wraps=transport._retire)
+                if close_kind == "false":
+                    close.return_value = False
+                elif close_kind == "interrupt":
+                    close.side_effect = secondary
+                expected = type(body)
+                if body_kind == "ordinary" and close_kind != "ok":
+                    expected = (parent_entry.OrdinaryParentEntryCloseUncertain if close_kind == "false"
+                                else KeyboardInterrupt)
+                with patch.object(parent_entry, "_retire", close):
+                    with self.assertRaises(expected) as raised:
+                        with attempt.transfer(case.argv):
+                            self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+                            self.assert_owns_live_socket(case)
+                            raise body
+                    if body_kind == "primary" or close_kind == "ok":
+                        self.assertIs(raised.exception, body)
+                    if expected is KeyboardInterrupt:
+                        self.assertIs(raised.exception, secondary)
+                    if (body_kind, close_kind) != ("ordinary", "ok"):
+                        self.assertTrue(raised.exception.__suppress_context__)
+                    if close_kind == "ok":
+                        attempt.retire()
+                        self.assert_no_packet_then_closed(case)
+                    else:
+                        self.assert_quarantined(case, attempt)
+                        self.assert_owns_live_socket(case)
+                    close.assert_called_once_with(case.connection)
+
+    def test_reentrant_retire_does_not_close_underneath_result_body(self):
+        case = self.make_case()
+        attempt = case.construct()
+        with patch.object(parent_entry, "_retire", wraps=transport._retire) as close:
+            with attempt.transfer(case.argv):
+                self.assert_parent_error(parent_entry.OrdinaryParentEntryRefused, attempt.retire)
+                self.assert_transfer_refused(case, attempt)
+                close.assert_not_called()
+                self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+                self.assert_owns_live_socket(case)
+            close.assert_called_once_with(case.connection)
+        self.assert_no_packet_then_closed(case)
+
+    def test_copied_process_during_result_body_cannot_close_adopted_socket(self):
+        case = self.make_case()
+        attempt = case.construct()
+        own_pid = os.getpid()
+        with patch.object(parent_entry.os, "getpid", return_value=own_pid) as pid, \
+                patch.object(parent_entry, "_retire") as close:
+            with self.assertRaises(parent_entry.OrdinaryParentEntryCloseUncertain) as raised:
+                with attempt.transfer(case.argv):
+                    pid.return_value = own_pid + 1
+            self.assertTrue(raised.exception.__suppress_context__)
+            close.assert_not_called()
+        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+        self.assert_owns_live_socket(case)
+
+    def test_explicit_retire_checks_real_closure_and_never_retries(self):
+        case = self.make_case()
+        attempt = case.construct()
+        with patch.object(parent_entry, "_retire", wraps=transport._retire) as close:
+            self.assertIsNone(attempt.retire())
+            self.assertIsNone(attempt.retire())
+            self.assert_transfer_refused(case, attempt)
+            close.assert_called_once_with(case.connection)
+        case.current.assert_not_called()
+        self.assert_no_packet_then_closed(case)
+
+        case = self.make_case()
+        attempt = case.construct()
+        with patch.object(parent_entry, "_retire", return_value=True) as uncorroborated:
+            self.assert_parent_error(parent_entry.OrdinaryParentEntryCloseUncertain, attempt.retire)
+            self.assert_quarantined(case, attempt)
+            uncorroborated.assert_called_once_with(case.connection)
+        self.assert_owns_live_socket(case)
+
+
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
     def test_transferred_descriptor_is_the_original_worker_stream(self):
         request = b"synthetic request bytes"
@@ -2544,6 +3912,698 @@ class WorkerHandoffRefusalTests(_HandoffFixture, unittest.TestCase):
                 self.receive()
             relayed.result()
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+
+class _SwitchIssuer:
+    """Independently owned test ledger, allocator and grant sink."""
+
+    def __init__(self):
+        self.fence = Lock()
+        self.epoch = switch._HoldEpoch("canonical-authority", "ledger-incarnation", "revision-0")
+        self.scope = "7" * 64
+        self.aliases = {
+            "claude--work": self.scope, "claude--other": self.scope,
+            "google--home": self.scope, "openai--personal": self.scope,
+        }
+        self.writer_coverage = True
+        self.holds = set()
+        self.allocations = []
+        self.grants = []
+        self.retired = []
+        self.retirement_attempts = []
+        self.retirement_verified = True
+        self.closed = False
+        self.expected_release = None
+        self.change_count = 0
+
+    def proof(self, successor):
+        with self.fence:
+            scope = self.aliases[successor.binding.scoped_id]
+            return switch._ScopeProof(successor, self.epoch, (scope,), self.writer_coverage, scope not in self.holds)
+
+    def _advance_epoch(self):
+        self.change_count += 1
+        self.epoch = replace(self.epoch, revision=f"revision-{self.change_count}")
+
+    def change_hold(self, scope, present):
+        with self.fence:
+            if present:
+                self.holds.add(scope)
+            else:
+                self.holds.discard(scope)
+            self._advance_epoch()
+
+    def hold_for_alias(self, alias):
+        with self.fence:
+            self.holds.add(self.aliases[alias])
+            self._advance_epoch()
+
+    def remap_alias(self, alias, scope):
+        with self.fence:
+            self.aliases[alias] = scope
+            self._advance_epoch()
+
+    def lose_writer_coverage(self):
+        with self.fence:
+            # The authority can lose its readback before recording a new revision.
+            self.writer_coverage = False
+
+    def inject_overlap_at_same_epoch(self):
+        # An inconsistent authority readback must still be refused at the sink.
+        # Real publication always uses change_hold and advances the epoch.
+        with self.fence:
+            self.holds.add(self.scope)
+
+    def _current(self, release):
+        return (release is self.expected_release and not self.closed and self.writer_coverage
+                and release.scopes.epoch == self.epoch
+                and release.scopes.canonical_scopes == (self.aliases[release.successor.binding.scoped_id],)
+                and not self.holds.intersection(release.scopes.canonical_scopes))
+
+    def precheck(self, release):
+        with self.fence:
+            return self._current(release)
+
+    def allocate(self, release, *, lost_reply=False):
+        with self.fence:
+            if not self._current(release) or self.allocations:
+                self.closed = True
+                return None
+            allocated = release.successor.generation
+            self.allocations.append(allocated)
+            if lost_reply:
+                self.closed = True
+                return None
+            return allocated
+
+    def issue(self, release, allocation):
+        with self.fence:
+            if (self._current(release) and len(self.allocations) == 1
+                    and allocation is self.allocations[0] and allocation is release.successor.generation):
+                self.grants.append(object())
+                self.closed = True
+                return self.grants[0]
+            if self.allocations and not self.grants and not self.retirement_attempts:
+                successor = self.allocations[0]
+                self.retirement_attempts.append(successor)
+                if self.retirement_verified:
+                    self.retired.append(successor)
+                else:
+                    self.holds.update(self.expected_release.scopes.canonical_scopes)
+                    self._advance_epoch()
+            self.closed = True
+            return None
+
+
+class _SwitchCase:
+    def __init__(self, collected, held, selection, approval, *, submit=True, composer_cutoff=None):
+        self.composer = _ComposerCase(collected, held, selection)
+        self.parked_target = DiscoveryTarget("google", "home", "shared")
+        if composer_cutoff is not None:
+            cutoff = replace(self.composer.pins.cutoff, nanoseconds=composer_cutoff)
+            self.composer.pins = replace(self.composer.pins, cutoff=cutoff)
+            observation = composer._Observation(selection, self.composer.pins, self.composer.now)
+            self.composer.opening = composer._Opening(observation)
+        if submit:
+            self.composer.arm()
+            self.composer.replace_prompt(b"private prompt")
+            self.composer.session.enter(self.composer.owner, self.composer.enter_event())
+            self.consumed = switch._Consumed("owner-consumed-transaction",
+                                            self.composer.session.take_submission(self.composer.owner))
+        self.owner = self.composer.owner
+        self.now = replace(self.composer.now, nanoseconds=20)
+        self.pins = switch._SwitchPins(
+            "foreground", "workspace", "attempt", self.composer.pins.input_epoch, "canonical-authority",
+            self.generation("parked", "1" * 64, "2" * 64, grants=("old-grant",)),
+            self.generation("discovery", selection.context.placement_digest, "3" * 64, keyless=True),
+            replace(self.now, nanoseconds=100),
+        )
+        generation = replace(self.generation("successor", approval.binding.placement_digest, "4" * 64),
+                             process=approval.binding.worker_incarnation)
+        self.successor = switch._Successor(generation, approval.binding)
+        self.ledger = _SwitchIssuer()
+        self.claims = []
+        self.current_override = {}
+        self.read_override = None
+        self.barrier = self.new_barrier()
+
+    @staticmethod
+    def generation(prefix, placement, custody, *, keyless=False, grants=()):
+        return switch._Generation(
+            f"{prefix}-generation", f"{prefix}-process", f"{prefix}-slot",
+            None if keyless else f"{prefix}-relay", f"{prefix}-session", (f"{prefix}-endpoint",), grants,
+            f"{prefix}-home", f"{prefix}-xdg", f"{prefix}-runtime", f"{prefix}-terminal",
+            placement, custody, f"{prefix}-authority",
+        )
+
+    def claim(self, pins, consumed):
+        if pins is not self.pins or consumed is not self.consumed or self.claims:
+            return False
+        self.claims.append(consumed.transaction)
+        return True
+
+    def observe(self, pins, successor):
+        if self.read_override is not None:
+            return self.read_override()
+        proof = self.ledger.proof(successor) if successor is not None else None
+        return replace(switch._Readback(pins, self.now, True, True, False, True, True, proof),
+                       **self.current_override)
+
+    def new_barrier(self, **overrides):
+        arguments = dict(owner=self.owner, pins=self.pins, claim_consumed=self.claim, require_current=self.observe)
+        arguments.update(overrides)
+        return switch._GenerationSwitch(**arguments)
+
+    def retirement(self, generation, start):
+        moments = tuple(replace(self.now, nanoseconds=start + index) for index in range(4))
+        return switch._Retirement(
+            self.pins, generation, generation.retirement_authority, f"{generation.generation}-release",
+            generation.custody_digest, *moments, True,
+        )
+
+    def begin(self):
+        self.barrier.begin_replacement(self.owner, self.consumed)
+        self.parked = self.retirement(self.pins.parked, 25)
+        self.discovery = self.retirement(self.pins.switcher, 21)
+        self.now = replace(self.now, nanoseconds=30)
+
+    def finish(self, **overrides):
+        observations = dict(parked=self.parked, switcher=self.discovery, successor=self.successor)
+        observations.update(overrides)
+        return self.barrier.finish_replacement(self.owner, **observations)
+
+
+class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase):
+    def make_switch(self, kind="claude", **overrides):
+        if kind != "openai":
+            return _SwitchCase(*self.make_case(kind), **overrides)
+
+        _, held, selection, approval = self.make_case(suggest=False)
+        target = DiscoveryTarget("openai", "personal", "shared")
+        row = DiscoveryRow(target, "openai--personal", "shared - personal",
+                           DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE)
+        catalog = replace(held.catalog, rows=(row,), exclusions=())
+        raw = _encode_config(catalog)
+        collected = StockDiscoveryConfig(raw, catalog)
+        context = replace(selection.context, display_digest=sha256(raw).hexdigest())
+        held = HeldOrdinaryDiscovery(context, collected, catalog)
+        selection = replace(selection, context=context, target=target)
+        registration = replace(approval.binding.registration, provider=kind, label=target.label)
+        binding = replace(approval.binding, registration=registration)
+        plan = replace(approval.plan, admitted=(ready(kind, target.label, (target.model,)),),
+                       initial_provider_id=binding.scoped_id)
+        approval = replace(approval, target=target, plan=plan, binding=binding)
+        return _SwitchCase(collected, held, selection, approval, **overrides)
+
+    def assert_switch_refused(self, call, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_generation_switch_refused$"):
+            call(*args, **kwargs)
+
+    def test_consumed_switch_releases_one_private_binding_without_minting_effects(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_switch(kind)
+                with patch.object(composer._Composer, "take_submission", side_effect=AssertionError) as duplicate:
+                    case.begin()
+                    release = case.finish()
+                    duplicate.assert_not_called()
+                self.assertIs(release.selection, case.composer.selection)
+                self.assertIs(release.parked, case.parked)
+                self.assertIs(release.switcher, case.discovery)
+                self.assertIs(release.successor, case.successor)
+                self.assertEqual(case.claims, [release.transaction])
+                self.assertFalse(case.ledger.allocations or case.ledger.grants)
+                for obj in (release, case.barrier, case.consumed, case.pins, release.scopes,
+                            release.scopes.epoch, case.successor, case.parked, case.pins.parked,
+                            case.observe(case.pins, None)):
+                    for secret in ("private prompt", "old-grant", case.consumed.transaction):
+                        self.assertNotIn(secret, repr(obj))
+                self.assert_switch_refused(case.finish)
+                other_barrier = case.new_barrier()
+                self.assert_switch_refused(other_barrier.begin_replacement, case.owner, case.consumed)
+
+    def test_abandonment_needs_only_exact_switcher_and_no_submission(self):
+        case = self.make_switch(submit=False)
+        self.assertIsNone(case.barrier.begin_abandonment(case.owner))
+        observed = case.retirement(case.pins.switcher, 21)
+        case.now = replace(case.now, nanoseconds=24)
+        self.assertIsNone(case.barrier.finish_abandonment(case.owner, observed))
+        self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+        self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, observed)
+        case = self.make_switch(submit=False)
+        case.barrier.begin_abandonment(case.owner)
+        self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, case.retirement(case.pins.parked, 21))
+
+    def test_same_route_and_cross_provider_switches_both_require_fresh_resources(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_switch(kind)
+                case.begin()
+                release = case.finish()
+                selected = release.selection.target
+                if kind == "google":
+                    self.assertEqual(case.parked_target, selected)
+                else:
+                    self.assertNotEqual(case.parked_target.kind, selected.kind)
+                    self.assertNotEqual(case.parked_target.label, selected.label)
+                    self.assertEqual(case.parked_target.model, selected.model)
+                generation = release.successor.generation
+                for predecessor in (release.parked.generation, release.switcher.generation):
+                    self.assertTrue(set(generation.resources()).isdisjoint(predecessor.resources()))
+                    self.assertNotEqual(generation.placement_digest, predecessor.placement_digest)
+                    self.assertNotEqual(generation.custody_digest, predecessor.custody_digest)
+
+        for resource in ("generation", "process", "slot", "relay", "session", "endpoints",
+                         "home", "xdg", "runtime", "terminal", "placement_digest", "custody_digest"):
+            with self.subTest(reused=resource):
+                case = self.make_switch("google")
+                case.begin()
+                old_value = getattr(case.pins.parked, resource)
+                generation = replace(case.successor.generation, **{resource: old_value})
+                binding = replace(case.successor.binding, worker_incarnation=generation.process,
+                                  placement_digest=generation.placement_digest)
+                self.assert_switch_refused(case.finish, successor=switch._Successor(generation, binding))
+                self.assert_switch_refused(case.finish)
+
+    def test_rejects_invalid_pins_and_generations(self):
+        case = self.make_switch()
+        bad_switchers = (
+            replace(case.pins.switcher, relay="unexpected-relay"),
+            replace(case.pins.switcher, grants=("unexpected-grant",)),
+            replace(case.pins.switcher, home=case.pins.parked.home),
+            replace(case.pins.switcher, custody_digest=case.pins.parked.custody_digest),
+            replace(case.pins.switcher, placement_digest=case.pins.parked.placement_digest),
+            replace(case.pins.switcher, endpoints=()),
+            replace(case.pins.switcher, endpoints=["controller"]),
+            replace(case.pins.switcher, grants=["grant"]),
+            replace(case.pins.switcher, home=case.pins.switcher.xdg),
+            replace(case.pins.switcher, runtime="invalid/spelling"),
+            replace(case.pins.switcher, placement_digest="invalid"),
+            replace(case.pins.switcher, custody_digest="invalid"),
+            replace(case.pins.switcher, retirement_authority="invalid/scope"),
+        )
+        for bad in bad_switchers:
+            self.assert_switch_refused(case.new_barrier, pins=replace(case.pins, switcher=bad))
+        for pins in (None, replace(case.pins, cutoff=object()), replace(case.pins, foreground="")):
+            self.assert_switch_refused(case.new_barrier, pins=pins)
+        for options in ({"owner": object()}, {"claim_consumed": None}, {"require_current": None}):
+            self.assert_switch_refused(case.new_barrier, **options)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_switch_refused, case.new_barrier).result()
+
+    def test_rejects_unrecognized_or_inconsistent_consumption(self):
+        case = self.make_switch()
+        consumed = case.consumed
+        submission = consumed.submission
+        alternate_row = next(row for row in case.composer.held.catalog.rows if row is not submission.row)
+        selection = submission.selection
+        stale_selection = replace(selection, context=replace(selection.context, placement_digest="9" * 64))
+        wrong_input = replace(submission.pins, input_epoch="different-input")
+        readings = {
+            "type": None,
+            "transaction": replace(consumed, transaction=""),
+            "missing submission": replace(consumed, submission=None),
+            "wrong row": replace(consumed, submission=replace(submission, row=alternate_row)),
+            "wrong input": replace(consumed, submission=replace(submission, pins=wrong_input)),
+            "wrong placement": replace(consumed, submission=replace(submission, selection=stale_selection)),
+            "copied receipt": replace(consumed),
+        }
+        for name, evidence in readings.items():
+            with self.subTest(name=name):
+                barrier = case.new_barrier()
+                self.assert_switch_refused(barrier.begin_replacement, case.owner, evidence)
+                self.assert_switch_refused(barrier.begin_replacement, case.owner, consumed)
+        self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+
+    def test_claim_requires_complete_rendered_composer_evidence(self):
+        draft_prompt = b"   "
+        sample = self.make_switch().consumed.submission
+        draft = sample.draft
+        readings = {
+            "display type": {"displayed_at": None},
+            "display scope": {"displayed_at": replace(sample.displayed_at, boot_id="unrelated")},
+            "draft display scope": {"draft_displayed_at": replace(sample.draft_displayed_at, resume_epoch="other")},
+            "display order": {"displayed_at": sample.draft_displayed_at},
+            "submitted too early": {"submitted_at": sample.draft_displayed_at},
+            "render generation type": {"render_generation": True},
+            "stale render generation": {"render_generation": sample.pins.initial_render_generation},
+            "absent draft": {"draft": None},
+            "draft revision type": {"draft": replace(draft, revision=True)},
+            "stale draft revision": {"draft": replace(draft, revision=0)},
+            "blank draft": {"draft": replace(draft, prompt=draft_prompt, digest=sha256(draft_prompt).hexdigest())},
+            "invalid draft bytes": {"draft": replace(draft, prompt=b"\xff")},
+            "malformed digest": {"draft": replace(draft, digest="not-a-digest")},
+            "mismatched digest": {"draft": replace(draft, digest="f" * 64)},
+        }
+        for name, fields in readings.items():
+            with self.subTest(name=name):
+                case = self.make_switch()
+                current = replace(case.consumed.submission, **fields)
+                case.consumed = replace(case.consumed, submission=current)
+                claim = Mock(wraps=case.claim)
+                observe = Mock(wraps=case.observe)
+                barrier = case.new_barrier(claim_consumed=claim, require_current=observe)
+                self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
+                claim.assert_not_called()
+                observe.assert_not_called()
+
+    def test_only_google_or_claude_subscriptions_can_replace_a_generation(self):
+        with self.subTest(kind="openai"):
+            case = self.make_switch("openai")
+            self.assertEqual(case.consumed.submission.selection.target.kind, "openai")
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+            self.assertFalse(case.claims)
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_switch(kind)
+                case.begin()
+                api_key_binding = replace(case.successor.binding, auth_mode="api_key")
+                self.assert_switch_refused(case.finish, successor=replace(case.successor, binding=api_key_binding))
+                self.assert_switch_refused(case.finish)
+
+    def test_rejects_wrong_clock_and_unsafe_current_readback(self):
+        now = self.make_switch().now
+        for invalid in (replace(now, nanoseconds=1), replace(now, boot_id="foreign"),
+                        replace(now, resume_epoch="foreign"), replace(now, nanoseconds=100)):
+            case = self.make_switch()
+            case.now = invalid
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+            self.assertEqual(case.claims, [case.consumed.transaction])
+        overrides = dict(
+            continuous=False, stopped=True, foreground_current=False, parked_fenced=False, switcher_keyless=False,
+        )
+        for name, value in overrides.items():
+            with self.subTest(name=name):
+                case = self.make_switch()
+                case.current_override = {name: value}
+                self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+                self.assertEqual(case.claims, [case.consumed.transaction])
+        for observe in (lambda case: None, lambda case: replace(switch._Readback(
+                case.pins, case.now, True, True, False, True, True), pins=replace(case.pins))):
+            case = self.make_switch()
+            case.read_override = lambda: observe(case)
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+            self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
+    def test_refuses_rewound_readback_after_beginning_retirement(self):
+        case = self.make_switch()
+        case.begin()
+        case.now = replace(case.now, nanoseconds=19)
+        self.assert_switch_refused(case.finish)
+        self.assert_switch_refused(case.finish)
+        self.assertEqual(case.claims, [case.consumed.transaction])
+
+    def test_replacement_cutoff_cannot_outlive_the_consumed_composer_cutoff(self):
+        case = self.make_switch(composer_cutoff=23)
+        self.assertLess(case.now.nanoseconds, case.consumed.submission.pins.cutoff.nanoseconds)
+        self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+        self.assertFalse(case.claims)
+
+    def test_currentness_callback_cannot_claim_the_event_from_another_barrier(self):
+        case = self.make_switch()
+        other = case.new_barrier()
+        nested_releases = []
+
+        def try_another_barrier():
+            case.read_override = None
+            try:
+                other.begin_replacement(case.owner, case.consumed)
+            except ProviderIntegrityError:
+                return case.observe(case.pins, None)
+            parked = case.retirement(case.pins.parked, 25)
+            discovery = case.retirement(case.pins.switcher, 21)
+            case.now = replace(case.now, nanoseconds=30)
+            nested_releases.append(other.finish_replacement(case.owner, parked, discovery, case.successor))
+            return case.observe(case.pins, None)
+
+        case.read_override = try_another_barrier
+        outer_refused = False
+        try:
+            case.begin()
+        except ProviderIntegrityError:
+            outer_refused = True
+        self.assertFalse(nested_releases)
+        self.assertFalse(outer_refused)
+        self.assertEqual(case.claims, [case.consumed.transaction])
+        self.assertIs(case.finish().successor, case.successor)
+        self.assert_switch_refused(other.finish_replacement, case.owner, case.parked, case.discovery, case.successor)
+
+    def test_rejects_crossed_incomplete_or_nonchronological_retirement(self):
+        for variant in ("absent", "crossed", "foreign_pins", "producer", "release_id", "digest",
+                        "observation", "reversed", "predates_begin", "replayed_id", "replayed_digest", "future"):
+            with self.subTest(variant=variant):
+                case = self.make_switch()
+                case.begin()
+                parked, discovery = case.parked, case.discovery
+                candidates = {
+                    "absent": None,
+                    "crossed": parked,
+                    "foreign_pins": replace(discovery, pins=replace(case.pins, attempt="different")),
+                    "producer": replace(discovery, producer=case.pins.parked.retirement_authority),
+                    "release_id": replace(discovery, release_id=""),
+                    "digest": replace(discovery, receipt_digest="wrong"),
+                    "observation": replace(discovery, observation_complete=False),
+                    "reversed": replace(discovery, quiescent=discovery.endpoints_closed),
+                    "predates_begin": replace(discovery, requested=replace(discovery.requested, nanoseconds=19)),
+                    "replayed_id": replace(discovery, release_id=parked.release_id),
+                    "replayed_digest": replace(discovery, receipt_digest=parked.receipt_digest),
+                    "future": replace(discovery, custody_released=replace(discovery.custody_released, nanoseconds=31)),
+                }
+                self.assert_switch_refused(case.finish, switcher=candidates[variant])
+                self.assert_switch_refused(case.finish)
+
+    def test_abandonment_refuses_release_newer_than_readback(self):
+        case = self.make_switch(submit=False)
+        case.barrier.begin_abandonment(case.owner)
+        receipt = case.retirement(case.pins.switcher, 28)
+        self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, receipt)
+
+    def test_rejects_nonfresh_or_unapproved_successor_and_scope(self):
+        for variant in ("type", "binding_type", "session", "custody", "grant", "placement",
+                        "old_placement", "worker", "route", "model", "proof", "crossed",
+                        "ineligible", "overlap", "epoch", "authority", "revision", "empty_scopes", "weird_scopes",
+                        "non_digest_scope", "duplicate_scope"):
+            with self.subTest(variant=variant):
+                case = self.make_switch()
+                case.begin()
+                target = case.successor
+                generation, binding = target.generation, target.binding
+                candidates = {
+                    "type": None,
+                    "binding_type": replace(target, binding=None),
+                    "session": replace(target, generation=replace(generation, session=case.pins.parked.session)),
+                    "custody": replace(target, generation=replace(generation, custody_digest=case.pins.parked.custody_digest)),
+                    "grant": replace(target, generation=replace(generation, grants=("different-grant",))),
+                    "placement": replace(target, binding=replace(binding, placement_digest="5" * 64)),
+                    "old_placement": switch._Successor(
+                        replace(generation, placement_digest=case.pins.parked.placement_digest),
+                        replace(binding, placement_digest=case.pins.parked.placement_digest),
+                    ),
+                    "worker": replace(target, binding=replace(binding, worker_incarnation="different-worker")),
+                    "route": replace(target, binding=replace(binding, registration=replace(binding.registration, label="other"))),
+                    "model": replace(target, binding=replace(binding, model="other-model")),
+                }
+                proof = case.ledger.proof(target)
+                replacements = {
+                    "proof": None,
+                    "crossed": replace(proof, successor=replace(target)),
+                    "ineligible": replace(proof, eligible=False),
+                    "overlap": replace(proof, disjoint=False),
+                    "epoch": replace(proof, epoch=None),
+                    "authority": replace(proof, epoch=replace(proof.epoch, authority="foreign-ledger")),
+                    "revision": replace(proof, epoch=replace(proof.epoch, revision="")),
+                    "empty_scopes": replace(proof, canonical_scopes=()),
+                    "weird_scopes": replace(proof, canonical_scopes=[case.ledger.scope]),
+                    "non_digest_scope": replace(proof, canonical_scopes=("unknown",)),
+                    "duplicate_scope": replace(proof, canonical_scopes=(case.ledger.scope, case.ledger.scope)),
+                }
+                if variant in replacements:
+                    case.current_override["scopes"] = replacements[variant]
+                self.assert_switch_refused(case.finish, successor=candidates.get(variant, target))
+                self.assert_switch_refused(case.finish)
+
+    def test_original_interrupt_thread_and_caught_reentry_are_fail_closed(self):
+        case = self.make_switch()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_switch_refused, case.barrier.begin_replacement, case.owner, case.consumed).result()
+        case.begin()
+        self.assertTrue(case.finish())
+        for interruption in (KeyboardInterrupt(), SystemExit()):
+            case = self.make_switch()
+
+            def interrupt():
+                raise interruption
+
+            case.read_override = interrupt
+            with self.assertRaises(type(interruption)) as context:
+                case.barrier.begin_replacement(case.owner, case.consumed)
+            self.assertIs(context.exception, interruption)
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+        case = self.make_switch()
+        case.begin()
+
+        def reenter():
+            self.assert_switch_refused(case.finish)
+            return switch._Readback(case.pins, case.now, True, True, False, True, True, None)
+
+        case.read_override = reenter
+        self.assert_switch_refused(case.finish)
+        self.assert_switch_refused(case.finish)
+        case = self.make_switch()
+        self.assert_switch_refused(case.barrier.begin_replacement, self.make_switch().owner, case.consumed)
+
+    def test_primary_interruption_survives_interrupted_cleanup(self):
+        case = self.make_switch()
+        case.begin()
+        primary = KeyboardInterrupt("primary")
+        case.read_override = Mock(side_effect=primary)
+        close = case.barrier._close
+
+        def interrupt_after_closing():
+            close()
+            raise SystemExit("cleanup")
+
+        with patch.object(case.barrier, "_close", side_effect=interrupt_after_closing) as cleanup:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                case.finish()
+        self.assertIs(caught.exception, primary)
+        self.assertTrue(caught.exception.__suppress_context__)
+        cleanup.assert_called_once_with()
+        self.assert_switch_refused(case.finish)
+
+    def issue_case(self):
+        case = self.make_switch()
+        case.ledger.change_hold("6" * 64, True)
+        case.begin()
+        release = case.finish()
+        case.ledger.expected_release = release
+        return case, release
+
+    def _issuer_after_independent_change(self, sink, change, *, epoch_changed, overlap):
+        case, release = self.issue_case()
+        issuer = case.ledger
+        allocation = None
+        if sink == "grant":
+            allocation = issuer.allocate(release)
+            self.assertIs(allocation, case.successor.generation)
+        early_check = issuer.precheck(release)
+        self.assertTrue(early_check)
+        with ThreadPoolExecutor(max_workers=1) as independent_owner:
+            independent_owner.submit(change, issuer).result()
+        self.assertEqual(issuer.epoch != release.scopes.epoch, epoch_changed)
+        self.assertEqual(bool(issuer.holds.intersection(release.scopes.canonical_scopes)), overlap)
+        return case, release, allocation, early_check
+
+    def _assert_issuer_sink_refused(self, sink, case, release, allocation):
+        issuer = case.ledger
+        if sink == "grant":
+            self.assertIsNone(issuer.issue(release, allocation), "grant crossed the issuer fence")
+            self.assertEqual(issuer.allocations, [case.successor.generation])
+            self.assertEqual(issuer.retired, issuer.allocations)
+        else:
+            self.assertIsNone(issuer.allocate(release), "allocation crossed the issuer fence")
+            self.assertFalse(issuer.allocations or issuer.retired)
+        self.assertFalse(issuer.grants)
+
+    def _assert_issuer_refusal_after_independent_change(self, sink, change, *, epoch_changed, overlap):
+        case, release, allocation, _ = self._issuer_after_independent_change(
+            sink, change, epoch_changed=epoch_changed, overlap=overlap,
+        )
+        self._assert_issuer_sink_refused(sink, case, release, allocation)
+
+    def test_cross_provider_alias_hold_stops_both_sinks_and_exposes_early_check_only(self):
+        writer_alias = "google--home"
+
+        def publish_hold(issuer):
+            issuer.hold_for_alias(writer_alias)
+
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, publish_hold, epoch_changed=True, overlap=True,
+                )
+                case, release, allocation, early_check = self._issuer_after_independent_change(
+                    sink, publish_hold, epoch_changed=True, overlap=True,
+                )
+                issuer = case.ledger
+                self.assertEqual(release.successor.binding.scoped_id, "claude--work")
+                self.assertIn(issuer.aliases[writer_alias], release.scopes.canonical_scopes)
+                # Replace the actual sink check with the value read before the independent writer.
+                with patch.object(issuer, "_current", return_value=early_check) as weakened:
+                    with self.assertRaisesRegex(AssertionError, f"{sink} crossed the issuer fence"):
+                        self._assert_issuer_sink_refused(sink, case, release, allocation)
+                weakened.assert_called_once_with(release)
+                self.assertEqual(issuer.allocations, [case.successor.generation])
+                self.assertEqual(len(issuer.grants), int(sink == "grant"))
+
+    def test_each_issuer_sink_refuses_epoch_drift_without_overlap(self):
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, lambda issuer: issuer.change_hold("5" * 64, True), epoch_changed=True, overlap=False,
+                )
+
+    def test_each_issuer_sink_refuses_overlap_even_at_the_same_epoch(self):
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, _SwitchIssuer.inject_overlap_at_same_epoch, epoch_changed=False, overlap=True,
+                )
+
+    def test_each_issuer_sink_refuses_canonical_remap_and_unknown_writer_coverage(self):
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink, change="canonical remap"):
+                case, release, allocation, _ = self._issuer_after_independent_change(
+                    sink, lambda issuer: issuer.remap_alias("claude--work", "8" * 64),
+                    epoch_changed=True, overlap=False,
+                )
+                self.assertEqual(case.ledger.proof(case.successor).canonical_scopes, ("8" * 64,))
+                self._assert_issuer_sink_refused(sink, case, release, allocation)
+            with self.subTest(sink=sink, change="unknown writer"):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, _SwitchIssuer.lose_writer_coverage, epoch_changed=False, overlap=False,
+                )
+
+    def test_unverified_successor_retirement_retains_hold_and_disables_retry(self):
+        case, release, allocation, _ = self._issuer_after_independent_change(
+            "grant", lambda issuer: issuer.change_hold("5" * 64, True), epoch_changed=True, overlap=False,
+        )
+        issuer = case.ledger
+        issuer.retirement_verified = False
+        self.assertIsNone(issuer.issue(release, allocation))
+        self.assertEqual(issuer.retirement_attempts, [allocation])
+        self.assertFalse(issuer.retired)
+        self.assertTrue(set(release.scopes.canonical_scopes).issubset(issuer.holds))
+        self.assertFalse(issuer.proof(case.successor).disjoint)
+        self.assertIsNone(issuer.allocate(release))
+        self.assertIsNone(issuer.issue(release, allocation))
+        self.assertEqual(issuer.retirement_attempts, [allocation])
+        self.assertEqual(issuer.allocations, [allocation])
+        self.assertFalse(issuer.grants)
+
+    def test_issuer_effects_are_reachable_once_and_refuse_lost_ack_or_epoch_reuse(self):
+        case, release = self.issue_case()
+        issuer = case.ledger
+        allocation = issuer.allocate(release)
+        self.assertIsNotNone(issuer.issue(release, allocation))
+        self.assertIsNone(issuer.issue(release, allocation))
+        self.assertEqual(len(issuer.grants), 1)
+        self.assertIsNone(issuer.allocate(release))
+        case, release = self.issue_case()
+        case.ledger.change_hold(case.ledger.scope, True)
+        case.ledger.change_hold(case.ledger.scope, False)
+        self.assertIsNone(case.ledger.allocate(release))
+        self.assertFalse(case.ledger.allocations)
+        case, release = self.issue_case()
+        self.assertIsNone(case.ledger.allocate(release, lost_reply=True))
+        self.assertIsNone(case.ledger.allocate(release))
+        self.assertEqual(case.ledger.allocations, [case.successor.generation])
+        self.assertFalse(case.ledger.grants)
+        case, release = self.issue_case()
+        case.ledger.allocate(release)
+        self.assertIsNone(case.ledger.issue(release, replace(case.successor.generation)))
+        self.assertEqual(case.ledger.retired, [case.successor.generation])
+        self.assertFalse(case.ledger.grants)
 
 
 if __name__ == "__main__":
