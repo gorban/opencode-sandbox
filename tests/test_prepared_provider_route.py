@@ -3991,6 +3991,101 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 self.assertGreaterEqual(scope.connection.fileno(), 0)
                 self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
 
+    def test_final_closure_readback_preserves_control_signal_identity(self):
+        for primary in (KeyboardInterrupt("private final readback"), SystemExit(23)):
+            with self.subTest(primary=type(primary).__name__):
+                driver, _, scope, _, peer = self.make_driver()
+                original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+                fileno_patch = patch.object(
+                    socket.socket, "fileno", autospec=True, side_effect=primary,
+                )
+
+                @contextmanager
+                def interrupt_after_close(attempt, argv):
+                    with original_transfer(attempt, argv) as receipt:
+                        yield receipt
+                    fileno_patch.start()
+
+                try:
+                    with patch.object(
+                        parent_entry._ProtectedParentEntryAttempt, "transfer", interrupt_after_close,
+                    ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                        with self.assertRaises(type(primary)) as raised:
+                            driver.run(())
+                    self.assertIs(raised.exception, primary)
+                    self.assertTrue(primary.__suppress_context__)
+                finally:
+                    fileno_patch.stop()
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                self.assertIs(driver._scope, scope)
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+
+        driver, _, _, _, _ = self.make_driver()
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain,
+            driver._require_final_closed,
+        )
+        driver, _, _, _, _ = self.make_driver()
+        with patch.object(
+            socket.socket, "fileno", autospec=True, side_effect=OSError("private final detail"),
+        ):
+            self.assert_installed_error(
+                installed_client.OrdinaryInstalledClientCloseUncertain,
+                driver._require_final_closed,
+            )
+
+    @unittest.skipUnless(hasattr(os, "fork"), "fork is required for confirmation-copy coverage")
+    def test_fork_during_confirmation_sample_cannot_advance_copied_driver(self):
+        driver, _, scope, _, peer = self.make_driver()
+        owner_pid = os.getpid()
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+        samples = iter((90, 120))
+
+        def fork_on_confirm(_deadline):
+            nonlocal child_pid
+            try:
+                return next(samples)
+            except StopIteration:
+                child_pid = os.fork()
+                return 130
+
+        try:
+            try:
+                with patch.object(installed_client, "_sample", side_effect=fork_on_confirm):
+                    outcome = driver.run(())
+            except BaseException as error:
+                if os.getpid() != owner_pid:
+                    valid = (type(error) is installed_client.OrdinaryInstalledClientRefused
+                             and driver._phase is installed_client._Phase.CONFIRMING
+                             and driver._active)
+                    try:
+                        os.close(read_fd)
+                        os.write(write_fd, b"valid" if valid else b"invalid")
+                    finally:
+                        os._exit(0 if valid else 91)
+                raise
+            if os.getpid() != owner_pid:
+                os._exit(92)
+            self.assertIs(outcome, installed_client._InstalledOutcome.COMPLETED)
+            os.close(write_fd)
+            write_fd = None
+            _, status = os.waitpid(child_pid, 0)
+            child_pid = None
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertEqual(os.read(read_fd, 16), b"valid")
+            self.assertEqual(scope.connection.fileno(), -1)
+            self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+            self.assertEqual(peer.recv(128), b"")
+        finally:
+            if write_fd is not None:
+                os.close(write_fd)
+            if child_pid not in (None, 0):
+                os.waitpid(child_pid, 0)
+            os.close(read_fd)
+
     def test_pre_parent_interrupt_and_terminal_paths_clear_private_references(self):
         driver, _, scope, _, peer = self.make_driver()
         primary = SystemExit(17)

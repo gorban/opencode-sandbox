@@ -313,6 +313,7 @@ class _InstalledOrdinaryClient:
         self._require_live(_Phase.CONFIRMING)
         confirmed = _sample(self._scope.approval.deadline_boottime_ns)
         _require(type(confirmed) is int and observed <= confirmed < self._scope.approval.deadline_boottime_ns)
+        self._require_live(_Phase.CONFIRMING)
         self._phase = _Phase.RETIRING
 
     def _known_closed(self) -> bool:
@@ -325,6 +326,20 @@ class _InstalledOrdinaryClient:
     def _commit_closed(self) -> None:
         self._phase = _Phase.CLOSED
         self._scope = self._owner = None
+
+    def _require_final_closed(self) -> None:
+        try:
+            closed = self._same_owner() and self._scope.connection.fileno() == -1
+        except Exception:
+            self._phase = _Phase.QUARANTINED
+            raise OrdinaryInstalledClientCloseUncertain() from None
+        except BaseException as error:
+            self._phase = _Phase.QUARANTINED
+            error.__suppress_context__ = True
+            raise
+        if not closed:
+            self._phase = _Phase.QUARANTINED
+            raise OrdinaryInstalledClientCloseUncertain() from None
 
     def _ordinary_failure(self, error: Exception):
         phase = self._phase
@@ -374,7 +389,8 @@ class _InstalledOrdinaryClient:
                 completion, observed = self._observe(receipt, before)
                 self._confirm(completion, observed)
             _require(self._phase is _Phase.RETIRING and not self._poisoned)
-            _require(self._known_closed() and not Event.is_set(self._scope.stop))
+            self._require_final_closed()
+            _require(not Event.is_set(self._scope.stop))
             outcome = (_InstalledOutcome.COMPLETED if completion.status == "completed"
                        else _InstalledOutcome.REFUSED)
             self._commit_closed()
