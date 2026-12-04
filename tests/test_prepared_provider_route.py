@@ -2244,6 +2244,30 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                 case.owner._require_current = case.require_current
                 self.assertIs(case.session.display(case.owner).draft, case.session._draft)
 
+    def test_direct_owner_callback_pid_drift_redacts_exception_context(self):
+        parent_pid = os.getpid()
+        for method in ("require_current", "consume_opening"):
+            with self.subTest(method=method):
+                case = self.make_composer()
+                process = Mock(return_value=parent_pid)
+
+                def drift(*_):
+                    process.return_value = parent_pid + 1
+                    raise ValueError("private callback detail")
+
+                callback = "_require_current" if method == "require_current" else "_consume_opening"
+                with patch.object(composer, "getpid", process), patch.object(case.owner, callback, side_effect=drift):
+                    if method == "require_current":
+                        invoke = lambda: case.owner.require_current(case.selection, case.pins)
+                    else:
+                        invoke = lambda: case.owner.consume_opening(
+                            case.opening, selection=case.selection, pins=case.pins,
+                        )
+                    with self.assertRaises(composer._ComposerRefused) as raised:
+                        invoke()
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertTrue(raised.exception.__suppress_context__)
+
     def test_real_forked_owner_and_closed_composer_refuse_while_parent_continues(self):
         case = self.make_composer()
         case.session = case.open()
@@ -2337,11 +2361,12 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
         case.owner._consume_opening = fork_opening
         try:
             session = case.open()
-        except composer._ComposerRefused:
+        except BaseException as raised:
             if not forked[0]:
                 raise
+            expected = type(raised) is composer._ComposerRefused
             unchanged = case.owner._opening_attempted and case.owner._active
-            os._exit(0 if unchanged else 6)
+            os._exit(0 if expected and unchanged else 6)
         if forked[0]:
             os._exit(7)
         self.assertIs(session._owner, case.owner)

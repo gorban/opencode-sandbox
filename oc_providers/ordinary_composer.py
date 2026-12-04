@@ -33,7 +33,7 @@ class _EditRefused(ProviderIntegrityError):
 
 def _require(condition: bool) -> None:
     if not condition:
-        raise _ComposerRefused()
+        raise _ComposerRefused() from None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -241,7 +241,6 @@ class _Owner:
         try:
             moment = callback(*values)
         except Exception:
-            self._require_owner()
             raise _ComposerRefused() from None
         self._require_owner()
         _require(not self._reentered)
