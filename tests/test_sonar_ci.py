@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -386,14 +387,31 @@ class GenericReportTest(unittest.TestCase):
             (((('app/../main.ts',), (), None),), 'invalid source path'),
             (((('/app/main.ts',), (), None),), 'invalid source path'),
             (((('app/main*.ts',), (), None),), 'invalid source path'),
+            (((('.git/config',), (), None),), 'invalid source path'),
             ((((), (), None),), 'inventory is empty'),
             (((('oc_controller.py',), (), None),), 'overlaps Python coverage'),
             ((cohort,), 'exactly the files owned'),
-            ((((), (), lambda _store, _source: {}), cohort), 'exactly the files owned'),
         ):
             with self.subTest(error=error), patch.object(coverage, 'GENERIC_COHORTS', cohorts), \
                     self.assertRaisesRegex(PublishError, error):
                 coverage.with_generic(report, None, None)
+
+    def test_empty_cohort_fails_before_any_callback(self):
+        callback = Mock(side_effect=AssertionError('called'))
+        registry = (((self.NAME,), (), callback), ((), (), callback))
+        with patch.object(coverage, 'GENERIC_COHORTS', registry), \
+                self.assertRaisesRegex(PublishError, 'inventory is empty'):
+            coverage.with_generic(coverage.Coverage(b'python', {}), None, None)
+        callback.assert_not_called()
+
+    def test_canonical_generic_refuses_paths_before_opening_source(self):
+        paths = ('../outside.txt', '/abs/path.ts', '.git/config', 'app/.GiT/config', 'app//main.ts', 5)
+        with patch.object(coverage, 'open_directory', side_effect=AssertionError('read source')):
+            for name in paths:
+                with self.subTest(name=name), self.assertRaisesRegex(PublishError, 'invalid source path'):
+                    coverage.canonical_generic(None, {name: [(1, True, 0, 0)]})
+            with self.assertRaisesRegex(PublishError, 'no source files'):
+                coverage.canonical_generic(None, {})
 
     def test_generic_rows_must_be_bounded_valid_and_source_relative(self):
         cases = (
@@ -445,6 +463,41 @@ class GenericReportTest(unittest.TestCase):
         with patch.object(checkout, 'git', side_effect=[b'@@ -1 +1 @@\n', b'@@ -2 +2 @@\n']):
             self.assertEqual(ci.new_coverable(None, None, OLD, PR_REVISION, python, generic), 2)
 
+    def test_live_404_is_relaxed_only_for_unchanged_pr_files(self):
+        expected = {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS}
+
+        def missing(*_args, **_kwargs):
+            raise HTTPError('https://sonarcloud.io', 404, 'Fixture path not indexed', None, None)
+
+        with patch.object(checkout, 'git', return_value=b''), patch.object(cloud, 'sonar', side_effect=missing):
+            required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
+            self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, required), {})
+        for changed in expected:
+            good = {'path': changed, 'measures': [{'metric': key, 'value': str(value)}
+                                                  for key, value in CORE_COUNTS.items()]}
+            bad = {'path': changed, 'measures': [{'metric': 'lines_to_cover', 'value': '1'}]}
+            with self.subTest(changed=changed), patch.object(checkout, 'git', return_value=f'{changed}\0'.encode()):
+                pr_required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
+                self.assertEqual(pr_required, {changed})
+                main_required = checkout.changed_cores(None, None, MAIN, MAIN_REVISION, expected)
+
+                def measures(_endpoint, *, component, **_scope):
+                    if component.endswith(':' + changed):
+                        return {'component': good}
+                    return missing()
+
+                with patch.object(cloud, 'sonar', side_effect=measures):
+                    self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, pr_required),
+                                     {changed: CORE_COUNTS})
+                    with self.assertRaises(HTTPError):
+                        cloud.verify_metrics(MAIN_REVISION, expected, main_required)
+                for revision, required in ((PR_REVISION, pr_required), (MAIN_REVISION, main_required)):
+                    with patch.object(cloud, 'sonar', side_effect=missing), self.assertRaises(HTTPError):
+                        cloud.verify_metrics(revision, expected, required)
+                    with patch.object(cloud, 'sonar', return_value={'component': bad}), \
+                            self.assertRaisesRegex(PublishError, 'did not import'):
+                        cloud.verify_metrics(revision, {changed: CORE_COUNTS}, required)
+
 
 def production_python_files():
     """Every Python file outside the tests and docs: what the measurement may eventually cover."""
@@ -459,11 +512,16 @@ class ReceiptTest(unittest.TestCase):
         self.assertIn('oc_controller.py', files)
         self.assertGreater(len(files), 100)
         files += [f'grown/{name}' for name in files]
+        generic = GenericReportTest.NAME
+        files.append(generic)
         wide = dict.fromkeys(CORE_COUNTS, 99_999)
         counts = dict.fromkeys(files, wide)
         largest = receipt(run_id=10 ** 12, pr=99_999, branch='b' * 255, repository='o' * 39 + '/' + 'r' * 100,
-                          report_sha256='d' * 64, counts=counts, required=files, new_coverable=10 ** 6)
-        record = {'schema': 1, 'main': MAIN, 'identity': ci.identity(MAIN), 'policy': 'p' * 64,
+                          report_sha256='d' * 64, generic_report_sha256='e' * 64,
+                          counts=counts, required=files, new_coverable=10 ** 6)
+        with patch.object(coverage, 'GENERIC_COHORTS', (((generic,), ('sha256:' + 'f' * 64,), None),)):
+            identity = ci.identity(MAIN)
+        record = {'schema': 1, 'main': MAIN, 'identity': identity, 'policy': 'p' * 64,
                   'task': 't' * 64, 'analysis': 'a' * 64, 'date': '2026-12-02T00:00:00+00:00', 'measures': counts}
         with TemporaryDirectory() as directory:
             for name, value, keys in (('receipt.json', largest, ci.RECEIPT_KEYS),
@@ -518,8 +576,13 @@ class ReceiptTest(unittest.TestCase):
                     ci.load_receipt(directory, producer_run())
         with actions_env() as root, patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
             directory = validated(root, generic=b'generic')
-            (directory / name).unlink()
-            os.mkfifo(directory / name)
+            path = directory / name
+            path.unlink()
+            path.symlink_to(directory / 'report.xml')
+            with self.assertRaisesRegex(PublishError, 'is not a regular file'):
+                ci.load_receipt(directory, producer_run())
+            path.unlink()
+            os.mkfifo(path)
             with self.assertRaisesRegex(PublishError, 'is not a regular file'):
                 ci.load_receipt(directory, producer_run())
 
