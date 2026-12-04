@@ -378,6 +378,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_entry_transport.py',
     'oc_providers/ordinary_first_dispatch.py',
     'oc_providers/ordinary_first_request.py',
+    'oc_providers/ordinary_gemini_tool_ingress.py',
     'oc_providers/ordinary_selected_route.py',
     'oc_providers/prepared_route.py',
     'oc_providers/registry.py',
