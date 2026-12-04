@@ -571,8 +571,14 @@ SECCOMP="" SECCOMP_DIGEST="" SECCOMP_BODY="" HARDENING=""
 # Sets SECCOMP to a profile path checked just now, or fails. HARDENING names the profile digest
 # and core limit; reused sidecars carry it in their config label and are recreated when it differs.
 ensure_seccomp() {
-  local source digest
+  local source digest state
   if [[ -z $SECCOMP ]]; then
+    # One spelling on every run, whatever HOME spelling started it (/home or /var/home): the
+    # host's own resolution of the trusted state directory. A reused agent's applied profile
+    # option must then equal it exactly, with no link followed when it is checked.
+    state=$(host_python -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$STATE") \
+      && [[ $state == /* && $state != *$'\n'* ]] \
+      || { echo "could not resolve $STATE on the host" >&2; return 1; }
     source=$(pm info --format '{{.Host.Security.SECCOMPProfilePath}}') \
       && [[ $source == /* && $source != *$'\n'* ]] \
       || { echo "Podman reported no usable default seccomp profile" >&2; return 1; }
@@ -580,7 +586,7 @@ ensure_seccomp() {
       || { echo "could not derive the container seccomp profile from $source" >&2; return 1; }
     digest=$(printf '%s' "$SECCOMP_BODY" | sha256sum) && digest=${digest%% *}
     [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
-    SECCOMP="$STATE/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
+    SECCOMP="$state/seccomp-${digest:0:32}.json" SECCOMP_DIGEST=$digest HARDENING="seccomp-${digest:0:32}-core0"
   fi
   # Checked on every start; a missing, changed or unsafe file is replaced and checked again.
   host_python -c "$SECCOMP_CHECK_PY" "$SECCOMP" "$SECCOMP_DIGEST" 2>/dev/null && return 0
@@ -589,17 +595,22 @@ ensure_seccomp() {
     || { echo "could not store a checked seccomp profile at $SECCOMP" >&2; return 1; }
 }
 
-running_agent_current() {  # dies unless the running agent was started under the current profile and core limit
-  local labels label provider
+RUNNING_AGENT_PY='import json, sys
+label, options, limits, hardening, seccomp = sys.argv[1:]
+options, limits = json.loads(options), json.loads(limits)
+levels = [o for o in options if isinstance(o, str) and o.startswith("label=level:")]
+cores = [x for x in limits if isinstance(x, dict) and x.get("Name") == "RLIMIT_CORE"]
+# The profile option must name the stored profile exactly, as ensure_seccomp spells it.
+sys.exit(0 if label == hardening and len(levels) <= 1 and isinstance(options, list)
+         and sorted(options) == sorted(["no-new-privileges", "seccomp=" + seccomp, *levels])
+         and cores == [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}] else 1)'
+running_agent_current() {  # dies unless the running agent runs under the current profile and core limit
+  local -a applied
   ensure_seccomp || die "refusing to use the running agent without the sandbox seccomp profile"
-  labels=$(pm container inspect --format '{{index .Config.Labels "oc.hardening"}}|{{index .Config.Labels "oc.provider"}}' \
-    "$AGENT" 2>/dev/null) || die "could not inspect the running agent in instance '$ILABEL'"
-  [[ $labels == *'|'* && $labels != *$'\n'* ]] || die "could not inspect the running agent in instance '$ILABEL'"
-  label=${labels%%|*} provider=${labels#*|}
-  # A managed provider session's agent is started by the provider broker and carries no hardening
-  # label; it is reused as before.
-  [[ -n $provider && $provider != '<no value>' ]] && return 0
-  [[ $label == "$HARDENING" ]] \
+  # The label names the settings the agent was created with; the options are what Podman applied.
+  mapfile -t applied < <(pm container inspect --format $'{{index .Config.Labels "oc.hardening"}}\n{{json .HostConfig.SecurityOpt}}\n{{json .HostConfig.Ulimits}}' "$AGENT" 2>/dev/null) \
+    && (( ${#applied[@]} == 3 )) || die "could not inspect the running agent in instance '$ILABEL'"
+  /usr/bin/python3 -I -c "$RUNNING_AGENT_PY" "${applied[@]}" "$HARDENING" "$SECCOMP" 2>/dev/null \
     || die "OpenCode in instance '$ILABEL' was started under another seccomp profile or core limit; exit it, then rerun ${0##*/}${INST:+ -i $INST}"
 }
 
@@ -3199,17 +3210,18 @@ if (( MANAGED_MODE )); then
     die "prepared pod '$POD' changed during setup"
   [[ $(pm container inspect --format '{{.Pod}}' "$CHROME") == "$prepared_pod_id" ]] ||
     die "Chromium does not belong to the prepared pod '$POD'"
+  ensure_seccomp || die "refusing to start the provider session without the sandbox seccomp profile"
   session_spec=$(/usr/bin/python3 -I -c '
 import json, sys
 keys = ("instance", "pod", "agent", "relay", "relay_image", "agent_image", "agent_mem",
         "level", "sandbox", "cwd", "home_vol", "chromium", "postgres", "pg_secret", "dind", "dind_run",
-        "provider_filter", "cli_ui_mode")
+        "provider_filter", "cli_ui_mode", "seccomp", "seccomp_digest", "hardening")
 print(json.dumps({"spec": dict(zip(keys, sys.argv[4:], strict=True)), "pod_id": sys.argv[1],
                   "lifecycle_pid": int(sys.argv[2]), "fresh_pod": sys.argv[3] == "1"}))
 ' "$prepared_pod_id" "$LIFECYCLE_LOCK_PID" "$NEW_POD_CONFIRMED" \
   "$ILABEL" "$POD" "$AGENT" "$RELAY" "$relay_image_id" "$agent_image_id" "$AGENT_MEM" \
   "$LEVEL" "$SB" "$CWD" "$OPENAI_HOMEVOL" "$CHROME" "$pg_container_arg" "$pg_secret_arg" "$dind_container_arg" "$dind_run_arg" \
-  "$PROVIDER" "$CLI_UI_MODE")
+  "$PROVIDER" "$CLI_UI_MODE" "$SECCOMP" "$SECCOMP_DIGEST" "$HARDENING")
   managed_response_idle || fail_managed_phase "managed provider sent an unexpected preparation response"
   PLACEMENT_SENT=1
   printf '%s\n' "$session_spec" >&"$MANAGED_WRITE_FD"

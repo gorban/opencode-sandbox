@@ -7,9 +7,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import patch
 
 from oc_google import google_relay_entry as entry
@@ -23,6 +27,7 @@ def _spec():
         "chromium": "oc-chromium", "home_vol": "oc-openai-home", "postgres": "", "pg_secret": "",
         "dind": "", "dind_run": "", "relay_image": "a" * 64, "agent_image": "b" * 64,
         "agent_mem": "1g", "sandbox": "/sandbox", "cwd": "work", "level": "s0:c10,c20",
+        **hardening_spec(),
     }
 
 

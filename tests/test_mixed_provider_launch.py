@@ -34,6 +34,7 @@ import termios
 import threading
 import time
 import unittest
+
 from unittest.mock import patch
 
 from oc_openai import session_broker
@@ -95,6 +96,19 @@ def _spec_obj(kind: ProviderId, label: str, *, enabled: bool = True, auth_mode: 
     return ProviderInstanceSpec(kind=kind, label=label, enabled=enabled, auth_mode=auth_mode)  # type: ignore[arg-type]
 
 
+def hardening_spec() -> dict:
+    """The stored-profile fixture, loaded on use: this module is also projected without tests/fixtures."""
+    module = sys.modules.get("oc_test_seccomp_profile")
+    if module is None:
+        from importlib.util import module_from_spec, spec_from_file_location
+        location = spec_from_file_location(
+            "oc_test_seccomp_profile", Path(__file__).resolve().parent / "fixtures" / "seccomp_profile.py")
+        module = module_from_spec(location)
+        location.loader.exec_module(module)
+        sys.modules["oc_test_seccomp_profile"] = module
+    return module.hardening_spec()
+
+
 def _make_launch_spec(
     *,
     instance: str = "work",
@@ -126,6 +140,7 @@ def _make_launch_spec(
         "dind_run": "",
         "provider_filter": provider_filter,
         "cli_ui_mode": cli_ui_mode,
+        **hardening_spec(),
     }
 
 
@@ -1280,7 +1295,7 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             "job": object(),
             "broker": object(),
             "lease": object(),
-            "build_relay_args": lambda _spec: ["create", "opaque-relay"],
+            "build_relay_args": lambda spec: ["create", *session_broker._hardening_args(spec), "opaque-relay"],
             "relay_paths": RelayMountPaths(
                 source_dir=slot_root / "source",
                 provider_socket=sock_path,
@@ -2367,7 +2382,8 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
                 "HostConfig": {
                     "ReadonlyRootfs": True, "Privileged": False,
                     "IpcMode": "private", "PidMode": "private", "CgroupMode": "private",
-                    "SecurityOpt": ["no-new-privileges", f"label=level:{level}"],
+                    "SecurityOpt": ["no-new-privileges", f"label=level:{level}", f"seccomp={spec['seccomp']}"],
+                    "Ulimits": [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}],
                 },
                 "Config": {"User": "0:0"},
                 "Mounts": [
@@ -2382,7 +2398,8 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         h_col, st_col, _ = self._make_opaque_slot(slot_index=0)
         h_col = SlotHandle(
             slot_index=0, scoped_id="google--personal", provider_label="google/personal", port=8402,
-            job=object(), broker=object(), lease=object(), build_relay_args=lambda _s: ["create"],
+            job=object(), broker=object(), lease=object(),
+            build_relay_args=lambda s: ["create", *session_broker._hardening_args(s)],
             relay_paths=paths, revoke_grant=h_col.revoke_grant, close_broker=h_col.close_broker,
             activate_route=h_col.activate_route, route_state=lambda: "pending",
             is_revoked=lambda: False, has_active_clients=lambda: False,
@@ -5133,18 +5150,30 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
         lvl = session_broker._random_relay_mcs_level(agent_level)
         self.assertRegex(lvl, r"^s0:c\d+,c\d+$")
         self.assertNotEqual(lvl, agent_level)
-        self.assertTrue(session_broker._valid_relay_security_opt(["no-new-privileges"], lvl))
-        self.assertTrue(session_broker._valid_relay_security_opt(["no-new-privileges", f"label=level:{lvl}"], lvl))
-        self.assertTrue(session_broker._valid_relay_security_opt([f"label=level:{lvl}", "no-new-privileges"], lvl))
+        profile = hardening_spec()["seccomp"]
+        applied = f"seccomp={profile}"
+        valid = session_broker._valid_relay_security_opt
+        self.assertTrue(valid(["no-new-privileges", applied], lvl, profile))
+        self.assertTrue(valid(["no-new-privileges", f"label=level:{lvl}", applied], lvl, profile))
+        self.assertTrue(valid([applied, f"label=level:{lvl}", "no-new-privileges"], lvl, profile))
         for bad_opt in (
-            ["label=disable"],
-            ["no-new-privileges", "label=disable"],
+            ["no-new-privileges"],
+            ["no-new-privileges", f"label=level:{lvl}"],
+            ["label=disable", applied],
+            ["no-new-privileges", "label=disable", applied],
             ["no-new-privileges", "seccomp=unconfined"],
-            ["no-new-privileges", f"label=level:{agent_level}"],
-            ["no-new-privileges", f"label=level:{lvl}", "extra"],
+            ["no-new-privileges", f"label=level:{lvl}", "seccomp=/elsewhere/seccomp.json"],
+            ["no-new-privileges", f"label=level:{agent_level}", applied],
+            ["no-new-privileges", f"label=level:{lvl}", applied, "extra"],
             "no-new-privileges",
         ):
-            self.assertFalse(session_broker._valid_relay_security_opt(bad_opt, lvl), f"accepted {bad_opt!r}")
+            self.assertFalse(valid(bad_opt, lvl, profile), f"accepted {bad_opt!r}")
+        core = session_broker._valid_core_limit
+        self.assertTrue(core([{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]))
+        self.assertTrue(core([{"Name": "RLIMIT_NOFILE", "Soft": 1, "Hard": 2}, {"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}]))
+        for bad in ([], None, [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": -1}],
+                    [{"Name": "RLIMIT_CORE", "Soft": 0, "Hard": 0}, {"Name": "RLIMIT_CORE", "Soft": 1, "Hard": 1}]):
+            self.assertFalse(core(bad), f"accepted {bad!r}")
 
     def test_prepared_timed_out_fallback_relay_uses_verified_receipt_and_fails_closed(self):
         # Gate 4 regression (M1): under prepared_scope=True, timed-out fallback relay cleanup must

@@ -111,11 +111,23 @@ def _admission_parent() -> int:
     return parent
 
 
+def _disable_core_dumps() -> None:
+    """No core dump of this credential-holding process, and no memory access from its own or a
+    nested user namespace. A process owning that namespace (the host user, for a container) keeps it."""
+    import ctypes
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0 or libc.prctl(3, 0, 0, 0, 0) != 0:  # PR_SET/GET_DUMPABLE
+        raise OSError(ctypes.get_errno(), "could not mark the process non-dumpable")
+
+
 def main() -> int:
     if not sys.flags.isolated or not sys.flags.dont_write_bytecode or sys.argv[1:] != ["--admission"]:
         print("oc-sandbox: isolated workstation supervisor invocation required.", file=sys.stderr)
         return 2
     try:
+        _disable_core_dumps()
         parent = _admission_parent()
         _load_package("oc_providers")
         _load_package("oc_openai")

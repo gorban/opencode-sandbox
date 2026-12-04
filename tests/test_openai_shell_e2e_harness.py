@@ -24,6 +24,9 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from unittest.mock import patch
 
 from oc_openai.connection import ConnectionError
@@ -450,6 +453,42 @@ class TestLiveConftestDirectCliParsing(unittest.TestCase):
                 snap_runner.cleanup_snapshot(snapshot)
 
 
+
+class TestDriverSeccompProfile(unittest.TestCase):
+    """The live driver derives the profile from the host file with the host's Python, as the launcher does."""
+
+    def derive(self, devbox):
+        import hashlib
+        from unittest.mock import patch
+        body = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        info = subprocess.CompletedProcess([], 0, b"/usr/share/containers/seccomp.json\n", b"")
+        derived = subprocess.CompletedProcess([], 0, body, b"")
+        with tempfile.TemporaryDirectory() as scratch, \
+                patch.object(shell_driver, "_run_podman", return_value=info), \
+                patch.object(shell_driver, "_is_devbox", return_value=devbox), \
+                patch.object(shell_driver, "host_command", return_value=derived) as host, \
+                patch.object(shell_driver.subprocess, "run", return_value=derived) as local:
+            result = shell_driver.derive_driver_hardening(REPO_ROOT, Path(scratch))
+            stored = Path(result["seccomp"]).read_bytes()
+            mode = Path(result["seccomp"]).stat().st_mode & 0o777
+        digest = hashlib.sha256(body).hexdigest()
+        self.assertEqual(result, {"seccomp": str(Path(scratch) / f"seccomp-{digest[:32]}.json"),
+                                  "seccomp_digest": digest, "hardening": f"seccomp-{digest[:32]}-core0"})
+        self.assertEqual((stored, mode), (body, 0o644))
+        return host, local
+
+    def test_the_devbox_reads_the_host_profile_with_host_python(self):
+        host, local = self.derive(devbox=True)
+        args = host.call_args.args
+        self.assertEqual(args[:3], ("python3", "-I", "-c"))
+        self.assertEqual(args[4:], ("/usr/share/containers/seccomp.json",))
+        local.assert_not_called()
+
+    def test_the_host_uses_its_own_python(self):
+        host, local = self.derive(devbox=False)
+        host.assert_not_called()
+        self.assertEqual(local.call_args.args[0][:3], ["/usr/bin/python3", "-I", "-c"])
+
 class TestReadOnlySnapshotProvenance(unittest.TestCase):
     def test_mutable_checkout_refused_and_readonly_snapshot_verified(self) -> None:
         digest, _ = snap_runner.capture_manifest(REPO_ROOT)
@@ -540,6 +579,7 @@ class TestAmbientFdImmunity(unittest.TestCase):
                     "dind_run": "",
                     "provider_filter": "",
                     "cli_ui_mode": "mini",
+                    **hardening_spec(),
                 }),
                 encoding="utf-8",
             )
@@ -748,6 +788,7 @@ esac
                     jspec,
                     relay_image_id=TEST_HEX_B,
                     ui_mode=driver_mode,
+                    hardening={key: emitted[key] for key in ("seccomp", "seccomp_digest", "hardening")},
                     agent_mem=emitted["agent_mem"],
                 )
                 self.assertEqual(emitted["cli_ui_mode"], want_ui)
@@ -1298,7 +1339,7 @@ class TestProofGateThreeStateAndAccounting(unittest.TestCase):
             )
             spec_stub = {
                 "pod": TEST_POD, "instance": TEST_INSTANCE, "relay": f"{TEST_POD}-relay",
-                "relay_image": TEST_HEX_B,
+                "relay_image": TEST_HEX_B, **hardening_spec(),
             }
             ord_argv = session_broker._build_relay_args(spec_stub, ord_job, slot_index=0, port=ord_port)
             self.assertNotIn("--defer-bind", ord_argv)
@@ -3309,7 +3350,9 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                 proof_gate=gate_sess, preconfirmed_plan=plan_sess,
                 on_session_root_created=_on_sess_root,
             )
-            spec_sess = shell_driver.build_driver_session_spec(jspec, relay_image_id=TEST_HEX_B, ui_mode="mini")
+            spec_sess = shell_driver.build_driver_session_spec(
+                jspec, relay_image_id=TEST_HEX_B, ui_mode="mini", hardening=hardening_spec(),
+            )
             lock_d = td / "locks_r4"
             lock_d.mkdir(mode=0o700)
             os.chmod(lock_d, 0o700)
@@ -4426,6 +4469,9 @@ class TestPinnedImagesAndLifecycleOwnership(unittest.TestCase):
                             shell_driver.StreamTerminal, "attended", return_value=True,
                         ))
                         stack.enter_context(patch.object(shell_driver, "_verify_live_binding_intact"))
+                        stack.enter_context(patch.object(
+                            shell_driver, "derive_driver_hardening", return_value=hardening_spec(),
+                        ))
                         stack.enter_context(patch.object(
                             shell_driver, "ProofGate",
                             side_effect=lambda *a, **kw: ProofGate(

@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import hmac
 import inspect
 import json
@@ -100,6 +101,8 @@ USAGE_LOG_NAME = "session_usage.jsonl"
 _INSTANCE_NAME = re.compile(r"(?:default|[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\Z")
 _LEVEL_RE = re.compile(r"s0:c(\d+),c(\d+)\Z", re.ASCII)
 _MEM_RE = re.compile(r"[1-9]\d{0,5}[kmgKMG]?\Z", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_PROFILE_NAME_RE = re.compile(r"seccomp-([0-9a-f]{32})\.json\Z", re.ASCII)
 _REL_SEG_RE = re.compile(r"[A-Za-z0-9._@+-]+\Z")
 _TERM_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}\Z")
 _ATTACH_REAP_SECONDS = 2
@@ -123,6 +126,7 @@ _BASE_SPEC_KEYS = frozenset({
     "instance", "pod", "agent", "relay", "relay_image", "agent_image",
     "agent_mem", "level", "sandbox", "cwd", "home_vol", "chromium",
     "postgres", "pg_secret", "dind", "dind_run",
+    "seccomp", "seccomp_digest", "hardening",
 })
 _OPTIONAL_SPEC_KEYS = frozenset({"provider_filter", "cli_ui_mode"})
 _SPEC_KEYS = _BASE_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
@@ -1393,12 +1397,21 @@ def _verify_sibling_mcs(other_containers: list[str], relay_mcs: set[int]) -> Non
             raise RuntimeError(f"Relay MCS collided with sibling container {name}")
 
 
-def _valid_relay_security_opt(sec_opt: object, expected_level: str) -> bool:
+def _valid_relay_security_opt(sec_opt: object, expected_level: str, seccomp: str) -> bool:
     if not isinstance(sec_opt, list) or type(sec_opt) is not list or not all(type(item) is str for item in sec_opt):
         return False
-    if sec_opt == ["no-new-privileges"]:
+    profile = f"seccomp={seccomp}"
+    if len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", profile}:
         return True
-    return len(sec_opt) == 2 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}"}
+    return len(sec_opt) == 3 and set(sec_opt) == {"no-new-privileges", f"label=level:{expected_level}", profile}
+
+
+def _valid_core_limit(ulimits: object) -> bool:
+    """Podman reports the applied --ulimit core=0 as a single RLIMIT_CORE entry of 0/0."""
+    if not isinstance(ulimits, list):
+        return False
+    cores = [item for item in ulimits if isinstance(item, dict) and item.get("Name") == "RLIMIT_CORE"]
+    return len(cores) == 1 and cores[0].get("Soft") == 0 and cores[0].get("Hard") == 0
 
 
 def _random_relay_mcs_level(forbidden_level: str) -> str:
@@ -1412,7 +1425,7 @@ def _random_relay_mcs_level(forbidden_level: str) -> str:
             return f"s0:c{low},c{high}"
 
 
-def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool) -> bool:
+def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effective_caps: bool, seccomp: str) -> bool:
     host = details["HostConfig"]
     config = details["Config"]
     caps_ok = (not details.get("EffectiveCaps")) if require_effective_caps else True
@@ -1424,7 +1437,8 @@ def _verify_relay_host_flags(details: dict, relay_level: str, *, require_effecti
         and host.get("CgroupMode") == "private"
         and config.get("User") == "0:0"
         and caps_ok
-        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level)
+        and _valid_relay_security_opt(host.get("SecurityOpt"), relay_level, seccomp)
+        and _valid_core_limit(host.get("Ulimits"))
     )
 
 
@@ -1435,6 +1449,7 @@ def _verify_relay_static_config(
     agent_level: str,
     *,
     require_effective_caps: bool,
+    seccomp: str,
     expected_id: str | None = None,
 ) -> set[int]:
     relay_mcs = _mcs_pair(details.get("ProcessLabel") or "")
@@ -1450,7 +1465,9 @@ def _verify_relay_static_config(
         or not labels_ok
         or details.get("Pod") != pod_id
         or not image_ok
-        or not _verify_relay_host_flags(details, relay_level, require_effective_caps=require_effective_caps)
+        or not _verify_relay_host_flags(
+            details, relay_level, require_effective_caps=require_effective_caps, seccomp=seccomp,
+        )
     ):
         raise RuntimeError("Relay container failed isolation verification")
     agent_match = _LEVEL_RE.fullmatch(agent_level)
@@ -1467,13 +1484,14 @@ def _verify_relay_prestart(
     job: _SessionJob | RelayMountPaths,
     other_containers: list[str],
     *,
+    seccomp: str,
     expected_id: str | None = None,
 ) -> None:
     """Verify relay config, mounts, and non-colliding MCS against agent and siblings BEFORE start."""
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
         details, relay_image, pod_id, agent_level,
-        require_effective_caps=False, expected_id=expected_id,
+        require_effective_caps=False, seccomp=seccomp, expected_id=expected_id,
     )
     _verify_relay_mounts(details, job)
     _verify_sibling_mcs(other_containers, relay_mcs)
@@ -1487,13 +1505,14 @@ def _verify_relay_isolation(
     job: _SessionJob | RelayMountPaths,
     other_containers: list[str],
     *,
+    seccomp: str,
     prepared: bool = False,
     ready_path: Path | None = None,
 ) -> bytes:
     details = inspected("container", "inspect", relay_id)
     relay_mcs = _verify_relay_static_config(
         details, relay_image, pod_id, agent_level,
-        require_effective_caps=True, expected_id=relay_id if prepared else None,
+        require_effective_caps=True, seccomp=seccomp, expected_id=relay_id if prepared else None,
     )
     if prepared:
         resolved_ready = ready_path if ready_path is not None else getattr(job, "ready_path", None)
@@ -1884,9 +1903,55 @@ def _validate_spec(spec: dict) -> dict:
             or not IMAGE_ID.fullmatch(spec["agent_image"])
             or not _MEM_RE.fullmatch(spec["agent_mem"])
             or not _valid_sandbox_path(spec["sandbox"])
-            or not _valid_relpath(spec["cwd"])):
+            or not _valid_relpath(spec["cwd"])
+            or not _valid_hardening(spec)):
         raise ValueError("Malformed launch spec field")
     return _validate_spec_options(spec)
+
+
+def _valid_hardening(spec: dict) -> bool:
+    """The launcher's derived profile: its stored path, full digest and the label naming both."""
+    path, digest = spec["seccomp"], spec["seccomp_digest"]
+    name = _PROFILE_NAME_RE.fullmatch(os.path.basename(path))
+    return (
+        _SHA256_RE.fullmatch(digest) is not None
+        and name is not None and name.group(1) == digest[:32]
+        and os.path.isabs(path) and os.path.normpath(path) == path and "\n" not in path
+        and spec["hardening"] == f"seccomp-{digest[:32]}-core0"
+    )
+
+
+def _hardening_args(spec: dict) -> list[str]:
+    return [
+        "--security-opt", f"seccomp={spec['seccomp']}", "--ulimit", "core=0",
+        "--label", f"oc.hardening={spec['hardening']}",
+    ]
+
+
+def _check_seccomp_profile(spec: dict) -> None:
+    """Refuse unless the stored profile is still the launcher's: checked just before each create."""
+    try:
+        fd = os.open(spec["seccomp"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise RuntimeError("The sandbox seccomp profile is missing") from None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode & 0o022):
+            raise RuntimeError("The sandbox seccomp profile changed")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            body = source.read()
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), spec["seccomp_digest"]):
+        raise RuntimeError("The sandbox seccomp profile changed")
+
+
+def _require_hardening(args: list[str], spec: dict) -> None:
+    hardening = _hardening_args(spec)
+    if not any(args[i:i + len(hardening)] == hardening for i in range(len(args))):
+        raise RuntimeError("Container arguments lack the sandbox hardening")
+    _check_seccomp_profile(spec)
 
 
 def _remove_stopped_owned_container(container_id: str) -> None:
@@ -1963,6 +2028,7 @@ def _remove_verified_predecessor(details, cid, instance, name, expected_pod):
 
 
 def _prepared_create_args(args: list[str], spec: dict) -> tuple[list[str], str | None]:
+    _require_hardening(args, spec)
     if "_prepared_pod" not in spec:
         return args, None
     marker = secrets.token_hex(16)
@@ -2088,7 +2154,7 @@ def _build_relay_args(
         *role_labels,
         "--http-proxy=false", "--image-volume=ignore", *log_args, "--restart=no",
         "--user=0:0", "--ipc=private", "--pid=private", "--cgroupns=private",
-        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args,
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", *mcs_args, *_hardening_args(spec),
         "--read-only", "--pids-limit=64", "--memory=128m", "--memory-swap=128m",
         "-v", f"{job.source_dir}:/source:ro,Z,nosuid,nodev,noexec",
         "-v", f"{job.provider_socket.parent}:/provider:ro,Z,nosuid,nodev,noexec",
@@ -2118,7 +2184,7 @@ def _build_agent_args(
         "--label", f"oc.ui_mode={ui_mode}",
         "--http-proxy=false", "--image-volume=ignore", "--restart=no",
         "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--security-opt", f"label=level:{spec['level']}",
+        "--security-opt", f"label=level:{spec['level']}", *_hardening_args(spec),
         "--pids-limit=512", "--memory", spec["agent_mem"],
         "-v", f"{spec['sandbox']}:/sandbox",
         "-v", f"{spec['home_vol']}:/root:Z",
@@ -3013,6 +3079,7 @@ def _start_slot_relay_deferred(
         spec["level"],
         relay_paths,
         other_containers,
+        seccomp=spec["seccomp"],
         expected_id=relay_id if receipt is not None else None,
     )
     _start_verified_relay(relay_id, receipt)
@@ -3023,6 +3090,7 @@ def _start_slot_relay_deferred(
         spec["level"],
         relay_paths,
         other_containers,
+        seccomp=spec["seccomp"],
         prepared=receipt is not None,
         ready_path=handle.job.ready_path if receipt is not None else None,
     )
@@ -3374,8 +3442,23 @@ def _start_session_agent(
             coordinator._record_error(RuntimeError("Podman worker create outcome is unverified"))
         raise
     coordinator.record_container(agent_id)
+    _verify_agent_hardening(agent_id, spec)
     _notify_slot_finish(proof_options, "agent", agent_id)
     return agent_id
+
+
+def _verify_agent_hardening(agent_id: str, spec: dict) -> None:
+    """The created agent must carry the applied profile, core limit and label, not only the arguments."""
+    details = inspected("container", "inspect", agent_id)
+    host = details.get("HostConfig") if type(details.get("HostConfig")) is dict else {}
+    config = details.get("Config") if type(details.get("Config")) is dict else {}
+    options = host.get("SecurityOpt")
+    labels = config.get("Labels")
+    expected = {"no-new-privileges", f"label=level:{spec['level']}", f"seccomp={spec['seccomp']}"}
+    if (not isinstance(options, list) or len(options) != len(expected) or set(options) != expected
+            or not _valid_core_limit(host.get("Ulimits"))
+            or type(labels) is not dict or labels.get("oc.hardening") != spec["hardening"]):
+        raise RuntimeError("Agent container failed hardening verification")
 
 
 def _all_proof_slots_lease_confirmed(

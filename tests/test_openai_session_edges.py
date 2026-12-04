@@ -11,6 +11,7 @@ import threading
 import time
 from tempfile import TemporaryDirectory
 import types
+import sys
 import unittest
 import unittest.mock
 from unittest.mock import patch
@@ -22,6 +23,9 @@ from oc_openai.exposure import ExposureError
 from oc_openai.managed import relay as relay_mod
 from oc_openai.proof_gate import ProofGateError
 from oc_openai.session_protocol import RequestRefused, StreamAborted
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 
 
 TOKEN = 't' * 43
@@ -1163,32 +1167,79 @@ class RelayVerificationTests(unittest.TestCase):
         details = {'Id': 'r' * 64, 'ProcessLabel': 'u:r:container_t:s0:c1,c2',
                    'MountLabel': 'u:r:container_file_t:s0:c1,c2', 'Pod': 'pod', 'Image': 'sha256:img',
                    'HostConfig': {'ReadonlyRootfs': True, 'IpcMode': 'private', 'PidMode': 'private',
-                                  'CgroupMode': 'private', 'SecurityOpt': ['no-new-privileges']},
+                                  'CgroupMode': 'private',
+                                  'SecurityOpt': ['no-new-privileges', f'seccomp={_spec()["seccomp"]}'],
+                                  'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
                    'Config': {'User': '0:0'}}
-        self.assertEqual(sb._verify_relay_static_config(details, 'img', 'pod', 's0:c3,c4', require_effective_caps=True),
+        seccomp = _spec()['seccomp']
+        self.assertEqual(sb._verify_relay_static_config(details, 'img', 'pod', 's0:c3,c4', require_effective_caps=True,
+                                                        seccomp=seccomp),
                          {1, 2})
         with self.assertRaisesRegex(RuntimeError, 'isolation verification'):
             sb._verify_relay_static_config({**details, 'Pod': 'other'}, 'img', 'pod', 's0:c3,c4',
-                                           require_effective_caps=True)
+                                           require_effective_caps=True, seccomp=seccomp)
         with self.assertRaisesRegex(RuntimeError, 'collided with agent'):
-            sb._verify_relay_static_config(details, 'img', 'pod', 's0:c1,c2', require_effective_caps=True)
+            sb._verify_relay_static_config(details, 'img', 'pod', 's0:c1,c2', require_effective_caps=True,
+                                           seccomp=seccomp)
 
     def test_prepared_isolation_needs_a_readiness_log(self):
         details = {'Id': 'r' * 64}
         with patch.object(sb, 'inspected', return_value=details), \
                 patch.object(sb, '_verify_relay_static_config', return_value={1, 2}):
             with self.assertRaisesRegex(RuntimeError, 'readiness path'):
-                sb._verify_relay_isolation('r' * 64, 'img', 'pod', 's0:c3,c4', self.paths, [], prepared=True)
+                sb._verify_relay_isolation('r' * 64, 'img', 'pod', 's0:c3,c4', self.paths, [], prepared=True,
+                                           seccomp=_spec()['seccomp'])
             with patch.object(sb, '_verify_prepared_relay_log', side_effect=RuntimeError('log checked')), \
                     self.assertRaisesRegex(RuntimeError, 'log checked'):
                 sb._verify_relay_isolation('r' * 64, 'img', 'pod', 's0:c3,c4', self.paths, [], prepared=True,
-                                           ready_path=self.root / 'ready')
+                                           seccomp=_spec()['seccomp'], ready_path=self.root / 'ready')
 
     def test_container_removal_must_be_confirmed(self):
         with patch.object(sb, 'podman', return_value=types.SimpleNamespace(returncode=0)), \
                 self.assertRaisesRegex(RuntimeError, 'confirm container removal'):
             sb._remove_container_verified('c' * 64)
 
+
+
+class HardeningCheckTests(unittest.TestCase):
+    """The stored profile, the create arguments and the created agent are each checked."""
+
+    def test_the_stored_profile_must_be_the_launchers(self):
+        spec = _spec()
+        sb._check_seccomp_profile(spec)
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / os.path.basename(spec['seccomp'])
+            with self.assertRaisesRegex(RuntimeError, 'profile is missing'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+            path.rmdir()
+            path.write_bytes(b'{}')
+            path.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                sb._check_seccomp_profile({**spec, 'seccomp': str(path)})
+
+    def test_create_arguments_must_carry_the_hardening(self):
+        spec = _spec()
+        sb._require_hardening(['create', *sb._hardening_args(spec), 'img'], spec)
+        with self.assertRaisesRegex(RuntimeError, 'lack the sandbox hardening'):
+            sb._require_hardening(['create', 'img'], spec)
+
+    def test_the_created_agent_must_report_exactly_the_applied_hardening(self):
+        spec = _spec()
+        good = {'HostConfig': {'SecurityOpt': ['no-new-privileges', f"label=level:{spec['level']}",
+                                               f"seccomp={spec['seccomp']}"],
+                               'Ulimits': [{'Name': 'RLIMIT_CORE', 'Soft': 0, 'Hard': 0}]},
+                'Config': {'Labels': {'oc.hardening': spec['hardening']}}}
+        with patch.object(sb, 'inspected', return_value=good):
+            sb._verify_agent_hardening('c' * 64, spec)
+        extra = {**good, 'HostConfig': {**good['HostConfig'],
+                                        'SecurityOpt': [*good['HostConfig']['SecurityOpt'], 'seccomp=unconfined']}}
+        for details in (extra, {**good, 'Config': {'Labels': {}}}, {}):
+            with self.subTest(details=details), patch.object(sb, 'inspected', return_value=details), \
+                    self.assertRaisesRegex(RuntimeError, 'hardening verification'):
+                sb._verify_agent_hardening('c' * 64, spec)
 
 class LockRootTests(unittest.TestCase):
     def test_lock_roots_are_absolute_normalized_and_resolve_a_root_owned_var_home(self):
@@ -1417,7 +1468,8 @@ class StoppedContainerTests(unittest.TestCase):
 def _spec(**changes):
     spec = {'instance': 'default', 'pod': 'oc-pod', 'agent': 'oc-agent', 'relay': 'oc-relay', 'relay_image': 'img',
             'agent_image': 'agent-img', 'agent_mem': '1g', 'level': 's0:c1,c2', 'sandbox': '/sandbox', 'cwd': 'proj',
-            'home_vol': 'oc-home', 'chromium': '', 'postgres': '', 'pg_secret': '', 'dind': '', 'dind_run': ''}
+            'home_vol': 'oc-home', 'chromium': '', 'postgres': '', 'pg_secret': '', 'dind': '', 'dind_run': '',
+            **hardening_spec()}
     spec.update(changes)
     return spec
 
@@ -1709,7 +1761,7 @@ class SlotRelayStartTests(unittest.TestCase):
         self.job = types.SimpleNamespace(ready_path=self.root / 'ready.log', relay_ready_log=nullcontext,
                                          activate=lambda verify: verify(), ready_fd=None)
         self.handle = _full_handle(self.root, job=self.job, route_state=unittest.mock.Mock(return_value='pending'),
-                                   build_relay_args=lambda spec: ['create', '--name=oc-pod-relay-0', 'img'])
+                                   build_relay_args=lambda spec: ['create', *sb._hardening_args(spec), '--name=oc-pod-relay-0', 'img'])
         self.coordinator.register_slot(nullcontext(), self.handle, self.root)
 
     def start(self, spec, create=b'b' * 64 + b'\n'):
@@ -1733,7 +1785,7 @@ class SlotRelayStartTests(unittest.TestCase):
         coordinator = sb._SessionSlotCoordinator(self.stop)
         self.addCleanup(coordinator.release_slot_root_pins)
         coordinator.register_slot(nullcontext(), _full_handle(self.root, route_state=unittest.mock.Mock(
-            return_value='pending'), build_relay_args=lambda spec: ['create', 'img']), self.root)
+            return_value='pending'), build_relay_args=lambda spec: ['create', *sb._hardening_args(spec), 'img']), self.root)
         with self.assertRaisesRegex(ConnectionError, 'connection_retired'):
             self.coordinator, self.handle = coordinator, coordinator._slots[0].handle
             self.start(_spec())

@@ -18,6 +18,9 @@ import tempfile
 import threading
 import time
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixtures.seccomp_profile import hardening_spec  # noqa: E402
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -75,7 +78,7 @@ def _test_slot_handle(
         job=SimpleNamespace(revoke=Mock(), lease=SimpleNamespace(active=lambda: True)),
         broker=SimpleNamespace(_revoked=revoked, close=Mock()),
         lease=None,
-        build_relay_args=build_relay_args or (lambda _: ["create"]),
+        build_relay_args=build_relay_args or (lambda spec: ["create", *broker._hardening_args(spec)]),
         mark_relay_created=Mock(),
         confirm_relay_removed=Mock(),
         authorize_lease_release=Mock(),
@@ -135,6 +138,7 @@ def valid_spec(sandbox, cwd="construct"):
         "sandbox": str(sandbox), "cwd": cwd, "home_vol": "oc-openai-home", "chromium": "oc-chromium",
         "postgres": "", "pg_secret": "", "dind": "", "dind_run": "",
         "provider_filter": "openai/personal", "cli_ui_mode": "mini",
+        **hardening_spec(),
     }
 
 
@@ -997,7 +1001,7 @@ class AdmissionTests(unittest.TestCase):
         handle = _test_slot_handle(
             self.state,
             slot_index=0,
-            build_relay_args=lambda _: ["create", "--name", name, "--pod", POD_ID],
+            build_relay_args=lambda spec: ["create", *broker._hardening_args(spec), "--name", name, "--pod", POD_ID],
         )
         if is_relay:
             coordinator._slots[0] = broker._SlotState(nullcontext(), handle, self.state)

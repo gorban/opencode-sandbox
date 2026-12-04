@@ -555,7 +555,7 @@ def _validate_builder_args(args, normalized, job, slot_index, port, provider_lab
         normalized["relay_image"], "python3", "-B", _SESSION_ENTRY, job.incarnation,
         str(job.generation), str(job.lease.deadline_ns), str(port),
     ]
-    if args != [*prefix, *mcs, *suffix]:
+    if args != [*prefix, *mcs, *relay_mod._hardening_args(normalized), *suffix]:
         raise GoogleRelayConstructionError("relay argv projection changed")
 
 
