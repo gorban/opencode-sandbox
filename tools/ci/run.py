@@ -381,6 +381,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_exposure_reservation.py',
     'oc_providers/ordinary_first_dispatch.py',
     'oc_providers/ordinary_first_request.py',
+    'oc_providers/ordinary_gemini_tool_ingress.py',
     'oc_providers/ordinary_generation_switch.py',
     'oc_providers/ordinary_parent_entry.py',
     'oc_providers/ordinary_selected_route.py',

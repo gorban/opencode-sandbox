@@ -2148,6 +2148,232 @@ class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
                 case.session.take_submission(case.owner)
         self.assert_closed(case)
 
+    def test_process_affinity_refuses_entries_before_callbacks_or_mutation(self):
+        parent_pid = os.getpid()
+        case = self.make_composer()
+        owner_state = (case.owner._opening_attempted, case.owner._active, case.owner._reentered)
+        with patch.object(composer, "getpid", return_value=parent_pid + 1), \
+                patch.object(case.owner, "_consume_opening") as consume, \
+                patch.object(case.owner, "_require_current") as current:
+            with self.assertRaises(composer._ComposerRefused):
+                case.owner.consume_opening(case.opening, selection=case.selection, pins=case.pins)
+            with self.assertRaises(composer._ComposerRefused):
+                case.owner.require_current(case.selection, case.pins)
+            with self.assertRaises(composer._ComposerRefused):
+                case.open()
+        consume.assert_not_called()
+        current.assert_not_called()
+        self.assertEqual(
+            (case.owner._opening_attempted, case.owner._active, case.owner._reentered), owner_state,
+        )
+
+        cases = []
+        pending = self.make_composer()
+        pending.session = pending.open()
+        cases.append((pending, lambda: pending.session.display(pending.owner)))
+        armed = self.make_composer()
+        armed.arm()
+        cases.append((armed, lambda: armed.session.edit(
+            armed.owner, composer._Replace(armed.observe(), armed.draft.revision, b"foreign"),
+        )))
+        submitted = self.make_composer()
+        submitted.arm()
+        submitted.replace_prompt(b"visible")
+        submitted.session.enter(submitted.owner, submitted.enter_event())
+        cases.append((submitted, lambda: submitted.session.take_submission(submitted.owner)))
+        closing = self.make_composer()
+        closing.arm()
+        cases.append((closing, lambda: closing.session.close(closing.owner)))
+        closed = self.make_composer()
+        closed.arm()
+        closed.session.close(closed.owner)
+        cases.append((closed, lambda: closed.session.close(closed.owner)))
+
+        for owned, operation in cases:
+            with self.subTest(state=owned.session._state):
+                state = (
+                    owned.session._state, owned.session._display_offered, owned.session._draft,
+                    owned.session._submission, owned.owner._active, owned.owner._reentered,
+                )
+                with patch.object(composer, "getpid", return_value=parent_pid + 1), \
+                        patch.object(owned.owner, "_require_current") as current:
+                    with self.assertRaises(composer._ComposerRefused):
+                        operation()
+                current.assert_not_called()
+                self.assertEqual(
+                    (
+                        owned.session._state, owned.session._display_offered, owned.session._draft,
+                        owned.session._submission, owned.owner._active, owned.owner._reentered,
+                    ),
+                    state,
+                )
+
+    def test_pid_drift_after_callback_refuses_without_child_cleanup(self):
+        parent_pid = os.getpid()
+        for variant in ("return", "exception", "keyboard", "system-exit"):
+            with self.subTest(variant=variant):
+                case = self.make_composer()
+                case.session = case.open()
+                error = KeyboardInterrupt("primary") if variant == "keyboard" else SystemExit(7)
+                process = Mock(return_value=parent_pid)
+
+                def drift(*_):
+                    process.return_value = parent_pid + 1
+                    if variant == "exception":
+                        raise ValueError("private callback detail")
+                    if variant in ("keyboard", "system-exit"):
+                        raise error
+                    return case.now
+
+                before = (case.session._state, case.session._draft, case.owner._opening_attempted)
+                with patch.object(composer, "getpid", process), \
+                        patch.object(case.owner, "_require_current", side_effect=drift):
+                    if variant in ("keyboard", "system-exit"):
+                        with self.assertRaises(type(error)) as raised:
+                            case.session.display(case.owner)
+                        self.assertIs(raised.exception, error)
+                    else:
+                        with self.assertRaisesRegex(composer._ComposerRefused, "^ordinary_composer_refused$"):
+                            case.session.display(case.owner)
+                    self.assertTrue(case.owner._active)
+                    self.assertEqual((case.session._state, case.session._draft, case.owner._opening_attempted), before)
+
+                # The mocked process represents the child's private copy. Restore the parent's
+                # independently retained owner state before proving its original operation continues.
+                case.owner._active = False
+                case.owner._require_current = case.require_current
+                self.assertIs(case.session.display(case.owner).draft, case.session._draft)
+
+    def test_direct_owner_callback_pid_drift_redacts_exception_context(self):
+        parent_pid = os.getpid()
+        for method in ("require_current", "consume_opening"):
+            with self.subTest(method=method):
+                case = self.make_composer()
+                process = Mock(return_value=parent_pid)
+
+                def drift(*_):
+                    process.return_value = parent_pid + 1
+                    raise ValueError("private callback detail")
+
+                callback = "_require_current" if method == "require_current" else "_consume_opening"
+                with patch.object(composer, "getpid", process), patch.object(case.owner, callback, side_effect=drift):
+                    if method == "require_current":
+                        invoke = lambda: case.owner.require_current(case.selection, case.pins)
+                    else:
+                        invoke = lambda: case.owner.consume_opening(
+                            case.opening, selection=case.selection, pins=case.pins,
+                        )
+                    with self.assertRaises(composer._ComposerRefused) as raised:
+                        invoke()
+                self.assertIsNone(raised.exception.__cause__)
+                self.assertTrue(raised.exception.__suppress_context__)
+
+    def test_real_forked_owner_and_closed_composer_refuse_while_parent_continues(self):
+        case = self.make_composer()
+        case.session = case.open()
+        closed = self.make_composer()
+        closed.arm()
+        closed.session.close(closed.owner)
+        child = os.fork()
+        if child == 0:
+            status = 0
+            try:
+                before = (case.owner._opening_attempted, case.session._state, case.session._display_offered)
+                for operation in (
+                    lambda: case.owner.require_current(case.selection, case.pins),
+                    lambda: case.session.display(case.owner),
+                    lambda: closed.session.close(closed.owner),
+                ):
+                    try:
+                        operation()
+                    except composer._ComposerRefused:
+                        pass
+                    else:
+                        status = 1
+                if before != (case.owner._opening_attempted, case.session._state, case.session._display_offered):
+                    status = 2
+            except BaseException:
+                status = 3
+            os._exit(status)
+        _, wait_status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(wait_status), 0)
+        self.assertIs(case.session.display(case.owner).draft, case.session._draft)
+        self.assertIsNone(closed.session.close(closed.owner))
+
+    def test_real_fork_inside_callback_preserves_parent_and_child_baseexception(self):
+        for variant in ("return", "keyboard", "system-exit"):
+            with self.subTest(variant=variant):
+                case = self.make_composer()
+                case.session = case.open()
+                forked = [False]
+                child = [None]
+                error = KeyboardInterrupt("primary") if variant == "keyboard" else SystemExit(9)
+
+                def fork_current(*_):
+                    child[0] = os.fork()
+                    if child[0] == 0:
+                        forked[0] = True
+                        if variant in ("keyboard", "system-exit"):
+                            raise error
+                        return case.now
+                    try:
+                        _, status = os.waitpid(child[0], 0)
+                        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                    finally:
+                        child[0] = None
+                    return case.now
+
+                case.owner._require_current = fork_current
+                try:
+                    display = case.session.display(case.owner)
+                except BaseException as raised:
+                    if not forked[0]:
+                        raise
+                    clean = case.session._state is composer._State.PENDING_DISPLAY and case.session._draft is not None
+                    if variant == "return":
+                        expected = type(raised) is composer._ComposerRefused
+                    else:
+                        expected = raised is error
+                    os._exit(0 if clean and expected and case.owner._active else 4)
+                if forked[0]:
+                    os._exit(5)
+                self.assertIs(display.draft, case.session._draft)
+                self.assertFalse(case.owner._active)
+
+    def test_real_fork_inside_opening_callback_preserves_one_use_parent_latch(self):
+        case = self.make_composer()
+        forked = [False]
+        child = [None]
+
+        def fork_opening(*_):
+            self.assertTrue(case.owner._opening_attempted)
+            child[0] = os.fork()
+            if child[0] == 0:
+                forked[0] = True
+                return case.now
+            try:
+                _, status = os.waitpid(child[0], 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            finally:
+                child[0] = None
+            return case.now
+
+        case.owner._consume_opening = fork_opening
+        try:
+            session = case.open()
+        except BaseException as raised:
+            if not forked[0]:
+                raise
+            expected = type(raised) is composer._ComposerRefused
+            unchanged = case.owner._opening_attempted and case.owner._active
+            os._exit(0 if expected and unchanged else 6)
+        if forked[0]:
+            os._exit(7)
+        self.assertIs(session._owner, case.owner)
+        self.assertTrue(case.owner._opening_attempted)
+        self.assertFalse(case.owner._active)
+        self.assertIs(session.display(case.owner).draft, session._draft)
+
 
     def test_reentry_after_currentness_check_closes_instead_of_returning_draft(self):
         for recoverable in (True, False):
