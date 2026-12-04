@@ -1,6 +1,6 @@
 # prd_e: Local HTTPS / TLS per instance
 
-[Index](README.md) · children: [prd_e1](prd_e1.md) (CA and trust), [prd_e2](prd_e2.md) (per-instance certificates), [prd_e3](prd_e3.md) (Postgres TLS)
+[Index](README.md) · children: [prd_e1](prd_e1.md) (CA and trust), [prd_e2](prd_e2.md) (per-instance certificates), [prd_e3](prd_e3.md) (Postgres TLS) · [Gate 1 walkthrough](spikes/e/GATE1_WALKTHROUGH.md)
 
 ## Goal
 
@@ -26,30 +26,31 @@ certificate for any site (your bank, GitHub) and intercept host traffic. Therefo
 - A dedicated CA for oc-sandbox, separate from the mkcert CA that api-agent uses.
 - Constrain the CA's names, including explicit IP constraints. The E1 spike found that a DNS-only
   constraint leaves IP identities unconstrained, while profiles permitting localhost also allow
-  impersonation of unrelated loopback services. E, which excludes all IPs, is recommended but has not
-  been selected; C and D permit narrower or broader loopback identities. Even E permits misuse of
-  allowed names if the key leaks. The spike measured a client matrix and a limited Firefox/Chrome host
-  subset; see [prd_e1](prd_e1.md) for results and the open profile choice. mkcert cannot create
-  constrained CAs; OpenSSL can. Direct pinned tools handle both trust installation (`certutil`)
-  and leaf issuance (`openssl`), dropping `mkcert` (Option A, 2026-12-02, [prd_f](prd_f.md)).
-- Only the instance's **leaf** key and certificate go into its pod. Its scope depends on the
-  selected CA profile in [prd_e1](prd_e1.md): valid solely for `feat-a.<suffix>` under recommended
-  variant E, or also for loopback IP SANs under variant C (`prd_f` variant L) and additionally
-  `localhost` under fallback variant D (see [prd_e2](prd_e2.md)).
+  impersonation of unrelated loopback services. **Decision (2026-12-04): variant E selected**
+  (`*.oc-sandbox.internal` and bare `oc-sandbox.internal` only; all IPv4/IPv6 SANs excluded). Even
+  E permits misuse of allowed names if the key leaks, so `ca.key` stays host-only (`0600`) and
+  never enters any pod. The spike measured a client matrix and a limited Firefox/Chrome host
+  subset; see [prd_e1](prd_e1.md) for results. `mkcert` cannot create constrained CAs; OpenSSL can.
+  Direct pinned tools handle both trust installation (`certutil`) and leaf issuance (`openssl`),
+  dropping `mkcert` (Option A, 2026-12-02, [prd_f](prd_f.md)).
+- Only the instance's **leaf** key and certificate go into its pod, valid solely for
+  `feat-a.<suffix>` (DNS-only under selected variant E; see [prd_e2](prd_e2.md)).
 
 ## Items
 
 - [ ] CA creation and trust installation on the host and in pods ([prd_e1](prd_e1.md)).
 - [ ] Per-instance leaf certificates, renewal, and where apps find them ([prd_e2](prd_e2.md)).
 - [ ] Postgres with TLS by default ([prd_e3](prd_e3.md)).
-- [ ] Tool pinning via mise ([prd_f](prd_f.md)).
-- [ ] (decision needed) Certificates for brokered data-source names and the CA they chain to: a
-      sandbox-only per-instance CA constrained to the instance's subtree (recommended), or this CA,
-      with the same name-constraint profile as [prd_e1](prd_e1.md). **Mirror of
-      [prd_l1a decision 15](prd_l1a.md#decisions-and-open-items): decided there; check both
-      together.** The broker's leaf keys stay out of the pod, unlike the app leaf of
-      [prd_e2](prd_e2.md). Position: the CA scope is decided before E1 and E2 are implemented, so the
-      CA profile is fixed once; broker leaves come after the relay and the broker decision.
+- [ ] Tool pinning via mise ([prd_f](prd_f.md); pinned tools and NSS trust landed on `main` in
+      PRs #289, #303, #307, #308; caller wiring in `oc-sandbox` follows in PR-E2).
+- [x] Certificates for brokered data-source names and the CA they chain to (**Decision 2026-12-04,
+      Option 1 — sandbox-only per-instance CA**): brokered external data-source certificates chain
+      to a separate per-instance CA constrained to that instance's subtree and trusted **only**
+      inside that sandbox pod (never installed in host trust stores), keeping host-trusted Option E
+      CA scope strictly limited to user-facing instance leaves (web apps, managed Postgres, and
+      Docker-in-Docker services). **Mirror of [prd_l1a decision 15](prd_l1a.md#decisions-and-open-items)**
+      (mirrored in the coordinated PRD L1a decisions doc PR). The broker's leaf keys stay out of the
+      pod, unlike the app leaf of [prd_e2](prd_e2.md).
 
 Estimated time: 2–4 days after [prd_d](prd_d.md).
 

@@ -14,16 +14,12 @@ Parent: [prd_e](prd_e.md)
         CA variant (`prd_e1` C/D or `prd_f` variant L) is selected. Validate every requested name
         against the CA's constraints before issuing and run `openssl verify` after (every tested
         client rejects the entire certificate if any single SAN violates the CA constraint).
-- [ ] Deliver it to the pod read-only at a fixed path, e.g. `/run/oc-tls/{cert.pem,key.pem,ca.pem}`,
-      with env vars `OC_TLS_CERT`/`OC_TLS_KEY`. Document examples for Vite, Next, Node, Python and Caddy.
-- [ ] The key in the pod is readable by the agent (it serves the app). Accepted scope depends on the
-      CA profile selected in [prd_e1](prd_e1.md):
-      - **Variant E (recommended):** valid solely for `feat-a.<suffix>` (DNS-only, all IPs excluded).
-      - **Variant C (or `prd_f` variant L):** valid for `feat-a.<suffix>` plus any issued loopback IP
-        SANs (`127.0.0.1`, `::1`), which lets an in-pod agent holding the leaf key impersonate
-        loopback IP-literal HTTPS endpoints on the host.
-      - **Variant D (fallback):** valid for `feat-a.<suffix>`, `localhost`, and loopback IP SANs
-        (`127.0.0.1`, `::1`), which lets an in-pod agent holding the leaf key impersonate
-        `https://localhost` and loopback IP HTTPS services on the host (see [prd_e1](prd_e1.md)
-        finding 4).
+- [ ] Deliver it to the pod read-only at a fixed path (`/run/oc-tls/{cert.pem,key.pem,ca.pem}`),
+      with env vars `OC_TLS_CERT`/`OC_TLS_KEY`/`OC_TLS_CA`, and also mount `/run/oc-tls` read-only
+      into the opt-in Docker-in-Docker sidecar (`-D`) so nested DinD databases and web apps can serve
+      host-trusted TLS on `<instance>.oc-sandbox.internal:<port>`. Document examples for Vite, Next,
+      Node, Python, Caddy, and DinD.
+- [ ] The key in the pod is readable by the agent (it serves the app). Under **selected variant E**
+      ([prd_e1](prd_e1.md), 2026-12-04), the leaf is valid solely for `feat-a.<suffix>` (DNS-only,
+      all IPv4/IPv6 SANs excluded, no `localhost`/`127.0.0.1`/`::1` SANs).
 - [ ] Remove the leaf with `-d -i NAME -a`.

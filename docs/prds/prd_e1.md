@@ -411,15 +411,18 @@ for `-install` or leaf issuance).
       `Name Constraints: critical`.
 - [x] Spike: name-constraint enforcement across clients (branch `spike-e1`; results and profiles above;
       probe in `docs/prds/spikes/e1/`).
-- [ ] **(decision needed)** Which names may the CA vouch for? Options:
+- [x] **Decision (2026-12-04): Option E selected** (`*.oc-sandbox.internal` and bare
+      `oc-sandbox.internal` only; all IPv4 and IPv6 SANs excluded). Leaves carry `DNS:<instance-hostname>`
+      only (no `localhost`, `127.0.0.1`, or `::1` SANs). Options considered:
 
   | Option | Names the CA can vouch for | Pros | Cons | Time |
   |---|---|---|---|---|
-  | **E (recommended)** | `*.oc-sandbox.internal` and the bare name only; every IP denied | smallest blast radius: a leaked key cannot touch loopback services or any IP-literal site | prd_e2 drops `localhost`/`127.0.0.1`/`::1` SANs; tools and examples must use the instance name (already `127.0.0.1` in pods via `--add-host`) | CA: same as D; prd_e2 and examples: about 2-3 hours |
+  | **E (selected)** | `*.oc-sandbox.internal` and the bare name only; every IP denied | smallest blast radius: a leaked key cannot touch loopback services or any IP-literal site | prd_e2 drops `localhost`/`127.0.0.1`/`::1` SANs; tools and examples must use the instance name (already `127.0.0.1` in pods via `--add-host`) | CA: same as D; prd_e2 and examples: about 2-3 hours |
   | C | instance names + all of `127.0.0.0/8` and `::1` | IP SANs for loopback possible | a leaked key can still impersonate `https://127.x.y.z:PORT` services on the host; saves little over E | about 1 hour |
   | D (fallback) | C + `localhost` and every `*.localhost` | selects `prd_e2`'s `localhost` + loopback IP SAN option; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
 
-  The choice is fixed when the CA is created.
+  The choice is fixed when the CA is created; implementation design is in
+  [Gate 1 walkthrough](spikes/e/GATE1_WALKTHROUGH.md).
 - [x] **Correction for prd_e2** (applied in `prd-f-reserve`): with E, issue the leaf with SAN
       `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan as written is accepted only
       by variant D; under A, B, C, E and F every client rejects the whole certificate). Leaf rules:
