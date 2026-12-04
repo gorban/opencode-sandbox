@@ -1130,7 +1130,9 @@ gives options with pros, cons and a rough time, including cons of the recommende
       Option E; direct syscalls verified in `#299`, application workload matrix pending).
 - [ ] opencode pod migration to the relay, with `tests/parallel.sh` coverage for `-P`, forwarding,
       Chromium and docker-in-docker (including Compose with a bridge network).
-- [ ] Dashboard box migration to the relay, after PR #235 merges, as a separate feature PR. Until
+- [ ] Dashboard box migration to the relay, after PR #235 merges, as a separate feature PR. Restore
+      the networked image-build, dependency-resolution and refresh-install paths removed from
+      `dashboard-gates` at `8bec3f2d` through the relay, with positive and refusal tests. Until
       then, #235 refuses every networked step.
 - [ ] Credential adapters in the order the recommendation gives.
 - [ ] Live host transport and SELinux qualification of the whole path, on Linux and macOS
