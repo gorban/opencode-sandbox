@@ -2146,7 +2146,6 @@ p = Path(sys.argv[1])
 text = p.read_text()
 text = text.replace('PODMAN_BIN = "/usr/bin/podman"', f'PODMAN_BIN = {sys.argv[2]!r}', 1)
 text = text.replace('CLEAN_ENV_KEYS = (', 'CLEAN_ENV_KEYS = ("STUB_ROLLBACK", "STUB_SETUP", ', 1)
-text = text.replace('CLEAN_ENV_KEYS = (', 'CLEAN_ENV_KEYS = ("STUB_SETUP", ', 1)
 text = text.replace(
     'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
     'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:\n    return 0\n\ndef _orig_cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
@@ -2921,7 +2920,7 @@ check "-l header includes ADDRESS and NAME" grep -q 'ADDRESS.*NAME' <<<"$list_ou
 check "-l shows default address and oc-sandbox.internal" grep -q 'default.*127\.0\.1\.2.*oc-sandbox\.internal' <<<"$list_out"
 check "-l shows named instance address and hostname" grep -q 'feat.*127\.0\.1\.3.*feat\.oc-sandbox\.internal' <<<"$list_out"
 
-# 7. Stubbed -x attach refuses legacy v1 pod (missing oc.addr) and stops it
+# 7. Stubbed -x attach refuses legacy v1 pod, inconsistent oc.podcfg, and published sensitive ports
 cat > "$T/stub-exec-podman" <<EOF
 #!/usr/bin/bash
 printf '%s\n' "\$*" >> "$T/exec-pm.log"
@@ -2933,8 +2932,10 @@ case "\$1 \${2:-}" in
     elif [[ "\$*" == *oc.hardening* ]]; then echo "|openai"
     fi ;;
   "pod inspect")
-    if [[ "\$*" == *oc.addr* ]]; then echo ""
-    elif [[ "\$*" == *oc.podcfg* ]]; then echo "v1|"
+    if [[ "\$*" == *oc.addr* ]]; then printf '%s\n' "\${STUB_EXEC_ADDR:-}"
+    elif [[ "\$*" == *oc.podcfg* ]]; then printf '%s\n' "\${STUB_EXEC_PODCFG:-v1|}"
+    elif [[ "\$*" == *oc.ports* ]]; then printf '%s\n' "\${STUB_EXEC_PORTS:-}"
+    elif [[ "\$*" == *PortBindings* ]]; then printf '%s\n' "\${STUB_EXEC_BINDINGS:-null}"
     fi ;;
   *) exit 0 ;;
 esac
@@ -2950,6 +2951,26 @@ exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhom
 check "-x refuses legacy v1 pod without oc.addr" [ "$exec_rc" -ne 0 ]
 check "-x explains missing v2 loopback configuration" grep -q 'missing or invalid v2 loopback configuration' <<<"$exec_out"
 check "-x stops unverified pod before refusing" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.9|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|" \
+  STUB_EXEC_PORTS="" STUB_EXEC_BINDINGS="null" \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses inconsistent oc.podcfg addr mismatch" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on inconsistent oc.podcfg" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:9222" \
+  STUB_EXEC_PORTS="18080:9222" \
+  STUB_EXEC_BINDINGS='{"9222/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses pod with published DevTools port 9222" [ "$exec_rc" -ne 0 ]
+check "-x reports unsafe published port bindings" grep -q 'unsafe published port bindings' <<<"$exec_out"
+check "-x stops pod with published DevTools port 9222" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 rm -rf "$NET_REPO"
 
 echo "image ledger under parallel use (podman stubbed)"

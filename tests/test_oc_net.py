@@ -131,10 +131,15 @@ class ValidationAndRenderingTests(unittest.TestCase):
         with self.assertRaises(oc_net.NetValidationError):
             oc_net.render_nft_rules("127.0.1.2", (5432, 9222))
 
-        self.assertEqual(oc_net.parse_expected_ports(["", "18080:3000", " 18081:4000 "]), ((18080, 3000), (18081, 4000)))
-        for bad_map in ("18080", "a:3000", "18080:0"):
+        self.assertEqual(oc_net.parse_expected_ports(["18080:3000", " 18081:4000 "]), ((18080, 3000), (18081, 4000)))
+        for bad_map in ("", "18080", "a:3000", "18080:0", "08080:3000", "9222:9222", "8401:8401", "18080:8416"):
             with self.assertRaises(oc_net.NetValidationError):
                 oc_net.parse_expected_ports([bad_map])
+        self.assertEqual(oc_net.parse_ports_csv(""), ())
+        self.assertEqual(oc_net.parse_ports_csv("18080:3000,18081:4000"), ((18080, 3000), (18081, 4000)))
+        for bad_csv in ("none", ",", "18080:3000,", ",18080:3000", "18080:3000,,18081:4000", "9222:9222"):
+            with self.assertRaises(oc_net.NetValidationError):
+                oc_net.parse_ports_csv(bad_csv)
 
     def test_atomic_write_and_clean_env(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -444,14 +449,15 @@ class PastaAndNetfilterTests(unittest.TestCase):
     def test_parse_pasta_forwarding_flags(self) -> None:
         flags = oc_net.parse_pasta_forwarding_flags([
             "/usr/bin/pasta", "--config-net", "--quiet", "--host-lo-to-ns-lo",
-            "--no-map-gw", "-q", "positional",
+            "--no-map-gw", "-q", "-4", "--pid", "/run/user/1000/p.pid",
+            "--userns=/proc/100/ns/user", "-P/run/user/1000/p2.pid", "-I", "eth0",
             "-t", "127.0.1.2/~5432,auto", "-t127.0.0.1/18080-18080:3000-3000",
-            "--tcp-ns=none", "--udp-ports", "none", "-Unone",
-            "--netns=/run/user/1000/netns/x", "--other=1",
+            "--tcp-ns=none", "-qTnone", "--udp-ports", "none", "-Unone",
+            "--netns=/run/user/1000/netns/x",
         ])
         self.assertTrue(flags.host_lo_to_ns_lo)
         self.assertTrue(flags.no_map_gw)
-        self.assertEqual(flags.tcp_ns, ("none",))
+        self.assertEqual(flags.tcp_ns, ("none", "none"))
         self.assertEqual(flags.udp_ports, ("none",))
         self.assertEqual(flags.udp_ns, ("none",))
         self.assertEqual(flags.netns, ("/run/user/1000/netns/x",))
@@ -459,11 +465,20 @@ class PastaAndNetfilterTests(unittest.TestCase):
 
         for bad_argv in (
             ["pasta", "--", "sh"],
+            ["pasta", "positional"],
+            ["pasta", "-"],
             ["pasta", "--tcp-ports="],
             ["pasta", "--tcp-ports"],
             ["pasta", "-t"],
-            ["pasta", "-qTauto"],
+            ["pasta", "-qT"],
             ["pasta", "--netns", "/a", "--netns", "/b"],
+            ["pasta", "--other=1"],
+            ["pasta", "--config-net=1"],
+            ["pasta", "--pid"],
+            ["pasta", "--pid="],
+            ["pasta", "-P"],
+            ["pasta", "-qP"],
+            ["pasta", "-Z"],
         ):
             with self.assertRaises(oc_net.NetVerifyError):
                 oc_net.parse_pasta_forwarding_flags(bad_argv)
@@ -838,25 +853,38 @@ class CliDispatchTests(unittest.TestCase):
                 self.assertEqual(oc_net.main(["release-addr", str(net_dir), "oc", str(sb)], env), 0)
             self.assertEqual(oc_net.main(["release-addr"], env), 1)
 
+            valid_excl_csv = ",".join(str(p) for p in sorted(oc_net.MANDATORY_EXCLUDED_PORTS))
             with mock.patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(
-                    oc_net.main(["write-pasta", str(net_dir), "oc", "127.0.1.2", "none", str(sb)], env),
+                    oc_net.main(["write-pasta", str(net_dir), "oc", "127.0.1.2", valid_excl_csv, str(sb)], env),
                     0,
                 )
+            self.assertEqual(
+                oc_net.main(["write-pasta", str(net_dir), "oc", "127.0.1.2", "none", str(sb)], env),
+                1,
+            )
             self.assertEqual(oc_net.main(["write-pasta"], env), 1)
 
             with mock.patch("tools.oc_net.ensure_netfilter"):
                 self.assertEqual(
-                    oc_net.main(["ensure-netfilter", "500", "/run/user/1000/netns/x", "127.0.1.2", "none", "18080:3000", str(sb)], env),
+                    oc_net.main(["ensure-netfilter", "500", "/run/user/1000/netns/x", "127.0.1.2", valid_excl_csv, "18080:3000", str(sb)], env),
                     0,
                 )
+            self.assertEqual(
+                oc_net.main(["ensure-netfilter", "500", "/run/user/1000/netns/x", "127.0.1.2", "none", "18080:3000", str(sb)], env),
+                1,
+            )
             self.assertEqual(oc_net.main(["ensure-netfilter"], env), 1)
 
             with mock.patch("tools.oc_net.unshare_apply_and_verify"):
                 self.assertEqual(
-                    oc_net.main(["unshare-apply", "500", "1", "1000", "/run/user/1000/netns/x", "1", "2", "127.0.1.2", "none"], env),
+                    oc_net.main(["unshare-apply", "500", "1", "1000", "/run/user/1000/netns/x", "1", "2", "127.0.1.2", valid_excl_csv], env),
                     0,
                 )
+            self.assertEqual(
+                oc_net.main(["unshare-apply", "500", "1", "1000", "/run/user/1000/netns/x", "1", "2", "127.0.1.2", "none"], env),
+                1,
+            )
             self.assertEqual(oc_net.main(["unshare-apply"], env), 1)
 
             # Cover __main__ and the _REPO_ROOT sys.path guard.
@@ -872,6 +900,246 @@ class CliDispatchTests(unittest.TestCase):
             finally:
                 sys.path[:] = saved_path
                 sys.argv[:] = saved_argv
+
+
+class TestGate2ReviewRegressions(unittest.TestCase):
+    def test_pasta_getopt_long_and_value_flag_differentials(self) -> None:
+        # Abbreviated GNU getopt_long flags and disallowed host/guest remap flags
+        # must fail closed.
+        for bad_argv in (
+            ["pasta", "--tcp-p", "127.0.1.2/~5432,auto"],
+            ["pasta", "--tcp-n=auto"],
+            ["pasta", "--udp-p", "auto"],
+            ["pasta", "--udp-n=auto"],
+            ["pasta", "--map-host-loopback", "10.0.0.1"],
+            ["pasta", "--map-host-loopback=10.0.0.2"],
+            ["pasta", "--map-guest-addr"],
+            ["pasta", "--map-guest-addr="],
+            ["pasta", "--no-tcp"],
+            ["pasta", "--no-splice"],
+            ["pasta", "--netns-only"],
+        ):
+            with self.assertRaises(oc_net.NetVerifyError, msg=f"expected reject for {bad_argv!r}"):
+                oc_net.parse_pasta_forwarding_flags(bad_argv)
+
+        # Value-taking flags (-P / --pid) consume the next token as their argument
+        # just like getopt_long, so `-P --no-map-gw` must NOT spoof no_map_gw=True!
+        for spoofed in (
+            ["pasta", "-P", "--no-map-gw", "--host-lo-to-ns-lo"],
+            ["pasta", "--pid", "--no-map-gw", "--host-lo-to-ns-lo"],
+        ):
+            spoof_flags = oc_net.parse_pasta_forwarding_flags(spoofed)
+            self.assertFalse(spoof_flags.no_map_gw)
+            self.assertTrue(spoof_flags.host_lo_to_ns_lo)
+
+        flags = oc_net.parse_pasta_forwarding_flags([
+            "/usr/bin/pasta", "--config-net", "-q4", "-P", "/run/user/1000/p.pid",
+            "--dns-forward", "169.254.1.1", "--map-guest-addr", "169.254.1.2",
+            "--no-map-gw", "--host-lo-to-ns-lo", "--netns", "/run/user/1000/netns/x",
+            "-t", "127.0.1.2/~5432,auto", "-T", "none", "-u", "none", "-U", "none",
+        ])
+        self.assertTrue(flags.no_map_gw)
+        self.assertTrue(flags.host_lo_to_ns_lo)
+
+    def test_resolved_excluded_ports_fail_closed_and_ascii_digits(self) -> None:
+        valid_csv = ",".join(str(p) for p in sorted(oc_net.MANDATORY_EXCLUDED_PORTS))
+        self.assertEqual(
+            oc_net.parse_resolved_excluded_ports(valid_csv),
+            tuple(sorted(oc_net.MANDATORY_EXCLUDED_PORTS)),
+        )
+        for bad in (
+            "",
+            "none",
+            "5432,9222",  # missing 8401..8416
+            valid_csv + ",5432",  # duplicate
+            valid_csv + ",01716",  # leading zero
+            valid_csv + ",\u0665\u0664\u0663\u0662",  # Arabic-Indic digits
+            valid_csv + ",",  # empty trailing element
+            valid_csv + ",70000",  # out of range
+        ):
+            with self.assertRaises(oc_net.NetValidationError, msg=f"expected reject for {bad!r}"):
+                oc_net.parse_resolved_excluded_ports(bad)
+
+        # Unicode digits must also be rejected in expected ports and host excluded ports.
+        with self.assertRaises(oc_net.NetValidationError):
+            oc_net.parse_expected_ports(["\u0661\u0668\u0660\u0668\u0660:3000"])
+        with self.assertRaises(oc_net.NetValidationError):
+            oc_net.parse_host_excluded_ports("\u0661\u0667\u0661\u0666")
+        with self.assertRaises(oc_net.NetValidationError):
+            oc_net.parse_host_excluded_ports("01716")
+
+    def test_verify_lock_holder_checks_starttime(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            uid = os.geteuid()
+            lock_path = tmp / "addr.lock"
+            lock_path.write_text("", encoding="utf-8")
+            os.chmod(lock_path, 0o600)
+            proc = tmp / "proc"
+            pdir = _write_proc_entry(proc, 200, euid=uid, starttime=555)
+            fd_dir = pdir / "fd"
+            fd_dir.mkdir(parents=True)
+            os.symlink(str(lock_path), fd_dir / "3")
+            fdinfo_dir = pdir / "fdinfo"
+            fdinfo_dir.mkdir(parents=True)
+            st = lock_path.stat()
+            (fdinfo_dir / "3").write_text(
+                f"pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 200 {os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino} 0 EOF\n",
+                encoding="ascii",
+            )
+            oc_net.verify_lock_holder(lock_path, 200, expected_starttime=555, proc_root=proc)
+            with self.assertRaises(oc_net.NetConflictError):
+                oc_net.verify_lock_holder(lock_path, 200, expected_starttime=999, proc_root=proc)
+            # Missing stat file with expected_starttime raises NetVerifyError.
+            (pdir / "stat").unlink()
+            with self.assertRaises(oc_net.NetVerifyError):
+                oc_net.verify_lock_holder(lock_path, 200, expected_starttime=555, proc_root=proc)
+            # Missing lock_path fails cleanly.
+            with self.assertRaises(oc_net.NetConflictError):
+                oc_net.verify_lock_holder(tmp / "missing.lock", 200, proc_root=proc)
+
+    def test_verify_pasta_proc_ignores_unrelated_host_pasta(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            uid = os.geteuid()
+            run_user, _rt_dir, key = _setup_fake_netns(tmp, uid)
+            fake_pasta = tmp / "pasta"
+            fake_pasta.write_bytes(b"elf")
+            os.chmod(fake_pasta, 0o755)
+            excl = oc_net.build_excluded_ports(oc_net.parse_host_excluded_ports(None))
+            proc = tmp / "proc"
+            proc.mkdir()
+
+            # Unrelated host pasta 1: uses `-- /bin/sh` (would fail strict parser if not pre-filtered).
+            _write_proc_entry(
+                proc, 300, euid=uid, starttime=100, exe_target=fake_pasta,
+                argv=[str(fake_pasta), "--config-net", "--", "/bin/sh"],
+            )
+            # Unrelated host pasta 2: different netns with disallowed flag.
+            _write_proc_entry(
+                proc, 301, euid=uid, starttime=101, exe_target=fake_pasta,
+                argv=[str(fake_pasta), "--netns", "/run/user/1000/netns/other", "--map-host-loopback", "10.0.0.1"],
+            )
+            # Unrelated host pasta 3: mentions key basename in -P pidfile but targets a different --netns.
+            _write_proc_entry(
+                proc, 303, euid=uid, starttime=103, exe_target=fake_pasta,
+                argv=[
+                    str(fake_pasta), "-P", f"/run/user/{uid}/{key.name}.pid",
+                    "--netns", f"/run/user/{uid}/netns/other",
+                ],
+            )
+            # Target pod pasta.
+            _write_proc_entry(
+                proc, 302, euid=uid, starttime=102, exe_target=fake_pasta,
+                argv=[
+                    str(fake_pasta), "--config-net", "--quiet", "--host-lo-to-ns-lo", "--no-map-gw",
+                    "--netns", str(key),
+                    "-t", oc_net.pasta_spec("127.0.1.2", excl),
+                    "-T", "none", "-u", "none", "-U", "none",
+                ],
+            )
+            spec = oc_net.PastaCheckSpec(
+                sandbox_key=str(key),
+                addr="127.0.1.2",
+                excluded_ports=excl,
+                expected_ports=(),
+                sb_roots=(tmp / "sb",),
+                proc_root=proc,
+                run_user_root=run_user,
+                euid=uid,
+                trusted_exes=frozenset({str(fake_pasta)}),
+                exe_owner_uid=uid,
+            )
+            self.assertEqual(oc_net.verify_pasta_proc(spec), (302, 102))
+
+    def test_wrapped_oserror_in_netfilter_and_unshare_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            uid = os.geteuid()
+            run_user = tmp / "run_user"
+            rt_dir = run_user / str(uid)
+            key_path = rt_dir / "netns" / "netns-k"
+
+            # _open_unshare_netns_fd wraps OSError at each open step:
+            # 1) missing runtime_dir
+            with self.assertRaises(oc_net.NetVerifyError):
+                oc_net._open_unshare_netns_fd(
+                    uid, str(key_path), 1, 2, run_user_root=run_user, expected_inner_uid=uid
+                )
+            # 2) runtime_dir exists (0700), missing netns dir
+            rt_dir.mkdir(parents=True)
+            os.chmod(rt_dir, 0o700)
+            with self.assertRaises(oc_net.NetVerifyError):
+                oc_net._open_unshare_netns_fd(
+                    uid, str(key_path), 1, 2, run_user_root=run_user, expected_inner_uid=uid
+                )
+            # 3) netns dir exists (0755), missing key file
+            (rt_dir / "netns").mkdir()
+            os.chmod(rt_dir / "netns", 0o755)
+            with self.assertRaises(oc_net.NetVerifyError):
+                oc_net._open_unshare_netns_fd(
+                    uid, str(key_path), 1, 2, run_user_root=run_user, expected_inner_uid=uid
+                )
+
+            # _stat_netns_checked wraps OSError.
+            with self.assertRaises(oc_net.NetVerifyError):
+                oc_net._stat_netns_checked(tmp / "nonexistent")
+
+            # unshare_apply_and_verify wraps OSError from pidfd_opener.
+            proc = tmp / "proc"
+            (proc / "self").mkdir(parents=True)
+            (proc / "self" / "uid_map").write_text(f"0 {uid} 1\n", encoding="ascii")
+            spec = oc_net.UnshareApplySpec(
+                infra_pid=100,
+                expected_infra_starttime=55,
+                expected_host_uid=uid,
+                sandbox_key=str(key_path),
+                expected_netns_dev=1,
+                expected_netns_ino=2,
+                addr="127.0.1.2",
+                excluded_ports=oc_net.MANDATORY_EXCLUDED_PORTS,
+                proc_root=proc,
+                run_user_root=run_user,
+                inner_uid=0,
+            )
+            with self.assertRaises(oc_net.NetVerifyError):
+                oc_net.unshare_apply_and_verify(
+                    spec,
+                    pidfd_opener=mock.Mock(side_effect=OSError("esrch")),
+                    euid_getter=lambda: 0,
+                )
+
+            # ensure_netfilter wraps OSError from os.stat(key_path).
+            nf_spec = oc_net.NetfilterSpec(
+                infra_pid=500,
+                sandbox_key=str(key_path),
+                addr="127.0.1.2",
+                excluded_ports=oc_net.MANDATORY_EXCLUDED_PORTS,
+                expected_ports=(),
+                sb_roots=(tmp / "sb",),
+            )
+            with mock.patch("tools.oc_net.validate_host_netns_path", return_value=(key_path, "netns-k")):
+                with self.assertRaises(oc_net.NetVerifyError):
+                    oc_net.ensure_netfilter(nf_spec, {})
+
+            # ensure_netfilter wraps SubprocessError from unshare runner.
+            key_path.write_bytes(b"")
+            with mock.patch("tools.oc_net.validate_host_netns_path", return_value=(key_path, "netns-k")), \
+                 mock.patch("tools.oc_net._check_infra_netns", return_value=(77, 1, 2)), \
+                 mock.patch("tools.oc_net.verify_pasta_proc", return_value=(300, 100)):
+                with self.assertRaises(oc_net.NetVerifyError):
+                    oc_net.ensure_netfilter(
+                        nf_spec,
+                        {},
+                        runner=mock.Mock(side_effect=subprocess.TimeoutExpired("podman", 20)),
+                    )
+
+            # _candidate_references_netns matches target netns and ignores unrelated paths.
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "--netns=/a/netns-123"], "/a/netns-123"))
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--netns"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--", "/bin/sh"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--netns", "/a/other"], "/a/netns-123"))
 
 
 if __name__ == "__main__":

@@ -598,6 +598,60 @@ verify_pod_network() {  # pod_name addr excl_csv ports_csv
   fi
 }
 
+agent_pg_passfile() {
+  local state cfg mounted current
+  (( PG )) && return 0
+  state=$(cstate "$PGC")
+  [[ $state != none ]] || return 1
+  if [[ $state != running ]]; then
+    die "Postgres for '$ILABEL' is not running; rerun with -p to start it"
+  fi
+  cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
+    || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
+  [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
+  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
+  [[ $cfg == "v3:scram:"*":$HARDENING" ]] \
+    || die "Postgres for '$ILABEL' was started under another seccomp profile or core limit; rerun with -p to recreate it"
+  mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
+    || die "Postgres passfile is missing; rerun with -p"
+  current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
+    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
+    --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
+    --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
+    || die "Postgres passfile secret is missing; rerun with -p"
+  mounted=${mounted%% *}; current=${current%% *}
+  [[ $mounted =~ ^[0-9a-f]{64}$ && $current == "$mounted" ]] \
+    || die "Postgres passfile secret is stale; rerun with -p to refresh it"
+}
+
+validate_existing_ports() {
+  /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    bindings = json.loads(sys.argv[1]); label = sys.argv[2]; pg = sys.argv[3] == "1"
+    if bindings is None: bindings = {}
+    if not isinstance(bindings, dict): raise ValueError("invalid bindings")
+    actual = []
+    for key, values in bindings.items():
+        m = re.fullmatch(r"([0-9]+)/tcp", key)
+        if not m or not isinstance(values, list): raise ValueError("unsupported binding")
+        target = int(m.group(1))
+        if not 1 <= target <= 65535: raise ValueError("invalid pod port")
+        if target == 9222 or 8401 <= target <= 8416: raise ValueError("sensitive pod port is published")
+        if target == 5432 and not pg: raise ValueError("Postgres port requires -p")
+        for value in values:
+            if not isinstance(value, dict) or value.get("HostIp") != "127.0.0.1": raise ValueError("non-loopback binding")
+            hp = value.get("HostPort", "")
+            if not isinstance(hp, str) or not re.fullmatch(r"[1-9][0-9]*", hp, re.ASCII) or not 1 <= int(hp) <= 65535: raise ValueError("invalid host port")
+            actual.append(f"{int(hp)}:{target}")
+    expected = label.split(",") if label else []
+    if any(not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", p, re.ASCII) for p in expected): raise ValueError("malformed port label")
+    if sorted(actual) != sorted(expected): raise ValueError("actual bindings do not match port label")
+except (ValueError, TypeError, json.JSONDecodeError) as e:
+    print(f"unsafe existing pod ports: {e}", file=sys.stderr); sys.exit(1)
+' "$1" "$2" "$3"
+}
+
 # Sandbox containers run with the host's default seccomp profile minus the kernel keyring calls.
 # The profile is derived from the host's own default, kept content-addressed in host state and
 # checked before every container start, so it follows host updates instead of a shipped copy.
@@ -1156,6 +1210,10 @@ retire_managed_supervisor() {
   trap ':' INT TERM HUP PIPE
   trap - EXIT
   close_managed_pipes
+  if [[ -n ${ADDR_LOCK_FD:-} ]]; then
+    exec {ADDR_LOCK_FD}>&-
+    ADDR_LOCK_FD=""
+  fi
   if [[ -n ${MANAGED_PID:-} ]]; then wait_for_managed_exit || child_status=$?; fi
   if [[ -n ${MANAGED_PHASE_ERROR:-} ]]; then
     if (( MANAGED_QUIESCENT && child_status > 0 && child_status < 128 )); then
@@ -1413,13 +1471,21 @@ if (( EXEC )); then
   [[ $(cstate "$AGENT") == running ]] \
     || { echo "OpenCode is not running in instance '$ILABEL'. Start it first (${0##*/}${INST:+ -i $INST}) in another terminal." >&2; exit 1; }
   running_agent_current
-  have_addr=$(pm pod inspect "$POD" --format '{{index .Labels "oc.addr"}}' 2>/dev/null || true)
-  have_podcfg=$(pm pod inspect "$POD" --format '{{index .Labels "oc.podcfg"}}' 2>/dev/null || true)
-  have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}' 2>/dev/null || true)
-  if [[ ! $have_addr =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]] ||
-     ! have_excl=$(podcfg_excl_csv "$have_podcfg"); then
+  if ! have_addr=$(pm pod inspect "$POD" --format '{{index .Labels "oc.addr"}}' 2>/dev/null) ||
+     ! have_podcfg=$(pm pod inspect "$POD" --format '{{index .Labels "oc.podcfg"}}' 2>/dev/null) ||
+     ! have_ports=$(pm pod inspect "$POD" --format '{{index .Labels "oc.ports"}}' 2>/dev/null) ||
+     ! have_bindings=$(pm pod inspect "$POD" --format '{{json .InfraConfig.PortBindings}}' 2>/dev/null) ||
+     [[ ! $have_addr =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]] ||
+     ! have_excl=$(podcfg_excl_csv "$have_podcfg") ||
+     [[ $have_podcfg != "v2|addr=$have_addr|excl=$have_excl|$have_ports" ]]; then
     pm pod stop -t 5 "$POD" >/dev/null 2>&1 || true
     die "refusing to attach to pod '$POD': missing or invalid v2 loopback configuration; pod stopped"
+  fi
+  if ! validate_existing_ports "$have_bindings" "$have_ports" 0 2>/dev/null; then
+    if ! ( agent_pg_passfile ) 2>/dev/null || ! validate_existing_ports "$have_bindings" "$have_ports" 1; then
+      pm pod stop -t 5 "$POD" >/dev/null 2>&1 || true
+      die "refusing to attach to pod '$POD': unsafe published port bindings; pod stopped"
+    fi
   fi
   verify_pod_network "$POD" "$have_addr" "$have_excl" "$have_ports" \
     || die "refusing to attach to pod '$POD': network forwarding verification failed; pod stopped"
@@ -2953,34 +3019,7 @@ urlenc() {  # percent-encode for a URL component (byte-wise, so UTF-8 comes out 
 # small per-instance volume. It needs what nested rootless containers need (default capabilities,
 # setuid newuidmap, /dev/fuse, /dev/net/tun) and runs SELinux-unconfined (label=disable): weaker than
 # the agent, hence opt-in. Nested containers share the pod's network with --network host.
-# Reuse a running managed server on a plain relaunch without loading PG config or
-# changing the server. Compare the mounted bytes to the current named secret:
-# --replace can legitimately give identical secrets different Podman IDs.
-agent_pg_passfile() {
-  local state cfg mounted current
-  (( PG )) && return 0
-  state=$(cstate "$PGC")
-  [[ $state != none ]] || return 1
-  if [[ $state != running ]]; then
-    die "Postgres for '$ILABEL' is not running; rerun with -p to start it"
-  fi
-  cfg=$(pm container inspect --format '{{index .Config.Labels "oc.pg"}}' "$PGC" 2>/dev/null) \
-    || die "could not inspect Postgres for '$ILABEL'; rerun with -p"
-  [[ $cfg == v3:scram:* ]] || die "Postgres for '$ILABEL' is not a managed SCRAM server; rerun with -p to upgrade it"
-  ensure_seccomp || die "refusing to check the Postgres passfile without the sandbox seccomp profile"
-  [[ $cfg == "v3:scram:"*":$HARDENING" ]] \
-    || die "Postgres for '$ILABEL' was started under another seccomp profile or core limit; rerun with -p to recreate it"
-  mounted=$(pm exec "$PGC" sha256sum /run/secrets/oc-pgpass 2>/dev/null) \
-    || die "Postgres passfile is missing; rerun with -p"
-  current=$(pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt=label=disable --security-opt "seccomp=$SECCOMP" --ulimit core=0 --user 0 \
-    --secret "$PGPASSSECRET",type=mount,target=/run/secrets/oc-pgpass,mode=0600 \
-    --entrypoint sha256sum "$AGENT_IMG" /run/secrets/oc-pgpass 2>/dev/null) \
-    || die "Postgres passfile secret is missing; rerun with -p"
-  mounted=${mounted%% *}; current=${current%% *}
-  [[ $mounted =~ ^[0-9a-f]{64}$ && $current == "$mounted" ]] \
-    || die "Postgres passfile secret is stale; rerun with -p to refresh it"
-}
+# agent_pg_passfile and validate_existing_ports are defined above (shared with -x attach).
 
 ensure_dind() {
   local want have state ok=0 pull=() create_labels=()
@@ -3056,33 +3095,6 @@ pod_exists() {
 # The caller's directory can be inside the sandbox, so run isolated: without -I, Python
 # would import json and re from that directory before the standard library. PATH is the
 # caller's too, so name the system interpreter by absolute path.
-validate_existing_ports() {
-  /usr/bin/python3 -I -c '
-import json, re, sys
-try:
-    bindings = json.loads(sys.argv[1]); label = sys.argv[2]; pg = sys.argv[3] == "1"
-    if bindings is None: bindings = {}
-    if not isinstance(bindings, dict): raise ValueError("invalid bindings")
-    actual = []
-    for key, values in bindings.items():
-        m = re.fullmatch(r"([0-9]+)/tcp", key)
-        if not m or not isinstance(values, list): raise ValueError("unsupported binding")
-        target = int(m.group(1))
-        if not 1 <= target <= 65535: raise ValueError("invalid pod port")
-        if target == 9222 or 8401 <= target <= 8416: raise ValueError("sensitive pod port is published")
-        if target == 5432 and not pg: raise ValueError("Postgres port requires -p")
-        for value in values:
-            if not isinstance(value, dict) or value.get("HostIp") != "127.0.0.1": raise ValueError("non-loopback binding")
-            hp = value.get("HostPort", "")
-            if not isinstance(hp, str) or not hp.isdecimal() or not 1 <= int(hp) <= 65535: raise ValueError("invalid host port")
-            actual.append(f"{int(hp)}:{target}")
-    expected = label.split(",") if label else []
-    if any(not re.fullmatch(r"[0-9]+:[0-9]+", p) for p in expected): raise ValueError("malformed port label")
-    if sorted(actual) != sorted(expected): raise ValueError("actual bindings do not match port label")
-except (ValueError, TypeError, json.JSONDecodeError) as e:
-    print(f"unsafe existing pod ports: {e}", file=sys.stderr); sys.exit(1)
-' "$1" "$2" "$3"
-}
 # A running agent is reused below only if it was started under the current profile and core limit.
 # Check it before any pod or sidecar is recreated or started, so a refusal changes nothing.
 if (( !NOLAUNCH && !MANAGED_MODE )) && [[ $(cstate "$AGENT") == running ]]; then running_agent_current; fi
@@ -3148,11 +3160,17 @@ if [[ -n $recreate ]]; then
     case $pg_exists_rc in
       0) PG=1; load_pg_config ;;
       1) ;;
-      *) release_addr_lock; die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
+      *)
+        oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+          "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
+        release_addr_lock
+        die "could not determine whether Postgres container '$PGC' exists; pod retained" ;;
     esac
   fi
   if (( PG )); then
     preflight_pg_secrets "$PGHBASECRET" "$PGPASSSECRET" "$PGSECRET" || {
+      oc_net_run abort-addr "$NET_STATE" "$POD" "$ILABEL" "$SB" \
+        "$ADDR_LOCK_OWNER_PID" "$ADDR_LOCK_OWNER_START" "$ADDR_LOCK_OWNER_PID" >/dev/null 2>&1 || true
       release_addr_lock
       die "refusing to recreate pod '$POD' without verified Postgres secrets"
     }

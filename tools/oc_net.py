@@ -27,6 +27,7 @@ ADDR_PREFIX = "127.0.1."
 ADDR_MIN_HOST = 2
 ADDR_MAX_HOST = 254
 MANDATORY_EXCLUDED_PORTS = frozenset({5432, 9222, *range(8401, 8417)})
+FORBIDDEN_PUBLISHED_POD_PORTS = frozenset({9222, *range(8401, 8417)})
 DEFAULT_HOST_SERVICE_EXCLUDED_PORTS = frozenset({1716, 3389, 5355})
 RESERVED_NAMES = frozenset({
     "agent",
@@ -81,13 +82,71 @@ FLAG_HOST_LO = "--host-lo-to-ns-lo"
 FLAG_NO_MAP_GW = "--no-map-gw"
 FLAG_NETNS = "--netns"
 FLAG_NONE = "none"
+SHORT_BOOL_FLAGS = frozenset({"d", "q", "f", "4", "6"})
+SHORT_VALUE_FLAGS = frozenset({
+    "l", "c", "I", "F", "p", "P", "m", "a", "n", "M", "g", "i", "o", "D", "S", "H",
+})
 SHORT_FWD_FLAGS = frozenset({"t", "T", "u", "U"})
+LONG_BOOL_FLAGS = frozenset({
+    "--debug",
+    "--trace",
+    "--quiet",
+    "--foreground",
+    "--dhcp-dns",
+    "--dhcp-search",
+    "--no-udp",
+    "--no-icmp",
+    "--no-dhcp",
+    "--no-ndp",
+    "--no-dhcpv6",
+    "--no-ra",
+    "--freebind",
+    FLAG_NO_MAP_GW,
+    "--chroot-fallback",
+    "--ipv4-only",
+    "--ipv6-only",
+    FLAG_HOST_LO,
+    "--no-netns-quit",
+    "--no-pidns",
+    "--config-net",
+    "--no-copy-routes",
+    "--no-copy-addrs",
+})
+LONG_VALUE_FLAGS = frozenset({
+    "--stats",
+    "--log-file",
+    "--log-size",
+    "--runas",
+    "--conf-path",
+    "--ns-ifname",
+    "--fd",
+    "--pcap",
+    "--pid",
+    "--mtu",
+    "--address",
+    "--netmask",
+    "--mac-addr",
+    "--gateway",
+    "--interface",
+    "--outbound",
+    "--outbound-if4",
+    "--outbound-if6",
+    "--dns",
+    "--search",
+    "--hostname",
+    "--fqdn",
+    "--dns-forward",
+    "--dns-host",
+    "--map-guest-addr",
+    "--userns",
+    "--ns-mac-addr",
+})
 LONG_FWD_FLAGS = {
     "--tcp-ports": "t",
     "--tcp-ns": "T",
     "--udp-ports": "u",
     "--udp-ns": "U",
-    FLAG_NETNS: "netns",
+    FLAG_NETNS: NETNS_DIR_NAME,
 }
 CLEAN_ENV_KEYS = ("HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
 _MSG_EXCL_LABEL = "excluded port"
@@ -248,6 +307,14 @@ def parse_loopback_addr(addr: Any) -> int:
     return int(match.group(1))
 
 
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _is_canonical_port_token(value: str) -> bool:
+    return _is_ascii_digits(value) and not value.startswith("0")
+
+
 def parse_port_int(value: Any, label: str = "port") -> int:
     if type(value) is not int or not (1 <= value <= 65535):
         raise NetValidationError(f"invalid {label}: {value!r}")
@@ -263,10 +330,24 @@ def parse_host_excluded_ports(raw: str | None) -> tuple[int, ...]:
     parsed: set[int] = set()
     for token in stripped.split(","):
         item = token.strip()
-        if not item or not item.isdigit() or (len(item) > 1 and item.startswith("0")):
+        if not _is_canonical_port_token(item):
             raise NetValidationError(f"invalid host excluded port token: {item!r}")
         parsed.add(parse_port_int(int(item), _MSG_EXCL_LABEL))
     return tuple(sorted(parsed))
+
+
+def parse_resolved_excluded_ports(raw: str) -> tuple[int, ...]:
+    if not isinstance(raw, str) or not raw:
+        raise NetValidationError("resolved excluded port list must be non-empty")
+    parsed: set[int] = set()
+    for token in raw.split(","):
+        if not _is_canonical_port_token(token):
+            raise NetValidationError(f"invalid resolved excluded port token: {token!r}")
+        port = parse_port_int(int(token), _MSG_EXCL_LABEL)
+        if port in parsed:
+            raise NetValidationError(f"duplicate resolved excluded port: {port}")
+        parsed.add(port)
+    return tuple(_require_mandatory_excluded(sorted(parsed)))
 
 
 def build_excluded_ports(
@@ -333,15 +414,25 @@ def parse_expected_ports(specs: Sequence[str]) -> tuple[tuple[int, int], ...]:
     pairs: list[tuple[int, int]] = []
     for raw in specs:
         item = raw.strip()
-        if not item:
-            continue
         parts = item.split(":")
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        if (
+            len(parts) != 2
+            or not _is_canonical_port_token(parts[0])
+            or not _is_canonical_port_token(parts[1])
+        ):
             raise NetValidationError(f"invalid expected port mapping: {raw!r}")
         hp = parse_port_int(int(parts[0]), "host port")
         cp = parse_port_int(int(parts[1]), "container port")
+        if cp in FORBIDDEN_PUBLISHED_POD_PORTS:
+            raise NetValidationError(f"refusing forbidden published pod port: {cp}")
         pairs.append((hp, cp))
     return tuple(pairs)
+
+
+def parse_ports_csv(raw: str) -> tuple[tuple[int, int], ...]:
+    if raw == "":
+        return ()
+    return parse_expected_ports(raw.split(","))
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -477,7 +568,7 @@ def read_proc_euid(status_path: Path) -> int:
     for line in text.splitlines():
         if line.startswith("Uid:"):
             fields = line.split()
-            if len(fields) >= 3 and fields[2].isdigit():
+            if len(fields) >= 3 and _is_ascii_digits(fields[2]):
                 return int(fields[2])
             break
     raise NetVerifyError(f"missing Uid line in {status_path}")
@@ -487,12 +578,12 @@ def read_proc_starttime(stat_path: Path) -> int:
     try:
         text = stat_path.read_text(encoding=_ENC_ASCII)
     except (OSError, UnicodeDecodeError) as exc:
-        raise NetVerifyError(f"cannot read {stat_path}: {exc}") from exc
+        raise NetVerifyError(f"failed to read {stat_path}: {exc}") from exc
     _, sep, after = text.rpartition(") ")
     if not sep:
         raise NetVerifyError(f"malformed proc stat: {stat_path}")
     fields = after.split()
-    if len(fields) < 20 or not fields[19].isdigit():
+    if len(fields) < 20 or not _is_ascii_digits(fields[19]):
         raise NetVerifyError(f"missing starttime in {stat_path}")
     return int(fields[19])
 
@@ -532,7 +623,7 @@ def _has_flock_lock(info_text: str, inode: int, pid: int) -> bool:
 
 
 def _fd_matches_lock(proc_dir: Path, entry: os.DirEntry[str], lock_stat: os.stat_result, holder_pid: int) -> bool:
-    if not entry.name.isdigit():
+    if not _is_ascii_digits(entry.name):
         return False
     try:
         fd_stat = os.stat(entry.path)
@@ -544,16 +635,7 @@ def _fd_matches_lock(proc_dir: Path, entry: os.DirEntry[str], lock_stat: os.stat
         return False
 
 
-def verify_lock_holder(
-    lock_path: Path,
-    holder_pid: int,
-    *,
-    proc_root: Path = PROC_ROOT,
-    euid: int | None = None,
-) -> None:
-    uid = os.geteuid() if euid is None else euid
-    if holder_pid <= 1:
-        raise NetConflictError("invalid addr.lock holder pid")
+def _check_lock_file_stat(lock_path: Path, uid: int) -> os.stat_result:
     try:
         lock_stat = os.lstat(lock_path)
     except OSError as exc:
@@ -562,9 +644,26 @@ def verify_lock_holder(
         raise NetConflictError("addr.lock has unsafe type or ownership")
     if stat.S_IMODE(lock_stat.st_mode) != 0o600 or lock_stat.st_nlink != 1:
         raise NetConflictError("addr.lock has unsafe mode or link count")
+    return lock_stat
+
+
+def verify_lock_holder(
+    lock_path: Path,
+    holder_pid: int,
+    *,
+    expected_starttime: int | None = None,
+    proc_root: Path = PROC_ROOT,
+    euid: int | None = None,
+) -> None:
+    uid = os.geteuid() if euid is None else euid
+    if holder_pid <= 1:
+        raise NetConflictError("invalid addr.lock holder pid")
+    lock_stat = _check_lock_file_stat(lock_path, uid)
     proc_dir = proc_root / str(holder_pid)
     if read_proc_euid(proc_dir / _PROC_STATUS) != uid:
         raise NetConflictError("addr.lock holder has foreign euid")
+    if expected_starttime is not None and read_proc_starttime(proc_dir / "stat") != expected_starttime:
+        raise NetConflictError("addr.lock holder starttime mismatch")
     try:
         with os.scandir(proc_dir / "fd") as entries:
             for entry in entries:
@@ -730,7 +829,12 @@ def allocate_addr(
     net_dir = host_tools.validate_private_dir(ctx.net_state_dir, sb_roots, create=True)
     lock_path = net_dir / ADDR_LOCK_FILE
     if ctx.lock_holder_pid is not None:
-        verify_lock_holder(lock_path, ctx.lock_holder_pid, proc_root=ctx.proc_root)
+        verify_lock_holder(
+            lock_path,
+            ctx.lock_holder_pid,
+            expected_starttime=ctx.owner_starttime,
+            proc_root=ctx.proc_root,
+        )
         return _allocate_addr_unlocked(ctx, net_dir, pod_query=pod_query)
     with host_tools.persistent_flock(lock_path):
         return _allocate_addr_unlocked(ctx, net_dir, pod_query=pod_query)
@@ -762,7 +866,12 @@ def commit_addr_bound(ctx: AllocContext, addr: str) -> None:
     net_dir = host_tools.validate_private_dir(ctx.net_state_dir, sb_roots, create=False)
     lock_path = net_dir / ADDR_LOCK_FILE
     if ctx.lock_holder_pid is not None:
-        verify_lock_holder(lock_path, ctx.lock_holder_pid, proc_root=ctx.proc_root)
+        verify_lock_holder(
+            lock_path,
+            ctx.lock_holder_pid,
+            expected_starttime=ctx.owner_starttime,
+            proc_root=ctx.proc_root,
+        )
         _commit_addr_unlocked(net_dir, ctx.pod_name, addr, ctx.owner_pid, ctx.owner_starttime)
         return
     with host_tools.persistent_flock(lock_path):
@@ -800,7 +909,12 @@ def abort_addr_reservation(
     net_dir = host_tools.validate_private_dir(ctx.net_state_dir, sb_roots, create=False)
     lock_path = net_dir / ADDR_LOCK_FILE
     if ctx.lock_holder_pid is not None:
-        verify_lock_holder(lock_path, ctx.lock_holder_pid, proc_root=ctx.proc_root)
+        verify_lock_holder(
+            lock_path,
+            ctx.lock_holder_pid,
+            expected_starttime=ctx.owner_starttime,
+            proc_root=ctx.proc_root,
+        )
         _abort_addr_unlocked(ctx, net_dir, pod_query=pod_query)
         return
     with host_tools.persistent_flock(lock_path):
@@ -865,9 +979,13 @@ def write_pasta_override(
     return conf_path
 
 
-def _store_flag_value(buckets: dict[str, list[str]], key: str, value: str) -> None:
+def _require_nonempty_flag_value(key: str, value: str) -> None:
     if not value:
         raise NetVerifyError(f"empty value for pasta flag {key!r}")
+
+
+def _store_flag_value(buckets: dict[str, list[str]], key: str, value: str) -> None:
+    _require_nonempty_flag_value(key, value)
     buckets[key].append(value)
 
 
@@ -880,20 +998,46 @@ def _consume_long_flag(
     token = argv[index]
     if token == "--":
         raise NetVerifyError("unexpected '--' option terminator in pasta argv")
-    if token in (FLAG_HOST_LO, FLAG_NO_MAP_GW):
-        booleans.add(token)
-        return index + 1
     if "=" in token:
         flag, val = token.split("=", 1)
         if flag in LONG_FWD_FLAGS:
             _store_flag_value(buckets, LONG_FWD_FLAGS[flag], val)
+            return index + 1
+        if flag in LONG_VALUE_FLAGS:
+            _require_nonempty_flag_value(flag, val)
+            return index + 1
+        raise NetVerifyError(f"disallowed or unrecognized pasta flag: {flag!r}")
+    if token in LONG_BOOL_FLAGS:
+        booleans.add(token)
         return index + 1
     if token in LONG_FWD_FLAGS:
         if index + 1 >= len(argv):
             raise NetVerifyError(f"missing value for pasta flag {token}")
         _store_flag_value(buckets, LONG_FWD_FLAGS[token], argv[index + 1])
         return index + 2
-    return index + 1
+    if token in LONG_VALUE_FLAGS:
+        if index + 1 >= len(argv):
+            raise NetVerifyError(f"missing value for pasta flag {token}")
+        return index + 2
+    raise NetVerifyError(f"disallowed or unrecognized pasta flag: {token!r}")
+
+
+def _consume_short_value(
+    argv: Sequence[str],
+    index: int,
+    ch: str,
+    rest: str,
+    buckets: dict[str, list[str]] | None,
+) -> int:
+    if rest:
+        if buckets is not None:
+            _store_flag_value(buckets, ch, rest)
+        return index + 1
+    if index + 1 >= len(argv):
+        raise NetVerifyError(f"missing value for pasta flag -{ch}")
+    if buckets is not None:
+        _store_flag_value(buckets, ch, argv[index + 1])
+    return index + 2
 
 
 def _consume_short_flag(
@@ -902,17 +1046,16 @@ def _consume_short_flag(
     buckets: dict[str, list[str]],
 ) -> int:
     token = argv[index]
-    first = token[1]
-    if first in SHORT_FWD_FLAGS:
-        if len(token) > 2:
-            _store_flag_value(buckets, first, token[2:])
-            return index + 1
-        if index + 1 >= len(argv):
-            raise NetVerifyError(f"missing value for pasta flag -{first}")
-        _store_flag_value(buckets, first, argv[index + 1])
-        return index + 2
-    if any(ch in SHORT_FWD_FLAGS for ch in token[2:]):
-        raise NetVerifyError(f"unexpected clustered short pasta flag: {token!r}")
+    for pos in range(1, len(token)):
+        ch = token[pos]
+        if ch in SHORT_BOOL_FLAGS:
+            continue
+        rest = token[pos + 1 :]
+        if ch in SHORT_FWD_FLAGS:
+            return _consume_short_value(argv, index, ch, rest, buckets)
+        if ch in SHORT_VALUE_FLAGS:
+            return _consume_short_value(argv, index, ch, rest, None)
+        raise NetVerifyError(f"disallowed or unrecognized short pasta flag: -{ch}")
     return index + 1
 
 
@@ -927,7 +1070,7 @@ def parse_pasta_forwarding_flags(argv: Sequence[str]) -> PastaFlags:
         elif token.startswith("-") and len(token) >= 2:
             index = _consume_short_flag(argv, index, buckets)
         else:
-            index += 1
+            raise NetVerifyError(f"unexpected positional argument in pasta argv: {token!r}")
     if len(buckets[NETNS_DIR_NAME]) > 1:
         raise NetVerifyError("duplicate --netns flag in pasta argv")
     return PastaFlags(
@@ -995,7 +1138,7 @@ def verify_trusted_pasta_exe(
     try:
         target = Path(os.readlink(exe_link))
     except OSError as exc:
-        raise NetVerifyError(f"cannot read {exe_link}: {exc}") from exc
+        raise NetVerifyError(f"failed to readlink {exe_link}: {exc}") from exc
     if str(target) not in trusted_exes:
         raise NetVerifyError(f"untrusted pasta executable: {target}")
     try:
@@ -1026,6 +1169,11 @@ def _read_proc_cmdline(cmdline_path: Path) -> list[str]:
     return [p.decode(_ENC_UTF8, "surrogateescape") for p in parts]
 
 
+def _candidate_references_netns(argv: Sequence[str], sandbox_key: str) -> bool:
+    key_name = Path(sandbox_key).name
+    return any(tok == sandbox_key or key_name in tok for tok in argv[1:])
+
+
 def _match_pasta_candidate(
     proc_dir: Path,
     spec: PastaCheckSpec,
@@ -1038,6 +1186,8 @@ def _match_pasta_candidate(
         return None
     argv = _read_proc_cmdline(proc_dir / "cmdline")
     if not argv or Path(argv[0]).name not in TRUSTED_PASTA_NAMES:
+        return None
+    if not _candidate_references_netns(argv, spec.sandbox_key):
         return None
     flags = parse_pasta_forwarding_flags(argv)
     if flags.netns != (spec.sandbox_key,):
@@ -1065,7 +1215,7 @@ def verify_pasta_proc(spec: PastaCheckSpec) -> tuple[int, int]:
     matches: list[tuple[int, int, PastaFlags]] = []
     with os.scandir(spec.proc_root) as entries:
         for entry in entries:
-            if not entry.name.isdigit():
+            if not _is_ascii_digits(entry.name):
                 continue
             found = _match_pasta_candidate(spec.proc_root / entry.name, spec, uid)
             if found is not None:
@@ -1098,7 +1248,7 @@ def parse_uid_map_host_uid(uid_map_path: Path) -> int:
     if not lines:
         raise NetVerifyError("empty uid_map")
     fields = lines[0].split()
-    if len(fields) != 3 or fields[0] != "0" or fields[2] != "1" or not fields[1].isdigit():
+    if len(fields) != 3 or fields[0] != "0" or fields[2] != "1" or not _is_ascii_digits(fields[1]):
         raise NetVerifyError(f"unexpected uid_map mapping: {lines[0]!r}")
     return int(fields[1])
 
@@ -1122,25 +1272,34 @@ def _open_unshare_netns_fd(
         or key_path.parent != expected_dir
     ):
         raise NetVerifyError(f"sandbox_key outside {expected_dir}: {sandbox_key!r}")
-    rt_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        rt_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise NetVerifyError(f"cannot open runtime dir {runtime_dir}: {exc}") from exc
     try:
         rt_st = os.fstat(rt_fd)
         if rt_st.st_uid != expected_inner_uid or stat.S_IMODE(rt_st.st_mode) != 0o700:
             raise NetVerifyError("unsafe inner-userns runtime dir ownership/mode")
-        netns_dir_fd = os.open(
-            NETNS_DIR_NAME,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=rt_fd,
-        )
+        try:
+            netns_dir_fd = os.open(
+                NETNS_DIR_NAME,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=rt_fd,
+            )
+        except OSError as exc:
+            raise NetVerifyError(f"cannot open netns dir under {runtime_dir}: {exc}") from exc
         try:
             nd_st = os.fstat(netns_dir_fd)
             if nd_st.st_uid != expected_inner_uid or (nd_st.st_mode & 0o022) != 0:
                 raise NetVerifyError("unsafe inner-userns netns dir ownership/mode")
-            netns_fd = os.open(
-                key_path.name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=netns_dir_fd,
-            )
+            try:
+                netns_fd = os.open(
+                    key_path.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=netns_dir_fd,
+                )
+            except OSError as exc:
+                raise NetVerifyError(f"cannot open pinned netns {sandbox_key}: {exc}") from exc
         finally:
             os.close(netns_dir_fd)
     finally:
@@ -1177,13 +1336,21 @@ def _run_checked_cmd(
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise NetVerifyError(f"command {argv[0]} failed: {exc}") from exc
+        raise NetVerifyError(f"failed to run {argv[0]}: {exc}") from exc
     if res.returncode != 0:
         err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
-        raise NetVerifyError(f"command {argv[0]} exited {res.returncode}: {err}")
+        raise NetVerifyError(f"{argv[0]} exited {res.returncode}: {err}")
     if require_stdout and not res.stdout.strip():
-        raise NetVerifyError(f"command {argv[0]} produced empty stdout")
+        raise NetVerifyError(f"{argv[0]} produced empty stdout")
     return res.stdout
+
+
+def _stat_netns_checked(ns_path: Path) -> tuple[int, int]:
+    try:
+        st = os.stat(ns_path)
+    except OSError as exc:
+        raise NetVerifyError(f"cannot stat {ns_path}: {exc}") from exc
+    return (st.st_dev, st.st_ino)
 
 
 def unshare_apply_and_verify(
@@ -1202,7 +1369,10 @@ def unshare_apply_and_verify(
         )
     rules = render_nft_rules(spec.addr, spec.excluded_ports)
     infra_proc = spec.proc_root / str(spec.infra_pid)
-    pidfd = pidfd_opener(spec.infra_pid, 0)
+    try:
+        pidfd = pidfd_opener(spec.infra_pid, 0)
+    except OSError as exc:
+        raise NetVerifyError(f"cannot pin infra pid {spec.infra_pid}: {exc}") from exc
     netns_fd = -1
     try:
         if read_proc_euid(infra_proc / _PROC_STATUS) != spec.inner_uid:
@@ -1217,8 +1387,10 @@ def unshare_apply_and_verify(
             run_user_root=spec.run_user_root,
             expected_inner_uid=spec.inner_uid,
         )
-        infra_ns = os.stat(infra_proc / "ns" / _MSG_NS_NET)
-        if (infra_ns.st_dev, infra_ns.st_ino) != (spec.expected_netns_dev, spec.expected_netns_ino):
+        if _stat_netns_checked(infra_proc / "ns" / _MSG_NS_NET) != (
+            spec.expected_netns_dev,
+            spec.expected_netns_ino,
+        ):
             raise NetVerifyError("infra process netns does not match pinned netns_fd")
         net_arg = f"--net=/proc/self/fd/{netns_fd}"
         _run_checked_cmd(
@@ -1250,8 +1422,10 @@ def unshare_apply_and_verify(
         if got != want:
             raise NetVerifyError("pod netfilter ruleset readback mismatch")
         _require_pidfd_alive(pidfd)
-        after_ns = os.stat(infra_proc / "ns" / _MSG_NS_NET)
-        if (after_ns.st_dev, after_ns.st_ino) != (spec.expected_netns_dev, spec.expected_netns_ino):
+        if _stat_netns_checked(infra_proc / "ns" / _MSG_NS_NET) != (
+            spec.expected_netns_dev,
+            spec.expected_netns_ino,
+        ):
             raise NetVerifyError("infra process netns drifted during netfilter verification")
     finally:
         if netns_fd >= 0:
@@ -1268,8 +1442,8 @@ def _check_infra_netns(
     if read_proc_euid(infra_proc / _PROC_STATUS) != host_euid:
         raise NetVerifyError(f"infra pid {infra_pid} is not owned by uid {host_euid}")
     starttime = read_proc_starttime(infra_proc / "stat")
-    ns_st = os.stat(infra_proc / "ns" / _MSG_NS_NET)
-    return (starttime, ns_st.st_dev, ns_st.st_ino)
+    ns_dev, ns_ino = _stat_netns_checked(infra_proc / "ns" / _MSG_NS_NET)
+    return (starttime, ns_dev, ns_ino)
 
 
 def ensure_netfilter(
@@ -1315,14 +1489,17 @@ def ensure_netfilter(
         spec.addr,
         excl_csv,
     ]
-    res = runner(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=NFT_TIMEOUT + 5.0,
-        env=_clean_host_env(base_env),
-        check=False,
-    )
+    try:
+        res = runner(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=NFT_TIMEOUT + 5.0,
+            env=_clean_host_env(base_env),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NetVerifyError(f"podman unshare invocation failed: {exc}") from exc
     if res.returncode != 0:
         err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
         raise NetVerifyError(f"podman unshare netfilter apply/verify failed: {err}")
@@ -1459,7 +1636,7 @@ def _cmd_write_pasta(args: Sequence[str], env: Mapping[str, str]) -> int:
         raise NetValidationError(
             "write-pasta requires <net_dir> <pod> <addr> <excl_csv> <sb_home>"
         )
-    excl = build_excluded_ports(parse_host_excluded_ports(args[3]))
+    excl = parse_resolved_excluded_ports(args[3])
     path = write_pasta_override(Path(args[0]), args[1], args[2], excl, Path(args[4]), env)
     print(str(path))
     return 0
@@ -1470,8 +1647,8 @@ def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:
         raise NetValidationError(
             "ensure-netfilter requires <infra_pid> <sandbox_key> <addr> <excl_csv> <ports_csv> <sb_home>"
         )
-    excl = build_excluded_ports(parse_host_excluded_ports(args[3]))
-    expected_ports = parse_expected_ports(args[4].split(",") if args[4] else ())
+    excl = parse_resolved_excluded_ports(args[3])
+    expected_ports = parse_ports_csv(args[4])
     sb_roots = host_tools.sandbox_roots(Path(args[5]), env)
     spec = NetfilterSpec(
         infra_pid=int(args[0]),
@@ -1488,7 +1665,7 @@ def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:
 def _cmd_unshare_apply(args: Sequence[str]) -> int:
     if len(args) != 8:
         raise NetValidationError("unshare-apply requires 8 arguments")
-    excl = build_excluded_ports(parse_host_excluded_ports(args[7]))
+    excl = parse_resolved_excluded_ports(args[7])
     spec = UnshareApplySpec(
         infra_pid=int(args[0]),
         expected_infra_starttime=int(args[1]),

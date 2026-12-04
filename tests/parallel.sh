@@ -208,6 +208,8 @@ check "-l lists both with loopback address and hostname" \
   sh -c "grep -q '^ptest1 .*$addr1 .*ptest1\.oc-sandbox\.internal' '$T/ptest.list' && grep -q '^ptest2 .*$addr2 .*ptest2\.oc-sandbox\.internal' '$T/ptest.list'"
 "$OCS" -n -K -i ptest1 -P 18183:3000 > $T/ptest.refuse 2>&1; rc=$?
 check "port change refused while agent runs" sh -c "[ $rc -ne 0 ] && grep -q 'OpenCode is running' $T/ptest.refuse"
+OC_HOST_EXCLUDED_PORTS=1716,3389,5355,4444 "$OCS" -n -K -i ptest1 > $T/ptest.excl-refuse 2>&1; rc=$?
+check "excluded-port list change refused while agent runs" sh -c "[ $rc -ne 0 ] && grep -q 'OpenCode is running' $T/ptest.excl-refuse"
 chrome_before=$(host_podman container inspect --format '{{.Id}}' oc-ptest2-chromium)
 "$OCS" -n -K -i ptest2 > $T/ptest.rerun 2>&1; rc=$?
 check "rerun without -P keeps the mapping" sh -c "[ $rc -eq 0 ] && ${H[*]} curl -s -m 3 127.0.0.1:18182 | grep -q ptest2"
