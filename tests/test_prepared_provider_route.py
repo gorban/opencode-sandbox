@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 from oc_claude.text_protocol import _WIRE_BYTES
 from oc_google.text_protocol import MAX_HTTP_BODY
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
+from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
@@ -1454,6 +1455,231 @@ class OrdinaryEntryTransportTests(unittest.TestCase):
                     self.check_closed(receiver, self.receive)
         self.assertFalse(transport._layout_matches(transport._Iovec, 15, (0, 8)))
         self.assertFalse(transport._layout_matches(transport._Iovec, 16, (8, 0)))
+
+
+class OrdinaryEntryClientTests(unittest.TestCase):
+    attempt_id = "approved-attempt"
+    deadline = 200
+
+    def pair(self):
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for endpoint in (left, right):
+            endpoint.setblocking(False)
+            self.addCleanup(endpoint.close)
+        return left, right
+
+    def claim(self, connection, intent=None):
+        if intent is None:
+            intent = parse_ordinary_launch_args(())
+        return entry_client.ClaimedEntryAttempt(connection, intent, self.attempt_id, self.deadline)
+
+    @staticmethod
+    def owner(claim):
+        return SimpleNamespace(claim_entry_attempt=Mock(return_value=claim))
+
+    def transfer(self, owner, argv=(), *, expected=None):
+        return entry_client.transfer_ordinary_client_request(
+            argv, owner=owner, expected_attempt_id=self.attempt_id if expected is None else expected,
+        )
+
+    def assert_refused(self, error, owner, argv=(), *, expected=None):
+        with self.assertRaises(error) as result:
+            self.transfer(owner, argv, expected=expected)
+        self.assertIs(type(result.exception), error)
+        return result.exception
+
+    def test_real_owner_claim_sends_one_canonical_record_and_returns_same_socket(self):
+        forms = ((), ("--no-mini",), ("--mini",), ("--provider=claude/work",))
+        for argv in forms:
+            with self.subTest(argv=argv):
+                sender, peer = self.pair()
+                approved = parse_ordinary_launch_args(argv)
+                claim = self.claim(sender, approved)
+                owner = self.owner(claim)
+                with patch.object(transport.time, "clock_gettime_ns", return_value=100):
+                    result = self.transfer(owner, argv)
+                owner.claim_entry_attempt.assert_called_once_with(approved)
+                self.assertIs(result.connection, sender)
+                self.assertEqual(result.attempt_id, self.attempt_id)
+                self.assertEqual(repr(claim), "ClaimedEntryAttempt(<redacted>)")
+                self.assertEqual(repr(result), "TransferredOrdinaryClientRequest(<redacted>)")
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(approved))
+                with self.assertRaises(BlockingIOError):
+                    peer.recv(128)
+
+    def test_invalid_argv_and_id_never_claim_or_send(self):
+        owner = self.owner(None)
+        with patch.object(entry_client, "send_ordinary_request") as send:
+            self.assert_refused(entry_client.OrdinaryEntryClientRefused, owner, ("--unsupported",))
+            self.assert_refused(entry_client.OrdinaryEntryClientRefused, owner, expected="bad id")
+        owner.claim_entry_attempt.assert_not_called()
+        send.assert_not_called()
+
+    def test_owner_refusal_and_interrupt_keep_socket_with_owner(self):
+        sender, _ = self.pair()
+        owner = self.owner(None)
+        owner.claim_entry_attempt.side_effect = ValueError("private owner details")
+        with patch.object(entry_client, "send_ordinary_request") as send:
+            error = self.assert_refused(entry_client.OrdinaryEntryClientRefused, owner)
+            self.assertEqual(str(error), "ordinary_entry_client_refused")
+            self.assertTrue(error.__suppress_context__)
+            interrupted = KeyboardInterrupt()
+            owner.claim_entry_attempt.side_effect = interrupted
+            with self.assertRaises(KeyboardInterrupt) as result:
+                self.transfer(owner)
+            self.assertIs(result.exception, interrupted)
+        send.assert_not_called()
+        self.assertGreaterEqual(sender.fileno(), 0)
+
+    def test_owner_duplicate_refusal_leaves_first_transfer_intact(self):
+        sender, peer = self.pair()
+        claim = self.claim(sender)
+        owner = self.owner(None)
+        owner.claim_entry_attempt.side_effect = (claim, ValueError("attempt already consumed"))
+        with patch.object(transport.time, "clock_gettime_ns", return_value=100):
+            result = self.transfer(owner)
+            self.assert_refused(entry_client.OrdinaryEntryClientRefused, owner)
+        self.assertIs(result.connection, sender)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(claim.intent))
+        with self.assertRaises(BlockingIOError):
+            peer.recv(128)
+
+    def test_wrong_or_uninitialized_claim_leaves_foreign_socket_untouched(self):
+        class ForeignSocket(socket.socket):
+            def close(self):
+                raise AssertionError("foreign close called")
+
+        foreign = ForeignSocket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(socket.socket.close, foreign)
+        with patch.object(entry_client, "send_ordinary_request") as send:
+            for returned in (None, object.__new__(entry_client.ClaimedEntryAttempt), self.claim(foreign)):
+                self.assert_refused(entry_client.OrdinaryEntryClientCloseUncertain, self.owner(returned))
+        send.assert_not_called()
+        self.assertGreaterEqual(foreign.fileno(), 0)
+
+    def test_crossed_id_or_invalid_owned_claim_closes_once_before_transport(self):
+        real_close = socket.socket.close
+        variants = (
+            {"attempt_id": "different-attempt"},
+            {"intent": parse_ordinary_launch_args(("--mini",))},
+            {"intent": object()},
+            {"deadline_boottime_ns": True},
+        )
+        for updates in variants:
+            with self.subTest(field=tuple(updates)):
+                sender, _ = self.pair()
+                owner = self.owner(replace(self.claim(sender), **updates))
+                with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    self.assert_refused(entry_client.OrdinaryEntryClientRefused, owner)
+                close.assert_called_once_with(sender)
+                send.assert_not_called()
+                self.assertEqual(sender.fileno(), -1)
+
+    def test_expiry_or_clock_loss_before_transport_closes_once_without_send(self):
+        real_close = socket.socket.close
+        for clock in (self.deadline, OSError("private timing detail")):
+            with self.subTest(clock=type(clock)):
+                sender, _ = self.pair()
+                owner = self.owner(self.claim(sender))
+                with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                        patch.object(transport.time, "clock_gettime_ns", side_effect=[clock]), \
+                        patch.object(entry_client, "send_ordinary_request") as send:
+                    self.assert_refused(entry_client.OrdinaryEntryClientRefused, owner)
+                close.assert_called_once_with(sender)
+                send.assert_not_called()
+                self.assertEqual(sender.fileno(), -1)
+
+    def test_expiry_after_real_send_is_transfer_uncertain_and_never_retried(self):
+        sender, peer = self.pair()
+        claim = self.claim(sender)
+        owner = self.owner(claim)
+        real_close = socket.socket.close
+        with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                patch.object(transport.time, "clock_gettime_ns", side_effect=[100, 101, self.deadline]), \
+                patch.object(entry_client, "send_ordinary_request", wraps=transport.send_ordinary_request) as send:
+            self.assert_refused(entry_client.OrdinaryEntryClientTransferUncertain, owner)
+        close.assert_called_once_with(sender)
+        send.assert_called_once()
+        self.assertEqual(sender.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(claim.intent))
+
+    def test_uncertain_transport_quarantines_without_second_close(self):
+        for error in (transport.OrdinaryEntryTransportCloseUncertain(), OSError("private detail")):
+            with self.subTest(error=type(error)):
+                sender, _ = self.pair()
+                owner = self.owner(self.claim(sender))
+                with patch.object(socket.socket, "close", autospec=True) as close, \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                        patch.object(entry_client, "send_ordinary_request", side_effect=error) as send:
+                    refused = self.assert_refused(entry_client.OrdinaryEntryClientCloseUncertain, owner)
+                self.assertEqual(str(refused), "ordinary_entry_client_close_uncertain")
+                close.assert_not_called()
+                send.assert_called_once()
+                self.assertGreaterEqual(sender.fileno(), 0)
+
+    def test_interrupt_in_transport_propagates_with_one_close(self):
+        sender, _ = self.pair()
+        owner = self.owner(self.claim(sender))
+        original = KeyboardInterrupt()
+        fake_native = Mock(side_effect=original)
+        real_close = socket.socket.close
+        with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                patch.object(transport, "_native_calls", return_value=(fake_native, None)):
+            with self.assertRaises(KeyboardInterrupt) as result:
+                self.transfer(owner)
+        self.assertIs(result.exception, original)
+        fake_native.assert_called_once()
+        close.assert_called_once_with(sender)
+        self.assertEqual(sender.fileno(), -1)
+
+    def test_local_interrupt_survives_secondary_interrupt_during_close(self):
+        sender, _ = self.pair()
+        owner = self.owner(self.claim(sender))
+        original = KeyboardInterrupt()
+        with patch.object(socket.socket, "close", side_effect=SystemExit(9)) as close, \
+                patch.object(entry_client, "_sample", side_effect=original), \
+                patch.object(entry_client, "send_ordinary_request") as send:
+            with self.assertRaises(KeyboardInterrupt) as result:
+                self.transfer(owner)
+        self.assertIs(result.exception, original)
+        close.assert_called_once()
+        send.assert_not_called()
+
+    def test_mismatched_return_does_not_close_or_adopt_foreign_socket(self):
+        sender, peer = self.pair()
+        owner = self.owner(self.claim(sender))
+        real_close = socket.socket.close
+        with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                patch.object(entry_client, "send_ordinary_request", return_value=peer):
+            self.assert_refused(entry_client.OrdinaryEntryClientTransferUncertain, owner)
+        close.assert_called_once_with(sender)
+        self.assertEqual(sender.fileno(), -1)
+        self.assertGreaterEqual(peer.fileno(), 0)
+
+    def test_result_failure_retires_exactly_once_or_quarantines_deferred_close(self):
+        sender, _ = self.pair()
+        self.check_result_failure(sender, entry_client.OrdinaryEntryClientTransferUncertain)
+        self.assertEqual(sender.fileno(), -1)
+
+        deferred, _ = self.pair()
+        with deferred.makefile("rb"):
+            self.check_result_failure(deferred, entry_client.OrdinaryEntryClientCloseUncertain)
+            self.assertGreaterEqual(deferred.fileno(), 0)
+        self.assertEqual(deferred.fileno(), -1)
+
+    def check_result_failure(self, endpoint, expected_error):
+        owner = self.owner(self.claim(endpoint))
+        real_close = socket.socket.close
+        with patch.object(socket.socket, "close", autospec=True, side_effect=real_close) as close, \
+                patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                patch.object(entry_client, "send_ordinary_request", return_value=endpoint), \
+                patch.object(entry_client, "TransferredOrdinaryClientRequest", side_effect=ValueError("private result")):
+            self.assert_refused(expected_error, owner)
+        close.assert_called_once_with(endpoint)
 
 
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
