@@ -1640,6 +1640,57 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
                 case.dispatch.close()
                 self.assertEqual(case.grant.retire.call_count, int(adopted))
 
+    def test_initial_callbacks_recheck_pid_before_each_state_publication(self):
+        parent = os.getpid()
+
+        case = self.make_dispatch()
+        take = case.composed.session.take_submission
+        pid = Mock(return_value=parent)
+
+        def drift_after_take(owner):
+            result = take(owner)
+            pid.return_value = parent + 1
+            return result
+
+        with patch.object(first_dispatch, "getpid", pid), \
+                patch.object(case.composed.session, "take_submission", side_effect=drift_after_take):
+            self.assert_refuses(case.start)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.assertTrue(case.dispatch._active)
+
+        case = self.make_dispatch()
+        case.start()
+        require_prepared = case.grant.require_prepared
+        pid = Mock(return_value=parent)
+
+        def drift_after_grant(*args):
+            result = require_prepared(*args)
+            pid.return_value = parent + 1
+            return result
+
+        with patch.object(first_dispatch, "getpid", pid), \
+                patch.object(case.grant, "require_prepared", side_effect=drift_after_grant):
+            self.assert_refuses(case.ready)
+        self.assertIs(type(case.dispatch._state), first_dispatch._Started)
+        case.grant.retire.assert_not_called()
+
+        case = self.make_dispatch()
+        case.start()
+        case.ready()
+        verify = first_dispatch.verify_ordinary_first_request
+        pid = Mock(return_value=parent)
+
+        def drift_after_verify(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            pid.return_value = parent + 1
+            return result
+
+        with patch.object(first_dispatch, "getpid", pid), \
+                patch.object(first_dispatch, "verify_ordinary_first_request", side_effect=drift_after_verify):
+            self.assert_refuses(case.capture)
+        self.assertIs(type(case.dispatch._state), first_dispatch._Ready)
+        case.grant.retire.assert_not_called()
+
     def test_grant_reentry_does_not_reacquire_fence_even_if_nested_refusal_is_swallowed(self):
         for adopted in (False, True):
             for swallow in (False, True):
@@ -4813,6 +4864,27 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
             call(*args, **kwargs)
 
+    def assert_fixed_refusal(self, call, *args, **kwargs):
+        try:
+            call(*args, **kwargs)
+        except ProviderIntegrityError as raised:
+            self.assertEqual(str(raised), "ordinary_first_dispatch_refused")
+            self.assertIsNone(raised.__cause__)
+            self.assertTrue(raised.__suppress_context__)
+            return raised
+        self.fail("fixed refusal was not raised")
+
+    @staticmethod
+    def replacement_readback(evidence, phase, prepared, *, sample=40, **changes):
+        values = dict(
+            evidence=evidence, phase=phase, prepared=prepared,
+            moment=replace(evidence.switch_started_at, nanoseconds=sample),
+            foreground_current=True, continuous=True, stopped=False,
+            successor_eligible=True,
+        )
+        values.update(changes)
+        return first_dispatch._ReplacementReadback(**values)
+
     def test_google_and_claude_replacements_seal_without_initial_take_or_write(self):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):
@@ -4847,6 +4919,37 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
             case.claim.assert_not_called()
             case.grant.retire.assert_not_called()
 
+    def test_preclaim_cutoff_identity_and_order_refuse_without_spending_handoff(self):
+        for replacement in (
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   boot_id="other-boot")),
+            ),
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   resume_epoch="other-resume")),
+            ),
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   domain="other-domain")),
+            ),
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   nanoseconds=case.pins.cutoff.nanoseconds - 1)),
+            ),
+        ):
+            case = self.make_successor()
+            self.assert_refused(self.start, case, replacement=replacement(case))
+            case.claim.assert_not_called()
+
     def test_claim_is_one_shot_and_crossed_return_is_terminal(self):
         case = self.make_successor()
         case.claim.return_value = replace(case.claimed, handoff_id="other-handoff")
@@ -4865,6 +4968,70 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         case = self.make_successor()
         case.current.side_effect = lambda *args: replace(case.submission.submitted_at, nanoseconds=40)
         self.assert_refused(self.start, case)
+
+    def test_replacement_readback_requires_exact_identity_flags_and_floor(self):
+        variants = (
+            lambda evidence, phase, prepared: {"evidence": replace(evidence, attempt="other-attempt")},
+            lambda evidence, phase, prepared: {"phase": "replacement_capture"},
+            lambda evidence, phase, prepared: {
+                "prepared": first_dispatch._PreparedObservation(
+                    "request-a", "event-a", "a" * 64, "retirement-a", "b" * 64,
+                    "c" * 64, "worker-a", "d" * 64,
+                    replace(evidence.switch_started_at, nanoseconds=35),
+                    replace(evidence.switch_started_at, nanoseconds=36),
+                ),
+            },
+            lambda evidence, phase, prepared: {"foreground_current": False},
+            lambda evidence, phase, prepared: {"foreground_current": 1},
+            lambda evidence, phase, prepared: {"continuous": False},
+            lambda evidence, phase, prepared: {"stopped": True},
+            lambda evidence, phase, prepared: {"successor_eligible": False},
+            lambda evidence, phase, prepared: {
+                "moment": replace(evidence.switch_started_at, nanoseconds=29),
+            },
+        )
+        for mutate in variants:
+            case = self.make_successor()
+
+            def invalid(evidence, phase, prepared, mutate=mutate):
+                return self.replacement_readback(
+                    evidence, phase, prepared, **mutate(evidence, phase, prepared),
+                )
+
+            case.current.side_effect = invalid
+            self.assert_refused(self.start, case)
+            self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_duplicate_retirement_identity_and_receipt_refuse(self):
+        for field in ("release_id", "receipt_digest"):
+            case = self.make_successor()
+            switcher = replace(
+                case.release.switcher,
+                **{field: getattr(case.release.parked, field)},
+            )
+            release = replace(case.release, switcher=switcher)
+            case.claim.return_value = replace(case.claimed, release=release)
+            self.assert_refused(self.start, case)
+            case.current.assert_not_called()
+
+    def test_ready_requires_exact_successor_binding_and_monotone_readbacks(self):
+        case = self.make_successor()
+        self.start(case)
+        crossed = replace(
+            case.approval,
+            binding=replace(case.approval.binding, worker_incarnation="other-worker"),
+        )
+        self.assert_refused(self.ready, case, approval=crossed)
+        case.grant.retire.assert_not_called()
+
+        case = self.make_successor()
+        self.start(case)
+        samples = iter((70, 69))
+        case.current.side_effect = lambda evidence, phase, prepared: self.replacement_readback(
+            evidence, phase, prepared, sample=next(samples),
+        )
+        self.assert_refused(self.ready, case)
+        case.grant.retire.assert_not_called()
 
     def test_replacement_prepared_retirement_and_binding_are_exact(self):
         for field, value in (
@@ -4892,6 +5059,169 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
         case.grant.retire.assert_not_called()
 
+    def test_foreign_thread_is_inert_in_each_replacement_state(self):
+        case = self.make_successor()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_fixed_refusal, self.start, case).result()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        case.claim.assert_not_called()
+
+        self.start(case)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_fixed_refusal, self.ready, case).result()
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+
+        self.ready(case)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(
+                self.assert_fixed_refusal, case.dispatch.capture, case.raw,
+                observed=case.observed,
+            ).result()
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementReady)
+        case.grant.retire.assert_not_called()
+
+        case.dispatch.capture(case.raw, observed=case.observed)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_fixed_refusal, case.dispatch.close).result()
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementSealed)
+        case.grant.retire.assert_not_called()
+
+    def test_pid_drift_after_claim_cannot_publish_or_unwind(self):
+        case = self.make_successor()
+        parent = os.getpid()
+        with patch.object(first_dispatch, "getpid", side_effect=(parent, parent + 1, parent + 1, parent + 1)):
+            self.assert_fixed_refusal(self.start, case)
+        case.claim.assert_called_once()
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.assertTrue(case.dispatch._active)
+
+    def test_pid_drift_during_control_interrupt_skips_unwind_and_preserves_identity(self):
+        class StopNow(BaseException):
+            pass
+
+        case = self.make_successor()
+        primary = StopNow("foreign-control")
+        case.claim.side_effect = primary
+        parent = os.getpid()
+        with patch.object(first_dispatch, "getpid", side_effect=(parent, parent + 1, parent + 1)):
+            with self.assertRaises(StopNow) as caught:
+                self.start(case)
+        self.assertIs(caught.exception, primary)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.assertTrue(case.dispatch._active)
+        case.grant.retire.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_returning_from_claim_cannot_advance_or_unwind(self):
+        case = self.make_successor()
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+        child_branch = False
+        child_status = None
+
+        def fork_claim(_pins, _replacement):
+            nonlocal child_pid, child_branch
+            child_pid = os.fork()
+            if child_pid == 0:
+                child_branch = True
+                return case.claimed
+            return case.claimed
+
+        case.claim.side_effect = fork_claim
+        try:
+            try:
+                self.start(case)
+            except BaseException as raised:
+                if child_branch:
+                    try:
+                        payload = (
+                            f"{type(raised).__name__}:{raised}:"
+                            f"{case.dispatch._state is first_dispatch._Status.FRESH}:"
+                            f"{case.grant.retire.call_count}"
+                        ).encode("ascii")
+                        os.write(write_fd, payload)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(3)
+                raise
+            if child_branch:
+                os._exit(2)
+            self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+            os.close(write_fd)
+            payload = os.read(read_fd, 512).decode("ascii")
+            self.assertEqual(payload, "ProviderIntegrityError:ordinary_first_dispatch_refused:True:0")
+        finally:
+            if child_branch:
+                os._exit(4)
+            if child_pid not in (None, 0):
+                waited, child_status = os.waitpid(child_pid, 0)
+                self.assertEqual(waited, child_pid)
+            for descriptor in (read_fd, write_fd):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        self.assertTrue(os.WIFEXITED(child_status) and os.WEXITSTATUS(child_status) == 0)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_interrupt_from_claim_preserves_identity_without_unwind(self):
+        class ChildStop(BaseException):
+            pass
+
+        case = self.make_successor()
+        primary = ChildStop("child-stop")
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+        child_branch = False
+        child_status = None
+
+        def fork_claim(_pins, _replacement):
+            nonlocal child_pid, child_branch
+            child_pid = os.fork()
+            if child_pid == 0:
+                child_branch = True
+                raise primary
+            return case.claimed
+
+        case.claim.side_effect = fork_claim
+        try:
+            try:
+                self.start(case)
+            except BaseException as raised:
+                if child_branch:
+                    try:
+                        payload = (
+                            f"{raised is primary}:"
+                            f"{case.dispatch._state is first_dispatch._Status.FRESH}:"
+                            f"{case.dispatch._active}:"
+                            f"{case.grant.retire.call_count}"
+                        ).encode("ascii")
+                        os.write(write_fd, payload)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(3)
+                raise
+            if child_branch:
+                os._exit(2)
+            self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+            os.close(write_fd)
+            payload = os.read(read_fd, 512).decode("ascii")
+            self.assertEqual(payload, "True:True:True:0")
+        finally:
+            if child_branch:
+                os._exit(4)
+            if child_pid not in (None, 0):
+                waited, child_status = os.waitpid(child_pid, 0)
+                self.assertEqual(waited, child_pid)
+            for descriptor in (read_fd, write_fd):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        self.assertTrue(os.WIFEXITED(child_status) and os.WEXITSTATUS(child_status) == 0)
+
     def test_swallowed_reentry_during_claim_is_terminal_before_currentness(self):
         case = self.make_successor()
 
@@ -4905,6 +5235,88 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         case.current.assert_not_called()
         case.grant.retire.assert_not_called()
         self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_fixed_refusal_suppresses_callback_context(self):
+        case = self.make_successor()
+        case.claim.side_effect = ValueError("private callback detail")
+        raised = self.assert_fixed_refusal(self.start, case)
+        self.assertNotIn("private callback detail", "".join(format_exception(raised)))
+
+    def test_control_interrupt_identity_survives_each_external_boundary(self):
+        class StopNow(BaseException):
+            pass
+
+        for boundary in ("claim", "current", "grant", "close"):
+            with self.subTest(boundary=boundary):
+                case = self.make_successor()
+                primary = StopNow(boundary)
+                if boundary == "claim":
+                    case.claim.side_effect = primary
+                    call = lambda: self.start(case)
+                elif boundary == "current":
+                    case.current.side_effect = primary
+                    call = lambda: self.start(case)
+                else:
+                    self.start(case)
+                    if boundary == "grant":
+                        case.grant.require_prepared = Mock(side_effect=primary)
+                        call = lambda: self.ready(case)
+                    else:
+                        self.ready(case)
+                        case.grant.retire.side_effect = primary
+                        call = case.dispatch.close
+                with self.assertRaises(StopNow) as caught:
+                    call()
+                self.assertIs(caught.exception, primary)
+                self.assertIsNone(caught.exception.__cause__)
+
+    def test_capture_mismatch_and_late_grant_failure_retire_once_without_seal(self):
+        case = self.make_successor()
+        self.start(case)
+        self.ready(case)
+        crossed = replace(case.observed, transfer_id="other-transfer")
+        self.assert_fixed_refusal(case.dispatch.capture, case.raw, observed=crossed)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        case.grant.retire.assert_called_once_with()
+
+        case = self.make_successor()
+        self.start(case)
+        self.ready(case)
+        case.grant.require_prepared = Mock(side_effect=ValueError("late grant"))
+        self.assert_fixed_refusal(case.dispatch.capture, case.raw, observed=case.observed)
+        case.grant.retire.assert_called_once_with()
+
+    def test_close_owns_only_adopted_grants_and_is_idempotent(self):
+        fresh = self.make_successor()
+        fresh.dispatch.close()
+        fresh.grant.retire.assert_not_called()
+        fresh.dispatch.close()
+
+        started = self.make_successor()
+        self.start(started)
+        started.dispatch.close()
+        started.grant.retire.assert_not_called()
+
+        candidate = self.make_successor()
+        self.start(candidate)
+        candidate.grant.require_prepared = Mock(side_effect=ValueError("unadopted"))
+        self.assert_fixed_refusal(self.ready, candidate)
+        candidate.grant.retire.assert_not_called()
+
+        ready = self.make_successor()
+        self.start(ready)
+        self.ready(ready)
+        ready.dispatch.close()
+        ready.dispatch.close()
+        ready.grant.retire.assert_called_once_with()
+
+        sealed = self.make_successor()
+        self.start(sealed)
+        self.ready(sealed)
+        sealed.dispatch.capture(sealed.raw, observed=sealed.observed)
+        sealed.dispatch.close()
+        sealed.dispatch.close()
+        sealed.grant.retire.assert_called_once_with()
 
     def test_replacement_seal_is_not_an_initial_seal_or_writer_input(self):
         case = self.make_successor()

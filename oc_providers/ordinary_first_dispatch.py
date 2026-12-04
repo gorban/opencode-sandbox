@@ -65,6 +65,8 @@ class _PreparedObservation:
 
 _Phase = Literal["start", "ready", "capture"]
 _ReplacementPhase = Literal["replacement_start", "replacement_ready", "replacement_capture"]
+_REPLACEMENT_READY: _ReplacementPhase = "replacement_ready"
+_REPLACEMENT_CAPTURE: _ReplacementPhase = "replacement_capture"
 
 
 class _FirstWriteCurrent(Protocol):
@@ -385,9 +387,15 @@ class _FirstDispatch:
     def __repr__(self) -> str:
         return "_FirstDispatch(<redacted>)"
 
+    def _same_owner(self) -> bool:
+        return getpid() == self._pid and current_thread() is self._thread
+
+    def _returned(self) -> None:
+        _require(self._same_owner() and not self._reentered)
+
     @contextmanager
     def _operation(self):
-        _require(getpid() == self._pid and current_thread() is self._thread)
+        _require(self._same_owner())
         if self._active:
             self._reentered = True
             raise ProviderIntegrityError(_REFUSAL) from None
@@ -395,15 +403,19 @@ class _FirstDispatch:
             self._active = True
             yield
         except Exception:
-            self._retire()
+            if self._same_owner():
+                self._retire()
             raise ProviderIntegrityError(_REFUSAL) from None
         except BaseException as interrupted:
             # An active interruption takes precedence over a retirement failure.
-            with suppress(BaseException):
-                self._retire()
+            if self._same_owner():
+                with suppress(BaseException):
+                    self._retire()
             raise interrupted from None
         finally:
-            self._active = False
+            # Coverage cannot merge the fork-child's false edge into the parent data file.
+            if self._same_owner():  # pragma: no branch
+                self._active = False
 
     def _retire(self) -> None:
         try:
@@ -411,7 +423,7 @@ class _FirstDispatch:
             self._state = _Status.CLOSED
             if isinstance(state, (_Ready, _Sealed, _ReplacementReady, _ReplacementSealed)):
                 state.grant.retire()
-                _require(not self._reentered)
+                self._returned()
         except BaseException as retirement_error:
             if isinstance(retirement_error, Exception):
                 raise ProviderIntegrityError(_REFUSAL) from None
@@ -421,7 +433,7 @@ class _FirstDispatch:
     def _current(self, pins: _FirstWritePins, phase: _Phase,
                  prepared: _PreparedObservation | None, *, floor: int) -> int:
         sample = self._require_current(pins, phase, prepared)
-        _require(not self._reentered)
+        self._returned()
         timestamp = _time_in_scope(sample, pins.cutoff)
         _require(timestamp >= floor)
         return timestamp
@@ -431,7 +443,8 @@ class _FirstDispatch:
                              phase: _ReplacementPhase, prepared: _PreparedObservation | None,
                              *, floor: int) -> int:
         observed = current(evidence, phase, prepared)
-        _require(not self._reentered and type(observed) is _ReplacementReadback
+        self._returned()
+        _require(type(observed) is _ReplacementReadback
                  and observed.evidence is evidence and observed.phase == phase
                  and observed.prepared is prepared and observed.foreground_current is True
                  and observed.continuous is True and observed.stopped is False
@@ -445,14 +458,13 @@ class _FirstDispatch:
                           collected: StockDiscoveryConfig, held: HeldOrdinaryDiscovery,
                           claim_replacement: _ClaimReplacement,
                           require_replacement_current: _ReplacementCurrent) -> None:
-        _require(getpid() == self._pid and current_thread() is self._thread)
         with self._operation():
             _require(self._state is _Status.FRESH and callable(claim_replacement)
                      and callable(require_replacement_current)
                      and require_replacement_current is not self._require_current)
             _validate_replacement_pins(pins, replacement, collected, held)
             claimed = claim_replacement(pins, replacement)
-            _require(not self._reentered)
+            self._returned()
             provenance, submission, floor = _replacement_provenance(
                 pins, replacement, claimed, collected, held,
             )
@@ -469,7 +481,7 @@ class _FirstDispatch:
             _require(self._state is _Status.FRESH and type(composer) is _Composer and type(owner) is _Owner)
             _validate_pins(pins)
             submission = composer.take_submission(owner)
-            _require(not self._reentered)
+            self._returned()
             submitted = _validate_consumed(submission, pins, collected, held)
             sample = self._current(pins, "start", None, floor=submitted)
             self._state = _Started(pins, submission, collected, held, sample)
@@ -487,6 +499,7 @@ class _FirstDispatch:
             approved_route = cast(PreparedSelectionApproval, replace(approval, plan=plan))
             project_ordinary_selected_route(started.collected, held=started.held,
                                             selection=pins.selection, approval=approved_route)
+            self._returned()
             _require(approved_route.binding.auth_mode == "subscription")
             row = _resolve_ordinary_row(started.collected, held=started.held, selection=pins.selection)
             _require(started.submission.row == row)
@@ -502,18 +515,18 @@ class _FirstDispatch:
                 sample = self._current(pins, "ready", prepared, floor=floor)
             else:
                 sample = self._replacement_current(
-                    pins, started.provenance, started.current, "replacement_ready", prepared, floor=floor,
+                    pins, started.provenance, started.current, _REPLACEMENT_READY, prepared, floor=floor,
                 )
             _require(type(grant) is PreparedRouteGrant and type(ref) is PreparedRouteGrantRef
                      and ref is grant.reference)
             grant.require_prepared(ref, approved_route.binding)
-            _require(not self._reentered)
+            self._returned()
             if type(started) is _Started:
                 sample = self._current(pins, "ready", prepared, floor=sample)
                 self._state = _Ready(pins, started.submission, approved, prepared, sample, grant, ref)
             else:
                 sample = self._replacement_current(
-                    pins, started.provenance, started.current, "replacement_ready", prepared, floor=sample,
+                    pins, started.provenance, started.current, _REPLACEMENT_READY, prepared, floor=sample,
                 )
                 self._state = _ReplacementReady(
                     pins, started.submission, approved, prepared, started.provenance,
@@ -526,20 +539,21 @@ class _FirstDispatch:
             _require(type(ready) in (_Ready, _ReplacementReady))
             verified = verify_ordinary_first_request(raw, submission=ready.submission,
                                                      approved=ready.approved, observed=observed)
+            self._returned()
             if type(ready) is _Ready:
                 ready.grant.require_prepared(ready.ref, verified.binding)
-                _require(not self._reentered)
+                self._returned()
                 self._current(ready.pins, "capture", ready.prepared, floor=ready.sample)
                 self._state = _Sealed(ready.pins, ready.prepared, verified, ready.grant, ready.ref)
             else:
                 sample = self._replacement_current(
-                    ready.pins, ready.provenance, ready.current, "replacement_capture", ready.prepared,
+                    ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
                     floor=ready.sample,
                 )
                 ready.grant.require_prepared(ready.ref, verified.binding)
-                _require(not self._reentered)
+                self._returned()
                 sample = self._replacement_current(
-                    ready.pins, ready.provenance, ready.current, "replacement_capture", ready.prepared,
+                    ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
                     floor=sample,
                 )
                 self._state = _ReplacementSealed(
