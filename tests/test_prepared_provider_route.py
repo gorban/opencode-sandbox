@@ -9,8 +9,9 @@ from hashlib import sha256
 import json
 import os
 import socket
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 import time
+from traceback import format_exception
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -20,6 +21,8 @@ from oc_google.text_protocol import MAX_HTTP_BODY
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
+from oc_providers import ordinary_first_dispatch as first_dispatch
+from oc_providers import ordinary_first_request, prepared_route
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
     DiscoveryBilling,
@@ -112,6 +115,8 @@ class _GrantFixture:
 class _OrdinarySelectionFixture:
     def make_case(self, kind="google", mode=DiscoveryUiMode.FULL, *, suggest=True):
         targets = (DiscoveryTarget("google", "home", "shared"), DiscoveryTarget("claude", "work", "shared"))
+        if kind == "openai":
+            targets += (DiscoveryTarget("openai", "probe", "shared"),)
         target = next(row for row in targets if row.kind == kind)
         suggestion = next(row for row in targets if row != target) if suggest else None
         catalog = DiscoveryCatalog(
@@ -360,24 +365,23 @@ class _ComposerCase:
         return composer._Enter(self.observe(), self.generation, self.draft.revision, self.draft.digest)
 
 
-class OrdinaryFirstWorkerRequestTests(_OrdinarySelectionFixture, unittest.TestCase):
+class _FirstWorkerFixture(_OrdinarySelectionFixture):
     prompt = "  café sandbox  "
     instructions = "Synthetic stock instruction"
 
-    def make_turn(self, kind="google", mode=DiscoveryUiMode.FULL):
+    def make_composed(self, kind="google", mode=DiscoveryUiMode.FULL, *, prompt=None):
         collected, held, selection, approval = self.make_case(kind, mode)
         case = _ComposerCase(collected, held, selection)
         case.arm()
-        case.replace_prompt(self.prompt.encode())
-        case.session.enter(case.owner, case.enter_event())
-        submission = case.session.take_submission(case.owner)
-        target = FirstWorkerTextTarget(RELAY_PORT_MIN, "synthetic-bearer", sha256(self.instructions.encode()).hexdigest(), 512)
-        approved = ApprovedFirstWorkerTurn(approval, selection, submission.row, submission.draft.digest, "transfer-a", target)
-        raw = self.wire(self.request_body())
-        observed = ObservedFirstWorkerRequest(
-            approval.request_id, approval.event_id, approval.binding, approved.transfer_id, sha256(raw).hexdigest(),
+        case.replace_prompt(self.prompt.encode() if prompt is None else prompt)
+        event = case.enter_event()
+        case.session.enter(case.owner, event)
+        return case, approval, event.observation.moment
+
+    def make_worker_target(self):
+        return FirstWorkerTextTarget(
+            RELAY_PORT_MIN, "synthetic-bearer", sha256(self.instructions.encode()).hexdigest(), 512,
         )
-        return raw, submission, approved, observed
 
     def request_body(self, text=None):
         return {
@@ -401,6 +405,20 @@ class OrdinaryFirstWorkerRequestTests(_OrdinarySelectionFixture, unittest.TestCa
             f"Content-Length: {len(payload)}".encode() + header,
             b"", payload,
         ))
+
+
+class OrdinaryFirstWorkerRequestTests(_FirstWorkerFixture, unittest.TestCase):
+    def make_turn(self, kind="google", mode=DiscoveryUiMode.FULL):
+        case, approval, _ = self.make_composed(kind, mode)
+        submission = case.session.take_submission(case.owner)
+        approved = ApprovedFirstWorkerTurn(
+            approval, case.selection, submission.row, submission.draft.digest, "transfer-a", self.make_worker_target(),
+        )
+        raw = self.wire(self.request_body())
+        observed = ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, approval.binding, approved.transfer_id, sha256(raw).hexdigest(),
+        )
+        return raw, submission, approved, observed
 
     def assert_refused(self, raw, submission, approved, observed):
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_request_refused$") as caught:
@@ -563,6 +581,691 @@ class OrdinaryFirstWorkerRequestTests(_OrdinarySelectionFixture, unittest.TestCa
             self.assert_refused_wire(wire, submission, approved, observed)
         _, submission, approved, observed = self.make_turn("claude")
         self.assert_refused_wire(b" " * (_WIRE_BYTES + 1), submission, approved, observed)
+
+
+class _FiniteGrantFence:
+    """Use a real non-reentrant lock without letting a regression hang the suite."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.reacquisitions = 0
+
+    def __enter__(self):
+        if not self.lock.acquire(timeout=0.25):
+            self.reacquisitions += 1
+            raise AssertionError("grant fence was acquired from a callback under the same fence")
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+class _FirstDispatchCase:
+    def __init__(self, composed, approval, submitted, target, raw):
+        self.composed = composed
+        self.approval = approval
+        self.submitted = submitted
+        self.target = target
+        self.raw = raw
+        self.pins = first_dispatch._FirstWritePins(
+            "synthetic-owner", "synthetic-workspace", composed.selection, composed.pins,
+            replace(submitted, nanoseconds=500),
+        )
+        self.prepared = first_dispatch._PreparedObservation(
+            approval.request_id, approval.event_id, composed.selection.context.placement_digest,
+            "synthetic-discovery-retirement", "e" * 64, approval.prepared_placement_digest,
+            approval.binding.worker_incarnation, "f" * 64, self.moment(220), self.moment(240),
+        )
+        self.samples = {"start": self.moment(100), "ready": self.moment(260), "capture": self.moment(300)}
+        self.current = Mock(side_effect=lambda _pins, phase, _prepared: self.samples[phase])
+        self.dispatch = first_dispatch._FirstDispatch(require_current=self.current)
+        self.fence = _FiniteGrantFence()
+        self.stop = Event()
+        self.grant_current = Mock(return_value=approval.binding)
+        self.grant_deadline = prepared_route.time.monotonic() + 30
+        self.grant = PreparedRouteGrant(
+            approval.binding, fence=self.fence, pending_stop=self.stop,
+            current_binding=self.grant_current, deadline=self.grant_deadline,
+        )
+        self.grant.retire = Mock(wraps=self.grant.retire)
+        self.observed = ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, approval.binding, "transfer-a", sha256(raw).hexdigest(),
+        )
+
+    def moment(self, nanoseconds, **changes):
+        return replace(self.submitted, nanoseconds=nanoseconds, **changes)
+
+    def start(self, **changes):
+        arguments = dict(
+            composer=self.composed.session, owner=self.composed.owner, pins=self.pins,
+            collected=self.composed.collected, held=self.composed.held,
+        )
+        arguments.update(changes)
+        session = arguments.pop("composer")
+        owner = arguments.pop("owner")
+        return self.dispatch.start(session, owner, **arguments)
+
+    def ready(self, **changes):
+        arguments = dict(
+            approval=self.approval, prepared=self.prepared, target=self.target, transfer_id=self.observed.transfer_id,
+            grant=self.grant, ref=self.grant.reference,
+        )
+        arguments.update(changes)
+        return self.dispatch.ready(**arguments)
+
+    def capture(self, raw=None, **changes):
+        arguments = {"observed": self.observed}
+        arguments.update(changes)
+        return self.dispatch.capture(self.raw if raw is None else raw, **arguments)
+
+
+class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
+    def setUp(self):
+        self.effects = [
+            self.enterContext(patch.object(owner, name, side_effect=AssertionError("unexpected external effect")))
+            for owner, name in (
+                (PreparedRouteGrant, "dispatch_once"),
+                (PreparedRouteGrant, "project_launch"),
+                (PreparedRouteGrant, "for_open_slot"),
+                (socket, "socket"),
+                (os, "open"),
+            )
+        ]
+        for effect in self.effects:
+            self.addCleanup(effect.assert_not_called)
+
+    def make_dispatch(self, kind="google", mode=DiscoveryUiMode.FULL, *, prompt=None, exposure=False):
+        composed, approval, submitted = self.make_composed(kind, mode, prompt=prompt)
+        if exposure:
+            hold = ExposureHoldSummary("model-exposure", 1, 1, "c" * 64)
+            binding = replace(approval.binding, exposure_digest=hold.digest)
+            admitted = tuple(
+                replace(item, exposure_hold=hold) if item.spec.scoped_id == binding.scoped_id else item
+                for item in approval.plan.admitted
+            )
+            plan = replace(approval.plan, admitted=admitted, acknowledged_digests={hold.scope_id: hold.digest})
+            approval = replace(approval, binding=binding, plan=plan)
+        return _FirstDispatchCase(
+            composed, approval, submitted, self.make_worker_target(), self.wire(self.request_body()),
+        )
+
+    def assert_refuses(self, operation, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$") as caught:
+            operation(*args, **kwargs)
+        self.assertIsNone(caught.exception.__cause__)
+        return caught.exception
+
+    def assert_closed(self, case):
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        self.assert_refuses(case.capture)
+        self.assert_refuses(case.ready)
+        case.dispatch.close()
+
+    def run_bounded(self, operation):
+        failures = []
+
+        def run():
+            try:
+                operation()
+            except BaseException as error:
+                failures.append(error)
+
+        thread = Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive(), "first-dispatch callback failed to complete")
+        if failures:
+            raise failures[0]
+
+    def test_seals_google_and_claude_after_the_display_window_using_real_decoders(self):
+        for provider, mode in (("google", DiscoveryUiMode.FULL), ("claude", DiscoveryUiMode.MINI)):
+            with self.subTest(provider=provider):
+                case = self.make_dispatch(provider, mode)
+                take_submission = case.composed.session.take_submission
+                with patch.object(case.composed.session, "take_submission", wraps=take_submission) as take, \
+                        patch.object(ordinary_first_request, "lower_text_request",
+                                     wraps=ordinary_first_request.lower_text_request) as google, \
+                        patch.object(ordinary_first_request, "lower_stock_request",
+                                     wraps=ordinary_first_request.lower_stock_request) as claude:
+                    self.assertIsNone(case.start())
+                    take.assert_called_once_with(case.composed.owner)
+                    started = case.dispatch._state
+                    self.assertIs(type(started), first_dispatch._Started)
+                    self.assertEqual(repr(started), "_Started(<redacted>)")
+                    self.assertIsNone(case.ready())
+                    ready = case.dispatch._state
+                    self.assertIs(type(ready), first_dispatch._Ready)
+                    self.assertEqual(repr(ready), "_Ready(<redacted>)")
+                    self.assertIsNone(case.capture())
+                    selected, other = (google, claude) if provider == "google" else (claude, google)
+                    selected.assert_called_once()
+                    other.assert_not_called()
+                sealed = case.dispatch._state
+                self.assertIs(type(sealed), first_dispatch._Sealed)
+                self.assertEqual(sealed.verified, VerifiedFirstWorkerRequest(
+                    case.observed.request_id, case.observed.event_id, case.approval.binding,
+                    case.observed.transfer_id, sha256(case.raw).hexdigest(),
+                    sha256(self.prompt.encode()).hexdigest(),
+                ))
+                self.assertIs(sealed.grant, case.grant)
+                self.assertIs(sealed.ref, case.grant.reference)
+                self.assertEqual(sealed.pins, case.pins)
+                self.assertEqual(sealed.prepared, case.prepared)
+                self.assertEqual(set(sealed.__slots__), {"verified", "pins", "prepared", "grant", "ref"})
+                for value in (case.dispatch, sealed, case.pins, case.prepared, sealed.verified):
+                    self.assertEqual(repr(value), f"{type(value).__name__}(<redacted>)")
+                self.assertEqual([call.args[1] for call in case.current.call_args_list],
+                                 ["start", "ready", "ready", "capture"])
+                for call in case.current.call_args_list:
+                    pins, phase, prepared = call.args
+                    self.assertEqual(pins, case.pins)
+                    self.assertEqual(prepared, None if phase == "start" else case.prepared)
+                self.assertEqual(case.grant_current.call_count, 2)
+                case.grant.retire.assert_not_called()
+                self.assert_refuses(case.capture)
+                self.assert_closed(case)
+                case.grant.retire.assert_called_once_with()
+
+    def test_closing_fresh_or_started_owner_does_not_retire_a_candidate(self):
+        for started in (False, True):
+            with self.subTest(started=started):
+                case = self.make_dispatch()
+                if started:
+                    case.start()
+                case.dispatch.close()
+                self.assert_closed(case)
+                self.assert_refuses(case.start)
+                case.grant.retire.assert_not_called()
+                case.grant_current.assert_not_called()
+
+    def test_phase_replay_and_out_of_order_calls_are_terminal(self):
+        for stage in ("fresh-ready", "fresh-capture", "started-start", "started-capture", "ready-ready"):
+            with self.subTest(stage=stage):
+                before, method = stage.split("-")
+                case = self.make_dispatch()
+                if before != "fresh":
+                    case.start()
+                if before == "ready":
+                    case.ready()
+                self.assert_refuses(getattr(case, method))
+                self.assert_closed(case)
+                self.assertEqual(case.grant.retire.call_count, int(before == "ready"))
+
+    def test_start_requires_exact_input_types_before_take(self):
+        class SubstituteComposer(composer._Composer):
+            def take_submission(self, _owner):
+                raise AssertionError("subclass was trusted")
+
+        for kind in ("composer", "owner", "pins", "selection", "composer-pins", "cutoff"):
+            with self.subTest(kind=kind):
+                case = self.make_dispatch()
+                supplied = {
+                    "composer": {"composer": object.__new__(SubstituteComposer)},
+                    "owner": {"owner": object()},
+                    "pins": {"pins": object.__new__(first_dispatch._FirstWritePins)},
+                    "selection": {"pins": replace(case.pins, selection=object.__new__(OrdinarySelection))},
+                    "composer-pins": {"pins": replace(case.pins, composer_pins=object.__new__(composer._Pins))},
+                    "cutoff": {"pins": replace(case.pins, cutoff=object.__new__(composer._BootMoment))},
+                }
+                with patch.object(case.composed.session, "take_submission",
+                                  wraps=case.composed.session.take_submission) as take:
+                    self.assert_refuses(case.start, **supplied[kind])
+                    take.assert_not_called()
+                self.assert_closed(case)
+
+    def test_start_refuses_whitespace_and_openai_before_any_preparation(self):
+        for provider, prompt in (("google", b"   "), ("openai", b"literal")):
+            with self.subTest(provider=provider):
+                case = self.make_dispatch(provider, prompt=prompt)
+                self.assert_refuses(case.start)
+                self.assert_closed(case)
+                case.grant_current.assert_not_called()
+                case.grant.retire.assert_not_called()
+
+    def test_start_rejects_crossed_or_duplicate_display_and_row(self):
+        for variant in ("event", "display", "placement", "row", "duplicate"):
+            with self.subTest(variant=variant):
+                case = self.make_dispatch()
+                selection = case.pins.selection
+                context = selection.context
+                if variant == "event":
+                    changes = {"pins": replace(case.pins, selection=replace(selection, event_id="crossed"))}
+                elif variant == "display":
+                    changes = {"collected": replace(case.composed.collected)}
+                elif variant == "placement":
+                    crossed = replace(selection, context=replace(context, placement_digest="b" * 64))
+                    changes = {"pins": replace(case.pins, selection=crossed)}
+                elif variant == "row":
+                    crossed = replace(selection, target=DiscoveryTarget("claude", "work", "shared"))
+                    changes = {"pins": replace(case.pins, selection=crossed)}
+                else:
+                    held = case.composed.held
+                    catalog = replace(held.catalog, rows=held.catalog.rows + (held.catalog.rows[0],))
+                    collected = replace(held.collected, catalog=catalog)
+                    changes = {"held": replace(held, collected=collected, catalog=catalog), "collected": collected}
+                self.assert_refuses(case.start, **changes)
+                self.assert_closed(case)
+
+    def test_start_checks_submission_and_first_write_cutoff_exactly(self):
+        for delta, valid in ((0, False), (-1, False), (285_000_000_000, True), (285_000_000_001, False)):
+            with self.subTest(delta=delta):
+                case = self.make_dispatch()
+                cutoff = case.moment(case.submitted.nanoseconds + delta)
+                pins = replace(case.pins, cutoff=cutoff)
+                if valid:
+                    self.assertIsNone(case.start(pins=pins))
+                else:
+                    self.assert_refuses(case.start, pins=pins)
+                case.dispatch.close()
+                case.grant.retire.assert_not_called()
+
+    def test_start_validates_the_consumed_subscription_submission(self):
+        alterations = (
+            ("other-type", lambda _: object()),
+            ("missing-record", lambda _: object.__new__(composer._Submission)),
+            ("generation", lambda value: replace(value, render_generation=value.pins.initial_render_generation)),
+            ("initial-display", lambda value: replace(value, displayed_at=value.draft_displayed_at)),
+            ("draft-display", lambda value: replace(value, draft_displayed_at=value.submitted_at)),
+            ("revision", lambda value: replace(value, draft=replace(value.draft, revision=True))),
+            ("digest", lambda value: replace(value, draft=replace(value.draft, digest="c" * 64))),
+            ("row", lambda value: replace(value, row=replace(value.row, credit=DiscoveryBilling.KNOWN_CHARGE))),
+        )
+        for label, alter in alterations:
+            with self.subTest(label=label):
+                case = self.make_dispatch()
+                take = case.composed.session.take_submission
+                with patch.object(case.composed.session, "take_submission", side_effect=lambda owner: alter(take(owner))):
+                    self.assert_refuses(case.start)
+                self.assert_closed(case)
+                case.current.assert_not_called()
+                case.grant.retire.assert_not_called()
+
+    def test_start_boot_clock_cannot_predate_submit_or_cross_scope(self):
+        for variant in ("submit", "cutoff", "boot", "resume", "domain", "type"):
+            with self.subTest(variant=variant):
+                case = self.make_dispatch()
+                sample = {
+                    "submit": case.moment(case.submitted.nanoseconds - 1),
+                    "cutoff": case.pins.cutoff,
+                    "boot": case.moment(100, boot_id="different-boot"),
+                    "resume": case.moment(100, resume_epoch="different-resume"),
+                    "domain": case.moment(100, domain="CLOCK_MONOTONIC"),
+                    "type": case.pins.cutoff.nanoseconds,
+                }
+                case.samples["start"] = sample[variant]
+                self.assert_refuses(case.start)
+                self.assert_closed(case)
+                case.grant.retire.assert_not_called()
+
+    def test_ready_rejects_crossed_or_malformed_observation_before_calling_grant(self):
+        for field, value in (
+            ("request_id", "older-request"), ("event_id", "other-event"), ("discovery_placement_digest", "b" * 64),
+            ("discovery_retirement_id", ""), ("retirement_receipt_sha256", "unobserved"),
+            ("prepared_placement_digest", "d" * 64), ("worker_incarnation", "old-worker"),
+            ("empty_generation_sha256", None),
+        ):
+            with self.subTest(field=field):
+                case = self.make_dispatch()
+                case.start()
+                self.assert_refuses(case.ready, prepared=replace(case.prepared, **{field: value}))
+                self.assert_closed(case)
+                case.grant_current.assert_not_called()
+                case.grant.retire.assert_not_called()
+
+    def test_ready_requires_independent_ordered_retirement_and_fresh_placement_observation(self):
+        for variant in ("predates-start", "equal", "not-current", "boot", "resume", "domain", "absent"):
+            with self.subTest(variant=variant):
+                case = self.make_dispatch()
+                case.start()
+                retired, prepared = case.prepared.retired_at, case.prepared.prepared_at
+                comparison = {
+                    "predates-start": (case.moment(99), prepared),
+                    "equal": (retired, retired),
+                    "not-current": (retired, case.moment(261)),
+                    "boot": (retired, replace(prepared, boot_id="other-boot")),
+                    "resume": (replace(retired, resume_epoch="other-resume"), prepared),
+                    "domain": (replace(retired, domain="CLOCK_MONOTONIC"), prepared),
+                }
+                if variant == "absent":
+                    observation = None
+                else:
+                    retired, prepared = comparison[variant]
+                    observation = replace(case.prepared, retired_at=retired, prepared_at=prepared)
+                self.assert_refuses(case.ready, prepared=observation)
+                self.assert_closed(case)
+                case.grant_current.assert_not_called()
+                case.grant.retire.assert_not_called()
+
+    def test_ready_validates_route_holder_target_and_reference_before_grant_adoption(self):
+        for variant in ("approval", "binding", "plan", "target", "transfer", "grant", "ref", "cloned-ref"):
+            with self.subTest(variant=variant):
+                case = self.make_dispatch()
+                case.start()
+                binding = replace(case.approval.binding, auth_mode="api_key")
+                options = {
+                    "approval": {"approval": replace(case.approval, event_id="other-event")},
+                    "binding": {"approval": replace(case.approval, binding=binding)},
+                    "plan": {"approval": replace(case.approval, plan=replace(case.approval.plan, ui_mode="mini"))},
+                    "target": {"target": replace(case.target, port=True)},
+                    "transfer": {"transfer_id": "bad transfer"},
+                    "grant": {"grant": object()},
+                    "ref": {"ref": object.__new__(PreparedRouteGrantRef)},
+                    "cloned-ref": {"ref": replace(case.grant.reference)},
+                }
+                self.assert_refuses(case.ready, **options[variant])
+                self.assert_closed(case)
+                case.grant_current.assert_not_called()
+                case.grant.retire.assert_not_called()
+
+    def test_ready_copies_approval_map_before_caller_mutation(self):
+        case = self.make_dispatch(exposure=True)
+        case.start()
+        caller_map = case.approval.plan.acknowledged_digests
+        pristine = dict(caller_map)
+        case.ready()
+        internal_map = case.dispatch._state.approved.approval.plan.acknowledged_digests
+        self.assertIsNot(internal_map, caller_map)
+        caller_map.clear()
+        caller_map["new-scope"] = "d" * 64
+        self.assertEqual(internal_map, pristine)
+        self.assertIsNone(case.capture())
+        case.dispatch.close()
+        case.grant.retire.assert_called_once_with()
+
+    def test_second_ready_sample_cannot_regress_or_expire_before_adoption(self):
+        for second in (259, 500):
+            with self.subTest(second=second):
+                case = self.make_dispatch()
+                case.start()
+                case.current.side_effect = [case.moment(260), case.moment(second)]
+                self.assert_refuses(case.ready)
+                case.grant_current.assert_called_once_with()
+                self.assert_closed(case)
+                case.grant.retire.assert_not_called()
+
+    def test_crossed_grant_binding_is_refused_without_retiring_the_candidate(self):
+        case = self.make_dispatch()
+        case.start()
+        foreign_binding = replace(case.approval.binding, worker_incarnation="crossed-holder")
+        foreign = PreparedRouteGrant(
+            foreign_binding, fence=Lock(), pending_stop=Event(),
+            current_binding=lambda: foreign_binding, deadline=time.monotonic() + 30,
+        )
+        with patch.object(foreign, "retire", wraps=foreign.retire) as retire:
+            self.assert_refuses(case.ready, grant=foreign, ref=foreign.reference)
+            self.assert_closed(case)
+            retire.assert_not_called()
+        case.grant.retire.assert_not_called()
+
+    def test_capture_rejects_crossed_observation_and_retires_only_accepted_grant(self):
+        for field in ("request_id", "event_id", "transfer_id", "binding", "request_sha256"):
+            with self.subTest(field=field):
+                case = self.make_dispatch()
+                foreign = self.make_dispatch()
+                case.start()
+                case.ready()
+                wrong = replace(case.approval.binding, worker_incarnation="crossed-worker")
+                value = wrong if field == "binding" else "c" * 64 if field == "request_sha256" else "crossed"
+                self.assert_refuses(case.capture, observed=replace(case.observed, **{field: value}))
+                self.assert_closed(case)
+                case.grant.retire.assert_called_once_with()
+                foreign.grant.retire.assert_not_called()
+
+    def test_capture_refuses_changed_literal_and_tools_with_self_consistent_receipts(self):
+        for provider in ("google", "claude"):
+            for variant in ("literal", "tools"):
+                with self.subTest(provider=provider, variant=variant):
+                    case = self.make_dispatch(provider)
+                    case.start()
+                    case.ready()
+                    body = (self.request_body(self.prompt.strip()) if variant == "literal"
+                            else self.request_body() | {"tools": []})
+                    raw = self.wire(body)
+                    observed = replace(case.observed, request_sha256=sha256(raw).hexdigest())
+                    self.assert_refuses(case.capture, raw, observed=observed)
+                    self.assert_closed(case)
+                    case.grant.retire.assert_called_once_with()
+
+    def test_capture_requires_current_boot_and_nonregressing_unexpired_sample(self):
+        for variant in ("reverse", "equal-cutoff", "resume", "boot", "domain", "unavailable"):
+            with self.subTest(variant=variant):
+                case = self.make_dispatch()
+                case.start()
+                case.ready()
+                case.samples["capture"] = {
+                    "reverse": case.moment(259),
+                    "equal-cutoff": case.pins.cutoff,
+                    "resume": case.moment(300, resume_epoch="resumed"),
+                    "boot": case.moment(300, boot_id="boot-b"),
+                    "domain": case.moment(300, domain="CLOCK_MONOTONIC"),
+                    "unavailable": None,
+                }[variant]
+                self.assert_refuses(case.capture)
+                self.assert_closed(case)
+                case.grant.retire.assert_called_once_with()
+
+    def test_grant_clock_and_stop_are_independent_of_valid_first_write_clock(self):
+        for variant in ("expired", "stopped"):
+            with self.subTest(variant=variant):
+                monotonic = Mock(return_value=10.0)
+                with patch.object(prepared_route, "time", SimpleNamespace(monotonic=monotonic)):
+                    case = self.make_dispatch()
+                    case.start()
+                    case.ready()
+                    if variant == "expired":
+                        monotonic.return_value = case.grant_deadline
+                    else:
+                        case.stop.set()
+                    self.assertLess(case.samples["capture"].nanoseconds, case.pins.cutoff.nanoseconds)
+                    self.assert_refuses(case.capture)
+                    self.assert_closed(case)
+                    case.grant_current.assert_called_once_with()
+                    case.grant.retire.assert_called_once_with()
+
+    def test_malformed_raw_request_and_observation_cannot_seal(self):
+        for variant in ("bytes-subclass", "observation", "nested"):
+            with self.subTest(variant=variant):
+                case = self.make_dispatch()
+                case.start()
+                case.ready()
+                if variant == "bytes-subclass":
+                    class ByteImpostor(bytes):
+                        pass
+
+                    self.assert_refuses(case.capture, ByteImpostor(case.raw))
+                else:
+                    observation = (object.__new__(ObservedFirstWorkerRequest) if variant == "observation"
+                                   else replace(case.observed, binding=object.__new__(PreparedRouteBinding)))
+                    self.assert_refuses(case.capture, observed=observation)
+                self.assert_closed(case)
+                case.grant.retire.assert_called_once_with()
+
+    def test_cross_thread_calls_have_no_effect_before_or_after_adoption(self):
+        for adopted in (False, True):
+            with self.subTest(adopted=adopted):
+                case = self.make_dispatch()
+                if adopted:
+                    case.start()
+                    case.ready()
+                prior_state = case.dispatch._state
+                current_calls = case.current.call_count
+                grant_calls = case.grant_current.call_count
+
+                def foreign_attempts():
+                    for operation in (case.start, case.ready, case.capture, case.dispatch.close):
+                        self.assert_refuses(operation)
+
+                self.run_bounded(foreign_attempts)
+                self.assertIs(case.dispatch._state, prior_state)
+                self.assertEqual(case.current.call_count, current_calls)
+                self.assertEqual(case.grant_current.call_count, grant_calls)
+                case.grant.retire.assert_not_called()
+                if adopted:
+                    case.capture()
+                case.dispatch.close()
+                self.assertEqual(case.grant.retire.call_count, int(adopted))
+
+    def test_grant_reentry_does_not_reacquire_fence_even_if_nested_refusal_is_swallowed(self):
+        for adopted in (False, True):
+            for swallow in (False, True):
+                with self.subTest(adopted=adopted, swallow=swallow):
+                    self.run_bounded(lambda: self.check_grant_reentry(adopted, swallow))
+
+    def check_grant_reentry(self, adopted, swallow):
+        case = self.make_dispatch()
+        case.start()
+        if adopted:
+            case.ready()
+        nested = []
+
+        def reenter():
+            try:
+                case.dispatch.close()
+            except ProviderIntegrityError as error:
+                nested.append(error.code)
+                case.grant.retire.assert_not_called()
+                if swallow:
+                    return case.approval.binding
+                raise
+            self.fail("grant callback was allowed to close its own transaction")
+
+        case.grant_current.side_effect = reenter
+        self.assert_refuses(case.capture if adopted else case.ready)
+        self.assertEqual(nested, ["ordinary_first_dispatch_refused"])
+        self.assertEqual(case.fence.reacquisitions, 0)
+        self.assert_closed(case)
+        self.assertEqual(case.grant.retire.call_count, int(adopted))
+
+    def test_swallowed_reentry_during_real_composer_take_is_terminal(self):
+        case = self.make_dispatch()
+
+        def owner_current(*_):
+            self.assert_refuses(case.dispatch.close)
+            return case.composed.now
+
+        with patch.object(case.composed.owner, "_require_current", side_effect=owner_current):
+            self.assert_refuses(case.start)
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assert_closed(case)
+
+    def test_swallowed_currentness_reentry_cannot_commit_any_phase(self):
+        for phase in ("start", "ready", "capture"):
+            with self.subTest(phase=phase):
+                case = self.make_dispatch()
+                if phase != "start":
+                    case.start()
+                if phase == "capture":
+                    case.ready()
+                previous = case.current.call_count
+
+                def current(_pins, actual, _prepared):
+                    self.assertEqual(actual, phase)
+                    self.assert_refuses(case.dispatch.close)
+                    return case.samples[phase]
+
+                case.current.side_effect = current
+                self.assert_refuses(getattr(case, phase))
+                self.assertEqual(case.current.call_count, previous + 1)
+                self.assert_closed(case)
+                self.assertEqual(case.grant.retire.call_count, int(phase == "capture"))
+
+    def test_reentry_and_callback_failure_retires_without_exposing_context(self):
+        case = self.make_dispatch()
+        case.start()
+        case.ready()
+        private_detail = "synthetic private callback detail"
+
+        def failing_current(*_):
+            self.assert_refuses(case.dispatch.close)
+            raise OSError(private_detail)
+
+        case.current.side_effect = failing_current
+        refused = self.assert_refuses(case.capture)
+        self.assert_closed(case)
+        case.grant.retire.assert_called_once_with()
+        self.assertNotIn(private_detail, "".join(format_exception(refused)))
+        self.assertTrue(refused.__suppress_context__)
+
+    def test_retirement_interrupt_preserves_identity_without_exposing_callback_error(self):
+        case = self.make_dispatch()
+        case.start()
+        case.ready()
+        private_detail = "synthetic private currentness error"
+        case.current.side_effect = OSError(private_detail)
+        interrupted = KeyboardInterrupt()
+        case.grant.retire.side_effect = interrupted
+
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            case.capture()
+
+        self.assertIs(caught.exception, interrupted)
+        self.assert_closed(case)
+        case.grant.retire.assert_called_once_with()
+        self.assertNotIn(private_detail, "".join(format_exception(interrupted)))
+        self.assertTrue(interrupted.__suppress_context__)
+
+    def test_start_and_pre_adoption_interruptions_propagate_without_candidate_retirement(self):
+        for phase in ("start", "ready"):
+            for interrupted in (KeyboardInterrupt(), SystemExit(71)):
+                with self.subTest(phase=phase, interrupt=type(interrupted)):
+                    case = self.make_dispatch()
+                    if phase == "ready":
+                        case.start()
+                        case.grant_current.side_effect = interrupted
+                    else:
+                        case.current.side_effect = interrupted
+                    with self.assertRaises(type(interrupted)) as caught:
+                        getattr(case, phase)()
+                    self.assertIs(caught.exception, interrupted)
+                    self.assert_closed(case)
+                    case.grant.retire.assert_not_called()
+
+    def test_capture_preserves_primary_interrupt_if_retirement_fails_or_interrupts(self):
+        for primary in (KeyboardInterrupt(), SystemExit(72)):
+            for secondary in (OSError("synthetic cleanup detail"), KeyboardInterrupt(), SystemExit(73)):
+                with self.subTest(primary=type(primary), secondary=type(secondary)):
+                    case = self.make_dispatch()
+                    case.start()
+                    case.ready()
+                    case.current.side_effect = primary
+                    case.grant.retire.side_effect = secondary
+                    with self.assertRaises(type(primary)) as caught:
+                        case.capture()
+                    self.assertIs(caught.exception, primary)
+                    self.assert_closed(case)
+                    case.grant.retire.assert_called_once_with()
+
+    def test_first_retirement_error_or_interrupt_is_terminal_without_retry(self):
+        for error in (OSError("synthetic cleanup detail"), KeyboardInterrupt(), SystemExit(74)):
+            with self.subTest(error=type(error)):
+                case = self.make_dispatch()
+                case.start()
+                case.ready()
+                case.grant.retire.side_effect = error
+                if isinstance(error, Exception):
+                    refused = self.assert_refuses(case.dispatch.close)
+                    self.assertTrue(refused.__suppress_context__)
+                    self.assertNotIn("synthetic cleanup detail", str(refused))
+                else:
+                    with self.assertRaises(type(error)) as caught:
+                        case.dispatch.close()
+                    self.assertIs(caught.exception, error)
+                self.assert_closed(case)
+                case.grant.retire.assert_called_once_with()
+
+    def test_swallowed_retirement_reentry_cannot_report_success_or_repeat_cleanup(self):
+        case = self.make_dispatch()
+        case.start()
+        case.ready()
+
+        def reenter():
+            self.assert_refuses(case.dispatch.close)
+            PreparedRouteGrant.retire(case.grant)
+
+        case.grant.retire.side_effect = reenter
+        self.assert_refuses(case.dispatch.close)
+        self.assert_closed(case)
+        case.grant.retire.assert_called_once_with()
 
 
 class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
