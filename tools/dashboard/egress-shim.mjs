@@ -29,7 +29,7 @@ function ensureRelaySocket() {
   }
 }
 
-function startShimServer() {
+function startShimServer(avoidPort = 0, attempt = 0) {
   const active = new Set();
   let connCount = 0;
 
@@ -96,6 +96,15 @@ function startShimServer() {
       if (!addr || typeof addr === 'string') {
         closeAll();
         reject(new Error('unexpected shim address'));
+        return;
+      }
+      if (avoidPort && addr.port === avoidPort) {
+        closeAll();
+        if (attempt >= 8) {
+          reject(new Error('shim port collided with canary port'));
+          return;
+        }
+        startShimServer(avoidPort, attempt + 1).then(resolve, reject);
         return;
       }
       resolve({ port: addr.port, closeAll });
@@ -168,7 +177,7 @@ async function runCanary(portArg, hostIp) {
     process.exit(2);
   }
   ensureRelaySocket();
-  const { port: shimPort, closeAll } = await startShimServer();
+  const { port: shimPort, closeAll } = await startShimServer(canaryPort);
   try {
     const nics = Object.keys(os.networkInterfaces()).sort().join(' ');
     let label = '';

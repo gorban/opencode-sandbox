@@ -1366,6 +1366,8 @@ def _build_and_examine(kind, host, context, containerfile, lock, arguments, valu
     if egress.canary:
         limit = attempts * BUILD_TIMEOUT + 600
         with CanaryListener(host, context, limit=limit) as listener:
+            if any(arg.endswith(f':{listener.port}') for arg in egress.proxy_args):
+                raise CheckError(f'Host canary listener port {listener.port} collided with build egress shim port')
             canary_args = ('--build-arg', 'NETWORK_CANARY=required', '--build-arg', f'CANARY_PORT={listener.port}',
                            '--build-arg', f'CANARY_NONCE={listener.nonce}')
             for _attempt in range(attempts):

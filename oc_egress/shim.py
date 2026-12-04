@@ -301,25 +301,48 @@ class LoopbackUdsShim:
             self._thread = None
 
 
+def _write_ready_file(ready_path: Path, port: int) -> None:
+    tmp_path = ready_path.with_name(f".{ready_path.name}.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(os.fspath(tmp_path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, f"{port}\n".encode("ascii"))
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    os.replace(tmp_path, ready_path)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the untrusted loopback TCP -> relay UDS shim until signalled."""
     parser = argparse.ArgumentParser(prog="oc_egress.shim")
     parser.add_argument("--relay-sock", required=True)
     parser.add_argument("--listen-port", type=int, default=0)
+    parser.add_argument("--ready-file", default=None)
     args = parser.parse_args(argv)
+    if not (0 <= args.listen_port <= 65535):
+        raise ValueError("listen-port must be between 0 and 65535")
     stop_event = threading.Event()
     previous: dict[int, Any] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         previous[int(sig)] = signal.signal(sig, lambda _signum, _frame: stop_event.set())
     shim = LoopbackUdsShim(Path(args.relay_sock), listen_host="127.0.0.1", listen_port=args.listen_port)
     try:
-        port = shim.start()
-        sys.stdout.write(f"READY port={port}\n")
-        sys.stdout.flush()
-        while not stop_event.is_set():
-            stop_event.wait(timeout=0.5)
+        try:
+            port = shim.start()
+            if args.ready_file is not None:
+                _write_ready_file(Path(args.ready_file), port)
+            sys.stdout.write(f"READY port={port}\n")
+            sys.stdout.flush()
+            while not stop_event.is_set():
+                stop_event.wait(timeout=0.5)
+        finally:
+            shim.stop()
     finally:
-        shim.stop()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
     return 0

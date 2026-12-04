@@ -7,6 +7,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1243,6 +1244,8 @@ def _restore_signals(previous: dict[int, Any]) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the confined Placement 4-D registries-only L7 relay server until revoked or signalled."""
     args = _build_relay_arg_parser().parse_args(argv)
+    if not (math.isfinite(args.auth_timeout) and args.auth_timeout > 0):
+        raise ValueError("auth-timeout must be a finite positive number")
     nonce = read_launch_nonce(Path(args.nonce_file))
     ports = frozenset(args.allow_port) if args.allow_port else frozenset({443})
     allowlist = StepAllowlist(
@@ -1277,14 +1280,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     relay_ref.append(relay)
     previous = _install_stop_signals(ctrl.revoked_event)
     try:
-        ctrl.bind()
-        relay.start()
-        ctrl.accept_once_and_authenticate(timeout_s=args.auth_timeout)
-        while not ctrl.revoked_event.is_set():
-            ctrl.revoked_event.wait(timeout=0.5)
+        try:
+            try:
+                ctrl.bind()
+                relay.start()
+                ctrl.accept_once_and_authenticate(timeout_s=args.auth_timeout)
+                while not ctrl.revoked_event.is_set():
+                    ctrl.revoked_event.wait(timeout=0.5)
+            finally:
+                relay.stop()
+        finally:
+            ctrl.close()
     finally:
-        relay.stop()
-        ctrl.close()
         _restore_signals(previous)
     return 0
 

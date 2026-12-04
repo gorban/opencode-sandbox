@@ -53,7 +53,7 @@ if str(REPO_ROOT) not in sys.path:
 CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
-EGRESS_SHIM_SHA256 = '4cfd888dc2c3a82e20a8f5824cacda90d9a2241d8c8680433d6d26909c50b31e'
+EGRESS_SHIM_SHA256 = 'cf4a8b786eec45160f54f4d9bea11e1515c25f065eb2e0015922ecb171c2ecd3'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
@@ -774,7 +774,7 @@ def record_read_path(kind, name, path):
         (_REGISTRY.config_paths if kind == 'config' else _REGISTRY.read_dirs).add(path)
 
 
-_BUILD_NETNS_PATH = re.compile(r'/run/user/[0-9]+/netns/netns-[0-9a-f-]+')
+_BUILD_NETNS_PATH = re.compile(rf'/run/user/{_TRUSTED["uid"]}/netns/netns-[0-9a-f-]+')
 _SHIM_CONTAINER_NAME = re.compile(re.escape(SHIM_NAME_PREFIX) + HEX32)
 _RELAY_CONTAINER_NAME = re.compile(re.escape(RELAY_NAME_PREFIX) + HEX32)
 _MCS_OPT_RE = re.compile(r'^label=level:(s0:c([0-9]{1,4}),c([0-9]{1,4}))$')
@@ -790,11 +790,14 @@ def _build_netns_key(document, name):
     if host_cfg.get('NetworkMode') != 'none' or state.get('Running') is not True:
         guard_refuse('the build egress shim must be a running --network=none container')
     pid = state.get('Pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        guard_refuse('the build egress shim has no running PID')
     key = net_settings.get('SandboxKey')
     if not isinstance(key, str) or not _abs_path(key):
         guard_refuse('the build egress shim has no valid SandboxKey path')
-    pid_netns = f'/proc/{pid}/ns/net' if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else ''
-    if key != pid_netns and not _BUILD_NETNS_PATH.fullmatch(key):
+    if key != f'/proc/{pid}/ns/net' and not _BUILD_NETNS_PATH.fullmatch(key):
+        if _REGISTRY.fake is None:
+            guard_refuse('the build egress shim SandboxKey is not a valid container netns path')
         checked_scratch_path(key)
     return key
 
@@ -1687,6 +1690,7 @@ def _egress_dirs_for_session(egress, session_id, with_shim=False):
         shim_dir=root / 'shim',
         seccomp_path=root / 'seccomp.json',
         shim_pkg_dir=(root / 'shim-pkg') if with_shim else None,
+        shim_ready_dir=(root / 'shim-ready') if with_shim else None,
     )
 
 
@@ -2135,7 +2139,9 @@ def _build_network_port(options, name):
 
 
 def _build_arg_allowed(value, recorded_port):
-    key, _, text = value.partition('=')
+    key, sep, text = value.partition('=')
+    if sep != '=':
+        return False
     if key in _BUILD_ARGS:
         return True
     if recorded_port is not None:
@@ -3839,8 +3845,8 @@ def _build_value_ok(word, value, build_args, recorded_port=None):
         if word == '--file' and value.lower().endswith('.in'):
             refuse('refused: a Containerfile named *.in is run through cpp by Podman (#include and #define add text nobody read): refused')
         return BUILD_PATH.fullmatch(value) is not None
-    name, _, text = value.partition('=')
-    if name in build_args:
+    name, sep, text = value.partition('=')
+    if sep != '=' or name in build_args:
         return False
     build_args.add(name)
     if name in BUILD_ARG_NAMES:
@@ -4181,6 +4187,17 @@ def check_source(slot, opts, src, ctx):
         refuse(f'refused: mount source for {ascii(slot.dst)} is not the one this step grants')
 
 
+def _granted_egress_source(kind, ctx):
+    if not ctx.session_id:
+        refuse('refused: the step takes the current session\'s egress directory and none was given')
+    leaf = 'sock' if kind == 'scratch-egress' else 'shim'
+    root = os.path.join(ctx.persistent, 'scratch', ctx.session_id)
+    top_info = strict_dir(root)
+    if top_info.st_uid != os.getuid() or stat.S_IMODE(top_info.st_mode) & 0o077:
+        refuse('refused: the scratch root is not a private directory owned by the user')
+    return os.path.join(root, 'egress', leaf)
+
+
 def _granted_source(kind, opts, src, ctx):
     """The source a slot of this kind grants (the caller compares it with the one given)."""
     if kind == 'app':
@@ -4194,14 +4211,7 @@ def _granted_source(kind, opts, src, ctx):
     if kind == 'scratch':
         return _granted_scratch(src, ctx)
     if kind in ('scratch-egress', 'scratch-shim'):
-        if not ctx.session_id:
-            refuse('refused: the step takes the current session\'s egress directory and none was given')
-        leaf = 'sock' if kind == 'scratch-egress' else 'shim'
-        root = os.path.join(ctx.persistent, 'scratch', ctx.session_id)
-        top_info = strict_dir(root)
-        if top_info.st_uid != os.getuid() or stat.S_IMODE(top_info.st_mode) & 0o077:
-            refuse('refused: the scratch root is not a private directory owned by the user')
-        return os.path.join(root, 'egress', leaf)
+        return _granted_egress_source(kind, ctx)
     refuse('refused: unknown mount source kind')
 
 
@@ -4267,6 +4277,19 @@ def _validate_mcs_level(mcs_raw):
     return match.group(1)
 
 
+def _check_egress_seccomp_file(seccomp):
+    try:
+        fd = os.open(seccomp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        refuse('refused: egress seccomp profile must be an existing private regular file')
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        refuse('refused: egress seccomp profile must be a private regular file owned by the user')
+
+
 def _validated_egress_security(step, session_id, persistent, egress_security):
     """Validate `(mcs_level, seccomp_path)` for a relayed step, or require None for non-relayed steps."""
     if not step.egress_step:
@@ -4283,6 +4306,7 @@ def _validated_egress_security(step, session_id, persistent, egress_security):
     expected = os.path.join(os.path.realpath(str(persistent)), 'scratch', session_id, 'egress', 'seccomp.json')
     if seccomp != expected:
         refuse('refused: egress seccomp profile must be the current session\'s seccomp.json')
+    _check_egress_seccomp_file(seccomp)
     return (mcs, seccomp)
 
 
@@ -5665,26 +5689,38 @@ ANNOTATION_VALUES = types.MappingProxyType({
     **derived_annotations(FIXED_FLAGS)})
 
 
-def annotation_problems(notes, egress_security=None):
+def _shown_text(value):
+    return ascii(value)[1:-1] if isinstance(value, str) else ascii(value)
+
+
+def _annotation_entry_problem(key, value, extra):
+    shown = _shown_text(value)[:60]
+    if isinstance(key, str) and key in extra:
+        return None if value == extra[key] else f'{key}={shown}'
+    pattern = ANNOTATION_VALUES.get(key) if isinstance(key, str) else None
+    if pattern is None:
+        return f'{_shown_text(key)}={shown}'
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        return f'{key}={shown}'
+    return None
+
+
+def annotation_problems(notes, egress_security=None, pids_limit=None):
     """The annotations of a container (a mapping) that are not exactly Podman's own: `key=value` for a key not in ANNOTATION_VALUES (every other `org.systemd.property.*`
     among them) and for a known key with another value, so that a refusal shows what Podman wrote. Sorted; empty when all is as expected."""
-    extra = (
-        {'io.podman.annotations.label': f'level:{egress_security[0]}',
-         'io.podman.annotations.seccomp': egress_security[1]}
-        if egress_security is not None else {}
-    )
-    bad = []
-    for key, value in (notes if isinstance(notes, dict) else {}).items():
-        if isinstance(key, str) and key in extra and value == extra[key]:
-            continue
-        pattern = ANNOTATION_VALUES.get(key) if isinstance(key, str) else None
-        shown = (ascii(value)[1:-1] if isinstance(value, str) else ascii(value))[:60]
-        if pattern is None:
-            bad.append(f'{ascii(key)[1:-1] if isinstance(key, str) else ascii(key)}={shown}')
-        elif not isinstance(value, str) or not pattern.fullmatch(value):
-            bad.append(f'{key}={shown}')
+    extra = {}
+    if egress_security is not None:
+        extra['io.podman.annotations.label'] = f'level:{egress_security[0]}'
+        extra['io.podman.annotations.seccomp'] = egress_security[1]
+    if pids_limit is not None:
+        extra['io.podman.annotations.pids-limit'] = str(pids_limit)
     if notes is not None and not isinstance(notes, dict):
-        bad.append('(not a mapping)')
+        return ['(not a mapping)']
+    bad = []
+    for key, value in (notes or {}).items():
+        problem = _annotation_entry_problem(key, value, extra)
+        if problem is not None:
+            bad.append(problem)
     return sorted(bad)
 
 
@@ -5926,6 +5962,43 @@ def _oci_root_problems(config, doc):
     return problems
 
 
+_EGRESS_ALLOWED_SOCKET_FAMILIES = frozenset((1, 2, 10, 16))
+
+
+def _socket_rule_restricted(rule):
+    args = rule.get('args')
+    if not isinstance(args, list) or not args:
+        return False
+    return any(
+        isinstance(a, dict) and a.get('index') == 0 and a.get('op') == 'SCMP_CMP_EQ'
+        and a.get('value') in _EGRESS_ALLOWED_SOCKET_FAMILIES
+        for a in args
+    )
+
+
+def _seccomp_rule_unrestricted_socket(rule):
+    if rule.get('action') != 'SCMP_ACT_ALLOW':
+        return False
+    names = rule.get('names') or ()
+    return ('socket' in names or 'socketpair' in names) and not _socket_rule_restricted(rule)
+
+
+def _oci_egress_seccomp_ok(seccomp):
+    """Verify the OCI seccomp profile enforces default-deny, restricts socket/socketpair families, and denies io_uring."""
+    if not isinstance(seccomp, dict) or seccomp.get('defaultAction') != 'SCMP_ACT_ERRNO':
+        return False
+    syscalls = seccomp.get('syscalls')
+    if not isinstance(syscalls, list):
+        return False
+    has_io_uring_deny = False
+    for rule in syscalls:
+        if not isinstance(rule, dict) or _seccomp_rule_unrestricted_socket(rule):
+            return False
+        if rule.get('action') == 'SCMP_ACT_ERRNO' and 'io_uring_setup' in (rule.get('names') or ()):
+            has_io_uring_deny = True
+    return has_io_uring_deny
+
+
 def _oci_linux_problems(config, linux, egress_security=None):
     """The `linux` section of the final OCI spec (namespaces, devices, seccomp, SELinux mount label, resources) and its hooks and annotations."""
     problems = []
@@ -5935,7 +6008,11 @@ def _oci_linux_problems(config, linux, egress_security=None):
     _expect(problems, not linux.get('devices') and not linux.get('sysctl') and not linux.get('uidMappings')
             and not linux.get('gidMappings'), 'OCI devices, sysctls or id mappings')
     _expect(problems, (linux.get('seccomp') or {}).get('defaultAction') == 'SCMP_ACT_ERRNO', 'OCI seccomp profile')
-    _expect(problems, bool(MOUNT_LABEL.fullmatch(str(linux.get('mountLabel') or ''))), 'OCI SELinux mount label')
+    mount_label = str(linux.get('mountLabel') or '')
+    _expect(problems, bool(MOUNT_LABEL.fullmatch(mount_label)), 'OCI SELinux mount label')
+    if egress_security is not None:
+        _expect(problems, mount_label.endswith(':' + egress_security[0]), 'OCI SELinux mount MCS label does not match the egress relay')
+        _expect(problems, _oci_egress_seccomp_ok(linux.get('seccomp')), 'OCI egress seccomp socket-family rules')
     resources = linux.get('resources') or {}
     _expect(problems, (resources.get('memory') or {}).get('limit') == 4 * 1024 ** 3 and (resources.get('pids') or {}).get('limit') == 1024,
             'OCI memory or pids limit')
@@ -6215,6 +6292,110 @@ def _read_back_problems(document, args, step, spec, left, egress_security=None):
         if not host_dir_empty(source):
             problems.append('/run/secrets is not empty')
     return problems
+
+
+def _egress_inspect_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, session_label):
+    problems = []
+    host = doc.get('HostConfig') or {}
+    config = doc.get('Config') or {}
+    _expect(problems, doc.get('Name') == name, 'name')
+    _expect(problems, doc.get('OCIRuntime') == 'crun', 'the OCI runtime is not crun')
+    _expect(problems, host.get('NetworkMode') == expected_network, f'network mode ({ascii(host.get("NetworkMode"))})')
+    _expect(problems, host.get('ReadonlyRootfs') is True and host.get('Privileged') is False, 'readonly or privileged')
+    _expect(problems, not host.get('CapAdd') and not host.get('Devices'), 'capabilities or devices')
+    _expect(problems, host.get('AutoRemove') is True, 'autoremove')
+    _expect(problems, host.get('Memory') == 512 * 1024 ** 2 and host.get('PidsLimit') == 128, 'memory or pids limit')
+    _expect(problems, sorted(host.get('SecurityOpt') or []) == sorted(_expected_security_opts(egress_sec)), 'security options')
+    proc_label = str(doc.get('ProcessLabel') or '')
+    _expect(problems, bool(PROCESS_LABEL.fullmatch(proc_label)) and proc_label.endswith(':' + egress_sec[0]), 'SELinux MCS label')
+    _expect(problems, doc.get('Path') == expected_cmd[0] and (doc.get('Args') or []) == list(expected_cmd[1:]), 'command')
+    _expect(problems, (config.get('Labels') or {}).get(LABEL_KEY) == session_label.split('=', 1)[1], 'label')
+    bad_notes = annotation_problems(config.get('Annotations') or {}, egress_security=egress_sec, pids_limit='128')
+    _expect(problems, not bad_notes, 'annotations: ' + ','.join(bad_notes)[:200])
+    problems += _inspect_mount_problems(doc, host, mount_objs)
+    return problems
+
+
+def _egress_oci_namespaces_ok(namespaces, expected_network):
+    if sorted(str(n.get('type')) for n in namespaces) != ['cgroup', 'ipc', 'mount', 'network', 'pid', 'uts']:
+        return False
+    for entry in namespaces:
+        path = entry.get('path')
+        if not path:
+            continue
+        if expected_network != 'pasta' or entry.get('type') != 'network' or not _BUILD_NETNS_PATH.fullmatch(str(path)):
+            return False
+    return True
+
+
+def _egress_oci_process_problems(process, egress_sec, expected_cmd):
+    problems = []
+    _expect(problems, process.get('args') == list(expected_cmd), 'OCI process args')
+    _expect(problems, process.get('noNewPrivileges') is True, 'OCI no-new-privileges')
+    _expect(problems, all(not v for v in (process.get('capabilities') or {}).values()), 'OCI capabilities')
+    selinux_label = str(process.get('selinuxLabel') or '')
+    _expect(problems, bool(PROCESS_LABEL.fullmatch(selinux_label)) and selinux_label.endswith(':' + egress_sec[0]), 'OCI SELinux MCS label')
+    _expect(problems, not process.get('apparmorProfile') and not process.get('terminal'), 'OCI apparmor or terminal')
+    return problems
+
+
+def _egress_oci_problems(config, doc, expected_network, egress_sec, mount_objs, expected_cmd):
+    if not isinstance(config, dict):
+        return ['the OCI config is not an object'], []
+    linux = config.get('linux') or {}
+    problems = _egress_oci_process_problems(config.get('process') or {}, egress_sec, expected_cmd)
+    problems += _oci_root_problems(config, doc)
+    _expect(problems, _egress_oci_namespaces_ok(linux.get('namespaces') or [], expected_network), 'OCI namespaces')
+    _expect(problems, not linux.get('devices') and not linux.get('sysctl') and not config.get('hooks'), 'OCI devices, sysctls or hooks')
+    mount_label = str(linux.get('mountLabel') or '')
+    _expect(problems, bool(MOUNT_LABEL.fullmatch(mount_label)) and mount_label.endswith(':' + egress_sec[0]), 'OCI SELinux mount MCS label')
+    _expect(problems, _oci_egress_seccomp_ok(linux.get('seccomp')), 'OCI egress seccomp rules')
+    resources = linux.get('resources') or {}
+    _expect(problems, (resources.get('memory') or {}).get('limit') == 512 * 1024 ** 2 and (resources.get('pids') or {}).get('limit') == 128, 'OCI limits')
+    bad_notes = annotation_problems(config.get('annotations') or {}, egress_security=egress_sec, pids_limit='128')
+    _expect(problems, not bad_notes, 'OCI annotations: ' + ','.join(bad_notes))
+    secrets_sources = []
+    problems += _oci_mount_problems(config, doc, mount_objs, secrets_sources)
+    return problems, secrets_sources
+
+
+def _read_egress_oci_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, left):
+    path = record_oci_config(doc, name)
+    c_status, text, _ = run_command(host_command([CAT_PATH, path]), timeout=left())
+    if c_status != 0 or len(text) > OCI_CONFIG_LIMIT:
+        return ['the OCI config could not be read']
+    oci_probs, secrets_sources = _egress_oci_problems(
+        json.loads(text.decode('utf-8')), doc, expected_network, egress_sec, mount_objs, expected_cmd
+    )
+    for source in secrets_sources:
+        record_read_path('dir', name, source)
+        if not host_dir_empty(source):
+            oci_probs.append('/run/secrets is not empty')
+    return oci_probs
+
+
+def verify_egress_container(name, *, expected_network, expected_mcs, expected_seccomp, expected_mounts, expected_cmd,
+                            session_label, timeout=30.0):
+    """Run `podman init`, inspect, and OCI `config.json` read-back on a confined relay or build shim container."""
+    deadline = time.monotonic() + timeout
+    left = lambda: max(5.0, deadline - time.monotonic())
+    status, _, err = run_command(host_command([PODMAN, 'init', name]), timeout=left())
+    if status != 0:
+        refuse(f'refused: Podman could not initialise {name}: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+    status, out, _ = run_command(host_command([PODMAN, 'inspect', '--type', 'container', '--format', 'json', name]),
+                                 timeout=left())
+    problems = ['inspect failed']
+    if status == 0:
+        try:
+            doc = json.loads(out.decode('utf-8'))[0]
+            egress_sec = (expected_mcs, expected_seccomp)
+            mount_objs = [Mount(src, dst, opts) for src, dst, opts in expected_mounts]
+            problems = _egress_inspect_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, session_label)
+            problems += _read_egress_oci_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, left)
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError, PodmanRefused):
+            problems = ['unreadable inspect or OCI output']
+    if problems:
+        refuse(f'refused: {name} differs from the confined egress specification (' + ascii('; '.join(problems[:4])) + ')')
 
 
 def create_box(spec, *, extra_env=(), timeout=60.0, session=None, egress_security=None, **context):
@@ -6585,6 +6766,8 @@ def _run_relay_canary(image_id, node_root):
         lines['status'] = str(status)
         lines['canary_hits'] = str(len(hits))
         lines['canary_lost'] = 'none' if lost is None else lost
+        lines['expected_mcs'] = relay.mcs_level
+        lines['expected_host_ip'] = '1' if relay.host_canary_ip else '0'
         return lines
     finally:
         remove_scratch_tree(str(listener_parent))
@@ -6647,18 +6830,29 @@ def _canary_none_problems(results):
     return problems
 
 
+_DIRECT_REFUSAL_CODES = frozenset(('ECONNREFUSED', 'ENETUNREACH', 'EACCES', 'EPERM'))
+
+
 def _canary_relay_problems(row):
-    """What the relayed canary box's row must show: `--network=none` (`lo` only), direct host probes refused, every disallowed proxy probe returned uniform 403, and host listener saw 0 hits."""
+    """What the relayed canary box's row must show: `--network=none` (`lo` only), matching MCS label, direct host probes refused with explicit errno, every disallowed proxy probe returned uniform 403, and host listener saw 0 hits."""
     problems = []
     if row.get('nics', '').split() != ['lo']:
         problems.append('relay: the relayed box has a network interface other than lo')
-    if row.get('direct_loopback') == 'connected' or row.get('direct_host') == 'connected':
-        problems.append('relay: direct TCP reached the host canary listener')
+    expected_mcs = row.get('expected_mcs')
+    if expected_mcs and not str(row.get('label', '')).endswith(':' + expected_mcs):
+        problems.append(f'relay: SELinux MCS label does not match relay ({ascii(row.get("label"))})')
+    if row.get('direct_loopback') not in _DIRECT_REFUSAL_CODES:
+        problems.append(f'relay: direct_loopback was not refused ({ascii(row.get("direct_loopback"))})')
+    expect_host = row.get('expected_host_ip') != '0'
+    host_direct_ok = _DIRECT_REFUSAL_CODES if expect_host else frozenset(('skipped',))
+    if row.get('direct_host') not in host_direct_ok:
+        problems.append(f'relay: direct_host was not refused ({ascii(row.get("direct_host"))})')
     for key in ('proxy_loopback', 'proxy_host_mapped', 'proxy_metadata', 'proxy_rfc1918', 'proxy_disallowed'):
         if row.get(key) != 'uniform_403':
             problems.append(f'relay: {key} did not return uniform 403 ({ascii(row.get(key))})')
-    if row.get('proxy_host') not in ('uniform_403', 'skipped'):
-        problems.append(f'relay: proxy_host did not return uniform 403 ({ascii(row.get("proxy_host"))})')
+    expected_proxy_host = 'uniform_403' if expect_host else 'skipped'
+    if row.get('proxy_host') != expected_proxy_host:
+        problems.append(f'relay: proxy_host did not match {expected_proxy_host} ({ascii(row.get("proxy_host"))})')
     if row.get('canary_hits') != '0':
         problems.append(f'relay: host canary listener recorded hits ({ascii(row.get("canary_hits"))})')
     if row.get('canary_lost') != 'none':

@@ -2446,6 +2446,16 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
             t_sig.join(timeout=3.0)
             self.assertEqual(rc2, 0)
 
+            for bad_timeout in ("0", "-1", "nan", "inf"):
+                with self.assertRaises(ValueError):
+                    relay_mod.main(
+                        [
+                            "--instance-id", "inst-bad", "--egress-sock", os.fspath(egress_sock2),
+                            "--ctrl-sock", os.fspath(ctrl_sock2), "--nonce-file", os.fspath(nonce_dir / "control.nonce"),
+                            "--step", "resolve", "--allow-host", "registry.npmjs.org", "--auth-timeout", bad_timeout,
+                        ]
+                    )
+
         with (
             patch.object(sys, "argv", ["oc_egress.relay", "--help"]),
             contextlib.redirect_stdout(io.StringIO()),
@@ -2481,14 +2491,39 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
 
             t = threading.Thread(target=_trigger, daemon=True)
             t.start()
+            ready_file = Path(tmp) / "ready"
             with (
                 patch("oc_egress.shim.signal.signal", side_effect=_capture_sig),
                 contextlib.redirect_stdout(buf),
             ):
-                rc = shim_mod.main(["--relay-sock", os.fspath(relay_sock), "--listen-port", "0"])
+                rc = shim_mod.main(
+                    ["--relay-sock", os.fspath(relay_sock), "--listen-port", "0", "--ready-file", os.fspath(ready_file)]
+                )
             t.join(timeout=3.0)
             self.assertEqual(rc, 0)
             self.assertRegex(buf.getvalue().strip(), r"^READY port=[1-9]\d*$")
+            self.assertEqual(ready_file.read_text(encoding="ascii").strip(), buf.getvalue().strip().split("=", 1)[1])
+
+            # Without --ready-file also works, and invalid ports / ready-file write errors fail closed.
+            buf2 = io.StringIO()
+            t2 = threading.Thread(
+                target=lambda: (time.sleep(0.05), installed[int(signal.SIGTERM)](signal.SIGTERM, None)),
+                daemon=True,
+            )
+            t2.start()
+            with (
+                patch("oc_egress.shim.signal.signal", side_effect=_capture_sig),
+                contextlib.redirect_stdout(buf2),
+            ):
+                self.assertEqual(shim_mod.main(["--relay-sock", os.fspath(relay_sock), "--listen-port", "0"]), 0)
+            t2.join(timeout=3.0)
+
+            for bad_port in ("-1", "65536"):
+                with self.assertRaises(ValueError):
+                    shim_mod.main(["--relay-sock", os.fspath(relay_sock), "--listen-port", bad_port])
+            with patch("oc_egress.shim.os.fsync", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    shim_mod._write_ready_file(Path(tmp) / "fail-ready", 18080)
 
         with (
             patch.object(sys, "argv", ["oc_egress.shim", "--help"]),

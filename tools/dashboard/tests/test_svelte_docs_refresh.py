@@ -509,7 +509,10 @@ class BoxArgv(unittest.TestCase):
         sock_dir, shim_dir = egress_root / 'sock', egress_root / 'shim'
         for d in (egress_root, sock_dir, shim_dir):
             d.mkdir(mode=0o700, exist_ok=True)
-        sec = ('s0:c100,c200', str(egress_root / 'seccomp.json'))
+        seccomp_file = egress_root / 'seccomp.json'
+        seccomp_file.write_text('{}', encoding='utf-8')
+        os.chmod(seccomp_file, 0o600)
+        sec = ('s0:c100,c200', str(seccomp_file))
         base_spec = self.spec('install')
         relayed = box.RunSpec(
             step=base_spec.step,

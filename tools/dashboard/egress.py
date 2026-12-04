@@ -6,8 +6,10 @@ itself has `--network=none`) and reaches the outside world exclusively through a
 confined `oc_egress` L7 `registries-only` relay container.
 
 Nothing here weakens `box.py`'s Podman guard: every Podman invocation goes through `box.host_command`
-and `box.run_command`, every container carries the session's label and a closed name prefix, and
-every mount source lies strictly below the current session's scratch directory.
+and `box.run_command`, every container carries the session's label and a closed name prefix, every
+relay and shim container is verified via `check_mounts_conf()`, `podman init`, `inspect`, and OCI
+`config.json` read-back before `podman start`, and every mount source lies strictly below the current
+session's scratch directory.
 """
 
 from __future__ import annotations
@@ -18,7 +20,6 @@ import hashlib
 import json
 import os
 import pathlib
-import re
 import shutil
 import stat
 import threading
@@ -52,10 +53,12 @@ RELAY_IMAGE_REF = (
 )
 RELAY_PYTHON_BIN = '/usr/local/bin/python3'
 RELAY_PKG_MOUNT_TARGET = '/opt/oc_egress'
+SHIM_READY_MOUNT_TARGET = '/run/shim-ready'
+SHIM_READY_FILE_IN_CONTAINER = SHIM_READY_MOUNT_TARGET + '/ready'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
 EGRESS_SHIM_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'egress-shim.mjs'
-EGRESS_SHIM_SHA256 = '4cfd888dc2c3a82e20a8f5824cacda90d9a2241d8c8680433d6d26909c50b31e'
+EGRESS_SHIM_SHA256 = 'cf4a8b786eec45160f54f4d9bea11e1515c25f065eb2e0015922ecb171c2ecd3'
 RELAY_SOCK_IN_CONTAINER = RELAY_EGRESS_MOUNT_TARGET + '/relay.sock'
 CTRL_SOCK_IN_CONTAINER = RELAY_CTRL_MOUNT_TARGET + '/hostview.sock'
 NONCE_FILE_IN_CONTAINER = RELAY_NONCE_MOUNT_TARGET + '/control.nonce'
@@ -64,7 +67,15 @@ RELAY_NAME_PREFIX = 'oc-dashboard-relay-'
 SHIM_NAME_PREFIX = 'oc-dashboard-shim-'
 RELAY_PIDS_LIMIT = '128'
 RELAY_MEMORY = '512m'
+RELAY_MEMORY_BYTES = 512 * 1024 * 1024
 RELAY_TMPFS = '/tmp:rw,size=64m'
+SECURITY_OPT_FLAG = '--security-opt'
+UTF8_ENCODING = 'utf-8'
+ASCII_ENCODING = 'ascii'
+DECODE_ERRORS = 'replace'
+MOUNT_RO_Z = 'ro,Z'
+MOUNT_RW_Z = 'rw,Z'
+NPM_REGISTRY_HOST = 'registry.npmjs.org'
 RELAY_ENV = (
     ('HOME', '/tmp'),
     ('LANG', 'C.UTF-8'),
@@ -78,11 +89,11 @@ SHIM_ENTRY = RELAY_PKG_MOUNT_TARGET + '/run_shim.py'
 _RELAY_BOOTSTRAP = (
     f"import sys\nsys.path.insert(0, {RELAY_PKG_MOUNT_TARGET!r})\n"
     "from oc_egress.relay import main\nraise SystemExit(main())\n"
-).encode('ascii')
+).encode(ASCII_ENCODING)
 _SHIM_BOOTSTRAP = (
     f"import sys\nsys.path.insert(0, {RELAY_PKG_MOUNT_TARGET!r})\n"
     "from oc_egress.shim import main\nraise SystemExit(main())\n"
-).encode('ascii')
+).encode(ASCII_ENCODING)
 SHIM_BUILD_PORT = 18080
 SOCK_READY_TIMEOUT_S = 15.0
 HOST_SECCOMP_DEFAULT = '/usr/share/containers/seccomp.json'
@@ -106,12 +117,12 @@ OC_EGRESS_FILES = (
 DASHBOARD_ALLOWLISTS = types.MappingProxyType({
     'resolve': StepAllowlist(
         'resolve',
-        frozenset({'registry.npmjs.org'}),
+        frozenset({NPM_REGISTRY_HOST}),
         frozenset({443}),
     ),
     'refresh-install': StepAllowlist(
         'refresh-install',
-        frozenset({'registry.npmjs.org'}),
+        frozenset({NPM_REGISTRY_HOST}),
         frozenset({443}),
     ),
     'image-build-userspace': StepAllowlist(
@@ -132,14 +143,13 @@ DASHBOARD_ALLOWLISTS = types.MappingProxyType({
     ),
     'canary-relay': StepAllowlist(
         'canary-relay',
-        frozenset({'registry.npmjs.org'}),
+        frozenset({NPM_REGISTRY_HOST}),
         frozenset({443}),
     ),
 })
 
 BUILD_PROXY_KEYS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
 BUILD_NOPROXY_KEYS = ('no_proxy', 'NO_PROXY')
-BUILD_PROXY_URL_RE = re.compile(r'^http://127\.0\.0\.1:([1-9][0-9]{0,4})$')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,6 +164,7 @@ class EgressDirs:
     shim_dir: pathlib.Path
     seccomp_path: pathlib.Path
     shim_pkg_dir: pathlib.Path | None = None
+    shim_ready_dir: pathlib.Path | None = None
 
 
 def allowlist_for(step_name: str) -> StepAllowlist:
@@ -203,6 +214,62 @@ def shim_command_for(listen_port: int) -> tuple[str, ...]:
         RELAY_SOCK_IN_CONTAINER,
         '--listen-port',
         str(listen_port),
+        '--ready-file',
+        SHIM_READY_FILE_IN_CONTAINER,
+    )
+
+
+def _common_egress_create_head(
+    name: str,
+    session_label: str,
+    seccomp_path: pathlib.Path,
+    mcs: str,
+    network_arg: str,
+    env_pairs: tuple[tuple[str, str], ...],
+) -> list[str]:
+    args = [
+        'create',
+        '--rm',
+        '--pull=never',
+        '--cap-drop=all',
+        SECURITY_OPT_FLAG, 'no-new-privileges',
+        SECURITY_OPT_FLAG, f'label=level:{mcs}',
+        SECURITY_OPT_FLAG, f'seccomp={seccomp_path}',
+        '--read-only',
+        '--tmpfs', RELAY_TMPFS,
+        '--pids-limit', RELAY_PIDS_LIMIT,
+        '--memory', RELAY_MEMORY,
+        '--http-proxy=false',
+        '--no-hosts',
+        '--stop-signal=SIGTERM',
+        '--stop-timeout=10',
+        network_arg,
+        '--name', name,
+        '--label', session_label,
+    ]
+    for key, value in env_pairs:
+        args.extend(['--env', f'{key}={value}'])
+    return args
+
+
+def relay_mounts_for(dirs: EgressDirs) -> tuple[tuple[str, str, str], ...]:
+    """Exact `(src, dst, opts)` mount list of the Placement 4-D relay container."""
+    return (
+        (str(dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, MOUNT_RW_Z),
+        (str(dirs.ctrl_dir), RELAY_CTRL_MOUNT_TARGET, MOUNT_RW_Z),
+        (str(dirs.nonce_dir), RELAY_NONCE_MOUNT_TARGET, MOUNT_RO_Z),
+        (str(dirs.pkg_dir), RELAY_PKG_MOUNT_TARGET, MOUNT_RO_Z),
+    )
+
+
+def shim_mounts_for(dirs: EgressDirs) -> tuple[tuple[str, str, str], ...]:
+    """Exact `(src, dst, opts)` mount list of the `--network=none` build shim container."""
+    if dirs.shim_pkg_dir is None or dirs.shim_ready_dir is None:
+        raise ValueError('shim_pkg_dir and shim_ready_dir are required for build shim container')
+    return (
+        (str(dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, 'ro'),
+        (str(dirs.shim_pkg_dir), RELAY_PKG_MOUNT_TARGET, MOUNT_RO_Z),
+        (str(dirs.shim_ready_dir), SHIM_READY_MOUNT_TARGET, MOUNT_RW_Z),
     )
 
 
@@ -216,37 +283,17 @@ def build_relay_create_args(
 ) -> list[str]:
     """Build the exact closed `podman create` argv for the Placement 4-D relay container."""
     mcs = validate_mcs_level(mcs_level)
-    name = f'{RELAY_NAME_PREFIX}{session_id}'
-    args = [
-        'create',
-        '--rm',
-        '--pull=never',
-        '--cap-drop=all',
-        '--security-opt', 'no-new-privileges',
-        '--security-opt', f'label=level:{mcs}',
-        '--security-opt', f'seccomp={dirs.seccomp_path}',
-        '--read-only',
-        '--tmpfs', RELAY_TMPFS,
-        '--pids-limit', RELAY_PIDS_LIMIT,
-        '--memory', RELAY_MEMORY,
-        '--http-proxy=false',
-        '--no-hosts',
-        '--stop-signal=SIGTERM',
-        '--stop-timeout=10',
+    args = _common_egress_create_head(
+        f'{RELAY_NAME_PREFIX}{session_id}',
+        session_label,
+        dirs.seccomp_path,
+        mcs,
         RELAY_NETWORK_ARG,
-        '--name', name,
-        '--label', session_label,
-    ]
-    for key, value in RELAY_ENV:
-        args.extend(['--env', f'{key}={value}'])
-    args.extend([
-        '-v', f'{dirs.sock_dir}:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z',
-        '-v', f'{dirs.ctrl_dir}:{RELAY_CTRL_MOUNT_TARGET}:rw,Z',
-        '-v', f'{dirs.nonce_dir}:{RELAY_NONCE_MOUNT_TARGET}:ro,Z',
-        '-v', f'{dirs.pkg_dir}:{RELAY_PKG_MOUNT_TARGET}:ro,Z',
-        image_id,
-        *relay_command_for(step_name, session_id),
-    ])
+        RELAY_ENV,
+    )
+    for src, dst, opts in relay_mounts_for(dirs):
+        args.extend(['-v', f'{src}:{dst}:{opts}'])
+    args.extend([image_id, *relay_command_for(step_name, session_id)])
     return args
 
 
@@ -259,38 +306,19 @@ def build_shim_create_args(
     listen_port: int = SHIM_BUILD_PORT,
 ) -> list[str]:
     """Build the exact closed `podman create` argv for the `--network=none` build-netns shim."""
-    if dirs.shim_pkg_dir is None:
-        raise ValueError('shim_pkg_dir is required for build shim container')
+    mounts = shim_mounts_for(dirs)
     mcs = validate_mcs_level(mcs_level)
-    name = f'{SHIM_NAME_PREFIX}{session_id}'
-    args = [
-        'create',
-        '--rm',
-        '--pull=never',
-        '--cap-drop=all',
-        '--security-opt', 'no-new-privileges',
-        '--security-opt', f'label=level:{mcs}',
-        '--security-opt', f'seccomp={dirs.seccomp_path}',
-        '--read-only',
-        '--tmpfs', RELAY_TMPFS,
-        '--pids-limit', RELAY_PIDS_LIMIT,
-        '--memory', RELAY_MEMORY,
-        '--http-proxy=false',
-        '--no-hosts',
-        '--stop-signal=SIGTERM',
-        '--stop-timeout=10',
+    args = _common_egress_create_head(
+        f'{SHIM_NAME_PREFIX}{session_id}',
+        session_label,
+        dirs.seccomp_path,
+        mcs,
         '--network=none',
-        '--name', name,
-        '--label', session_label,
-    ]
-    for key, value in SHIM_ENV:
-        args.extend(['--env', f'{key}={value}'])
-    args.extend([
-        '-v', f'{dirs.sock_dir}:{RELAY_EGRESS_MOUNT_TARGET}:ro',
-        '-v', f'{dirs.shim_pkg_dir}:{RELAY_PKG_MOUNT_TARGET}:ro,Z',
-        image_id,
-        *shim_command_for(listen_port),
-    ])
+        SHIM_ENV,
+    )
+    for src, dst, opts in mounts:
+        args.extend(['-v', f'{src}:{dst}:{opts}'])
+    args.extend([image_id, *shim_command_for(listen_port)])
     return args
 
 
@@ -303,6 +331,10 @@ def build_proxy_args(listen_port: int) -> list[str]:
     for key in BUILD_NOPROXY_KEYS:
         words.extend(['--build-arg', f'{key}='])
     return words
+
+
+def _decode_stderr(err: bytes) -> str:
+    return ascii(err.decode(UTF8_ENCODING, DECODE_ERRORS).strip()[:200])
 
 
 def _read_regular_bytes(path: pathlib.Path, limit: int) -> bytes:
@@ -379,26 +411,33 @@ def prepare_egress_dirs(
     """Create private per-session egress directories, seccomp profile, launch nonce, and staged files."""
     root = session_scratch / 'egress'
     os.mkdir(root, 0o700)
-    sock_dir = root / 'sock'
-    ctrl_dir = root / 'ctrl'
-    nonce_dir = root / 'nonce'
-    pkg_dir = root / 'pkg'
-    shim_dir = root / 'shim'
-    for directory in (sock_dir, ctrl_dir, nonce_dir, pkg_dir, shim_dir):
-        os.mkdir(directory, 0o700)
-    shim_pkg_dir: pathlib.Path | None = None
-    if with_build_shim:
-        shim_pkg_dir = root / 'shim-pkg'
-        os.mkdir(shim_pkg_dir, 0o700)
-        stage_oc_egress_package(shim_pkg_dir, repo_root=repo_root)
-    stage_oc_egress_package(pkg_dir, repo_root=repo_root)
-    stage_egress_shim(shim_dir, source=shim_source, expected_sha256=shim_sha256)
-    seccomp_path = root / 'seccomp.json'
-    write_seccomp_profile(
-        seccomp_path,
-        base_path=base_seccomp_path or pathlib.Path(HOST_SECCOMP_DEFAULT),
-    )
-    nonce = write_launch_nonce(nonce_dir)
+    try:
+        sock_dir = root / 'sock'
+        ctrl_dir = root / 'ctrl'
+        nonce_dir = root / 'nonce'
+        pkg_dir = root / 'pkg'
+        shim_dir = root / 'shim'
+        for directory in (sock_dir, ctrl_dir, nonce_dir, pkg_dir, shim_dir):
+            os.mkdir(directory, 0o700)
+        shim_pkg_dir: pathlib.Path | None = None
+        shim_ready_dir: pathlib.Path | None = None
+        if with_build_shim:
+            shim_pkg_dir = root / 'shim-pkg'
+            shim_ready_dir = root / 'shim-ready'
+            os.mkdir(shim_pkg_dir, 0o700)
+            os.mkdir(shim_ready_dir, 0o700)
+            stage_oc_egress_package(shim_pkg_dir, repo_root=repo_root)
+        stage_oc_egress_package(pkg_dir, repo_root=repo_root)
+        stage_egress_shim(shim_dir, source=shim_source, expected_sha256=shim_sha256)
+        seccomp_path = root / 'seccomp.json'
+        write_seccomp_profile(
+            seccomp_path,
+            base_path=base_seccomp_path or pathlib.Path(HOST_SECCOMP_DEFAULT),
+        )
+        nonce = write_launch_nonce(nonce_dir)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
     dirs = EgressDirs(
         root=root,
         sock_dir=sock_dir,
@@ -408,6 +447,7 @@ def prepare_egress_dirs(
         shim_dir=shim_dir,
         seccomp_path=seccomp_path,
         shim_pkg_dir=shim_pkg_dir,
+        shim_ready_dir=shim_ready_dir,
     )
     return dirs, nonce
 
@@ -425,6 +465,33 @@ def _wait_for_socket_file(path: pathlib.Path, timeout_s: float) -> None:
     raise TimeoutError(f'timed out waiting for Unix socket {path.name}')
 
 
+def _read_ready_port(path: pathlib.Path) -> str | None:
+    try:
+        return _read_regular_bytes(path, 64).decode(ASCII_ENCODING, DECODE_ERRORS).strip()
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+
+
+def _wait_for_shim_ready(
+    box_mod,
+    ready_path: pathlib.Path,
+    shim_name: str,
+    expected_port: int,
+    timeout_s: float,
+) -> dict:
+    """Poll until the build shim writes its bound port to `ready_path` and stays running."""
+    wanted = str(expected_port)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        doc = _inspect_container_doc(box_mod, shim_name)
+        if (doc.get('State') or {}).get('Running') is not True:
+            box_mod.refuse('refused: build egress shim exited before becoming ready')
+        if _read_ready_port(ready_path) == wanted:
+            return doc
+        time.sleep(0.05)
+    box_mod.refuse('refused: timed out waiting for build egress shim readiness')
+
+
 def _inspect_container_doc(box_mod, container_name: str, timeout: float = 20.0) -> dict:
     status, out, _ = box_mod.run_command(
         box_mod.host_command([box_mod.PODMAN, 'inspect', '--type', 'container', '--format', 'json', container_name]),
@@ -433,7 +500,7 @@ def _inspect_container_doc(box_mod, container_name: str, timeout: float = 20.0) 
     if status != 0:
         box_mod.refuse(f'refused: Podman could not inspect {container_name}')
     try:
-        docs = json.loads(out.decode('utf-8'))
+        docs = json.loads(out.decode(UTF8_ENCODING))
         if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
             raise ValueError('empty inspect list')
         return docs[0]
@@ -447,7 +514,7 @@ def resolve_relay_image(box_mod, image_ref: str = RELAY_IMAGE_REF) -> str:
         box_mod.host_command([box_mod.PODMAN, 'image', 'inspect', '--format', '{{.Id}}', image_ref]),
         timeout=30.0,
     )
-    ident = out.decode('ascii', 'replace').strip()
+    ident = out.decode(ASCII_ENCODING, DECODE_ERRORS).strip()
     if status != 0 or not box_mod.IMAGE_ID.fullmatch(ident):
         box_mod.refuse(
             'refused: the pinned egress relay image is not in local Podman storage '
@@ -463,6 +530,15 @@ def primary_host_ipv4(snapshot) -> str:
         if ip.version == 4 and not ip.is_loopback and not ip.is_link_local
     )
     return candidates[0] if candidates else ''
+
+
+def _run_teardown_step(fn, deferred: list[BaseException]) -> object:
+    try:
+        return fn()
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            deferred.append(exc)
+        return False
 
 
 class RelaySession:
@@ -509,16 +585,26 @@ class RelaySession:
             self._box.host_command([self._box.PODMAN, *create_args]), timeout=60.0
         )
         if status != 0:
-            self._box.refuse('refused: Podman could not create the egress relay: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+            self._box.refuse('refused: Podman could not create the egress relay: ' + _decode_stderr(err))
+        self._box.verify_egress_container(
+            self.relay_name,
+            expected_network='pasta',
+            expected_mcs=self.mcs_level,
+            expected_seccomp=str(dirs.seccomp_path),
+            expected_mounts=relay_mounts_for(dirs),
+            expected_cmd=relay_command_for(self.step_name, self.session.id),
+            session_label=self.session.label,
+        )
         status, _, err = self._box.run_command(
             self._box.host_command([self._box.PODMAN, 'start', self.relay_name]), timeout=30.0
         )
         if status != 0:
-            self._box.refuse('refused: Podman could not start the egress relay: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+            self._box.refuse('refused: Podman could not start the egress relay: ' + _decode_stderr(err))
         doc = _inspect_container_doc(self._box, self.relay_name)
-        pid = (doc.get('State') or {}).get('Pid')
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            self._box.refuse('refused: egress relay container has no running PID')
+        state = doc.get('State') or {}
+        pid = state.get('Pid')
+        if state.get('Running') is not True or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            self._box.refuse('refused: egress relay container is not running')
         try:
             _wait_for_socket_file(dirs.ctrl_dir / 'hostview.sock', self._ready_timeout_s)
             _wait_for_socket_file(dirs.sock_dir / 'relay.sock', self._ready_timeout_s)
@@ -529,7 +615,12 @@ class RelaySession:
             ctrl_sock = self._connect_control(dirs.ctrl_dir, 'hostview.sock', pid)
         except (OSError, ValueError) as exc:
             self._box.refuse(f'refused: egress control channel authentication failed: {exc}')
-        self._ctrl_client = HostViewControlClient(ctrl_sock, self._backend, nonce)
+        try:
+            self._ctrl_client = HostViewControlClient(ctrl_sock, self._backend, nonce)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                ctrl_sock.close()
+            raise
         try:
             snap = self._ctrl_client.authenticate_and_push_initial()
         except (OSError, ValueError) as exc:
@@ -552,13 +643,28 @@ class RelaySession:
             self._box.host_command([self._box.PODMAN, *create_args]), timeout=60.0
         )
         if status != 0:
-            self._box.refuse('refused: Podman could not create the build egress shim: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+            self._box.refuse('refused: Podman could not create the build egress shim: ' + _decode_stderr(err))
+        self._box.verify_egress_container(
+            self.shim_name,
+            expected_network='none',
+            expected_mcs=self.mcs_level,
+            expected_seccomp=str(dirs.seccomp_path),
+            expected_mounts=shim_mounts_for(dirs),
+            expected_cmd=shim_command_for(self.shim_port),
+            session_label=self.session.label,
+        )
         status, _, err = self._box.run_command(
             self._box.host_command([self._box.PODMAN, 'start', self.shim_name]), timeout=30.0
         )
         if status != 0:
-            self._box.refuse('refused: Podman could not start the build egress shim: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
-        doc = _inspect_container_doc(self._box, self.shim_name)
+            self._box.refuse('refused: Podman could not start the build egress shim: ' + _decode_stderr(err))
+        doc = _wait_for_shim_ready(
+            self._box,
+            dirs.shim_ready_dir / 'ready',
+            self.shim_name,
+            self.shim_port,
+            self._ready_timeout_s,
+        )
         self.sandbox_key = self._box.record_build_netns(doc, self.shim_name, self.shim_port)
 
     @property
@@ -567,6 +673,7 @@ class RelaySession:
         return f'--network=ns:{self.sandbox_key}'
 
     def __enter__(self) -> RelaySession:
+        self._box.check_mounts_conf()
         image_id = resolve_relay_image(self._box)
         scratch = pathlib.Path(self._box.new_scratch(self.session))
         base_seccomp = self._base_seccomp_path
@@ -590,30 +697,35 @@ class RelaySession:
         return self
 
     def close(self) -> None:
-        """Revoke active streams, close host-view IPC, remove relay/shim containers, and clean scratch."""
+        """Shielded teardown: revoke streams, close IPC, clear netns, remove containers, and clean scratch."""
+        deferred: list[BaseException] = []
         if self._ctrl_client is not None:
-            with contextlib.suppress(OSError):
-                self._ctrl_client.revoke()
-            with contextlib.suppress(OSError):
-                self._ctrl_client.close()
-            self._ctrl_client = None
+            client, self._ctrl_client = self._ctrl_client, None
+            _run_teardown_step(client.revoke, deferred)
+            _run_teardown_step(client.close, deferred)
         if self._ctrl_thread is not None:
-            self._ctrl_thread.join(timeout=2.0)
-            self._ctrl_thread = None
+            thread, self._ctrl_thread = self._ctrl_thread, None
+            _run_teardown_step(lambda: thread.join(timeout=2.0), deferred)
         if self._backend is not None:
-            with contextlib.suppress(OSError):
-                self._backend.close()
-            self._backend = None
-        deadline = time.monotonic() + 15.0
+            backend, self._backend = self._backend, None
+            _run_teardown_step(backend.close, deferred)
         if self.sandbox_key:
-            self._box.clear_build_netns(self.sandbox_key)
-            self.sandbox_key = ''
+            key, self.sandbox_key = self.sandbox_key, ''
+            _run_teardown_step(lambda: self._box.clear_build_netns(key), deferred)
+        deadline = time.monotonic() + 15.0
+        shim_removed = True
         if self.with_build_shim:
-            self._box.remove_named(self.shim_name, deadline=deadline)
-        self._box.remove_named(self.relay_name, deadline=deadline)
-        if self.dirs is not None:
-            shutil.rmtree(self.dirs.root, ignore_errors=True)
-            self.dirs = None
+            shim_removed = bool(_run_teardown_step(
+                lambda: self._box.remove_named(self.shim_name, deadline=deadline), deferred
+            ))
+        relay_removed = bool(_run_teardown_step(
+            lambda: self._box.remove_named(self.relay_name, deadline=deadline), deferred
+        ))
+        if self.dirs is not None and shim_removed and relay_removed:
+            dirs_root, self.dirs = self.dirs.root, None
+            _run_teardown_step(lambda: shutil.rmtree(dirs_root, ignore_errors=True), deferred)
+        if deferred:
+            raise deferred[0]
 
     def __exit__(self, *_exc) -> bool:
         self.close()

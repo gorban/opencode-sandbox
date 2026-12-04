@@ -115,7 +115,10 @@ class NoBoxOfTheTableHasANetwork(StepCase):
         sock_dir, shim_dir = os.path.join(egress_root, 'sock'), os.path.join(egress_root, 'shim')
         for directory in (egress_root, sock_dir, shim_dir):
             os.makedirs(directory, mode=0o700, exist_ok=True)
-        self._egress_sec = ('s0:c100,c200', os.path.realpath(os.path.join(egress_root, 'seccomp.json')))
+        seccomp_file = os.path.realpath(os.path.join(egress_root, 'seccomp.json'))
+        pathlib.Path(seccomp_file).write_text('{}', encoding='utf-8')
+        os.chmod(seccomp_file, 0o600)
+        self._egress_sec = ('s0:c100,c200', seccomp_file)
         egress_mounts = (box.Mount(sock_dir, box.RELAY_EGRESS_MOUNT_TARGET, 'ro'),
                          box.Mount(shim_dir, box.EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'))
         sync = [self.node(), box.Mount(src, box.WORK_SVELTE_DEV, 'O')]
@@ -1004,12 +1007,12 @@ class NoProductFileWritesANetworkWordButTheOnesListed(BoundedTestCase):
 
     ALLOWED = {
         'box.py': {
-            '--network=none', '--network=ns:', 'canary-pasta', '--network=pasta:--map-guest-addr,none', '--network', '--net',
+            '--network=none', '--network=ns:', 'pasta', 'canary-pasta', '--network=pasta:--map-guest-addr,none', '--network', '--net',
             r'--net(work)?(=|\Z)', ' --network=', ' build --network=', '--pull=never', '--tag', '--file',
             ' --network words: `--network=none` or a recorded build egress shim netns is required)',
             'the build egress shim must be a running --network=none container',
         },
-        'egress.py': {'--network=none', '--network=ns:'},
+        'egress.py': {'--network=none', '--network=ns:', 'pasta'},
         'images.py': {'--network=none'},
         'gate.py': {'--network'},
     }
