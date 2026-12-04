@@ -234,7 +234,7 @@ class _Owner:
             _require(not self._reentered)
         finally:
             if self._same_owner():
-                self._active = False
+                self._active = False  # A forked child cannot release the creator's operation.
 
     def _call(self, callback, *values) -> _BootMoment:
         self._require_owner()
@@ -299,11 +299,11 @@ class _Composer:
             raise
         except Exception:
             if self._owner._same_owner():
-                self._discard()
+                self._discard()  # Only the creator may retire this edit.
             raise _ComposerRefused() from None
         except BaseException:
             if self._owner._same_owner():
-                self._discard()
+                self._discard()  # Preserve the creator's state in a forked child.
             raise
 
     def _current(self) -> int:

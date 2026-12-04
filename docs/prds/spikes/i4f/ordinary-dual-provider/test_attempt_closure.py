@@ -2059,12 +2059,10 @@ class ClaudeSingleFrameTests(unittest.TestCase):
         values = tuple(value for value, _ in records)
         iterable = [values, CapturedFrame(header.encode(), body.encode())]
         with patch.object(claude, "verify_ordinary_first_request", side_effect=ValueError(internal)):
-            try:
+            with self.assertRaises(claude.ClaudeSingleFrameRefused) as caught:
                 claude.verify_claude_single_frame(pins, evidence)
-            except claude.ClaudeSingleFrameRefused as exc:
-                iterable.extend((exc, str(exc), traceback.format_exception(exc)))
-            else:
-                self.fail("expected exact refusal")
+            exc = caught.exception
+            iterable.extend((exc, str(exc), traceback.format_exception(exc)))
         combined = repr(iterable)
         for marker in (header, body, parent, internal):
             self.assertNotIn(marker, combined)
