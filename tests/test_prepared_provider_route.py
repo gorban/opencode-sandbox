@@ -4119,6 +4119,84 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_generation_switch_refused$"):
             call(*args, **kwargs)
 
+    def assert_foreign_pid_refuses_before_guard(self, barrier, call, *args):
+        guard = Mock()
+        guard.acquire.side_effect = AssertionError("foreign PID reached the operation guard")
+        with (
+            patch.object(switch, "getpid", return_value=os.getpid() + 1, create=True),
+            patch.object(barrier, "_lock", guard),
+        ):
+            self.assert_switch_refused(call, *args)
+        guard.acquire.assert_not_called()
+
+    def test_foreign_pid_cannot_begin_or_finish_replacement_on_copied_thread(self):
+        case = self.make_switch()
+        claim = Mock(wraps=case.claim)
+        observe = Mock(wraps=case.observe)
+        case.barrier = case.new_barrier(claim_consumed=claim, require_current=observe)
+        with self.subTest(operation="begin"):
+            self.assert_foreign_pid_refuses_before_guard(
+                case.barrier, case.barrier.begin_replacement, case.owner, case.consumed,
+            )
+        claim.assert_not_called()
+        observe.assert_not_called()
+        case.begin()
+        claim.assert_called_once_with(case.pins, case.consumed)
+        observe.assert_called_once_with(case.pins, None)
+
+        with self.subTest(operation="finish"):
+            self.assert_foreign_pid_refuses_before_guard(case.barrier, case.finish)
+        observe.assert_called_once_with(case.pins, None)
+        release = case.finish()
+        self.assertIs(release.successor, case.successor)
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual(case.claims, [case.consumed.transaction])
+        self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
+    def test_foreign_pid_cannot_begin_or_finish_abandonment_on_copied_thread(self):
+        case = self.make_switch(submit=False)
+        claim = Mock(wraps=case.claim)
+        observe = Mock(wraps=case.observe)
+        barrier = case.new_barrier(claim_consumed=claim, require_current=observe)
+        with self.subTest(operation="begin"):
+            self.assert_foreign_pid_refuses_before_guard(barrier, barrier.begin_abandonment, case.owner)
+        claim.assert_not_called()
+        observe.assert_not_called()
+        barrier.begin_abandonment(case.owner)
+        observe.assert_called_once_with(case.pins, None)
+
+        retired = case.retirement(case.pins.switcher, 21)
+        case.now = replace(case.now, nanoseconds=24)
+        with self.subTest(operation="finish"):
+            self.assert_foreign_pid_refuses_before_guard(barrier, barrier.finish_abandonment, case.owner, retired)
+        observe.assert_called_once_with(case.pins, None)
+        self.assertIsNone(barrier.finish_abandonment(case.owner, retired))
+        self.assertEqual(observe.call_count, 2)
+        claim.assert_not_called()
+        self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
+    def test_inherited_barrier_refuses_in_a_child_without_entering_effect_ports(self):
+        case = self.make_switch()
+        case.begin()
+        guard = Mock()
+        guard.acquire.side_effect = AssertionError("inherited barrier reached the operation guard")
+        with (
+            patch.object(case.barrier, "_lock", guard),
+            patch.object(case.barrier, "_claim_consumed", side_effect=AssertionError("unexpected claim")),
+            patch.object(case.barrier, "_require_current", side_effect=AssertionError("unexpected observation")),
+        ):
+            child = os.fork()
+            if child == 0:
+                try:
+                    self.assert_switch_refused(case.finish)
+                except BaseException:
+                    os._exit(1)
+                os._exit(0)
+            _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertIs(case.finish().successor, case.successor)
+        self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
     def test_consumed_switch_releases_one_private_binding_without_minting_effects(self):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):

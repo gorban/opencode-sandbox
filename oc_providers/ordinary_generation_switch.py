@@ -5,6 +5,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
+from os import getpid
 from threading import Lock, current_thread
 
 from .contracts import ProviderIntegrityError
@@ -233,9 +234,9 @@ class _GenerationSwitch(_Private):
     """Keep only parent-authenticated evidence and a single private release.
 
     The parent claims an already-consumed composer transaction across barrier
-    instances and supplies current observations on the owning thread. It owns
-    physical retirement outside these calls. Only the separate issuer may apply
-    either effect, conditionally at the actual sink against the same hold epoch.
+    instances and supplies current observations on the owning process and thread.
+    It owns physical retirement outside these calls. Only the separate issuer may
+    apply either effect, conditionally at the actual sink against the same hold epoch.
     """
 
     def __init__(self, *, owner: _Owner, pins: _SwitchPins,
@@ -251,6 +252,7 @@ class _GenerationSwitch(_Private):
         self._pins = pins
         self._claim_consumed = claim_consumed
         self._require_current = require_current
+        self._pid = getpid()
         self._thread = current_thread()
         self._lock = Lock()
         self._reentered = False
@@ -264,7 +266,7 @@ class _GenerationSwitch(_Private):
 
     @contextmanager
     def _operation(self, owner: _Owner, phase: _Phase):
-        _require(current_thread() is self._thread)
+        _require(getpid() == self._pid and current_thread() is self._thread)
         if not self._lock.acquire(blocking=False):
             self._reentered = True
             raise ProviderIntegrityError(_REFUSAL) from None

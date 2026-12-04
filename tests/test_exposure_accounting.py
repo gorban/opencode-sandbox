@@ -856,6 +856,34 @@ class ExposureReservationTests(unittest.TestCase):
     def test_independent_spend_fence_rejects_used_generation_with_other_join_keys_fresh(self):
         self._assert_spent_identity_refused("generation")
 
+    def test_foreign_process_cannot_enter_or_poison_the_reservation(self):
+        pid = os.getpid()
+        current, measure, continuity = Mock(), Mock(), Mock()
+        authority = object.__new__(reservation._Authority)
+        intent, wire = object(), object()
+        with patch.object(reservation, "getpid", return_value=pid, create=True) as process, \
+                patch.object(reservation, "_validate_inputs", side_effect=AssertionError) as validate, \
+                patch.object(reservation, "os") as storage, patch.object(reservation, "fcntl") as locking:
+            held = reservation.HeldExposureAppend._from_owner(
+                authority, require_current=current, measure=measure, continuity=continuity,
+            )
+            process.return_value = pid + 1
+            self.assert_append_refused(reservation.record_possible_send, held, intent, wire)
+            validate.assert_not_called()
+            self.assertFalse(held._used)
+
+            process.return_value = pid
+            self.assert_append_refused(reservation.record_possible_send, held, intent, wire)
+            self.assertTrue(held._used)
+
+            process.return_value = pid + 1
+            self.assert_append_refused(reservation.record_possible_send, held, intent, wire)
+            self.assertFalse(held._reentered)
+
+        validate.assert_called_once_with(authority, intent, wire)
+        for effect in (current, measure, continuity, storage, locking):
+            self.assertEqual(effect.mock_calls, [])
+
     def test_thread_reentry_and_clock_scope(self):
         case = self.case()
         held = case.held()

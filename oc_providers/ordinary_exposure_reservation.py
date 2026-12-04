@@ -6,6 +6,7 @@ from enum import Enum
 import fcntl
 import json
 import os
+from os import getpid
 import stat
 from threading import current_thread
 from typing import Protocol
@@ -170,7 +171,7 @@ class HeldExposureAppend(_Redacted):
     the generation in its own boundary. This leaf closes only its one-use edge.
     """
 
-    __slots__ = ("_authority", "_current", "_measure", "_continuity", "_thread", "_used", "_reentered", "_last")
+    __slots__ = ("_authority", "_current", "_measure", "_continuity", "_pid", "_thread", "_used", "_reentered", "_last")
 
     def __new__(cls):
         raise PolicyError(_REFUSAL) from None
@@ -186,7 +187,7 @@ class HeldExposureAppend(_Redacted):
         held._current = require_current
         held._measure = measure
         held._continuity = continuity
-        held._thread = current_thread()
+        held._pid, held._thread = getpid(), current_thread()
         held._used = False
         held._reentered = False
         held._last = 0
@@ -446,8 +447,8 @@ def record_possible_send(
 ) -> RecordedReservation:
     """Record exactly one unresolved reservation and return inert readback evidence."""
     try:
-        # Cross-thread callers cannot consume or even latch the parent's attempt.
-        _require(type(held) is HeldExposureAppend and current_thread() is held._thread)
+        # Calls from another process or thread cannot consume or latch the owner's attempt.
+        _require(type(held) is HeldExposureAppend and getpid() == held._pid and current_thread() is held._thread)
         if held._used:
             held._reentered = True
             raise PolicyError(_REFUSAL) from None
