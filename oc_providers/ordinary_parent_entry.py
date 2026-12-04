@@ -119,7 +119,8 @@ class _ProtectedParentEntryAttempt:
         except Exception:
             raise OrdinaryParentEntryRefused() from None
         except BaseException as error:
-            raise error from None
+            error.__suppress_context__ = True
+            raise
 
         self._pid, self._thread = pid, thread
         self._connection, self._fd = connection, fd
@@ -198,7 +199,8 @@ class _ProtectedParentEntryAttempt:
         except Exception:
             raise OrdinaryParentEntryCloseUncertain() from None
         except BaseException as error:
-            raise error from None
+            error.__suppress_context__ = True
+            raise
         if not closed:
             raise OrdinaryParentEntryCloseUncertain() from None
         self._release_closed()
@@ -211,7 +213,8 @@ class _ProtectedParentEntryAttempt:
         except Exception:
             raise OrdinaryParentEntryCloseUncertain() from None
         except BaseException as error:
-            raise error from None
+            error.__suppress_context__ = True
+            raise
         if not closed:
             raise OrdinaryParentEntryCloseUncertain() from None
         self._release_closed()

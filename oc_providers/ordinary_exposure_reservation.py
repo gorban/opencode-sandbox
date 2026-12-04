@@ -354,9 +354,10 @@ def _candidate(authority: _Authority, intent: ReservationIntent, wire: FinalProv
     prior = authority.prior
     next_pool = replace(intent.pool, revision=intent.pool.revision + 1)
     debit = OutstandingDebit(intent.operation, next_pool.epoch, intent.attempts, intent.reserved_usage, True)
-    snapshot = replace(authority.snapshot, binding=next_pool, outstanding=authority.snapshot.outstanding + (debit,))
+    snapshot = PoolSnapshot(next_pool, authority.snapshot.settled,
+                            authority.snapshot.outstanding + (debit,), authority.snapshot.held)
     next_pool = replace(next_pool, snapshot_digest=_pool_digest(_snapshot_record(snapshot, authority.limits)))
-    snapshot = replace(snapshot, binding=next_pool)
+    snapshot = PoolSnapshot(next_pool, snapshot.settled, snapshot.outstanding, snapshot.held)
     # The shared projector also rejects a replay across either partition.
     project_exposure(authority.limits, expected=next_pool, rule_limits=authority.rule_limits, snapshot=snapshot)
     owner = _commitment("ordinary-exposure-owner-v1", [intent.owner, intent.generation, intent.submission_commitment])
@@ -438,7 +439,7 @@ def _verify_append(held: HeldExposureAppend, candidate: _Append) -> None:
     prior = held._authority.snapshot
     binding = replace(prior.binding, revision=frame["next_revision"])
     debit = OutstandingDebit(frame["operation"], binding.epoch, frame["attempts"], frame["reserved_usage"], True)
-    view = replace(prior, binding=binding, outstanding=prior.outstanding + (debit,))
+    view = PoolSnapshot(binding, prior.settled, prior.outstanding + (debit,), prior.held)
     binding = replace(binding, snapshot_digest=_pool_digest(_snapshot_record(view, held._authority.limits)))
     _require(digest(raw) == proposal.file_sha256 and digest(frame_bytes) == proposal.frame_sha256
              and replace(view, binding=binding) == candidate.snapshot)
