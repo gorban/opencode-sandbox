@@ -1,13 +1,14 @@
 """Host-private retirement barrier for one ordinary foreground replacement."""
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
+from hashlib import sha256
 from threading import Lock, current_thread
 
-from .contracts import ProviderIntegrityError, scoped_provider_id
-from .ordinary_composer import _BootMoment, _Owner, _Submission, _time_in_scope, _valid_moment
+from .contracts import ProviderIntegrityError
+from .ordinary_composer import _BootMoment, _DraftRender, _Owner, _Submission, _literal, _time_in_scope, _valid_moment
 from .ordinary_composer import _check_pins as _check_composer_pins
 from .ordinary_discovery_config import _check_row
 from .ordinary_first_request import _validate_selection
@@ -155,7 +156,8 @@ def _check_pins(pins: _SwitchPins) -> None:
     _check_generation(pins.switcher)
     _require(pins.switcher.relay is None and not pins.switcher.grants
              and not set(pins.parked.resources()).intersection(pins.switcher.resources())
-             and pins.parked.custody_digest != pins.switcher.custody_digest)
+             and pins.parked.custody_digest != pins.switcher.custody_digest
+             and pins.parked.placement_digest != pins.switcher.placement_digest)
 
 
 def _checked_retirement(
@@ -174,6 +176,31 @@ def _checked_retirement(
     return released
 
 
+def _validated_submission_time(pins: _SwitchPins, submission: _Submission) -> int:
+    _validate_selection(submission.selection)
+    _check_row(submission.row)
+    _check_composer_pins(submission.pins)
+    _require(submission.selection.target.kind in ("google", "claude")
+             and submission.row.target == submission.selection.target
+             and submission.pins.input_epoch == pins.input_epoch
+             and submission.selection.context.placement_digest == pins.switcher.placement_digest)
+
+    composer_cutoff = submission.pins.cutoff
+    displayed = _time_in_scope(submission.displayed_at, composer_cutoff)
+    rendered = _time_in_scope(submission.draft_displayed_at, composer_cutoff)
+    submitted = _time_in_scope(submission.submitted_at, composer_cutoff)
+    _time_in_scope(submission.submitted_at, pins.cutoff)
+    _require(displayed < rendered < submitted and pins.cutoff.nanoseconds <= composer_cutoff.nanoseconds
+             and type(submission.render_generation) is int
+             and submission.render_generation > submission.pins.initial_render_generation)
+
+    draft = submission.draft
+    _require(type(draft) is _DraftRender and type(draft.revision) is int and draft.revision >= 1
+             and bool(_literal(draft.prompt).strip()) and _digest(draft.digest)
+             and sha256(draft.prompt).hexdigest() == draft.digest)
+    return submitted
+
+
 def _check_successor(pins: _SwitchPins, successor: _Successor, selection: OrdinarySelection) -> None:
     _require(type(successor) is _Successor and type(successor.binding) is PreparedRouteBinding)
     generation, binding = successor.generation, successor.binding
@@ -186,8 +213,10 @@ def _check_successor(pins: _SwitchPins, successor: _Successor, selection: Ordina
              and generation.placement_digest == binding.placement_digest
              and generation.placement_digest not in (pins.parked.placement_digest, pins.switcher.placement_digest)
              and binding.worker_incarnation == generation.process
-             and binding.scoped_id == scoped_provider_id(target.kind, target.label)
-             and binding.model == target.model)
+             and binding.registration.provider in ("google", "claude")
+             and binding.auth_mode == "subscription"
+             and (binding.registration.provider, binding.registration.label, binding.model)
+             == (target.kind, target.label, target.model))
 
 
 def _check_scope(proof: _ScopeProof, successor: _Successor, authority: str) -> None:
@@ -247,7 +276,9 @@ class _GenerationSwitch(_Private):
             self._close()
             raise ProviderIntegrityError(_REFUSAL) from None
         except BaseException as interruption:
-            self._close()
+            self._phase = _Phase.CLOSED
+            with suppress(BaseException):
+                self._close()
             raise interruption from None
         finally:
             self._lock.release()
@@ -267,15 +298,7 @@ class _GenerationSwitch(_Private):
             _require(type(consumed) is _Consumed and _opaque_id(consumed.transaction)
                      and type(consumed.submission) is _Submission)
             submission = consumed.submission
-            _validate_selection(submission.selection)
-            _check_row(submission.row)
-            _check_composer_pins(submission.pins)
-            _require(submission.row.target == submission.selection.target
-                     and submission.pins.input_epoch == self._pins.input_epoch
-                     and submission.selection.context.placement_digest == self._pins.switcher.placement_digest)
-            submitted = _time_in_scope(submission.submitted_at, submission.pins.cutoff)
-            _time_in_scope(submission.submitted_at, self._pins.cutoff)
-            _require(self._pins.cutoff.nanoseconds <= submission.pins.cutoff.nanoseconds)
+            submitted = _validated_submission_time(self._pins, submission)
             self._phase = _Phase.REPLACING
             # Spend recognition across barrier instances before currentness callbacks.
             _require(self._claim_consumed(self._pins, consumed) is True and not self._reentered)

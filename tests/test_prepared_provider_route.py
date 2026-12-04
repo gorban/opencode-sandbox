@@ -1851,17 +1851,29 @@ class _SwitchIssuer:
         self.fence = Lock()
         self.epoch = switch._HoldEpoch("canonical-authority", "ledger-incarnation", "revision-0")
         self.scope = "7" * 64
+        self.aliases = {
+            "claude--work": self.scope, "claude--other": self.scope,
+            "google--home": self.scope, "openai--personal": self.scope,
+        }
+        self.writer_coverage = True
         self.holds = set()
         self.allocations = []
         self.grants = []
         self.retired = []
+        self.retirement_attempts = []
+        self.retirement_verified = True
         self.closed = False
         self.expected_release = None
         self.change_count = 0
 
     def proof(self, successor):
         with self.fence:
-            return switch._ScopeProof(successor, self.epoch, (self.scope,), True, self.scope not in self.holds)
+            scope = self.aliases[successor.binding.scoped_id]
+            return switch._ScopeProof(successor, self.epoch, (scope,), self.writer_coverage, scope not in self.holds)
+
+    def _advance_epoch(self):
+        self.change_count += 1
+        self.epoch = replace(self.epoch, revision=f"revision-{self.change_count}")
 
     def change_hold(self, scope, present):
         with self.fence:
@@ -1869,8 +1881,22 @@ class _SwitchIssuer:
                 self.holds.add(scope)
             else:
                 self.holds.discard(scope)
-            self.change_count += 1
-            self.epoch = replace(self.epoch, revision=f"revision-{self.change_count}")
+            self._advance_epoch()
+
+    def hold_for_alias(self, alias):
+        with self.fence:
+            self.holds.add(self.aliases[alias])
+            self._advance_epoch()
+
+    def remap_alias(self, alias, scope):
+        with self.fence:
+            self.aliases[alias] = scope
+            self._advance_epoch()
+
+    def lose_writer_coverage(self):
+        with self.fence:
+            # The authority can lose its readback before recording a new revision.
+            self.writer_coverage = False
 
     def inject_overlap_at_same_epoch(self):
         # An inconsistent authority readback must still be refused at the sink.
@@ -1879,7 +1905,9 @@ class _SwitchIssuer:
             self.holds.add(self.scope)
 
     def _current(self, release):
-        return (release is self.expected_release and not self.closed and release.scopes.epoch == self.epoch
+        return (release is self.expected_release and not self.closed and self.writer_coverage
+                and release.scopes.epoch == self.epoch
+                and release.scopes.canonical_scopes == (self.aliases[release.successor.binding.scoped_id],)
                 and not self.holds.intersection(release.scopes.canonical_scopes))
 
     def precheck(self, release):
@@ -1905,8 +1933,14 @@ class _SwitchIssuer:
                 self.grants.append(object())
                 self.closed = True
                 return self.grants[0]
-            if self.allocations and not self.grants and not self.retired:
-                self.retired.append(self.allocations[0])
+            if self.allocations and not self.grants and not self.retirement_attempts:
+                successor = self.allocations[0]
+                self.retirement_attempts.append(successor)
+                if self.retirement_verified:
+                    self.retired.append(successor)
+                else:
+                    self.holds.update(self.expected_release.scopes.canonical_scopes)
+                    self._advance_epoch()
             self.closed = True
             return None
 
@@ -1914,6 +1948,7 @@ class _SwitchIssuer:
 class _SwitchCase:
     def __init__(self, collected, held, selection, approval, *, submit=True, composer_cutoff=None):
         self.composer = _ComposerCase(collected, held, selection)
+        self.parked_target = DiscoveryTarget("google", "home", "shared")
         if composer_cutoff is not None:
             cutoff = replace(self.composer.pins.cutoff, nanoseconds=composer_cutoff)
             self.composer.pins = replace(self.composer.pins, cutoff=cutoff)
@@ -1990,7 +2025,25 @@ class _SwitchCase:
 
 class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase):
     def make_switch(self, kind="claude", **overrides):
-        return _SwitchCase(*self.make_case(kind), **overrides)
+        if kind != "openai":
+            return _SwitchCase(*self.make_case(kind), **overrides)
+
+        _, held, selection, approval = self.make_case(suggest=False)
+        target = DiscoveryTarget("openai", "personal", "shared")
+        row = DiscoveryRow(target, "openai--personal", "shared - personal",
+                           DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE)
+        catalog = replace(held.catalog, rows=(row,), exclusions=())
+        raw = _encode_config(catalog)
+        collected = StockDiscoveryConfig(raw, catalog)
+        context = replace(selection.context, display_digest=sha256(raw).hexdigest())
+        held = HeldOrdinaryDiscovery(context, collected, catalog)
+        selection = replace(selection, context=context, target=target)
+        registration = replace(approval.binding.registration, provider=kind, label=target.label)
+        binding = replace(approval.binding, registration=registration)
+        plan = replace(approval.plan, admitted=(ready(kind, target.label, (target.model,)),),
+                       initial_provider_id=binding.scoped_id)
+        approval = replace(approval, target=target, plan=plan, binding=binding)
+        return _SwitchCase(collected, held, selection, approval, **overrides)
 
     def assert_switch_refused(self, call, *args, **kwargs):
         with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_generation_switch_refused$"):
@@ -2031,6 +2084,37 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         case.barrier.begin_abandonment(case.owner)
         self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, case.retirement(case.pins.parked, 21))
 
+    def test_same_route_and_cross_provider_switches_both_require_fresh_resources(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_switch(kind)
+                case.begin()
+                release = case.finish()
+                selected = release.selection.target
+                if kind == "google":
+                    self.assertEqual(case.parked_target, selected)
+                else:
+                    self.assertNotEqual(case.parked_target.kind, selected.kind)
+                    self.assertNotEqual(case.parked_target.label, selected.label)
+                    self.assertEqual(case.parked_target.model, selected.model)
+                generation = release.successor.generation
+                for predecessor in (release.parked.generation, release.switcher.generation):
+                    self.assertTrue(set(generation.resources()).isdisjoint(predecessor.resources()))
+                    self.assertNotEqual(generation.placement_digest, predecessor.placement_digest)
+                    self.assertNotEqual(generation.custody_digest, predecessor.custody_digest)
+
+        for resource in ("generation", "process", "slot", "relay", "session", "endpoints",
+                         "home", "xdg", "runtime", "terminal", "placement_digest", "custody_digest"):
+            with self.subTest(reused=resource):
+                case = self.make_switch("google")
+                case.begin()
+                old_value = getattr(case.pins.parked, resource)
+                generation = replace(case.successor.generation, **{resource: old_value})
+                binding = replace(case.successor.binding, worker_incarnation=generation.process,
+                                  placement_digest=generation.placement_digest)
+                self.assert_switch_refused(case.finish, successor=switch._Successor(generation, binding))
+                self.assert_switch_refused(case.finish)
+
     def test_rejects_invalid_pins_and_generations(self):
         case = self.make_switch()
         bad_switchers = (
@@ -2038,6 +2122,7 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
             replace(case.pins.switcher, grants=("unexpected-grant",)),
             replace(case.pins.switcher, home=case.pins.parked.home),
             replace(case.pins.switcher, custody_digest=case.pins.parked.custody_digest),
+            replace(case.pins.switcher, placement_digest=case.pins.parked.placement_digest),
             replace(case.pins.switcher, endpoints=()),
             replace(case.pins.switcher, endpoints=["controller"]),
             replace(case.pins.switcher, grants=["grant"]),
@@ -2079,6 +2164,52 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
                 self.assert_switch_refused(barrier.begin_replacement, case.owner, evidence)
                 self.assert_switch_refused(barrier.begin_replacement, case.owner, consumed)
         self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+
+    def test_claim_requires_complete_rendered_composer_evidence(self):
+        draft_prompt = b"   "
+        sample = self.make_switch().consumed.submission
+        draft = sample.draft
+        readings = {
+            "display type": {"displayed_at": None},
+            "display scope": {"displayed_at": replace(sample.displayed_at, boot_id="unrelated")},
+            "draft display scope": {"draft_displayed_at": replace(sample.draft_displayed_at, resume_epoch="other")},
+            "display order": {"displayed_at": sample.draft_displayed_at},
+            "submitted too early": {"submitted_at": sample.draft_displayed_at},
+            "render generation type": {"render_generation": True},
+            "stale render generation": {"render_generation": sample.pins.initial_render_generation},
+            "absent draft": {"draft": None},
+            "draft revision type": {"draft": replace(draft, revision=True)},
+            "stale draft revision": {"draft": replace(draft, revision=0)},
+            "blank draft": {"draft": replace(draft, prompt=draft_prompt, digest=sha256(draft_prompt).hexdigest())},
+            "invalid draft bytes": {"draft": replace(draft, prompt=b"\xff")},
+            "malformed digest": {"draft": replace(draft, digest="not-a-digest")},
+            "mismatched digest": {"draft": replace(draft, digest="f" * 64)},
+        }
+        for name, fields in readings.items():
+            with self.subTest(name=name):
+                case = self.make_switch()
+                current = replace(case.consumed.submission, **fields)
+                case.consumed = replace(case.consumed, submission=current)
+                claim = Mock(wraps=case.claim)
+                observe = Mock(wraps=case.observe)
+                barrier = case.new_barrier(claim_consumed=claim, require_current=observe)
+                self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
+                claim.assert_not_called()
+                observe.assert_not_called()
+
+    def test_only_google_or_claude_subscriptions_can_replace_a_generation(self):
+        with self.subTest(kind="openai"):
+            case = self.make_switch("openai")
+            self.assertEqual(case.consumed.submission.selection.target.kind, "openai")
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+            self.assertFalse(case.claims)
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_switch(kind)
+                case.begin()
+                api_key_binding = replace(case.successor.binding, auth_mode="api_key")
+                self.assert_switch_refused(case.finish, successor=replace(case.successor, binding=api_key_binding))
+                self.assert_switch_refused(case.finish)
 
     def test_rejects_wrong_clock_and_unsafe_current_readback(self):
         now = self.make_switch().now
@@ -2251,6 +2382,25 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         case = self.make_switch()
         self.assert_switch_refused(case.barrier.begin_replacement, self.make_switch().owner, case.consumed)
 
+    def test_primary_interruption_survives_interrupted_cleanup(self):
+        case = self.make_switch()
+        case.begin()
+        primary = KeyboardInterrupt("primary")
+        case.read_override = Mock(side_effect=primary)
+        close = case.barrier._close
+
+        def interrupt_after_closing():
+            close()
+            raise SystemExit("cleanup")
+
+        with patch.object(case.barrier, "_close", side_effect=interrupt_after_closing) as cleanup:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                case.finish()
+        self.assertIs(caught.exception, primary)
+        self.assertTrue(caught.exception.__suppress_context__)
+        cleanup.assert_called_once_with()
+        self.assert_switch_refused(case.finish)
+
     def issue_case(self):
         case = self.make_switch()
         case.ledger.change_hold("6" * 64, True)
@@ -2259,42 +2409,62 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         case.ledger.expected_release = release
         return case, release
 
-    def test_allocator_and_grant_recheck_real_hold_epoch_after_early_success(self):
-        for realloc in (False, True):
-            with self.subTest(allocate_first=realloc):
-                case, release = self.issue_case()
-                issuer = case.ledger
-                self.assertTrue(issuer.precheck(release))
-                if realloc:
-                    allocation = issuer.allocate(release)
-                with ThreadPoolExecutor() as independent_hold_writer:
-                    independent_hold_writer.submit(issuer.change_hold, issuer.scope, True).result()
-                if realloc:
-                    self.assertIsNone(issuer.issue(release, allocation))
-                    self.assertEqual(issuer.allocations, [case.successor.generation])
-                    self.assertEqual(issuer.retired, issuer.allocations)
-                else:
-                    self.assertIsNone(issuer.allocate(release))
-                    self.assertFalse(issuer.allocations)
-                self.assertFalse(issuer.grants)
-
-    def _assert_issuer_refusal_after_independent_change(self, sink, change, *, epoch_changed, overlap):
+    def _issuer_after_independent_change(self, sink, change, *, epoch_changed, overlap):
         case, release = self.issue_case()
         issuer = case.ledger
-        allocation = issuer.allocate(release) if sink == "grant" else None
-        self.assertTrue(issuer.precheck(release))
-        with ThreadPoolExecutor() as independent_owner:
+        allocation = None
+        if sink == "grant":
+            allocation = issuer.allocate(release)
+            self.assertIs(allocation, case.successor.generation)
+        early_check = issuer.precheck(release)
+        self.assertTrue(early_check)
+        with ThreadPoolExecutor(max_workers=1) as independent_owner:
             independent_owner.submit(change, issuer).result()
         self.assertEqual(issuer.epoch != release.scopes.epoch, epoch_changed)
         self.assertEqual(bool(issuer.holds.intersection(release.scopes.canonical_scopes)), overlap)
+        return case, release, allocation, early_check
+
+    def _assert_issuer_sink_refused(self, sink, case, release, allocation):
+        issuer = case.ledger
         if sink == "grant":
-            self.assertIsNone(issuer.issue(release, allocation))
+            self.assertIsNone(issuer.issue(release, allocation), "grant crossed the issuer fence")
             self.assertEqual(issuer.allocations, [case.successor.generation])
             self.assertEqual(issuer.retired, issuer.allocations)
         else:
-            self.assertIsNone(issuer.allocate(release))
+            self.assertIsNone(issuer.allocate(release), "allocation crossed the issuer fence")
             self.assertFalse(issuer.allocations or issuer.retired)
         self.assertFalse(issuer.grants)
+
+    def _assert_issuer_refusal_after_independent_change(self, sink, change, *, epoch_changed, overlap):
+        case, release, allocation, _ = self._issuer_after_independent_change(
+            sink, change, epoch_changed=epoch_changed, overlap=overlap,
+        )
+        self._assert_issuer_sink_refused(sink, case, release, allocation)
+
+    def test_cross_provider_alias_hold_stops_both_sinks_and_exposes_early_check_only(self):
+        writer_alias = "google--home"
+
+        def publish_hold(issuer):
+            issuer.hold_for_alias(writer_alias)
+
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, publish_hold, epoch_changed=True, overlap=True,
+                )
+                case, release, allocation, early_check = self._issuer_after_independent_change(
+                    sink, publish_hold, epoch_changed=True, overlap=True,
+                )
+                issuer = case.ledger
+                self.assertEqual(release.successor.binding.scoped_id, "claude--work")
+                self.assertIn(issuer.aliases[writer_alias], release.scopes.canonical_scopes)
+                # Replace the actual sink check with the value read before the independent writer.
+                with patch.object(issuer, "_current", return_value=early_check) as weakened:
+                    with self.assertRaisesRegex(AssertionError, f"{sink} crossed the issuer fence"):
+                        self._assert_issuer_sink_refused(sink, case, release, allocation)
+                weakened.assert_called_once_with(release)
+                self.assertEqual(issuer.allocations, [case.successor.generation])
+                self.assertEqual(len(issuer.grants), int(sink == "grant"))
 
     def test_each_issuer_sink_refuses_epoch_drift_without_overlap(self):
         for sink in ("allocation", "grant"):
@@ -2309,6 +2479,37 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
                 self._assert_issuer_refusal_after_independent_change(
                     sink, _SwitchIssuer.inject_overlap_at_same_epoch, epoch_changed=False, overlap=True,
                 )
+
+    def test_each_issuer_sink_refuses_canonical_remap_and_unknown_writer_coverage(self):
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink, change="canonical remap"):
+                case, release, allocation, _ = self._issuer_after_independent_change(
+                    sink, lambda issuer: issuer.remap_alias("claude--work", "8" * 64),
+                    epoch_changed=True, overlap=False,
+                )
+                self.assertEqual(case.ledger.proof(case.successor).canonical_scopes, ("8" * 64,))
+                self._assert_issuer_sink_refused(sink, case, release, allocation)
+            with self.subTest(sink=sink, change="unknown writer"):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, _SwitchIssuer.lose_writer_coverage, epoch_changed=False, overlap=False,
+                )
+
+    def test_unverified_successor_retirement_retains_hold_and_disables_retry(self):
+        case, release, allocation, _ = self._issuer_after_independent_change(
+            "grant", lambda issuer: issuer.change_hold("5" * 64, True), epoch_changed=True, overlap=False,
+        )
+        issuer = case.ledger
+        issuer.retirement_verified = False
+        self.assertIsNone(issuer.issue(release, allocation))
+        self.assertEqual(issuer.retirement_attempts, [allocation])
+        self.assertFalse(issuer.retired)
+        self.assertTrue(set(release.scopes.canonical_scopes).issubset(issuer.holds))
+        self.assertFalse(issuer.proof(case.successor).disjoint)
+        self.assertIsNone(issuer.allocate(release))
+        self.assertIsNone(issuer.issue(release, allocation))
+        self.assertEqual(issuer.retirement_attempts, [allocation])
+        self.assertEqual(issuer.allocations, [allocation])
+        self.assertFalse(issuer.grants)
 
     def test_issuer_effects_are_reachable_once_and_refuse_lost_ack_or_epoch_reuse(self):
         case, release = self.issue_case()
