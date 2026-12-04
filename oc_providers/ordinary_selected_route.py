@@ -1,0 +1,186 @@
+"""Check an explicit ordinary selection against an independently prepared route."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+
+from .catalog import (
+    DiscoveryCatalog,
+    DiscoveryPlacement,
+    DiscoveryRow,
+    DiscoveryTarget,
+    LaunchRefusedError,
+    ResolvedLaunchPlan,
+    _discovery_scope_valid,
+    _validate_discovery_placement,
+    _valid_discovery_digest,
+)
+from .contracts import (
+    AUTH_MODES,
+    ExcludedInstance,
+    ExposureHoldSummary,
+    InstancePreflight,
+    ProviderInstanceSpec,
+    ProviderIntegrityError,
+    is_valid_model_slug,
+    scoped_provider_id,
+)
+from .ordinary_discovery_config import (
+    StockDiscoveryConfig,
+    _MAX_BYTES,
+    _check_row,
+    _encode_config,
+    _valid_model_target,
+)
+from .prepared_route import (
+    PreparedRouteBinding,
+    PreparedRouteProjection,
+    _opaque_id,
+    project_prepared_route,
+)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class OrdinarySelectionContext:
+    request_id: str
+    display_digest: str
+    placement: DiscoveryPlacement
+    placement_digest: str
+
+    def __repr__(self) -> str:
+        return "OrdinarySelectionContext(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class HeldOrdinaryDiscovery:
+    context: OrdinarySelectionContext
+    collected: StockDiscoveryConfig
+    catalog: DiscoveryCatalog
+
+    def __repr__(self) -> str:
+        return "HeldOrdinaryDiscovery(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class OrdinarySelection:
+    context: OrdinarySelectionContext
+    event_id: str
+    target: DiscoveryTarget
+
+    def __repr__(self) -> str:
+        return "OrdinarySelection(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedSelectionApproval:
+    request_id: str
+    event_id: str
+    target: DiscoveryTarget
+    prepared_placement_digest: str
+    plan: ResolvedLaunchPlan
+    binding: PreparedRouteBinding
+
+    def __repr__(self) -> str:
+        return "PreparedSelectionApproval(<redacted>)"
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise ValueError("invalid selected route evidence")
+
+
+def _validate_context(context: OrdinarySelectionContext) -> None:
+    _require(type(context) is OrdinarySelectionContext)
+    _require(_opaque_id(context.request_id) and _valid_discovery_digest(context.display_digest)
+             and _valid_discovery_digest(context.placement_digest))
+    _validate_discovery_placement(context.placement)
+
+
+def _validate_display(collected: StockDiscoveryConfig, held: HeldOrdinaryDiscovery) -> None:
+    _require(type(collected) is StockDiscoveryConfig and collected is held.collected
+             and collected.catalog is held.catalog)
+    raw = collected.config_bytes
+    _require(type(raw) is bytes and len(raw) <= _MAX_BYTES)
+    _require(sha256(raw).hexdigest() == held.context.display_digest)
+    _require(_encode_config(held.catalog) == raw)
+
+
+def _resolve_ordinary_row(
+    collected: StockDiscoveryConfig,
+    *,
+    held: HeldOrdinaryDiscovery,
+    selection: OrdinarySelection,
+) -> DiscoveryRow:
+    _require(type(held) is HeldOrdinaryDiscovery and type(selection) is OrdinarySelection)
+    _validate_context(held.context)
+    _validate_display(collected, held)
+    _validate_context(selection.context)
+    _require(selection.context == held.context and _opaque_id(selection.event_id)
+             and _valid_model_target(selection.target))
+    matching = tuple(row for row in held.catalog.rows if row.target == selection.target)
+    _require(len(matching) == 1)
+    row, = matching
+    _check_row(row)
+    return row
+
+
+def _validate_approval(approval: PreparedSelectionApproval, selection: OrdinarySelection) -> None:
+    _require(_opaque_id(approval.request_id) and approval.request_id == selection.context.request_id
+             and _opaque_id(approval.event_id) and approval.event_id == selection.event_id)
+    _require(_valid_model_target(approval.target) and approval.target == selection.target)
+    binding = approval.binding
+    _require(type(binding) is PreparedRouteBinding)
+    PreparedRouteBinding.__post_init__(binding)
+    _require(_valid_discovery_digest(approval.prepared_placement_digest)
+             and binding.placement_digest == approval.prepared_placement_digest)
+    target = selection.target
+    _require((binding.registration.provider, binding.registration.label, binding.model)
+             == (target.kind, target.label, target.model))
+
+
+def _validate_preflight(row: InstancePreflight) -> None:
+    _require(type(row) is InstancePreflight and type(row.spec) is ProviderInstanceSpec)
+    _require(_discovery_scope_valid(row.spec.kind, row.spec.label)
+             and type(row.spec.auth_mode) is str and row.spec.auth_mode in AUTH_MODES)
+    _require(type(row.route_policy) is str and type(row.models) is tuple
+             and all(is_valid_model_slug(model) for model in row.models))
+    hold = row.exposure_hold
+    _require(hold is None or (type(hold) is ExposureHoldSummary and type(hold.scope_id) is str))
+
+
+def _validate_plan(plan: ResolvedLaunchPlan, selection: OrdinarySelection) -> None:
+    _require(type(plan) is ResolvedLaunchPlan)
+    _require(type(plan.admitted) is tuple and type(plan.excluded) is tuple
+             and type(plan.acknowledged_digests) is dict)
+    for row in plan.admitted:
+        _validate_preflight(row)
+    _require(all(type(row) is ExcludedInstance for row in plan.excluded))
+    _require(all(type(scope) is str and _valid_discovery_digest(digest)
+                 for scope, digest in plan.acknowledged_digests.items()))
+    target = selection.target
+    _require(type(plan.initial_provider_id) is str and type(plan.initial_model) is str
+             and (plan.initial_provider_id, plan.initial_model)
+             == (scoped_provider_id(target.kind, target.label), target.model))
+    _require(type(plan.ui_mode) is str and plan.ui_mode == selection.context.placement.ui_mode.value
+             and type(plan.ui_source) is str)
+
+
+def project_ordinary_selected_route(
+    collected: StockDiscoveryConfig,
+    *,
+    held: HeldOrdinaryDiscovery,
+    selection: OrdinarySelection,
+    approval: PreparedSelectionApproval,
+) -> PreparedRouteProjection:
+    """Return a private projection while the trusted owner holds these records stable.
+
+    The owner verifies currentness and consumes the event. This comparison has
+    no event state and leaves dispatch authorization with PreparedRouteGrant.
+    """
+    try:
+        _require(type(approval) is PreparedSelectionApproval)
+        _resolve_ordinary_row(collected, held=held, selection=selection)
+        _validate_approval(approval, selection)
+        _validate_plan(approval.plan, selection)
+        return project_prepared_route(approval.plan, approval.binding)
+    except (AttributeError, LaunchRefusedError, ProviderIntegrityError, ValueError):
+        raise ProviderIntegrityError("ordinary_selected_route_refused") from None

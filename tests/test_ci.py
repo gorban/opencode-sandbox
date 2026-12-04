@@ -699,6 +699,8 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(core_coverage.within('tools/lockcmp.py'))
         self.assertTrue(core_coverage.within('tools/host_tools.py'))
         self.assertTrue(core_coverage.within('tools/nss_trust.py'))
+        self.assertTrue(core_coverage.within('tools/oc_net.py'))
+        self.assertTrue(core_coverage.within('tools/oc_dns.py'))
         self.assertTrue(core_coverage.within('oc_openai/session_broker.py'))
         self.assertTrue(core_coverage.within('oc_egress/policy.py'))
         self.assertFalse(core_coverage.within('examples/oc_openai/session_broker.py'))
@@ -1176,7 +1178,8 @@ class SonarWorkflowTests(unittest.TestCase):
         self.assertNotIn('continue-on-error', scan)
         self.assertNotIn('always()', scan)
         lookup = (ci.ROOT / 'tools/ci/sonar_ci.py').read_text()
-        self.assertIn("&branch=main&status=success&head_sha={base}", lookup)
+        self.assertIn("&branch=main&head_sha={base}&per_page=100", lookup)
+        self.assertIn("item.get('status') == 'completed'", lookup)
         self.assertIn("item['conclusion'] == 'success'", lookup)
 
     def test_no_untrusted_text_in_run_lines_and_no_privileged_triggers(self):
@@ -1401,6 +1404,8 @@ class PortableTests(unittest.TestCase):
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_lockcmp.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_host_tools.py'),
             ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_nss_trust.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_net.py'),
+            ('python3', '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_oc_dns.py'),
         ]
         seen = []
         roots = set()
@@ -2030,6 +2035,7 @@ class QualityTests(unittest.TestCase):
         shell_files = (
             'oc-sandbox', 'tests/host-tools-mise.sh', 'tests/parallel.sh', 'tests/postgres-host.sh',
             'tests/bridge-manager-fixture.sh', 'tests/security.sh', 'tests/worktrees.sh',
+            'tools/ordinary-entry/oc-sandbox',
         )
         with patch.dict(os.environ, {'BASH_ENV': '/host/bashenv', 'SHELLCHECK_OPTS': '-x'}), \
                 patch.object(ci, 'tool_required', side_effect=lambda name, path: f'/binary/{name}'), \

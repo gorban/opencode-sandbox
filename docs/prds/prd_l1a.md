@@ -1069,9 +1069,27 @@ gives options with pros, cons and a rough time, including cons of the recommende
       and Slice 2 `podman unshare` TUN IPv4/IPv6 packet delivery.
 - [ ] **Remaining Part 1 spikes & workload qualification:** macOS `podman machine` (`PF_ROUTE` /
       `getifaddrs` host-view helper, remote `podman build --network=ns:`, and Slice 2 macOS host
-      TUN tunnel); multi-uplink & ECMP IPv6 route-comparison cases for Decision 4b; application
-      workload matrix (`apt`, `npm`, `node`, `git`, Chromium) under the socket-family seccomp
-      profile; and `dind` Compose bridge networking under Slice 2 TUN.
+      TUN tunnel), multi-uplink & ECMP IPv6 route-comparison cases for Decision 4b, and Slice 2B/2C
+      live host-side `-P` forwarding, PRD D `127.0.1.N` dynamic listener-watcher binding/unbinding,
+      and end-to-end host-to-pod `splice.sock` auth/splicing qualification.
+      *(Linux Slice 2 empirical probes completed `2026-12-03` in
+      [slice2_probe.py](spikes/l1a/slice2_probe.py) with explicit pass/fail assertion gates and
+      exception-safe inventory/custody verification: proved SELinux Enforcing blocks `container_t`
+      direct `/dev/net/tun` open with `EACCES` and strips `tun_tap_device_t` over `SCM_RIGHTS`
+      (`MSG_CTRUNC`), motivating a thin host-side `podman unshare nsenter` `tun0 <-> AF_UNIX
+      SOCK_SEQPACKET` zero-parsing byte pump into a distinct-MCS (`router_mcs != pod_mcs`)
+      confined Placement 4-D router; proved IPv4 TCP:443, UDP:443, DNS:53 + reply, unprivileged
+      ICMPv4 & ICMPv6 echo (`ping_group_range=0 65534`), router-side `SOCK_DGRAM` ICMPv4/ICMPv6
+      under `pasta` + seccomp, IPv6 UDP:443, pod-local `127.0.0.1`-only reachability from a
+      trusted `--cap-drop=ALL` in-pod splicer without `route_localnet=1`, nested `dind` Compose
+      bridge networking over `tun0` under a dedicated `dind` seccomp profile (+`NETLINK_NETFILTER=12`,
+      `keyring=false`, read-only `/etc/resolv.conf`, directly confirming via raw 64-bit `syscall()`
+      inside a `--privileged --security-opt seccomp=unconfined` nested container that the outer
+      `dind` seccomp filter denies `AF_VSOCK` [`ENOSYS`], `AF_PACKET` [`ENOSYS`],
+      `NETLINK_AUDIT` [`ENOSYS`], `(1<<32)|9` [`ENOSYS`], `io_uring_setup` [`EPERM`], and
+      `keyctl` [`EPERM`]), and 5/5 real cached workloads (`python3`, `node`/`npm`, `golang`,
+      `oc-agent`/`git`, headless Chromium) passing under the `0o600` socket-family seccomp profile
+      with zero Podman store drift.)*
 - [ ] **Spike (1 to 2 days)** for the credential broker: the E1 matrix extended to ODBC, JDBC,
       tedious and the MongoDB drivers for a logical name and a per-source loopback address;
       underscore and literal-name behaviour; a Chromium cross-protocol probe against an adapter
@@ -1080,18 +1098,19 @@ gives options with pros, cons and a rough time, including cons of the recommende
       PR `#299`, `b3ac4354`, R4 SHA-256 `2036c7ed...`): Security and General reciprocal reviews
       cleared (`0` P1–P3) for `oc_egress/` (shared Rule 4 policy engine, Placement 4-D control-UDS
       IPC, `registries-only` L7 `CONNECT`/SNI+no-ECH relay, sandbox shim, and seccomp generator).
-- [ ] **Slice 2 Gate 1 walkthrough** (Option E confined `TUN` + userspace L3/L4 netstack router,
-      split/filtering DNS, `-P` loopback splicing, `dind` Compose, and any `managed`
-      `public-internet` override grant), reviewed by the security reviewer and a general reviewer,
-      before Slice 2 code.
+- [ ] **Slice 2 Gate 1 walkthrough** ([SLICE2_GATE1_WALKTHROUGH.md](spikes/l1a/SLICE2_GATE1_WALKTHROUGH.md):
+      Option E confined `TUN <-> SOCK_SEQPACKET` + userspace L3/L4 `gVisor netstack` router,
+      split/filtering DNS, `-P`/PRD D loopback splicing, `dind` Compose under `dind` seccomp, and
+      any `managed` `public-internet` override grant), reviewed by the security reviewer and a
+      general reviewer, before Slice 2 code.
 - [ ] **Gate 1 walkthrough** for each adapter, including its field list, parser and R1 mechanism,
       before code.
 - [x] Amend [prd_l1](prd_l1.md) invariant 2 with the narrow `64:ff9b::/96` NAT64 rule (recorded in
-      this PR alongside the Part 1 decisions).
+      `#301`, `bdb49e33`).
 - [ ] Add Part 2 hard requirement R1 to [prd_l1](prd_l1.md) in the PR that records Part 2 decisions
       (`2`, `3`, `14`–`19`).
-- [ ] Shared address-policy library, host view and relay and shim (feature PR, from current
-      `main`).
+- [x] Shared address-policy library, host view and relay and shim (Slice 1A `oc_egress/` landed in
+      PR `#305`, `5e6831d0`; 100% statement & branch coverage, dual Gate 2 CLEAR `0/0/0`).
 - [ ] Canary harness and preflight with positive controls, on Linux and the macOS machine
       (including an IPv6-only run and the required targets above).
 - [x] Agent-pod canary against today's pod configuration (run 2026-12-01 on a Linux host and on a

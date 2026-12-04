@@ -1,6 +1,6 @@
 # prd_d: Per-instance address and DNS name
 
-[Index](README.md) · children: [prd_d1](prd_d1.md) (address + forwarding), [prd_d2](prd_d2.md) (DNS and cleanup)
+[Index](README.md) · children: [prd_d1](prd_d1.md) (address + forwarding), [prd_d2](prd_d2.md) (DNS and cleanup) · [Gate 1 walkthrough](spikes/d/GATE1_WALKTHROUGH.md)
 
 ## Goal
 
