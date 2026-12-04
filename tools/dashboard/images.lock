@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "base": {
+    "image": "docker.io/library/ubuntu",
+    "index_digest": "sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
+  },
+  "userspace": {
+    "snapshot": "20261125T000000Z",
+    "package_set_sha256": "d0bcc95ad3a5bfcd620de5cd65bb148749d4ffc5b1d351f8922ac2859ec0c824",
+    "inrelease": {
+      "noble": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+      "noble-updates": "9d416cb578d9f23ecd9671771a5b899eb7e0aa379a8f53e941a365835ec5f635",
+      "noble-security": "d3cf1649f4a98bc88fa36d72ea6a17fdb505a487a149c5e7c7226b3d65319bee"
+    }
+  }
+}

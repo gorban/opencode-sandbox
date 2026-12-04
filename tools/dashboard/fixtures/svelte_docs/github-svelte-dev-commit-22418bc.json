@@ -1,0 +1,21 @@
+{
+ "commit": {
+  "committer": {
+   "date": "2026-11-26T18:15:09Z",
+   "email": "noreply@github.com",
+   "name": "GitHub"
+  },
+  "message": "fix: allow outside taps to dismiss short mobile submenus (#2397)",
+  "verification": {
+   "reason": "valid",
+   "verified": true,
+   "verified_at": "2026-11-26T18:15:10Z"
+  }
+ },
+ "parents": [
+  {
+   "sha": "694684ed114b269a44a8463e5fe6ea3c54f59f2f"
+  }
+ ],
+ "sha": "22418bcefe1167b796747b592d4b946ebf1b0bd3"
+}

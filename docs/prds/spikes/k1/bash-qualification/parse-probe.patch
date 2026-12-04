@@ -1,0 +1,37 @@
+--- a/eval.c
++++ b/eval.c
+@@ -377,0 +378,30 @@
++/* This local qualification probe reads only the fixture's no-exec AST. */
++extern char *shell_script_filename;
++
++static void
++qualification_ast (COMMAND *cmd, const char *role)
++{
++  if (cmd == 0)
++    return;
++  switch (cmd->type)
++    {
++    case cm_simple:
++      printf ("simple %s %d\n", role, cmd->value.Simple->line);
++      break;
++    case cm_if:
++      printf ("if %s\n", role);
++      qualification_ast (cmd->value.If->test, "condition");
++      qualification_ast (cmd->value.If->true_case, "then");
++      qualification_ast (cmd->value.If->false_case, "else");
++      break;
++#if defined (COND_COMMAND)
++    case cm_cond:
++      printf ("test %s %d\n", role, cmd->value.Cond->line);
++      break;
++#endif
++    default:
++      printf ("unsupported %s\n", role);
++      break;
++    }
++}
++
+@@ -414,0 +445,3 @@
++  if (result == 0 && read_but_dont_execute && shell_script_filename
++      && STREQ (shell_script_filename, "/proof/fixture"))
++    qualification_ast (global_command, "root");

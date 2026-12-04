@@ -112,10 +112,25 @@ def get_peer_cred(sock: socket.socket) -> tuple[int, int, int]:
     return pid, uid, gid
 
 
-def _validate_nonce_hex(text: str) -> str:
+def reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """object_pairs_hook rejecting duplicate JSON object keys."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def validate_nonce_hex(text: str) -> str:
+    """Validate and normalize a 64-character hexadecimal launch nonce."""
     if not isinstance(text, str) or _NONCE_HEX_RE.fullmatch(text) is None:
         raise ValueError("launch nonce must be 64 hexadecimal characters")
     return text.lower()
+
+
+def _validate_nonce_hex(text: str) -> str:
+    return validate_nonce_hex(text)
 
 
 def read_launch_nonce(nonce_path: Path) -> str:
