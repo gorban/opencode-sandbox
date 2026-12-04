@@ -1872,6 +1872,12 @@ class _SwitchIssuer:
             self.change_count += 1
             self.epoch = replace(self.epoch, revision=f"revision-{self.change_count}")
 
+    def inject_overlap_at_same_epoch(self):
+        # An inconsistent authority readback must still be refused at the sink.
+        # Real publication always uses change_hold and advances the epoch.
+        with self.fence:
+            self.holds.add(self.scope)
+
     def _current(self, release):
         return (release is self.expected_release and not self.closed and release.scopes.epoch == self.epoch
                 and not self.holds.intersection(release.scopes.canonical_scopes))
@@ -1906,8 +1912,13 @@ class _SwitchIssuer:
 
 
 class _SwitchCase:
-    def __init__(self, collected, held, selection, approval, *, submit=True):
+    def __init__(self, collected, held, selection, approval, *, submit=True, composer_cutoff=None):
         self.composer = _ComposerCase(collected, held, selection)
+        if composer_cutoff is not None:
+            cutoff = replace(self.composer.pins.cutoff, nanoseconds=composer_cutoff)
+            self.composer.pins = replace(self.composer.pins, cutoff=cutoff)
+            observation = composer._Observation(selection, self.composer.pins, self.composer.now)
+            self.composer.opening = composer._Opening(observation)
         if submit:
             self.composer.arm()
             self.composer.replace_prompt(b"private prompt")
@@ -2070,37 +2081,71 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
 
     def test_rejects_wrong_clock_and_unsafe_current_readback(self):
-        case = self.make_switch()
-        now = case.now
+        now = self.make_switch().now
         for invalid in (replace(now, nanoseconds=1), replace(now, boot_id="foreign"),
-                        replace(now, resume_epoch="foreign"), case.pins.cutoff):
+                        replace(now, resume_epoch="foreign"), replace(now, nanoseconds=100)):
+            case = self.make_switch()
             case.now = invalid
-            self.assert_switch_refused(case.new_barrier().begin_replacement, case.owner, case.consumed)
-        case.now = now
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+            self.assertEqual(case.claims, [case.consumed.transaction])
         overrides = dict(
             continuous=False, stopped=True, foreground_current=False, parked_fenced=False, switcher_keyless=False,
-            pins=replace(case.pins),
         )
         for name, value in overrides.items():
             with self.subTest(name=name):
+                case = self.make_switch()
                 case.current_override = {name: value}
-                self.assert_switch_refused(case.new_barrier().begin_replacement, case.owner, case.consumed)
-        case.read_override = lambda: None
-        self.assert_switch_refused(case.new_barrier().begin_replacement, case.owner, case.consumed)
-        self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+                self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+                self.assertEqual(case.claims, [case.consumed.transaction])
+        for observe in (lambda case: None, lambda case: replace(switch._Readback(
+                case.pins, case.now, True, True, False, True, True), pins=replace(case.pins))):
+            case = self.make_switch()
+            case.read_override = lambda: observe(case)
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+            self.assertFalse(case.ledger.allocations or case.ledger.grants)
 
-    def test_refuses_rewound_readback_after_the_single_owner_claim(self):
+    def test_refuses_rewound_readback_after_beginning_retirement(self):
         case = self.make_switch()
-
-        def claim_then_rewind(pins, evidence):
-            accepted = case.claim(pins, evidence)
-            case.now = replace(case.now, nanoseconds=19)
-            return accepted
-
-        barrier = case.new_barrier(claim_consumed=claim_then_rewind)
-        self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
-        self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
+        case.begin()
+        case.now = replace(case.now, nanoseconds=19)
+        self.assert_switch_refused(case.finish)
+        self.assert_switch_refused(case.finish)
         self.assertEqual(case.claims, [case.consumed.transaction])
+
+    def test_replacement_cutoff_cannot_outlive_the_consumed_composer_cutoff(self):
+        case = self.make_switch(composer_cutoff=23)
+        self.assertLess(case.now.nanoseconds, case.consumed.submission.pins.cutoff.nanoseconds)
+        self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+        self.assertFalse(case.claims)
+
+    def test_currentness_callback_cannot_claim_the_event_from_another_barrier(self):
+        case = self.make_switch()
+        other = case.new_barrier()
+        nested_releases = []
+
+        def try_another_barrier():
+            case.read_override = None
+            try:
+                other.begin_replacement(case.owner, case.consumed)
+            except ProviderIntegrityError:
+                return case.observe(case.pins, None)
+            parked = case.retirement(case.pins.parked, 25)
+            discovery = case.retirement(case.pins.switcher, 21)
+            case.now = replace(case.now, nanoseconds=30)
+            nested_releases.append(other.finish_replacement(case.owner, parked, discovery, case.successor))
+            return case.observe(case.pins, None)
+
+        case.read_override = try_another_barrier
+        outer_refused = False
+        try:
+            case.begin()
+        except ProviderIntegrityError:
+            outer_refused = True
+        self.assertFalse(nested_releases)
+        self.assertFalse(outer_refused)
+        self.assertEqual(case.claims, [case.consumed.transaction])
+        self.assertIs(case.finish().successor, case.successor)
+        self.assert_switch_refused(other.finish_replacement, case.owner, case.parked, case.discovery, case.successor)
 
     def test_rejects_crossed_incomplete_or_nonchronological_retirement(self):
         for variant in ("absent", "crossed", "foreign_pins", "producer", "release_id", "digest",
@@ -2232,6 +2277,38 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
                     self.assertIsNone(issuer.allocate(release))
                     self.assertFalse(issuer.allocations)
                 self.assertFalse(issuer.grants)
+
+    def _assert_issuer_refusal_after_independent_change(self, sink, change, *, epoch_changed, overlap):
+        case, release = self.issue_case()
+        issuer = case.ledger
+        allocation = issuer.allocate(release) if sink == "grant" else None
+        self.assertTrue(issuer.precheck(release))
+        with ThreadPoolExecutor() as independent_owner:
+            independent_owner.submit(change, issuer).result()
+        self.assertEqual(issuer.epoch != release.scopes.epoch, epoch_changed)
+        self.assertEqual(bool(issuer.holds.intersection(release.scopes.canonical_scopes)), overlap)
+        if sink == "grant":
+            self.assertIsNone(issuer.issue(release, allocation))
+            self.assertEqual(issuer.allocations, [case.successor.generation])
+            self.assertEqual(issuer.retired, issuer.allocations)
+        else:
+            self.assertIsNone(issuer.allocate(release))
+            self.assertFalse(issuer.allocations or issuer.retired)
+        self.assertFalse(issuer.grants)
+
+    def test_each_issuer_sink_refuses_epoch_drift_without_overlap(self):
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, lambda issuer: issuer.change_hold("5" * 64, True), epoch_changed=True, overlap=False,
+                )
+
+    def test_each_issuer_sink_refuses_overlap_even_at_the_same_epoch(self):
+        for sink in ("allocation", "grant"):
+            with self.subTest(sink=sink):
+                self._assert_issuer_refusal_after_independent_change(
+                    sink, _SwitchIssuer.inject_overlap_at_same_epoch, epoch_changed=False, overlap=True,
+                )
 
     def test_issuer_effects_are_reachable_once_and_refuse_lost_ack_or_epoch_reuse(self):
         case, release = self.issue_case()

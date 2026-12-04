@@ -275,11 +275,12 @@ class _GenerationSwitch(_Private):
                      and submission.selection.context.placement_digest == self._pins.switcher.placement_digest)
             submitted = _time_in_scope(submission.submitted_at, submission.pins.cutoff)
             _time_in_scope(submission.submitted_at, self._pins.cutoff)
+            _require(self._pins.cutoff.nanoseconds <= submission.pins.cutoff.nanoseconds)
             self._phase = _Phase.REPLACING
+            # Spend recognition across barrier instances before currentness callbacks.
+            _require(self._claim_consumed(self._pins, consumed) is True and not self._reentered)
             self._observe()
-            _require(submitted <= self._sample and self._claim_consumed(self._pins, consumed) is True
-                     and not self._reentered)
-            self._observe()
+            _require(submitted <= self._sample)
             self._transaction = (consumed.transaction, submission.selection)
 
     def finish_replacement(self, owner: _Owner, parked: _Retirement,
