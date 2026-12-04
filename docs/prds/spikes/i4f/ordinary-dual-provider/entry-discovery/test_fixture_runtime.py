@@ -1,6 +1,7 @@
 """Exercise the staged causal and retirement checks without starting a fixture."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 import hashlib
 from io import BytesIO
 import json
@@ -22,6 +23,8 @@ from fixture_admission import collect_discovery
 from fixture_case import FixtureRefused
 from fixture_peer import HeldFixtureClient, fd_layout
 from fixture_protocol import MAX_CASE_NS, decode_release, make_case
+from oc_providers.catalog import DiscoveryBilling
+from oc_providers.ordinary_discovery_config import _encode_config
 from tests import test_openai_session_admission as existing_admission
 
 
@@ -277,16 +280,36 @@ class LoanTests(unittest.TestCase):
         fixture.addCleanup(lambda: False)
         self.assertFalse(fixture.doCleanups())
 
+    def _collect(self, name):
+        inputs, _, _ = make_case(name, "fixture-attempt", _cutoff())
+        source = fixture_controller._ProtectedFixture()
+        try:
+            binding, intent = fixture_controller._binding(source, inputs.expected, inputs.approved_argv)
+            with existing_admission.make_channel() as (channel, send, _):
+                existing_admission.send_frame(send, intent)
+                return inputs, collect_discovery(binding, channel, controller_pid=os.getppid())
+        finally:
+            self.assertTrue(source.doCleanups())
+
     def test_exact_full_mini_and_scope_results_from_real_admission(self):
         for name in ("full", "mini", "scoped"):
             with self.subTest(name=name):
-                inputs, _, _ = make_case(name, "fixture-attempt", _cutoff())
-                source = fixture_controller._ProtectedFixture()
-                try:
-                    binding, intent = fixture_controller._binding(source, inputs.expected, inputs.approved_argv)
-                    with existing_admission.make_channel() as (channel, send, _):
-                        existing_admission.send_frame(send, intent)
-                        result = collect_discovery(binding, channel, controller_pid=os.getppid())
-                    fixture_controller._assert_result(result, inputs)
-                finally:
-                    self.assertTrue(source.doCleanups())
+                inputs, result = self._collect(name)
+                fixture_controller._assert_result(result, inputs)
+
+    def test_result_refuses_additional_model_in_catalog_and_config(self):
+        inputs, result = self._collect("scoped")
+        row, = result.catalog.rows
+        extra = replace(row, target=replace(row.target, model="extra-model"), display_label="extra-model - personal")
+        catalog = replace(result.catalog, rows=(row, extra))
+        altered = replace(result, catalog=catalog, config_bytes=_encode_config(catalog))
+        with self.assertRaises(FixtureRefused):
+            fixture_controller._assert_result(altered, inputs)
+
+    def test_result_refuses_changed_catalog_billing_with_identical_config(self):
+        inputs, result = self._collect("scoped")
+        row, = result.catalog.rows
+        catalog = replace(result.catalog, rows=(replace(row, credit=DiscoveryBilling.KNOWN_CHARGE),))
+        self.assertEqual(_encode_config(catalog), result.config_bytes)
+        with self.assertRaises(FixtureRefused):
+            fixture_controller._assert_result(replace(result, catalog=catalog), inputs)

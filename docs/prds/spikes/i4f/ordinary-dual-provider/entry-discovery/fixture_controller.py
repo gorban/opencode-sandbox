@@ -11,8 +11,11 @@ from fixture_client import MISMATCH_STATUS
 from fixture_loan import run_loan
 from fixture_peer import live_and_empty, start_client, wait_readable
 from fixture_scope import ScopePins, require_command_scope
-from oc_providers.catalog import DiscoveryPlacement, DiscoveryUiMode
-from oc_providers.ordinary_discovery_config import StockDiscoveryConfig
+from oc_providers.catalog import (
+    DiscoveryBilling, DiscoveryCatalog, DiscoveryExclusion, DiscoveryExclusionReason, DiscoveryPlacement,
+    DiscoveryRow, DiscoverySuggestionStatus, DiscoveryTarget, DiscoveryUiMode,
+)
+from oc_providers.ordinary_discovery_config import StockDiscoveryConfig, _encode_config
 from oc_providers.ordinary_entry_transport import receive_ordinary_request
 from tests.test_openai_session_admission import OrdinaryAdmissionTests, discovery_fixture
 
@@ -54,29 +57,46 @@ def _binding(test, expected, approved_argv):
     return replace(binding, saved_row=None), raw
 
 
+def _no_charge_row(kind, label, model, display_scope):
+    return DiscoveryRow(DiscoveryTarget(kind, label, model), f"{kind}--{label}", f"{model} - {display_scope}",
+                        DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE)
+
+
+_UNFILTERED_CATALOG = DiscoveryCatalog(
+    (
+        _no_charge_row("openai", "personal", "Model-common", "openai/personal"),
+        _no_charge_row("google", "personal", "model-common", "google/personal"),
+        _no_charge_row("openai", "personal", "model-common", "openai/personal"),
+        _no_charge_row("claude", "work", "model-common", "work"),
+    ),
+    (
+        DiscoveryExclusion("openai", "disabled", DiscoveryExclusionReason.DISABLED),
+        DiscoveryExclusion("openai", "machine", DiscoveryExclusionReason.API_KEY),
+        DiscoveryExclusion("openai", "work", DiscoveryExclusionReason.UNQUALIFIED),
+    ),
+    None,
+    DiscoverySuggestionStatus.ABSENT,
+)
+_GEMINI_CATALOG = DiscoveryCatalog(
+    (_no_charge_row("google", "personal", "model-common", "personal"),),
+    (),
+    None,
+    DiscoverySuggestionStatus.ABSENT,
+)
+
+
 def _assert_result(result, inputs):
-    if type(result) is not StockDiscoveryConfig:
+    expected = _GEMINI_CATALOG if inputs.approved_argv == ("--provider", "google/personal") else _UNFILTERED_CATALOG
+    if (type(result) is not StockDiscoveryConfig or type(result.catalog) is not DiscoveryCatalog
+            or type(result.config_bytes) is not bytes or result.catalog != expected
+            or result.config_bytes != _encode_config(expected)):
         raise FixtureRefused()
-    workers = json.loads(result.config_bytes)["providers"]
-    mapping = {
-        "openai--personal": ("openai", "personal"),
-        "google--personal": ("google", "personal"),
-        "claude--work": ("claude", "work"),
-    }
-    if inputs.approved_argv == ("--provider", "google/personal"):
-        mapping = {"google--personal": mapping["google--personal"]}
-    if set(workers) != set(mapping):
-        raise FixtureRefused()
-    for scope, worker in workers.items():
+    for worker in json.loads(result.config_bytes)["providers"].values():
         if worker["settings"] != {"baseURL": "http://127.0.0.1:8421/v1"}:
             raise FixtureRefused()
-        model = worker["models"]["model-common"]
-        if model["capabilities"] != {"tools": False, "input": ["text"], "output": ["text"]}:
-            raise FixtureRefused()
-        kind, label = mapping[scope]
-        if not any(row.target.kind == kind and row.target.label == label and row.target.model == "model-common"
-                   for row in result.catalog.rows):
-            raise FixtureRefused()
+        for model in worker["models"].values():
+            if model["capabilities"] != {"tools": False, "input": ["text"], "output": ["text"]}:
+                raise FixtureRefused()
 
 
 class _ProtectedFixture(OrdinaryAdmissionTests):
