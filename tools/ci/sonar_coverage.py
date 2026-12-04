@@ -1,9 +1,12 @@
 """Validate and rewrite the only data accepted from coverage execution."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
+import os
 import re
 from xml.etree import ElementTree as XML
 
+from core_coverage import open_directory, read_bounded
 from sonar_exec import PublishError
 
 
@@ -14,12 +17,114 @@ CONDITION = re.compile(r'\d{1,3}% \((\d{1,3})/(\d{1,3})\)', re.ASCII)
 LINE_NUMBER = re.compile(r'\d{1,8}', re.ASCII)
 CLASSES_PATH = './packages/package/classes/class'
 FILES_MISMATCH = 'Coverage XML does not contain exactly the measured files'
+GENERIC_REPORT = 'generic-coverage.xml'
+GENERIC_SOURCE_LIMIT = 2_000_000
+GENERIC_LINE_LIMIT = 60_000
+GENERIC_PATH = re.compile(r'[A-Za-z0-9_.@+/\-]+')
+# Activate a cohort only with its own offline measurement and scanner scope review.
+GENERIC_COHORTS = ()
 
 
 @dataclass(frozen=True)
 class Coverage:
     xml: bytes
     metrics: dict
+    generic_xml: bytes | None = None
+
+
+def validate_generic_path(name):
+    if (not isinstance(name, str) or not GENERIC_PATH.fullmatch(name)
+            or any(part.lower() in ('', '.', '..', '.git') for part in name.split('/'))):
+        raise PublishError('Generic coverage has an invalid source path')
+
+
+def generic_paths():
+    """Exact, disjoint repository paths owned by cohorts in this trusted checkout."""
+    names = set()
+    for paths, _, _ in GENERIC_COHORTS:
+        if not paths:
+            raise PublishError('Generic coverage cohort inventory is empty')
+        for name in paths:
+            validate_generic_path(name)
+            if name in names:
+                raise PublishError('Generic coverage cohorts overlap')
+            names.add(name)
+    return names
+
+
+def with_generic(report, source, store):
+    """Measure any configured cohorts in the token-free store and keep their report separate."""
+    if not GENERIC_COHORTS:
+        return report
+    required = generic_paths()
+    if required & report.metrics.keys():
+        raise PublishError('Generic coverage overlaps Python coverage')
+    rows = {}
+    for paths, _, measure in GENERIC_COHORTS:
+        measured = measure(store, source)
+        if set(measured) != set(paths):
+            raise PublishError('Generic coverage does not hold exactly the files owned by the cohort')
+        rows.update(measured)
+    generic = canonical_generic(source, rows)
+    return Coverage(report.xml, report.metrics | generic.metrics, generic.xml)
+
+
+def canonical_generic(source, rows):
+    """Render the validated line and branch rows for Sonar's generic coverage sensor."""
+    if not rows:
+        raise PublishError('Generic coverage has no source files')
+    for name in rows:
+        validate_generic_path(name)
+    if sum(map(len, rows.values())) > GENERIC_LINE_LIMIT:
+        raise PublishError('Generic coverage exceeds the line limit')
+    root = XML.Element('coverage', version='1')
+    metrics = {}
+    for name, lines in sorted(rows.items()):
+        if not lines:
+            raise PublishError('Generic coverage source has no coverable lines')
+        entry = XML.SubElement(root, 'file', path=name)
+        metrics[name] = generic_lines(lines, entry, _generic_line_count(source, name))
+    xml = XML.tostring(root, encoding='utf-8', xml_declaration=True)
+    if len(xml) > REPORT_LIMIT:
+        raise PublishError('Generic coverage exceeds the report limit')
+    return Coverage(xml, metrics)
+
+
+def _generic_line_count(source, name):
+    *folders, filename = name.split('/')
+    try:
+        with ExitStack() as opened:
+            current = open_directory(source, None, 'checkout')
+            opened.callback(os.close, current)
+            for folder in folders:
+                current = open_directory(folder, current, f'path {name}')
+                opened.callback(os.close, current)
+            data = read_bounded(filename, name, GENERIC_SOURCE_LIMIT, current)
+    except (OSError, ValueError) as error:
+        raise PublishError('Generic coverage source is invalid') from error
+    return len(data.splitlines())
+
+
+def generic_lines(lines, entry, limit):
+    counts = {'lines_to_cover': len(lines), 'uncovered_lines': 0,
+              'conditions_to_cover': 0, 'uncovered_conditions': 0}
+    previous = 0
+    for number, hit, branches, covered in lines:
+        if type(number) is not int or not previous < number <= limit or type(hit) is not bool:
+            raise PublishError('Generic coverage has invalid or duplicate line data')
+        if type(branches) is not int or type(covered) is not int or not 0 <= covered <= branches <= 255:
+            raise PublishError('Generic coverage has invalid branch data')
+        if covered and not hit:
+            raise PublishError('Generic coverage has inconsistent branch hits')
+        attrs = {'lineNumber': str(number), 'covered': str(hit).lower()}
+        if branches:
+            attrs.update(branchesToCover=str(branches), coveredBranches=str(covered))
+        XML.SubElement(entry, 'lineToCover', attrs)
+        counts['uncovered_lines'] += not hit
+        counts['conditions_to_cover'] += branches
+        counts['uncovered_conditions'] += branches - covered
+        previous = number
+    return counts
 
 
 def parse_report(output):

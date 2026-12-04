@@ -49,9 +49,20 @@ IFS= read -r token
 status=0
 SONAR_TOKEN="$token" /opt/sonar-scanner/bin/sonar-scanner "$@" >/scan/scan.log 2>&1 || status=$?
 unset token
-if ! grep -q 'Parsing .*coverage\.xml' /scan/scan.log; then
+unconfirmed_coverage() {
     if grep -qiE 'not authorized|401|403|authentication|token is invalid' /scan/scan.log; then exit 21; fi
     exit 22
+}
+if [ -f /inputs/generic-coverage.xml ]; then
+    if ! grep -qF 'Sensor Cobertura Sensor for Python coverage' /scan/scan.log ||
+       ! grep -qE "Parsing report '/inputs/coverage\.xml'[[:space:]]*$" /scan/scan.log ||
+       ! grep -qF 'Sensor Generic Coverage Report' /scan/scan.log ||
+       ! grep -qE 'Parsing /inputs/generic-coverage\.xml[[:space:]]*$' /scan/scan.log ||
+       grep -qE 'Coverage data ignored for [1-9][0-9]* unknown file' /scan/scan.log; then
+        unconfirmed_coverage
+    fi
+elif ! grep -q 'Parsing .*coverage\.xml' /scan/scan.log; then
+    unconfirmed_coverage
 fi
 if [ "$status" = 0 ] && grep -qF 'QUALITY GATE STATUS: PASSED' /scan/scan.log; then
     gate=OK

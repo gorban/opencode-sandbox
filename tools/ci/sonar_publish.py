@@ -194,6 +194,8 @@ def publish(opts, root, state, config):
     from sonar_exec import PublishError
     from sonar_state import record_baseline
 
+    if coverage.GENERIC_COHORTS:
+        raise PublishError('The attended publisher has not qualified generic coverage cohorts')
     revision = checkout.resolve(cloud.github, opts.head, opts.base, opts.pr)
     identity = {'publisher': opts.publisher, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON, 'python_own': sandbox.PYTHON_OWN,
                 'wheel': wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
@@ -201,6 +203,8 @@ def publish(opts, root, state, config):
     if not opts.prepare_only:
         policy = verify_admission(opts, revision, checkout, cloud, state, identity)
     source, git_env, merge_base = checkout.checkout(root, revision)
+    if (source / 'sonar-project.properties').exists():
+        raise PublishError('The analyzed tree has its own sonar-project.properties')
     try:
         measured = wheel.measured_files(source)
     except (OSError, RecursionError, SyntaxError, ValueError) as error:
