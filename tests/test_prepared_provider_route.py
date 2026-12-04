@@ -3997,14 +3997,16 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 driver, _, scope, _, peer = self.make_driver()
                 original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
                 fileno_patch = patch.object(
-                    socket.socket, "fileno", autospec=True, side_effect=primary,
+                    socket.socket, "fileno", autospec=True, side_effect=(primary, -1),
                 )
+                fileno_call = None
 
                 @contextmanager
                 def interrupt_after_close(attempt, argv):
                     with original_transfer(attempt, argv) as receipt:
                         yield receipt
-                    fileno_patch.start()
+                    nonlocal fileno_call
+                    fileno_call = fileno_patch.start()
 
                 try:
                     with patch.object(
@@ -4014,6 +4016,7 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                             driver.run(())
                     self.assertIs(raised.exception, primary)
                     self.assertTrue(primary.__suppress_context__)
+                    self.assertEqual(fileno_call.call_count, 1)
                 finally:
                     fileno_patch.stop()
                 self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
@@ -4021,6 +4024,38 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 self.assertEqual(scope.connection.fileno(), -1)
                 self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
                 self.assertEqual(peer.recv(128), b"")
+
+        driver, _, scope, _, peer = self.make_driver()
+        original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+        fileno_patch = patch.object(
+            socket.socket, "fileno", autospec=True,
+            side_effect=(OSError("private one-shot final detail"), -1),
+        )
+        fileno_call = None
+
+        @contextmanager
+        def fail_once_after_close(attempt, argv):
+            nonlocal fileno_call
+            with original_transfer(attempt, argv) as receipt:
+                yield receipt
+            fileno_call = fileno_patch.start()
+
+        try:
+            with patch.object(
+                parent_entry._ProtectedParentEntryAttempt, "transfer", fail_once_after_close,
+            ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientCloseUncertain,
+                    driver.run, (),
+                )
+            self.assertEqual(fileno_call.call_count, 1)
+        finally:
+            fileno_patch.stop()
+        self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+        self.assertIs(driver._scope, scope)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
 
         driver, _, _, _, _ = self.make_driver()
         self.assert_installed_error(
@@ -4035,6 +4070,54 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 installed_client.OrdinaryInstalledClientCloseUncertain,
                 driver._require_final_closed,
             )
+
+    def test_final_closure_foreign_callers_never_mutate_creator_state(self):
+        driver, _, scope, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.RETIRING
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(driver._require_final_closed)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                future.result()
+        self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+
+        own_pid = os.getpid()
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def drift_after_readback(*_args):
+                pid.return_value = own_pid + 1
+                return -1
+
+            with patch.object(socket.socket, "fileno", autospec=True, side_effect=drift_after_readback):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    driver._require_final_closed,
+                )
+        self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+        self.assertIs(driver._scope, scope)
+
+        for primary in (OSError("private foreign readback"), KeyboardInterrupt("foreign stop")):
+            with self.subTest(primary=type(primary).__name__):
+                driver, _, scope, _, _ = self.make_driver()
+                driver._phase = installed_client._Phase.RETIRING
+                with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+                    def foreign_failure(*_args):
+                        pid.return_value = own_pid + 1
+                        raise primary
+
+                    with patch.object(
+                        socket.socket, "fileno", autospec=True, side_effect=foreign_failure,
+                    ):
+                        if isinstance(primary, Exception):
+                            self.assert_installed_error(
+                                installed_client.OrdinaryInstalledClientRefused,
+                                driver._require_final_closed,
+                            )
+                        else:
+                            with self.assertRaises(KeyboardInterrupt) as raised:
+                                driver._require_final_closed()
+                            self.assertIs(raised.exception, primary)
+                            self.assertTrue(primary.__suppress_context__)
+                self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+                self.assertIs(driver._scope, scope)
 
     @unittest.skipUnless(hasattr(os, "fork"), "fork is required for confirmation-copy coverage")
     def test_fork_during_confirmation_sample_cannot_advance_copied_driver(self):
@@ -4058,14 +4141,15 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                     outcome = driver.run(())
             except BaseException as error:
                 if os.getpid() != owner_pid:
-                    valid = (type(error) is installed_client.OrdinaryInstalledClientRefused
-                             and driver._phase is installed_client._Phase.CONFIRMING
-                             and driver._active)
                     try:
+                        valid = (type(error) is installed_client.OrdinaryInstalledClientRefused
+                                 and driver._phase is installed_client._Phase.CONFIRMING
+                                 and driver._active and scope.connection.fileno() >= 0)
                         os.close(read_fd)
                         os.write(write_fd, b"valid" if valid else b"invalid")
-                    finally:
-                        os._exit(0 if valid else 91)
+                    except BaseException:
+                        os._exit(91)
+                    os._exit(0 if valid else 91)
                 raise
             if os.getpid() != owner_pid:
                 os._exit(92)

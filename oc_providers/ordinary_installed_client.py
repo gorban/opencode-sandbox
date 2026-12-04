@@ -328,28 +328,36 @@ class _InstalledOrdinaryClient:
         self._scope = self._owner = None
 
     def _require_final_closed(self) -> None:
+        self._require_creator()
         try:
-            closed = self._same_owner() and self._scope.connection.fileno() == -1
+            closed = self._scope.connection.fileno() == -1
         except Exception:
+            if not self._same_owner():
+                raise OrdinaryInstalledClientRefused() from None
             self._phase = _Phase.QUARANTINED
             raise OrdinaryInstalledClientCloseUncertain() from None
         except BaseException as error:
-            self._phase = _Phase.QUARANTINED
+            if self._same_owner():
+                self._phase = _Phase.QUARANTINED
             error.__suppress_context__ = True
             raise
+        self._require_creator()
         if not closed:
             self._phase = _Phase.QUARANTINED
             raise OrdinaryInstalledClientCloseUncertain() from None
 
     def _ordinary_failure(self, error: Exception):
         phase = self._phase
-        if isinstance(error, OrdinaryParentEntryCloseUncertain) or not self._known_closed():
+        if (phase is _Phase.QUARANTINED
+                or isinstance(error, (OrdinaryParentEntryCloseUncertain,
+                                      OrdinaryInstalledClientCloseUncertain))
+                or not self._known_closed()):
             self._phase = _Phase.QUARANTINED
             raise OrdinaryInstalledClientCloseUncertain() from None
         self._commit_closed()
         if isinstance(error, OrdinaryParentEntryRefused) and phase is _Phase.TRANSFERRING:
             raise OrdinaryInstalledClientRefused() from None
-        if isinstance(error, OrdinaryParentEntryTransferUncertain) or phase is _Phase.TRANSFERRING:
+        if phase is _Phase.TRANSFERRING:
             raise OrdinaryInstalledClientTransferUncertain() from None
         raise OrdinaryInstalledClientTerminalUncertain() from None
 
@@ -363,9 +371,10 @@ class _InstalledOrdinaryClient:
             if not parent_constructed:
                 self._commit_closed()
             else:
-                self._phase = _Phase.QUARANTINED
-                if self._known_closed():
-                    self._commit_closed()
+                if self._phase is not _Phase.QUARANTINED:
+                    self._phase = _Phase.QUARANTINED
+                    if self._known_closed():
+                        self._commit_closed()
             error.__suppress_context__ = True
             raise error
         if not parent_constructed:
@@ -389,6 +398,7 @@ class _InstalledOrdinaryClient:
                 completion, observed = self._observe(receipt, before)
                 self._confirm(completion, observed)
             _require(self._phase is _Phase.RETIRING and not self._poisoned)
+            self._require_creator()
             self._require_final_closed()
             _require(not Event.is_set(self._scope.stop))
             outcome = (_InstalledOutcome.COMPLETED if completion.status == "completed"
