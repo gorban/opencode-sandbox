@@ -4740,5 +4740,206 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         self.assertFalse(case.ledger.grants)
 
 
+class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
+    def make_successor(self, kind="claude"):
+        collected, held, selection, approval = self.make_case(kind)
+        replacement = _SwitchCase(collected, held, selection, approval)
+        replacement.begin()
+        release = replacement.finish()
+        submission = replacement.consumed.submission
+        pins = first_dispatch._FirstWritePins(
+            "successor-owner", replacement.pins.workspace, selection, submission.pins,
+            replace(submission.submitted_at, nanoseconds=100),
+        )
+        replacement_pins = first_dispatch._ReplacementPins(
+            "successor-handoff", release.transaction, replacement.pins.foreground,
+            replacement.pins.workspace, replacement.pins.attempt, replacement.pins,
+        )
+        claimed = first_dispatch._ClaimedReplacement(
+            replacement_pins.handoff_id, pins.owner_instance, replacement_pins.foreground,
+            replacement_pins.workspace, replacement_pins.attempt, replacement.consumed,
+            release, replace(submission.submitted_at, nanoseconds=20),
+            replace(submission.submitted_at, nanoseconds=30),
+        )
+        samples = iter((40, 70, 80, 90, 95))
+        current = Mock(side_effect=lambda evidence, phase, prepared: first_dispatch._ReplacementReadback(
+            evidence, phase, prepared, replace(submission.submitted_at, nanoseconds=next(samples)),
+            True, True, False, True,
+        ))
+        claim = Mock(return_value=claimed)
+        dispatch = first_dispatch._FirstDispatch(require_current=Mock(side_effect=AssertionError("initial observer")))
+        prepared = first_dispatch._PreparedObservation(
+            approval.request_id, approval.event_id, selection.context.placement_digest,
+            release.switcher.release_id, release.switcher.receipt_digest,
+            approval.prepared_placement_digest, approval.binding.worker_incarnation, "f" * 64,
+            release.switcher.custody_released, replace(submission.submitted_at, nanoseconds=60),
+        )
+        grant_current = Mock(return_value=approval.binding)
+        grant = PreparedRouteGrant(
+            approval.binding, fence=Lock(), pending_stop=Event(), current_binding=grant_current,
+            deadline=time.monotonic() + 30,
+        )
+        grant.retire = Mock(wraps=grant.retire)
+        raw = self.wire(self.request_body("private prompt"))
+        target = self.make_worker_target()
+        observed = ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, approval.binding, "transfer-a", sha256(raw).hexdigest(),
+        )
+        return SimpleNamespace(
+            collected=collected, held=held, selection=selection, approval=approval,
+            replacement=replacement, release=release, submission=submission, pins=pins,
+            replacement_pins=replacement_pins, claimed=claimed, claim=claim, current=current,
+            dispatch=dispatch, prepared=prepared, grant=grant, target=target, raw=raw, observed=observed,
+        )
+
+    def start(self, case, **changes):
+        arguments = dict(
+            pins=case.pins, replacement=case.replacement_pins, collected=case.collected,
+            held=case.held, claim_replacement=case.claim,
+            require_replacement_current=case.current,
+        )
+        arguments.update(changes)
+        return case.dispatch.start_replacement(**arguments)
+
+    def ready(self, case, **changes):
+        arguments = dict(
+            approval=case.approval, prepared=case.prepared, target=case.target,
+            transfer_id=case.observed.transfer_id, grant=case.grant, ref=case.grant.reference,
+        )
+        arguments.update(changes)
+        return case.dispatch.ready(**arguments)
+
+    def assert_refused(self, call, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+            call(*args, **kwargs)
+
+    def test_google_and_claude_replacements_seal_without_initial_take_or_write(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_successor(kind)
+                with patch.object(composer._Composer, "take_submission", side_effect=AssertionError), \
+                        patch.object(PreparedRouteGrant, "dispatch_once", side_effect=AssertionError):
+                    self.assertIsNone(self.start(case))
+                    self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+                    self.assertIsNone(self.ready(case))
+                    self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementReady)
+                    self.assertIsNone(case.dispatch.capture(case.raw, observed=case.observed))
+                sealed = case.dispatch._state
+                self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
+                self.assertEqual(sealed.sample, 95)
+                self.assertNotIsInstance(sealed, first_dispatch._Sealed)
+                self.assertNotIn(case.submission.draft.prompt.decode(), repr(sealed))
+                self.assertEqual([call.args[1] for call in case.current.call_args_list], [
+                    "replacement_start", "replacement_ready", "replacement_ready",
+                    "replacement_capture", "replacement_capture",
+                ])
+                case.dispatch.close()
+                case.grant.retire.assert_called_once_with()
+
+    def test_preclaim_crossed_pins_refuse_without_spending_handoff(self):
+        for change in (
+            {"replacement": replace(self.make_successor().replacement_pins, attempt="other-attempt")},
+            {"replacement": replace(self.make_successor().replacement_pins, workspace="other-workspace")},
+            {"pins": replace(self.make_successor().pins, owner_instance="bad/owner")},
+        ):
+            case = self.make_successor()
+            self.assert_refused(self.start, case, **change)
+            case.claim.assert_not_called()
+            case.grant.retire.assert_not_called()
+
+    def test_claim_is_one_shot_and_crossed_return_is_terminal(self):
+        case = self.make_successor()
+        case.claim.return_value = replace(case.claimed, handoff_id="other-handoff")
+        self.assert_refused(self.start, case)
+        case.claim.assert_called_once()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        self.assert_refused(self.start, case)
+        case.claim.assert_called_once()
+
+    def test_initial_currentness_cannot_qualify_replacement(self):
+        case = self.make_successor()
+        self.assert_refused(
+            self.start, case, require_replacement_current=case.dispatch._require_current,
+        )
+        case.claim.assert_not_called()
+        case = self.make_successor()
+        case.current.side_effect = lambda *args: replace(case.submission.submitted_at, nanoseconds=40)
+        self.assert_refused(self.start, case)
+
+    def test_replacement_prepared_retirement_and_binding_are_exact(self):
+        for field, value in (
+            ("discovery_retirement_id", "crossed-retirement"),
+            ("retirement_receipt_sha256", "0" * 64),
+            ("retired_at", composer._BootMoment(25, "other-boot", "resume-a")),
+        ):
+            with self.subTest(field=field):
+                case = self.make_successor()
+                self.start(case)
+                self.assert_refused(self.ready, case, prepared=replace(case.prepared, **{field: value}))
+                case.grant.retire.assert_not_called()
+
+    def test_foreign_pid_is_inert_before_claim_currentness_or_retirement(self):
+        case = self.make_successor()
+        with patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1):
+            self.assert_refused(self.start, case)
+        case.claim.assert_not_called()
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.start(case)
+        with patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1):
+            self.assert_refused(case.dispatch.close)
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+        case.grant.retire.assert_not_called()
+
+    def test_swallowed_reentry_during_claim_is_terminal_before_currentness(self):
+        case = self.make_successor()
+
+        def reenter(_pins, _replacement):
+            self.assert_refused(case.dispatch.close)
+            return case.claimed
+
+        case.claim.side_effect = reenter
+        self.assert_refused(self.start, case)
+        case.claim.assert_called_once()
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_replacement_seal_is_not_an_initial_seal_or_writer_input(self):
+        case = self.make_successor()
+        self.start(case)
+        self.ready(case)
+        case.dispatch.capture(case.raw, observed=case.observed)
+        sealed = case.dispatch._state
+        self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
+        self.assertFalse(isinstance(sealed, first_dispatch._Sealed))
+        self.assertEqual(set(sealed.__slots__), {
+            "pins", "prepared", "provenance", "verified", "sample", "grant", "ref",
+        })
+        self.assertFalse(hasattr(sealed, "submission"))
+        self.assertFalse(hasattr(sealed, "current"))
+
+    def test_replacement_records_redact_their_representations(self):
+        case = self.make_successor()
+        self.assertEqual(repr(case.replacement_pins), "_ReplacementPins(<redacted>)")
+        self.assertEqual(repr(case.claimed), "_ClaimedReplacement(<redacted>)")
+        self.start(case)
+        started = case.dispatch._state
+        self.assertEqual(repr(started.provenance), "_ReplacementProvenance(<redacted>)")
+        self.assertEqual(repr(started), "_ReplacementStarted(<redacted>)")
+        self.assertEqual(
+            repr(first_dispatch._ReplacementReadback(
+                started.provenance, "replacement_start", None,
+                replace(case.submission.submitted_at, nanoseconds=45),
+                True, True, False, True,
+            )),
+            "_ReplacementReadback(<redacted>)",
+        )
+        self.ready(case)
+        self.assertEqual(repr(case.dispatch._state), "_ReplacementReady(<redacted>)")
+
+
+
 if __name__ == "__main__":
     unittest.main()
