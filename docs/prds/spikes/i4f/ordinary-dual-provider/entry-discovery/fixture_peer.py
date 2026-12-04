@@ -57,8 +57,13 @@ def fd_layout(directory=Path("/proc/self/fd")):
         os.close(scan)
 
 
+def status_fields(text):
+    fields = (line.partition(":") for line in text.splitlines())
+    return {name: value for name, separator, value in fields if separator}
+
+
 def require_restricted_status(text):
-    status = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+    status = status_fields(text)
     if status.get("NoNewPrivs", "").strip() != "1":
         raise FixtureRefused()
     for field in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):

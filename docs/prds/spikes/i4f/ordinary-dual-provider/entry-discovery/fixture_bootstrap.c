@@ -63,7 +63,8 @@ static int bind_read_only(const char *source, const char *target, unsigned long 
 
 static int require_source(int descriptor, const char *path, mode_t type)
 {
-    struct stat pinned, visible;
+    struct stat pinned;
+    struct stat visible;
     if (fstat(descriptor, &pinned) || fstatat(AT_FDCWD, path, &visible, AT_SYMLINK_NOFOLLOW) ||
         pinned.st_dev != visible.st_dev || pinned.st_ino != visible.st_ino ||
         (visible.st_mode & S_IFMT) != type)

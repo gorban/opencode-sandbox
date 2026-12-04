@@ -29,6 +29,7 @@ def _write_result(descriptor, output):
 
 
 def _child(binding, controller_pid, reader, ack, display):
+    exit_status = 1
     try:
         _close_all(fd_layout() - {0, 1, 2, reader, ack, display})
         channel = AdmissionChannel(reader, ack, controller_pid)
@@ -43,9 +44,10 @@ def _child(binding, controller_pid, reader, ack, display):
             raise FixtureRefused()
         _write_result(display, encode_display(result))
         os.close(display)
-    except BaseException:
-        os._exit(1)
-    os._exit(0)
+        exit_status = 0
+    finally:
+        # The forked child must never unwind into the controller's code.
+        os._exit(exit_status)
 
 
 class _Descriptor:

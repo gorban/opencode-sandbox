@@ -153,6 +153,7 @@ class RealAdmissionTests(unittest.TestCase):
     def test_wrong_parent_refuses_without_touching_channel(self):
         with existing_admission.make_channel() as (channel, _, _):
             binding = self.evidence._binding()
+            wrong_parent = os.getppid() + 1
             with self.assertRaises(FixtureRefused):
-                collect_discovery(binding, channel, controller_pid=os.getppid() + 1)
+                collect_discovery(binding, channel, controller_pid=wrong_parent)
         self.assertEqual(self.evidence.fixture.local.calls, [])

@@ -45,8 +45,11 @@ def make_case(name, attempt, cutoff_ns):
     _validate_attestation(witness)
     lease = CaseInputs(expected, witness, approved, invoked, name != "unattended",
                        name != "no-continuity", name == "cancel")
-    bootstrap = _canonical(dict(attempt=attempt, cutoff_ns=cutoff_ns,
-                                intent=encode_ordinary_launch_intent(intent).decode("ascii")))
+    bootstrap = _canonical({
+        "attempt": attempt,
+        "cutoff_ns": cutoff_ns,
+        "intent": encode_ordinary_launch_intent(intent).decode("ascii"),
+    })
     expected_exit = PASS if name in _GOOD_CASES else EXPECTED_REFUSAL
     return lease, bootstrap, expected_exit
 

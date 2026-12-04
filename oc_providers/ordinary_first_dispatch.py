@@ -1,11 +1,11 @@
 """Seal the first owned worker request before a later provider write."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from hashlib import sha256
 from threading import current_thread
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from .contracts import ProviderIntegrityError
 from .ordinary_composer import (
@@ -188,30 +188,28 @@ class _FirstDispatch:
             self._active = True
             yield
         except Exception:
-            try:
-                self._retire()
-            except BaseException as cleanup_error:
-                raise cleanup_error from None
+            self._retire()
             raise ProviderIntegrityError(_REFUSAL) from None
         except BaseException as interrupted:
-            try:
+            # An active interruption takes precedence over a retirement failure.
+            with suppress(BaseException):
                 self._retire()
-            except BaseException:
-                # Preserve the interruption that caused the unwind.
-                pass
             raise interrupted from None
         finally:
             self._active = False
 
     def _retire(self) -> None:
-        state = self._state
-        self._state = _Status.CLOSED
-        if isinstance(state, (_Ready, _Sealed)):
-            try:
+        try:
+            state = self._state
+            self._state = _Status.CLOSED
+            if isinstance(state, (_Ready, _Sealed)):
                 state.grant.retire()
-            except Exception:
+                _require(not self._reentered)
+        except BaseException as retirement_error:
+            if isinstance(retirement_error, Exception):
                 raise ProviderIntegrityError(_REFUSAL) from None
-            _require(not self._reentered)
+            # Preserve the first interruption without exposing a prior refusal.
+            raise retirement_error from None
 
     def _current(self, pins: _FirstWritePins, phase: _Phase,
                  prepared: _PreparedObservation | None, *, floor: int) -> int:
@@ -241,7 +239,7 @@ class _FirstDispatch:
             pins = started.pins
             _validate_plan(approval.plan, pins.selection)
             plan = replace(approval.plan, acknowledged_digests=approval.plan.acknowledged_digests.copy())
-            approved_route = replace(approval, plan=plan)
+            approved_route = cast(PreparedSelectionApproval, replace(approval, plan=plan))
             project_ordinary_selected_route(started.collected, held=started.held,
                                             selection=pins.selection, approval=approved_route)
             _require(approved_route.binding.auth_mode == "subscription")

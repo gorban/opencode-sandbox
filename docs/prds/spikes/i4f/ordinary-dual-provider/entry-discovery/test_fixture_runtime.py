@@ -21,7 +21,7 @@ import fixture_outside
 import fixture_package
 from fixture_admission import collect_discovery
 from fixture_case import FixtureRefused
-from fixture_peer import HeldFixtureClient, fd_layout
+from fixture_peer import HeldFixtureClient, fd_layout, status_fields
 from fixture_protocol import MAX_CASE_NS, decode_release, make_case
 from oc_providers.catalog import DiscoveryBilling
 from oc_providers.ordinary_discovery_config import _encode_config
@@ -33,6 +33,9 @@ def _cutoff():
 
 
 class DescriptorTests(unittest.TestCase):
+    def test_status_fields_keep_the_last_value_and_remaining_colons(self):
+        self.assertEqual(status_fields("ignored\nName:\tfirst\nName:\tsecond:held\n"), {"Name": "\tsecond:held"})
+
     def test_self_scan_excludes_both_directory_descriptors(self):
         reader, writer = os.pipe2(os.O_CLOEXEC)
         try:
@@ -69,12 +72,14 @@ class DescriptorTests(unittest.TestCase):
                 self.assertEqual(fixture_client._require_fd(SimpleNamespace(cutoff_ns=_cutoff())), expected)
                 opened.assert_called_once_with("/proc/self/environ", "rb")
                 metadata[2] = identity
+                bound = SimpleNamespace(cutoff_ns=_cutoff())
                 with self.assertRaises(FixtureRefused):
-                    fixture_client._require_fd(SimpleNamespace(cutoff_ns=_cutoff()))
+                    fixture_client._require_fd(bound)
                 metadata[2] = null
                 opened.side_effect = lambda path, mode: BytesIO(b"ambient=forbidden")
+                bound = SimpleNamespace(cutoff_ns=_cutoff())
                 with self.assertRaises(FixtureRefused):
-                    fixture_client._require_fd(SimpleNamespace(cutoff_ns=_cutoff()))
+                    fixture_client._require_fd(bound)
 
     def test_peer_retirement_refuses_output_without_unbounded_read(self):
         process = Mock()
@@ -238,6 +243,19 @@ class PackageTests(unittest.TestCase):
 
 
 class LoanTests(unittest.TestCase):
+    def test_child_setup_control_exception_exits_without_unwinding_into_controller(self):
+        for interrupted in (KeyboardInterrupt(), SystemExit(72)):
+            with self.subTest(interruption=type(interrupted).__name__):
+                exit_signal = SystemExit(81)
+                with patch.object(fixture_loan, "fd_layout", side_effect=interrupted), patch.object(
+                    fixture_loan, "AdmissionChannel",
+                ) as channel, patch.object(fixture_loan.os, "_exit", side_effect=exit_signal) as child_exit:
+                    with self.assertRaises(SystemExit) as caught:
+                        fixture_loan._child(None, 80, 3, 4, 5)
+                self.assertIs(caught.exception, exit_signal)
+                child_exit.assert_called_once_with(1)
+                channel.assert_not_called()
+
     def test_callback_failure_revokes_before_returning_any_result(self):
         with existing_admission.make_channel() as (channel, _, _), patch(
             "fixture_admission.HeldOrdinaryReservation",
@@ -270,9 +288,10 @@ class LoanTests(unittest.TestCase):
             calls.enter_context(patch.object(fixture_loan, "live_and_empty", return_value=True))
             calls.enter_context(patch.object(fixture_loan, "_read_display", side_effect=FixtureRefused()))
             retirement = calls.enter_context(patch.object(fixture_loan, "_reap_failure", side_effect=reap))
+            cutoff = _cutoff()
             with self.assertRaises(FixtureRefused):
                 fixture_loan.run_loan(None, {"instance": "default"}, case=case, endpoint=None,
-                                      peer_pidfd=90, cutoff_ns=_cutoff())
+                                      peer_pidfd=90, cutoff_ns=cutoff)
         retirement.assert_called_once_with(80, pidfd)
 
     def test_cleanup_false_is_not_silently_discarded(self):

@@ -180,10 +180,16 @@ def approved_intent(argv, *, mode, directory):
     """Prepare the exact internal intent from the fixture's independent prior inputs."""
     intent = parse_ordinary_launch_args(argv)
     _require(type(mode) is str and mode in ("full", "mini") and intent.ui_mode in ("default", mode))
-    raw = dict(
-        instance="default", cwd="construct", provider_filter=intent.provider_filter or "",
-        cli_ui_mode=intent.ui_mode, workspace_mode="automatic", caller_cwd=str(directory),
-        lifecycle_dir=str(directory / "lifecycle"), sandbox=str(directory / "sandbox"),
-        worktree_repo="", worktree_branch="",
-    )
+    raw = {
+        "instance": "default",
+        "cwd": "construct",
+        "provider_filter": intent.provider_filter or "",
+        "cli_ui_mode": intent.ui_mode,
+        "workspace_mode": "automatic",
+        "caller_cwd": str(directory),
+        "lifecycle_dir": str(directory / "lifecycle"),
+        "sandbox": str(directory / "sandbox"),
+        "worktree_repo": "",
+        "worktree_branch": "",
+    }
     return intent, raw

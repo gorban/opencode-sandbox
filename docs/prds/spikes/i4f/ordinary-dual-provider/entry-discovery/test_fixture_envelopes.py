@@ -40,8 +40,9 @@ class FixtureEnvelopeTests(unittest.TestCase):
             separators=(",", ":"),
         ).encode("ascii")
         self.assertEqual(_bootstrap(raw).approved_record, intent)
+        duplicate_attempt = raw.replace(b'"attempt":', b'"attempt":"crossed","attempt":', 1)
         with self.assertRaises(FixtureRefused):
-            _bootstrap(raw.replace(b'"attempt":', b'"attempt":"crossed","attempt":', 1))
+            _bootstrap(duplicate_attempt)
 
     def test_private_display_retains_hidden_metadata_and_exact_config(self):
         display = _display()
@@ -55,10 +56,12 @@ class FixtureEnvelopeTests(unittest.TestCase):
 
     def test_private_display_refuses_mismatched_catalog_and_trailing_record(self):
         display = _display()
+        mismatched_display = replace(display, config_bytes=b"{}")
         with self.assertRaises(FixtureRefused):
-            encode_display(replace(display, config_bytes=b"{}"))
+            encode_display(mismatched_display)
+        trailing_record = encode_display(display) + b"[]"
         with self.assertRaises(FixtureRefused):
-            decode_display(encode_display(display) + b"[]")
+            decode_display(trailing_record)
 
     def test_live_peer_with_zero_byte_packet_is_readable_and_refuses_guard(self):
         reader, writer = os.pipe()
@@ -81,8 +84,9 @@ class FixtureEnvelopeTests(unittest.TestCase):
             try:
                 right.shutdown(socket.SHUT_RDWR)
                 self.assertFalse(live_and_empty(left, reader))
+                cutoff = _cutoff()
                 with self.assertRaises(FixtureRefused):
-                    wait_readable(left, reader, _cutoff())
+                    wait_readable(left, reader, cutoff)
             finally:
                 os.close(writer)
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -92,7 +96,8 @@ class FixtureEnvelopeTests(unittest.TestCase):
     def test_mount_inventory_refuses_shared_or_stacked_client_mount(self):
         private = "12 1 0:9 / /usr/libexec ro,nosuid - tmpfs none rw\n"
         self.assertEqual(_mounts(private)["/usr/libexec"], {"ro", "nosuid"})
+        shared = private.replace(" - ", " shared:9 - ")
         with self.assertRaises(FixtureRefused):
-            _mounts(private.replace(" - ", " shared:9 - "))
+            _mounts(shared)
         with self.assertRaises(FixtureRefused):
             _mounts(private + private)

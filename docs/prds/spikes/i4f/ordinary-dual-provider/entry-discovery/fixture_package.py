@@ -17,6 +17,7 @@ _MANIFEST_CAP = 2 * 1024 * 1024
 _FILE_CAP = 256 * 1024 * 1024
 _BOOTSTRAP = "root/fixture/client-intent.json"
 _CLIENT = "root/fixture/client-source"
+_NATIVE_BOOTSTRAP = "bootstrap.so"
 _HEX = re.compile(r"[0-9a-f]{64}")
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -24,6 +25,17 @@ _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 def _digest(text):
     return type(text) is str and _HEX.fullmatch(text) is not None
+
+
+def _check_manifest_row(path, mode, digest, previous):
+    if type(path) is not str or path <= previous or any(
+        not part or part in {".", ".."} for part in path.split("/")
+    ):
+        raise FixtureRefused()
+    if type(mode) is not int or not 0 <= mode <= 0o755 or mode & 0o022:
+        raise FixtureRefused()
+    if digest is not None and not _digest(digest):
+        raise FixtureRefused()
 
 
 def _index(raw, expected_manifest):
@@ -38,21 +50,14 @@ def _index(raw, expected_manifest):
         index = {}
         previous = ""
         for path, mode, digest in entries:
-            if type(path) is not str or path <= previous or any(
-                not part or part in {".", ".."} for part in path.split("/")
-            ):
-                raise FixtureRefused()
-            if type(mode) is not int or not 0 <= mode <= 0o755 or mode & 0o022:
-                raise FixtureRefused()
-            if digest is not None and not _digest(digest):
-                raise FixtureRefused()
+            _check_manifest_row(path, mode, digest, previous)
             index[path] = mode, digest
             previous = path
-        if set(key.split("/")[0] for key in index) != {"root", "bootstrap.so"}:
+        if {key.split("/")[0] for key in index} != {"root", _NATIVE_BOOTSTRAP}:
             raise FixtureRefused()
         if _BOOTSTRAP in index or index.get("root", (None, 1))[1] is not None:
             raise FixtureRefused()
-        if index.get(_CLIENT, (None, 1))[1] is not None or not _digest(index.get("bootstrap.so", (None, 0))[1]):
+        if index.get(_CLIENT, (None, 1))[1] is not None or not _digest(index.get(_NATIVE_BOOTSTRAP, (None, 0))[1]):
             raise FixtureRefused()
     except Exception:
         raise FixtureRefused() from None
@@ -87,6 +92,15 @@ def _hash_file(descriptor, original):
     return digest.hexdigest()
 
 
+def _verify_file(parent, name, mode, digest):
+    descriptor, info = _open_file(parent, name)
+    try:
+        if stat.S_IMODE(info.st_mode) != mode or _hash_file(descriptor, info) != digest:
+            raise FixtureRefused()
+    finally:
+        os.close(descriptor)
+
+
 def _verify(parent, expected, prefix):
     for name in sorted(os.listdir(parent)):
         if not prefix and name == "manifest.json":
@@ -103,12 +117,7 @@ def _verify(parent, expected, prefix):
             finally:
                 os.close(descriptor)
         else:
-            descriptor, info = _open_file(parent, name)
-            try:
-                if stat.S_IMODE(info.st_mode) != mode or _hash_file(descriptor, info) != digest:
-                    raise FixtureRefused()
-            finally:
-                os.close(descriptor)
+            _verify_file(parent, name, mode, digest)
 
 
 def run_owned_package(package: Path, expected_manifest: str, case: str, attempt: str, cutoff_ns: int):
@@ -134,13 +143,13 @@ def run_owned_package(package: Path, expected_manifest: str, case: str, attempt:
                 break
             raw += chunk
         expected = _index(raw, expected_manifest)
-        native_pin = expected["bootstrap.so"][1]
+        native_pin = expected[_NATIVE_BOOTSTRAP][1]
         expected[_BOOTSTRAP] = 0o400, hashlib.sha256(bootstrap).hexdigest()
         try:
             _verify(directory, expected, "")
             if expected:
                 raise FixtureRefused()
-            native, info = _open_file(directory, "bootstrap.so")
+            native, info = _open_file(directory, _NATIVE_BOOTSTRAP)
             stack.callback(os.close, native)
             if _hash_file(native, info) != native_pin:
                 raise FixtureRefused()

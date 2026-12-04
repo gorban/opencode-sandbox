@@ -10,13 +10,19 @@ import stat
 import time
 
 from fixture_case import FixtureRefused
-from fixture_peer import poll_now, remaining, require_restricted_status
+from fixture_peer import poll_now, remaining, require_restricted_status, status_fields
 from fixture_protocol import encode_release, make_case, require_case_budget
 from fixture_scope import ScopePins, _mounts, _namespaces, _require_network_empty
 
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_BASE_MOUNTS = {"/", "/proc", "/tmp", "/work", "/dev/null"}
+_BASE_MOUNTS = {
+    "/",
+    "/proc",
+    "/tmp",  # NOSONAR(S5443) — a mountinfo label for the child's private 0700 tmpfs.
+    "/work",
+    "/dev/null",
+}
 
 
 class RetirementUnverified(FixtureRefused):
@@ -46,8 +52,8 @@ def _require_held(proc, pid, pidfd):
         raise FixtureRefused()
     pins = _bounded(None, f"/proc/self/fdinfo/{pidfd}", 4096)
     status = _bounded(proc, "status", 8192)
-    proof = dict(line.split(":", 1) for line in pins.splitlines() if ":" in line)
-    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    proof = status_fields(pins)
+    fields = status_fields(status)
     if proof.get("Pid", "").split() != [str(pid)] or proof.get("NSpid", "").split() != [str(pid), "1"]:
         raise FixtureRefused()
     if fields.get("PPid", "").split() != [str(os.getpid())] or fields.get("Threads", "").split() != ["1"]:
