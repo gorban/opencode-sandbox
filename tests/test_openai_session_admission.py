@@ -2327,6 +2327,37 @@ class OrdinaryAdmissionTests(unittest.TestCase):
                 self.assertIs(reservation._state.stage, foreground._BOUND)
                 reservation.revoke()
 
+        for primary in (KeyboardInterrupt(), SystemExit(17)):
+            with self.subTest(callback_primary=type(primary).__name__):
+                reservation, owner = self._concrete_owner(binding)
+                creator_pid = os.getpid()
+                drifted = False
+
+                def current_pid():
+                    return creator_pid + int(drifted)
+
+                def invoke(_channel, _terminal, *, ordinary_owner):
+                    nonlocal drifted
+                    deadline = time.monotonic() + 30
+                    ordinary_owner.bind(binding.intent, deadline)
+
+                    def drift():
+                        nonlocal drifted
+                        drifted = True
+                        raise primary
+
+                    with self.assertRaises(type(primary)) as caught:
+                        ordinary_owner.accept_discovery(binding, result, deadline, drift)
+                    self.assertIs(caught.exception, primary)
+                    return 0
+
+                with patch.object(foreground, "getpid", side_effect=current_pid):
+                    self.assertEqual(self._with_owner_session(owner, invoke), (1, None))
+                self.assertIs(type(reservation._state), foreground._Invocation)
+                self.assertIs(owner._active, reservation._state)
+                self.assertIs(reservation._state.stage, foreground._BOUND)
+                reservation.revoke()
+
         for outcome in ("normal", "exception"):
             with self.subTest(run_outcome=outcome):
                 reservation, owner = self._concrete_owner(binding)
@@ -2581,6 +2612,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
                 creator_pid = os.getpid()
                 collecting = False
                 drifted = False
+                patcher = None
 
                 def current_pid():
                     return creator_pid + int(drifted)
@@ -2592,7 +2624,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
                     return real_clock()
 
                 def invoke(channel, _terminal, *, ordinary_owner):
-                    nonlocal collecting
+                    nonlocal collecting, patcher
                     deadline = real_clock() + 30
                     ordinary_owner.bind(binding.intent, deadline)
                     ordinary_owner.accept_discovery(binding, result, deadline, lambda: None)
@@ -2609,12 +2641,15 @@ class OrdinaryAdmissionTests(unittest.TestCase):
 
                         patcher = patch.object(event_type, "is_set", is_set)
                         patcher.start()
-                        self.addCleanup(patcher.stop)
                     return 0
 
-                with patch.object(foreground, "getpid", side_effect=current_pid), \
-                        patch.object(foreground.time, "monotonic", side_effect=clock):
-                    self.assertEqual(self._with_owner_session(owner, invoke), (1, None))
+                try:
+                    with patch.object(foreground, "getpid", side_effect=current_pid), \
+                            patch.object(foreground.time, "monotonic", side_effect=clock):
+                        self.assertEqual(self._with_owner_session(owner, invoke), (1, None))
+                finally:
+                    if patcher is not None:
+                        patcher.stop()
                 self.assertIs(type(reservation._state), foreground._Invocation)
                 self.assertIs(owner._active, reservation._state)
                 self.assertIs(type(reservation._state.stage), foreground._Accepted)
@@ -2890,11 +2925,8 @@ class OrdinaryAdmissionTests(unittest.TestCase):
                     ordinary_owner.bind(binding.intent, deadline)
                     ordinary_owner.accept_discovery(binding, result, deadline, lambda: None)
                     child_pid = os.fork()
-                    if child_pid == 0:
-                        if outcome == "exception":
-                            raise primary
-                        if outcome == "system_exit":
-                            raise primary
+                    if child_pid == 0 and outcome != "normal":
+                        raise primary
                     return 0
 
                 outcome_value = caught = None

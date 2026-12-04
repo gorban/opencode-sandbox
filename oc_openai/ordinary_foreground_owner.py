@@ -276,8 +276,6 @@ class ReservationOrdinaryAdmissionOwner:
             return (1, None)
 
         def collect() -> tuple[int, StockDiscoveryConfig | None]:
-            if not self._same_owner() or reservation._pid != getpid():
-                return (1, None)
             if reservation._state is not invocation:
                 return (1, None)
             accepted = invocation.stage
