@@ -272,6 +272,8 @@ SUITES = (
     discover('Host tools lockfile comparator', 'test_lockcmp.py'),
     discover('Host tools mise runner and path validation', 'test_host_tools.py'),
     discover('Host tools direct certutil NSS trust management', 'test_nss_trust.py'),
+    discover('Per-instance loopback address and netfilter verification', 'test_oc_net.py'),
+    discover('Loopback DNS responder and split-DNS routing', 'test_oc_dns.py'),
 )
 
 SHELL_FILES = (
@@ -601,6 +603,8 @@ PYTHON_FILES = (
     'tests/test_host_tools.py',
     'tests/test_lockcmp.py',
     'tests/test_nss_trust.py',
+    'tests/test_oc_dns.py',
+    'tests/test_oc_net.py',
     'tests/worktree_review_regressions.py',
     'tests/worktree_state_regressions.py',
     'tests/test_opencode_supervisor.py',
