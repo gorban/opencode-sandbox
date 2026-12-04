@@ -272,6 +272,8 @@ SUITES = (
     discover('Host tools lockfile comparator', 'test_lockcmp.py'),
     discover('Host tools mise runner and path validation', 'test_host_tools.py'),
     discover('Host tools direct certutil NSS trust management', 'test_nss_trust.py'),
+    discover('Per-instance loopback address and netfilter verification', 'test_oc_net.py'),
+    discover('Loopback DNS responder and split-DNS routing', 'test_oc_dns.py'),
 )
 
 SHELL_FILES = (
@@ -282,6 +284,7 @@ SHELL_FILES = (
     'tests/bridge-manager-fixture.sh',
     'tests/security.sh',
     'tests/worktrees.sh',
+    'tools/ordinary-entry/oc-sandbox',
 )
 
 PYTHON_FILES = (
@@ -298,6 +301,7 @@ PYTHON_FILES = (
     'oc-openai.py',
     'oc-openai-session.py',
     'oc_claude/__init__.py',
+    'oc_claude/agent_text_envelope.py',
     'oc_claude/fixture.py',
     'oc_claude/fixture_custody.py',
     'oc_claude/fixture_protocol.py',
@@ -312,11 +316,13 @@ PYTHON_FILES = (
     'oc_egress/control_ipc.py',
     'oc_egress/host_view.py',
     'oc_egress/launcher.py',
+    'oc_egress/loopback_splicer.py',
     'oc_egress/policy.py',
     'oc_egress/relay.py',
     'oc_egress/seccomp.py',
     'oc_egress/shim.py',
     'oc_egress/tls_inspect.py',
+    'oc_egress/tun_bridge.py',
     'oc_google/account_binding.py',
     'oc_google/auth_offer.py',
     'oc_google/cold_catalog.py',
@@ -364,8 +370,15 @@ PYTHON_FILES = (
     'oc_providers/config.py',
     'oc_providers/contracts.py',
     'oc_providers/exposure_accounting.py',
+    'oc_providers/ordinary_composer.py',
     'oc_providers/ordinary_discovery_config.py',
     'oc_providers/ordinary_discovery_reader.py',
+    'oc_providers/ordinary_entry_client.py',
+    'oc_providers/ordinary_entry_codec.py',
+    'oc_providers/ordinary_entry_transport.py',
+    'oc_providers/ordinary_first_dispatch.py',
+    'oc_providers/ordinary_first_request.py',
+    'oc_providers/ordinary_selected_route.py',
     'oc_providers/prepared_route.py',
     'oc_providers/registry.py',
     'oc_providers/relay_launch_identity.py',
@@ -593,6 +606,8 @@ PYTHON_FILES = (
     'tests/test_host_tools.py',
     'tests/test_lockcmp.py',
     'tests/test_nss_trust.py',
+    'tests/test_oc_dns.py',
+    'tests/test_oc_net.py',
     'tests/worktree_review_regressions.py',
     'tests/worktree_state_regressions.py',
     'tests/test_opencode_supervisor.py',

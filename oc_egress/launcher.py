@@ -16,11 +16,18 @@ SANDBOX_NETWORK_ARG = "--network=none"
 RELAY_EGRESS_MOUNT_TARGET = "/run/egress"
 RELAY_CTRL_MOUNT_TARGET = "/run/egress-ctrl"
 RELAY_NONCE_MOUNT_TARGET = "/run/egress-nonce"
+ROUTER_TUN_MOUNT_TARGET = "/run/egress-tun"
+SPLICER_SOCK_MOUNT_TARGET = "/run/egress-splice"
+SPLICER_NONCE_MOUNT_TARGET = "/run/egress-splice-nonce"
+ROUTER_PING_GROUP_RANGE = "0 65534"
 ALLOWED_SANDBOX_MOUNT_OPTIONS: frozenset[str] = frozenset({"ro", "rw", "noexec", "nosuid", "nodev"})
 PROTECTED_SANDBOX_DESTINATIONS: tuple[str, ...] = (
     RELAY_EGRESS_MOUNT_TARGET,
     RELAY_CTRL_MOUNT_TARGET,
     RELAY_NONCE_MOUNT_TARGET,
+    ROUTER_TUN_MOUNT_TARGET,
+    SPLICER_SOCK_MOUNT_TARGET,
+    SPLICER_NONCE_MOUNT_TARGET,
     "/proc",
     "/sys",
     "/dev",
@@ -32,6 +39,12 @@ _DEFAULT_PODMAN_CMD: tuple[str, ...] = ("podman",)
 _LABEL_LEVEL_OPT = "--security-opt=label=level:"
 _SECCOMP_OPT = "--security-opt=seccomp="
 _SECCOMP_LABEL = "seccomp_profile"
+_NAME_FLAG = "--name"
+_READ_ONLY_FLAG = "--read-only"
+_VOL_RW_Z = "rw,Z"
+_VOL_RO_Z = "ro,Z"
+_CAP_DROP_ALL = "--cap-drop=ALL"
+_NO_NEW_PRIVS = "--security-opt=no-new-privileges"
 _MCS_RE = re.compile(r"^s0:c(\d+),c(\d+)$")
 _CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -94,9 +107,9 @@ def write_launch_nonce(nonce_dir: Path, filename: str = "control.nonce") -> str:
         os.close(dir_fd)
 
 
-def _validate_container_name(name: str) -> str:
+def _validate_container_name(name: str, label: str = "container name") -> str:
     if not _SAFE_NAME_RE.match(name):
-        raise ValueError(f"invalid container name: {name!r}")
+        raise ValueError(f"invalid {label}: {name!r}")
     return name
 
 
@@ -260,20 +273,170 @@ def build_relay_podman_args(spec: RelayContainerSpec) -> list[str]:
         *spec.podman_cmd,
         "run",
         "-d",
-        "--name",
+        _NAME_FLAG,
         name,
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
+        _READ_ONLY_FLAG,
+        _CAP_DROP_ALL,
+        _NO_NEW_PRIVS,
         f"{_LABEL_LEVEL_OPT}{spec.launch.mcs_level}",
         f"{_SECCOMP_OPT}{seccomp}",
         RELAY_NETWORK_ARG,
         "-v",
-        f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:rw,Z",
+        f"{egress}:{RELAY_EGRESS_MOUNT_TARGET}:{_VOL_RW_Z}",
         "-v",
-        f"{ctrl}:{RELAY_CTRL_MOUNT_TARGET}:rw,Z",
+        f"{ctrl}:{RELAY_CTRL_MOUNT_TARGET}:{_VOL_RW_Z}",
         "-v",
-        f"{nonce}:{RELAY_NONCE_MOUNT_TARGET}:ro,Z",
+        f"{nonce}:{RELAY_NONCE_MOUNT_TARGET}:{_VOL_RO_Z}",
+        image,
+        *spec.command,
+    ]
+
+
+def _validate_non_overlapping_paths(items: Sequence[tuple[str, Path]]) -> None:
+    resolved: list[tuple[str, str]] = []
+    for label, path in items:
+        raw = _validate_abs_path(path, label)
+        real = _norm_abs_posix(os.path.realpath(raw))
+        if real == "/":
+            raise ValueError(f"{label} cannot resolve to filesystem root")
+        for other_label, other_real in resolved:
+            if _paths_overlap(real, other_real):
+                raise ValueError(f"{label} and {other_label} must resolve to non-overlapping paths")
+        resolved.append((label, real))
+
+
+@dataclass(frozen=True)
+class Slice2LaunchState:
+    """Authoritative Slice 2 launch custody with distinct router_mcs != pod_mcs isolation."""
+
+    router_mcs: str
+    pod_mcs: str
+    seccomp_profile: Path
+    ctrl_dir: Path
+    tun_dir: Path
+    nonce_dir: Path
+    splice_dir: Path
+    splice_nonce_dir: Path
+    dind_seccomp_profile: Path | None = None
+
+    def __post_init__(self) -> None:
+        norm_router = validate_mcs_level(self.router_mcs)
+        norm_pod = validate_mcs_level(self.pod_mcs)
+        if norm_router == norm_pod:
+            raise ValueError("Slice 2 router_mcs and pod_mcs must be distinct SELinux MCS pairs")
+        object.__setattr__(self, "router_mcs", norm_router)
+        object.__setattr__(self, "pod_mcs", norm_pod)
+        items: list[tuple[str, Path]] = [
+            (_SECCOMP_LABEL, self.seccomp_profile),
+            ("ctrl_dir", self.ctrl_dir),
+            ("tun_dir", self.tun_dir),
+            ("nonce_dir", self.nonce_dir),
+            ("splice_dir", self.splice_dir),
+            ("splice_nonce_dir", self.splice_nonce_dir),
+        ]
+        if self.dind_seccomp_profile is not None:
+            items.append(("dind_seccomp_profile", self.dind_seccomp_profile))
+        _validate_non_overlapping_paths(items)
+
+    def mandatory_protected_sources(self) -> tuple[Path, ...]:
+        """Authoritative Slice 2 host paths intrinsically excluded from untrusted pod mounts."""
+        base = (
+            self.ctrl_dir,
+            self.tun_dir,
+            self.nonce_dir,
+            self.splice_dir,
+            self.splice_nonce_dir,
+            self.seccomp_profile,
+        )
+        if self.dind_seccomp_profile is not None:
+            return (*base, self.dind_seccomp_profile)
+        return base
+
+
+@dataclass(frozen=True)
+class Slice2RouterContainerSpec:
+    """Validated launch specification for the confined Placement 4-D Slice 2 L3/L4 router."""
+
+    name: str
+    image: str
+    launch: Slice2LaunchState
+    command: tuple[str, ...]
+    podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
+
+
+def build_slice2_router_podman_args(spec: Slice2RouterContainerSpec) -> list[str]:
+    """Build hardened Podman run argv for the confined Placement 4-D Slice 2 L3/L4 router."""
+    name = _validate_container_name(spec.name)
+    image = _validate_non_option_token(spec.image, "router image")
+    if not isinstance(spec.launch, Slice2LaunchState):
+        raise ValueError("router spec.launch must be a Slice2LaunchState instance")
+    if not spec.command:
+        raise ValueError("router spec requires non-empty command")
+    launch = spec.launch
+    return [
+        *spec.podman_cmd,
+        "run",
+        "-d",
+        _NAME_FLAG,
+        name,
+        _READ_ONLY_FLAG,
+        _CAP_DROP_ALL,
+        _NO_NEW_PRIVS,
+        f"{_LABEL_LEVEL_OPT}{launch.router_mcs}",
+        f"{_SECCOMP_OPT}{os.fspath(launch.seccomp_profile)}",
+        "--sysctl",
+        f"net.ipv4.ping_group_range={ROUTER_PING_GROUP_RANGE}",
+        RELAY_NETWORK_ARG,
+        "-v",
+        f"{os.fspath(launch.ctrl_dir)}:{RELAY_CTRL_MOUNT_TARGET}:{_VOL_RW_Z}",
+        "-v",
+        f"{os.fspath(launch.tun_dir)}:{ROUTER_TUN_MOUNT_TARGET}:{_VOL_RW_Z}",
+        "-v",
+        f"{os.fspath(launch.nonce_dir)}:{RELAY_NONCE_MOUNT_TARGET}:{_VOL_RO_Z}",
+        image,
+        *spec.command,
+    ]
+
+
+@dataclass(frozen=True)
+class Slice2SplicerContainerSpec:
+    """Validated launch specification for the trusted in-pod loopback splicer container."""
+
+    name: str
+    pod_id: str
+    image: str
+    launch: Slice2LaunchState
+    command: tuple[str, ...]
+    podman_cmd: tuple[str, ...] = _DEFAULT_PODMAN_CMD
+
+
+def build_slice2_splicer_podman_args(spec: Slice2SplicerContainerSpec) -> list[str]:
+    """Build hardened Podman run argv for the trusted in-pod loopback splicer (pod_mcs only)."""
+    name = _validate_container_name(spec.name)
+    pod_id = _validate_container_name(spec.pod_id, "pod_id")
+    image = _validate_non_option_token(spec.image, "splicer image")
+    if not isinstance(spec.launch, Slice2LaunchState):
+        raise ValueError("splicer spec.launch must be a Slice2LaunchState instance")
+    if not spec.command:
+        raise ValueError("splicer spec requires non-empty command")
+    launch = spec.launch
+    return [
+        *spec.podman_cmd,
+        "run",
+        "-d",
+        _NAME_FLAG,
+        name,
+        "--pod",
+        pod_id,
+        _READ_ONLY_FLAG,
+        _CAP_DROP_ALL,
+        _NO_NEW_PRIVS,
+        f"{_LABEL_LEVEL_OPT}{launch.pod_mcs}",
+        f"{_SECCOMP_OPT}{os.fspath(launch.seccomp_profile)}",
+        "-v",
+        f"{os.fspath(launch.splice_dir)}:{SPLICER_SOCK_MOUNT_TARGET}:{_VOL_RW_Z}",
+        "-v",
+        f"{os.fspath(launch.splice_nonce_dir)}:{SPLICER_NONCE_MOUNT_TARGET}:{_VOL_RO_Z}",
         image,
         *spec.command,
     ]
@@ -315,11 +478,11 @@ def build_sandbox_podman_args(spec: SandboxContainerSpec) -> list[str]:
     args = [
         *spec.podman_cmd,
         "run",
-        "--name",
+        _NAME_FLAG,
         name,
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
+        _READ_ONLY_FLAG,
+        _CAP_DROP_ALL,
+        _NO_NEW_PRIVS,
         f"{_LABEL_LEVEL_OPT}{spec.launch.mcs_level}",
         f"{_SECCOMP_OPT}{seccomp}",
         SANDBOX_NETWORK_ARG,

@@ -22,6 +22,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+from oc_claude import fixture as claude_fixture
+from oc_claude.session_adapter import ClaudeTextAdapter
+from oc_google.text_adapter import SyntheticGoogleTextAdapter
 from oc_openai import ordinary_foreground_owner as foreground
 from oc_openai import session_admission as admission
 from oc_openai import session_attach
@@ -30,7 +33,8 @@ from oc_openai.cli import StreamTerminal
 from oc_openai.managed import runtime
 from oc_openai.session_adapter import OpenAISessionAdapter
 from oc_providers.catalog import (
-    DiscoveryReadiness, DiscoverySuggestionStatus, DiscoveryUiMode, LaunchRefusedError, ResolvedLaunchPlan,
+    DiscoveryExclusionReason, DiscoveryReadiness, DiscoverySuggestionStatus, DiscoveryUiMode,
+    LaunchRefusedError, ResolvedLaunchPlan,
     plan_interactive_launch, revalidate_interactive_launch,
 )
 from oc_providers import config as provider_config
@@ -49,6 +53,7 @@ from oc_providers.contracts import (
 )
 from oc_providers.ordinary_discovery_reader import ProfileReadback
 from oc_providers.prepared_route import PreparedRouteBinding, PreparedRouteGrant
+from oc_providers.registry import UnqualifiedProviderAdapter
 from tests import test_ordinary_discovery_reader as discovery_fixture
 
 
@@ -1330,9 +1335,19 @@ class OrdinaryAdmissionTests(unittest.TestCase):
                 (broker, "_start_and_verify_slot_relay"),
                 (broker, "_start_session_agent"),
                 (broker, "_attach_session_worker"),
+                (broker, "build_openai_provider_entry"),
+                (broker, "build_prepared_worker_config"),
                 (OpenAISessionAdapter, "preflight_for_admission"),
-                (OpenAISessionAdapter, "open_slot"),
+                (ClaudeTextAdapter, "provider_config_entry"),
+                (ClaudeTextAdapter, "provider_entry"),
+                (ClaudeTextAdapter, "issue_grant"),
+                (ClaudeTextAdapter, "lower_request"),
+                (claude_fixture, "probe_fixture"),
+                (claude_fixture, "run_fixture_text"),
                 (subprocess, "Popen"),
+                *((adapter, method)
+                  for adapter in (OpenAISessionAdapter, SyntheticGoogleTextAdapter, UnqualifiedProviderAdapter)
+                  for method in ("preflight_instance", "provider_config_entry", "open_slot", "open_discovery_slot")),
             )
             sentinels = [
                 stack.enter_context(patch.object(owner_module, method, side_effect=AssertionError(method)))
@@ -1662,9 +1677,7 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         reservation = foreground.HeldOrdinaryReservation(binding, expires_at=expiry)
         return reservation, foreground.ReservationOrdinaryAdmissionOwner(reservation)
 
-    def test_concrete_owner_returns_exact_result_once_after_real_cleanup(self):
-        binding = self._binding()
-        reservation, owner = self._concrete_owner(binding)
+    def _run_with_concrete_cleanup_check(self, reservation, owner):
         duplicate = foreground.ReservationOrdinaryAdmissionOwner(reservation)
         cleanup_replies = []
 
@@ -1678,14 +1691,20 @@ class OrdinaryAdmissionTests(unittest.TestCase):
 
             return patch.object(channel, "finish", side_effect=finish)
 
+        response = self._run(owner, concrete=True, alter=arrange)
+        self.assertEqual(cleanup_replies, [(1, None), (1, None)])
+        return response
+
+    def test_concrete_owner_returns_exact_result_once_after_real_cleanup(self):
+        binding = self._binding()
+        reservation, owner = self._concrete_owner(binding)
         with (
             patch.object(owner, "bind", wraps=owner.bind) as bind,
             patch.object(owner, "accept_discovery", wraps=owner.accept_discovery) as accept,
             patch.object(admission, "build_stock_discovery_config", wraps=admission.build_stock_discovery_config) as build,
         ):
-            status, result = self._run(owner, concrete=True, alter=arrange)
+            status, result = self._run_with_concrete_cleanup_check(reservation, owner)
         self.assertEqual(status, 0)
-        self.assertEqual(cleanup_replies, [(1, None), (1, None)])
         intent, deadline = bind.call_args.args
         self.assertEqual(intent, binding.intent)
         self.assertIs(accept.call_args.args[0], binding)
@@ -1703,6 +1722,99 @@ class OrdinaryAdmissionTests(unittest.TestCase):
         self.assertEqual(result.catalog.suggestion, binding.saved_row)
         self.assertNotIn(b"apiKey", result.config_bytes)
         self.assertEqual(self._run(owner, concrete=True, expected_reads=0), (1, None))
+
+    def _discover_saved_provider_row(self, mode, selected, *, unqualified=None):
+        placement = replace(discovery_fixture.PLACEMENT, ui_mode=mode)
+        fixture = self._protected_fixture(placement=placement)
+        self.intent.update(cli_ui_mode=mode.value, sandbox=str(fixture.sandbox),
+                           lifecycle_dir=str(fixture.root / "unused-state"))
+        self.assertEqual(self.intent["provider_filter"], "")
+        if unqualified is not None:
+            fixture.local.profiles[unqualified] = ProfileReadback(
+                unqualified, placement, DiscoveryReadiness.UNQUALIFIED, None, (),
+            )
+        binding = replace(self._binding(fixture=fixture, placement=placement), saved_row=selected)
+        reservation, owner = self._concrete_owner(binding)
+        status, result = self._run_with_concrete_cleanup_check(reservation, owner)
+        self.assertEqual(status, 0)
+        self.assertEqual(fixture.local.values("open"), [placement])
+        self.assertEqual(fixture.local.calls[-2:], [("verify", None), ("exit", None)])
+        self.assertEqual(self._run(owner, concrete=True, expected_reads=0), (1, None))
+        return result
+
+    def _assert_inert_provider_config(self, result, expected_targets):
+        stock = json.loads(result.config_bytes)
+        providers = stock["providers"]
+        self.assertEqual(set(providers), {f"{target.kind}--{target.label}" for target in expected_targets})
+        self.assertEqual(
+            {(row.scoped_provider_id, row.target) for row in result.catalog.rows},
+            {(f"{target.kind}--{target.label}", target) for target in expected_targets},
+        )
+        self.assertEqual(
+            {f"{scope}/{model}" for scope, provider in providers.items() for model in provider["models"]},
+            {f"{target.kind}--{target.label}/{target.model}" for target in expected_targets},
+        )
+        deny = [{"action": "*", "resource": "*", "effect": "deny"}]
+        self.assertEqual(stock["defaultAgent"], "discovery")
+        self.assertEqual(stock["permissions"], deny)
+        self.assertEqual(stock["plugins"], ["-opencode.tool.*"])
+        self.assertEqual(stock["agents"], {
+            "discovery": {"mode": "primary", "permissions": deny},
+            **dict.fromkeys(("build", "plan", "general", "explore", "title", "summary", "compaction"), {"disabled": True}),
+        })
+        self.assertEqual(stock["policies"], [
+            *({"action": action, "resource": "*", "effect": "deny"} for action in
+              ("provider.use", "integration.connect", "mcp.use", "skill.use", "websearch.use")),
+            *({"action": "provider.use", "resource": scope, "effect": "allow"} for scope in sorted(providers)),
+        ])
+        self.assertNotIn(b"apiKey", result.config_bytes)
+        self.assertNotIn(b"private-", result.config_bytes)
+        for scope, provider in providers.items():
+            self.assertEqual(provider["name"], scope.replace("--", "/", 1))
+            self.assertEqual(provider["package"], "@opencode/ai/providers/openai-compatible")
+            self.assertEqual(provider["settings"], {"baseURL": "http://127.0.0.1:8421/v1"})
+            for model in provider["models"].values():
+                self.assertEqual(model["capabilities"], {"tools": False, "input": ["text"], "output": ["text"]})
+        return stock
+
+    def _eligible_provider_rows(self):
+        google, claude, openai = discovery_fixture.GOOGLE, discovery_fixture.CLAUDE, discovery_fixture.PERSONAL
+        return tuple(
+            replace(target, model=model)
+            for target, model in ((google, discovery_fixture.MODEL), (claude, discovery_fixture.MODEL),
+                                  (openai, discovery_fixture.MODEL), (openai, "Model-common"))
+        )
+
+    def test_concrete_full_and_mini_discovery_keep_the_exact_gemini_or_claude_row(self):
+        eligible = self._eligible_provider_rows()
+        gemini, claude = eligible[:2]
+        for mode in (DiscoveryUiMode.FULL, DiscoveryUiMode.MINI):
+            for selected in (gemini, claude):
+                with self.subTest(mode=mode, selected=selected):
+                    result = self._discover_saved_provider_row(mode, selected)
+                    stock = self._assert_inert_provider_config(result, eligible)
+                    self.assertIs(result.catalog.suggestion_status, DiscoverySuggestionStatus.SELECTED)
+                    self.assertEqual(result.catalog.suggestion, selected)
+                    self.assertEqual(stock["model"], f"{selected.kind}--{selected.label}/{selected.model}")
+
+    def test_concrete_discovery_never_substitutes_a_same_slug_for_an_unavailable_row(self):
+        eligible = self._eligible_provider_rows()
+        gemini, claude = eligible[:2]
+        for selected, unqualified, expected in (
+            (replace(gemini, label=claude.label), None, eligible),
+            (gemini, discovery_fixture.GOOGLE, eligible[1:]),
+        ):
+            with self.subTest(selected=selected, unqualified=unqualified):
+                result = self._discover_saved_provider_row(DiscoveryUiMode.FULL, selected, unqualified=unqualified)
+                stock = self._assert_inert_provider_config(result, expected)
+                self.assertIs(result.catalog.suggestion_status, DiscoverySuggestionStatus.UNAVAILABLE)
+                self.assertIsNone(result.catalog.suggestion)
+                self.assertNotIn("model", stock)
+                if unqualified is not None:
+                    self.assertIn(
+                        (unqualified.kind, unqualified.label, DiscoveryExclusionReason.UNQUALIFIED),
+                        {(row.kind, row.label, row.reason) for row in result.catalog.exclusions},
+                    )
 
     def test_concrete_owner_preserves_named_and_bare_narrowing(self):
         self.fixture.local.selection_state = PersistedSelection(SelectionState.SELECTED, "work")

@@ -426,9 +426,11 @@ Decisions:
   reviewed it ([prd_m3a3](prd_m3a3.md#open-decisions)). It does not block seeding.
 - Whether the managed-tier workspace lockout should cover only the product floor: open, for
   the [prd_l](prd_l.md#open-follow-up--production-port-items) owners.
-- Network egress: the relay and credential broker decisions are open in
-  [prd_l1a](prd_l1a.md#decisions-and-open-items), and the interim path for the Wave 0 lockfile
-  review is open in [prd_m Wave 0](prd_m.md#wave-0-egress-relay). Both are for the operator.
+- Network egress: Part 1 relay decisions are recorded in
+  [prd_l1a](prd_l1a.md#decisions-and-open-items) (Part 2 credential broker decisions remain open),
+  and the Wave 0 lockfile interim path is decided (`2026-12-03`: wait for `PRD L1a` Slice 1
+  `registries-only` proxy, no trusted-fetcher exception;
+  [prd_m Wave 0](prd_m.md#wave-0-egress-relay)).
 - Model route for the first slice, decided: synthetic in Wave 1, then one live run in Wave 2.
 - Engine under the first slice, decided: `workflow@1` from the start, pipeline first
   ([prd_n](prd_n.md#open-top-level-decisions)).

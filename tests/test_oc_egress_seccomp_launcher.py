@@ -465,5 +465,191 @@ class LauncherTests(unittest.TestCase):
         )
 
 
+class Slice2SeccompAndLauncherTests(unittest.TestCase):
+    """Cover Slice 2 dind seccomp profile, distinct router/pod MCS custody, and router/splicer specs."""
+
+    def test_dind_seccomp_profile_adds_only_netlink_netfilter(self) -> None:
+        from oc_egress.seccomp import (
+            AF_NETLINK,
+            NETLINK_NETFILTER,
+            NETLINK_ROUTE,
+            build_dind_socket_family_seccomp,
+            write_dind_seccomp_profile,
+        )
+
+        base = {
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "syscalls": [
+                {"names": ["read", "socket", "io_uring_setup", "keyctl"], "action": "SCMP_ACT_ALLOW"},
+            ],
+        }
+        derived = build_dind_socket_family_seccomp(base)
+        netlink_rules = [
+            r
+            for r in derived["syscalls"]
+            if r["names"] == ["socket"]
+            and r["action"] == "SCMP_ACT_ALLOW"
+            and any(a["index"] == 0 and a["value"] == AF_NETLINK for a in r.get("args", []))
+        ]
+        protos = {a["value"] for r in netlink_rules for a in r["args"] if a["index"] == 2}
+        self.assertEqual(protos, {NETLINK_ROUTE, NETLINK_NETFILTER})
+
+        with tempfile.TemporaryDirectory() as td:
+            base_path = Path(td) / "base.json"
+            base_path.write_text(json.dumps(base), encoding="utf-8")
+            dest_path = Path(td) / "seccomp-dind.json"
+            written = write_dind_seccomp_profile(dest_path, base_path=base_path)
+            self.assertEqual(written, dest_path)
+            self.assertEqual(stat.S_IMODE(os.stat(dest_path).st_mode), 0o600)
+            parsed = json.loads(dest_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed, derived)
+
+    def test_slice2_launch_state_and_container_arg_builders(self) -> None:
+        from oc_egress.launcher import (
+            ROUTER_PING_GROUP_RANGE,
+            ROUTER_TUN_MOUNT_TARGET,
+            SPLICER_NONCE_MOUNT_TARGET,
+            SPLICER_SOCK_MOUNT_TARGET,
+            Slice2LaunchState,
+            Slice2RouterContainerSpec,
+            Slice2SplicerContainerSpec,
+            build_slice2_router_podman_args,
+            build_slice2_splicer_podman_args,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sec = root / "seccomp.json"
+            dind_sec = root / "seccomp-dind.json"
+            ctrl = root / "ctrl"
+            tun = root / "tun"
+            nonce = root / "nonce"
+            splice = root / "splice"
+            splice_nonce = root / "splice-nonce"
+            for d in (ctrl, tun, nonce, splice, splice_nonce):
+                d.mkdir(mode=0o700)
+            sec.write_text("{}", encoding="utf-8")
+            dind_sec.write_text("{}", encoding="utf-8")
+
+            # Equal router_mcs and pod_mcs refused
+            with self.assertRaises(ValueError):
+                Slice2LaunchState(
+                    router_mcs="s0:c10,c20",
+                    pod_mcs="s0:c20,c10",
+                    seccomp_profile=sec,
+                    ctrl_dir=ctrl,
+                    tun_dir=tun,
+                    nonce_dir=nonce,
+                    splice_dir=splice,
+                    splice_nonce_dir=splice_nonce,
+                )
+
+            # Root path refused
+            with self.assertRaises(ValueError):
+                Slice2LaunchState(
+                    router_mcs="s0:c10,c20",
+                    pod_mcs="s0:c30,c40",
+                    seccomp_profile=sec,
+                    ctrl_dir=Path("/"),
+                    tun_dir=tun,
+                    nonce_dir=nonce,
+                    splice_dir=splice,
+                    splice_nonce_dir=splice_nonce,
+                )
+
+            # Overlapping paths refused
+            with self.assertRaises(ValueError):
+                Slice2LaunchState(
+                    router_mcs="s0:c10,c20",
+                    pod_mcs="s0:c30,c40",
+                    seccomp_profile=sec,
+                    ctrl_dir=ctrl,
+                    tun_dir=ctrl / "nested",
+                    nonce_dir=nonce,
+                    splice_dir=splice,
+                    splice_nonce_dir=splice_nonce,
+                )
+
+            state_no_dind = Slice2LaunchState(
+                router_mcs="s0:c10,c20",
+                pod_mcs="s0:c30,c40",
+                seccomp_profile=sec,
+                ctrl_dir=ctrl,
+                tun_dir=tun,
+                nonce_dir=nonce,
+                splice_dir=splice,
+                splice_nonce_dir=splice_nonce,
+            )
+            self.assertEqual(len(state_no_dind.mandatory_protected_sources()), 6)
+
+            state = Slice2LaunchState(
+                router_mcs="s0:c20,c10",
+                pod_mcs="s0:c40,c30",
+                seccomp_profile=sec,
+                dind_seccomp_profile=dind_sec,
+                ctrl_dir=ctrl,
+                tun_dir=tun,
+                nonce_dir=nonce,
+                splice_dir=splice,
+                splice_nonce_dir=splice_nonce,
+            )
+            self.assertEqual(state.router_mcs, "s0:c10,c20")
+            self.assertEqual(state.pod_mcs, "s0:c30,c40")
+            self.assertEqual(len(state.mandatory_protected_sources()), 7)
+            self.assertIn(dind_sec, state.mandatory_protected_sources())
+
+            router_argv = build_slice2_router_podman_args(
+                Slice2RouterContainerSpec(
+                    name="oc-router-1",
+                    image="localhost/oc-egress-router:latest",
+                    launch=state,
+                    command=("/usr/local/bin/oc-egress-router",),
+                )
+            )
+            self.assertIn("--security-opt=label=level:s0:c10,c20", router_argv)
+            self.assertIn(f"net.ipv4.ping_group_range={ROUTER_PING_GROUP_RANGE}", router_argv)
+            self.assertIn(f"{tun}:{ROUTER_TUN_MOUNT_TARGET}:rw,Z", router_argv)
+            self.assertNotIn(f"{splice}:{SPLICER_SOCK_MOUNT_TARGET}:rw,Z", router_argv)
+
+            splicer_argv = build_slice2_splicer_podman_args(
+                Slice2SplicerContainerSpec(
+                    name="oc-splicer-1",
+                    pod_id="pod1234",
+                    image="localhost/oc-splicer:latest",
+                    launch=state,
+                    command=("python3", "-IB", "-m", "oc_egress.loopback_splicer"),
+                )
+            )
+            self.assertIn("--pod", splicer_argv)
+            self.assertIn("--security-opt=label=level:s0:c30,c40", splicer_argv)
+            self.assertIn(f"{splice}:{SPLICER_SOCK_MOUNT_TARGET}:rw,Z", splicer_argv)
+            self.assertIn(f"{splice_nonce}:{SPLICER_NONCE_MOUNT_TARGET}:ro,Z", splicer_argv)
+            self.assertNotIn(f"{nonce}:/run/egress-nonce:ro,Z", splicer_argv)
+
+            # Spec validation errors
+            with self.assertRaises(ValueError):
+                build_slice2_router_podman_args(
+                    Slice2RouterContainerSpec(name="r", image="img", launch="bad", command=("x",))  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                build_slice2_router_podman_args(
+                    Slice2RouterContainerSpec(name="r", image="img", launch=state, command=())
+                )
+            with self.assertRaises(ValueError):
+                build_slice2_splicer_podman_args(
+                    Slice2SplicerContainerSpec(name="s", pod_id="p", image="img", launch="bad", command=("x",))  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                build_slice2_splicer_podman_args(
+                    Slice2SplicerContainerSpec(name="s", pod_id="p", image="img", launch=state, command=())
+                )
+            # Regression: Podman --pod new:<name> syntax must be rejected so splicer cannot create a pasta pod
+            for bad_pod in ("new:evil", "new:my-pod", "--help", "pod/slash"):
+                with self.assertRaises(ValueError):
+                    build_slice2_splicer_podman_args(
+                        Slice2SplicerContainerSpec(name="s", pod_id=bad_pod, image="img", launch=state, command=("x",))
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

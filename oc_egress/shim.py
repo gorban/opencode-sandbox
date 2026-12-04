@@ -12,15 +12,22 @@ import time
 
 DEFAULT_SHIM_MAX_CONNS = 64
 DEFAULT_SHIM_IDLE_TIMEOUT_S = 60.0
+_SPLICE_BUF_BYTES = 65536
 
 
-def sendall_bounded(
+def _send_chunk_nonblocking(dst: socket.socket, chunk: memoryview) -> int | None:
+    try:
+        return dst.send(chunk)
+    except BlockingIOError:
+        return None
+
+
+def _sendall_nonblocking(
     dst: socket.socket,
     data: bytes,
     idle_timeout_s: float,
     stop_event: threading.Event,
 ) -> bool:
-    """Write all bytes to dst using select() readiness polling bounded by idle_timeout_s and stop_event."""
     view = memoryview(data)
     sent = 0
     deadline = time.monotonic() + idle_timeout_s
@@ -31,33 +38,136 @@ def sendall_bounded(
         _, writable, _ = select.select([], [dst], [], min(0.1, left))
         if not writable:
             continue
-        written = dst.send(view[sent:])
+        written = _send_chunk_nonblocking(dst, view[sent:])
+        if written is None:
+            continue
         if written <= 0:
             return False
         sent += written
     return sent == len(view)
 
 
-def _splice_pair(
+def sendall_bounded(
+    dst: socket.socket,
+    data: bytes,
+    idle_timeout_s: float,
+    stop_event: threading.Event,
+) -> bool:
+    """Write all bytes to dst non-blockingly using select() bounded by idle_timeout_s and stop_event."""
+    prev_timeout = dst.gettimeout()
+    dst.setblocking(False)
+    try:
+        return _sendall_nonblocking(dst, data, idle_timeout_s, stop_event)
+    finally:
+        with suppress(OSError):
+            dst.settimeout(prev_timeout)
+
+
+def _half_close_write(sock: socket.socket) -> None:
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_WR)
+
+
+def _splice_read(
+    src: socket.socket,
+    dst: socket.socket,
+    buf: bytearray,
+    read_open: list[bool],
+    write_open: list[bool],
+    idx: int,
+) -> bool:
+    try:
+        chunk = src.recv(_SPLICE_BUF_BYTES)
+    except BlockingIOError:
+        return False
+    if not chunk:
+        read_open[idx] = False
+        _half_close_write(dst)
+        write_open[idx] = False
+        return True
+    buf.extend(chunk)
+    return True
+
+
+def _splice_write(
+    dst: socket.socket,
+    buf: bytearray,
+    read_open: list[bool],
+    write_open: list[bool],
+    idx: int,
+) -> bool:
+    try:
+        written = dst.send(buf)
+    except BlockingIOError:
+        return False
+    if written <= 0:
+        buf.clear()
+        read_open[idx] = False
+        write_open[idx] = False
+        return False
+    del buf[:written]
+    return True
+
+
+def _splice_ready_lists(
+    pairs: tuple[tuple[socket.socket, socket.socket], tuple[socket.socket, socket.socket]],
+    bufs: list[bytearray],
+    read_open: list[bool],
+    write_open: list[bool],
+) -> tuple[list[socket.socket], list[socket.socket]]:
+    rlist = [pairs[i][0] for i in (0, 1) if read_open[i] and write_open[i] and not bufs[i]]
+    wlist = [pairs[i][1] for i in (0, 1) if write_open[i] and bufs[i]]
+    return rlist, wlist
+
+
+def _splice_step(
+    pairs: tuple[tuple[socket.socket, socket.socket], tuple[socket.socket, socket.socket]],
+    bufs: list[bytearray],
+    read_open: list[bool],
+    write_open: list[bool],
+    timeout_s: float,
+) -> bool:
+    rlist, wlist = _splice_ready_lists(pairs, bufs, read_open, write_open)
+    ready_r, ready_w, _ = select.select(rlist, wlist, [], timeout_s)
+    if not ready_r and not ready_w:
+        return False
+    progressed = False
+    for i in (0, 1):
+        src, dst = pairs[i]
+        if src in ready_r and _splice_read(src, dst, bufs[i], read_open, write_open, i):
+            progressed = True
+        if dst in ready_w and bufs[i] and _splice_write(dst, bufs[i], read_open, write_open, i):
+            progressed = True
+    return progressed
+
+
+def splice_streams(
     client_sock: socket.socket,
     uds_sock: socket.socket,
     idle_timeout_s: float,
     stop_event: threading.Event,
+    *,
+    initial_a_to_b: bytes = b"",
+    initial_b_to_a: bytes = b"",
 ) -> None:
+    """Full-duplex, half-close-preserving non-blocking splice bounded by idle_timeout_s and stop_event."""
+    client_sock.setblocking(False)
+    uds_sock.setblocking(False)
+    pairs = ((client_sock, uds_sock), (uds_sock, client_sock))
+    bufs = [bytearray(initial_a_to_b), bytearray(initial_b_to_a)]
+    read_open = [True, True]
+    write_open = [True, True]
     last_activity = time.monotonic()
-    sockets = [client_sock, uds_sock]
-    while not stop_event.is_set():
-        if time.monotonic() - last_activity > idle_timeout_s:
+    while not stop_event.is_set() and (write_open[0] or write_open[1]):
+        elapsed = time.monotonic() - last_activity
+        if elapsed > idle_timeout_s:
             return
-        ready, _, _ = select.select(sockets, [], [], 0.1)
-        if not ready:
-            continue
-        for src in ready:
-            dst = uds_sock if src is client_sock else client_sock
-            data = src.recv(65536)
-            if not data or not sendall_bounded(dst, data, idle_timeout_s, stop_event):
-                return
+        step_timeout = min(0.1, max(0.0, idle_timeout_s - elapsed))
+        if _splice_step(pairs, bufs, read_open, write_open, step_timeout):
             last_activity = time.monotonic()
+
+
+_splice_pair = splice_streams
 
 
 class LoopbackUdsShim:
@@ -93,16 +203,25 @@ class LoopbackUdsShim:
             raise RuntimeError("shim is not started")
         return int(self._srv.getsockname()[1])
 
-    def start(self) -> int:
-        """Bind loopback listener and launch accept thread. Returns bound port."""
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    def _configure_listener(self, srv: socket.socket) -> threading.Thread:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((self._listen_host, self._listen_port))
         srv.listen(64)
         srv.settimeout(0.2)
         self._srv = srv
-        self._thread = threading.Thread(target=self._accept_loop, name="oc-egress-shim", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._accept_loop, name="oc-egress-shim", daemon=True)
+        thread.start()
+        return thread
+
+    def start(self) -> int:
+        """Bind loopback listener and launch accept thread. Returns bound port."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._thread = self._configure_listener(srv)
+        except BaseException:
+            self._srv = None
+            srv.close()
+            raise
         return self.bound_port
 
     def _accept_loop(self) -> None:
@@ -152,7 +271,7 @@ class LoopbackUdsShim:
         try:
             uds_sock.settimeout(5.0)
             uds_sock.connect(os.fspath(self._relay_sock_path))
-            _splice_pair(client_sock, uds_sock, self._idle_timeout_s, self._stop)
+            splice_streams(client_sock, uds_sock, self._idle_timeout_s, self._stop)
         except OSError:
             return
         finally:

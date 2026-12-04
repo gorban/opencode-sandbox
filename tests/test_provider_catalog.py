@@ -1,6 +1,6 @@
 """Unit tests for multi-provider catalog resolution, disclosure, narrowing, and --mini mode."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -42,6 +42,13 @@ from oc_providers.contracts import (
     SelectionState,
     sanitize_display_text,
 )
+from oc_providers.ordinary_entry_codec import (
+    OrdinaryEntryRefused,
+    OrdinaryLaunchIntent,
+    decode_ordinary_launch_intent,
+    encode_ordinary_launch_intent,
+    parse_ordinary_launch_args,
+)
 from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters
 from oc_providers.standing_policy import PolicySnapshot
 from oc_providers.standing_policy_records import (
@@ -59,6 +66,124 @@ from oc_providers.standing_policy_records import (
     digest,
     encode_rules,
 )
+
+
+class OrdinaryEntryCodecTests(unittest.TestCase):
+    wire = b'{"version":1,"intent":"ordinary","ui_mode":"default","provider_filter":null}'
+
+    def assert_refused(self, operation, value):
+        with self.assertRaisesRegex(OrdinaryEntryRefused, "^ordinary_entry_refused$"):
+            operation(value)
+
+    def test_normalizes_default_explicit_modes_and_exact_narrowing(self):
+        cases = (
+            ((), "default", None),
+            (("--mini",), "mini", None),
+            (("--no-mini",), "full", None),
+            (("--provider", "claude"), "default", "claude"),
+            (("--provider", "google/shared", "--mini"), "mini", "google/shared"),
+            (("--mini", "--provider=google/shared"), "mini", "google/shared"),
+            (("--provider=openai/personal", "--no-mini"), "full", "openai/personal"),
+        )
+        for argv, mode, scope in cases:
+            with self.subTest(argv=argv):
+                intent = parse_ordinary_launch_args(argv)
+                self.assertEqual(intent, OrdinaryLaunchIntent(mode, scope))
+                self.assertEqual(decode_ordinary_launch_intent(encode_ordinary_launch_intent(intent)), intent)
+                self.assertEqual(repr(intent), "OrdinaryLaunchIntent(<redacted>)")
+
+    def test_canonical_bytes_and_maximum_provider_labels(self):
+        self.assertEqual(encode_ordinary_launch_intent(parse_ordinary_launch_args(())), self.wire)
+        self.assertIsNone(decode_ordinary_launch_intent(self.wire).provider_filter)
+        for kind in ("google", "claude", "openai"):
+            with self.subTest(kind=kind):
+                scope = f"{kind}/{'a' * 32}"
+                intent = parse_ordinary_launch_args((f"--provider={scope}",))
+                raw = encode_ordinary_launch_intent(intent)
+                self.assertEqual(len(raw), 113)
+                self.assertEqual(decode_ordinary_launch_intent(raw).provider_filter, scope)
+
+    def test_rejects_closed_argv_violations(self):
+        refusals = (
+            ["--mini"], ("--mini", "--mini"), ("--mini", "--no-mini"),
+            ("--provider=openai", "--provider=google"), ("--provider",), ("--provider", "--mini"),
+            ("--provider=",), ("--provider=google/",), ("--provider=google/a/b",),
+            ("--provider=google/Uppercase",), ("--provider=google/" + "a" * 33,),
+            ("--provider=unknown",), ("--provider=google/a" + "x" * 64,),
+            ("--provider", "google/a\n"), ("--provider", "claude/a\x00"), ("--mini\x7f",),
+            ("--provider", "google/é"), ("",), ("--",), ("workspace/path",), ("-i", "instance"),
+            ("--mini", "--provider", "google", "--ignored"), (True,),
+        )
+        for argv in refusals:
+            with self.subTest(argv=argv):
+                self.assert_refused(parse_ordinary_launch_args, argv)
+
+    def test_rejects_unsupported_version_type_fields_and_intent(self):
+        for raw in (
+            self.wire.replace(b'"version":1', b'"version":2'),
+            self.wire.replace(b'"version":1', b'"version":true'),
+            self.wire.replace(b'"version":1', b'"version":"1"'),
+            self.wire.replace(b'"version":1', b'"version":1.0'),
+            self.wire.replace(b'"version":1', b'"version":NaN'),
+            self.wire.replace(b'"version":1,', b''),
+            self.wire.replace(b'"intent":"ordinary"', b'"intent":1'),
+            self.wire.replace(b'"intent":"ordinary"', b'"intent":"legacy"'),
+            self.wire.replace(b'"default"', b'"auto"'),
+            self.wire.replace(b'"default"', b'["full"]'),
+            self.wire.replace(b"null", b'""'),
+            self.wire.replace(b"null", b'{}'),
+            self.wire.replace(b"null", b'"google/x/y"'),
+            self.wire.replace(b'"provider_filter"', b'"cwd"'),
+            self.wire[:-1] + b',"seat":"spoof"}',
+            b'["ordinary"]',
+        ):
+            with self.subTest(raw=raw):
+                self.assert_refused(decode_ordinary_launch_intent, raw)
+
+    def test_refuses_noncanonical_and_incomplete_records(self):
+        for raw in (
+            bytearray(self.wire), b"", b"x" * 129, self.wire[:-1], self.wire + self.wire,
+            b'\xef\xbb\xbf' + self.wire, self.wire + b"\n", b" " + self.wire,
+            self.wire.replace(b':1,', b': 1,'), self.wire.replace(b'ordinary', b'\\u006frdinary'),
+            self.wire.replace(b'"version":1,"intent":"ordinary"', b'"intent":"ordinary","version":1'),
+            self.wire.replace(b'"provider_filter":null', b'"provider_filter":"google","provider_filter":null'),
+        ):
+            with self.subTest(raw=raw):
+                self.assert_refused(decode_ordinary_launch_intent, raw)
+
+    def test_rejects_subclasses_uninitialized_and_corrupted_intents(self):
+        class StringAlias(str):
+            pass
+
+        class TupleAlias(tuple):
+            pass
+
+        class BytesAlias(bytes):
+            pass
+
+        class IntentAlias(OrdinaryLaunchIntent):
+            pass
+
+        self.assert_refused(parse_ordinary_launch_args, TupleAlias(("--mini",)))
+        self.assert_refused(parse_ordinary_launch_args, (StringAlias("--mini"),))
+        self.assert_refused(decode_ordinary_launch_intent, BytesAlias(self.wire))
+        self.assert_refused(encode_ordinary_launch_intent, IntentAlias("full", None))
+        self.assert_refused(encode_ordinary_launch_intent, object.__new__(OrdinaryLaunchIntent))
+        corrupted = OrdinaryLaunchIntent("full", None)
+        object.__setattr__(corrupted, "provider_filter", "sensitive input")
+        self.assert_refused(encode_ordinary_launch_intent, corrupted)
+        forged_mode = OrdinaryLaunchIntent("mini", "google")
+        object.__setattr__(forged_mode, "ui_mode", StringAlias("mini"))
+        self.assert_refused(encode_ordinary_launch_intent, forged_mode)
+
+    def test_codec_performs_no_filesystem_environment_socket_or_launch_access(self):
+        effects = ("builtins.open", "os.getenv", "os.getcwd", "pathlib.Path.read_text", "subprocess.Popen",
+                   "socket.socket", "oc_providers.registry.default_session_adapters")
+        with ExitStack() as stack:
+            for effect in effects:
+                stack.enter_context(patch(effect, side_effect=AssertionError(effect)))
+            intent = parse_ordinary_launch_args(("--mini", "--provider=claude/work"))
+            self.assertEqual(decode_ordinary_launch_intent(encode_ordinary_launch_intent(intent)), intent)
 
 
 class _FakeTerminal:

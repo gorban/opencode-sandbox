@@ -49,7 +49,7 @@ BASELINE_KEYS = {'schema', 'main', 'identity', 'policy', 'task', 'analysis', 'da
 META_LIMIT = 1024
 # A receipt and a main baseline record name every measured file with its counters. The plan holds
 # every production Python file to 100%, so size them for all of those, with room to grow.
-RECEIPT_LIMIT = 65_536
+RECEIPT_LIMIT = 131_072
 # Long enough for the bound main's own run, queued behind the previous main's run, to publish.
 BASELINE_WAIT = 900
 REPORT = 'report.xml'
@@ -295,36 +295,43 @@ def current_policy():
 
 def main_consumer_run(item, base):
     """True for a successful run of this workflow on main, for `base`, in this repository."""
-    return (item['path'] == CONSUMER and item['event'] == 'workflow_run' and item['head_branch'] == 'main'
+    return (type(item.get('id')) is int and item['id'] > 0 and item.get('status') == 'completed'
+            and item['path'] == CONSUMER and item['event'] == 'workflow_run' and item['head_branch'] == 'main'
             and item['head_sha'] == base and item['conclusion'] == 'success'
             and item['repository']['full_name'] == checkout.REPOSITORY)
 
 
-def baseline_runs(base):
-    """Main consumer runs at `base` that still hold an unexpired baseline receipt."""
+def baseline_runs(base, deadline):
+    """Find unexpired main baselines without admitting an incomplete poll."""
+    if time.monotonic() >= deadline:
+        return []
     name = f'sonar-baseline-{base}'
+    # GitHub's status filter can omit a completed run that its metadata already reports.
     runs = cloud.github(f'actions/workflows/sonar-analysis.yml/runs?event=workflow_run'
-                        f'&branch=main&status=success&head_sha={base}&per_page=20')['workflow_runs']
+                        f'&branch=main&head_sha={base}&per_page=100')['workflow_runs']
     found = []
     for item in (item for item in runs if main_consumer_run(item, base)):
+        if time.monotonic() >= deadline:
+            return []
         artifacts = cloud.github(f'actions/runs/{item["id"]}/artifacts?name={name}')['artifacts']
         if any(a['name'] == name and not a['expired'] for a in artifacts):
             found.append(item['id'])
-    return found
+    return found if time.monotonic() < deadline else []
 
 
 def find_baseline(base, wait=BASELINE_WAIT):
     """The newest successful main consumer run at `base` that kept a baseline receipt."""
     deadline = time.monotonic() + wait
     while True:
-        found = baseline_runs(base)
+        found = baseline_runs(base, deadline)
         if found:
             return max(found)
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             if checkout.main_at_or_after(cloud.github, base) != base:
                 raise Skip(f'No baseline was published for main {base} before main moved on', retry=True)
             fail(f'No verified K1-A baseline for main {base}: run the main producer, then re-run this')
-        time.sleep(20)
+        time.sleep(min(20, remaining))
 
 
 def prepare(opts):

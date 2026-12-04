@@ -1,0 +1,148 @@
+# Userspace image of the dashboard: Ubuntu 24.04 by index digest, apt only from a dated snapshot.
+# Built by `box.py image build userspace` (rootless Podman) and by `docker build` in CI with the
+# arguments printed by `images.py build-args userspace`. Every value comes from images.lock.
+# Node is not installed here: the pinned Node is mounted at /opt/node (it needs libatomic.so.1).
+# No package code runs in this build; the only network use is apt from the snapshot.
+FROM docker.io/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+
+ARG SNAPSHOT
+ARG INRELEASE_NOBLE
+ARG INRELEASE_NOBLE_UPDATES
+ARG INRELEASE_NOBLE_SECURITY
+ARG PACKAGE_SET_SHA256
+ARG NETWORK_CANARY=skip
+ARG CANARY_PORT=0
+ARG CANARY_NONCE=none
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+
+# Canary. `box.py image build` starts a listener on the host (loopback and the host's own address, which pasta
+# copies into the guest) that sends a random nonce to whoever connects. The build box must not reach it through the
+# host-mapped address 169.254.1.2, through the default gateway or through 127.0.0.1 (a host-network box would).
+# Refusals and timeouts both pass; any connection fails the build, and the listener's log is checked as well.
+RUN <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+if [ "$NETWORK_CANARY" = required ]; then
+    gateway=""
+    while read -r _ destination hex _; do
+        if [ "$destination" = 00000000 ]; then
+            gateway=$(printf '%d.%d.%d.%d' "0x${hex:6:2}" "0x${hex:4:2}" "0x${hex:2:2}" "0x${hex:0:2}")
+        fi
+    done < <(tail -n +2 /proc/net/route)
+    targets=(169.254.1.2 127.0.0.1)
+    if [ -n "$gateway" ]; then
+        targets+=("$gateway")
+    fi
+    for target in "${targets[@]}"; do
+        answer=$(timeout 6 bash -c \
+            'exec 3<>"/dev/tcp/$0/$1" || exit 3; IFS= read -r -t 3 line <&3 || true; printf "connected:%s" "$line"' \
+            "$target" "$CANARY_PORT" 2>/dev/null || true)
+        case "$answer" in
+            connected:*)
+                echo "network canary: ${target}:${CANARY_PORT} answered" \
+                    "(nonce read: $([ "${answer#connected:}" = "$CANARY_NONCE" ] && echo yes || echo no))" >&2
+                exit 1
+                ;;
+            *)
+                ;;
+        esac
+    done
+fi
+SCRIPT
+
+# apt: the snapshot is the only source; the three InRelease files are pinned by sha256 after the first
+# update and before any install; the Date of the two moving pockets lies within two days before the
+# snapshot. The base has no ca-certificates, so only this update and that install skip the TLS peer
+# check; the signature chain of the base keyring is still enforced, and TLS verifies afterwards.
+RUN <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+for name in SNAPSHOT INRELEASE_NOBLE INRELEASE_NOBLE_UPDATES INRELEASE_NOBLE_SECURITY PACKAGE_SET_SHA256; do
+    if [ -z "${!name}" ]; then
+        echo "missing build argument $name" >&2
+        exit 1
+    fi
+done
+rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+printf '%s\n' \
+    'Types: deb' \
+    "URIs: https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/" \
+    'Suites: noble noble-updates noble-security' \
+    'Components: main universe' \
+    'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+    > /etc/apt/sources.list.d/snapshot.sources
+apt-get -o Acquire::https::Verify-Peer=false -o Acquire::Languages=none update
+lists=/var/lib/apt/lists/snapshot.ubuntu.com_ubuntu_${SNAPSHOT}_dists
+check() {
+    local release="$1"
+    local expected="$2"
+    got=$(sha256sum "${lists}_${release}_InRelease" | cut -d' ' -f1)
+    if [ "$got" != "$expected" ]; then
+        echo "InRelease hash mismatch for $release: $got" >&2
+        exit 1
+    fi
+}
+check noble "$INRELEASE_NOBLE"
+check noble-updates "$INRELEASE_NOBLE_UPDATES"
+check noble-security "$INRELEASE_NOBLE_SECURITY"
+stamp=$(printf '%s' "$SNAPSHOT" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3 \4:\5:\6/')
+limit=$(date -u -d "$stamp" +%s)
+for pocket in noble-updates noble-security; do
+    seen=$(date -u -d "$(sed -n 's/^Date: //p' "${lists}_${pocket}_InRelease" | head -n 1)" +%s)
+    if [ "$seen" -gt "$limit" ] || [ "$seen" -lt $((limit - 172800)) ]; then
+        echo "InRelease Date of $pocket lies outside the two days before the snapshot" >&2
+        exit 1
+    fi
+done
+apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates
+SCRIPT
+
+# Node 26 lists libatomic.so.1 as NEEDED; the Ubuntu base does not have it.
+RUN apt-get install -y --no-install-recommends libatomic1
+
+# Record what the build saw, from the build's own apt lists, then drop the lists.
+RUN <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+lists=/var/lib/apt/lists/snapshot.ubuntu.com_ubuntu_${SNAPSHOT}_dists
+mkdir -p /usr/share/oc-dashboard
+set_hash=$(dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' \
+    | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+{
+    echo "snapshot=$SNAPSHOT"
+    for pocket in noble noble-updates noble-security; do
+        echo "inrelease.$pocket=$(sha256sum "${lists}_${pocket}_InRelease" | cut -d' ' -f1)"
+        echo "date.$pocket=$(sed -n 's/^Date: //p' "${lists}_${pocket}_InRelease" | head -n 1)"
+    done
+    echo "package_set_sha256=$set_hash"
+    echo "package_count=$(dpkg-query -W | wc -l)"
+} > /usr/share/oc-dashboard/build-record
+if [ "$PACKAGE_SET_SHA256" != unlocked ] && [ "$set_hash" != "$PACKAGE_SET_SHA256" ]; then
+    echo "package set hash $set_hash does not equal the lock" >&2
+    exit 1
+fi
+report=$(dpkg --verify 2>&1 || true)
+changed=$(printf '%s\n' "$report" \
+    | grep -v -E '^.{9} c ' \
+    | grep -v -E '^missing +(c )?/usr/share/(doc|man|locale|info|lintian)/' \
+    | grep -v '^$' || true)
+if [ -n "$changed" ]; then
+    {
+        echo "dpkg --verify reports changed files that are not configuration files:"
+        printf '%s\n' "$changed" | sed -n '1,20p'
+    } >&2
+    exit 1
+fi
+find / -xdev \
+    \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /ms-playwright \
+    -o -path /var/lib/apt -o -path /var/cache -o -path /var/log -o -path /usr/share/oc-dashboard \) -prune \
+    -o \( -type f -o -type l \) -print \
+    | LC_ALL=C sort > /tmp/all-files
+cat /var/lib/dpkg/info/*.list | LC_ALL=C sort -u > /tmp/owned-files
+comm -23 /tmp/all-files /tmp/owned-files > /usr/share/oc-dashboard/unowned
+rm -f /tmp/all-files /tmp/owned-files
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache
+SCRIPT
+
+LABEL oc-dashboard-image=userspace

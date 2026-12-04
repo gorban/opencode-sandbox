@@ -197,16 +197,19 @@ reservation explicitly in this index.
   Gate 2 in PR `#235` (`dashboard-gates`); Steps 2 to 5 (`apps/dashboard/` shared scaffolding
   listed under the [code home](prd_m3a3.md#code-home), style guide with rule IDs & story review
   checklist, tech-stack spike, frontend foundation finish, and the typed client in
-  `apps/dashboard/src/lib/client/`) are reserved under `wave0-frontend-reserve` (coordinated with
-  **Shared UI contract**, which owns `apps/dashboard/src/lib/contract/` and
-  `apps/dashboard/src/lib/fixtures/`, and with **PRD L1a** for the `registries-only` egress slice).
+  `apps/dashboard/src/lib/client/`) are reserved under `wave0-frontend-reserve` (Gate 1 design
+  [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft
+  [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md); operator decided on `2026-12-03` to
+  wait for **PRD L1a** Slice 1 `registries-only` proxy rather than take a trusted-fetcher
+  exception; coordinated with **Shared UI contract**, which owns `apps/dashboard/src/lib/contract/`
+  and `apps/dashboard/src/lib/fixtures/`).
 - [*] Shared UI contract and fixture set
   ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) — **Shared UI contract**
   (`ui-contract-design`, then `ui-contract`; design
   [walkthrough](spikes/m/ui-contract/WALKTHROUGH.md)). It owns
-  `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/`. It drafts in its
-  own branch from the start and merges into `apps/dashboard/` only after the base is seeded
-  (step 2). The client is built on its work in step 5.
+  `apps/dashboard/src/lib/contract/` and `apps/dashboard/src/lib/fixtures/` (core contract and
+  fixtures merged on `main`; Step 2A overlays clean scratch-generated scaffolding around them with
+  zero collision). The client is built on its work in step 5.
 - [*] Common egress relay and credential broker ([prd_l1a](prd_l1a.md)) — **Common egress relay &
   credential broker** (`l1a-egress-reserve`). Owns [prd_l1a](prd_l1a.md), its spikes under
   `docs/prds/spikes/l1a/`, and the new shared address-policy library, egress relay, sandbox shim,
@@ -273,7 +276,7 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_j](prd_j.md) | Host configuration and bridge merge tool preferences | proposed; TOML and editor design deferred |
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
 | [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |
-| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) (about 4 to 7 calendar weeks); a recorded trusted-fetcher exception for the lockfile resolve, refusing non-registry specs, with an integrity-checked tarball prefetch (operator decision, waiting for the relay's `registries-only` slice is the alternative) would let the lockfile review and offline installs start, but not the generator, browser downloads or image builds; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
+| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) Slice 1 `registries-only` proxy (`2026-12-03` operator decision: wait for Slice 1 rather than take a trusted-fetcher exception; `oc_egress/` Slice 1A merged in `#305`, Slice 1B `box.py` wiring queued behind PR `#235`); Wave 0 Steps 2–5 Gate 1 [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md) staged; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
 | [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Waves 1A (`#118`), 1B (`#126`), 1C (`#215`), 1D (`#242`), 2A (`#251`), 2B (`#263`), 2C (`#269` + hardening `#276`), and 3A (`#274`) merged on `main`; live statechart-v2 dispatch, N3 surfaces, and human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | reserved (`[*]`); empirical CI baseline measured (`9b608f43`), ShellCheck direct download landed ([prd_o1](prd_o1.md)), coverage package policy decided ([prd_o2](prd_o2.md)); open decisions, Gate 1 & human review pending |
 
