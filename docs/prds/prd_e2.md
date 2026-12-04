@@ -6,14 +6,12 @@ Parent: [prd_e](prd_e.md)
       (EC P-256, `CN=feat-a.<suffix>`, `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`,
       never `CN=<IP>`). Reuse it while its SANs match and it isn't near expiry; short validity
       (30 days) with automatic renewal.
-      - **Name constraints and SAN validation:** `localhost` cannot be included in a leaf under a
-        name-constrained CA unless [prd_e1](prd_e1.md) selects fallback variant D; under the
-        recommended variant E (all IPs excluded), issue DNS SANs only (`DNS:feat-a.<suffix>`,
+      - **Name constraints and SAN validation:** Under **selected variant E** ([prd_e1](prd_e1.md),
+        2026-12-04; all IPv4/IPv6 SANs excluded), issue DNS SANs only (`DNS:feat-a.<suffix>`,
         dropping `localhost`, `127.0.0.1`, and `::1` — in-pod tools use the instance name via
-        `--add-host`). Leaves carry loopback IP SANs (`127.0.0.1`, `::1`) only if a loopback-permitting
-        CA variant (`prd_e1` C/D or `prd_f` variant L) is selected. Validate every requested name
-        against the CA's constraints before issuing and run `openssl verify` after (every tested
-        client rejects the entire certificate if any single SAN violates the CA constraint).
+        `--add-host`). Validate every requested name against the CA's constraints before issuing and
+        run `openssl verify` after (every tested client rejects the entire certificate if any single
+        SAN violates the CA constraint).
 - [ ] Deliver it to the pod read-only at a fixed path (`/run/oc-tls/{cert.pem,key.pem,ca.pem}`),
       with env vars `OC_TLS_CERT`/`OC_TLS_KEY`/`OC_TLS_CA`, and also mount `/run/oc-tls` read-only
       into the opt-in Docker-in-Docker sidecar (`-D`) so nested DinD databases and web apps can serve

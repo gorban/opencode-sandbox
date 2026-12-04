@@ -14,8 +14,8 @@ Note for testing: a few older clients ignore name constraints; list the ones fou
 constraint, including against two key-holder attacks (a re-issued CA twin and an unconstrained intermediate).
 The profile has traps, all measured: the bare name needs its own entry, IP SANs are unconstrained unless
 the CA says otherwise, and a CA that permits `localhost` also lets a leaked key impersonate every `*.localhost` and `127.x`
-HTTPS service on the host. **Recommended CA: variant E (instance names only, all IPs excluded); fallback
-D.** Probe: [`spikes/e1/probe.sh`](spikes/e1/probe.sh). Raw matrix: [`spikes/e1/results.txt`](spikes/e1/results.txt).
+HTTPS service on the host. **Selected CA (2026-12-04): variant E (instance names only, all IPs excluded).**
+Probe: [`spikes/e1/probe.sh`](spikes/e1/probe.sh). Raw matrix: [`spikes/e1/results.txt`](spikes/e1/results.txt).
 
 ## Spike: name-constraint enforcement
 

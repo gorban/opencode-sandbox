@@ -17,20 +17,20 @@ Give every `oc-sandbox` instance a host-issued, short-lived TLS leaf certificate
 
 ### Clean PR Sequence (Zero Sonar Coverage Exclusions, K1-A Compliant)
 
-1. **PR-E0 (this branch `prd-e-gate1`, docs-only Gate 1 walkthrough):** Add `docs/prds/spikes/e/GATE1_WALKTHROUGH.md`, link it from `docs/prds/prd_e.md`, and record Option E + Decision 15 Option 1 across `docs/prds/prd_e.md`, `prd_e1.md`, `prd_e2.md`, and `prd_e3.md`. Leaves `docs/prds/prd_l1a.md` untouched (checked in the coordinated PRD L1a decisions doc PR to avoid cross-lane conflicts).
+1. **PR-E0 (this branch `prd-e-gate1`, docs-only Gate 1 walkthrough):** Add `docs/prds/spikes/e/GATE1_WALKTHROUGH.md`, link it from `docs/prds/prd_e.md`, and record Option E + Decision 15 Option 1 in `docs/prds/prd_e.md`, `docs/prds/prd_e1.md`, and `docs/prds/prd_e2.md`. Leaves `docs/prds/prd_e3.md` (whose TLS-required decision is already recorded) and `docs/prds/prd_l1a.md` (mirrored in the coordinated PRD L1a decisions doc PR) untouched.
 2. **PR-E1 (K1-A coverage pre-registration):** Register minimal passing placeholder suite `tests/test_oc_tls.py` in `tools/ci/core_coverage.py` (`PACKAGES['tools']`), `tools/ci/run.py`, and `tests/test_ci.py` (same K1-A pattern as PR-F0 and PR-D1; wait for post-merge `main` SonarCloud green before opening PR-E2).
 3. **PR-E2 (`tools/oc_tls.py` + CA, host trust, leaf lifecycle, pod/Chromium/DinD delivery — PRD E1 + E2 + PRD F wiring):**
-   - `tools/oc_tls.py`: pure-Python stdlib helper invoking pinned `openssl` via `tools/host_tools.py` and host browser NSS trust via `tools/nss_trust.py` (100.0% statement & branch coverage, CogC `<= 15`, params `<= 7`, 0 S1192, 0 pragmas, 0 asserts).
-   - `oc-sandbox`: host-invoked CA creation/verification, system trust anchor install/uninstall + `nss_trust` wiring, per-instance leaf issuance/renewal, Podman secrets delivery to `oc-agent` (including merged `ca-bundle.pem`), `oc-chromium` (`nss-tools` + NSS DB trust), and `oc-dind` (`/run/oc-tls` read-only for nested DinD services), `-d -i NAME -a` leaf cleanup, and fail-closed `-d -a` full CA + trust teardown.
+   - `tools/oc_tls.py`: pure-Python stdlib helper invoking pinned `openssl` via `tools/host_tools.py` and host browser NSS trust via `tools/nss_trust.py`, with pure-Python DER ASN.1 X.509 profile verification (100.0% statement & branch coverage, CogC `<= 15`, params `<= 7`, 0 S1192, 0 pragmas, 0 asserts).
+   - `oc-sandbox` & `tools/oc_net.py`: reserve `tls` in `RESERVED_NAMES`, wire host-invoked CA creation/verification, elevated system trust anchor install/uninstall + `nss_trust` wiring, per-instance leaf issuance/renewal, content-addressed Podman secrets delivery to `oc-agent` (including merged `ca-bundle.pem`), `oc-chromium` (`nss-tools` + hardened fail-closed NSS init), and `oc-dind` (`/run/oc-tls` read-only for nested DinD services), `running_agent_current()` / `dind_attachable()` drift checks, `-d -i NAME -a` leaf cleanup, and fail-closed `-d -a` full CA + trust teardown.
    - `tests/test_oc_tls.py` (including all E1 spike matrix assertions), `tests/security.sh`, `tests/parallel.sh`, `docs/services.md` & `README.md` (Vite, Next, Node, Python, Caddy, and DinD examples).
 4. **PR-E3 (Postgres TLS by default — PRD E3):**
-   - `oc-sandbox`: upgrade `ensure_postgres` to `v4:scram-tls`, `hostssl` + `hostnossl reject`, `postgres`-owned `0600` leaf key Podman secret, `verify-full` readiness + plain-TCP refusal check, `PGSSLMODE=verify-full` + `PGSSLROOTCERT=/run/oc-tls/ca.pem` in `oc-agent`, dual loopback bind (`127.0.0.1` + `${INST_ADDR}`) for explicit `-P <hp>:5432` with matching `validate_existing_ports` / `oc_net` verification so `postgresql://<user>@<INST_HOST>:<hp>/<db>?sslmode=verify-full&sslrootcert=<CA_PEM>` works directly over host DNS.
+   - `oc-sandbox` & `tools/oc_net.py`: upgrade `ensure_postgres` to `v4:scram-tls`, `hostssl` + `hostnossl reject`, `postgres`-owned `0600` leaf key Podman secret, `verify-full` readiness + plain-TCP refusal check, `PGSSLMODE=verify-full` + `PGSSLROOTCERT=/run/oc-tls/ca.pem` in `oc-agent`, updated in-pod `DATABASE_URL` (`postgresql://<user>@${INST_HOST}:5432/<db>?sslmode=verify-full&sslrootcert=/run/oc-tls/ca.pem`), dual loopback bind (`127.0.0.1` + `${INST_ADDR}`) for explicit `-P <hp>:5432` with matching `validate_existing_ports` / `oc_net.verify_pasta_proc` rules so host `psql` connects directly over host DNS.
    - Full regression tests in `tests/security.sh`, `tests/test_oc_net.py`, and `tests/parallel.sh`.
 5. **Interactive Host-Browser Verification (PRD F + PRD E acceptance):** Operator-observed trust check in real Flatpak Firefox and Flatpak Chrome on the workstation (accepts valid instance leaf; rejects out-of-constraint DNS and IP leaves).
 
 ### Seam Coordination
 
-- **PRD F (`tools/host_tools.py`, `tools/nss_trust.py`):** Already merged on `main`. PRD E is the production caller that wires `HostToolsRunner`, `nss_trust.install_ca`, and `nss_trust.uninstall_all` into `oc-sandbox` without altering `tools/ci/mise.{toml,lock}` or `tools/dashboard/**`.
+- **PRD F (`tools/host_tools.py`, `tools/nss_trust.py`):** Already merged on `main`. PRD E is the production caller that wires `HostToolsRunner`, `nss_trust.discover_nss_dbs`, `nss_trust.install_ca`, and `nss_trust.uninstall_all` into `oc-sandbox` without altering `tools/ci/mise.{toml,lock}` or `tools/dashboard/**`.
 - **PRD D (`tools/oc_net.py`, `tools/oc_dns.py`):** PRD E depends on PRD D's canonical pod/instance hostname mapping (`oc` <-> `default` <-> `oc-sandbox.internal`; `oc-<inst>` <-> `<inst>` <-> `<inst>.oc-sandbox.internal`), `--add-host <INST_HOST>:127.0.0.1`, and host split-DNS routing. PR-E2 begins after PRD D lands on `main`.
 - **Managed-mode seam (`oc_openai/`, `oc_providers/`):** PR-E2 and PR-E3 do not modify `oc_openai/` or `oc_providers/`. Direct/standard `oc-sandbox` launches receive full TLS secret mounts and env vars immediately; managed-mode `session_spec` TLS secret forwarding will be coordinated separately with the managed-mode owner.
 
@@ -40,7 +40,13 @@ Give every `oc-sandbox` instance a host-issued, short-lived TLS leaf certificate
 
 ### A. `tools/oc_tls.py` — Option E CA, Leaf Lifecycle, and System Trust Anchor
 
-All `tools/oc_tls.py` commands execute on the host (`"${H[@]}" /usr/bin/python3 -I "$TLS_HELPER" ...`) and reuse `tools/host_tools.py` path-trust primitives (`sandbox_roots`, `validate_private_dir`, `validate_private_regular`, `persistent_flock`, `read_dir_bounded_regular`, `has_control_chars`, `unique_json_object`, `trusted_walk`) plus `tools/nss_trust.py` (`extract_strict_pem_blocks`, `install_ca`, `uninstall_all`). Host CA state lives in `$STATE/ca/` (`0700`, never resolving through lexical or resolved `~/opencode-sandbox`).
+All `tools/oc_tls.py` commands execute on the host (`"${H[@]}" /usr/bin/python3 -I "$TLS_HELPER" ...`) and reuse `tools/host_tools.py` path-trust primitives (`sandbox_roots`, `validate_private_dir`, `validate_private_regular`, `persistent_flock`, `read_dir_bounded_regular`, `has_control_chars`, `unique_json_object`, `trusted_walk`) plus `tools/nss_trust.py` (`extract_strict_pem_blocks`, `discover_nss_dbs`, `install_ca`, `uninstall_all`). Host CA state lives in `$STATE/ca/` (`0700`, never resolving through lexical or resolved `~/opencode-sandbox`).
+
+#### Lock Ordering & Private-File Creation Discipline
+
+- **Lock ordering:** `CA_LOCK_FILE = "ca.lock"` (distinct from `nss_trust.LOCK_FILENAME = "trust-record.lock"`). Whenever both locks are needed, `ca.lock` is ALWAYS acquired before calling `nss_trust.install_ca` / `nss_trust.uninstall_all` (which internally acquire `trust-record.lock`), guaranteeing a strict deadlock-free hierarchy.
+- **Zero-window private key creation:** Every key-generation block runs under `old_umask = os.umask(0o077)` restored in `finally`. `openssl genpkey` emits PEM to **stdout** (captured in memory — never creating an ambient-umask file before `chmod`); whenever OpenSSL must read a key by path, `oc_tls.py` writes it through an `os.open(..., os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)` descriptor inside a `0700` per-operation temp directory.
+- **No symlink-following `.exists()` checks:** Every presence/identity check uses `os.path.lexists` / `os.lstat` and descriptor-relative `O_DIRECTORY | O_NOFOLLOW` opens (`dir_fd`), requiring regular files (`S_ISREG`), `st_uid == os.geteuid()`, `st_nlink == 1`, and exact mode (`0o600` for keys/receipts/meta, `0o644` for public certs).
 
 #### Constants & Option E X.509 Profiles
 
@@ -53,10 +59,11 @@ CA_CN = "oc-sandbox local CA"
 CA_DAYS = 3650
 LEAF_DAYS = 30
 LEAF_RENEW_BEFORE_DAYS = 7
+BUNDLE_MAX_BYTES = 2 * 1024 * 1024   # 2 MiB hard cap on agent base CA bundle stdin
 CA_LOCK_FILE = "ca.lock"
-CA_KEY_FILE = "ca.key"          # mode 0600, host-only, NEVER mounted or stored in Podman secrets
-CA_CERT_FILE = "ca.pem"         # mode 0644, public CA certificate
-CA_META_FILE = "ca-meta.json"   # mode 0600
+CA_KEY_FILE = "ca.key"               # mode 0600, host-only, NEVER mounted or stored in Podman secrets
+CA_CERT_FILE = "ca.pem"              # mode 0644, public CA certificate
+CA_META_FILE = "ca-meta.json"        # mode 0600
 SYSTEM_TRUST_RECEIPT = "system-trust.json"  # mode 0600
 SYSTEM_ANCHOR_DIR = Path("/etc/pki/ca-trust/source/anchors")
 SYSTEM_ANCHOR_NAME = "oc-sandbox-ca.pem"
@@ -70,7 +77,33 @@ OPTION_E_NAME_CONSTRAINTS = (
 )
 ```
 
-Config files (`ca.cnf`, `leaf.cnf`) are rendered programmatically inside a per-operation `0700` temp directory under `$STATE/ca/` using validated literal values (never `$ENV::` interpolation from caller environment variables and never from `/tmp` or sandbox paths). Every requested hostname is checked against the canonical bijection (`oc` <-> `default` <-> `oc-sandbox.internal`, `oc-<inst>` <-> `<inst>` <-> `<inst>.oc-sandbox.internal` matching `^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$`, excluding reserved names and `relay(-[0-9]+)?`) before touching OpenSSL.
+Config files (`ca.cnf`, `leaf.cnf`) are rendered programmatically inside a per-operation `0700` temp directory under `$STATE/ca/` using validated literal values (never `$ENV::` interpolation from caller environment variables and never from `/tmp` or sandbox paths). Every requested hostname is checked against the canonical bijection (`oc` <-> `default` <-> `oc-sandbox.internal`, `oc-<inst>` <-> `<inst>` <-> `<inst>.oc-sandbox.internal` matching `^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$`, excluding `RESERVED_NAMES` including `"tls"` and `relay(-[0-9]+)?`) before touching OpenSSL.
+
+#### Pure-Python DER ASN.1 X.509 Verifier
+
+Instead of parsing human-readable `openssl x509 -text`, `tools/oc_tls.py` parses the strict single-PEM certificate's DER bytes directly with a bounded pure-Python stdlib ASN.1 DER TLV parser (verifying canonical DER lengths and zero trailing bytes) and pairs it with pinned `openssl verify`:
+
+- **CA certificate invariants (`verify_ca_der_and_pair`):**
+  1. Single strict PEM block (`nss_trust.extract_strict_pem_blocks(text, require_single=True)`); SHA-256 of DER bytes is the canonical fingerprint.
+  2. Public key bytes of `ca.key` (`openssl pkey -pubout -outform DER`) == `SubjectPublicKeyInfo` DER of `ca.pem`, AND `openssl verify -CAfile ca.pem ca.pem` succeeds (valid self-signature).
+  3. Signature algorithm OID == `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`); SPKI algorithm OID == `id-ecPublicKey` (`1.2.840.10045.2.1`) with named curve `prime256v1` (`1.2.840.10045.3.1.7`).
+  4. Validity: `notBefore <= now < notAfter` and `notAfter - notBefore <= (CA_DAYS + 1) * 86400`.
+  5. Subject & Issuer RDNs strictly equal `{O: "oc-sandbox", CN: "oc-sandbox local CA"}` (no extra attributes).
+  6. Closed X.509v3 extensions:
+     - `basicConstraints` (`2.5.29.19`): `critical=TRUE`, `cA=TRUE`, `pathLenConstraint=0`.
+     - `keyUsage` (`2.5.29.15`): `critical=TRUE`, exact bitmask `{keyCertSign, cRLSign}` (no `digitalSignature` or other bits).
+     - `nameConstraints` (`2.5.29.30`): `critical=TRUE`, `permittedSubtrees` contains **exactly** `[dNSName(".oc-sandbox.internal"), dNSName("oc-sandbox.internal")]`, and `excludedSubtrees` contains **exactly** `[iPAddress(b"\x00" * 8), iPAddress(b"\x00" * 32)]` (zero other permitted or excluded subtrees).
+- **Leaf certificate invariants (`verify_leaf_der_and_chain`):**
+  1. Single strict PEM block; `openssl pkey -pubout -outform DER` of `key.pem` == leaf SPKI DER.
+  2. `openssl verify -CAfile ca.pem -purpose sslserver -verify_hostname <hostname> cert.pem` succeeds (enforces chain signature, CA constraints, and hostname match).
+  3. Signature algorithm OID == `ecdsa-with-SHA256`; SPKI == EC `prime256v1`.
+  4. Validity: `notBefore <= now < notAfter`, `notAfter - notBefore <= (LEAF_DAYS + 1) * 86400`, and for reuse `notAfter - now > LEAF_RENEW_BEFORE_DAYS * 86400`.
+  5. Subject RDN strictly equals `{CN: hostname}` (no extra attributes, never an IP).
+  6. Closed X.509v3 extensions:
+     - `basicConstraints` (`2.5.29.19`): `critical=TRUE`, `cA=FALSE` (no `pathLenConstraint`).
+     - `keyUsage` (`2.5.29.15`): `critical=TRUE`, exact bitmask `{digitalSignature}` only.
+     - `extKeyUsage` (`2.5.29.37`): exact OID sequence `[id-kp-serverAuth (1.3.6.1.5.5.7.3.1)]` only.
+     - `subjectAltName` (`2.5.29.17`): exact single entry `[dNSName(hostname)]` (zero IP SANs, zero extra DNS SANs, zero wildcards).
 
 #### 1. `ensure-ca <ca_dir> <sb_home>`
 
@@ -79,49 +112,34 @@ ensure_ca(ca_dir, sb_home, base_env):
   sb_roots = host_tools.sandbox_roots(sb_home, base_env)
   trusted_ca_dir = host_tools.validate_private_dir(ca_dir, sb_roots, create=True)
   with host_tools.persistent_flock(trusted_ca_dir / CA_LOCK_FILE):
-    key_path = trusted_ca_dir / CA_KEY_FILE
-    cert_path = trusted_ca_dir / CA_CERT_FILE
-    meta_path = trusted_ca_dir / CA_META_FILE
-    if key_path.exists() or cert_path.exists() or meta_path.exists():
-      # Fail closed on partial/tampered state — never silently overwrite an existing CA
+    entries = (CA_KEY_FILE, CA_CERT_FILE, CA_META_FILE)
+    if any(os.path.lexists(trusted_ca_dir / name) for name in entries):
+      # Fail closed on partial, symlinked, or tampered state — never silently overwrite an existing CA
       return verify_existing_ca(trusted_ca_dir, sb_roots, runner)
 
-    with private_tempdir(trusted_ca_dir, prefix=".ca-init.") as tmp:
-      tmp_key = tmp / CA_KEY_FILE
-      tmp_cert = tmp / CA_CERT_FILE
-      tmp_cnf = tmp / "ca.cnf"
-      write_private(tmp_cnf, render_option_e_ca_cnf(), mode=0o600)
-      # Pinned OpenSSL via HostToolsRunner
-      run_openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
-                   "-out", str(tmp_key)])
-      os.chmod(tmp_key, 0o600)
-      run_openssl(["req", "-x509", "-new", "-key", str(tmp_key), "-config", str(tmp_cnf),
-                   "-extensions", "v3_ca", "-days", str(CA_DAYS), "-sha256",
-                   "-out", str(tmp_cert)])
-      cert_pem = verify_ca_pair_and_profile(tmp_key, tmp_cert, runner)
-      fp = sha256_der_fingerprint(cert_pem, runner)
-      # Atomic promotion: key (0600), cert (0644), meta (0600) + dir fsync
-      atomic_write_private(key_path, tmp_key.read_bytes(), mode=0o600)
-      atomic_write_private(cert_path, cert_pem, mode=0o644)
-      atomic_write_private(meta_path, canonical_json({
+    with umask_guard(0o077), private_tempdir(trusted_ca_dir, prefix=".ca-init.") as tmp:
+      # Capture key PEM from stdout in memory; write via O_CREAT|O_EXCL|O_NOFOLLOW 0600
+      key_pem = run_openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"])
+      tmp_key = write_new_exclusive(tmp, CA_KEY_FILE, key_pem, mode=0o600)
+      tmp_cnf = write_new_exclusive(tmp, "ca.cnf", render_option_e_ca_cnf(), mode=0o600)
+      cert_pem = run_openssl(["req", "-x509", "-new", "-key", str(tmp_key), "-config", str(tmp_cnf),
+                              "-extensions", "v3_ca", "-days", str(CA_DAYS), "-sha256"])
+      tmp_cert = write_new_exclusive(tmp, CA_CERT_FILE, cert_pem, mode=0o644)
+      fp = verify_ca_der_and_pair(tmp_key, tmp_cert, runner)
+      atomic_write_private(trusted_ca_dir / CA_KEY_FILE, key_pem, mode=0o600)
+      atomic_write_private(trusted_ca_dir / CA_CERT_FILE, cert_pem, mode=0o644)
+      atomic_write_private(trusted_ca_dir / CA_META_FILE, canonical_json({
         "version": CA_STATE_VERSION,
         "profile": CA_PROFILE,
         "suffix": DNS_SUFFIX,
         "fingerprint": fp,
       }), mode=0o600)
-      return CaInfo(cert_path=cert_path, fingerprint=fp)
+      return CaInfo(cert_path=trusted_ca_dir / CA_CERT_FILE, fingerprint=fp)
 
-verify_ca_pair_and_profile(key_path, cert_path, runner) -> bytes:
-  # 1. Strict single PEM certificate block (nss_trust.extract_strict_pem_blocks(require_single=True))
-  # 2. Public key of key_path (`openssl pkey -pubout`) == public key of cert_path (`openssl x509 -pubkey -noout`)
-  # 3. `openssl x509 -noout -text -certopt no_sigdump` confirms:
-  #    - Basic Constraints: critical, CA:TRUE, pathlen:0
-  #    - Key Usage: critical, Certificate Sign, CRL Sign
-  #    - Name Constraints: critical
-  #      - Permitted: DNS:.oc-sandbox.internal AND DNS:oc-sandbox.internal (no other DNS/IP entries)
-  #      - Excluded: IP:0.0.0.0/0.0.0.0 AND IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0 (exact all-IPv4/all-IPv6 masks)
-  # 4. `openssl x509 -checkend 0` (CA is currently valid and not expired)
-  # Raise TlsVerifyError on any mismatch.
+verify_existing_ca(trusted_ca_dir, sb_roots, runner):
+  # Open trusted_ca_dir with O_DIRECTORY|O_NOFOLLOW; validate ca.key (0600, nlink=1, uid=euid),
+  # ca.pem (0644, nlink=1, uid=euid), ca-meta.json (0600, nlink=1, uid=euid) via dir_fd + O_NOFOLLOW;
+  # verify_ca_der_and_pair(ca.key, ca.pem); verify ca-meta.json schema + profile == "E" + fingerprint match.
 ```
 
 #### 2. `ensure-leaf <ca_dir> <pod> <inst> <sb_home>`
@@ -135,33 +153,26 @@ ensure_leaf(ca_dir, pod_name, instance_label, sb_home, base_env) -> LeafInfo:
     ca = verify_existing_ca(trusted_ca_dir, sb_roots, runner)
     leaves_root = host_tools.validate_private_dir(trusted_ca_dir / "leaves", sb_roots, create=True)
     leaf_dir = host_tools.validate_private_dir(leaves_root / pod_name, sb_roots, create=True)
-    key_path = leaf_dir / "key.pem"
-    cert_path = leaf_dir / "cert.pem"
 
-    if can_reuse_leaf(key_path, cert_path, ca.cert_path, hostname, runner):
-      return LeafInfo(cert_path=cert_path, key_path=key_path, ca_path=ca.cert_path,
-                      hostname=hostname, fingerprint=leaf_fp)
+    reused = try_verify_reusable_leaf(leaf_dir, ca.cert_path, ca.fingerprint, hostname, runner)
+    if reused is not None:
+      return reused
 
-    with private_tempdir(leaf_dir, prefix=".leaf-gen.") as tmp:
-      tmp_key = tmp / "key.pem"
-      tmp_csr = tmp / "req.pem"
-      tmp_cert = tmp / "cert.pem"
-      tmp_cnf = tmp / "leaf.cnf"
-      write_private(tmp_cnf, render_option_e_leaf_cnf(hostname), mode=0o600)
-      run_openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
-                   "-out", str(tmp_key)])
-      os.chmod(tmp_key, 0o600)
-      run_openssl(["req", "-new", "-key", str(tmp_key), "-subj", f"/CN={hostname}",
-                   "-out", str(tmp_csr)])
-      # Random 128-bit serial via -rand_serial (no mutable shared serial file corruption)
-      run_openssl(["x509", "-req", "-in", str(tmp_csr),
-                   "-CA", str(ca.cert_path), "-CAkey", str(trusted_ca_dir / CA_KEY_FILE),
-                   "-rand_serial", "-extfile", str(tmp_cnf), "-extensions", "v3_leaf",
-                   "-days", str(LEAF_DAYS), "-sha256", "-out", str(tmp_cert)])
-      # Mandatory post-issuance verification BEFORE atomic promotion
-      leaf_pem, leaf_fp = verify_leaf_against_ca(tmp_key, tmp_cert, ca.cert_path, hostname, runner)
-      atomic_write_private(key_path, tmp_key.read_bytes(), mode=0o600)
-      atomic_write_private(cert_path, leaf_pem, mode=0o644)
+    with umask_guard(0o077), private_tempdir(leaf_dir, prefix=".leaf-gen.") as tmp:
+      key_pem = run_openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"])
+      tmp_key = write_new_exclusive(tmp, "key.pem", key_pem, mode=0o600)
+      tmp_cnf = write_new_exclusive(tmp, "leaf.cnf", render_option_e_leaf_cnf(hostname), mode=0o600)
+      csr_pem = run_openssl(["req", "-new", "-key", str(tmp_key), "-subj", f"/CN={hostname}"])
+      tmp_csr = write_new_exclusive(tmp, "req.pem", csr_pem, mode=0o600)
+      # Pass validated private ca.key via dir_fd-checked path (verified 0600, nlink=1, O_NOFOLLOW)
+      cert_pem = run_openssl(["x509", "-req", "-in", str(tmp_csr),
+                              "-CA", str(ca.cert_path), "-CAkey", str(ca.key_path),
+                              "-rand_serial", "-extfile", str(tmp_cnf), "-extensions", "v3_leaf",
+                              "-days", str(LEAF_DAYS), "-sha256"])
+      tmp_cert = write_new_exclusive(tmp, "cert.pem", cert_pem, mode=0o644)
+      leaf_fp = verify_leaf_der_and_chain(tmp_key, tmp_cert, ca.cert_path, hostname, runner, check_renew=False)
+      atomic_write_private(leaf_dir / "key.pem", key_pem, mode=0o600)
+      atomic_write_private(leaf_dir / "cert.pem", cert_pem, mode=0o644)
       atomic_write_private(leaf_dir / "leaf-meta.json", canonical_json({
         "version": CA_STATE_VERSION,
         "pod": pod_name,
@@ -170,125 +181,104 @@ ensure_leaf(ca_dir, pod_name, instance_label, sb_home, base_env) -> LeafInfo:
         "ca_fingerprint": ca.fingerprint,
         "leaf_fingerprint": leaf_fp,
       }), mode=0o600)
-      return LeafInfo(cert_path=cert_path, key_path=key_path, ca_path=ca.cert_path,
-                      hostname=hostname, fingerprint=leaf_fp)
-
-verify_leaf_against_ca(key_path, cert_path, ca_cert_path, hostname, runner):
-  # 1. Strict single PEM certificate block
-  # 2. Key/cert pubkey equality
-  # 3. `openssl verify -CAfile <ca_cert_path> -purpose sslserver -verify_hostname <hostname> <cert_path>`
-  # 4. Exact SAN list == [f"DNS:{hostname}"] (zero IP SANs, zero extra DNS SANs, zero wildcards)
-  # 5. Basic Constraints: critical, CA:FALSE; Key Usage: critical, Digital Signature; EKU: TLS Web Server Authentication
-  # 6. `openssl x509 -checkend <LEAF_RENEW_BEFORE_DAYS * 86400>` (for reuse check; `-checkend 0` on fresh issue)
+      return LeafInfo(cert_path=leaf_dir / "cert.pem", key_path=leaf_dir / "key.pem",
+                      ca_path=ca.cert_path, hostname=hostname, fingerprint=leaf_fp)
 ```
 
-#### 3. `install-host-trust` & `remove-host-trust` (Write-Ahead System Anchor + `nss_trust.py`)
+#### 3. `install-host-trust` & `remove-host-trust` (Write-Ahead Root System Anchor + `nss_trust.py`)
+
+##### Exact `tools/nss_trust.py` Calls
 
 ```text
-install_host_trust(ca_dir, sb_home, base_env):
-  # Under ca.lock:
-  ca = verify_existing_ca(trusted_ca_dir, sb_roots, runner)
-  # Step 1: Host browser NSS DBs (Firefox, Flatpak Firefox, Chrome, Flatpak Chrome)
-  nss_trust.install_ca(ca.cert_path, trusted_ca_dir, runner, sb_roots=sb_roots, ...)
-
-  # Step 2: Host system trust anchor (/etc/pki/ca-trust/source/anchors/oc-sandbox-ca.pem)
-  receipt = load_system_trust_receipt(trusted_ca_dir)
-  if receipt is installed and receipt.ca_sha256 == ca.fingerprint \
-     and anchor_file_matches(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME, ca.fingerprint) \
-     and verify_in_system_bundle(ca.cert_path, SYSTEM_EXTRACTED_BUNDLE, runner):
-    return  # Already installed; zero elevation prompt!
-
-  # Refuse to overwrite an unrelated/foreign pre-existing anchor file
-  if anchor_exists_with_foreign_hash(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME, receipt):
-    raise TlsTrustError("refusing to overwrite foreign anchor at /etc/pki/ca-trust/source/anchors/oc-sandbox-ca.pem")
-
-  # Phase 1 (write-ahead): durably persist state="pending" BEFORE elevation
-  write_system_trust_receipt(trusted_ca_dir, {
-    "version": 1, "state": "pending",
-    "anchor_path": str(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME),
-    "ca_sha256": ca.fingerprint,
-  })
-  # Phase 2: elevate once (pkexec / sudo) to install the exact SHA-256 verified PEM (O_NOFOLLOW, root:root, 0644)
-  # and run `update-ca-trust extract`. Never passes a sandbox or world-writable path to root; streams verified
-  # PEM bytes over stdin to the root helper/script and checks SHA-256 before writing.
-  elevated_install_system_anchor(ca.cert_pem, ca.fingerprint)
-  # Phase 3: verify anchor file hash + extracted system bundle trust before promoting receipt to state="installed"
-  require anchor_file_matches(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME, ca.fingerprint)
-  require verify_in_system_bundle(ca.cert_path, SYSTEM_EXTRACTED_BUNDLE, runner)
-  write_system_trust_receipt(trusted_ca_dir, {
-    "version": 1, "state": "installed",
-    "anchor_path": str(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME),
-    "ca_sha256": ca.fingerprint,
-  })
-
-remove_host_trust(ca_dir, sb_home, base_env):
-  # Under ca.lock (called by `oc-sandbox -d -a` BEFORE removing `$STATE/ca/`):
-  errors = []
-  # 1. Remove CA from all recorded host NSS DBs
-  nss_result = nss_trust.uninstall_all(trusted_ca_dir, runner, sb_roots=sb_roots, ...)
-  if nss_result has failures: errors.append(...)
-  # 2. If system-trust.json exists (state="pending" OR "installed"):
-  if receipt exists:
-    anchor = SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME
-    if anchor exists:
-      if anchor_file_matches(anchor, receipt.ca_sha256):
-        elevated_remove_system_anchor(receipt.ca_sha256)  # verifies O_NOFOLLOW + SHA-256 before unlink + update-ca-trust extract
-        require not anchor.exists()
-      else:
-        errors.append("system anchor hash mismatch; refusing to remove foreign file")
-    if not errors:
-      unlink(trusted_ca_dir / SYSTEM_TRUST_RECEIPT)
-  if errors:
-    raise TlsTrustError(...)  # Fail closed: caller retains `$STATE/ca/` so teardown can be retried!
+# Inside ca.lock (lock hierarchy: ca.lock -> nss_trust's trust-record.lock):
+discovered = nss_trust.discover_nss_dbs(
+  home, sb_home, xdg_data_home=xdg_data_home, base_env=base_env
+)
+targets = [db_path for db_path, _exists in discovered]
+nss_results = nss_trust.install_ca(
+  runner, ca.cert_path, trusted_ca_dir, targets,
+  home=home, xdg_data_home=xdg_data_home, extra_env=base_env,
+)
+# On teardown (-d -a):
+nss_results = nss_trust.uninstall_all(
+  runner, trusted_ca_dir,
+  home=home, xdg_data_home=xdg_data_home, extra_env=base_env,
+)
 ```
 
-#### 4. `build-agent-bundle <ca_dir> <base_bundle_stdin> <sb_home>`
+##### Elevated System Trust Anchor Contract
 
-To avoid replacing public root CAs inside `oc-agent` when setting `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`, `oc-sandbox` extracts `/etc/ssl/certs/ca-certificates.crt` from `$AGENT_IMG` via a throwaway `--network=none` container (`--cap-drop=ALL --security-opt=no-new-privileges --security-opt "seccomp=$SECCOMP" --ulimit core=0 --entrypoint cat "$AGENT_IMG" /etc/ssl/certs/ca-certificates.crt`) and pipes it to `tools/oc_tls.py build-agent-bundle`. `oc_tls.py` validates every certificate block via `nss_trust.extract_strict_pem_blocks` (rejecting non-PEM garbage or oversized input), appends `ca.pem`, and writes the merged bundle atomically to stdout (piped directly into Podman secret `oc-tls-bundle` — never touching `/sandbox`).
+No shell script, no user-writable checkout script, and no unprivileged-to-root TOCTOU check is trusted across privilege boundaries:
+
+- **Elevation invocation:** Non-shell argv invoking fixed `/usr/bin/python3 -I -c <FIXED_INLINE_ROOT_HELPER> <action> <expected_ca_sha256> <prior_sha256_or_none>`:
+  - Uses `pkexec` (when available and `DISPLAY`/`WAYLAND_DISPLAY` or interactive polkit agent is present) or `sudo --` (with stdin passed cleanly via `pkexec` / `sudo` standard input; `pkexec` forwards stdin to the child process, verified in unit/integration tests). Never runs `sh -c` and never passes a file path from user-writable directories to root.
+- **Root-side verification (inside the fixed inline Python helper):**
+  1. Walks `/` -> `etc` -> `pki` -> `ca-trust` -> `source` -> `anchors` component-by-component with `os.open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` verifying every directory is owned by `uid == 0` with `(st_mode & 0o022) == 0`.
+  2. For **`install`**:
+     - Reads CA PEM bytes from `sys.stdin.buffer` (bounded `<= 64 KiB`), verifies single strict PEM certificate block and `sha256(der_bytes) == expected_ca_sha256` (exact DER fingerprint match).
+     - Inspects `oc-sandbox-ca.pem` via `os.lstat` / `os.open(..., O_RDONLY | O_NOFOLLOW, dir_fd=anchors_fd)`: if it exists, refuses unless it is a regular `root:root` `nlink == 1` file whose DER SHA-256 matches either `expected_ca_sha256` or `prior_sha256` (never overwriting a symlink or foreign anchor!).
+     - Writes verified PEM via `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` temp file inside `anchors_fd` (`fchmod(0o644)`, `fsync`), atomically `os.replace(..., src_dir_fd=anchors_fd, dst_dir_fd=anchors_fd)`, `os.fsync(anchors_fd)`.
+     - Executes `["/usr/bin/update-ca-trust", "extract"]` with clean env `{"PATH": "/usr/bin:/bin"}` and requires exit `0`.
+  3. For **`remove`**:
+     - Inspects `oc-sandbox-ca.pem` inside `anchors_fd` via `os.open(..., O_RDONLY | O_NOFOLLOW, dir_fd=anchors_fd)`: if `FileNotFoundError`, runs `/usr/bin/update-ca-trust extract` and exits `0`; otherwise requires regular `root:root` `nlink == 1` file whose DER SHA-256 equals `expected_ca_sha256` (refusing symlinks or foreign files), then calls `os.unlink("oc-sandbox-ca.pem", dir_fd=anchors_fd)`, `os.fsync(anchors_fd)`, and runs `["/usr/bin/update-ca-trust", "extract"]`.
+- **Two-phase write-ahead receipt & post-checks (unprivileged caller under `ca.lock`):**
+  1. **Install:** If `system-trust.json` is `state="installed"` with matching `ca_sha256`, `anchor_matches_sha256(anchor, ca_sha256)` (using `O_NOFOLLOW`), and `bundle_contains_ca_sha256(SYSTEM_EXTRACTED_BUNDLE, ca_sha256)` are all true, skip elevation (zero prompt!). Otherwise write `system-trust.json` (`state="pending"`, `anchor_path`, `ca_sha256`, `prior_sha256`), invoke elevated `install`, verify `anchor_matches_sha256` AND `bundle_contains_ca_sha256(SYSTEM_EXTRACTED_BUNDLE, ca_sha256)` (plus `openssl verify -CAfile SYSTEM_EXTRACTED_BUNDLE` on a test/self check), then atomically promote `system-trust.json` to `state="installed"`.
+  2. **Remove (`-d -a`):** Run `nss_trust.uninstall_all(...)`; if `os.path.lexists(trusted_ca_dir / SYSTEM_TRUST_RECEIPT)` (`pending` OR `installed`), invoke elevated `remove` with `receipt.ca_sha256`, then verify **BOTH** `not os.path.lexists(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME)` **AND** `not bundle_contains_ca_sha256(SYSTEM_EXTRACTED_BUNDLE, receipt.ca_sha256)` before unlinking `system-trust.json`. Any failure raises `TlsTrustError` and leaves `$STATE/ca/` + receipts intact.
+
+#### 4. `build-agent-bundle <ca_dir> <sb_home>`
+
+Verified directly against the live `oc-agent` image: `/etc/ssl/certs/ca-certificates.crt` is a regular file (`-rw-r--r--`, 178,791 bytes) and `/etc/ssl/cert.pem` is a symlink pointing to `certs/ca-certificates.crt`. Therefore mounting the merged bundle secret onto `/etc/ssl/certs/ca-certificates.crt` (`mode=0444`) serves both paths seamlessly.
+
+To build the merged bundle safely:
+- `oc-sandbox` extracts `/etc/ssl/certs/ca-certificates.crt` from `$AGENT_IMG` via a hardened throwaway container:
+  `pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges --security-opt "seccomp=$SECCOMP" --ulimit core=0 --pids-limit=32 --memory=128m --read-only --entrypoint cat "$AGENT_IMG" /etc/ssl/certs/ca-certificates.crt`
+- Pipes stdout to `tools/oc_tls.py build-agent-bundle "$CA_DIR" "$SB"`, which enforces a hard `<= 2 MiB` (`BUNDLE_MAX_BYTES`) read cap, parses the base bundle with `nss_trust.extract_strict_pem_blocks` requiring `len(base_blocks) >= 1` (fail closed on empty/corrupt base bundle), appends verified `ca.pem`, and emits the canonical merged PEM + its SHA-256 fingerprint (stored as content-addressed secret `oc-tls-bundle-<fp12>`).
 
 ---
 
-### B. Pod Delivery & Container Wiring (`oc-sandbox`)
+### B. Pod Delivery, Secret Namespace & Live `oc-sandbox` Seams
 
-#### 1. Podman Secrets (Zero Host-Path Exposure & Zero SELinux `:Z` Collisions)
+#### 1. Reserved Name & Content-Addressed Immutable Podman Secrets
 
-All TLS materials delivered into containers use owned Podman secrets (preflighted via `secret_name_inventory` + `oc.sandbox=1` / `oc.instance` ownership checks so `oc-sandbox` never overwrites foreign user secrets):
+- **Reserve `"tls"`:** Add `tls` to `RESERVED_NAMES` in both `oc-sandbox` and `tools/oc_net.py` so no named instance can ever be named `tls`, making `oc-tls-*` completely disjoint from named-instance `oc-<inst>-*` resources.
+- **Content-addressed secret naming (safe rotation across running instances):** Because Podman secrets cannot be replaced in place while another running container mounts them, all TLS secrets are immutable and keyed by their 12-hex SHA-256 prefix (`fp12`), carrying labels `oc.sandbox=1`, `oc.instance=<scope>`, and `oc.sha256=<full64>`:
 
-| Secret name | Owner label | Contents | Mounted in |
+| Secret name | `oc.instance` label | Contents | Mounted in |
 |---|---|---|---|
-| `oc-tls-ca` | `oc.instance=shared` | Public `ca.pem` | `oc-agent`, `oc-chromium` init, `oc-pg`, `oc-dind` |
-| `oc-tls-bundle` | `oc.instance=shared` | Merged `$AGENT_IMG` roots + `ca.pem` | `oc-agent` (`/run/oc-tls/ca-bundle.pem` and `/etc/ssl/certs/ca-certificates.crt`) |
-| `<POD>-tls-cert` | `oc.instance=<ILABEL>` | Instance leaf `cert.pem` | `oc-agent`, `oc-pg`, `oc-dind` |
-| `<POD>-tls-key` | `oc.instance=<ILABEL>` | Instance leaf `key.pem` | `oc-agent` (`0400`), `oc-pg` (`uid=$pg_uid,gid=$pg_gid,mode=0600`), `oc-dind` (`uid=$dind_uid,gid=$dind_gid,mode=0400`) |
+| `oc-tls-ca-<fp12>` | `shared` | Public `ca.pem` | `oc-agent`, `oc-chromium` init, `oc-pg`, `oc-dind` |
+| `oc-tls-bundle-<fp12>` | `shared` | Merged `$AGENT_IMG` roots + `ca.pem` | `oc-agent` (`/run/oc-tls/ca-bundle.pem` and `/etc/ssl/certs/ca-certificates.crt`) |
+| `oc-tls-cert-<fp12>` / `oc-<inst>-tls-cert-<fp12>` | `default` / `<inst>` | Instance leaf `cert.pem` | `oc-agent`, `oc-pg`, `oc-dind` |
+| `oc-tls-key-<fp12>` / `oc-<inst>-tls-key-<fp12>` | `default` / `<inst>` | Instance leaf `key.pem` | `oc-agent` (`0400`), `oc-pg` (`uid=$pg_uid,gid=$pg_gid,mode=0600`), `oc-dind` (`uid=$dind_uid,gid=$dind_gid,mode=0400`) |
 
-**Invariant:** `ca.key` is NEVER placed in any Podman secret, NEVER copied to `$BUILD`, NEVER mounted into any container, and NEVER readable from any pod.
+- **Ownership & lifecycle rules (`secret_name_inventory`, `storage_instance`, `remove_instance_secret`, `purge_global_secrets`):**
+  - `storage_instance secret <name>` maps `^oc-tls-(ca|bundle)-[0-9a-f]{12}$` -> `"shared"`, `^oc-tls-(cert|key)-[0-9a-f]{12}$` -> `"default"`, and `^oc-(.+)-tls-(cert|key)-[0-9a-f]{12}$` (with `valid_instance "${BASH_REMATCH[1]}"`) -> `"${BASH_REMATCH[1]}"`.
+  - Before creating a TLS secret, `ensure_tls_secret` checks `secret_name_inventory`: if a secret with that exact name already exists, it verifies `oc.sandbox=1`, matching `oc.instance`, and matching `oc.sha256=<full64>` (idempotent reuse; refuses foreign or hash-mismatched secrets without overwriting!).
+  - When a leaf or bundle rotates, new containers mount `<name>-<new_fp12>` without disturbing any running sibling container; unreferenced older owned secrets for that scope are pruned safely under `setup.lock` (ignoring secrets still referenced by a running container) and fully removed by `-d -i NAME -a` / `purge_global_secrets`.
+  - **Invariant:** `ca.key` is NEVER placed in any Podman secret, NEVER copied to `$BUILD`, NEVER mounted into any container, and NEVER readable from any pod.
 
-#### 2. Per-Container Wiring
+#### 2. Per-Container Wiring & Live `oc-sandbox` Drift Checks
 
-- **`oc-agent`:**
-  - Mounts:
-    - `--secret oc-tls-ca,type=mount,target=/run/oc-tls/ca.pem,mode=0444`
-    - `--secret oc-tls-bundle,type=mount,target=/run/oc-tls/ca-bundle.pem,mode=0444`
-    - `--secret oc-tls-bundle,type=mount,target=/etc/ssl/certs/ca-certificates.crt,mode=0444`
-    - `--secret ${POD}-tls-cert,type=mount,target=/run/oc-tls/cert.pem,mode=0444`
-    - `--secret ${POD}-tls-key,type=mount,target=/run/oc-tls/key.pem,mode=0400`
-  - Env vars:
-    - `OC_TLS_CERT=/run/oc-tls/cert.pem`
-    - `OC_TLS_KEY=/run/oc-tls/key.pem`
-    - `OC_TLS_CA=/run/oc-tls/ca.pem`
-    - `NODE_EXTRA_CA_CERTS=/run/oc-tls/ca.pem`
-    - `SSL_CERT_FILE=/run/oc-tls/ca-bundle.pem`
-    - `REQUESTS_CA_BUNDLE=/run/oc-tls/ca-bundle.pem`
-    - `CURL_CA_BUNDLE=/run/oc-tls/ca-bundle.pem`
-    - When Postgres is attached: `PGSSLMODE=verify-full`, `PGSSLROOTCERT=/run/oc-tls/ca.pem` (pinning `libpq` strictly to our local CA, never trusting unrelated public CAs for local Postgres).
-- **`oc-chromium`:**
+- **`oc-agent` & `running_agent_current()`:**
+  - Mounts `oc-tls-ca-<ca_fp12>` -> `/run/oc-tls/ca.pem` (`0444`), `oc-tls-bundle-<bundle_fp12>` -> `/run/oc-tls/ca-bundle.pem` (`0444`) AND `/etc/ssl/certs/ca-certificates.crt` (`0444`), `${POD}-tls-cert-<leaf_fp12>` -> `/run/oc-tls/cert.pem` (`0444`), `${POD}-tls-key-<leaf_fp12>` -> `/run/oc-tls/key.pem` (`0400`).
+  - Env vars: `OC_TLS_CERT=/run/oc-tls/cert.pem`, `OC_TLS_KEY=/run/oc-tls/key.pem`, `OC_TLS_CA=/run/oc-tls/ca.pem`, `NODE_EXTRA_CA_CERTS=/run/oc-tls/ca.pem`, `SSL_CERT_FILE=/run/oc-tls/ca-bundle.pem`, `REQUESTS_CA_BUNDLE=/run/oc-tls/ca-bundle.pem`, `CURL_CA_BUNDLE=/run/oc-tls/ca-bundle.pem` (plus `PGSSLMODE=verify-full` and `PGSSLROOTCERT=/run/oc-tls/ca.pem` when Postgres is attached).
+  - **Drift check in `running_agent_current()`:** Record `oc.tls="$TLS_CA_FP:$TLS_BUNDLE_FP:$TLS_LEAF_FP:$agent_pg_tls"` on `$AGENT` (where `$agent_pg_tls` is `1` when Postgres TLS env vars are present, `0` otherwise). `running_agent_current()` refuses reuse / `-x` attach if a running `$AGENT` lacks `oc.tls` or its CA/bundle/leaf fingerprints or Postgres TLS state have drifted (instructing the user to restart the agent).
+- **`oc-chromium` (hardened fail-closed NSS init):**
   - `Containerfile.chromium` installs `nss-tools` alongside `chromium curl`.
-  - Before starting `oc-chromium`, a `--network=none` init run with `-v "$CHROMEVOL":/profile:Z --secret oc-tls-ca,type=mount,target=/run/oc-tls/ca.pem,mode=0444` initializes `/profile/.pki/nssdb` and `/profile/.local/share/pki/nssdb`, removes any stale `"oc-sandbox local CA"` entry whose fingerprint differs, and imports `/run/oc-tls/ca.pem` with `certutil -A -n "oc-sandbox local CA" -t "C,,"`.
-  - `oc-chromium` runs with `-e HOME=/profile`; `$TLS_CA_FP` is included in `oc.cfg` hash so CA rotation recreates `oc-chromium` cleanly.
-- **`oc-dind` (when `-D` is enabled):**
-  - Probes `id -u podman` / `id -g podman` from `$DIND_IMG` under `--network=none` and mounts `oc-tls-ca` (`0444`), `${POD}-tls-cert` (`0444`), and `${POD}-tls-key` (`uid=$dind_uid,gid=$dind_gid,mode=0400`) at `/run/oc-tls/`.
-  - Includes `$TLS_LEAF_FP` in `oc.dind` versioned label (`v3:$DIND_IMG:$TLS_LEAF_FP:$HARDENING`) so leaf renewal refreshes DinD cleanly. Nested containers (`docker run --network host -v /run/oc-tls:/run/oc-tls:ro ...`) can serve host-trusted TLS on `<INST_HOST>:<port>`.
-- **`oc-pg` (PR-E3 — Postgres TLS by Default):**
+  - Before starting `oc-chromium`, a hardened `--network=none` init container runs **without `|| true`**:
+    ```text
+    pm run --rm --network=none --cap-drop=ALL --cap-add=DAC_OVERRIDE \
+      --security-opt=no-new-privileges --security-opt "seccomp=$SECCOMP" --ulimit core=0 \
+      --pids-limit=64 --memory=256m --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m \
+      -v "$CHROMEVOL":/profile:Z \
+      --secret "$TLS_CA_SECRET",type=mount,target=/run/oc-tls/ca.pem,mode=0444 \
+      --entrypoint sh "$CHROME_IMG" -eu -c '<init both /profile/.pki/nssdb and /profile/.local/share/pki/nssdb, remove stale "oc-sandbox local CA" nick, certutil -A -t "C,," -i /run/oc-tls/ca.pem, then export & verify exact SHA-256 fingerprint == "$TLS_CA_FP" in both DBs>'
+    ```
+  - Any failure aborts Chromium startup cleanly (fail closed). `oc-chromium` runs with `-e HOME=/profile`, and `$TLS_CA_FP` is included in `oc.cfg` hash so CA rotation recreates `oc-chromium`.
+- **`oc-dind` & `dind_attachable()`:**
+  - Probes `id -u podman` / `id -g podman` from `$DIND_IMG` under `--network=none` (strict decimal `1..65534`), mounts `oc-tls-ca-<ca_fp12>` (`0444`), `${POD}-tls-cert-<leaf_fp12>` (`0444`), and `${POD}-tls-key-<leaf_fp12>` (`uid=$dind_uid,gid=$dind_gid,mode=0400`) at `/run/oc-tls/`.
+  - Updates `oc.dind` versioned label in BOTH `ensure_dind()` AND `dind_attachable()` to `v3:$DIND_IMG:$TLS_CA_FP:$TLS_LEAF_FP:$HARDENING` so leaf/CA rotation recreates `oc-dind` cleanly and `dind_attachable()` never attaches a stale sidecar.
+  - **Nested-container key ownership note:** Inside `oc-dind` (rootless Podman as `--user podman`), `uid=$dind_uid,mode=0400` on `/run/oc-tls/key.pem` maps to UID 0 (`root`, `0400`) inside nested containers run with `docker run --network host -v /run/oc-tls:/run/oc-tls:ro ...`. Nested apps running as UID 0 read `/run/oc-tls/key.pem` directly; non-root nested database images (e.g. `postgres:17` UID 999) copy `/run/oc-tls/key.pem` into a container-private `0600` file owned by `postgres` at startup (documented in `docs/services.md` examples).
+- **`oc-pg` & `agent_pg_passfile()` (PR-E3 — Postgres TLS by Default):**
   - `PGHBASECRET`:
     ```text
     local all all trust
@@ -297,25 +287,28 @@ All TLS materials delivered into containers use owned Podman secrets (preflighte
     hostnossl all all all reject
     ```
   - `PGPASSSECRET`: `${INST_HOST}:5432:<db>:<user>:<pass>`.
-  - Probes `id -u postgres` / `id -g postgres` from `$PG_IMAGE` under `--network=none` (strict decimal `1..65534`), and mounts `${POD}-tls-cert` (`0444`), `${POD}-tls-key` (`uid=$pg_uid,gid=$pg_gid,mode=0600`), and `oc-tls-ca` (`0444`) at `/run/oc-tls/`.
+  - Probes `id -u postgres` / `id -g postgres` from `$PG_IMAGE` under `--network=none` (strict decimal `1..65534`), and mounts `${POD}-tls-cert-<leaf_fp12>` (`0444`), `${POD}-tls-key-<leaf_fp12>` (`uid=$pg_uid,gid=$pg_gid,mode=0600`), and `oc-tls-ca-<ca_fp12>` (`0444`) at `/run/oc-tls/`.
   - Starts Postgres with `-c listen_addresses=127.0.0.1 -c hba_file=/run/secrets/oc-pg-hba -c password_encryption=scram-sha-256 -c ssl=on -c ssl_cert_file=/run/oc-tls/cert.pem -c ssl_key_file=/run/oc-tls/key.pem -c ssl_min_protocol_version=TLSv1.2`.
-  - Container label bumped from `v3:scram:...` to `v4:scram-tls:$sig:$PG_IMAGE:$TLS_LEAF_FP:$HARDENING` (auto-recreating legacy non-TLS `v3:scram:*` containers on `-p`, and refreshing on leaf renewal; `agent_pg_passfile` requires `v4:scram-tls:*`).
+  - Container label bumped from `v3:scram:...` to `v4:scram-tls:$sig:$PG_IMAGE:$TLS_LEAF_FP:$HARDENING` (auto-recreating legacy non-TLS `v3:scram:*` containers on `-p`, and refreshing on leaf renewal; `agent_pg_passfile()` requires `v4:scram-tls:*:$TLS_LEAF_FP:$HARDENING`).
   - Readiness proof inside `ensure_postgres`:
     1. Verified TLS login MUST succeed:
        `PGSSLMODE=verify-full PGSSLROOTCERT=/run/oc-tls/ca.pem PGPASSFILE=/run/secrets/oc-pgpass psql -w -X -h "$INST_HOST" -U "$PG_USER" -d "$PG_DB" -Atqc 'SELECT 1'`
     2. Plain TCP downgrade MUST fail:
        `PGSSLMODE=disable PGPASSFILE=/run/secrets/oc-pgpass psql -w -X -h "$INST_HOST" -U "$PG_USER" -d "$PG_DB" -Atqc 'SELECT 1'` (if it succeeds, stop `$PGC` and fail closed!).
-  - Host connection string & `-P <hp>:5432` routing:
-    - Port `5432` remains in `MANDATORY_EXCLUDED_PORTS` (never auto-forwarded by `pasta`).
-    - When the user explicitly passes `-P <hp>:5432`, pod creation binds BOTH `-p 127.0.0.1:<hp>:5432` (preserving `127.0.0.1:<hp>` compatibility) AND `-p ${INST_ADDR}:<hp>:5432`, with `validate_existing_ports` and `oc_net.verify_pasta_proc` expecting that exact pair for `cp == 5432`.
-    - Printed connection string:
+  - Updated in-pod and host connection strings:
+    - In-pod: `psql -h "$INST_HOST" -U "$PG_USER" -d "$PG_DB"` and `DATABASE_URL=postgresql://<user>@${INST_HOST}:5432/<db>?sslmode=verify-full&sslrootcert=/run/oc-tls/ca.pem` (since `PGSSLMODE=verify-full` and `PGSSLROOTCERT=/run/oc-tls/ca.pem` are set in `oc-agent`).
+    - Host (when explicit `-P <hp>:5432` is passed): pod creation binds BOTH `-p 127.0.0.1:<hp>:5432` and `-p ${INST_ADDR}:<hp>:5432` (with `validate_existing_ports` and `oc_net.verify_pasta_proc` expecting that exact pair for `cp == 5432`, while `5432` remains in `MANDATORY_EXCLUDED_PORTS` so `pasta auto` never exposes it), and prints:
       `Host: postgresql://<user>@<INST_HOST>:<hp>/<db>?sslmode=verify-full&sslrootcert=<CA_PEM>`
-      (Works directly via host split-DNS on `${INST_ADDR}:<hp>`, and works without host DNS by appending `&hostaddr=127.0.0.1`.)
+      (Works directly via host split-DNS on `${INST_ADDR}:<hp>`, or without host DNS by appending `&hostaddr=127.0.0.1`.)
 
-#### 3. Teardown Discipline (`-d -i NAME -a` vs `-d -a`)
+#### 3. Teardown Ordering (`-d -i NAME -a` vs `-d -a`)
 
-- **`-d -i NAME -a` (single instance full cleanup):** Removes `${POD}-tls-cert` and `${POD}-tls-key` Podman secrets and deletes `$STATE/ca/leaves/<POD>/` via `tools/oc_tls.py remove-leaf`. Preserves the shared CA, host trust stores, and other instances' leaves.
-- **`-d -a` (full teardown):** After stopping/removing pods, runs `tools/oc_tls.py remove-host-trust` (which uninstalls host NSS DB entries via `nss_trust.uninstall_all` and removes the fingerprint-verified system trust anchor + runs `update-ca-trust extract`). ONLY if host trust removal succeeds cleanly does `-d -a` remove TLS Podman secrets (`oc-tls-ca`, `oc-tls-bundle`, `*-tls-cert`, `*-tls-key`) and wipe `$STATE/ca/`. If host trust removal fails, `-d -a` keeps `$STATE/ca/` and receipts intact and exits non-zero so the user can retry cleanly without leaving orphaned trust anchors.
+- **`-d -i NAME -a` (single instance full cleanup):** Removes owned `${POD}-tls-cert-*` and `${POD}-tls-key-*` Podman secrets via `remove_instance_secret` and deletes `$STATE/ca/leaves/<POD>/` via `tools/oc_tls.py remove-leaf`. Preserves the shared CA, host trust stores, and other instances' leaves.
+- **`-d -a` (full teardown, strictly ordered under `setup.lock`):**
+  1. Stop and remove pods/containers/volumes.
+  2. Under `setup.lock`, run `tools/oc_tls.py remove-host-trust` **BEFORE** `purge_global_secrets` and **BEFORE** wiping `$STATE`.
+     - If `remove-host-trust` fails, retain `$STATE/ca/` (including `ca.lock`, `ca-meta.json`, `nss-installed.json`, and `system-trust.json`), skip deleting `$STATE`, and exit non-zero so the user can retry cleanly without leaving orphaned host trust anchors.
+  3. Only after `remove-host-trust` succeeds cleanly: run `purge_global_secrets` (removing all owned `oc-tls-*` and `<POD>-tls-*` secrets verified via `oc.sandbox=1` + `oc.instance`) and remove `$STATE/ca/` as part of `$STATE` teardown.
 
 ---
 
@@ -323,12 +316,14 @@ All TLS materials delivered into containers use owned Podman secrets (preflighte
 
 | Threat / Failure Mode | Mitigation | Verification |
 |---|---|---|
-| Sandbox escapes into `$STATE/ca/` via symlink or `XDG_DATA_HOME` | `host_tools.sandbox_roots` + `validate_private_dir` + `trusted_walk` on every call; host-side execution | Stubbed `tests/test_oc_tls.py` & `tests/security.sh` symlink/escape tests |
+| Sandbox escapes into `$STATE/ca/` via symlink or `XDG_DATA_HOME` | `host_tools.sandbox_roots` + `validate_private_dir` + `trusted_walk` + `dir_fd` `O_NOFOLLOW` + `lexists` | Stubbed `tests/test_oc_tls.py` & `tests/security.sh` symlink/dangling-symlink/escape tests |
+| Private key world/group-readable creation window | `os.umask(0o077)` restored in `finally`; `openssl genpkey` captured from stdout in memory; `O_CREAT \| O_EXCL \| O_NOFOLLOW` `0600` | `tests/test_oc_tls.py` verifies `0600` mode under permissive `umask(0o000)` and rejects symlinked/hardlinked key files |
 | `ca.key` leaked into pod, Podman secrets, or `$BUILD` | `ca.key` stays `0600` in `$STATE/ca/`; only `ca.pem` / leaf files enter secrets | `tests/security.sh` & `tests/parallel.sh` inspect container mounts, `/run/oc-tls`, and `podman secret ls` |
-| Tampered/weakened CA reused silently (e.g., missing critical `Name Constraints` or IP exclusions) | `verify_ca_pair_and_profile` parses exact Option E constraints + key match on every reuse; fails closed | `tests/test_oc_tls.py` rejects CA without IP exclusions, non-critical NC, wrong `pathlen`, or pubkey mismatch |
-| Out-of-constraint leaf or CN/SAN injection (`evil.example.com`, `127.0.0.1`, `localhost`, `8.8.8.8`, `2001:db8::1`) | Strict canonical hostname allowlist + no `$ENV` config injection + mandatory post-issuance `openssl verify -verify_hostname` + exact single-DNS SAN check | `tests/test_oc_tls.py` runs full Option E spike matrix assertions (accepts `oc-sandbox.internal` & `feat-a.oc-sandbox.internal`; rejects `evil.example.com`, `8.8.8.8`, `2001:db8::1`, `127.0.0.1` CN & SAN, `localhost`, CA-twin chain, unconstrained intermediate) |
-| Foreign Podman secret or foreign `/etc/pki/ca-trust/source/anchors/oc-sandbox-ca.pem` overwritten/deleted | Ownership label preflight on secrets; exact SHA-256 + `O_NOFOLLOW` verification before install/unlink on system anchor | `tests/test_oc_tls.py` + `tests/security.sh` foreign-secret and foreign-anchor refusal tests |
-| Interrupted install or failed `-d -a` leaves orphaned host trust anchor | Write-ahead `system-trust.json` (`pending` -> `installed`); `-d -a` retains `$STATE/ca/` and exits non-zero if uninstall fails | `tests/test_oc_tls.py` simulated crash/partial-install recovery and uninstall-failure retention tests |
-| Setting `SSL_CERT_FILE` breaks public HTTPS (`github.com`, `npm`, `pip`) inside `oc-agent` | Merged `oc-tls-bundle` combines validated `$AGENT_IMG` root bundle + `ca.pem`; `NODE_EXTRA_CA_CERTS` appends `ca.pem` | `tests/test_oc_tls.py` verifies merged bundle preserves base roots + appends CA; `tests/parallel.sh` checks in-pod `curl`, Python, Node, and Chromium |
-| Postgres plain-TCP downgrade (`sslmode=disable`) or legacy `v3:scram` container reuse | `hostnossl all all all reject`, `v4:scram-tls` label auto-upgrade, startup `verify-full` + `sslmode=disable` rejection probe | `tests/security.sh` + `tests/parallel.sh` (agent + host `verify-full` passes; `sslmode=disable` rejected) |
+| Tampered/weakened CA reused silently | Pure-Python DER ASN.1 verifier + `openssl verify -CAfile ca.pem ca.pem` enforce self-sig, EC P-256, `ecdsa-with-SHA256`, exact Option E critical `Name Constraints`, `CA:TRUE, pathlen:0`, exact `Key Usage`, validity bounds, and pubkey match on every reuse | `tests/test_oc_tls.py` rejects CA missing IP exclusions, non-critical NC, wrong `pathlen`, wrong curve/hash, expired CA, or pubkey mismatch |
+| Out-of-constraint leaf or CN/SAN injection (`evil.example.com`, `127.0.0.1`, `localhost`, `8.8.8.8`, `2001:db8::1`) | Strict canonical hostname allowlist + no `$ENV` config injection + DER ASN.1 closed-profile check + `openssl verify -purpose sslserver -verify_hostname` | `tests/test_oc_tls.py` runs full Option E spike matrix assertions (accepts `oc-sandbox.internal` & `feat-a.oc-sandbox.internal`; rejects `evil.example.com`, `8.8.8.8`, `2001:db8::1`, `127.0.0.1` CN & SAN, `localhost`, CA-twin chain, unconstrained intermediate) |
+| Privilege escalation / TOCTOU in elevated system trust anchor install/remove | Non-shell `/usr/bin/python3 -I -c <fixed_inline>` over stdin PEM; root-side `O_DIRECTORY \| O_NOFOLLOW` ancestor walk + `root:root` + exact DER SHA-256 checks before write/unlink + `/usr/bin/update-ca-trust extract`; post-removal `not lexists` + absence from `/etc/pki/tls/certs/ca-bundle.crt` | `tests/test_oc_tls.py` + `tests/security.sh` root-helper unit tests (symlink, foreign anchor, hash mismatch, post-removal bundle purge verification) |
+| Foreign Podman secret overwritten/deleted or broken rotation across running pods | `tls` reserved in `RESERVED_NAMES`; content-addressed immutable secrets (`*-<fp12>`) verified by `oc.sandbox=1` + `oc.instance` + `oc.sha256`; unreferenced pruning under `setup.lock` | `tests/security.sh` foreign-secret refusal, rotation-while-running, and `storage_instance` namespace tests |
+| Interrupted install or failed `-d -a` leaves orphaned host trust anchor | Write-ahead `system-trust.json` (`pending` -> `installed`); `-d -a` runs `remove-host-trust` under `setup.lock` before `purge_global_secrets` and retains `$STATE/ca/` on failure | `tests/test_oc_tls.py` & `tests/security.sh` crash/partial-install recovery and uninstall-failure retention tests |
+| Unhardened init container or broken public HTTPS inside `oc-agent` | Hardened `--network=none --read-only --pids-limit --memory --cap-drop=ALL` init/extractor containers; `<= 2 MiB` cap + `len(base_blocks) >= 1` on `build-agent-bundle`; fail-closed Chromium NSS SHA-256 check | `tests/test_oc_tls.py` + `tests/security.sh` + `tests/parallel.sh` (`curl`, Python, Node, Chromium) |
+| Postgres plain-TCP downgrade (`sslmode=disable`) or stale container reuse | `hostnossl all all all reject`, `v4:scram-tls` label + `running_agent_current()` / `dind_attachable()` / `agent_pg_passfile()` drift checks, startup `verify-full` + `sslmode=disable` rejection probe | `tests/security.sh` + `tests/parallel.sh` (agent + host `verify-full` passes; `sslmode=disable` rejected) |
 | Code quality & coverage regressions | `tools/oc_tls.py` 100.0% statement & branch coverage (`coverage==7.11.0`), CogC `<= 15`, params `<= 7`, 0 S1192, 0 pragmas, 0 asserts; `tools/ci/toolchain.py` ShellCheck 0.9.0 | Enforced locally and in CI/SonarCloud before merge |
