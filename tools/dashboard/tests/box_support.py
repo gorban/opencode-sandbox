@@ -207,6 +207,11 @@ if command == 'build':
 if command == 'info':
     sys.stdout.write(conf.get('info_output', 'true false /usr/bin/crun /usr/bin/conmon') + '\\n')
     sys.exit(conf.get('info_status', 0))
+if command == 'unshare' and args[-1:] == ['placement']:
+    st = os.stat('/proc/self/ns/net')
+    default_out = json.dumps({'dev': st.st_dev, 'ino': st.st_ino, 'uid': os.getuid()})
+    sys.stdout.write(conf.get('host_probe_output', default_out) + '\\n')
+    sys.exit(conf.get('host_probe_status', 0))
 if command == 'init':
     if conf.get('init_fail'):
         sys.stderr.write('Error: init failed\\n')

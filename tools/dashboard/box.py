@@ -32,6 +32,7 @@ import pathlib
 import pwd
 import re
 import secrets
+import select
 import shutil
 import signal
 import stat
@@ -711,7 +712,19 @@ os.close(top)
 os.rmdir(name, dir_fd=root)
 '''
 REMOVER_CODE_SHA256 = hashlib.sha256(REMOVER_CODE.encode('utf-8')).hexdigest()
-_CODE_HASHES = types.MappingProxyType({'canary': CANARY_LISTENER_SHA256, 'treehash': TREEHASH_SHA256, 'remover': REMOVER_CODE_SHA256})
+EGRESS_HOST_PROBE_CODE = (
+    "import json, os; st = os.stat('/proc/self/ns/net'); "
+    "parts = open('/proc/self/uid_map', encoding='ascii').readline().split(); "
+    "uid = int(parts[1]) if len(parts) >= 3 and parts[0] == '0' else -1; "
+    "print(json.dumps({'dev': st.st_dev, 'ino': st.st_ino, 'uid': uid}))"
+)
+EGRESS_HOST_PROBE_SHA256 = hashlib.sha256(EGRESS_HOST_PROBE_CODE.encode('utf-8')).hexdigest()
+_CODE_HASHES = types.MappingProxyType({
+    'canary': CANARY_LISTENER_SHA256,
+    'treehash': TREEHASH_SHA256,
+    'remover': REMOVER_CODE_SHA256,
+    'host_probe': EGRESS_HOST_PROBE_SHA256,
+})
 
 
 class _Registry:
@@ -730,6 +743,8 @@ class _Registry:
         self.config_paths = set()
         self.read_dirs = set()
         self.build_netns = {}
+        self.egress_images = set()
+        self.verified_egress = set()
         self.subjects = set()
         self.expect_latch = False
         self.latched = []
@@ -751,6 +766,8 @@ def isolated_registry(keep_fake=False, expect_latch=False):
     try:
         yield _REGISTRY
     finally:
+        for binding in list(_REGISTRY.build_netns.values()):
+            _close_netns_binding(binding)
         _REGISTRY = previous
 
 
@@ -812,33 +829,126 @@ def _build_netns_key(document, name):
     return key
 
 
-def record_build_netns(document, name, listen_port):
-    """Record the `NetworkSettings.SandboxKey` of a `--network=none` build egress shim container this process created."""
+@dataclasses.dataclass(frozen=True)
+class _BuildNetnsBinding:
+    port: int
+    name: str
+    cid: str
+    pid: int
+    start_ticks: int | None
+    pidfd: int
+    netns_fd: int
+    netns_dev: int
+    netns_ino: int
+
+
+def _close_netns_binding(binding):
+    for fd in (binding.pidfd, binding.netns_fd):
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _open_build_netns_fds(key, pid, host_netns_id):
+    pidfd = netns_fd = -1
+    try:
+        pidfd = os.pidfd_open(pid, os.PIDFD_NONBLOCK)
+        netns_fd = os.open(key, os.O_RDONLY | os.O_CLOEXEC)
+        fst = os.fstat(netns_fd)
+        st = os.stat(key)
+        ticks = _start_ticks(pid)
+        alive = not select.select([pidfd], [], [], 0)[0]
+    except OSError as exc:
+        _close_netns_binding(_BuildNetnsBinding(0, '', '', pid, None, pidfd, netns_fd, 0, 0))
+        guard_refuse(f'could not pin build egress shim namespace: {exc.__class__.__name__}')
+    if not alive or ticks is None or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+        _close_netns_binding(_BuildNetnsBinding(0, '', '', pid, None, pidfd, netns_fd, 0, 0))
+        guard_refuse('the build egress shim exited or changed namespace while pinning its netns')
+    if host_netns_id is not None and (fst.st_dev, fst.st_ino) == host_netns_id:
+        _close_netns_binding(_BuildNetnsBinding(0, '', '', pid, None, pidfd, netns_fd, 0, 0))
+        guard_refuse('the build egress shim namespace matches the host network namespace')
+    return ticks, pidfd, netns_fd, fst.st_dev, fst.st_ino
+
+
+def _build_netns_binding_alive(key, binding):
+    if binding is None:
+        return False
+    with _REGISTRY.lock:
+        if binding.name not in _REGISTRY.names:
+            return False
+    if binding.pidfd >= 0:
+        try:
+            if select.select([binding.pidfd], [], [], 0)[0]:
+                return False
+        except OSError:
+            return False
+        if _start_ticks(binding.pid) != binding.start_ticks:
+            return False
+    if binding.netns_fd >= 0:
+        try:
+            fst = os.fstat(binding.netns_fd)
+            st = os.stat(key)
+        except OSError:
+            return False
+        expected = (binding.netns_dev, binding.netns_ino)
+        if (fst.st_dev, fst.st_ino) != expected or (st.st_dev, st.st_ino) != expected:
+            return False
+    return True
+
+
+def record_egress_image(image_id):
+    """Record the verified local image ID resolved for confined egress relay and build shim containers."""
+    if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
+        guard_refuse(f'{ascii(image_id)} is not a 64-hex egress relay image ID')
+    with _REGISTRY.lock:
+        _REGISTRY.egress_images.add(image_id)
+
+
+def record_build_netns(document, name, listen_port, *, host_netns_id=None):
+    """Record and pin the live namespace identity of a `--network=none` build egress shim container."""
     if not isinstance(name, str) or not _SHIM_CONTAINER_NAME.fullmatch(name):
         guard_refuse('only a build egress shim container may register a build network namespace')
     if not isinstance(listen_port, int) or isinstance(listen_port, bool) or not (1024 <= listen_port <= 65535):
         guard_refuse('build shim port must be an unprivileged TCP port')
     key = _build_netns_key(document, name)
+    pid = (document.get('State') or {}).get('Pid')
+    cid = str(document.get('Id') or '')
+    if _REGISTRY.fake is None and not CONTAINER_ID.fullmatch(cid):
+        guard_refuse('the build egress shim inspect document has no valid container ID')
     with _REGISTRY.lock:
         if name not in _REGISTRY.names:
             guard_refuse('only a build egress shim container this process created may register a build netns')
-        _REGISTRY.build_netns[key] = listen_port
+    if _REGISTRY.fake is None:
+        ticks, pidfd, netns_fd, dev, ino = _open_build_netns_fds(key, pid, host_netns_id)
+    else:
+        ticks, pidfd, netns_fd, dev, ino = None, -1, -1, 0, 0
+    binding = _BuildNetnsBinding(listen_port, name, cid, pid, ticks, pidfd, netns_fd, dev, ino)
+    with _REGISTRY.lock:
+        old = _REGISTRY.build_netns.get(key)
+        _REGISTRY.build_netns[key] = binding
+    if old is not None:
+        _close_netns_binding(old)
     return key
 
 
 def clear_build_netns(key):
-    """Remove a previously registered build shim SandboxKey once the build finishes."""
+    """Remove a previously registered build shim SandboxKey and release its pinned namespace FDs."""
     with _REGISTRY.lock:
-        _REGISTRY.build_netns.pop(key, None)
+        old = _REGISTRY.build_netns.pop(key, None)
+    if old is not None:
+        _close_netns_binding(old)
 
 
 def _recorded_build_netns_port(network_value):
-    """Return the recorded shim listen port if `network_value` is `ns:<recorded SandboxKey>`, else None."""
+    """Return the recorded shim listen port if `network_value` names a live pinned build shim netns, else None."""
     if not isinstance(network_value, str) or not network_value.startswith('ns:'):
         return None
     key = network_value[3:]
     with _REGISTRY.lock:
-        return _REGISTRY.build_netns.get(key)
+        binding = _REGISTRY.build_netns.get(key)
+    if not _build_netns_binding_alive(key, binding):
+        return None
+    return binding.port
 
 
 def _record_image(*ids):
@@ -1287,7 +1397,7 @@ FAKE_TEMPLATES = types.MappingProxyType({
     '6d734ec2f708a7ed34a8ae47f4dfe47f9c844a59fdfc3387f2d379de8cb467c8': 'a fake wrapper that runs its command as a child, not by exec (tests/test_box_hardening.py NOEXEC_WRAPPER)',
     '7ba22d70b7aaf91f917f9865ea7534a5303bbc1a7c2627e05c8f4b650ebd8df2': 'a fake wrapper that reads its standard input first (tests/test_box_hardening.py: the Y/n prompt of the real one)',
     '3c880744d6d842d69dbe8a5b80151422d2e6b52def10dfe7758d6cf0d2b66162': 'a fake Podman that does nothing and succeeds (tests/box_support.py quiet_fake_host)',
-    'c3a4301086c1a6b48e679cd26e626ee21bdd0c87c796f13ae0eaff6c9572b49c': 'the fake Podman of the launcher tests (tests/box_support.py FAKE_PODMAN: conf, state and log files)',
+    '14946b27fd9367ad5b9c71e72ba34b34588515dc45baddb2d162f0abbd430dd3': 'the fake Podman of the launcher tests (tests/box_support.py FAKE_PODMAN: conf, state and log files)',
     '51f1af4444d3e41baf3bb333852d6c26dfb5e50362e945a0e0a27cdc9a0ff03c': 'the fake Podman of the guard tests (tests/test_podman_guard.py FAKE_PODMAN: log, answer, status and iidfile)',
     'd24b95abb45dac951a24b445668687b812a2bd23d99c8080daff156a7491cb9b': 'a fake Podman that starts a child and waits (tests/test_box_hardening.py: the group kill)'})
 _SCRATCH_PATH_IN_TEXT = re.compile(rb"/tmp/oc-box-(?:scratch|real)-[A-Za-z0-9_]+(?:/[^\s'\"$;|&)<>`\\]*)?")
@@ -1568,6 +1678,11 @@ def _check_start(tail, name):
     _, targets = _parse(tail, {'--attach': 'b', '--interactive': 'b', '-i': 'b'}, name=name, state_changing=True)
     _need(1, targets, name)
     _own_container(targets[0])
+    if _RELAY_CONTAINER_NAME.fullmatch(targets[0]) or _SHIM_CONTAINER_NAME.fullmatch(targets[0]):
+        with _REGISTRY.lock:
+            verified = targets[0] in _REGISTRY.verified_egress
+        if not verified:
+            guard_refuse(f'confined egress container {ascii(targets[0])} must pass verify_egress_container before start')
 
 
 def _check_init(tail, name):
@@ -1738,6 +1853,9 @@ def _egress_container_for(tail):
     image_id = next((w for w in tail if _IMAGE_ID.fullmatch(w)), '')
     if not image_id:
         return None
+    with _REGISTRY.lock:
+        if image_id not in _REGISTRY.egress_images:
+            return None
     mcs, seccomp = egress_sec
     try:
         egress = import_lane('egress')
@@ -2187,6 +2305,8 @@ def _check_build(tail, name):
     for option, value in options:
         _check_build_option(option, value)
     recorded_port = _build_network_port(options, name)
+    net_values = [value for option, value in options if option == '--network']
+    netns_key = net_values[0][3:] if recorded_port is not None and net_values and net_values[0].startswith('ns:') else ''
     _need(1, positionals, name)
     _workdir_ok(positionals[0])
     tags = [v for o, v in options if o in ('-t', '--tag')]
@@ -2199,12 +2319,17 @@ def _check_build(tail, name):
     iid = [v for o, v in options if o == '--iidfile']
     for value in iid:
         _workdir_ok(value)
-    return tags, (iid[0] if iid else '')
+    return tags, (iid[0] if iid else ''), netns_key
 
 
 def _unshare_codes():
     fake = _REGISTRY.fake
-    codes = {_CODE_HASHES['canary']: 'canary', _CODE_HASHES['treehash']: 'treehash', _CODE_HASHES['remover']: 'remover'}
+    codes = {
+        _CODE_HASHES['canary']: 'canary',
+        _CODE_HASHES['treehash']: 'treehash',
+        _CODE_HASHES['remover']: 'remover',
+        _CODE_HASHES['host_probe']: 'host_probe',
+    }
     if fake:
         for sha in fake['code']:
             codes[sha] = 'treehash'
@@ -2236,7 +2361,13 @@ def _check_pinned(kind, words):
     the canary listener only writes into a scratch directory this process recorded or an image build's own canary directory; the tree hasher only reads
     a mount `podman image mount` printed to this process or a scratch directory; the remover only removes a scratch directory this process recorded,
     given the device and inode recorded when it was made."""
-    {'canary': _check_pinned_canary, 'treehash': _check_pinned_treehash, 'remover': _check_pinned_remover}[kind](words)
+    {'canary': _check_pinned_canary, 'treehash': _check_pinned_treehash,
+     'remover': _check_pinned_remover, 'host_probe': _check_pinned_host_probe}[kind](words)
+
+
+def _check_pinned_host_probe(words):
+    if words != ['placement']:
+        guard_refuse('the egress host placement probe takes only the fixed placement word')
 
 
 def _check_pinned_canary(words):
@@ -2573,7 +2704,7 @@ def _check_changing_command(key, tail, scratch, plan):
     elif key == ('init',):
         _check_init(tail, 'init')
     elif key == ('build',):
-        tags, plan.iidfile = _check_build(tail, 'build')
+        tags, plan.iidfile, plan.build_netns_key = _check_build(tail, 'build')
         plan.tags = tuple(tags)
     elif key == ('pull',):
         _check_pull()
@@ -2617,6 +2748,7 @@ class GuardPlan:
     names: tuple = ()
     tags: tuple = ()
     iidfile: str = ''
+    build_netns_key: str = ''
 
 
 def _check_environment_value(name, value, home, runtime):
@@ -2728,7 +2860,12 @@ def _read_iidfile(path):
 
 
 def _confirm_build(plan):
-    """A build that succeeded: its tags, and its image ID from --iidfile only, never from its output."""
+    """A build that succeeded: verify any pinned build shim netns survived, then record tags and iidfile image ID."""
+    if plan.build_netns_key:
+        with _REGISTRY.lock:
+            binding = _REGISTRY.build_netns.get(plan.build_netns_key)
+        if not _build_netns_binding_alive(plan.build_netns_key, binding):
+            guard_refuse('the build egress shim retired or changed namespace identity during podman build')
     with _REGISTRY.lock:
         _REGISTRY.tags.update(plan.tags)
     identifier = _read_iidfile(plan.iidfile)
@@ -6128,6 +6265,35 @@ def check_engine(storage=None):
         refuse('refused: Podman is not the local rootless engine with crun and conmon at their pinned paths')
 
 
+def verify_egress_host_placement():
+    """Prove the launcher shares the Podman engine host's exact network namespace and rootless dial UID."""
+    check_engine()
+    status, out, _ = run_command(
+        host_command([PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', EGRESS_HOST_PROBE_CODE, 'placement']),
+        timeout=30,
+    )
+    if status != 0:
+        refuse('refused: could not verify Podman engine host network namespace and dial UID')
+    try:
+        info = json.loads(out.decode('utf-8').strip())
+    except ValueError:
+        refuse('refused: unreadable Podman engine host placement probe output')
+    if not isinstance(info, dict):
+        refuse('refused: Podman engine host placement probe did not return an object')
+    dev, ino, uid = info.get('dev'), info.get('ino'), info.get('uid')
+    if any(type(v) is not int or v < 0 for v in (dev, ino, uid)):
+        refuse('refused: Podman engine host placement probe returned invalid namespace or UID values')
+    try:
+        launcher_ns = os.stat('/proc/self/ns/net')
+    except OSError:
+        refuse('refused: could not stat launcher network namespace /proc/self/ns/net')
+    if (dev, ino) != (launcher_ns.st_dev, launcher_ns.st_ino):
+        refuse('refused: launcher network namespace does not match the Podman engine host dial namespace')
+    if uid != os.getuid():
+        refuse('refused: launcher UID does not match the Podman engine host dial UID')
+    return uid, (dev, ino)
+
+
 def host_root():
     """What a path of the host is prefixed with for this process to look at it: nothing, or `/run/host` in a distrobox (the box's own /etc
     and /usr are not what Podman reads). A distrobox that does not show it refuses."""
@@ -6422,6 +6588,8 @@ def verify_egress_container(name, *, expected_network, expected_mcs, expected_se
             problems = ['unreadable inspect or OCI output']
     if problems:
         refuse(f'refused: {name} differs from the confined egress specification (' + ascii('; '.join(problems[:4])) + ')')
+    with _REGISTRY.lock:
+        _REGISTRY.verified_egress.add(name)
 
 
 def create_box(spec, *, extra_env=(), timeout=60.0, session=None, egress_security=None, **context):

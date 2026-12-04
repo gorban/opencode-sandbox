@@ -520,6 +520,7 @@ def resolve_relay_image(box_mod, image_ref: str = RELAY_IMAGE_REF) -> str:
             'refused: the pinned egress relay image is not in local Podman storage '
             f'(pull it once manually: `podman pull {image_ref}`)'
         )
+    box_mod.record_egress_image(ident)
     return ident
 
 
@@ -563,10 +564,12 @@ class RelaySession:
         self.session = session
         self.with_build_shim = with_build_shim
         self.shim_port = shim_port
-        self._backend_factory = backend_factory or (lambda: LinuxNetlinkHostView(dial_uid=os.getuid()))
+        self._backend_factory = backend_factory
         self._connect_control = connect_control or connect_control_uds_safe
         self._ready_timeout_s = ready_timeout_s
         self._base_seccomp_path = base_seccomp_path
+        self._dial_uid: int | None = None
+        self._host_netns_id: tuple[int, int] | None = None
         self.mcs_level = allocate_mcs_pair()
         self.dirs: EgressDirs | None = None
         self.relay_name = f'{RELAY_NAME_PREFIX}{session.id}'
@@ -610,7 +613,10 @@ class RelaySession:
             _wait_for_socket_file(dirs.sock_dir / 'relay.sock', self._ready_timeout_s)
         except TimeoutError as exc:
             self._box.refuse(f'refused: {exc}')
-        self._backend = self._backend_factory()
+        if self._backend_factory is not None:
+            self._backend = self._backend_factory()
+        else:
+            self._backend = LinuxNetlinkHostView(dial_uid=self._dial_uid)
         try:
             ctrl_sock = self._connect_control(dirs.ctrl_dir, 'hostview.sock', pid)
         except (OSError, ValueError) as exc:
@@ -626,10 +632,9 @@ class RelaySession:
         except (OSError, ValueError) as exc:
             self._box.refuse(f'refused: egress control handshake failed: {exc}')
         self.host_canary_ip = primary_host_ipv4(snap)
-        poll_change = getattr(self._backend, 'poll_change', None)
         self._ctrl_thread = threading.Thread(
             target=self._ctrl_client.serve_forever,
-            kwargs={'poll_change': poll_change},
+            kwargs={'poll_change': self._backend.poll_mcast_change},
             name='oc-dashboard-egress-ctrl',
             daemon=True,
         )
@@ -665,7 +670,9 @@ class RelaySession:
             self.shim_port,
             self._ready_timeout_s,
         )
-        self.sandbox_key = self._box.record_build_netns(doc, self.shim_name, self.shim_port)
+        self.sandbox_key = self._box.record_build_netns(
+            doc, self.shim_name, self.shim_port, host_netns_id=self._host_netns_id
+        )
 
     @property
     def build_network_arg(self) -> str:
@@ -673,7 +680,7 @@ class RelaySession:
         return f'--network=ns:{self.sandbox_key}'
 
     def __enter__(self) -> RelaySession:
-        self._box.check_engine()
+        self._dial_uid, self._host_netns_id = self._box.verify_egress_host_placement()
         self._box.check_mounts_conf()
         image_id = resolve_relay_image(self._box)
         scratch = pathlib.Path(self._box.new_scratch(self.session))
