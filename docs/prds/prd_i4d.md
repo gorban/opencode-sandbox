@@ -1,6 +1,7 @@
 # I4d: Provider settings and first-use connection
 
 Parent: [I4](prd_i4.md) · related: [configuration](prd_l.md),
+[layered settings and skill sets](prd_l3.md),
 [worker credential isolation](prd_i3a.md), [Claude sign-in](prd_i4b.md),
 [Antigravity sign-in](prd_i4c.md)
 
@@ -19,6 +20,10 @@ sensitivity or authority. Compose inert declarations without importing provider 
 executables from the workspace. Reuse the same resolved configuration for CLI, help, preview,
 the eventual settings editor and the launcher. [L](prd_l.md) owns the general configuration
 contract. I4d is its first model-provider consumer.
+
+[L3](prd_l3.md) reserves user-facing provider privacy defaults, named skill sets and
+approval-gated edits across configuration scopes. Resolve the link between its proposed scope
+order and I4d's trusted TOML, environment and CLI inputs before implementing either change.
 
 Under the proposed grammar, a typed setting has one canonical path. TOML, environment and CLI
 spellings are inputs to that same setting. For example, a declared boolean `some_setting` accepts
