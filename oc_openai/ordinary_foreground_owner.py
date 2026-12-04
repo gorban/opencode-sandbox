@@ -167,7 +167,7 @@ class ReservationOrdinaryAdmissionOwner:
             or reservation._pid != getpid()
             or threading.current_thread() is not threading.main_thread()
         ):
-            raise _ordinary_owner_refusal()
+            raise _ordinary_owner_refusal() from None
         self._reservation = reservation
         self._pid = reservation._pid
         self._origin = threading.current_thread()
@@ -207,16 +207,17 @@ class ReservationOrdinaryAdmissionOwner:
         return reservation._run_fenced(operate, blocking=False)
 
     def bind(self, intent: tuple[tuple[str, str], ...], deadline: float) -> OrdinaryAdmissionBinding:
-        reservation = self._reservation
-        expected = reservation._binding
-
         def record(invocation: _Invocation) -> OrdinaryAdmissionBinding:
+            reservation = self._reservation
+            expected = reservation._binding
+            observed = time.monotonic()
+            self._require_owner()
             if (
                 invocation.stage is not _INVOKING
                 or not _intent_pairs(intent)
                 or intent != expected.intent
                 or not _finite_deadline(deadline)
-                or not time.monotonic() < deadline <= reservation._expires_at
+                or not observed < deadline <= reservation._expires_at
             ):
                 raise _ordinary_owner_refusal()
             invocation.deadline = deadline
@@ -228,12 +229,14 @@ class ReservationOrdinaryAdmissionOwner:
     def _require_bound(
         self, invocation: _Invocation, binding: OrdinaryAdmissionBinding, deadline: float,
     ) -> None:
+        observed = time.monotonic()
+        self._require_owner()
         if (
             invocation.stage is not _BOUND
             or binding is not self._reservation._binding
             or not _finite_deadline(deadline)
             or deadline != invocation.deadline
-            or time.monotonic() >= deadline
+            or observed >= deadline
         ):
             raise _ordinary_owner_refusal()
 
@@ -278,6 +281,10 @@ class ReservationOrdinaryAdmissionOwner:
             if reservation._state is not invocation:
                 return (1, None)
             accepted = invocation.stage
+            observed = time.monotonic()
+            stopped = cancelled.is_set()
+            if not self._same_owner() or reservation._pid != getpid():
+                return (1, None)
             reservation._finish()
             if (
                 self._active is invocation
@@ -285,9 +292,9 @@ class ReservationOrdinaryAdmissionOwner:
                 and type(accepted) is _Accepted
                 and type(status) is int
                 and status == 0
-                and time.monotonic() < invocation.deadline
+                and observed < invocation.deadline
                 and channel.cancelled is cancelled
-                and cancelled.is_set() is False
+                and stopped is False
             ):
                 return (0, accepted.result)
             return (1, None)
@@ -313,8 +320,6 @@ class ReservationOrdinaryAdmissionOwner:
             try:
                 self._reservation._claim(invocation)
             except LaunchRefusedError:
-                return (1, None)
-            if not self._same_owner():
                 return (1, None)
             status = run_admission_session(channel, terminal, ordinary_owner=self)
             if not self._same_owner():
