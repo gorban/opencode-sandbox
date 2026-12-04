@@ -215,7 +215,7 @@ TOOL_BASENAMES = (
     'gnumakefile', 'taskfile.yml', 'taskfile.yaml', 'rust-toolchain', 'rust-toolchain.toml',
 )
 TOOL_EXACT_PATHS = (
-    'tools/ci/mise.toml', 'tools/ci/mise.lock', TOOLS_MISE_TOML, TOOLS_MISE_LOCK,
+    'tools/ci/mise.toml', 'tools/ci/mise.lock', 'tools/mise.toml', 'tools/mise.lock', TOOLS_MISE_TOML, TOOLS_MISE_LOCK,
     'docs/prds/spikes/f/mise.toml', 'docs/prds/spikes/f/mise.lock', 'docs/prds/spikes/m/web-ui/mise.toml',
 )
 # A pattern that ACCEPTS something ends in \Z (a `$` also matches before a trailing newline, and a path or a value can end in one). The three
@@ -5444,10 +5444,10 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (('2e9b455d89b18462b7a63100190e0bfbf22b9919635157934a683d1b3a1d4fc4', '100644'), None),
+    'tools/ci/core_coverage.py': (('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'), None),
     'tools/ci/sonar-project.properties': (('af207e9861bd155345253f6f94239f8e19bdfb9f1df5b3311e9d5936e5349092', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
-    'tools/ci/sonar_ci.py': (('fc367f24782657329613aa331579b9cb15f7a3004f5d49f283948206adbc80f2', '100644'), None),
+    'tools/ci/sonar_ci.py': (('9ab213faf375abcd7d7b3d185de6a9b973d356eb5cd932cd90d8262050bd3f23', '100644'), None),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
     'tools/ci/sonar_coverage.py': (('17042ec53a1578a62fc597ccf9d69ae7780e7649c21545ddaf3532d9d119e906', '100644'), None),
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
