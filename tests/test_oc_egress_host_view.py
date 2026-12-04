@@ -932,5 +932,630 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
                 ch_err.close()
 
 
+class Slice2TunBridgeTests(unittest.TestCase):
+    """Full unit and branch tests for parameterized UDS connect and oc_egress.tun_bridge."""
+
+    def test_connect_uds_safe_sock_type_and_expected_uid_validation(self) -> None:
+        from oc_egress.tun_bridge import SOCK_SEQPACKET_TYPE
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for bad_type in (socket.SOCK_DGRAM, True, 999):
+                with self.assertRaises(ValueError):
+                    connect_control_uds_safe(d, "tun.sock", os.getpid(), sock_type=bad_type)  # type: ignore[arg-type]
+            for bad_uid in (-1, True, "0"):
+                with self.assertRaises(ValueError):
+                    connect_control_uds_safe(d, "tun.sock", os.getpid(), expected_uid=bad_uid)  # type: ignore[arg-type]
+
+            sock_path = d / "tun.sock"
+            srv = socket.socket(socket.AF_UNIX, SOCK_SEQPACKET_TYPE)
+            srv.bind(os.fspath(sock_path))
+            os.chmod(sock_path, 0o600)
+            srv.listen(1)
+            try:
+                cli = connect_control_uds_safe(
+                    d,
+                    "tun.sock",
+                    os.getpid(),
+                    expected_uid=os.getuid(),
+                    sock_type=SOCK_SEQPACKET_TYPE,
+                )
+                srv_conn, _ = srv.accept()
+                try:
+                    cli.send(b"hello-seqpacket")
+                    self.assertEqual(srv_conn.recv(64), b"hello-seqpacket")
+                finally:
+                    cli.close()
+                    srv_conn.close()
+            finally:
+                srv.close()
+
+    def test_tun_auth_handshake_success_and_all_failure_modes(self) -> None:
+        from oc_egress.tun_bridge import (
+            SOCK_SEQPACKET_TYPE,
+            TUN_AUTH_MAX_BYTES,
+            _decode_strict_json_dict,
+            authenticate_tun_client,
+            authenticate_tun_server,
+            connect_and_authenticate_tun,
+        )
+
+        # _decode_strict_json_dict edge cases
+        with self.assertRaises(ValueError):
+            _decode_strict_json_dict(b"", 1024)
+        with self.assertRaises(ValueError):
+            _decode_strict_json_dict(b"x" * 1025, 1024)
+        with self.assertRaises(ValueError):
+            _decode_strict_json_dict(b"{not-json", 1024)
+        with self.assertRaises(ValueError):
+            _decode_strict_json_dict(b'{"a":1,"a":2}', 1024)
+        with self.assertRaises(ValueError):
+            _decode_strict_json_dict(b"[1,2,3]", 1024)
+
+        nonce = "ab" * 32
+
+        # End-to-end connect_and_authenticate_tun success
+        with tempfile.TemporaryDirectory() as td:
+            tun_dir = Path(td)
+            srv = socket.socket(socket.AF_UNIX, SOCK_SEQPACKET_TYPE)
+            srv.bind(os.fspath(tun_dir / "tun.sock"))
+            os.chmod(tun_dir / "tun.sock", 0o600)
+            srv.listen(2)
+            srv_result: list[tuple[int, int]] = []
+
+            def _accept_ok() -> None:
+                c, _ = srv.accept()
+                try:
+                    srv_result.append(authenticate_tun_server(c, nonce, expected_uid=os.getuid()))
+                finally:
+                    c.close()
+
+            t = threading.Thread(target=_accept_ok, daemon=True)
+            t.start()
+            cli = connect_and_authenticate_tun(tun_dir, os.getpid(), os.getuid(), nonce.upper())
+            cli.close()
+            t.join(timeout=2.0)
+            self.assertEqual(srv_result, [(os.getpid(), os.getuid())])
+
+            # Client connect_and_authenticate_tun closes socket when auth fails
+            def _accept_bad_reply() -> None:
+                c, _ = srv.accept()
+                try:
+                    c.recv(1024)
+                    c.send(b'{"op":"wrong"}')
+                finally:
+                    c.close()
+
+            t2 = threading.Thread(target=_accept_bad_reply, daemon=True)
+            t2.start()
+            with self.assertRaises(PermissionError):
+                connect_and_authenticate_tun(tun_dir, os.getpid(), os.getuid(), nonce)
+            t2.join(timeout=2.0)
+            srv.close()
+
+        # Socketpair unit tests for every server/client failure branch
+        def _pair() -> tuple[socket.socket, socket.socket]:
+            return socket.socketpair(socket.AF_UNIX, SOCK_SEQPACKET_TYPE)
+
+        # Invalid expected_uid on server
+        a, b = _pair()
+        try:
+            with self.assertRaises(ValueError):
+                authenticate_tun_server(a, nonce, expected_uid=-1)
+            with self.assertRaises(PermissionError):
+                authenticate_tun_server(a, nonce, expected_uid=os.getuid() + 1)
+        finally:
+            a.close()
+            b.close()
+
+        # Server rejects EOF, oversized frame, bad JSON/dup keys, bad keys/op, bad nonce fmt, wrong nonce
+        bad_hellos = [
+            None,  # EOF
+            b"x" * (TUN_AUTH_MAX_BYTES + 10),
+            b'{"op":"tun_hello","op":"tun_hello"}',
+            b'{"op":"wrong","nonce":"' + nonce.encode() + b'"}',
+            b'{"op":"tun_hello","nonce":"short"}',
+            b'{"op":"tun_hello","nonce":"' + ("cd" * 32).encode() + b'"}',
+        ]
+        for payload in bad_hellos:
+            a, b = _pair()
+            try:
+                if payload is None:
+                    b.close()
+                else:
+                    b.send(payload)
+                with self.assertRaises(PermissionError):
+                    authenticate_tun_server(a, nonce)
+            finally:
+                a.close()
+                b.close()
+
+        # Client rejects EOF, oversized reply, non-ok reply
+        for reply in (None, b"y" * (TUN_AUTH_MAX_BYTES + 10), b'{"op":"nope"}'):
+            a, b = _pair()
+            try:
+                def _responder(r: bytes | None = reply, peer: socket.socket = b) -> None:
+                    peer.recv(2048)
+                    if r is not None:
+                        peer.send(r)
+                    peer.close()
+
+                th = threading.Thread(target=_responder, daemon=True)
+                th.start()
+                with self.assertRaises(PermissionError):
+                    authenticate_tun_client(a, nonce, timeout_s=2.0)
+                th.join(timeout=2.0)
+            finally:
+                a.close()
+                b.close()
+
+        # Short auth frame writes fail closed on both client and server
+        short_cli = MagicMock()
+        short_cli.gettimeout.return_value = 1.0
+        short_cli.send.return_value = 1
+        with self.assertRaises(OSError):
+            authenticate_tun_client(short_cli, nonce, timeout_s=1.0)
+
+        a_srv, b_srv = _pair()
+        try:
+            b_srv.send(f'{{"nonce":"{nonce}","op":"tun_hello"}}'.encode())
+            with patch.object(socket.socket, "send", return_value=1), self.assertRaises(OSError):
+                authenticate_tun_server(a_srv, nonce, timeout_s=1.0)
+        finally:
+            a_srv.close()
+            b_srv.close()
+
+    def test_tun_seqpacket_pump_and_interface_configuration(self) -> None:
+        from oc_egress.tun_bridge import (
+            DEFAULT_TUN_MTU,
+            SOCK_SEQPACKET_TYPE,
+            TUN_IPV4_CIDR,
+            TUN_IPV6_CIDR,
+            TUN_PING_GROUP_RANGE,
+            TunPumpStats,
+            build_tun_bridge_nsenter_argv,
+            configure_pod_tun_interface,
+            pump_tun_seqpacket_once,
+            run_tun_seqpacket_pump,
+        )
+
+        a, b = socket.socketpair(socket.AF_UNIX, SOCK_SEQPACKET_TYPE)
+        a.setblocking(False)
+        b.setblocking(False)
+        try:
+            # 1. Normal bi-directional pump + oversize drops + BlockingIOError + transient ENOBUFS drops
+            stats = TunPumpStats()
+            tun_reads = [b"pkt-1", b"x" * 1501, BlockingIOError(), b"pkt-2"]
+            tun_writes: list[bytes] = []
+
+            def _read(_fd: int, _n: int) -> bytes:
+                item = tun_reads.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def _write(_fd: int, data: bytes) -> int:
+                tun_writes.append(data)
+                return len(data)
+
+            # Empty select (idle)
+            self.assertTrue(
+                pump_tun_seqpacket_once(99, a, 1500, stats, select_fn=lambda *_args: ([], [], []))
+            )
+            # Valid tun -> uds
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([99], [], []), read_fn=_read
+                )
+            )
+            self.assertEqual(b.recv(2048), b"pkt-1")
+            # Oversize tun -> dropped (non-fatal)
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([99], [], []), read_fn=_read
+                )
+            )
+            self.assertEqual(stats.dropped_oversize_tun, 1)
+            # BlockingIOError on tun read -> non-fatal
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([99], [], []), read_fn=_read
+                )
+            )
+            # Valid uds -> tun, plus oversize uds -> dropped, plus BlockingIOError on uds recv
+            b.send(b"reply-1")
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([a], [], []), write_fn=_write
+                )
+            )
+            self.assertEqual(tun_writes, [b"reply-1"])
+            b.send(b"z" * 1501)
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([a], [], []), write_fn=_write
+                )
+            )
+            self.assertEqual(stats.dropped_oversize_uds, 1)
+            # Empty non-blocking uds -> BlockingIOError (non-fatal)
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([a], [], []), write_fn=_write
+                )
+            )
+
+            # Transient backpressure on uds send & tun write (non-fatal) vs permanent error (fatal)
+            class _FakeUds:
+                def __init__(self, send_err: OSError | None = None, recv_err: OSError | None = None) -> None:
+                    self._send_err = send_err
+                    self._recv_err = recv_err
+
+                def send(self, _pkt: bytes) -> int:
+                    if self._send_err is not None:
+                        raise self._send_err
+                    return 1
+
+                def recvmsg(self, _n: int) -> tuple[bytes, list[object], int, object]:
+                    if self._recv_err is not None:
+                        raise self._recv_err
+                    return b"ok", [], 0, None
+
+            fake_enobufs = _FakeUds(send_err=OSError(errno.ENOBUFS, "full"))
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_enobufs,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([99], [], []),
+                    read_fn=lambda _fd, _n: b"abc",
+                )
+            )
+            self.assertEqual(stats.dropped_backpressure_uds, 1)
+
+            fake_epipe = _FakeUds(send_err=OSError(errno.EPIPE, "broken"))
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_epipe,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([99], [], []),
+                    read_fn=lambda _fd, _n: b"abc",
+                )
+            )
+            # Fatal tun EOF & OSError
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99, a, 1500, stats, select_fn=lambda *_args: ([99], [], []), read_fn=lambda _fd, _n: b""
+                )
+            )
+            def _raise_eio(_fd: int, _n: int) -> bytes:
+                raise OSError(errno.EIO, "io")
+
+            def _raise_enobufs_write(_fd: int, _d: bytes) -> int:
+                raise OSError(errno.ENOBUFS, "full")
+
+            def _raise_eio_write(_fd: int, _d: bytes) -> int:
+                raise OSError(errno.EIO, "io")
+
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    a,
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([99], [], []),
+                    read_fn=_raise_eio,
+                )
+            )
+            # Transient tun write ENOBUFS vs permanent tun write EIO vs uds recv OSError vs uds EOF
+            fake_ok = _FakeUds()
+            self.assertTrue(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_ok,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([fake_ok], [], []),
+                    write_fn=_raise_enobufs_write,
+                )
+            )
+            self.assertEqual(stats.dropped_backpressure_tun, 1)
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_ok,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([fake_ok], [], []),
+                    write_fn=_raise_eio_write,
+                )
+            )
+            fake_recv_err = _FakeUds(recv_err=OSError(errno.ECONNRESET, "reset"))
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_recv_err,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([fake_recv_err], [], []),
+                    write_fn=_write,
+                )
+            )
+            # Short write lengths on BOTH pump directions fail closed without incrementing packet counters
+            before_t2u = stats.tun_to_uds_packets
+            before_u2t = stats.uds_to_tun_packets
+            fake_short_send = _FakeUds()
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_short_send,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([99], [], []),
+                    read_fn=lambda _fd, _n: b"abc",
+                )
+            )
+            self.assertEqual(stats.tun_to_uds_packets, before_t2u)
+            self.assertFalse(
+                pump_tun_seqpacket_once(
+                    99,
+                    fake_short_send,  # type: ignore[arg-type]
+                    1500,
+                    stats,
+                    select_fn=lambda *_args: ([fake_short_send], [], []),
+                    write_fn=lambda _fd, _d: 1,
+                )
+            )
+            self.assertEqual(stats.uds_to_tun_packets, before_u2t)
+
+            # run_tun_seqpacket_pump loops when keep_going=True, exits on EOF or stop_event
+            stop_evt = threading.Event()
+            loop_ticks = [0]
+
+            def _select_once_then_stop(*_args: object) -> tuple[list[object], list[object], list[object]]:
+                loop_ticks[0] += 1
+                if loop_ticks[0] >= 2:
+                    stop_evt.set()
+                return ([], [], [])
+
+            pump_loop = run_tun_seqpacket_pump(99, a, stop_evt, select_fn=_select_once_then_stop)
+            self.assertEqual(pump_loop.tun_to_uds_packets, 0)
+            self.assertEqual(loop_ticks[0], 2)
+
+            stop_evt.clear()
+            b.close()
+            pump_stats = run_tun_seqpacket_pump(
+                99, a, stop_evt, mtu=DEFAULT_TUN_MTU, select_fn=lambda *_args: ([a], [], [])
+            )
+            self.assertEqual(pump_stats.uds_to_tun_packets, 0)
+            stop_evt.set()
+            pump_stats2 = run_tun_seqpacket_pump(99, a, stop_evt)
+            self.assertEqual(pump_stats2.tun_to_uds_packets, 0)
+            with self.assertRaises(ValueError):
+                run_tun_seqpacket_pump(99, a, stop_evt, mtu=0)
+            with self.assertRaises(ValueError):
+                run_tun_seqpacket_pump(99, a, stop_evt, poll_timeout_s=float("nan"))
+            with self.assertRaises(ValueError):
+                run_tun_seqpacket_pump(99, a, stop_evt, poll_timeout_s=float("inf"))
+        finally:
+            a.close()
+            b.close()
+
+        # configure_pod_tun_interface (IPv4+IPv6, 40-byte ifreq, MTU bounds, IPv4-only, and failure closes FD)
+        with tempfile.TemporaryDirectory() as td:
+            pg = Path(td) / "ping_group_range"
+            cmds: list[list[str]] = []
+            seen_ifrs: list[bytes] = []
+            r_fd, w_fd = os.pipe()
+            try:
+                got_fd = configure_pod_tun_interface(
+                    ipv6=True,
+                    open_fn=lambda _p, _f: r_fd,
+                    ioctl_fn=lambda _fd, _req, ifr: seen_ifrs.append(ifr),
+                    set_blocking_fn=lambda _fd, _b: None,
+                    run_cmd=lambda cmd, **_kw: cmds.append(cmd),
+                    ping_group_path=pg,
+                )
+                self.assertEqual(got_fd, r_fd)
+                self.assertEqual(len(seen_ifrs[0]), 40)
+                self.assertEqual(pg.read_text(encoding="ascii"), f"{TUN_PING_GROUP_RANGE}\n")
+                self.assertTrue(any(TUN_IPV4_CIDR in c for c in cmds))
+                self.assertTrue(any(TUN_IPV6_CIDR in c for c in cmds))
+                self.assertFalse(any("route_localnet" in " ".join(c) for c in cmds))
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
+
+            with self.assertRaises(ValueError):
+                configure_pod_tun_interface(mtu=1279, ipv6=True)
+            with self.assertRaises(ValueError):
+                configure_pod_tun_interface(mtu=67, ipv6=False)
+            with self.assertRaises(ValueError):
+                configure_pod_tun_interface(mtu=65536, ipv6=False)
+
+            cmds_v4: list[list[str]] = []
+            r_fd2, w_fd2 = os.pipe()
+            try:
+                configure_pod_tun_interface(
+                    ipv6=False,
+                    open_fn=lambda _p, _f: r_fd2,
+                    ioctl_fn=lambda _fd, _req, _ifr: b"",
+                    set_blocking_fn=lambda _fd, _b: None,
+                    run_cmd=lambda cmd, **_kw: cmds_v4.append(cmd),
+                    ping_group_path=pg,
+                )
+                self.assertFalse(any("-6" in c for c in cmds_v4))
+            finally:
+                os.close(r_fd2)
+                os.close(w_fd2)
+
+            def _raise_ioctl_err(_fd: int, _req: int, _ifr: bytes) -> bytes:
+                raise OSError("ioctl failed")
+
+            r_fd3, w_fd3 = os.pipe()
+            try:
+                with self.assertRaises(OSError):
+                    configure_pod_tun_interface(
+                        open_fn=lambda _p, _f: r_fd3,
+                        ioctl_fn=_raise_ioctl_err,
+                        ping_group_path=pg,
+                    )
+            finally:
+                os.close(w_fd3)
+
+        # build_tun_bridge_nsenter_argv validation, -IB script invocation, and subprocess checkout test
+        import subprocess
+        import sys
+
+        argv_v6 = build_tun_bridge_nsenter_argv(
+            1234, 5678, 0, Path("/run/user/1000/tun"), Path("/run/user/1000/nonce/tun.nonce"), ipv6=True
+        )
+        self.assertIn("--router-pid", argv_v6)
+        self.assertNotIn("-m", argv_v6)
+        self.assertNotIn("--no-ipv6", argv_v6)
+        sep_idx = argv_v6.index("--")
+        py_argv = argv_v6[sep_idx + 1 : sep_idx + 4]
+        proc = subprocess.run([*py_argv, "--help"], cwd="/", env={}, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv_v4 = build_tun_bridge_nsenter_argv(
+            1234, 5678, 0, Path("/run/user/1000/tun"), Path("/run/user/1000/nonce/tun.nonce"), ipv6=False
+        )
+        self.assertIn("--no-ipv6", argv_v4)
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(0, 5678, 0, Path("/a"), Path("/b"))
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, -1, Path("/a"), Path("/b"))
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, 0, Path("rel"), Path("/b"))
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, 0, Path("/a"), Path("/b"), python_bin="python3")
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, 0, Path("/a"), Path("/b"), script_path=Path("rel.py"))
+        with self.assertRaises(ValueError):
+            build_tun_bridge_nsenter_argv(1, 2, 0, Path("/a"), Path("/b"), mtu=1000, ipv6=True)
+
+    def test_tun_bridge_cli_and_module_entrypoint(self) -> None:
+        import contextlib
+        import io
+        import runpy
+        import signal
+        import sys
+        from oc_egress import tun_bridge as tb_mod
+        from oc_egress.tun_bridge import TunPumpStats, run_tun_bridge_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tun_dir = root / "tun"
+            tun_dir.mkdir()
+            nonce_path = root / "tun.nonce"
+            nonce_path.write_text(("ef" * 32) + "\n", encoding="ascii")
+            base_argv = [
+                "--router-pid",
+                "1234",
+                "--expected-uid",
+                "1000",
+                "--tun-dir",
+                os.fspath(tun_dir),
+                "--nonce-file",
+                os.fspath(nonce_path),
+                "--mtu",
+                "1500",
+                "--no-ipv6",
+            ]
+
+            from collections.abc import Callable
+
+            installed: dict[int, Callable[[int, object], None]] = {}
+            closed_fds: list[int] = []
+            fake_sock = MagicMock()
+
+            def _capture_sig(sig: int, handler: Callable[[int, object], None]) -> None:
+                installed[sig] = handler
+
+            def _pump(tun_fd: int, uds_sock: object, stop_event: threading.Event, *, mtu: int) -> TunPumpStats:
+                self.assertEqual(tun_fd, 77)
+                self.assertIs(uds_sock, fake_sock)
+                self.assertEqual(mtu, 1500)
+                installed[signal.SIGTERM](signal.SIGTERM, None)
+                self.assertTrue(stop_event.is_set())
+                return TunPumpStats()
+
+            # Uses XDG_RUNTIME_DIR default root when allowed_root is omitted
+            with (
+                patch.dict(os.environ, {"XDG_RUNTIME_DIR": os.fspath(root)}),
+                patch("oc_egress.tun_bridge.signal.signal", side_effect=_capture_sig),
+            ):
+                rc = run_tun_bridge_cli(
+                    base_argv,
+                    connect_fn=lambda *_a: fake_sock,
+                    configure_fn=lambda **_kw: 77,
+                    pump_fn=_pump,
+                    close_fd_fn=closed_fds.append,
+                    install_signals=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(closed_fds, [77])
+            fake_sock.setblocking.assert_called_with(False)
+            fake_sock.close.assert_called_once()
+
+            # Pre-connect MTU validation fails before connect_fn is invoked
+            connect_mock = MagicMock()
+            with self.assertRaises(ValueError):
+                run_tun_bridge_cli(
+                    [
+                        "--router-pid", "1234", "--expected-uid", "1000",
+                        "--tun-dir", os.fspath(tun_dir), "--nonce-file", os.fspath(nonce_path),
+                        "--mtu", "1200",
+                    ],
+                    allowed_root=root,
+                    connect_fn=connect_mock,
+                    install_signals=False,
+                )
+            connect_mock.assert_not_called()
+
+            # Runtime-root containment and missing XDG_RUNTIME_DIR fail closed
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}, clear=False), self.assertRaises(PermissionError):
+                run_tun_bridge_cli(base_argv, connect_fn=connect_mock, install_signals=False)
+            sym_nonce = root / "sym.nonce"
+            sym_nonce.symlink_to(nonce_path)
+            for bad_path in (Path("rel"), root / ".." / "etc" / "passwd", sym_nonce, Path("/etc/passwd"), root):
+                with self.assertRaises(PermissionError):
+                    tb_mod._resolve_under_root(bad_path, root)
+
+            # Failure during configure_fn closes uds_sock without closing non-existent tun_fd
+            fake_sock2 = MagicMock()
+
+            def _fail_cfg(**_kw: object) -> int:
+                raise OSError("tun open failed")
+
+            with self.assertRaises(OSError):
+                run_tun_bridge_cli(
+                    base_argv,
+                    allowed_root=root,
+                    connect_fn=lambda *_a: fake_sock2,
+                    configure_fn=_fail_cfg,
+                    pump_fn=_pump,
+                    close_fd_fn=closed_fds.append,
+                    install_signals=False,
+                )
+            fake_sock2.close.assert_called_once()
+
+            # Direct script execution via runpy.run_path exercises __package__ bootstrap + __main__
+            assert tb_mod.__file__ is not None
+            orig_path = list(sys.path)
+            try:
+                with (
+                    patch.object(sys, "argv", [tb_mod.__file__, "--help"]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        runpy.run_path(tb_mod.__file__, run_name="__main__")
+                    self.assertEqual(cm.exception.code, 0)
+            finally:
+                sys.path[:] = orig_path
+
+
 if __name__ == "__main__":
     unittest.main()

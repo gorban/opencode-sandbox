@@ -18,6 +18,7 @@ AF_INET = 2
 AF_INET6 = 10
 AF_NETLINK = 16
 NETLINK_ROUTE = 0
+NETLINK_NETFILTER = 12
 
 _SYSCALL_SOCKET = "socket"
 _KEY_NAMES = "names"
@@ -79,39 +80,45 @@ def _strip_socket_rules(syscalls: list[Any]) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _build_socket_family_rules() -> list[dict[str, Any]]:
+def _build_socket_family_rules(extra_netlink_protocols: tuple[int, ...] = ()) -> list[dict[str, Any]]:
     # Exact 64-bit SCMP_CMP_EQ rules:
     # - socket + socketpair for AF_UNIX, AF_INET, AF_INET6
-    # - socket ONLY for AF_NETLINK + NETLINK_ROUTE (blocks NETLINK_AUDIT=9 and (1<<32)|9)
+    # - socket ONLY for AF_NETLINK + NETLINK_ROUTE (and optional NETLINK_NETFILTER for dind);
+    #   blocks NETLINK_AUDIT=9 and (1<<32)|9
     # - explicit EPERM deny for io_uring_* and kernel keyring syscalls
     # Never append a trailing unconditional SCMP_ACT_ERRNO rule for socket/socketpair;
     # non-matching families fall through to defaultAction == SCMP_ACT_ERRNO.
-    return [
+    netlink_protocols = (NETLINK_ROUTE, *extra_netlink_protocols)
+    rules: list[dict[str, Any]] = [
         {
             _KEY_NAMES: [_SYSCALL_SOCKET, "socketpair"],
             _KEY_ACTION: _ACT_ALLOW,
             "args": [{_KEY_INDEX: 0, _KEY_VALUE: family, "op": _CMP_EQ}],
         }
         for family in (AF_UNIX, AF_INET, AF_INET6)
-    ] + [
-        {
-            _KEY_NAMES: [_SYSCALL_SOCKET],
-            _KEY_ACTION: _ACT_ALLOW,
-            "args": [
-                {_KEY_INDEX: 0, _KEY_VALUE: AF_NETLINK, "op": _CMP_EQ},
-                {_KEY_INDEX: 2, _KEY_VALUE: NETLINK_ROUTE, "op": _CMP_EQ},
-            ],
-        },
+    ]
+    for proto in netlink_protocols:
+        rules.append(
+            {
+                _KEY_NAMES: [_SYSCALL_SOCKET],
+                _KEY_ACTION: _ACT_ALLOW,
+                "args": [
+                    {_KEY_INDEX: 0, _KEY_VALUE: AF_NETLINK, "op": _CMP_EQ},
+                    {_KEY_INDEX: 2, _KEY_VALUE: proto, "op": _CMP_EQ},
+                ],
+            }
+        )
+    rules.append(
         {
             _KEY_NAMES: list(DENIED_EPERM_SYSCALLS),
             _KEY_ACTION: _ACT_ERRNO,
             "errnoRet": 1,
-        },
-    ]
+        }
+    )
+    return rules
 
 
-def build_socket_family_seccomp(base_profile: dict[str, Any]) -> dict[str, Any]:
-    """Derive the hardened socket-family seccomp profile from a validated base profile."""
+def _derive_seccomp(base_profile: dict[str, Any], extra_netlink_protocols: tuple[int, ...]) -> dict[str, Any]:
     if not isinstance(base_profile, dict):
         raise ValueError("seccomp base profile must be a JSON object")
     if base_profile.get("defaultAction") != _ACT_ERRNO:
@@ -120,8 +127,18 @@ def build_socket_family_seccomp(base_profile: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(syscalls, list):
         raise ValueError("seccomp base profile must contain a syscalls list")
     derived = copy.deepcopy(base_profile)
-    derived["syscalls"] = _build_socket_family_rules() + _strip_socket_rules(syscalls)
+    derived["syscalls"] = _build_socket_family_rules(extra_netlink_protocols) + _strip_socket_rules(syscalls)
     return derived
+
+
+def build_socket_family_seccomp(base_profile: dict[str, Any]) -> dict[str, Any]:
+    """Derive the hardened socket-family seccomp profile from a validated base profile."""
+    return _derive_seccomp(base_profile, ())
+
+
+def build_dind_socket_family_seccomp(base_profile: dict[str, Any]) -> dict[str, Any]:
+    """Derive the dind seccomp profile adding only NETLINK_NETFILTER=12 for netavark/nft."""
+    return _derive_seccomp(base_profile, (NETLINK_NETFILTER,))
 
 
 def load_base_seccomp(base_path: Path = DEFAULT_BASE_SECCOMP) -> dict[str, Any]:
@@ -133,12 +150,7 @@ def load_base_seccomp(base_path: Path = DEFAULT_BASE_SECCOMP) -> dict[str, Any]:
     return parsed
 
 
-def write_seccomp_profile(
-    dest_path: Path,
-    base_path: Path = DEFAULT_BASE_SECCOMP,
-) -> Path:
-    """Generate and atomically write the socket-family seccomp JSON profile (mode 0600)."""
-    profile = build_socket_family_seccomp(load_base_seccomp(base_path))
+def _write_profile_atomic(dest_path: Path, profile: dict[str, Any]) -> Path:
     encoded = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
     tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
@@ -157,3 +169,21 @@ def write_seccomp_profile(
     os.close(fd)
     os.replace(tmp_path, dest_path)
     return dest_path
+
+
+def write_seccomp_profile(
+    dest_path: Path,
+    base_path: Path = DEFAULT_BASE_SECCOMP,
+) -> Path:
+    """Generate and atomically write the socket-family seccomp JSON profile (mode 0600)."""
+    profile = build_socket_family_seccomp(load_base_seccomp(base_path))
+    return _write_profile_atomic(dest_path, profile)
+
+
+def write_dind_seccomp_profile(
+    dest_path: Path,
+    base_path: Path = DEFAULT_BASE_SECCOMP,
+) -> Path:
+    """Generate and atomically write the dind socket-family seccomp JSON profile (mode 0600)."""
+    profile = build_dind_socket_family_seccomp(load_base_seccomp(base_path))
+    return _write_profile_atomic(dest_path, profile)

@@ -485,19 +485,41 @@ class LinuxNetlinkHostView:
             self._mcast_sock.close()
 
 
+ALLOWED_UDS_SOCK_TYPES: frozenset[int] = frozenset({
+    socket.SOCK_STREAM,
+    getattr(socket, "SOCK_SEQPACKET", 5),
+})
+
+
+def _validate_uds_connect_args(
+    expected_relay_pid: int,
+    sock_name: str,
+    expected_uid: int | None,
+    sock_type: int,
+) -> int:
+    if not isinstance(expected_relay_pid, int) or isinstance(expected_relay_pid, bool) or expected_relay_pid <= 0:
+        raise ValueError("expected_relay_pid must be a positive integer")
+    if not sock_name or "/" in sock_name or sock_name in (".", ".."):
+        raise ValueError("sock_name must be a single path segment")
+    if isinstance(sock_type, bool) or sock_type not in ALLOWED_UDS_SOCK_TYPES:
+        raise ValueError(f"unsupported UDS sock_type: {sock_type!r}")
+    if expected_uid is None:
+        return os.getuid()
+    if not isinstance(expected_uid, int) or isinstance(expected_uid, bool) or expected_uid < 0:
+        raise ValueError("expected_uid must be a non-negative integer")
+    return expected_uid
+
+
 def connect_control_uds_safe(
     ctrl_dir: Path,
     sock_name: str,
     expected_relay_pid: int,
     expected_uid: int | None = None,
     timeout_s: float = CONTROL_RPC_TIMEOUT_S,
+    sock_type: int = socket.SOCK_STREAM,
 ) -> socket.socket:
     """Symlink-free O_PATH|O_NOFOLLOW + /proc/self/fd connect with mandatory SO_PEERCRED check."""
-    if not isinstance(expected_relay_pid, int) or isinstance(expected_relay_pid, bool) or expected_relay_pid <= 0:
-        raise ValueError("expected_relay_pid must be a positive integer")
-    if not sock_name or "/" in sock_name or sock_name in (".", ".."):
-        raise ValueError("sock_name must be a single path segment")
-    target_uid = os.getuid() if expected_uid is None else expected_uid
+    target_uid = _validate_uds_connect_args(expected_relay_pid, sock_name, expected_uid, sock_type)
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     dir_fd = os.open(os.fspath(ctrl_dir), dir_flags)
     try:
@@ -510,7 +532,7 @@ def connect_control_uds_safe(
             raise PermissionError("control path is not a Unix domain socket")
         if st.st_uid != target_uid:
             raise PermissionError(f"control socket owner uid mismatch: {st.st_uid} != {target_uid}")
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_UNIX, sock_type)
         try:
             sock.settimeout(timeout_s)
             sock.connect(f"/proc/self/fd/{path_fd}")
