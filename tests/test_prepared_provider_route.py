@@ -69,6 +69,7 @@ from oc_providers.prepared_route import (
     project_prepared_route,
 )
 from oc_providers import ordinary_composer as composer
+from oc_providers import ordinary_generation_switch as switch
 from oc_providers import ordinary_selected_route, worker_handoff
 from oc_providers.worker_handoff import (
     WorkerHandoffError,
@@ -1841,6 +1842,420 @@ class WorkerHandoffRefusalTests(_HandoffFixture, unittest.TestCase):
                 self.receive()
             relayed.result()
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+
+class _SwitchIssuer:
+    """Independently owned test ledger, allocator and grant sink."""
+
+    def __init__(self):
+        self.fence = Lock()
+        self.epoch = switch._HoldEpoch("canonical-authority", "ledger-incarnation", "revision-0")
+        self.scope = "7" * 64
+        self.holds = set()
+        self.allocations = []
+        self.grants = []
+        self.retired = []
+        self.closed = False
+        self.expected_release = None
+        self.change_count = 0
+
+    def proof(self, successor):
+        with self.fence:
+            return switch._ScopeProof(successor, self.epoch, (self.scope,), True, self.scope not in self.holds)
+
+    def change_hold(self, scope, present):
+        with self.fence:
+            if present:
+                self.holds.add(scope)
+            else:
+                self.holds.discard(scope)
+            self.change_count += 1
+            self.epoch = replace(self.epoch, revision=f"revision-{self.change_count}")
+
+    def _current(self, release):
+        return (release is self.expected_release and not self.closed and release.scopes.epoch == self.epoch
+                and not self.holds.intersection(release.scopes.canonical_scopes))
+
+    def precheck(self, release):
+        with self.fence:
+            return self._current(release)
+
+    def allocate(self, release, *, lost_reply=False):
+        with self.fence:
+            if not self._current(release) or self.allocations:
+                self.closed = True
+                return None
+            allocated = release.successor.generation
+            self.allocations.append(allocated)
+            if lost_reply:
+                self.closed = True
+                return None
+            return allocated
+
+    def issue(self, release, allocation):
+        with self.fence:
+            if (self._current(release) and len(self.allocations) == 1
+                    and allocation is self.allocations[0] and allocation is release.successor.generation):
+                self.grants.append(object())
+                self.closed = True
+                return self.grants[0]
+            if self.allocations and not self.grants and not self.retired:
+                self.retired.append(self.allocations[0])
+            self.closed = True
+            return None
+
+
+class _SwitchCase:
+    def __init__(self, collected, held, selection, approval, *, submit=True):
+        self.composer = _ComposerCase(collected, held, selection)
+        if submit:
+            self.composer.arm()
+            self.composer.replace_prompt(b"private prompt")
+            self.composer.session.enter(self.composer.owner, self.composer.enter_event())
+            self.consumed = switch._Consumed("owner-consumed-transaction",
+                                            self.composer.session.take_submission(self.composer.owner))
+        self.owner = self.composer.owner
+        self.now = replace(self.composer.now, nanoseconds=20)
+        self.pins = switch._SwitchPins(
+            "foreground", "workspace", "attempt", self.composer.pins.input_epoch, "canonical-authority",
+            self.generation("parked", "1" * 64, "2" * 64, grants=("old-grant",)),
+            self.generation("discovery", selection.context.placement_digest, "3" * 64, keyless=True),
+            replace(self.now, nanoseconds=100),
+        )
+        generation = replace(self.generation("successor", approval.binding.placement_digest, "4" * 64),
+                             process=approval.binding.worker_incarnation)
+        self.successor = switch._Successor(generation, approval.binding)
+        self.ledger = _SwitchIssuer()
+        self.claims = []
+        self.current_override = {}
+        self.read_override = None
+        self.barrier = self.new_barrier()
+
+    @staticmethod
+    def generation(prefix, placement, custody, *, keyless=False, grants=()):
+        return switch._Generation(
+            f"{prefix}-generation", f"{prefix}-process", f"{prefix}-slot",
+            None if keyless else f"{prefix}-relay", f"{prefix}-session", (f"{prefix}-endpoint",), grants,
+            f"{prefix}-home", f"{prefix}-xdg", f"{prefix}-runtime", f"{prefix}-terminal",
+            placement, custody, f"{prefix}-authority",
+        )
+
+    def claim(self, pins, consumed):
+        if pins is not self.pins or consumed is not self.consumed or self.claims:
+            return False
+        self.claims.append(consumed.transaction)
+        return True
+
+    def observe(self, pins, successor):
+        if self.read_override is not None:
+            return self.read_override()
+        proof = self.ledger.proof(successor) if successor is not None else None
+        return replace(switch._Readback(pins, self.now, True, True, False, True, True, proof),
+                       **self.current_override)
+
+    def new_barrier(self, **overrides):
+        arguments = dict(owner=self.owner, pins=self.pins, claim_consumed=self.claim, require_current=self.observe)
+        arguments.update(overrides)
+        return switch._GenerationSwitch(**arguments)
+
+    def retirement(self, generation, start):
+        moments = tuple(replace(self.now, nanoseconds=start + index) for index in range(4))
+        return switch._Retirement(
+            self.pins, generation, generation.retirement_authority, f"{generation.generation}-release",
+            generation.custody_digest, *moments, True,
+        )
+
+    def begin(self):
+        self.barrier.begin_replacement(self.owner, self.consumed)
+        self.parked = self.retirement(self.pins.parked, 25)
+        self.discovery = self.retirement(self.pins.switcher, 21)
+        self.now = replace(self.now, nanoseconds=30)
+
+    def finish(self, **overrides):
+        observations = dict(parked=self.parked, switcher=self.discovery, successor=self.successor)
+        observations.update(overrides)
+        return self.barrier.finish_replacement(self.owner, **observations)
+
+
+class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase):
+    def make_switch(self, kind="claude", **overrides):
+        return _SwitchCase(*self.make_case(kind), **overrides)
+
+    def assert_switch_refused(self, call, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_generation_switch_refused$"):
+            call(*args, **kwargs)
+
+    def test_consumed_switch_releases_one_private_binding_without_minting_effects(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_switch(kind)
+                with patch.object(composer._Composer, "take_submission", side_effect=AssertionError) as duplicate:
+                    case.begin()
+                    release = case.finish()
+                    duplicate.assert_not_called()
+                self.assertIs(release.selection, case.composer.selection)
+                self.assertIs(release.parked, case.parked)
+                self.assertIs(release.switcher, case.discovery)
+                self.assertIs(release.successor, case.successor)
+                self.assertEqual(case.claims, [release.transaction])
+                self.assertFalse(case.ledger.allocations or case.ledger.grants)
+                for obj in (release, case.barrier, case.consumed, case.pins, release.scopes,
+                            release.scopes.epoch, case.successor, case.parked, case.pins.parked,
+                            case.observe(case.pins, None)):
+                    for secret in ("private prompt", "old-grant", case.consumed.transaction):
+                        self.assertNotIn(secret, repr(obj))
+                self.assert_switch_refused(case.finish)
+                other_barrier = case.new_barrier()
+                self.assert_switch_refused(other_barrier.begin_replacement, case.owner, case.consumed)
+
+    def test_abandonment_needs_only_exact_switcher_and_no_submission(self):
+        case = self.make_switch(submit=False)
+        self.assertIsNone(case.barrier.begin_abandonment(case.owner))
+        observed = case.retirement(case.pins.switcher, 21)
+        case.now = replace(case.now, nanoseconds=24)
+        self.assertIsNone(case.barrier.finish_abandonment(case.owner, observed))
+        self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+        self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, observed)
+        case = self.make_switch(submit=False)
+        case.barrier.begin_abandonment(case.owner)
+        self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, case.retirement(case.pins.parked, 21))
+
+    def test_rejects_invalid_pins_and_generations(self):
+        case = self.make_switch()
+        bad_switchers = (
+            replace(case.pins.switcher, relay="unexpected-relay"),
+            replace(case.pins.switcher, grants=("unexpected-grant",)),
+            replace(case.pins.switcher, home=case.pins.parked.home),
+            replace(case.pins.switcher, custody_digest=case.pins.parked.custody_digest),
+            replace(case.pins.switcher, endpoints=()),
+            replace(case.pins.switcher, endpoints=["controller"]),
+            replace(case.pins.switcher, grants=["grant"]),
+            replace(case.pins.switcher, home=case.pins.switcher.xdg),
+            replace(case.pins.switcher, runtime="invalid/spelling"),
+            replace(case.pins.switcher, placement_digest="invalid"),
+            replace(case.pins.switcher, custody_digest="invalid"),
+            replace(case.pins.switcher, retirement_authority="invalid/scope"),
+        )
+        for bad in bad_switchers:
+            self.assert_switch_refused(case.new_barrier, pins=replace(case.pins, switcher=bad))
+        for pins in (None, replace(case.pins, cutoff=object()), replace(case.pins, foreground="")):
+            self.assert_switch_refused(case.new_barrier, pins=pins)
+        for options in ({"owner": object()}, {"claim_consumed": None}, {"require_current": None}):
+            self.assert_switch_refused(case.new_barrier, **options)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_switch_refused, case.new_barrier).result()
+
+    def test_rejects_unrecognized_or_inconsistent_consumption(self):
+        case = self.make_switch()
+        consumed = case.consumed
+        submission = consumed.submission
+        alternate_row = next(row for row in case.composer.held.catalog.rows if row is not submission.row)
+        selection = submission.selection
+        stale_selection = replace(selection, context=replace(selection.context, placement_digest="9" * 64))
+        wrong_input = replace(submission.pins, input_epoch="different-input")
+        readings = {
+            "type": None,
+            "transaction": replace(consumed, transaction=""),
+            "missing submission": replace(consumed, submission=None),
+            "wrong row": replace(consumed, submission=replace(submission, row=alternate_row)),
+            "wrong input": replace(consumed, submission=replace(submission, pins=wrong_input)),
+            "wrong placement": replace(consumed, submission=replace(submission, selection=stale_selection)),
+            "copied receipt": replace(consumed),
+        }
+        for name, evidence in readings.items():
+            with self.subTest(name=name):
+                barrier = case.new_barrier()
+                self.assert_switch_refused(barrier.begin_replacement, case.owner, evidence)
+                self.assert_switch_refused(barrier.begin_replacement, case.owner, consumed)
+        self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+
+    def test_rejects_wrong_clock_and_unsafe_current_readback(self):
+        case = self.make_switch()
+        now = case.now
+        for invalid in (replace(now, nanoseconds=1), replace(now, boot_id="foreign"),
+                        replace(now, resume_epoch="foreign"), case.pins.cutoff):
+            case.now = invalid
+            self.assert_switch_refused(case.new_barrier().begin_replacement, case.owner, case.consumed)
+        case.now = now
+        overrides = dict(
+            continuous=False, stopped=True, foreground_current=False, parked_fenced=False, switcher_keyless=False,
+            pins=replace(case.pins),
+        )
+        for name, value in overrides.items():
+            with self.subTest(name=name):
+                case.current_override = {name: value}
+                self.assert_switch_refused(case.new_barrier().begin_replacement, case.owner, case.consumed)
+        case.read_override = lambda: None
+        self.assert_switch_refused(case.new_barrier().begin_replacement, case.owner, case.consumed)
+        self.assertFalse(case.claims or case.ledger.allocations or case.ledger.grants)
+
+    def test_refuses_rewound_readback_after_the_single_owner_claim(self):
+        case = self.make_switch()
+
+        def claim_then_rewind(pins, evidence):
+            accepted = case.claim(pins, evidence)
+            case.now = replace(case.now, nanoseconds=19)
+            return accepted
+
+        barrier = case.new_barrier(claim_consumed=claim_then_rewind)
+        self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
+        self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
+        self.assertEqual(case.claims, [case.consumed.transaction])
+
+    def test_rejects_crossed_incomplete_or_nonchronological_retirement(self):
+        for variant in ("absent", "crossed", "foreign_pins", "producer", "release_id", "digest",
+                        "observation", "reversed", "predates_begin", "replayed_id", "replayed_digest", "future"):
+            with self.subTest(variant=variant):
+                case = self.make_switch()
+                case.begin()
+                parked, discovery = case.parked, case.discovery
+                candidates = {
+                    "absent": None,
+                    "crossed": parked,
+                    "foreign_pins": replace(discovery, pins=replace(case.pins, attempt="different")),
+                    "producer": replace(discovery, producer=case.pins.parked.retirement_authority),
+                    "release_id": replace(discovery, release_id=""),
+                    "digest": replace(discovery, receipt_digest="wrong"),
+                    "observation": replace(discovery, observation_complete=False),
+                    "reversed": replace(discovery, quiescent=discovery.endpoints_closed),
+                    "predates_begin": replace(discovery, requested=replace(discovery.requested, nanoseconds=19)),
+                    "replayed_id": replace(discovery, release_id=parked.release_id),
+                    "replayed_digest": replace(discovery, receipt_digest=parked.receipt_digest),
+                    "future": replace(discovery, custody_released=replace(discovery.custody_released, nanoseconds=31)),
+                }
+                self.assert_switch_refused(case.finish, switcher=candidates[variant])
+                self.assert_switch_refused(case.finish)
+
+    def test_abandonment_refuses_release_newer_than_readback(self):
+        case = self.make_switch(submit=False)
+        case.barrier.begin_abandonment(case.owner)
+        receipt = case.retirement(case.pins.switcher, 28)
+        self.assert_switch_refused(case.barrier.finish_abandonment, case.owner, receipt)
+
+    def test_rejects_nonfresh_or_unapproved_successor_and_scope(self):
+        for variant in ("type", "binding_type", "session", "custody", "grant", "placement",
+                        "old_placement", "worker", "route", "model", "proof", "crossed",
+                        "ineligible", "overlap", "epoch", "authority", "revision", "empty_scopes", "weird_scopes",
+                        "non_digest_scope", "duplicate_scope"):
+            with self.subTest(variant=variant):
+                case = self.make_switch()
+                case.begin()
+                target = case.successor
+                generation, binding = target.generation, target.binding
+                candidates = {
+                    "type": None,
+                    "binding_type": replace(target, binding=None),
+                    "session": replace(target, generation=replace(generation, session=case.pins.parked.session)),
+                    "custody": replace(target, generation=replace(generation, custody_digest=case.pins.parked.custody_digest)),
+                    "grant": replace(target, generation=replace(generation, grants=("different-grant",))),
+                    "placement": replace(target, binding=replace(binding, placement_digest="5" * 64)),
+                    "old_placement": switch._Successor(
+                        replace(generation, placement_digest=case.pins.parked.placement_digest),
+                        replace(binding, placement_digest=case.pins.parked.placement_digest),
+                    ),
+                    "worker": replace(target, binding=replace(binding, worker_incarnation="different-worker")),
+                    "route": replace(target, binding=replace(binding, registration=replace(binding.registration, label="other"))),
+                    "model": replace(target, binding=replace(binding, model="other-model")),
+                }
+                proof = case.ledger.proof(target)
+                replacements = {
+                    "proof": None,
+                    "crossed": replace(proof, successor=replace(target)),
+                    "ineligible": replace(proof, eligible=False),
+                    "overlap": replace(proof, disjoint=False),
+                    "epoch": replace(proof, epoch=None),
+                    "authority": replace(proof, epoch=replace(proof.epoch, authority="foreign-ledger")),
+                    "revision": replace(proof, epoch=replace(proof.epoch, revision="")),
+                    "empty_scopes": replace(proof, canonical_scopes=()),
+                    "weird_scopes": replace(proof, canonical_scopes=[case.ledger.scope]),
+                    "non_digest_scope": replace(proof, canonical_scopes=("unknown",)),
+                    "duplicate_scope": replace(proof, canonical_scopes=(case.ledger.scope, case.ledger.scope)),
+                }
+                if variant in replacements:
+                    case.current_override["scopes"] = replacements[variant]
+                self.assert_switch_refused(case.finish, successor=candidates.get(variant, target))
+                self.assert_switch_refused(case.finish)
+
+    def test_original_interrupt_thread_and_caught_reentry_are_fail_closed(self):
+        case = self.make_switch()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_switch_refused, case.barrier.begin_replacement, case.owner, case.consumed).result()
+        case.begin()
+        self.assertTrue(case.finish())
+        for interruption in (KeyboardInterrupt(), SystemExit()):
+            case = self.make_switch()
+
+            def interrupt():
+                raise interruption
+
+            case.read_override = interrupt
+            with self.assertRaises(type(interruption)) as context:
+                case.barrier.begin_replacement(case.owner, case.consumed)
+            self.assertIs(context.exception, interruption)
+            self.assert_switch_refused(case.barrier.begin_replacement, case.owner, case.consumed)
+        case = self.make_switch()
+        case.begin()
+
+        def reenter():
+            self.assert_switch_refused(case.finish)
+            return switch._Readback(case.pins, case.now, True, True, False, True, True, None)
+
+        case.read_override = reenter
+        self.assert_switch_refused(case.finish)
+        self.assert_switch_refused(case.finish)
+        case = self.make_switch()
+        self.assert_switch_refused(case.barrier.begin_replacement, self.make_switch().owner, case.consumed)
+
+    def issue_case(self):
+        case = self.make_switch()
+        case.ledger.change_hold("6" * 64, True)
+        case.begin()
+        release = case.finish()
+        case.ledger.expected_release = release
+        return case, release
+
+    def test_allocator_and_grant_recheck_real_hold_epoch_after_early_success(self):
+        for realloc in (False, True):
+            with self.subTest(allocate_first=realloc):
+                case, release = self.issue_case()
+                issuer = case.ledger
+                self.assertTrue(issuer.precheck(release))
+                if realloc:
+                    allocation = issuer.allocate(release)
+                with ThreadPoolExecutor() as independent_hold_writer:
+                    independent_hold_writer.submit(issuer.change_hold, issuer.scope, True).result()
+                if realloc:
+                    self.assertIsNone(issuer.issue(release, allocation))
+                    self.assertEqual(issuer.allocations, [case.successor.generation])
+                    self.assertEqual(issuer.retired, issuer.allocations)
+                else:
+                    self.assertIsNone(issuer.allocate(release))
+                    self.assertFalse(issuer.allocations)
+                self.assertFalse(issuer.grants)
+
+    def test_issuer_effects_are_reachable_once_and_refuse_lost_ack_or_epoch_reuse(self):
+        case, release = self.issue_case()
+        issuer = case.ledger
+        allocation = issuer.allocate(release)
+        self.assertIsNotNone(issuer.issue(release, allocation))
+        self.assertIsNone(issuer.issue(release, allocation))
+        self.assertEqual(len(issuer.grants), 1)
+        self.assertIsNone(issuer.allocate(release))
+        case, release = self.issue_case()
+        case.ledger.change_hold(case.ledger.scope, True)
+        case.ledger.change_hold(case.ledger.scope, False)
+        self.assertIsNone(case.ledger.allocate(release))
+        self.assertFalse(case.ledger.allocations)
+        case, release = self.issue_case()
+        self.assertIsNone(case.ledger.allocate(release, lost_reply=True))
+        self.assertIsNone(case.ledger.allocate(release))
+        self.assertEqual(case.ledger.allocations, [case.successor.generation])
+        self.assertFalse(case.ledger.grants)
+        case, release = self.issue_case()
+        case.ledger.allocate(release)
+        self.assertIsNone(case.ledger.issue(release, replace(case.successor.generation)))
+        self.assertEqual(case.ledger.retired, [case.successor.generation])
+        self.assertFalse(case.ledger.grants)
 
 
 if __name__ == "__main__":
