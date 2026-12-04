@@ -298,16 +298,19 @@ def checked_reports(directory, receipt, inputs=None):
         reports.append((coverage.GENERIC_REPORT, coverage.GENERIC_REPORT, generic_digest))
     elif generic_digest is not None:
         fail('Generic coverage was supplied without a configured cohort')
+    mismatch = ('The validated report does not match its receipt' if inputs is None
+                else 'The report changed after validation')
     for filename, target, digest in reports:
         data = read_bytes(directory / filename, coverage.REPORT_LIMIT)
         if sha256(data).hexdigest() != digest:
-            fail('The validated report does not match its receipt' if inputs is None
-                 else 'The report changed after validation')
-        if inputs is not None:
-            with (inputs / target).open('xb') as stream:
-                stream.write(data)
-            if sha256(read_bytes(inputs / target, coverage.REPORT_LIMIT)).hexdigest() != digest:
-                fail('The scanner report copy does not match its receipt')
+            fail(mismatch)
+        if inputs is None:
+            continue
+        copy = inputs / target
+        with copy.open('xb') as stream:
+            stream.write(data)
+        if sha256(read_bytes(copy, coverage.REPORT_LIMIT)).hexdigest() != digest:
+            fail('The scanner report copy does not match its receipt')
 
 
 def receipt_revision(receipt, base=None):
