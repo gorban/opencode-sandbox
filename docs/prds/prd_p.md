@@ -13,7 +13,8 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
 - [ ] Start without a hosted extensions store, publisher accounts, payments, reviews, update
       service, or remote installation. Free listings and a hosted store may be considered later.
 - [ ] Make the first slice reversible: the operator can disable an extension and remove its local
-      registration. Specify separately what happens to extension-owned data before implementation.
+      registration. `(decision needed)` Specify separately what happens to extension-owned data
+      before implementation.
 - [x] **Target confirmed** (operator decision, 2026-12-04; PR `#338`): extensions are packages
       for oc-sandbox and its operator dashboard. “Load unpacked” describes the local install
       model. Extensions installed inside a sandbox browser are outside this PRD.
@@ -43,16 +44,20 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
       interface: commands/tools, workflows, provider adapters, dashboard surfaces, and data
       imports. Record for each point the owner, process boundary, input/output contract, grant
       needed, revocation behavior, and whether it should be extensible at all.
-- [ ] Keep existing authority boundaries while that inventory is open. In particular, the
-      operator dashboard is isolated from third-party browser extensions
-      ([PRD I1](prd_i1.md#dashboard)); `oc-ui@1` uses a closed host-rendered component catalog
-      ([PRD N3](prd_n3.md)); and repository OpenCode plugins are excluded from trusted launches
-      ([PRD L](prd_l.md)). Any change to these rules requires its own reviewed design decision.
+- [ ] Preserve the required trust boundaries while that inventory is open. [PRD I1](prd_i1.md#dashboard)
+      requires isolating the operator dashboard from third-party browser extensions;
+      [PRD N3](prd_n3.md) requires a closed host-rendered `oc-ui@1` component catalog.
+      [PRD L](prd_l.md) requires managed-tier workspace plugin lockout, but its enforcement in
+      live OpenCode v2 remains unqualified. Do not treat that lockout as an established runtime
+      guard or as the sole isolation for extensions. Changing these design rules requires a
+      separate reviewed decision.
 - [ ] Do a threat model and Gate 1 walkthrough for local loading before implementation: manifest
       parsing, path and symlink handling, code provenance, execution placement, capability grants,
       persistence, updates, disable/removal, and recovery after a bad extension. A folder chosen
       by the operator is still untrusted input. No extension code executes as the trusted host or
-      receives dashboard approval or secret capabilities merely because it was loaded.
+      receives dashboard approval or secret capabilities merely because it was loaded. Refuse
+      unpacked paths and symlinks that resolve through the agent-writable sandbox home; keep local
+      registration state in host-trusted directories that cannot resolve through that home.
 - [ ] Decide which existing modules need interfaces only after the extension-point inventory.
       Avoid a broad refactor ahead of the first concrete extension use case; specify the smallest
       versioned interface and compatibility test for each chosen point.
@@ -63,8 +68,9 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
       management, local search, and future web-discovery card specimens to a later
       design supplement. This is independent of the current workflow-screen council and does not
       block that round.
-- [ ] **Architecture Gate 1:** select one useful first extension point, map its trust boundary,
-      write normal/failure/recovery pseudocode and tests, and obtain security and general review
+- [ ] **Architecture Gate 1:** `(decision needed)` Select one useful first extension point.
+      Map its trust boundary, write normal/failure/recovery pseudocode and tests, and obtain
+      security and general review
       under the [implementation review gates](README.md#implementation-review-gates).
 - [ ] **First implementation:** local unpacked load and management for that reviewed point, with
       no hosted store or remote install. Define acceptance tests only after Gate 1 settles the
