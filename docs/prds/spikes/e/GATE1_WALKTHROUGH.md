@@ -92,7 +92,7 @@ Instead of parsing human-readable `openssl x509 -text`, `tools/oc_tls.py` parses
   4. Signature algorithm OID == `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`); SPKI algorithm OID == `id-ecPublicKey` (`1.2.840.10045.2.1`) with named curve `prime256v1` (`1.2.840.10045.3.1.7`).
   5. Validity: `notBefore <= now < notAfter` and `notAfter - notBefore <= (CA_DAYS + 1) * 86400`.
   6. Subject & Issuer RDNs strictly equal `{O: "oc-sandbox", CN: "oc-sandbox local CA"}` (no extra attributes).
-  7. **Closed X.509v3 extension OID allowlist** (exact set `{2.5.29.19, 2.5.29.15, 2.5.29.30, 2.5.29.14}`; any unknown or duplicate extension fails closed):
+  7. **Closed X.509v3 extension OID allowlist** (exact set `{2.5.29.19, 2.5.29.15, 2.5.29.30, 2.5.29.14}`; rendered `ca.cnf` `[v3_ca]` sets `authorityKeyIdentifier = none` explicitly so OpenSSL 3.5+ never implicitly injects AKI; any unknown or duplicate extension fails closed):
      - `basicConstraints` (`2.5.29.19`): `critical=TRUE`, `cA=TRUE`, `pathLenConstraint=0`.
      - `keyUsage` (`2.5.29.15`): `critical=TRUE`, exact bitmask `{keyCertSign, cRLSign}` (no `digitalSignature` or other bits).
      - `nameConstraints` (`2.5.29.30`): `critical=TRUE`, `permittedSubtrees` contains **exactly** `[dNSName(".oc-sandbox.internal"), dNSName("oc-sandbox.internal")]`, and `excludedSubtrees` contains **exactly** `[iPAddress(b"\x00" * 8), iPAddress(b"\x00" * 32)]` (zero other permitted or excluded subtrees).
@@ -204,7 +204,9 @@ inspect_tls(ca_dir, pod_name, instance_label, sb_home, base_env) -> LeafInfo:
   # Read-only verifier used by `oc-sandbox -x` attach BEFORE `running_agent_current()`:
   # acquires ca.lock, verifies existing CA and existing leaf (without check_renew renewal or
   # any mutation/elevation), and returns exact digests (ca_der_fp, ca_pem_sha, cert_pem_sha,
-  # key_pem_sha). Fails closed if CA or leaf is missing, expired, or tampered.
+  # key_pem_sha). Fails closed if CA or leaf is missing, expired, or tampered. Paired with
+  # read-only `build-agent-bundle --sha256-only` (below) to independently compute and verify
+  # `TLS_BUNDLE_PEM_SHA` on `-x` attach without creating or modifying any Podman secrets.
 ```
 
 #### 3. `install-host-trust` & `remove-host-trust` (Write-Ahead Root System Anchor + `nss_trust.py`)
@@ -223,10 +225,20 @@ nss_results = nss_trust.install_ca(
   runner, ca.cert_path, trusted_ca_dir, writable_targets,
   home=home, xdg_data_home=xdg_data_home, extra_env=base_env,
 )
-# Require every writable target to reach a resolved installed state; fail closed on any failed_* outcome.
+# Match actual `tools/nss_trust.py` resolved install outcomes ("installed", "already_present",
+# "recovered_installed"), and verify a matching owned `state == "installed"` record exists in
+# `trust-record.json` before accepting "already_present" (since `install_ca` also returns
+# "already_present" for an unowned pre-existing cert lacking an ownership record).
+records = nss_trust.load_and_validate_records(trusted_ca_dir, sb_roots)
+owned_installed_dbs = {
+  r["db"] for r in records
+  if r["state"] == "installed" and r["fingerprint"] == ca.der_fingerprint
+}
 for res in nss_results:
-  if res.outcome not in ("installed", "already_installed"):
+  if res.outcome not in ("installed", "already_present", "recovered_installed"):
     raise TlsTrustError(f"NSS trust install failed for {res.db}: {res.outcome} ({res.detail})")
+  if res.outcome == "already_present" and res.db not in owned_installed_dbs:
+    raise TlsTrustError(f"NSS trust target {res.db} has an unowned pre-existing certificate; refusing")
 
 # On teardown (-d -a):
 nss_results = nss_trust.uninstall_all(
@@ -235,8 +247,15 @@ nss_results = nss_trust.uninstall_all(
 )
 # Exhaustive result verification: every tracked target MUST resolve cleanly AND trust-record.json
 # MUST have zero remaining owned entries (tools/nss_trust.py retains entries on failed_remove).
+# Guard `load_and_validate_records` with `os.path.lexists(trusted_ca_dir)` because `uninstall_all`
+# returns [] when $STATE/ca/ does not exist yet (e.g., `-d -a` on a fresh host), whereas
+# `load_and_validate_records` opens `ca_dir` directly and would raise FileNotFoundError.
 unresolved = [r for r in nss_results if r.outcome not in ("removed", "already_gone", "left_untouched")]
-remaining = nss_trust.load_and_validate_records(trusted_ca_dir, sb_roots)
+remaining = (
+  nss_trust.load_and_validate_records(trusted_ca_dir, sb_roots)
+  if os.path.lexists(trusted_ca_dir)
+  else []
+)
 if unresolved or remaining:
   # Keep $STATE/ca/ and trust-record.json intact for retry; never report clean teardown!
   raise TlsTrustError(f"NSS trust removal incomplete: {len(unresolved)} failed, {len(remaining)} retained")
@@ -272,14 +291,14 @@ No shell script, no user-writable checkout script, and no unprivileged-to-root T
     3. Verify **BOTH** `not os.path.lexists(SYSTEM_ANCHOR_DIR / SYSTEM_ANCHOR_NAME)` **AND** for every `fp` in `receipt.owned_fingerprints`, `not bundle_contains_ca_sha256(SYSTEM_EXTRACTED_BUNDLE, fp)`.
     4. Unlink `system-trust.json` ONLY if steps 1–3 all pass. Any failure raises `TlsTrustError` and leaves `$STATE/ca/` + receipts intact for retry.
 
-#### 4. `build-agent-bundle <ca_dir> <sb_home>`
+#### 4. `build-agent-bundle [--sha256-only] <ca_dir> <sb_home>`
 
 Verified directly against the live `oc-agent` image: `/etc/ssl/certs/ca-certificates.crt` is a regular file (`-rw-r--r--`, 178,791 bytes) and `/etc/ssl/cert.pem` is a symlink pointing to `certs/ca-certificates.crt`. Therefore mounting the merged bundle secret onto `/etc/ssl/certs/ca-certificates.crt` (`mode=0444`) serves both paths seamlessly.
 
-To build the merged bundle safely:
+To build or independently verify the merged bundle safely:
 - `oc-sandbox` extracts `/etc/ssl/certs/ca-certificates.crt` from `$AGENT_IMG` via a hardened throwaway container:
   `pm run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges --security-opt "seccomp=$SECCOMP" --ulimit core=0 --pids-limit=32 --memory=128m --read-only --entrypoint cat "$AGENT_IMG" /etc/ssl/certs/ca-certificates.crt`
-- Pipes stdout to `tools/oc_tls.py build-agent-bundle "$CA_DIR" "$SB"`, which enforces a hard `<= 2 MiB` (`BUNDLE_MAX_BYTES`) read cap, parses the base bundle with `nss_trust.extract_strict_pem_blocks` requiring `len(base_blocks) >= 1` (fail closed on empty/corrupt base bundle), appends verified `ca.pem`, and emits the canonical merged PEM (whose exact payload SHA-256 `bundle_pem_sha256` keys `oc-tls-bundle-<bundle_pem_sha12>`).
+- Pipes stdout to `tools/oc_tls.py build-agent-bundle [--sha256-only] "$CA_DIR" "$SB"`, which enforces a hard `<= 2 MiB` (`BUNDLE_MAX_BYTES`) read cap, parses the base bundle with `nss_trust.extract_strict_pem_blocks` requiring `len(base_blocks) >= 1` (fail closed on empty/corrupt base bundle), verifies and appends `ca.pem` (read-only under `ca.lock`), and either emits the canonical merged PEM (for creating/reusing `oc-tls-bundle-<bundle_pem_sha12>`) or prints only its 64-hex `bundle_pem_sha256` (`--sha256-only`, used by `-x` attach for read-only drift verification without mutating secrets or state).
 
 ---
 
@@ -308,7 +327,7 @@ To build the merged bundle safely:
 #### 2. Per-Container Wiring & Live `oc-sandbox` Execution Order / Drift Checks
 
 - **TLS loading order before `running_agent_current()`:**
-  - On **`-x` attach:** Run read-only `tools/oc_tls.py inspect-tls` **before** `running_agent_current()` (so `-x` never creates/renews certs or triggers host-trust elevation) and derive `$agent_pg_tls` from actual attached `$PGC` state (`1` if `$PGC` exists and passes `agent_pg_passfile()`, else `0`), never from CLI `-p`.
+  - On **`-x` attach:** Run read-only `tools/oc_tls.py inspect-tls` (returning `ca_der_fp`, `ca_pem_sha`, `cert_pem_sha`, `key_pem_sha`) AND read-only `build-agent-bundle --sha256-only` (piping `/etc/ssl/certs/ca-certificates.crt` from `$AGENT_IMG` via the hardened `--network=none --read-only` extractor to independently compute and verify `TLS_BUNDLE_PEM_SHA`) **before** `running_agent_current()`, so `-x` never creates/renews certs, never modifies Podman secrets, and never triggers host-trust elevation; derive `$agent_pg_tls` from actual attached `$PGC` state (`1` if `$PGC` exists and passes `agent_pg_passfile()`, else `0`), never from CLI `-p`.
   - On **normal start:** Run `ensure-ca` + `install-host-trust` + `ensure-leaf` + `build-agent-bundle` (under host locks) **before** the pre-pod `running_agent_current()` check so any CA/bundle/leaf drift is refused cleanly before modifying pods or sidecars.
 - **`oc-agent` & `running_agent_current()`:**
   - Mounts `oc-tls-ca-<ca_pem_sha12>` -> `/run/oc-tls/ca.pem` (`0444`), `oc-tls-bundle-<bundle_pem_sha12>` -> `/run/oc-tls/ca-bundle.pem` (`0444`) AND `/etc/ssl/certs/ca-certificates.crt` (`0444`), `${POD}-tls-cert-<cert_pem_sha12>` -> `/run/oc-tls/cert.pem` (`0444`), `${POD}-tls-key-<key_pem_sha12>` -> `/run/oc-tls/key.pem` (`0400`).
@@ -381,7 +400,7 @@ To build the merged bundle safely:
 | Forged/corrupted CA self-signature, ambient system-CA fallback, or weakened extensions | Pure-Python DER ASN.1 verifier + `openssl verify -check_ss_sig -no-CApath -no-CAstore -CAfile ca.pem ca.pem` enforce actual self-sig, exclusive anchor, EC P-256, `ecdsa-with-SHA256`, closed extension OID allowlist (with SKI/AKI binding), exact Option E critical `Name Constraints`, `CA:TRUE, pathlen:0`, validity bounds, and pubkey match | `tests/test_oc_tls.py` rejects tampered CA self-signature, leaf signed by different CA anchor, missing IP exclusions, non-critical NC, extra extension OID, wrong `pathlen`/curve/hash, expired CA, or pubkey mismatch |
 | Out-of-constraint leaf or CN/SAN injection (`evil.example.com`, `127.0.0.1`, `localhost`, `8.8.8.8`, `2001:db8::1`) | Strict canonical hostname allowlist + no `$ENV` config injection + DER ASN.1 closed-profile check + `openssl verify -no-CApath -no-CAstore -CAfile ca.pem -purpose sslserver -verify_hostname` | `tests/test_oc_tls.py` runs full Option E spike matrix assertions (accepts `oc-sandbox.internal` & `feat-a.oc-sandbox.internal`; rejects `evil.example.com`, `8.8.8.8`, `2001:db8::1`, `127.0.0.1` CN & SAN, `localhost`, CA-twin chain, unconstrained intermediate) |
 | Privilege escalation / TOCTOU / staging debris in elevated system trust anchor install or interrupted rollover | Non-shell `/usr/bin/python3 -I -c <fixed_inline>` over stdin PEM; root-side `O_DIRECTORY \| O_NOFOLLOW` ancestor walk + `root:root` + dot-prefixed temp file cleanup + `owned_fingerprints` DER SHA-256 checks before write/unlink + `/usr/bin/update-ca-trust extract`; post-removal `not lexists` + absence of every owned fingerprint from `/etc/pki/tls/certs/ca-bundle.crt` | `tests/test_oc_tls.py` + `tests/security.sh` root-helper unit tests (symlink, foreign anchor, hash mismatch, interrupted rollover removing either old or new owned anchor, temp cleanup on error, post-removal bundle purge check) |
-| Partial host NSS removal silently discards ownership records | `remove_host_trust` checks every `TargetResult` returned by `nss_trust.uninstall_all` AND requires `load_and_validate_records == []`, retaining `$STATE/ca/` and `trust-record.json` on partial failure | `tests/test_oc_tls.py` mixed-success NSS removal test (one DB removed, one `failed_remove` -> fails closed, keeps receipt and retry path) |
+| Partial host NSS removal or unowned repeat-install cert | `install_host_trust` accepts `"installed"`, `"already_present"` (only with a matching `state == "installed"` ownership record in `trust-record.json`), and `"recovered_installed"`; `remove_host_trust` checks every `TargetResult` returned by `nss_trust.uninstall_all` AND (when `$STATE/ca/` exists) requires `load_and_validate_records == []`, retaining `$STATE/ca/` and `trust-record.json` on partial failure | `tests/test_oc_tls.py` tests idempotent `"already_present"` (owned passes, unowned fails closed), `"recovered_installed"`, fresh-host absent `$STATE/ca/` teardown, and mixed-success NSS removal (one DB removed, one `failed_remove` -> fails closed, keeps receipt and retry path) |
 | Foreign Podman secret overwritten/deleted or mismatched key/cert secret identity | `tls` reserved in `RESERVED_NAMES`; every secret named strictly by its own exact payload SHA-256 (`*-<payload_sha12>`) verified by `oc.sandbox=1` + `oc.instance` + `oc.sha256`; dynamic prefix enumeration on `-d -i NAME -a` | `tests/security.sh` foreign-secret refusal, rotation-while-running, dynamic `-d -i NAME -a` cleanup, and `storage_instance` namespace tests |
 | Unhardened init container or broken public HTTPS inside `oc-agent` | Hardened `--network=none --read-only --pids-limit --memory --cap-drop=ALL` init/extractor containers; `<= 2 MiB` cap + `len(base_blocks) >= 1` on `build-agent-bundle`; fail-closed Chromium NSS SHA-256 check | `tests/test_oc_tls.py` + `tests/security.sh` + `tests/parallel.sh` (`curl`, Python, Node, Chromium) |
 | Legacy non-TLS Postgres reachable via reused/published ports or plain-TCP downgrade (`sslmode=disable`) | Pre-pod quiescence of `!= running:v4:scram-tls:*` across creation/reuse/restart/`-x` attach; `hostnossl all all all reject`; `running_agent_current()` / `dind_attachable()` / `agent_pg_passfile()` drift checks; read-only `inspect-tls` on `-x`; startup `verify-full` + `sslmode=disable` rejection probe | `tests/security.sh` + `tests/parallel.sh` (legacy `v3:scram` stopped before port exposure/reuse, agent + host `verify-full` passes, `sslmode=disable` rejected) |
