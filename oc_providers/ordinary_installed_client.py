@@ -400,7 +400,7 @@ class _InstalledOrdinaryClient:
             _require(self._phase is _Phase.RETIRING and not self._poisoned)
             self._require_creator()
             self._require_final_closed()
-            _require(not Event.is_set(self._scope.stop))
+            self._require_live(_Phase.RETIRING)
             outcome = (_InstalledOutcome.COMPLETED if completion.status == "completed"
                        else _InstalledOutcome.REFUSED)
             self._commit_closed()

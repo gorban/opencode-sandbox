@@ -4119,6 +4119,43 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
                 self.assertIs(driver._phase, installed_client._Phase.RETIRING)
                 self.assertIs(driver._scope, scope)
 
+    def test_final_closure_readback_reentry_cannot_publish_success(self):
+        driver, _, scope, _, peer = self.make_driver()
+        original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+        fileno_patch = None
+
+        def reenter_on_readback(*_args):
+            self._swallow(driver.close)
+            return -1
+
+        @contextmanager
+        def reentrant_after_close(attempt, argv):
+            nonlocal fileno_patch
+            with original_transfer(attempt, argv) as receipt:
+                yield receipt
+            fileno_patch = patch.object(
+                socket.socket, "fileno", autospec=True, side_effect=reenter_on_readback,
+            )
+            fileno_patch.start()
+
+        try:
+            with patch.object(
+                parent_entry._ProtectedParentEntryAttempt, "transfer", reentrant_after_close,
+            ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientTerminalUncertain,
+                    driver.run, (),
+                )
+        finally:
+            if fileno_patch is not None:
+                fileno_patch.stop()
+        self.assertTrue(driver._poisoned)
+        self.assertIs(driver._phase, installed_client._Phase.CLOSED)
+        self.assertIsNone(driver._scope)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
     @unittest.skipUnless(hasattr(os, "fork"), "fork is required for confirmation-copy coverage")
     def test_fork_during_confirmation_sample_cannot_advance_copied_driver(self):
         driver, _, scope, _, peer = self.make_driver()
