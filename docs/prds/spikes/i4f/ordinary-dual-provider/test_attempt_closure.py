@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
+# The fixture establishes the repository and stock-envelope import paths.
 import check_fake_pair as stock_fixture
 import attempt_closure as closure
 import claude_single_frame as claude
@@ -27,6 +28,7 @@ from submit_witness import ClockScope
 
 
 SHA = "a" * 64
+_UNEXPECTED_IO = "unexpected I/O"
 TCP = closure.SocketClass("AF_INET", "SOCK_STREAM")
 CONTROL = closure.SocketClass("AF_UNIX", "SOCK_SEQPACKET")
 CHALLENGE = b"synthetic-challenge".ljust(32, b"-")
@@ -1066,7 +1068,7 @@ class AttemptClosureTests(unittest.TestCase):
         with ExitStack() as stack:
             for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
                                       (socket, "socket"), (subprocess, "Popen")):
-                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError("unexpected I/O")))
+                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError(_UNEXPECTED_IO)))
             result = closure.reconcile(self.policy, self.batch)
             self.assertEqual(result.writes.count, 5)
             self.refuses("peer", batch=replace(self.batch, peer=replace(self.batch.peer, bytes_seen=1)))
@@ -1552,7 +1554,7 @@ class DynamicAttemptClosureTests(unittest.TestCase):
         with ExitStack() as stack:
             for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
                                       (socket, "socket"), (subprocess, "Popen")):
-                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError("unexpected I/O")))
+                stack.enter_context(patch.object(module, attribute, side_effect=AssertionError(_UNEXPECTED_IO)))
             result = closure.reconcile_dynamic_prepared(self.policy, self.batch)
             self.assertEqual(result.attempts.count, 3)
 
@@ -1702,7 +1704,7 @@ class ClaudeSingleFrameTests(unittest.TestCase):
                 with ExitStack() as stack:
                     for module, attribute in ((builtins, "open"), (os, "open"), (os, "read"), (os, "write"),
                                               (socket, "socket"), (subprocess, "Popen")):
-                        stack.enter_context(patch.object(module, attribute, side_effect=AssertionError("unexpected I/O")))
+                        stack.enter_context(patch.object(module, attribute, side_effect=AssertionError(_UNEXPECTED_IO)))
                     receipt = claude.verify_claude_single_frame(pins, evidence)
                 self.assertEqual((receipt.frontend, receipt.case, receipt.disposition),
                                  (mode, pins.frontend.epoch.case, disposition))
@@ -1864,14 +1866,16 @@ class ClaudeSingleFrameTests(unittest.TestCase):
         arm = replace(parent.arm, monotonic_ns=parent.lower.monotonic_ns + limit)
         claude._parent_times(replace(parent, arm=arm), arm)
         arm = replace(arm, monotonic_ns=arm.monotonic_ns + 1)
+        past_monotonic_limit = replace(parent, arm=arm)
         with self.assertRaises(claude.ClaudeSingleFrameRefused):
-            claude._parent_times(replace(parent, arm=arm), arm)
+            claude._parent_times(past_monotonic_limit, arm)
         start = parent.arm.realtime_after_ns - limit
         lower = replace(parent.lower, realtime_before_ns=start, realtime_after_ns=start + 1)
         claude._parent_times(replace(parent, lower=lower), parent.arm)
         lower = replace(lower, realtime_before_ns=start - 1)
+        past_realtime_limit = replace(parent, lower=lower)
         with self.assertRaises(claude.ClaudeSingleFrameRefused):
-            claude._parent_times(replace(parent, lower=lower), parent.arm)
+            claude._parent_times(past_realtime_limit, parent.arm)
 
     def test_parent_continuity_independently_covers_bracket_and_no_loss(self):
         pins, evidence = self.make_frame()
@@ -2070,9 +2074,9 @@ class ClaudeSingleFrameTests(unittest.TestCase):
                 raise AssertionError("untyped input was formatted")
 
         self.assert_refused(pins, replace(evidence, captured=ReprSentinel()))
-        with patch.object(claude, "verify_ordinary_first_request", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                claude.verify_claude_single_frame(pins, evidence)
+        with (patch.object(claude, "verify_ordinary_first_request", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            claude.verify_claude_single_frame(pins, evidence)
 
 
 if __name__ == "__main__":
