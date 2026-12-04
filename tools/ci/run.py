@@ -282,6 +282,7 @@ SHELL_FILES = (
     'tests/bridge-manager-fixture.sh',
     'tests/security.sh',
     'tests/worktrees.sh',
+    'tools/ordinary-entry/oc-sandbox',
 )
 
 PYTHON_FILES = (
