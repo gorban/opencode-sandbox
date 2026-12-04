@@ -4197,6 +4197,62 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         self.assertIs(case.finish().successor, case.successor)
         self.assertFalse(case.ledger.allocations or case.ledger.grants)
 
+    def test_process_change_inside_claim_and_currentness_callbacks_refuses(self):
+        pid = os.getpid()
+        case = self.make_switch()
+        observe = Mock(wraps=case.observe)
+
+        with patch.object(switch, "getpid", return_value=pid) as process:
+            def forked_claim(pins, consumed):
+                process.return_value = pid + 1
+                return case.claim(pins, consumed)
+
+            barrier = case.new_barrier(claim_consumed=forked_claim, require_current=observe)
+            self.assert_switch_refused(barrier.begin_replacement, case.owner, case.consumed)
+        observe.assert_not_called()
+        self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
+        case = self.make_switch()
+        case.begin()
+        with patch.object(switch, "getpid", return_value=pid) as process:
+            def forked_current():
+                case.read_override = None
+                observed = case.observe(case.pins, case.successor)
+                process.return_value = pid + 1
+                return observed
+
+            case.read_override = forked_current
+            self.assert_switch_refused(case.finish)
+        self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
+    def test_fork_inside_currentness_callback_cannot_release_replacement(self):
+        case = self.make_switch()
+        case.begin()
+        child = [None]
+        status = []
+
+        def current():
+            case.read_override = None
+            if child[0] is None:
+                child[0] = os.fork()
+                if child[0]:
+                    _, waited = os.waitpid(child[0], 0)
+                    status.append(os.waitstatus_to_exitcode(waited))
+                    raise ValueError("stop parent before release")
+            return case.observe(case.pins, case.successor)
+
+        case.read_override = current
+        try:
+            self.assert_switch_refused(case.finish)
+        except BaseException:
+            if child[0] == 0:
+                os._exit(2)
+            raise
+        if child[0] == 0:
+            os._exit(0)
+        self.assertEqual(status, [0])
+        self.assertFalse(case.ledger.allocations or case.ledger.grants)
+
     def test_consumed_switch_releases_one_private_binding_without_minting_effects(self):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):

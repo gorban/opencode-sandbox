@@ -884,6 +884,57 @@ class ExposureReservationTests(unittest.TestCase):
         for effect in (current, measure, continuity, storage, locking):
             self.assertEqual(effect.mock_calls, [])
 
+    def test_process_change_inside_currentness_callback_refuses_before_append(self):
+        case = self.case()
+        pid = os.getpid()
+        with patch.object(reservation, "getpid", return_value=pid) as process, \
+                patch.object(reservation.os, "write", wraps=os.write) as write, \
+                patch.object(reservation.os, "fsync", wraps=os.fsync) as sync:
+            def forked_current(authority):
+                process.return_value = pid + 1
+                return case.observe(authority)
+
+            held = case.held(current=forked_current)
+            self.assert_append_refused(case.append, held)
+            write.assert_not_called()
+            sync.assert_not_called()
+        self.assert_pristine(case)
+
+    def test_fork_inside_currentness_callback_cannot_write_journal(self):
+        case = self.case()
+        child = [None]
+        status = []
+        journal_attempts = []
+
+        def current(authority):
+            if child[0] is None:
+                child[0] = os.fork()
+                if child[0]:
+                    _, waited = os.waitpid(child[0], 0)
+                    status.append(os.waitstatus_to_exitcode(waited))
+                    raise ValueError("stop parent before its append")
+            return case.observe(authority)
+
+        def guarded_write(fd, data):
+            if fd == case.files.append_fd:
+                journal_attempts.append(True)
+                return len(data)
+            raise AssertionError("unexpected write")
+
+        held = case.held(current=current)
+        with patch.object(reservation.os, "write", side_effect=guarded_write):
+            try:
+                self.assert_append_refused(case.append, held)
+            except BaseException:
+                if child[0] == 0:
+                    os._exit(2)
+                raise
+        if child[0] == 0:
+            os._exit(1 if journal_attempts else 0)
+        self.assertEqual(status, [0])
+        self.assertEqual(journal_attempts, [])
+        self.assert_pristine(case)
+
     def test_thread_reentry_and_clock_scope(self):
         case = self.case()
         held = case.held()

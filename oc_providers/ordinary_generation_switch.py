@@ -273,7 +273,7 @@ class _GenerationSwitch(_Private):
         try:
             _require(owner is self._owner and self._phase is phase)
             yield
-            _require(not self._reentered)
+            _require(getpid() == self._pid and current_thread() is self._thread and not self._reentered)
         except Exception:
             self._close()
             raise ProviderIntegrityError(_REFUSAL) from None
@@ -287,7 +287,8 @@ class _GenerationSwitch(_Private):
 
     def _observe(self, successor: _Successor | None = None) -> _Readback:
         observed = self._require_current(self._pins, successor)
-        _require(not self._reentered and type(observed) is _Readback and observed.pins is self._pins
+        _require(getpid() == self._pid and current_thread() is self._thread
+                 and not self._reentered and type(observed) is _Readback and observed.pins is self._pins
                  and observed.foreground_current is True and observed.continuous is True and observed.stopped is False
                  and observed.parked_fenced is True and observed.switcher_keyless is True)
         now = _time_in_scope(observed.moment, self._pins.cutoff)
@@ -303,7 +304,9 @@ class _GenerationSwitch(_Private):
             submitted = _validated_submission_time(self._pins, submission)
             self._phase = _Phase.REPLACING
             # Spend recognition across barrier instances before currentness callbacks.
-            _require(self._claim_consumed(self._pins, consumed) is True and not self._reentered)
+            claimed = self._claim_consumed(self._pins, consumed)
+            _require(getpid() == self._pid and current_thread() is self._thread
+                     and claimed is True and not self._reentered)
             self._observe()
             _require(submitted <= self._sample)
             self._transaction = (consumed.transaction, submission.selection)

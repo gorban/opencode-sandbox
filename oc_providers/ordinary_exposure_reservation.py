@@ -194,8 +194,10 @@ class HeldExposureAppend(_Redacted):
         return held
 
     def _sample(self) -> None:
+        _require(getpid() == self._pid and current_thread() is self._thread)
         observed = self._current(self._authority)
-        _require(not self._reentered and type(observed) is _Current and observed.authority is self._authority
+        _require(getpid() == self._pid and current_thread() is self._thread
+                 and not self._reentered and type(observed) is _Current and observed.authority is self._authority
                  and observed.stopped is False)
         sampled = _time_in_scope(observed.moment, self._authority.cutoff)
         _require(self._last <= sampled)
@@ -204,6 +206,7 @@ class HeldExposureAppend(_Redacted):
 
 def _file_stat(held: HeldExposureAppend, fd: int, expected: ObjectIdentity) -> os.stat_result:
     identity = held._measure(fd)
+    _require(getpid() == held._pid and current_thread() is held._thread)
     info = os.fstat(fd)
     _require(not held._reentered and type(identity) is ObjectIdentity)
     identity.__post_init__()
@@ -465,9 +468,12 @@ def record_possible_send(
                                     proposal, proposal.base.commit_id)
         _verify_bytes(held, candidate.base)
         fd = held._authority.files.append_fd
+        _require(getpid() == held._pid and current_thread() is held._thread)
         _require(os.write(fd, candidate.frame) == len(candidate.frame))
+        _require(getpid() == held._pid and current_thread() is held._thread)
         held._sample()
         os.fsync(fd)
+        _require(getpid() == held._pid and current_thread() is held._thread)
         held._sample()
         _verify_append(held, candidate)
 
