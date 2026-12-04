@@ -14,15 +14,15 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
       service, or remote installation. Free listings and a hosted store may be considered later.
 - [ ] Make the first slice reversible: the operator can disable an extension and remove its local
       registration. Specify separately what happens to extension-owned data before implementation.
-- [ ] `(decision needed)` Confirm the extension runtime and trust boundary. This draft assumes
-      packages that extend oc-sandbox and its operator dashboard. Browser add-ons are outside
-      this draft and would need separate requirements.
+- [x] **Target confirmed** (operator decision, 2026-12-04; PR `#338`): extensions are packages
+      for oc-sandbox and its operator dashboard. “Load unpacked” describes the local install
+      model. Extensions installed inside a sandbox browser are outside this PRD.
 
 ## Metadata and discovery design
 
-- [ ] Require a display name and version in a local manifest. Decide a stable identifier and
-      version format before implementation; the display name alone cannot safely identify an
-      extension across renames or upgrades.
+- [x] **Minimum display metadata** (operator decision, 2026-12-04; PR `#338`): require a name
+      and version in the local manifest. A display name alone cannot safely identify an
+      extension across renames or upgrades; the stable identifier and version format remain open.
 - [ ] Treat maintainer name and source repository link as optional metadata in the local phase.
       Show a field on a card only when the manifest supplies it. An absent field must not be
       represented as an endorsement or a negative trust verdict.
@@ -59,8 +59,8 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
 
 ## Sequence and design relationship
 
-- [ ] **Requirements/design exploration:** confirm the target runtime and manifest minimums;
-      add extension management, local search, and future web-discovery card specimens to a later
+- [ ] **Requirements/design exploration:** settle the remaining manifest fields; add extension
+      management, local search, and future web-discovery card specimens to a later
       design supplement. This is independent of the current workflow-screen council and does not
       block that round.
 - [ ] **Architecture Gate 1:** select one useful first extension point, map its trust boundary,
