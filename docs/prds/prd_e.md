@@ -49,8 +49,9 @@ certificate for any site (your bank, GitHub) and intercept host traffic. Therefo
       inside that sandbox pod (never installed in host trust stores), keeping host-trusted Option E
       CA scope strictly limited to user-facing instance leaves (web apps, managed Postgres, and
       Docker-in-Docker services). **Mirror of [prd_l1a decision 15](prd_l1a.md#decisions-and-open-items)**
-      (mirrored in the coordinated PRD L1a decisions doc PR). The broker's leaf keys stay out of the
-      pod, unlike the app leaf of [prd_e2](prd_e2.md).
+      (mirrored in `docs/prds/prd_l1a.md` via the coordinated companion PRD L1a decisions PR before
+      E1/E2 implementation begins). The broker's leaf keys stay out of the pod, unlike the app leaf
+      of [prd_e2](prd_e2.md).
 
 Estimated time: 2–4 days after [prd_d](prd_d.md).
 
