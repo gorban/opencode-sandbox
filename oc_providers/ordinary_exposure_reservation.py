@@ -240,7 +240,8 @@ def _check_files(held: HeldExposureAppend) -> int:
     _regular(reader, files.owner_uid)
     _require(os.path.samestat(writer, reader))
     mask = os.O_ACCMODE | os.O_APPEND | os.O_PATH
-    _require((fcntl.fcntl(files.append_fd, fcntl.F_GETFL) & mask) == (os.O_WRONLY | os.O_APPEND)
+    _require((fcntl.fcntl(files.lock_fd, fcntl.F_GETFL) & os.O_PATH) == 0
+             and (fcntl.fcntl(files.append_fd, fcntl.F_GETFL) & mask) == (os.O_WRONLY | os.O_APPEND)
              and (fcntl.fcntl(files.read_fd, fcntl.F_GETFL) & mask) == os.O_RDONLY)
     _require(writer.st_size == reader.st_size <= _MAX_BYTES)
     return reader.st_size

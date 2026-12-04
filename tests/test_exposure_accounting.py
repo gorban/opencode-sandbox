@@ -1,18 +1,24 @@
 """Check bounded ordinary pool projection from synthetic protected inputs."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, replace
+import errno
 import fcntl
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import socket
+import subprocess
 from tempfile import TemporaryDirectory
+from threading import Lock, Thread
 from typing import cast
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from oc_openai.exposure import ExposureLedger
+from oc_openai.scoped_exposure import ScopedClaim, ScopedExposure, _ANCHOR as _LEGACY_ANCHOR, _JOURNAL as _LEGACY_JOURNAL
 from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers.contracts import ActiveBinding, MAX_PROVIDER_SLOTS
 from oc_providers.ordinary_composer import _BootMoment
@@ -265,6 +271,14 @@ class ExposureAccountingTests(unittest.TestCase):
                 self.assertNotIn(identifier, repr(record))
 
 
+class _SpendFence:
+    """Synthetic spent identities shared across independently held contexts."""
+
+    def __init__(self):
+        self.guard = Lock()
+        self.keys = set()
+
+
 class _Witness:
     """Independent synthetic state through both durable decision edges."""
 
@@ -272,8 +286,7 @@ class _Witness:
         self.head = head
         self.events = []
         self.hooks = {}
-        self.spent_submissions = set()
-        self.spent_grants = set()
+        self.fence = _SpendFence()
 
     def _mark(self, phase):
         self.events.append(phase)
@@ -283,24 +296,31 @@ class _Witness:
     def readback(self):
         self._mark(f"read-{self.events.count('read')}")
         self.events.append("read")
-        return self.head
+        with self.fence.guard:
+            return self.head
 
     def prepare(self, proposal):
         self._mark("prepare")
-        if (self.head != proposal.base or proposal.submission_commitment in self.spent_submissions
-                or proposal.grant_commitment in self.spent_grants):
-            raise PolicyError("synthetic witness refused")
-        self.spent_submissions.add(proposal.submission_commitment)
-        self.spent_grants.add(proposal.grant_commitment)
-        self.head = reservation._WitnessHead(reservation._Phase.PREPARED_BLOCKING, proposal, "8" * 64)
+        keys = {
+            ("operation", proposal.operation),
+            ("generation", proposal.generation),
+            ("submission", proposal.submission_commitment),
+            ("grant", proposal.grant_commitment),
+        }
+        with self.fence.guard:
+            if self.head != proposal.base or not self.fence.keys.isdisjoint(keys):
+                raise PolicyError("synthetic witness refused")
+            self.fence.keys.update(keys)
+            self.head = reservation._WitnessHead(reservation._Phase.PREPARED_BLOCKING, proposal, "8" * 64)
         self._mark("prepared")
         return self.head
 
     def complete(self, prepared):
         self._mark("complete")
-        if self.head != prepared:
-            raise AssertionError("witness refused")
-        self.head = replace(prepared, phase=reservation._Phase.RECORDED_UNRESOLVED, commit_id="9" * 64)
+        with self.fence.guard:
+            if self.head != prepared:
+                raise AssertionError("witness refused")
+            self.head = replace(prepared, phase=reservation._Phase.RECORDED_UNRESOLVED, commit_id="9" * 64)
         self._mark("completed")
         return self.head
 
@@ -406,6 +426,125 @@ class ExposureReservationTests(unittest.TestCase):
         self.assertEqual(case.witness_file.read_bytes(), case.base)
         self.assertEqual(case.witness.head, case.prior)
         self.assertNotIn("prepare", case.witness.events)
+
+    @contextmanager
+    def assert_no_outbound(self):
+        entries = (
+            (socket, "socket"), (socket, "socketpair"), (socket, "create_connection"),
+            (socket, "getaddrinfo"), (subprocess, "Popen"), (Thread, "start"),
+        )
+        with ExitStack() as sentinels:
+            outbound = [sentinels.enter_context(patch.object(owner, name, side_effect=AssertionError(name)))
+                        for owner, name in entries]
+            try:
+                yield
+            finally:
+                for call in outbound:
+                    call.assert_not_called()
+
+    @staticmethod
+    def append_then_effect(case, effect, held=None, intent=None):
+        result = case.append(held, intent)
+        effect(result)
+        return result
+
+    def read_held_journal(self, case):
+        files = case.files
+        for fd in (files.directory, files.append_fd, files.lock_fd):
+            self.assertGreater(os.fstat(fd).st_ino, 0)
+        size = os.fstat(files.read_fd).st_size
+        raw = os.pread(files.read_fd, size + 1, 0)
+        self.assertEqual(len(raw), size)
+        return raw
+
+    def assert_retired(self, case):
+        files = case.files
+        for fd in (files.directory, files.append_fd, files.read_fd, files.lock_fd):
+            with self.assertRaises(OSError) as closed:
+                os.fstat(fd)
+            self.assertEqual(closed.exception.errno, errno.EBADF)
+        self.assertFalse(case.root.exists())
+
+    def test_legacy_individual_claim_works_without_new_held_and_external_joins(self):
+        with self.assert_no_outbound(), ExitStack() as custody:
+            case = _ReservationCase(custody)
+            legacy_root = Path(custody.enter_context(TemporaryDirectory()))
+            compatible = Mock(return_value=None)
+            legacy = ScopedExposure(ExposureLedger(legacy_root), "4" * 64, require_compatible=compatible)
+            claim = ScopedClaim("a" * 32, "b" * 32, case.intent.operation[:32],
+                                case.intent.route.config_digest, case.intent.route.model, case.wire.packet_sha256, 2, 2)
+
+            def legacy_effect():
+                raw = (legacy_root / _LEGACY_JOURNAL).read_bytes()
+                self.assertEqual(json.loads(raw)["claims"], [{"claim": asdict(claim), "usage": None}])
+                anchor = json.loads((legacy_root / _LEGACY_ANCHOR).read_bytes())
+                self.assertEqual(anchor["journal_sha256"], sha256(raw).hexdigest())
+                return "legacy in-memory effect"
+
+            old_writer = Mock(side_effect=legacy_effect)
+            legacy.activate()
+            result = legacy.first_write(claim, slot_fence=nullcontext, check=lambda: None, write=old_writer)
+            self.assertEqual(result, "legacy in-memory effect")
+            old_writer.assert_called_once_with()
+            self.assertEqual(compatible.call_count, 3)
+
+            new_writer = Mock()
+            case.witness.head = None
+            with patch.object(reservation.os, "write", wraps=os.write) as write_call, patch.object(
+                reservation.os, "fsync", wraps=os.fsync,
+            ) as sync_call:
+                self.assert_append_refused(self.append_then_effect, case, new_writer, legacy)
+                self.assertEqual(case.witness.events, [])
+                self.assert_append_refused(self.append_then_effect, case, new_writer, case.held())
+            write_call.assert_not_called()
+            sync_call.assert_not_called()
+            new_writer.assert_not_called()
+            self.assertEqual(case.witness.events, ["read-0", "read"])
+            self.assertIsNone(case.witness.readback())
+            self.assertEqual(self.read_held_journal(case), case.base)
+        self.assert_retired(case)
+        self.assertFalse(legacy_root.exists())
+
+    def test_inert_effect_follows_recorded_witness_and_final_local_readback(self):
+        timeline = []
+        with self.assert_no_outbound(), ExitStack() as custody:
+            case = _ReservationCase(custody)
+            held = case.held()
+            readback, pread = case.witness.readback, os.pread
+
+            def observe_witness():
+                head = readback()
+                if isinstance(head, reservation._WitnessHead) and head.phase is reservation._Phase.RECORDED_UNRESOLVED:
+                    timeline.append(("witness", head.commit_id))
+                return head
+
+            def observe_bytes(fd, size, offset):
+                raw = pread(fd, size, offset)
+                head = case.witness.head
+                if isinstance(head, reservation._WitnessHead) and head.phase is reservation._Phase.RECORDED_UNRESOLVED:
+                    timeline.append(("journal", sha256(raw).hexdigest()))
+                return raw
+
+            def observe_effect(receipt):
+                self.assertEqual(timeline, [("witness", receipt.commit_id), ("journal", receipt.file_sha256)])
+                timeline.append(("effect", receipt.operation))
+
+            effect = Mock(side_effect=observe_effect)
+            with patch.object(case.witness, "readback", side_effect=observe_witness), patch.object(
+                reservation.os, "pread", side_effect=observe_bytes,
+            ):
+                receipt = self.append_then_effect(case, effect, held)
+                self.assert_append_refused(self.append_then_effect, case, effect, held)
+            effect.assert_called_once_with(receipt)
+            self.assertEqual([stage for stage, _ in timeline], ["witness", "journal", "effect"])
+            witness = case.witness.readback()
+            self.assertIs(witness.phase, reservation._Phase.RECORDED_UNRESOLVED)
+            self.assertEqual(witness.commit_id, receipt.commit_id)
+            raw = self.read_held_journal(case)
+            self.assertTrue(raw.startswith(case.base))
+            self.assertEqual(sha256(raw).hexdigest(), receipt.file_sha256)
+            self.assertEqual(sha256(raw[len(case.base):]).hexdigest(), receipt.frame_sha256)
+        self.assert_retired(case)
 
     def test_exact_single_append_sync_and_normalized_readback(self):
         case = self.case(snapshot=replace(EMPTY, settled=(UNSENT, CHARGED)))
@@ -604,6 +743,24 @@ class ExposureReservationTests(unittest.TestCase):
                     self.assert_append_refused(case.append, held)
                 self.assert_pristine(case)
 
+    def test_path_only_lock_descriptor_refuses_before_storage(self):
+        with ExitStack() as custody:
+            case = _ReservationCase(custody)
+            descriptor = case._open(custody, case.lock_path, os.O_PATH)
+            self.assertNotEqual(descriptor, case.files.lock_fd)
+            self.assertTrue(fcntl.fcntl(descriptor, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
+            self.assertTrue(fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_PATH)
+            self.assertEqual(case.measure(descriptor), case.files.lock)
+            held = case.held(files=replace(case.files, lock_fd=descriptor))
+            with patch.object(reservation.os, "write", wraps=os.write) as write_call, patch.object(
+                reservation.os, "fsync", wraps=os.fsync,
+            ) as sync_call:
+                self.assert_append_refused(case.append, held)
+            write_call.assert_not_called()
+            sync_call.assert_not_called()
+            self.assert_pristine(case)
+        self.assert_retired(case)
+
     def test_unknown_context_and_duplicate_descriptor_refuse_before_storage(self):
         case = self.case()
         for files in (None, replace(case.files, owner_uid=True), replace(case.files, read_fd=-1),
@@ -635,8 +792,7 @@ class ExposureReservationTests(unittest.TestCase):
                 original = self.case()
                 original.append()
                 subsequent = self.case()
-                subsequent.witness.spent_submissions = original.witness.spent_submissions
-                subsequent.witness.spent_grants = original.witness.spent_grants
+                subsequent.witness.fence = original.witness.fence
                 fresh = "0" * 64
                 other = "grant_commitment" if reused == "submission_commitment" else "submission_commitment"
                 intent = replace(subsequent.intent, owner="new-owner", generation="new-lease",
@@ -646,6 +802,59 @@ class ExposureReservationTests(unittest.TestCase):
                 self.assertEqual(subsequent.witness.head, subsequent.prior)
                 self.assertEqual(subsequent.witness_file.read_bytes(), subsequent.base)
                 self.assertNotIn("prepared", subsequent.witness.events)
+
+    def _assert_spent_identity_refused(self, reused):
+        original = self.case()
+        original_result = original.append()
+        self.assertIs(original.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        self.assertEqual(original.witness.readback().commit_id, original_result.commit_id)
+
+        def new_context():
+            case = self.case()
+            case.witness.fence = original.witness.fence
+            return case
+
+        subsequent = new_context()
+        fresh = replace(subsequent.intent, owner="new-owner", operation="0" * 64,
+                        generation="new-lease", submission_commitment="5" * 64, grant_commitment="6" * 64)
+        attempted = replace(fresh, **{reused: getattr(original.intent, reused)})
+        for field in ("operation", "generation", "submission_commitment", "grant_commitment"):
+            with self.subTest(identity=field):
+                self.assertEqual(getattr(attempted, field) == getattr(original.intent, field), field == reused)
+        effect = Mock()
+
+        def append_then_effect(case, intent):
+            held = case.held(intent=intent)
+            result = case.append(held, intent)
+            effect(result)
+            return result
+
+        with patch.object(reservation.os, "write", wraps=os.write) as write_call, patch.object(
+            reservation.os, "fsync", wraps=os.fsync,
+        ) as sync_call:
+            self.assert_append_refused(append_then_effect, subsequent, attempted)
+        write_call.assert_not_called()
+        sync_call.assert_not_called()
+        effect.assert_not_called()
+        self.assertEqual(subsequent.witness.readback(), subsequent.prior)
+        self.assertEqual(subsequent.witness_file.read_bytes(), subsequent.base)
+        self.assertIn("prepare", subsequent.witness.events)
+        self.assertNotIn("prepared", subsequent.witness.events)
+
+        control = new_context()
+        result = append_then_effect(control, fresh)
+        self.assertEqual(result.operation, fresh.operation)
+        self.assertIs(control.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        self.assertEqual(control.witness.readback().commit_id, result.commit_id)
+        self.assertEqual(control.witness.readback().proposal.generation, fresh.generation)
+        self.assertEqual(sha256(control.witness_file.read_bytes()).hexdigest(), result.file_sha256)
+        effect.assert_called_once_with(result)
+
+    def test_independent_spend_fence_rejects_used_operation_with_other_join_keys_fresh(self):
+        self._assert_spent_identity_refused("operation")
+
+    def test_independent_spend_fence_rejects_used_generation_with_other_join_keys_fresh(self):
+        self._assert_spent_identity_refused("generation")
 
     def test_thread_reentry_and_clock_scope(self):
         case = self.case()
@@ -701,62 +910,82 @@ class ExposureReservationTests(unittest.TestCase):
     def test_prepared_prefix_retained_on_short_append_fsync_or_final_byte_failure(self):
         real_write, real_pread = os.write, os.pread
         for boundary in ("short-write", "write-error", "fsync-error", "readback-error", "replaced"):
-            with self.subTest(boundary=boundary):
-                case = self.case()
-                held = case.held()
+            with self.subTest(boundary=boundary), self.assert_no_outbound():
+                with ExitStack() as custody:
+                    case = _ReservationCase(custody)
+                    held = case.held()
+                    effect = Mock()
 
-                def write(fd, data):
+                    def write(fd, data):
+                        if boundary == "short-write":
+                            return real_write(fd, data[:19])
+                        if boundary == "write-error":
+                            raise OSError("private fault")
+                        return real_write(fd, data)
+
+                    def sync(_fd):
+                        if boundary == "fsync-error":
+                            raise OSError("private fault")
+                        if boundary == "replaced":
+                            former = case.root / "former"
+                            case.witness_file.rename(former)
+                            case.witness_file.write_bytes(case.base)
+                            case.witness_file.chmod(0o600)
+
+                    def read(fd, size, offset):
+                        raw = real_pread(fd, size, offset)
+                        return raw[:-1] if boundary == "readback-error" and raw != case.base else raw
+
+                    with patch.object(reservation.os, "write", side_effect=write) as write_call, patch.object(
+                        reservation.os, "fsync", side_effect=sync,
+                    ) as sync_call, patch.object(reservation.os, "pread", side_effect=read):
+                        self.assert_append_refused(self.append_then_effect, case, effect, held)
+                    write_call.assert_called_once()
                     if boundary == "short-write":
-                        return real_write(fd, data[:19])
-                    if boundary == "write-error":
-                        raise OSError("private fault")
-                    return real_write(fd, data)
-
-                def sync(_fd):
-                    if boundary == "fsync-error":
-                        raise OSError("private fault")
-                    if boundary == "replaced":
-                        former = case.root / "former"
-                        case.witness_file.rename(former)
-                        case.witness_file.write_bytes(case.base)
-                        case.witness_file.chmod(0o600)
-
-                def read(fd, size, offset):
-                    raw = real_pread(fd, size, offset)
-                    return raw[:-1] if boundary == "readback-error" and raw != case.base else raw
-
-                with patch.object(reservation.os, "write", side_effect=write) as write_call, patch.object(
-                    reservation.os, "fsync", side_effect=sync,
-                ), patch.object(reservation.os, "pread", side_effect=read):
-                    self.assert_append_refused(case.append, held)
-                write_call.assert_called_once()
-                self.assertIs(case.witness.head.phase, reservation._Phase.PREPARED_BLOCKING)
-                self.assertNotIn("complete", case.witness.events)
-                if boundary == "short-write":
-                    self.assertEqual(case.witness_file.stat().st_size, len(case.base) + 19)
-                self.assert_append_refused(case.append, held)
-                self.assert_append_refused(case.append)
+                        sync_call.assert_not_called()
+                    self.assert_append_refused(self.append_then_effect, case, effect, held)
+                    self.assert_append_refused(self.append_then_effect, case, effect)
+                    effect.assert_not_called()
+                    witness = case.witness.readback()
+                    self.assertIs(witness.phase, reservation._Phase.PREPARED_BLOCKING)
+                    self.assertNotIn("complete", case.witness.events)
+                    raw = self.read_held_journal(case)
+                    self.assertTrue(raw.startswith(case.base))
+                    if boundary == "short-write":
+                        self.assertEqual(len(raw), len(case.base) + 19)
+                self.assert_retired(case)
 
     def test_late_stop_during_final_normalization_and_reused_witness_id(self):
-        case = self.case()
-        decode = json.loads
+        with self.assert_no_outbound():
+            with ExitStack() as custody:
+                case = _ReservationCase(custody)
+                decode = json.loads
+                effect = Mock()
 
-        def decode_and_stop(frame):
-            parsed = decode(frame)
-            if case.witness.head.phase is reservation._Phase.RECORDED_UNRESOLVED:
-                case.observe_override["stopped"] = True
-            return parsed
+                def decode_and_stop(frame):
+                    parsed = decode(frame)
+                    if case.witness.head.phase is reservation._Phase.RECORDED_UNRESOLVED:
+                        case.observe_override["stopped"] = True
+                    return parsed
 
-        with patch.object(reservation.json, "loads", side_effect=decode_and_stop):
-            self.assert_append_refused(case.append)
-        self.assertIs(case.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
-        self.assertGreater(case.witness_file.stat().st_size, len(case.base))
-        another = self.case()
-        another.witness.hooks["completed"] = lambda: setattr(
-            another.witness, "head", replace(another.witness.head, commit_id=another.prior.commit_id),
-        )
-        self.assert_append_refused(another.append)
-        self.assertGreater(another.witness_file.stat().st_size, len(another.base))
+                with patch.object(reservation.json, "loads", side_effect=decode_and_stop):
+                    self.assert_append_refused(self.append_then_effect, case, effect)
+                witness = case.witness.readback()
+                self.assertIs(witness.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                raw = self.read_held_journal(case)
+                self.assertGreater(len(raw), len(case.base))
+                self.assertEqual(sha256(raw).hexdigest(), witness.proposal.file_sha256)
+                effect.assert_not_called()
+
+                another = _ReservationCase(custody)
+                another.witness.hooks["completed"] = lambda: setattr(
+                    another.witness, "head", replace(another.witness.head, commit_id=another.prior.commit_id),
+                )
+                self.assert_append_refused(self.append_then_effect, another, effect)
+                self.assertGreater(len(self.read_held_journal(another)), len(another.base))
+                effect.assert_not_called()
+            self.assert_retired(case)
+            self.assert_retired(another)
 
     def test_continuity_lost_ack_corrupt_readback_and_primary_interrupt(self):
         for boundary in ("prepared", "completed"):
