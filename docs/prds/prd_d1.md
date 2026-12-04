@@ -216,7 +216,7 @@ server", most default to loopback); an in-pod forwarder sidecar (no NET_ADMIN, b
 - [ ] Tests in `tests/parallel.sh`: two pods, same internal port, each answers only on its own address,
       from a `127.0.0.1` app; 9222/5432 refused with a positive control; nothing on the LAN address; rules
       re-applied and verified after `pod stop` + `start`; mismatch is refused; list change on a running pod.
-- [ ] Decide on host-port conflicts: accept and document, or exclude a list of host service ports with `~P`.
+- [x] Decide on host-port conflicts: **Decision (Option A):** keep mandatory non-overridable exclusions (`5432`, `9222`, `8401..8416`) plus a configurable default host-service exclusion list (`1716`, `3389`, `5355`) for common wildcard-bound desktop daemons via trusted host config/env (implemented in PR-D2).
 - [ ] With [prd_d2](prd_d2.md): inside a pod, other instances' names must not resolve to `127.0.1.x`
       (self-redirect), or the redirect must be limited to pasta's connections (only partly possible, row 26).
 - [ ] Document: ports >= 32768 are not forwarded; `[::1]`-only apps are not reachable; every forwarded
