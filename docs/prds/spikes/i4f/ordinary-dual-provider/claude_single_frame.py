@@ -32,6 +32,7 @@ _HEAD_LIMIT = 16 * 1024
 _WIRE_LIMIT = 32 * 1024
 _PEER_EOF = "peer_eof"
 _OWNER_CLOSE = "owner_close"
+_CHECKPOINT_ROLES = ("before_commit", "after_commit", "arm")
 
 
 class ClaudeSingleFrameRefused(ValueError):
@@ -41,13 +42,16 @@ class ClaudeSingleFrameRefused(ValueError):
 
 class _Redacted:
     __slots__ = ()
+    _representation = "<redacted>"
 
     def __repr__(self):
-        return f"{type(self).__name__}(<redacted>)"
+        return self._representation
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Frontend(_Redacted):
+    _representation = "_Frontend(<redacted>)"
+
     epoch: closure.Epoch
     mode: str
     stock: StockIdentity
@@ -60,6 +64,8 @@ class _Frontend(_Redacted):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ClaudeSingleFramePins(_Redacted):
+    _representation = "ClaudeSingleFramePins(<redacted>)"
+
     frontend: _Frontend
     submission: _Submission
     approved: ApprovedFirstWorkerTurn
@@ -80,13 +86,43 @@ class ClaudeSingleFramePins(_Redacted):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _ParentScope(_Redacted):
+    _representation = "_ParentScope(<redacted>)"
+
     boot_id: str
     resume_epoch: str
     stock: StockIdentity
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _ParentCommit(_Redacted):
+    _representation = "_ParentCommit(<redacted>)"
+
+    submission: _Submission
+    approved: ApprovedFirstWorkerTurn
+    moment: _BootMoment
+    request_id: str
+    event_id: str
+    transfer_id: str
+    sequence: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ParentCheckpoint(_Redacted):
+    _representation = "_ParentCheckpoint(<redacted>)"
+
+    role: str
+    sequence: int
+    sample: ClockSample
+    epoch: closure.Epoch
+    producer: closure.Producer
+    scope: _ParentScope
+    commit: _ParentCommit
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _ParentArmContinuity(_Redacted):
+    _representation = "_ParentArmContinuity(<redacted>)"
+
     epoch: closure.Epoch
     producer: closure.Producer
     start: _ParentScope
@@ -99,10 +135,14 @@ class _ParentArmContinuity(_Redacted):
     drop: int
     refusal: int
     residual: int
+    commit: _ParentCommit
+    checkpoints: tuple[_ParentCheckpoint, _ParentCheckpoint, _ParentCheckpoint]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _ParentBeforeArm(_Redacted):
+    _representation = "_ParentBeforeArm(<redacted>)"
+
     epoch: closure.Epoch
     producer: closure.Producer
     scope: _ParentScope
@@ -125,12 +165,16 @@ class _ParentBeforeArm(_Redacted):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _ClaudeCapturedBytes(_Redacted):
+    _representation = "_ClaudeCapturedBytes(<redacted>)"
+
     head: bytes
     body: bytes
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Ending(_Redacted):
+    _representation = "_Ending(<redacted>)"
+
     epoch: closure.Epoch
     sequence: int
     producer: closure.Producer
@@ -146,6 +190,8 @@ class _Ending(_Redacted):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ClaudeFrameBoundary(_Redacted):
+    _representation = "ClaudeFrameBoundary(<redacted>)"
+
     owner: closure.OwnerFdReadbackV1
     stream: UserStream
     ending: _Ending
@@ -161,6 +207,8 @@ class ClaudeFrameBoundary(_Redacted):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class ClaudeSingleFrameEvidence(_Redacted):
+    _representation = "ClaudeSingleFrameEvidence(<redacted>)"
+
     frontend: _Frontend
     captured: _ClaudeCapturedBytes
     observed: ObservedFirstWorkerRequest
@@ -172,6 +220,8 @@ class ClaudeSingleFrameEvidence(_Redacted):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Receipt(_Redacted):
+    _representation = "_Receipt(<redacted>)"
+
     frontend: str
     case: str
     route_sha256: str
@@ -355,6 +405,36 @@ def _parent_times(parent, arm):
     _require(observed_arm.realtime_after_ns - lower.realtime_before_ns <= DELIVERY_DEADLINE_NS)
 
 
+def _check_parent_commit(commit, parent):
+    _record(commit, _ParentCommit)
+    _require(commit.submission is parent.submission and commit.approved is parent.approved)
+    _require(_valid_moment(commit.moment) and commit.moment == parent.moment)
+    _require(all(_opaque_id(value) for value in (commit.request_id, commit.event_id, commit.transfer_id)))
+    _require((commit.request_id, commit.event_id, commit.transfer_id)
+             == (parent.request_id, parent.event_id, parent.transfer_id))
+    _integer(commit.sequence)
+
+
+def _check_parent_checkpoints(record, parent, expected):
+    # The continuity observer owns these entries. The bracket's indexes and
+    # samples must name exactly the observations it made around the commit.
+    checkpoints = record.checkpoints
+    _require(type(checkpoints) is tuple and len(checkpoints) == len(_CHECKPOINT_ROLES))
+    expected_entries = zip(_CHECKPOINT_ROLES, (parent.lower_seq, parent.upper_seq, parent.arm_seq),
+                           (parent.lower, parent.upper, parent.arm), strict=True)
+    for checkpoint, (role, sequence, sample) in zip(checkpoints, expected_entries, strict=True):
+        _record(checkpoint, _ParentCheckpoint)
+        _integer(checkpoint.sequence)
+        _clock(checkpoint.sample)
+        closure._check_shape(checkpoint.epoch, closure.Epoch)
+        closure._check_shape(checkpoint.producer, closure.Producer)
+        _scope(checkpoint.scope, expected)
+        _require(type(checkpoint.role) is str and checkpoint.role == role)
+        _require((checkpoint.sequence, checkpoint.sample) == (sequence, sample))
+        _require((checkpoint.epoch, checkpoint.producer) == (record.epoch, record.producer))
+        _require(checkpoint.commit is record.commit)
+
+
 def _continuity(pins, parent, expected):
     record = parent.continuity
     _record(record, _ParentArmContinuity)
@@ -366,9 +446,12 @@ def _continuity(pins, parent, expected):
     closure._check_shape(record.window, closure.Span)
     _require(0 <= record.window.first <= parent.lower.monotonic_ns <= parent.arm.monotonic_ns <= record.window.last)
     _integer(record.count, record.first_seq, record.next_seq, parent.lower_seq, parent.upper_seq, parent.arm_seq)
-    _require(record.first_seq <= parent.lower_seq < parent.upper_seq < parent.arm_seq < record.next_seq)
+    _check_parent_commit(record.commit, parent)
+    _require(record.first_seq <= parent.lower_seq < record.commit.sequence < parent.upper_seq
+             < parent.arm_seq < record.next_seq)
     _require(record.count == record.next_seq - record.first_seq)
     _zeroes(record.lost, record.drop, record.refusal, record.residual)
+    _check_parent_checkpoints(record, parent, expected)
 
 
 def _parent(pins, evidence, verified):
@@ -431,7 +514,7 @@ def _ending(pins, boundary, capture, result):
     closure._check_shape(event.actor, closure.Actor)
     closure._check_shape(event.descriptor, closure.SocketFd)
     closure._check_shape(event.span, closure.Span)
-    _integer(event.sequence, boundary.owner_closed_ns, boundary.owner_close_sequence, boundary.seen_end)
+    _integer(event.sequence, boundary.owner_closed_ns, boundary.owner_close_sequence)
     _zeroes(event.result, boundary.tail_bytes, boundary.extra_frames, boundary.extra_endings, boundary.earlier_eof)
     _require(type(event.disposition) is str and type(event.operation) is str)
     _require(_opaque_id(event.flow_token) and _opaque_id(event.transfer_id))
@@ -475,6 +558,7 @@ def _verify(pins, evidence):
     boundary = evidence.boundary
     _record(boundary, ClaudeFrameBoundary)
     closure._check_shape(boundary.owner, closure.OwnerFdReadbackV1)
+    _integer(boundary.seen_end)
     capture = evidence.batch.common.capture
     _stream(boundary.stream)
     _require(boundary.owner == capture.owner and boundary.stream == stream and boundary.seen_end == stream.body_end)

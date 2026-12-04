@@ -1626,20 +1626,10 @@ class ClaudeSingleFrameTests(unittest.TestCase):
         )
         parent_source = producer(20, "parent-arm-observer")
         stream_source = producer(21, "stream-end-observer")
-        scope = claude._ParentScope(
-            submission.submitted_at.boot_id, submission.submitted_at.resume_epoch, stock_source.stock,
-        )
-        continuous = claude._ParentArmContinuity(
-            frontend.epoch, parent_source, scope, replace(scope), closure.Span(76, 105), 10, 13, 3, 0, 0, 0, 0,
-        )
-        parent = claude._ParentBeforeArm(
-            frontend.epoch, parent_source, scope, submission, approved, submission.submitted_at, observed.binding,
-            handoff, observed.request_id, observed.event_id, observed.transfer_id,
-            stock_fixture.sample(80), stock_fixture.sample(90), submit.arm, 10, 11, 12, continuous,
-        )
+        parent = self.make_parent(frontend, parent_source, submission, approved, observed, handoff, submit.arm)
         pins = claude.ClaudeSingleFramePins(
             frontend, submission, approved, handoff, self.transfer_id, policy, parent_source, stream_source,
-            scope.boot_id, scope.resume_epoch, submit.observer, ingress.flow_token, capture.owner.actor,
+            parent.scope.boot_id, parent.scope.resume_epoch, submit.observer, ingress.flow_token, capture.owner.actor,
             capture.owner.descriptor, stock_source.alpha, "read",
         )
         boundary = self.make_boundary(policy, batch, pins, stream, disposition)
@@ -1647,6 +1637,30 @@ class ClaudeSingleFrameTests(unittest.TestCase):
             replace(frontend), claude._ClaudeCapturedBytes(head, body), observed, batch, submit, parent, boundary,
         )
         return pins, evidence
+
+    def make_parent(self, frontend, source, submission, approved, observed, handoff, arm):
+        moment = submission.submitted_at
+        scope = claude._ParentScope(
+            moment.boot_id, moment.resume_epoch, frontend.stock,
+        )
+        commit = claude._ParentCommit(
+            submission, approved, moment, observed.request_id, observed.event_id, observed.transfer_id, 11,
+        )
+        lower, upper = stock_fixture.sample(80), stock_fixture.sample(90)
+        checkpoints = (
+            claude._ParentCheckpoint("before_commit", 10, lower, frontend.epoch, source, scope, commit),
+            claude._ParentCheckpoint("after_commit", 12, upper, frontend.epoch, source, scope, commit),
+            claude._ParentCheckpoint("arm", 13, arm, frontend.epoch, source, scope, commit),
+        )
+        continuous = claude._ParentArmContinuity(
+            frontend.epoch, source, scope, replace(scope), closure.Span(76, 105), 10, 14, 4, 0, 0, 0, 0,
+            commit, checkpoints,
+        )
+        return claude._ParentBeforeArm(
+            frontend.epoch, source, scope, submission, approved, moment, observed.binding,
+            handoff, observed.request_id, observed.event_id, observed.transfer_id,
+            lower, upper, arm, 10, 12, 13, continuous,
+        )
 
     def make_boundary(self, policy, batch, pins, stream, disposition):
         owner = batch.common.capture.owner
@@ -1874,6 +1888,58 @@ class ClaudeSingleFrameTests(unittest.TestCase):
             with self.subTest(continuity=tuple(change)):
                 self.assert_refused(pins, replace(evidence, parent=replace(parent, continuity=replace(continuity, **change))))
 
+    def test_parent_bracket_requires_exact_producer_samples_and_roles(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        continuity = parent.continuity
+        before, after, arm = continuity.checkpoints
+        changed_lower = stock_fixture.sample(83)
+        self.assertTrue(changed_lower.precedes(parent.upper))
+        self.assert_refused(pins, replace(evidence, parent=replace(parent, lower=changed_lower)))
+
+        acknowledgement = replace(after, sample=stock_fixture.sample(86))
+        self.assertTrue(acknowledgement.sample.precedes(parent.upper))
+        # A timestamp that sorts before the summary's upper bound can still be an acknowledgement.
+        apparent_bracket = replace(parent, lower=acknowledgement.sample,
+                                   continuity=replace(continuity, checkpoints=(acknowledgement, after, arm)))
+        self.assert_refused(pins, replace(evidence, parent=apparent_bracket))
+        relabelled = replace(acknowledgement, role=before.role)
+        relabelled_receipt = replace(continuity, checkpoints=(relabelled, after, arm))
+        self.assert_refused(pins, replace(evidence, parent=replace(apparent_bracket, continuity=relabelled_receipt)))
+
+        for checkpoints in ((after, arm), (before, arm), (before, after), (after, before, arm), (before, after, arm, arm)):
+            with self.subTest(checkpoints=len(checkpoints)):
+                changed = replace(parent, continuity=replace(continuity, checkpoints=checkpoints))
+                self.assert_refused(pins, replace(evidence, parent=changed))
+        for change in (
+            {"role": None}, {"role": after.role}, {"sequence": before.sequence - 1},
+            {"sample": changed_lower}, {"epoch": replace(before.epoch, case="crossed-case")},
+            {"producer": replace(before.producer, start=before.producer.start + 1)},
+            {"scope": replace(before.scope, resume_epoch="crossed-resume")},
+            {"commit": replace(before.commit)},
+        ):
+            with self.subTest(checkpoint=tuple(change)):
+                changed = replace(continuity, checkpoints=(replace(before, **change), after, arm))
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, continuity=changed)))
+
+    def test_parent_commit_is_original_and_strictly_between_checkpoints(self):
+        pins, evidence = self.make_frame()
+        parent = evidence.parent
+        continuity = parent.continuity
+        commit = continuity.commit
+        for change in (
+            {"submission": replace(commit.submission)}, {"approved": replace(commit.approved)},
+            {"moment": replace(commit.moment, nanoseconds=commit.moment.nanoseconds + 1)},
+            {"request_id": "older-request"}, {"event_id": "older-event"}, {"transfer_id": "older-transfer"},
+            {"sequence": parent.lower_seq}, {"sequence": parent.upper_seq},
+            {"sequence": continuity.first_seq - 1}, {"sequence": continuity.next_seq},
+        ):
+            with self.subTest(commit=change):
+                changed = replace(commit, **change)
+                checkpoints = tuple(replace(record, commit=changed) for record in continuity.checkpoints)
+                attestation = replace(continuity, commit=changed, checkpoints=checkpoints)
+                self.assert_refused(pins, replace(evidence, parent=replace(parent, continuity=attestation)))
+
     def test_terminal_observation_binds_exact_stock_exit_owned_fd_and_close_anchor(self):
         pins, evidence = self.make_frame(owner_close_ns=976)
         boundary = evidence.boundary
@@ -1913,6 +1979,15 @@ class ClaudeSingleFrameTests(unittest.TestCase):
                 self.assert_refused(pins, replace(evidence, boundary=changed))
         self.assert_refused(pins, replace(evidence, boundary=replace(boundary, earlier_eof=1)))
 
+    def test_seen_end_refuses_untyped_value_before_comparison(self):
+        class EqualitySentinel:
+            def __eq__(self, other):
+                raise AssertionError("untyped stream offset was compared")
+
+        pins, evidence = self.make_frame()
+        boundary = replace(evidence.boundary, seen_end=EqualitySentinel())
+        self.assert_refused(pins, replace(evidence, boundary=boundary))
+
     def test_extra_attempts_late_writes_and_crossed_streams_refuse(self):
         pins, evidence = self.make_frame()
         common = evidence.batch.common
@@ -1947,15 +2022,37 @@ class ClaudeSingleFrameTests(unittest.TestCase):
         pins, evidence = self.make_frame()
         header, body, parent, internal = "SECRET_HEADER", "SECRET_BODY", "SECRET_PARENT", "SECRET_VALIDATOR"
         captured = claude._ClaudeCapturedBytes(header.encode(), body.encode())
+        hidden_commit = replace(evidence.parent.continuity.commit, request_id=parent)
+        checkpoint = replace(evidence.parent.continuity.checkpoints[0], commit=hidden_commit)
         hidden = replace(evidence.parent, request_id=parent)
         outer = replace(evidence, captured=captured, parent=hidden)
         receipt = claude.verify_claude_single_frame(pins, evidence)
-        values = (captured, hidden, hidden.scope, hidden.continuity, pins.frontend, pins, outer, outer.boundary,
-                  outer.boundary.ending, receipt)
-        for value in values:
-            expected = f"{type(value).__name__}(<redacted>)"
+        records = (
+            (captured, "_ClaudeCapturedBytes(<redacted>)"),
+            (hidden, "_ParentBeforeArm(<redacted>)"),
+            (hidden.scope, "_ParentScope(<redacted>)"),
+            (hidden.continuity, "_ParentArmContinuity(<redacted>)"),
+            (hidden_commit, "_ParentCommit(<redacted>)"),
+            (checkpoint, "_ParentCheckpoint(<redacted>)"),
+            (pins.frontend, "_Frontend(<redacted>)"),
+            (pins, "ClaudeSingleFramePins(<redacted>)"),
+            (outer, "ClaudeSingleFrameEvidence(<redacted>)"),
+            (outer.boundary, "ClaudeFrameBoundary(<redacted>)"),
+            (outer.boundary.ending, "_Ending(<redacted>)"),
+            (receipt, "_Receipt(<redacted>)"),
+        )
+        for value, expected in records:
             self.assertEqual(repr(value), expected)
             self.assertEqual(str(value), expected)
+            kind = type(value)
+            original_name = kind.__name__
+            try:
+                kind.__name__ = "SECRET_RENAMED_CLASS"
+                self.assertEqual(repr(value), expected)
+                self.assertEqual(str(value), expected)
+            finally:
+                kind.__name__ = original_name
+        values = tuple(value for value, _ in records)
         iterable = [values, CapturedFrame(header.encode(), body.encode())]
         with patch.object(claude, "verify_ordinary_first_request", side_effect=ValueError(internal)):
             try:
