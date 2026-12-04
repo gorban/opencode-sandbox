@@ -105,7 +105,7 @@ def inspect_doc(c):
     network = c['network'][0].split('=', 1)[1] if c['network'] else 'bridge'
     base = os.path.dirname(STATE)
     doc = {
-        'Id': c['id'], 'Name': c['name'], 'Path': c['command'][0], 'Args': c['command'][1:], 'OCIRuntime': 'crun',
+        'Id': c['id'], 'Image': c['image'], 'Name': c['name'], 'Path': c['command'][0], 'Args': c['command'][1:], 'OCIRuntime': 'crun',
         'StaticDir': base + '/oci/' + c['id'] + '/userdata', 'OCIConfigPath': base + '/oci/' + c['id'] + '/userdata/config.json',
         'ConmonPidFile': base + '/ocirun/' + c['id'] + '/userdata/conmon.pid',
         'ProcessLabel': 'system_u:system_r:container_t:s0:c1,c2', 'MountLabel': 'system_u:object_r:container_file_t:s0:c1,c2',

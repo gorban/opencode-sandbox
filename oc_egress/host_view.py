@@ -631,7 +631,10 @@ class HostViewControlClient:
             if not self.handle_one_request(timeout_s=0.1):
                 break
             now = clock()
-            mcast_changed = poll_change(0.0) if poll_change is not None else False
+            try:
+                mcast_changed = poll_change(0.0) if poll_change is not None else False
+            except OSError:
+                break
             if mcast_changed or (now - last_push) >= self._heartbeat_interval_s:
                 try:
                     self.push_snapshot()

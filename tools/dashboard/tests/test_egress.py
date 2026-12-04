@@ -760,78 +760,91 @@ class GuardBuildNetnsAndEgressContainersTests(guard_tests.Base):
             with self.assertRaises(box.PodmanRefused):
                 bad_call()
 
-        # Create the shim container through the guard so it enters _REGISTRY.names, then register its netns.
+        # Create the shim container through the guard so it enters _REGISTRY.names; unverified shim is still refused.
         box.record_egress_image(RELAY_IMAGE)
         self.assertAllowed(shim_argv)
-        key = box.record_build_netns(good_doc, shim_name, 18080)
-        # Re-registering the same key replaces and cleanly closes any prior binding.
-        key = box.record_build_netns(good_doc, shim_name, 18080)
-        self.assertEqual(key, '/proc/4242/ns/net')
-        try:
-            proxy_args = egress.build_proxy_args(18080)
-            build_argv = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
-                          '--tag', guard_tests.BUILD_TAG, '--file', self.cf, *proxy_args, self.top]
-            self.assertAllowed(build_argv)
-            # check_build_args also accepts recorded ns: + matching proxy args, and refuses wrong port or unrecorded ns:.
-            box.check_build_args(build_argv)
-            # S-P2-2 regression: `--build-arg NO_PROXY` / `no_proxy` / `http_proxy` / `SNAPSHOT` without `=` MUST be refused!
-            for bare_arg in ('NO_PROXY', 'no_proxy', 'http_proxy', 'SNAPSHOT'):
-                bare_build = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
-                              '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                              '--build-arg', bare_arg, self.top]
-                self.assertRefused(bare_build)
+        with self.assertRaisesRegex(box.PodmanRefused, 'must pass verify_egress_container'):
+            box.record_build_netns(good_doc, shim_name, 18080)
+        # Once verified (under isolated_registry mirroring verify_egress_container), register its netns.
+        with box.isolated_registry(keep_fake=True) as reg:
+            reg.names.add(shim_name)
+            reg.verified_egress[shim_name] = ''
+            top = box.make_scratch_dir()
+            try:
+                cf = os.path.join(top, 'Containerfile')
+                with open(cf, 'w', encoding='utf-8') as f:
+                    f.write('FROM scratch\n')
+                key = box.record_build_netns(good_doc, shim_name, 18080)
+                # Re-registering the same key replaces and cleanly closes any prior binding.
+                key = box.record_build_netns(good_doc, shim_name, 18080)
+                self.assertEqual(key, '/proc/4242/ns/net')
+                try:
+                    proxy_args = egress.build_proxy_args(18080)
+                    build_argv = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                  '--tag', guard_tests.BUILD_TAG, '--file', cf, *proxy_args, top]
+                    self.assertAllowed(build_argv)
+                    # check_build_args also accepts recorded ns: + matching proxy args, and refuses wrong port or unrecorded ns:.
+                    box.check_build_args(build_argv)
+                    # Bare build-args without `=` MUST be refused so host env cannot leak.
+                    for bare_arg in ('NO_PROXY', 'no_proxy', 'http_proxy', 'SNAPSHOT'):
+                        bare_build = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                      '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                      '--build-arg', bare_arg, top]
+                        self.assertRefused(bare_build)
+                        with self.assertRaises(box.BoxError):
+                            box.check_build_args(bare_build)
+                    wrong_port_build = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                        '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                        '--build-arg', 'http_proxy=http://127.0.0.1:9999', top]
+                    self.assertRefused(wrong_port_build)
+                    with self.assertRaises(box.BoxError):
+                        box.check_build_args(wrong_port_build)
+                    bad_noproxy = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                   '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                   '--build-arg', 'no_proxy=localhost', top]
+                    self.assertRefused(bad_noproxy)
+                    with self.assertRaises(box.BoxError):
+                        box.check_build_args(bad_noproxy)
+                    unknown_arg_recorded = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                            '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                            '--build-arg', 'UNLISTED=1', top]
+                    self.assertRefused(unknown_arg_recorded)
+                    with self.assertRaises(box.BoxError):
+                        box.check_build_args(unknown_arg_recorded)
+                    dup_arg_recorded = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
+                                        '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                        '--build-arg', 'http_proxy=http://127.0.0.1:18080',
+                                        '--build-arg', 'http_proxy=http://127.0.0.1:18080', top]
+                    with self.assertRaises(box.BoxError):
+                        box.check_build_args(dup_arg_recorded)
+                finally:
+                    box.clear_build_netns(key)
+
+                # Once cleared, the same ns: is refused again, as is an unknown build-arg on --network=none.
+                self.assertRefused(['build', '--pull=never', f'--network=ns:{key}', '--tag', guard_tests.BUILD_TAG,
+                                    '--file', cf, top])
+                self.assertRefused(['build', '--pull=never', '--network=none', '--http-proxy=false',
+                                    '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                    '--build-arg', 'UNLISTED=1', top])
                 with self.assertRaises(box.BoxError):
-                    box.check_build_args(bare_build)
-            wrong_port_build = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
-                                '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                                '--build-arg', 'http_proxy=http://127.0.0.1:9999', self.top]
-            self.assertRefused(wrong_port_build)
-            with self.assertRaises(box.BoxError):
-                box.check_build_args(wrong_port_build)
-            bad_noproxy = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
-                           '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                           '--build-arg', 'no_proxy=localhost', self.top]
-            self.assertRefused(bad_noproxy)
-            with self.assertRaises(box.BoxError):
-                box.check_build_args(bad_noproxy)
-            unknown_arg_recorded = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
-                                    '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                                    '--build-arg', 'UNLISTED=1', self.top]
-            self.assertRefused(unknown_arg_recorded)
-            with self.assertRaises(box.BoxError):
-                box.check_build_args(unknown_arg_recorded)
-            dup_arg_recorded = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
-                                '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                                '--build-arg', 'http_proxy=http://127.0.0.1:18080',
-                                '--build-arg', 'http_proxy=http://127.0.0.1:18080', self.top]
-            with self.assertRaises(box.BoxError):
-                box.check_build_args(dup_arg_recorded)
-        finally:
-            box.clear_build_netns(key)
+                    box.check_build_args(['build', '--pull=never', '--network=none', '--http-proxy=false',
+                                          '--tag', guard_tests.BUILD_TAG, '--file', cf,
+                                          '--build-arg', 'UNLISTED=1', top])
 
-        # Once cleared, the same ns: is refused again, as is an unknown build-arg on --network=none.
-        self.assertRefused(['build', '--pull=never', f'--network=ns:{key}', '--tag', guard_tests.BUILD_TAG,
-                            '--file', self.cf, self.top])
-        self.assertRefused(['build', '--pull=never', '--network=none', '--http-proxy=false',
-                            '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                            '--build-arg', 'UNLISTED=1', self.top])
-        with self.assertRaises(box.BoxError):
-            box.check_build_args(['build', '--pull=never', '--network=none', '--http-proxy=false',
-                                  '--tag', guard_tests.BUILD_TAG, '--file', self.cf,
-                                  '--build-arg', 'UNLISTED=1', self.top])
-
-        # Scratch-path SandboxKey is allowed ONLY under an active fake host (S-P3-1).
-        scratch_ns = os.path.join(self.top, 'netns-stub')
-        pathlib.Path(scratch_ns).write_text('', encoding='utf-8')
-        scratch_doc = {
-            'Name': shim_name,
-            'HostConfig': {'NetworkMode': 'none'},
-            'State': {'Running': True, 'Pid': 4242},
-            'NetworkSettings': {'SandboxKey': scratch_ns},
-        }
-        skey = box.record_build_netns(scratch_doc, shim_name, 18081)
-        self.assertEqual(skey, scratch_ns)
-        box.clear_build_netns(skey)
+                # Scratch-path SandboxKey is allowed ONLY under an active fake host.
+                scratch_ns = os.path.join(top, 'netns-stub')
+                pathlib.Path(scratch_ns).write_text('', encoding='utf-8')
+                scratch_doc = {
+                    'Name': shim_name,
+                    'HostConfig': {'NetworkMode': 'none'},
+                    'State': {'Running': True, 'Pid': 4242},
+                    'NetworkSettings': {'SandboxKey': scratch_ns},
+                }
+                skey = box.record_build_netns(scratch_doc, shim_name, 18081)
+                self.assertEqual(skey, scratch_ns)
+                box.clear_build_netns(skey)
+            finally:
+                box.remove_scratch_tree(top)
         with box.isolated_registry(keep_fake=False):
             with self.assertRaisesRegex(box.PodmanRefused, 'not a valid container netns path'):
                 box.record_build_netns(scratch_doc, shim_name, 18081)
@@ -1104,17 +1117,65 @@ class RelayedStepsAndCanaryTests(StepCase):
             },
         }
         self.s.set_conf(good_relay_conf)
-        rc, _, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
+        rc, out, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
         self.assertEqual(rc, 0)
-        # Before verify_egress_container passes, guard refuses starting the confined relay container.
+        relay_cid = out.decode('ascii').strip()
+        # S-P2-1: Before verify_egress_container passes, guard refuses starting by BOTH name AND 64-hex container ID.
         refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
+        # S-P3-1: Unknown Image ID in inspect is refused by verify_egress_container.
+        bad_img_conf = json.loads(json.dumps(good_relay_conf))
+        bad_img_conf['inspect_patch']['Image'] = 'ff' * 32
+        self.s.set_conf(bad_img_conf)
+        refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+                expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+                expected_cmd=relay_cmd, session_label=self.session.label)
+        self.s.set_conf(good_relay_conf)
         box.verify_egress_container(
             relay_name, expected_network='pasta', expected_mcs=mcs,
             expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
             expected_cmd=relay_cmd, session_label=self.session.label,
         )
-        # Once verified, guard admits `podman start <relay_name>`.
+        # Once verified, guard admits `podman start` by both name and matching verified 64-hex container ID.
         box.host_command([box.PODMAN, 'start', relay_name])
+        box.host_command([box.PODMAN, 'start', relay_cid])
+        # Removing the container by CID through the real guard invalidates its receipt for both name and CID.
+        rc, _, _ = box.run_command(box.host_command([box.PODMAN, 'rm', '-f', relay_cid]), timeout=30)
+        self.assertEqual(rc, 0)
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
+        # Recreating the same name produces a new CID; neither name, old CID, nor new CID may start before verify.
+        rc, out2, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
+        self.assertEqual(rc, 0)
+        relay_cid2 = out2.decode('ascii').strip()
+        self.assertNotEqual(relay_cid2, relay_cid)
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid2])
+        box.verify_egress_container(
+            relay_name, expected_network='pasta', expected_mcs=mcs,
+            expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+            expected_cmd=relay_cmd, session_label=self.session.label,
+        )
+        # After verifying the recreated container, name and new CID are allowed while the stale CID stays refused.
+        box.host_command([box.PODMAN, 'start', relay_name])
+        box.host_command([box.PODMAN, 'start', relay_cid2])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
+        # Removing the stale CID fails closed without deleting the active CID mapping, then removing by name clears it too.
+        rc, _, _ = box.run_command(box.host_command([box.PODMAN, 'rm', '-f', relay_cid]), timeout=30)
+        self.assertEqual(rc, 0)
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
+        rc, _, _ = box.run_command(box.host_command([box.PODMAN, 'rm', '-f', relay_name]), timeout=30)
+        self.assertEqual(rc, 0)
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid2])
+        rc, _, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
+        self.assertEqual(rc, 0)
+        box.verify_egress_container(
+            relay_name, expected_network='pasta', expected_mcs=mcs,
+            expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+            expected_cmd=relay_cmd, session_label=self.session.label,
+        )
 
         # Bad OCI namespace path (wrong type or wrong UID netns) is refused.
         for bad_ns in (
@@ -1214,23 +1275,45 @@ class RelayedStepsAndCanaryTests(StepCase):
             'State': {'Running': True, 'Pid': my_pid},
             'NetworkSettings': {'SandboxKey': my_ns},
         }
-        # In real mode (_REGISTRY.fake is None), missing Id is refused and host_netns_id match is refused.
+        # In real mode (_REGISTRY.fake is None), missing Id, unverified shim, mismatched /proc/<pid>/ns/net, and host netns are all refused.
+        real_stat = os.stat
+        distinct_host_st = types.SimpleNamespace(st_dev=my_st.st_dev, st_ino=my_st.st_ino + 999)
+
+        def stat_distinct_self(path, *a, **kw):
+            return distinct_host_st if path == '/proc/self/ns/net' else real_stat(path, *a, **kw)
+
         with box.isolated_registry(keep_fake=False) as reg:
             reg.names.add(shim_name)
             with self.assertRaisesRegex(box.PodmanRefused, 'no valid container ID'):
                 box.record_build_netns({**doc, 'Id': 'short'}, shim_name, 18080)
+            # S-P2-2: Unverified shim cannot register a build netns, nor can a mismatched CID.
+            with self.assertRaisesRegex(box.PodmanRefused, 'must pass verify_egress_container'):
+                box.record_build_netns(doc, shim_name, 18080)
+            reg.verified_egress[shim_name] = 'cd' * 32
+            with self.assertRaisesRegex(box.PodmanRefused, 'must pass verify_egress_container'):
+                box.record_build_netns(doc, shim_name, 18080)
+            reg.verified_egress[shim_name] = cid
+            # S-P2-2: Even when host_netns_id=None, matching /proc/self/ns/net is ALWAYS refused in real mode!
             with self.assertRaisesRegex(box.PodmanRefused, 'matches the host network namespace'):
-                box.record_build_netns(doc, shim_name, 18080, host_netns_id=(my_st.st_dev, my_st.st_ino))
-            # Open failure and exited/swapped checks during _open_build_netns_fds refuse and close FDs cleanly.
-            with mock.patch.object(box.os, 'pidfd_open', side_effect=OSError('no pidfd')):
-                with self.assertRaisesRegex(box.PodmanRefused, 'could not pin'):
-                    box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
-            with mock.patch.object(box.select, 'select', return_value=([1], [], [])):
-                with self.assertRaisesRegex(box.PodmanRefused, 'exited or changed namespace'):
-                    box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+                box.record_build_netns(doc, shim_name, 18080)
+            with mock.patch.object(box.os, 'stat', side_effect=stat_distinct_self):
+                with self.assertRaisesRegex(box.PodmanRefused, 'matches the host network namespace'):
+                    box.record_build_netns(doc, shim_name, 18080, host_netns_id=(my_st.st_dev, my_st.st_ino))
+                # S-P2-2: SandboxKey inode differing from /proc/<pid>/ns/net (e.g., foreign bind-mounted pasta netns) is refused.
+                mismatched_proc_st = types.SimpleNamespace(st_dev=my_st.st_dev, st_ino=my_st.st_ino + 42)
+                with mock.patch.object(box.os, 'stat', side_effect=lambda p, *a, **kw: distinct_host_st if p == '/proc/self/ns/net' else (mismatched_proc_st if p == my_ns else real_stat(p, *a, **kw))):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
+                        box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+                # Open failure and exited checks during _open_build_netns_fds refuse and close FDs cleanly.
+                with mock.patch.object(box.os, 'pidfd_open', side_effect=OSError('no pidfd')):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'could not pin'):
+                        box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+                with mock.patch.object(box.select, 'select', return_value=([1], [], [])):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
+                        box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
 
-            # Pinning a live namespace holds both pidfd and netns_fd and validates liveness + inode match.
-            key = box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+                # Pinning a live non-host namespace holds both pidfd and netns_fd and validates liveness + inode match.
+                key = box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
             self.assertEqual(key, my_ns)
             proxy_args = egress.build_proxy_args(18080)
             build_argv = ['build', '--pull=never', f'--network=ns:{key}', '--http-proxy=false',
@@ -1276,7 +1359,8 @@ class RelayedStepsAndCanaryTests(StepCase):
                 os.fstat(binding.netns_fd)
             # Re-registering without clearing verifies isolated_registry closes leftover pinned FDs on exit.
             reg.names.add(shim_name)
-            box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+            with mock.patch.object(box.os, 'stat', side_effect=stat_distinct_self):
+                box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
             leftover = reg.build_netns[my_ns]
         with self.assertRaises(OSError):
             os.fstat(leftover.pidfd)

@@ -807,6 +807,8 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
         cli4 = HostViewControlClient(s7, backend, nonce=nonce, heartbeat_interval_s=0.0)
         with patch.object(cli4, "push_snapshot", side_effect=OSError("broken")):
             cli4.serve_forever()
+        # poll_change raising OSError exits serve_forever cleanly without propagating
+        cli4.serve_forever(poll_change=lambda _t: (_ for _ in ()).throw(OSError("netlink_closed")))
         cli4._stop.set()
         cli4.serve_forever()
         s8.close()
