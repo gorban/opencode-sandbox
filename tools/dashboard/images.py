@@ -41,6 +41,8 @@ from tools.dashboard.toolchain import CheckError  # noqa: E402
 
 KINDS = ('userspace', 'browsers')
 PODMAN = '/usr/bin/podman'
+NETWORK_NONE = '--network=none'
+BUILD_ARG_FLAG = '--build-arg'
 HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
 
 IMAGES_LOCK = 'images.lock'
@@ -190,7 +192,7 @@ def build_args(kind, lock=None, playwright_lock=None):
         pairs.append(('PLAYWRIGHT_VERSION', (playwright_lock or read_playwright_lock_file())['playwright_version']))
     words = []
     for key, value in pairs:
-        words += ['--build-arg', f'{key}={value}']
+        words += [BUILD_ARG_FLAG, f'{key}={value}']
     return words
 
 
@@ -777,7 +779,7 @@ def verify(kind, *, host, directory=None, lock=None, playwright_lock=None):
 # build
 
 def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, iidfile=None,
-               network='--network=none', proxy_args=(), canary_args=()):
+               network=NETWORK_NONE, proxy_args=(), canary_args=()):
     """The `podman build` arguments (without the podman path). Defaults to `--network=none`; when launched by
     `box.py image build`, `network` is `--network=ns:<recorded-build-shim>` and `proxy_args` points only at the
     shim's loopback port inside that `--network=none` namespace."""
@@ -1040,7 +1042,7 @@ class Created:
 
 
 def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created,
-              build_network='--network=none', build_proxy_args=(), canary_args=()):
+              build_network=NETWORK_NONE, build_proxy_args=(), canary_args=()):
     tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{secrets.token_hex(6)}"
     created.tags.append(tag)
     # the image ID of this build comes from --iidfile, a file next to the Containerfile that only this build writes
@@ -1355,7 +1357,7 @@ def _build_record(kind, first, version):
     return record
 
 
-BuildEgress = collections.namedtuple('BuildEgress', 'network proxy_args canary', defaults=('--network=none', (), False))
+BuildEgress = collections.namedtuple('BuildEgress', 'network proxy_args canary', defaults=(NETWORK_NONE, (), False))
 
 
 def _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created,
@@ -1368,8 +1370,8 @@ def _build_and_examine(kind, host, context, containerfile, lock, arguments, valu
         with CanaryListener(host, context, limit=limit) as listener:
             if any(arg.endswith(f':{listener.port}') for arg in egress.proxy_args):
                 raise CheckError(f'Host canary listener port {listener.port} collided with build egress shim port')
-            canary_args = ('--build-arg', 'NETWORK_CANARY=required', '--build-arg', f'CANARY_PORT={listener.port}',
-                           '--build-arg', f'CANARY_NONCE={listener.nonce}')
+            canary_args = (BUILD_ARG_FLAG, 'NETWORK_CANARY=required', BUILD_ARG_FLAG, f'CANARY_PORT={listener.port}',
+                           BUILD_ARG_FLAG, f'CANARY_NONCE={listener.nonce}')
             for _attempt in range(attempts):
                 listener.require_running(BUILD_TIMEOUT)
                 identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,

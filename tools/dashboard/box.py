@@ -53,12 +53,22 @@ if str(REPO_ROOT) not in sys.path:
 CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
-EGRESS_SHIM_SHA256 = 'cf4a8b786eec45160f54f4d9bea11e1515c25f065eb2e0015922ecb171c2ecd3'
+EGRESS_SHIM_SHA256 = 'f896b4a197b96cd06b1499f6f3efd7a1c9bf01227848e25eca8685ed3e978a46'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
 RELAY_NAME_PREFIX = 'oc-dashboard-relay-'
 SHIM_NAME_PREFIX = 'oc-dashboard-shim-'
+NETWORK_PREFIX = '--network='
+WORK_MOUNT = '/work'
+NPM_NO_WORKSPACES = '--workspaces=false'
+IGNORE_SCRIPTS_FLAG = '--ignore-scripts'
+STEP_REFRESH_INSTALL = 'refresh-install'
+STEP_CANARY_RELAY = 'canary-relay'
+SCRATCH_EGRESS_KIND = 'scratch-egress'
+SECCOMP_OPT_PREFIX = 'seccomp='
+LABEL_LEVEL_PREFIX = 'label=level:'
+PROC_PREFIX = '/proc/'
 BUILD_PROXY_KEYS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
 BUILD_NOPROXY_KEYS = ('no_proxy', 'NO_PROXY')
 CANARY_LISTENER_SHA256 = 'a0242889c42e849bb712142cae78119b235575322e4ced069467bf51b93f071f'
@@ -795,7 +805,7 @@ def _build_netns_key(document, name):
     key = net_settings.get('SandboxKey')
     if not isinstance(key, str) or not _abs_path(key):
         guard_refuse('the build egress shim has no valid SandboxKey path')
-    if key != f'/proc/{pid}/ns/net' and not _BUILD_NETNS_PATH.fullmatch(key):
+    if key != f'{PROC_PREFIX}{pid}/ns/net' and not _BUILD_NETNS_PATH.fullmatch(key):
         if _REGISTRY.fake is None:
             guard_refuse('the build egress shim SandboxKey is not a valid container netns path')
         checked_scratch_path(key)
@@ -879,7 +889,7 @@ def _start_ticks(pid):
     """The start time (clock ticks since boot, field 22 of /proc/PID/stat) of a process, or None when there is none: with the PID it
     names one process for good, so a reused PID is not mistaken for the owner of a scratch directory."""
     try:
-        with open(f'/proc/{int(pid)}/stat', 'rb') as stream:
+        with open(f'{PROC_PREFIX}{int(pid)}/stat', 'rb') as stream:
             text = stream.read(4096).decode('ascii', 'replace')
         return int(text[text.rindex(')') + 2:].split()[19])
     except (OSError, ValueError, IndexError):
@@ -1082,7 +1092,7 @@ def _sweep_dead_vouchers(directory):
     """Remove, in the scratch directory `directory` (a descriptor), every voucher and half-written voucher of a process that no longer exists."""
     for name in os.listdir(directory):
         for prefix in (SCRATCH_VOUCHER, '.oc-box-partial-'):
-            if name.startswith(prefix) and name[len(prefix):].isdigit() and not os.path.exists(f'/proc/{int(name[len(prefix):])}'):
+            if name.startswith(prefix) and name[len(prefix):].isdigit() and not os.path.exists(f'{PROC_PREFIX}{int(name[len(prefix):])}'):
                 with contextlib.suppress(OSError):
                     os.unlink(name, dir_fd=directory)
 
@@ -1672,8 +1682,8 @@ def _extract_egress_security(tail):
         match = _MCS_OPT_RE.fullmatch(value)
         if match:
             mcs = match.group(1)
-        elif value.startswith('seccomp='):
-            seccomp = value[len('seccomp='):]
+        elif value.startswith(SECCOMP_OPT_PREFIX):
+            seccomp = value[len(SECCOMP_OPT_PREFIX):]
     if mcs and seccomp:
         return (mcs, seccomp)
     return None
@@ -3798,8 +3808,8 @@ def check_build_args(args):
     if not words or not BUILD_PATH.fullmatch(words[-1]):
         refuse('refused: a build ends with its context directory')
     words, seen, build_args = words[:-1], set(), set()
-    net_words = [w for w in words if w.startswith('--network=')]
-    recorded_port = _recorded_build_netns_port(net_words[0][len('--network='):]) if len(net_words) == 1 else None
+    net_words = [w for w in words if w.startswith(NETWORK_PREFIX)]
+    recorded_port = _recorded_build_netns_port(net_words[0][len(NETWORK_PREFIX):]) if len(net_words) == 1 else None
     i = 0
     while i < len(words):
         i = _take_build_flag(words, i, seen, build_args, recorded_port)
@@ -3813,7 +3823,7 @@ def _take_build_flag(words, i, seen, build_args, recorded_port=None):
     if word in BUILD_PLAIN:
         _note_build_flag(word, seen)
         return i + 1
-    if word.startswith('--network=ns:') and _recorded_build_netns_port(word[len('--network='):]) is not None:
+    if word.startswith(f'{NETWORK_PREFIX}ns:') and _recorded_build_netns_port(word[len(NETWORK_PREFIX):]) is not None:
         _note_build_flag(word, seen)
         return i + 1
     if word.startswith('--net'):
@@ -3829,7 +3839,7 @@ def _take_build_flag(words, i, seen, build_args, recorded_port=None):
 
 def _note_build_flag(word, seen):
     """A flag of BUILD_PLAIN: given once (the network flags count as one)."""
-    key = '--network' if word.startswith('--network=') else word
+    key = '--network' if word.startswith(NETWORK_PREFIX) else word
     if key in seen:
         refuse('refused: a build flag is given twice')
     seen.add(key)
@@ -4069,7 +4079,7 @@ REFRESH_INSTALL_TIMEOUT = 1200
 REFRESH_SYNC_TIMEOUT = 900
 NODE_SLOT = Slot(NODE_DESTINATION, ('ro,z', 'ro,Z'), 'node')
 APP_SLOT = Slot('/app', ('O',), 'app')
-EGRESS_SOCK_SLOT = Slot(RELAY_EGRESS_MOUNT_TARGET, ('ro',), 'scratch-egress')
+EGRESS_SOCK_SLOT = Slot(RELAY_EGRESS_MOUNT_TARGET, ('ro',), SCRATCH_EGRESS_KIND)
 EGRESS_SHIM_SLOT = Slot(EGRESS_SHIM_MOUNT_TARGET, ('ro,Z',), 'scratch-shim')
 
 
@@ -4085,23 +4095,23 @@ STEPS = {
     'browsers': Step('browsers', 'browsers', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT), shm=SHM_SIZE),
     # step 2: the generator, no network, an empty work directory and the generator mount
     'generate': Step('generate', 'userspace', 'none', timeout=GENERATE_TIMEOUT, env=GENERATE_ENV,
-                     slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch'))),
+                     slots=(NODE_SLOT, Slot(WORK_MOUNT, ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch'))),
     # Wave 0 npm resolve/frozen-install over the confined registries-only egress relay (--network=none)
-    'resolve': Step('resolve', 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir='/work', egress_step='resolve',
-                    slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
+    'resolve': Step('resolve', 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir=WORK_MOUNT, egress_step='resolve',
+                    slots=(NODE_SLOT, Slot(WORK_MOUNT, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
     # Appendix C.2: docs refresh install (over confined registries-only relay) and offline sync box
-    'refresh-install': Step('refresh-install', 'userspace', 'none', timeout=REFRESH_INSTALL_TIMEOUT,
-                            egress_step='refresh-install',
-                            slots=(NODE_SLOT, Slot('/opt/pnpm', ('ro,Z',), 'scratch'),
-                                   Slot(WORK_SVELTE_DEV, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
+    STEP_REFRESH_INSTALL: Step(STEP_REFRESH_INSTALL, 'userspace', 'none', timeout=REFRESH_INSTALL_TIMEOUT,
+                               egress_step=STEP_REFRESH_INSTALL,
+                               slots=(NODE_SLOT, Slot('/opt/pnpm', ('ro,Z',), 'scratch'),
+                                      Slot(WORK_SVELTE_DEV, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
     'refresh-sync': Step('refresh-sync', 'userspace', 'none', timeout=REFRESH_SYNC_TIMEOUT,
                          slots=(NODE_SLOT, Slot(WORK_SVELTE_DEV, ('O',), 'scratch'),
                                 *(Slot(REPOS_DIR + '/' + name, ('ro,Z',), 'scratch') for name in REPO_LINKS),
                                 Slot(OUT_DIR, ('rw,Z',), 'scratch'))),
     # the canaries of `box.py canary`: no-network baseline and confined registries-only relay canary
     'canary-none': Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),)),
-    'canary-relay': Step('canary-relay', 'userspace', 'none', timeout=120, egress_step='canary-relay',
-                         slots=(NODE_SLOT, EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
+    STEP_CANARY_RELAY: Step(STEP_CANARY_RELAY, 'userspace', 'none', timeout=120, egress_step=STEP_CANARY_RELAY,
+                            slots=(NODE_SLOT, EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
 }
 
 
@@ -4190,7 +4200,7 @@ def check_source(slot, opts, src, ctx):
 def _granted_egress_source(kind, ctx):
     if not ctx.session_id:
         refuse('refused: the step takes the current session\'s egress directory and none was given')
-    leaf = 'sock' if kind == 'scratch-egress' else 'shim'
+    leaf = 'sock' if kind == SCRATCH_EGRESS_KIND else 'shim'
     root = os.path.join(ctx.persistent, 'scratch', ctx.session_id)
     top_info = strict_dir(root)
     if top_info.st_uid != os.getuid() or stat.S_IMODE(top_info.st_mode) & 0o077:
@@ -4210,7 +4220,7 @@ def _granted_source(kind, opts, src, ctx):
         return os.path.join(ctx.persistent, 'run', ctx.session_id) + ('/input' if kind == 'session-input' else '')
     if kind == 'scratch':
         return _granted_scratch(src, ctx)
-    if kind in ('scratch-egress', 'scratch-shim'):
+    if kind in (SCRATCH_EGRESS_KIND, 'scratch-shim'):
         return _granted_egress_source(kind, ctx)
     refuse('refused: unknown mount source kind')
 
@@ -4268,7 +4278,7 @@ def session_identity(session):
 def _validate_mcs_level(mcs_raw):
     if not isinstance(mcs_raw, str):
         raise ValueError('MCS level must be a string')
-    match = _MCS_OPT_RE.fullmatch(f'label=level:{mcs_raw}')
+    match = _MCS_OPT_RE.fullmatch(f'{LABEL_LEVEL_PREFIX}{mcs_raw}')
     if match is None:
         raise ValueError('invalid MCS level format')
     c1, c2 = int(match.group(2)), int(match.group(3))
@@ -4337,8 +4347,8 @@ def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, ses
                 ('--rm', PULL_NEVER_FLAG, CAP_DROP_ALL_FLAG, '--security-opt', 'no-new-privileges', '--read-only',
                  '--tmpfs', TMPFS_TMP_VALUE, '--pids-limit', '1024', '--memory', '4g'))
     if validated_egress is not None:
-        args.extend(['--security-opt', f'label=level:{validated_egress[0]}',
-                     '--security-opt', f'seccomp={validated_egress[1]}'])
+        args.extend(['--security-opt', f'{LABEL_LEVEL_PREFIX}{validated_egress[0]}',
+                     '--security-opt', f'{SECCOMP_OPT_PREFIX}{validated_egress[1]}'])
     if step.network != 'none':
         refuse_networked(spec.step)                                  # no step has a network (the table has none that does); a step added with one is refused here
     args.append(NETWORK_NONE)
@@ -4388,20 +4398,20 @@ def _resolve_command_ok(command):
     inner = _unwrap_egress_shim(command)
     if inner is None:
         return False
-    base_install = (NPM_BIN, 'install', '--package-lock-only', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund')
+    base_install = (NPM_BIN, 'install', '--package-lock-only', NPM_NO_WORKSPACES, IGNORE_SCRIPTS_FLAG, '--no-audit', '--no-fund')
     if inner == base_install:
         return True
     if len(inner) == len(base_install) + 1 and inner[:-1] == base_install and bool(RESOLVE_BEFORE_FLAG.fullmatch(inner[-1])):
         return True
-    if inner == (NPM_BIN, 'ci', '--workspaces=false', '--ignore-scripts', '--no-audit', '--no-fund'):
+    if inner == (NPM_BIN, 'ci', NPM_NO_WORKSPACES, IGNORE_SCRIPTS_FLAG, '--no-audit', '--no-fund'):
         return True
-    return inner == (NPM_BIN, 'audit', 'signatures', '--workspaces=false')
+    return inner == (NPM_BIN, 'audit', 'signatures', NPM_NO_WORKSPACES)
 
 
 def _refresh_install_command_ok(command):
     """Closed grammar of `refresh-install`: pinned shim wrapping the exact pnpm frozen-lockfile install."""
     inner = _unwrap_egress_shim(command)
-    expected = (NODE_BIN, PNPM_ENTRY, '--dir', WORK_SVELTE_DEV, 'install', '--frozen-lockfile', '--ignore-scripts',
+    expected = (NODE_BIN, PNPM_ENTRY, '--dir', WORK_SVELTE_DEV, 'install', '--frozen-lockfile', IGNORE_SCRIPTS_FLAG,
                 '--ignore-pnpmfile', '--pm-on-fail=ignore', '--store-dir=' + WORK_SVELTE_DEV + '/.pnpm-store')
     return inner == expected
 
@@ -4432,13 +4442,13 @@ def check_command(step, command):
         ok = command[0] == NODE_BIN and len(command) > 1 and command[1] == '/opt/gen/launch.mjs'
     elif step == 'resolve':
         ok = _resolve_command_ok(command)
-    elif step == 'refresh-install':
+    elif step == STEP_REFRESH_INSTALL:
         ok = _refresh_install_command_ok(command)
     elif step == 'refresh-sync':
         ok = command == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts')
     elif step == 'canary-none':
         ok = command == ('/bin/bash', '-c', CANARY_SCRIPT)           # the one script of the canary, as it is: nothing else
-    elif step == 'canary-relay':
+    elif step == STEP_CANARY_RELAY:
         ok = _canary_relay_command_ok(command)
     else:
         ok = False
@@ -4496,7 +4506,7 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
 def _expected_security_opts(validated_egress):
     if validated_egress is None:
         return ('no-new-privileges',)
-    return ('no-new-privileges', f'label=level:{validated_egress[0]}', f'seccomp={validated_egress[1]}')
+    return ('no-new-privileges', f'{LABEL_LEVEL_PREFIX}{validated_egress[0]}', f'{SECCOMP_OPT_PREFIX}{validated_egress[1]}')
 
 
 def _check_run_required(spec, engine, seen, env, sec_opts, validated_egress):
@@ -5814,7 +5824,7 @@ def _overlay_listing_problem(dst, entries, binds_of, static, merge_form, overlay
             keyed[key] = value
         elif eq or token not in OVERLAY_FLAGS:
             flags_ok = False
-    if not flags_ok or keyed != {'lowerdir': overlays[dst], 'upperdir': home + '/upper', 'workdir': home + '/work'}:
+    if not flags_ok or keyed != {'lowerdir': overlays[dst], 'upperdir': home + '/upper', 'workdir': home + WORK_MOUNT}:
         return seen
     return None
 
@@ -5962,25 +5972,39 @@ def _oci_root_problems(config, doc):
     return problems
 
 
-_EGRESS_ALLOWED_SOCKET_FAMILIES = frozenset((1, 2, 10, 16))
+_EGRESS_ALLOWED_STREAM_FAMILIES = frozenset((1, 2, 10))
+_EGRESS_NETLINK_FAMILY = 16
+_EGRESS_NETLINK_ROUTE = 0
+_EGRESS_FORBIDDEN_ALLOW_SYSCALLS = frozenset((
+    'socketcall', 'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+    'keyctl', 'add_key', 'request_key',
+))
 
 
-def _socket_rule_restricted(rule):
+def _arg_eq_int(arg, index, allowed_values):
+    return (isinstance(arg, dict) and type(arg.get('index')) is int and arg['index'] == index
+            and arg.get('op') == 'SCMP_CMP_EQ'
+            and type(arg.get('value')) is int and arg['value'] in allowed_values)
+
+
+def _socket_rule_restricted(rule, names):
     args = rule.get('args')
     if not isinstance(args, list) or not args:
         return False
-    return any(
-        isinstance(a, dict) and a.get('index') == 0 and a.get('op') == 'SCMP_CMP_EQ'
-        and a.get('value') in _EGRESS_ALLOWED_SOCKET_FAMILIES
-        for a in args
-    )
+    if any(_arg_eq_int(a, 0, _EGRESS_ALLOWED_STREAM_FAMILIES) for a in args):
+        return True
+    return ('socketpair' not in names
+            and any(_arg_eq_int(a, 0, (_EGRESS_NETLINK_FAMILY,)) for a in args)
+            and any(_arg_eq_int(a, 2, (_EGRESS_NETLINK_ROUTE,)) for a in args))
 
 
-def _seccomp_rule_unrestricted_socket(rule):
+def _seccomp_rule_violates_egress(rule):
     if rule.get('action') != 'SCMP_ACT_ALLOW':
         return False
     names = rule.get('names') or ()
-    return ('socket' in names or 'socketpair' in names) and not _socket_rule_restricted(rule)
+    if any(name in _EGRESS_FORBIDDEN_ALLOW_SYSCALLS for name in names):
+        return True
+    return ('socket' in names or 'socketpair' in names) and not _socket_rule_restricted(rule, names)
 
 
 def _oci_egress_seccomp_ok(seccomp):
@@ -5992,7 +6016,7 @@ def _oci_egress_seccomp_ok(seccomp):
         return False
     has_io_uring_deny = False
     for rule in syscalls:
-        if not isinstance(rule, dict) or _seccomp_rule_unrestricted_socket(rule):
+        if not isinstance(rule, dict) or _seccomp_rule_violates_egress(rule):
             return False
         if rule.get('action') == 'SCMP_ACT_ERRNO' and 'io_uring_setup' in (rule.get('names') or ()):
             has_io_uring_deny = True
@@ -6346,12 +6370,14 @@ def _egress_oci_problems(config, doc, expected_network, egress_sec, mount_objs, 
     problems = _egress_oci_process_problems(config.get('process') or {}, egress_sec, expected_cmd)
     problems += _oci_root_problems(config, doc)
     _expect(problems, _egress_oci_namespaces_ok(linux.get('namespaces') or [], expected_network), 'OCI namespaces')
-    _expect(problems, not linux.get('devices') and not linux.get('sysctl') and not config.get('hooks'), 'OCI devices, sysctls or hooks')
+    _expect(problems, not linux.get('devices') and not linux.get('sysctl') and not linux.get('uidMappings')
+            and not linux.get('gidMappings') and not config.get('hooks'), 'OCI devices, sysctls, id mappings or hooks')
     mount_label = str(linux.get('mountLabel') or '')
     _expect(problems, bool(MOUNT_LABEL.fullmatch(mount_label)) and mount_label.endswith(':' + egress_sec[0]), 'OCI SELinux mount MCS label')
     _expect(problems, _oci_egress_seccomp_ok(linux.get('seccomp')), 'OCI egress seccomp rules')
     resources = linux.get('resources') or {}
     _expect(problems, (resources.get('memory') or {}).get('limit') == 512 * 1024 ** 2 and (resources.get('pids') or {}).get('limit') == 128, 'OCI limits')
+    _expect(problems, not resources.get('devices'), 'OCI device rules')
     bad_notes = annotation_problems(config.get('annotations') or {}, egress_security=egress_sec, pids_limit='128')
     _expect(problems, not bad_notes, 'OCI annotations: ' + ','.join(bad_notes))
     secrets_sources = []
@@ -6744,7 +6770,7 @@ def _run_relay_canary(image_id, node_root):
     session = Session.start(base)
     listener_parent = pathlib.Path(make_scratch_dir('oc-box-scratch-'))
     try:
-        with egress.RelaySession(sys.modules[__name__], 'canary-relay', session) as relay:
+        with egress.RelaySession(sys.modules[__name__], STEP_CANARY_RELAY, session) as relay:
             with images.CanaryListener(HostRunner(), listener_parent, limit=300) as listener:
                 cmd = [NODE_BIN, EGRESS_SHIM_ENTRY, '--canary', str(listener.port)]
                 if relay.host_canary_ip:
@@ -6754,7 +6780,7 @@ def _run_relay_canary(image_id, node_root):
                     Mount(str(relay.dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, 'ro'),
                     Mount(str(relay.dirs.shim_dir), EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'),
                 )
-                spec = RunSpec('canary-relay', image_id, tuple(cmd), mounts=mounts)
+                spec = RunSpec(STEP_CANARY_RELAY, image_id, tuple(cmd), mounts=mounts)
                 sec = (relay.mcs_level, str(relay.dirs.seccomp_path))
                 status, out, _ = run_box(
                     spec, timeout=120, session=session, node_root=node_root, egress_security=sec,

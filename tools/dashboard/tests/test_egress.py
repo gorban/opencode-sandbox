@@ -336,6 +336,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
         state = {
             'create_calls': 0,
             'start_calls': 0,
+            'engine_checked': 0,
             'mounts_conf_checked': 0,
             'verified': [],
             'removed': [],
@@ -393,6 +394,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             host_command=lambda argv: argv,
             run_command=run_command,
             refuse=box.refuse,
+            check_engine=lambda: state.__setitem__('engine_checked', state['engine_checked'] + 1),
             check_mounts_conf=lambda: state.__setitem__('mounts_conf_checked', state['mounts_conf_checked'] + 1),
             verify_egress_container=verify_egress_container,
             new_scratch=lambda session: str(scratch_root),
@@ -443,6 +445,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                 try:
                     with mock.patch.object(egress, 'prepare_egress_dirs', side_effect=capture_prepare):
                         with relay as active:
+                            self.assertEqual(state['engine_checked'], 1)
                             self.assertEqual(state['mounts_conf_checked'], 1)
                             self.assertEqual(active.host_canary_ip, '192.0.2.50')
                             if with_shim:
@@ -776,6 +779,9 @@ VALID_EGRESS_OCI_SECCOMP = {
     'syscalls': [
         {'names': ['socket', 'socketpair'], 'action': 'SCMP_ACT_ALLOW',
          'args': [{'index': 0, 'value': 1, 'op': 'SCMP_CMP_EQ'}]},
+        {'names': ['socket'], 'action': 'SCMP_ACT_ALLOW',
+         'args': [{'index': 0, 'value': 16, 'op': 'SCMP_CMP_EQ'},
+                  {'index': 2, 'value': 0, 'op': 'SCMP_CMP_EQ'}]},
         {'names': ['io_uring_setup', 'io_uring_enter'], 'action': 'SCMP_ACT_ERRNO', 'errnoRet': 1},
     ],
 }
@@ -915,7 +921,7 @@ class RelayedStepsAndCanaryTests(StepCase):
         box.create_box(spec, **self.ctx, egress_security=sec)
         box.remove_named(spec.name, deadline=time.monotonic() + 10)
 
-        # S-P3-2: mismatched OCI mountLabel MCS or unrestricted socket / missing io_uring deny seccomp is refused.
+        # S-P3-2: mismatched OCI mountLabel MCS or unrestricted socket / forbidden allow / missing io_uring deny seccomp is refused.
         for bad_seccomp in (
             {'defaultAction': 'SCMP_ACT_ALLOW', 'syscalls': []},
             {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': 'bad'},
@@ -927,6 +933,30 @@ class RelayedStepsAndCanaryTests(StepCase):
             {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [
                 {'names': ['socket'], 'action': 'SCMP_ACT_ALLOW',
                  'args': [{'index': 0, 'value': 1, 'op': 'SCMP_CMP_EQ'}]},
+            ]},
+            {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [
+                {'names': ['socketcall'], 'action': 'SCMP_ACT_ALLOW'},
+                {'names': ['io_uring_setup'], 'action': 'SCMP_ACT_ERRNO'},
+            ]},
+            {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [
+                {'names': ['keyctl'], 'action': 'SCMP_ACT_ALLOW'},
+                {'names': ['io_uring_setup'], 'action': 'SCMP_ACT_ERRNO'},
+            ]},
+            {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [
+                {'names': ['socket'], 'action': 'SCMP_ACT_ALLOW',
+                 'args': [{'index': 0, 'value': True, 'op': 'SCMP_CMP_EQ'}]},
+                {'names': ['io_uring_setup'], 'action': 'SCMP_ACT_ERRNO'},
+            ]},
+            {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [
+                {'names': ['socket'], 'action': 'SCMP_ACT_ALLOW',
+                 'args': [{'index': 0, 'value': 16, 'op': 'SCMP_CMP_EQ'}]},
+                {'names': ['io_uring_setup'], 'action': 'SCMP_ACT_ERRNO'},
+            ]},
+            {'defaultAction': 'SCMP_ACT_ERRNO', 'syscalls': [
+                {'names': ['socketpair'], 'action': 'SCMP_ACT_ALLOW',
+                 'args': [{'index': 0, 'value': 16, 'op': 'SCMP_CMP_EQ'},
+                          {'index': 2, 'value': 0, 'op': 'SCMP_CMP_EQ'}]},
+                {'names': ['io_uring_setup'], 'action': 'SCMP_ACT_ERRNO'},
             ]},
         ):
             self.s.set_conf({
@@ -1067,6 +1097,18 @@ class RelayedStepsAndCanaryTests(StepCase):
         refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
                 expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                 expected_cmd=relay_cmd, session_label=self.session.label)
+        # S-P3-2: OCI uidMappings, gidMappings, and resources.devices are rejected on egress containers.
+        for bad_oci_key, bad_oci_val in (
+            ('linux.uidMappings', [{'containerID': 0, 'hostID': 1000, 'size': 1}]),
+            ('linux.gidMappings', [{'containerID': 0, 'hostID': 1000, 'size': 1}]),
+            ('linux.resources.devices', [{'allow': True}]),
+        ):
+            bad_conf = json.loads(json.dumps(good_relay_conf))
+            bad_conf['oci_patch'][bad_oci_key] = bad_oci_val
+            self.s.set_conf(bad_conf)
+            refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+                    expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+                    expected_cmd=relay_cmd, session_label=self.session.label)
         box.remove_named(relay_name, deadline=time.monotonic() + 10)
 
     def test_run_box_auto_opens_relay_and_wraps_spec(self):

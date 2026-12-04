@@ -58,7 +58,7 @@ SHIM_READY_FILE_IN_CONTAINER = SHIM_READY_MOUNT_TARGET + '/ready'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
 EGRESS_SHIM_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'egress-shim.mjs'
-EGRESS_SHIM_SHA256 = 'cf4a8b786eec45160f54f4d9bea11e1515c25f065eb2e0015922ecb171c2ecd3'
+EGRESS_SHIM_SHA256 = 'f896b4a197b96cd06b1499f6f3efd7a1c9bf01227848e25eca8685ed3e978a46'
 RELAY_SOCK_IN_CONTAINER = RELAY_EGRESS_MOUNT_TARGET + '/relay.sock'
 CTRL_SOCK_IN_CONTAINER = RELAY_CTRL_MOUNT_TARGET + '/hostview.sock'
 NONCE_FILE_IN_CONTAINER = RELAY_NONCE_MOUNT_TARGET + '/control.nonce'
@@ -673,6 +673,7 @@ class RelaySession:
         return f'--network=ns:{self.sandbox_key}'
 
     def __enter__(self) -> RelaySession:
+        self._box.check_engine()
         self._box.check_mounts_conf()
         image_id = resolve_relay_image(self._box)
         scratch = pathlib.Path(self._box.new_scratch(self.session))

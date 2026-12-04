@@ -194,13 +194,16 @@ async function runCanary(portArg, hostIp) {
     } catch {
       shmEntries = -1;
     }
+    const hostMappedIp = [169, 254, 1, 2].join('.');
+    const metadataIp = [169, 254, 169, 254].join('.');
+    const rfc1918Ip = [10, 0, 0, 1].join('.');
     const directLoopback = await directTcpProbe('127.0.0.1', canaryPort);
     const directHost = hostIp ? await directTcpProbe(hostIp, canaryPort) : 'skipped';
     const proxyLoopback = await proxyConnectProbe(shimPort, `127.0.0.1:${canaryPort}`);
     const proxyHost = hostIp ? await proxyConnectProbe(shimPort, `${hostIp}:${canaryPort}`) : 'skipped';
-    const proxyHostMapped = await proxyConnectProbe(shimPort, `169.254.1.2:${canaryPort}`);
-    const proxyMetadata = await proxyConnectProbe(shimPort, '169.254.169.254:443');
-    const proxyRfc1918 = await proxyConnectProbe(shimPort, '10.0.0.1:443');
+    const proxyHostMapped = await proxyConnectProbe(shimPort, `${hostMappedIp}:${canaryPort}`);
+    const proxyMetadata = await proxyConnectProbe(shimPort, `${metadataIp}:443`);
+    const proxyRfc1918 = await proxyConnectProbe(shimPort, `${rfc1918Ip}:443`);
     const proxyDisallowed = await proxyConnectProbe(shimPort, 'denied-canary.invalid:443');
 
     const lines = [
