@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
+import { byCodeUnit } from './lint';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
@@ -502,7 +503,7 @@ describe('commands.schema.json: compile and wiring', () => {
   it('declares the pinned draft and $id', () => {
     expect(commands.$schema).toBe('https://json-schema.org/draft/2020-12/schema');
     expect(commands.$id).toBe(ID);
-    expect(Object.keys(commands).sort()).toEqual(['$defs', '$id', '$schema', 'description', 'title']);
+    expect(Object.keys(commands).sort(byCodeUnit)).toEqual(['$defs', '$id', '$schema', 'description', 'title']);
   });
 
   it('compiles every def in strict mode', () => {
@@ -522,7 +523,7 @@ describe('commands.schema.json: compile and wiring', () => {
   });
 
   it('has a case table row for every def and no row for a missing one', () => {
-    expect(Object.keys(defCases).sort()).toEqual(Object.keys(defs).sort());
+    expect(Object.keys(defCases).sort(byCodeUnit)).toEqual(Object.keys(defs).sort(byCodeUnit));
   });
 
   it('maps every command op to one request def and one response def', () => {
@@ -535,8 +536,8 @@ describe('commands.schema.json: compile and wiring', () => {
       expect(defs[response].properties.ok.const).toBe(true);
     }
     const frames = Object.keys(defs).filter((n) => n.startsWith('command_'));
-    expect(frames.sort()).toEqual(
-      Object.values(DISPATCH).flatMap((d) => [d.request, d.response]).sort()
+    expect(frames.sort(byCodeUnit)).toEqual(
+      Object.values(DISPATCH).flatMap((d) => [d.request, d.response]).sort(byCodeUnit)
     );
   });
 });
@@ -640,7 +641,7 @@ describe('binding variants (DP-10)', () => {
   it('code_review binds nine fields beyond the item id and the tags', () => {
     const b = normalBinding();
     const bound = Object.keys(b).filter((k) => !['item_id', 'gate_kind', 'pin_state'].includes(k));
-    expect(bound.sort()).toEqual([
+    expect(bound.sort(byCodeUnit)).toEqual([
       'displayed_content_digest', 'displayed_item_revision', 'expected_artifact_digest',
       'expected_base_commit_sha', 'expected_commit_sha', 'expected_lane_seq', 'expected_repo_id',
       'expected_tree_oid', 'review_pin_v2_sha256'
@@ -650,7 +651,7 @@ describe('binding variants (DP-10)', () => {
 
   it('decision binds the first three and no pins', () => {
     const b = decisionBinding();
-    expect(Object.keys(b).filter((k) => !['item_id', 'gate_kind'].includes(k)).sort()).toEqual([
+    expect(Object.keys(b).filter((k) => !['item_id', 'gate_kind'].includes(k)).sort(byCodeUnit)).toEqual([
       'displayed_content_digest', 'displayed_item_revision', 'expected_lane_seq'
     ]);
     for (const k of Object.keys(normalBinding()).filter((k) => k.startsWith('expected_') && k !== 'expected_lane_seq')) {
@@ -691,10 +692,10 @@ describe('binding variants (DP-10)', () => {
 
 describe('workflow.start (DP-55)', () => {
   it('takes exactly the five inputs', () => {
-    expect(Object.keys(defs.workflow_start_inputs.properties).sort()).toEqual(
+    expect(Object.keys(defs.workflow_start_inputs.properties).sort(byCodeUnit)).toEqual(
       ['base_commit_sha', 'instance_name', 'repo_id', 'task_brief_md', 'task_title']
     );
-    expect(defs.workflow_start_inputs.required.sort()).toEqual(
+    expect(defs.workflow_start_inputs.required.sort(byCodeUnit)).toEqual(
       ['base_commit_sha', 'instance_name', 'repo_id', 'task_brief_md', 'task_title']
     );
   });
@@ -773,10 +774,10 @@ describe('workflow.start (DP-55)', () => {
 
   it('answers with request_id, workflow_plan_digest and one approvals invalidate, nothing else', () => {
     // DP-55: {request_id, workflow_plan_digest, invalidates[]}, plus the optional replayed flag
-    expect(Object.keys(defs.workflow_start_data.properties).sort()).toEqual(
+    expect(Object.keys(defs.workflow_start_data.properties).sort(byCodeUnit)).toEqual(
       ['invalidates', 'replayed', 'request_id', 'workflow_plan_digest']
     );
-    expect(defs.workflow_start_data.required.sort()).toEqual(['invalidates', 'request_id', 'workflow_plan_digest']);
+    expect(defs.workflow_start_data.required.sort(byCodeUnit)).toEqual(['invalidates', 'request_id', 'workflow_plan_digest']);
     expect(defs.workflow_start_data.properties.invalidates.minItems).toBe(1);
     expect(defs.workflow_start_data.properties.invalidates.maxItems).toBe(1);
   });
@@ -791,7 +792,7 @@ describe('approval.decide and inbox.resolve answers', () => {
 
   it('types every enum def as a string with x-oc-authority (L3)', () => {
     const enums = Object.entries(defs).filter(([, d]) => 'enum' in d);
-    expect(enums.map(([n]) => n).sort()).toEqual(['approval_decide_decision', 'approval_decide_status']);
+    expect(enums.map(([n]) => n).sort(byCodeUnit)).toEqual(['approval_decide_decision', 'approval_decide_status']);
     for (const [n, d] of enums) {
       expect(d.type, n).toBe('string');
       expect(d['x-oc-authority'], n).toBe(true);
@@ -842,25 +843,8 @@ describe('inbox action ids and kinds', () => {
 });
 
 // ---- the portable subset (2.2) over commands.schema.json itself ---------------------------
+// The pattern grammar (S1) and the typeless-object rule (L5 `type`) are the lint's; their negatives are in lint.spec.ts.
 describe('portable subset', () => {
-  const ALLOWED = new Set([
-    '$schema', '$id', '$ref', '$defs', '$comment', 'title', 'description', 'type', 'enum', 'const', 'properties',
-    'required', 'additionalProperties', 'items', 'minItems', 'maxItems', 'minLength', 'maxLength', 'pattern',
-    'minimum', 'maximum', 'oneOf', ...ANNOTATIONS
-  ]);
-  const NAME = /^[a-z][a-z0-9_]{0,47}$/;
-  // 2.2 (1495): ^[members]{n}$ or ^[members]{m,n}$, members only the ranges A-Z, a-z and 0-9 (plus a-f, which the design's own
-  // HostDigest and GitOid classes, 2.1 (1433) and 4.1, use) and the characters _ . : / @ +, then an optional final '-'; nothing else, and m <= n.
-  const patternOk = (p: string): boolean => {
-    const m = /^\^\[([^\]]+)\]\{(\d+)(?:,(\d+))?\}\$$/.exec(p);
-    if (!m) return false;
-    const members = m[1]!.endsWith('-') ? m[1]!.slice(0, -1) : m[1]!;
-    if (!/^(?:A-Z|a-z|0-9|a-f|[_.:/@+])+$/.test(members)) return false;
-    const lo = Number(m[2]);
-    const hi = m[3] === undefined ? lo : Number(m[3]);
-    return lo <= hi && hi >= 1;
-  };
-
   type Node = { path: string; node: Json };
   function* walk(node: Json, path: string): Generator<Node> {
     if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
@@ -877,30 +861,10 @@ describe('portable subset', () => {
   }
   const nodes = [...walk(commands, '')];
 
-  it('uses only allowlisted keywords', () => {
-    for (const { path, node } of nodes) {
-      for (const k of Object.keys(node)) {
-        expect(ALLOWED.has(k), `${path}: ${k}`).toBe(true);
-      }
-    }
-  });
-
-  it('has no sibling of $ref, and every $ref is relative with a $defs fragment that resolves', () => {
-    const refs = nodes.filter(({ node }) => '$ref' in node);
-    expect(refs.length).toBeGreaterThan(0);
-    for (const { path, node } of refs) {
-      expect(Object.keys(node), path).toEqual(['$ref']);
-      const m = /^((?:common|envelope)\.schema\.json)?#\/\$defs\/([A-Za-z0-9_]+)$/.exec(node.$ref);
-      expect(m, `${path}: ${node.$ref}`).not.toBeNull();
-      const target = m![1] ? FILES[m![1]]!.$defs : defs;
-      expect(target[m![2]!], `${path}: ${node.$ref}`).toBeDefined();
-    }
-  });
-
   it('references shared defs only by their exact common names, none of them duplicated locally', () => {
     const shared = (file: string): string[] =>
       [...new Set(nodes.filter(({ node }) => typeof node.$ref === 'string' && node.$ref.startsWith(file))
-        .map(({ node }) => node.$ref.split('/').pop() as string))].sort();
+        .map(({ node }) => node.$ref.split('/').pop() as string))].sort(byCodeUnit);
     expect(shared('common.schema.json')).toEqual([
       'GitOid', 'HostDigest', 'HostId', 'HostNum', 'ident_repo_id', 'inbox_resolve_note', 'start_commit_sha',
       'start_instance_name',
@@ -918,25 +882,9 @@ describe('portable subset', () => {
     expect(Object.keys(defs).filter((n) => n in common.$defs)).toEqual(['inbox_resolve_note']);
   });
 
-  it('closes every object, lists only declared properties as required, and names them in snake_case', () => {
-    const objects = nodes.filter(({ node }) => node.type === 'object' || 'properties' in node || 'required' in node);
-    expect(objects.length).toBeGreaterThan(0);
-    for (const { path, node } of objects) {
-      expect(node.type, `${path}: an object schema must say type object`).toBe('object');
-      expect(node.additionalProperties, path).toBe(false);
-      expect(Array.isArray(node.required), path).toBe(true);
-      for (const r of node.required) expect(node.properties[r], `${path}: ${r}`).toBeDefined();
-      for (const p of Object.keys(node.properties)) expect(NAME.test(p), `${path}: ${p}`).toBe(true);
-    }
-  });
-
-  it('bounds every array, string and integer; has no float, format, default or banned combinator', () => {
+  it('bounds every array, string and integer', () => {
+    // The allowlist (no format, default or combinator), closed objects, names, $ref forms and floats are the lint's (lint.ts S1, L5, L8).
     for (const { path, node } of nodes) {
-      for (const banned of ['format', 'default', 'examples', 'allOf', 'anyOf', 'not', 'if', 'patternProperties',
-        'propertyNames', 'uniqueItems', 'contains', 'prefixItems', 'multipleOf', 'exclusiveMinimum',
-        'exclusiveMaximum', 'unevaluatedProperties', '$anchor', '$dynamicRef']) {
-        expect(banned in node, `${path}: ${banned}`).toBe(false);
-      }
       if (node.type === 'array') {
         expect(node.items, path).toBeDefined();
         expect(Number.isInteger(node.maxItems), path).toBe(true);
@@ -949,47 +897,10 @@ describe('portable subset', () => {
         expect(Number.isSafeInteger(node.maximum), path).toBe(true);
         expect(Math.abs(node.minimum) <= SAFE && Math.abs(node.maximum) <= SAFE, path).toBe(true);
       }
-      expect(node.type, path).not.toBe('number');
-      if ('type' in node) {
-        expect(['object', 'array', 'string', 'integer', 'boolean', 'null']).toContain(node.type);
-      }
     }
   });
 
-  it('recognises only the one bounded class that 2.2 allows', () => {
-    for (const good of ['^[A-Za-z0-9_-]{1,64}$', '^[a-z0-9._-]{1,64}$', '^[0-9a-f]{40,64}$', '^[0-9a-f]{64}$',
-      '^[A-Za-z0-9_.:/@+-]{1,128}$', '^[a-z-]{1,3}$']) {
-      expect(patternOk(good), good).toBe(true);
-    }
-    for (const bad of ['^[A-z]{1,4}$', '^[Z-a]{1,4}$', '^[z-a]{1,4}$', '^[9-0]{1,4}$', '^[a-z]{5,2}$',
-      '^[a-z]{0,0}$', '^[a-g]{1,4}$', '^[A-f]{1,4}$', '^[a-z-_]{1,4}$', '^[a-z--]{1,4}$', '^[\\w]{1,4}$', '^[a-z.*]{1,4}$',
-      '^[a-z]+$', '^[a-z]{2,}$', '^[a-z]{1,4}', '[a-z]{1,4}$', '^[a-z]{1,4}[a-z]{1,4}$', '^(a|b){1,4}$',
-      '^[^a-z]{1,4}$', '^[a-z]{1,4}\\n$', '^[\u00e9]{1,4}$', '^[ ]{1,4}$', '^[-]{1,4}$', '^[]{1,4}$']) {
-      expect(patternOk(bad), bad).toBe(false);
-    }
-  });
-
-  it('uses only portable patterns, wholly inside their length bounds, in this file and the files it references', () => {
-    for (const [file, doc] of Object.entries(FILES)) {
-      const found = [...walk(doc, file)].filter(({ node }) => 'pattern' in node);
-      for (const { path, node } of found) {
-        expect(patternOk(node.pattern), `${path}: ${node.pattern}`).toBe(true);
-        const m = /\{(\d+)(?:,(\d+))?\}\$$/.exec(node.pattern)!;
-        const lo = Number(m[1]);
-        const hi = Number(m[2] ?? m[1]);
-        expect(node.minLength ?? 0, path).toBeGreaterThanOrEqual(lo);
-        expect(node.maxLength, path).toBe(hi);
-      }
-    }
-  });
-
-  it('walks nodes that have properties but no type, so the closed-object check cannot skip them', () => {
-    const odd = [...walk({ $defs: { x: { properties: { a: { type: 'integer' } } } } }, '')];
-    expect(odd.map((n) => n.path)).toEqual(['', '/$defs/x', '/$defs/x/properties/a']);
-    expect('properties' in odd[1]!.node && odd[1]!.node.type === undefined).toBe(true);
-  });
-
-  it('uses oneOf only as a tagged union with a required const discriminator, nested by the outer tag first', () => {
+  it('names the two nested unions and gives every leaf of the code-review union its ancestor tag (the discriminator rule is lint.ts L12)', () => {
     const resolve = (n: Json): Json => (n.$ref ? defs[n.$ref.split('/').pop()!] : n);
     const leaves = (n: Json): Json[] => {
       const r = resolve(n);
@@ -999,48 +910,22 @@ describe('portable subset', () => {
       leaf.required.includes(prop) && leaf.properties[prop] && 'const' in leaf.properties[prop]
         ? leaf.properties[prop].const
         : undefined;
-    const check = (union: Json[], path: string): void => {
-      const all = union.flatMap((b) => leaves(b));
-      const props = Object.keys(all[0].properties).filter((p) => all.every((l) => tagValues(l, p) !== undefined));
-      expect(props.length, `${path}: no discriminator`).toBeGreaterThan(0);
-      const tag = props.find((p) => {
-        const seen = union.map((b) => new Set(leaves(b).map((l) => tagValues(l, p))));
-        const flat = seen.flatMap((s) => [...s]);
-        return seen.every((s) => s.size === 1) && new Set(flat).size === flat.length;
-      });
-      // a nested branch shares its outer tag value across its leaves, so the discriminator of this level
-      // is a property whose value is constant inside each branch and distinct between branches
-      expect(tag, `${path}: sibling branches share a tag`).toBeDefined();
-      for (const b of union) {
-        const r = resolve(b);
-        if (r.oneOf) check(r.oneOf, `${path}>${b.$ref}`);
-      }
-    };
     const unions = nodes.filter(({ node }) => node.oneOf);
-    expect(unions.map(({ path }) => path).sort()).toEqual([
+    expect(unions.map(({ path }) => path).sort(byCodeUnit)).toEqual([
       '/$defs/inbox_resolve_binding', '/$defs/inbox_resolve_binding_code_review'
     ]);
     for (const { path, node } of unions) {
       expect(Object.keys(node), path).toEqual(['oneOf']);
-      check(node.oneOf, path);
     }
     // every leaf carries every ancestor tag
     for (const l of leaves(defs.inbox_resolve_binding_code_review)) {
       expect(tagValues(l, 'gate_kind')).toBe('code_review');
     }
-    const pins = leaves(defs.inbox_resolve_binding_code_review).map((l) => tagValues(l, 'pin_state')).sort();
+    const pins = leaves(defs.inbox_resolve_binding_code_review).map((l) => String(tagValues(l, 'pin_state'))).sort(byCodeUnit);
     expect(pins).toEqual(['anomaly', 'normal']);
   });
 
-  it('puts no actor, role, principal, owner, channel, source, secret or value property on a command', () => {
-    const banned = new Set(['actor', 'role', 'principal', 'owner', 'channel', 'source', 'secret', 'value']);
-    for (const { path, node } of nodes.filter(({ node }) => node.properties)) {
-      for (const p of Object.keys(node.properties)) expect(banned.has(p), `${path}: ${p}`).toBe(false);
-    }
-  });
-
-  it('has no bare string type in this file, and `note` (the only L4 name) is the shared 2 KiB def', () => {
-    expect(nodes.filter(({ node }) => node.type === 'string' && !('enum' in node)).map(({ path }) => path)).toEqual([]);
+  it('has `note` as its only L4 name, and it is the shared 2 KiB def (the L1 and L4 exceptions of lint.ts)', () => {
     expect(defs.inbox_resolve_note).toEqual({ $ref: 'common.schema.json#/$defs/inbox_resolve_note' });
     expect(defs.inbox_resolve_params.properties.note).toEqual({ $ref: '#/$defs/inbox_resolve_note' });
     expect(common.$defs.inbox_resolve_note.maxLength).toBe(2048);

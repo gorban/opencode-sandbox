@@ -1,0 +1,206 @@
+{
+  "description": "Unicode policy for the oc.dashboard@1 contract (walkthrough 2.2, DP-25, DP-55). The TypeScript, Python and Rust tables are all generated from this file. The reject section is a copy of the reject list for host identifiers, whose authoritative constant stays in oc_address.py (has_forbidden_control_or_bidi); a contract test checks that the copy equals it. Every range is inclusive.",
+  "version": 1,
+  "replacement": "U+FFFD",
+  "sanitise": [
+    {
+      "name": "c0_controls_and_nul",
+      "from": "U+0000",
+      "to": "U+001F"
+    },
+    {
+      "name": "del",
+      "from": "U+007F",
+      "to": "U+007F"
+    },
+    {
+      "name": "c1_controls",
+      "from": "U+0080",
+      "to": "U+009F"
+    },
+    {
+      "name": "soft_hyphen",
+      "from": "U+00AD",
+      "to": "U+00AD"
+    },
+    {
+      "name": "arabic_letter_mark",
+      "from": "U+061C",
+      "to": "U+061C"
+    },
+    {
+      "name": "hangul_fillers",
+      "from": "U+115F",
+      "to": "U+1160"
+    },
+    {
+      "name": "mongolian_vowel_separator",
+      "from": "U+180E",
+      "to": "U+180E"
+    },
+    {
+      "name": "zero_width_space",
+      "from": "U+200B",
+      "to": "U+200B"
+    },
+    {
+      "name": "left_right_marks",
+      "from": "U+200E",
+      "to": "U+200F"
+    },
+    {
+      "name": "line_and_paragraph_separators",
+      "from": "U+2028",
+      "to": "U+2029"
+    },
+    {
+      "name": "bidi_embeddings_and_overrides",
+      "from": "U+202A",
+      "to": "U+202E"
+    },
+    {
+      "name": "word_joiner_and_invisible_operators",
+      "from": "U+2060",
+      "to": "U+2064"
+    },
+    {
+      "name": "bidi_isolates",
+      "from": "U+2066",
+      "to": "U+2069"
+    },
+    {
+      "name": "hangul_filler",
+      "from": "U+3164",
+      "to": "U+3164"
+    },
+    {
+      "name": "surrogates",
+      "from": "U+D800",
+      "to": "U+DFFF"
+    },
+    {
+      "name": "variation_selectors_1_to_14",
+      "from": "U+FE00",
+      "to": "U+FE0D"
+    },
+    {
+      "name": "byte_order_mark",
+      "from": "U+FEFF",
+      "to": "U+FEFF"
+    },
+    {
+      "name": "halfwidth_hangul_filler",
+      "from": "U+FFA0",
+      "to": "U+FFA0"
+    },
+    {
+      "name": "tag_block",
+      "from": "U+E0001",
+      "to": "U+E007F"
+    }
+  ],
+  "reject": [
+    {
+      "name": "c0_controls_and_nul",
+      "from": "U+0000",
+      "to": "U+001F"
+    },
+    {
+      "name": "del_and_c1_controls",
+      "from": "U+007F",
+      "to": "U+009F"
+    },
+    {
+      "name": "arabic_letter_mark",
+      "from": "U+061C",
+      "to": "U+061C"
+    },
+    {
+      "name": "left_right_marks",
+      "from": "U+200E",
+      "to": "U+200F"
+    },
+    {
+      "name": "bidi_embeddings_and_overrides",
+      "from": "U+202A",
+      "to": "U+202E"
+    },
+    {
+      "name": "bidi_isolates",
+      "from": "U+2066",
+      "to": "U+2069"
+    },
+    {
+      "name": "surrogates",
+      "from": "U+D800",
+      "to": "U+DFFF"
+    }
+  ],
+  "line_modes": {
+    "multi_line": {
+      "keep": [
+        "U+0009",
+        "U+000A"
+      ],
+      "crlf_to_lf": true
+    },
+    "single_line": {
+      "keep": [],
+      "crlf_to_lf": false
+    }
+  },
+  "joiners": [
+    {
+      "name": "zero_width_joiners",
+      "from": "U+200C",
+      "to": "U+200D"
+    },
+    {
+      "name": "variation_selectors_text_and_emoji",
+      "from": "U+FE0E",
+      "to": "U+FE0F"
+    }
+  ],
+  "blank": [
+    {
+      "name": "tab_and_lf",
+      "from": "U+0009",
+      "to": "U+000A"
+    },
+    {
+      "name": "space",
+      "from": "U+0020",
+      "to": "U+0020"
+    },
+    {
+      "name": "no_break_space",
+      "from": "U+00A0",
+      "to": "U+00A0"
+    },
+    {
+      "name": "ogham_space_mark",
+      "from": "U+1680",
+      "to": "U+1680"
+    },
+    {
+      "name": "en_quad_to_hair_space",
+      "from": "U+2000",
+      "to": "U+200A"
+    },
+    {
+      "name": "narrow_no_break_space",
+      "from": "U+202F",
+      "to": "U+202F"
+    },
+    {
+      "name": "medium_mathematical_space",
+      "from": "U+205F",
+      "to": "U+205F"
+    },
+    {
+      "name": "ideographic_space",
+      "from": "U+3000",
+      "to": "U+3000"
+    }
+  ]
+}
