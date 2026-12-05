@@ -2139,6 +2139,8 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertEqual((matched.usage.input_count, matched.usage.output_count), (3, 2))
                 self.assertIs(matched.application_terminal, app.observed.terminal)
                 self.assertIs(matched.native_terminal, native.observed.terminal)
+                self.assertEqual(matched.application_terminal.transcript_sha256,
+                                 matched.application_terminal.terminal_sha256)
                 self.assertNotEqual(matched.application_terminal.transcript_sha256,
                                     matched.native_terminal.transcript_sha256)
                 self.assertEqual(repr(matched), "_MatchedTextResult(<redacted>)")
@@ -2163,6 +2165,12 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             replace(scope, binding=replace(scope.binding, registration=replace(
                 scope.binding.registration, generation="another-generation",
             ))),
+            replace(scope, binding=replace(scope.binding, registration=replace(
+                scope.binding.registration, selection_epoch="another-selection",
+            ))),
+            replace(scope, binding=replace(scope.binding, registration=replace(
+                scope.binding.registration, label="another-registration",
+            ))),
         )
         for crossed in crossed_scopes:
             with self.subTest(scope=crossed):
@@ -2180,10 +2188,65 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             changed_origin = replace(origin, receipt=replace(origin.receipt, recorded_reservation=changed))
             self.assert_text_result_refused(changed_origin, app, native, now)
         for corrupted in (replace(record, file_sha256=record.frame_sha256),
-                          replace(record, pool=replace(record.pool, revision=True))):
+                          replace(record, pool=replace(record.pool, revision=True)),
+                          replace(record, pool=replace(record.pool, revision=0))):
             changed_origin = replace(origin, recorded_reservation=corrupted,
                                      receipt=replace(origin.receipt, recorded_reservation=corrupted))
             self.assert_text_result_refused(changed_origin, app, native, now)
+
+    def test_initial_text_result_refuses_copied_response_identities(self):
+        origin, app, native, now = self.make_text_result()
+        app_terminal, native_terminal = app.observed.terminal, native.observed.terminal
+        copied = {
+            "whole native terminal": native_terminal,
+            "native terminal ID": replace(app_terminal, terminal_id=native_terminal.terminal_id),
+            "native transcript digest": replace(app_terminal, transcript_sha256=native_terminal.transcript_sha256),
+            "native terminal digest": replace(app_terminal, terminal_sha256=native_terminal.terminal_sha256),
+            "native terminal hash in application transcript": replace(
+                app_terminal, transcript_sha256=native_terminal.terminal_sha256,
+            ),
+        }
+        for label, terminal in copied.items():
+            with self.subTest(label=label):
+                changed = replace(app, observed=replace(app.observed, terminal=terminal))
+                self.assert_text_result_refused(origin, changed, native, now)
+
+        scope, record = app.observed.scope, origin.recorded_reservation
+        origin_digests = (
+            scope.application_request_sha256, scope.worker_transfer_commitment, scope.operation,
+            scope.reservation_commit, scope.first_write_receipt, scope.endpoint_commitment,
+            origin.receipt.grant_commitment, record.file_sha256, record.frame_sha256, record.pool.snapshot_digest,
+        )
+        for index, digest in enumerate(origin_digests):
+            with self.subTest(observer="application", origin_digest=index):
+                changed_app = replace(app, observed=replace(
+                    app.observed, terminal=replace(app_terminal, transcript_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, changed_app, native, now)
+            with self.subTest(observer="native", origin_digest=index):
+                changed_native = replace(native, observed=replace(
+                    native.observed, terminal=replace(native_terminal, terminal_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, app, changed_native, now)
+
+    def test_initial_text_result_refuses_overlapping_held_origin_digests(self):
+        origin, app, native, now = self.make_text_result()
+        scope = app.observed.scope
+        record = replace(origin.recorded_reservation, operation=scope.application_request_sha256)
+        operation_alias = replace(origin, recorded_reservation=record, receipt=replace(
+            origin.receipt, operation=record.operation, recorded_reservation=record,
+        ))
+        transfer_alias = replace(origin, worker_transfer_commitment=scope.endpoint_commitment, receipt=replace(
+            origin.receipt, original_worker_transfer_commitment=scope.endpoint_commitment,
+        ))
+        for label, changed, changed_scope in (
+            ("operation", operation_alias, replace(scope, operation=record.operation)),
+            ("worker transfer", transfer_alias, replace(scope, worker_transfer_commitment=scope.endpoint_commitment)),
+        ):
+            with self.subTest(label=label):
+                changed_app = replace(app, observed=replace(app.observed, scope=changed_scope))
+                changed_native = replace(native, observed=replace(native.observed, scope=changed_scope))
+                self.assert_text_result_refused(changed, changed_app, changed_native, now)
 
     def test_initial_text_result_refuses_incomplete_late_or_different_observation(self):
         origin, app, native, now = self.make_text_result()

@@ -122,7 +122,7 @@ def _require(condition: bool) -> None:
 def _validate_reservation(origin: _HeldTextResultOrigin) -> None:
     receipt, recorded = origin.receipt, origin.recorded_reservation
     _require(type(recorded) is RecordedReservation and recorded is receipt.recorded_reservation)
-    _require(_valid_binding(recorded.pool))
+    _require(_valid_binding(recorded.pool) and number(recorded.pool.revision))
     digests = (recorded.file_sha256, recorded.frame_sha256, recorded.commit_id, recorded.pool.snapshot_digest)
     _require(all(_digest(value) for value in digests) and len(set(digests)) == len(digests))
     _require(_digest(recorded.operation) and _digest(recorded.provider_application_request_sha256))
@@ -144,13 +144,13 @@ def _validate_scope(scope: _ResultScope) -> None:
 def _scope_for_origin(origin: _HeldTextResultOrigin) -> _ResultScope:
     _require(type(origin) is _HeldTextResultOrigin and type(origin.receipt) is _FirstWriteReceipt)
     receipt = origin.receipt
-    _validate_reservation(origin)
     scope = _ResultScope(
         receipt.binding, receipt.owner_instance, receipt.holder, receipt.attempt, receipt.operation,
         receipt.durable_spend_receipt, receipt.first_write_receipt, receipt.provider_application_sha256,
         receipt.original_worker_transfer_commitment, receipt.endpoint_commitment,
     )
     _validate_scope(scope)
+    _validate_reservation(origin)
     _require(_digest(origin.worker_transfer_commitment)
              and scope.worker_transfer_commitment == origin.worker_transfer_commitment)
     key = _TurnKey(scope.binding, scope.owner, scope.holder, scope.attempt,
@@ -201,6 +201,23 @@ def _validate_observation(
     _validate_usage(observed.usage, policy)
 
 
+def _validate_result_identities(
+    origin: _HeldTextResultOrigin, scope: _ResultScope, application: _TerminalResult, native: _TerminalResult,
+) -> None:
+    recorded = origin.recorded_reservation
+    origin_digests = (
+        scope.application_request_sha256, scope.worker_transfer_commitment, scope.operation,
+        scope.reservation_commit, scope.first_write_receipt, scope.endpoint_commitment,
+        origin.receipt.grant_commitment, recorded.file_sha256, recorded.frame_sha256, recorded.pool.snapshot_digest,
+    )
+    _require(origin_digests.count(scope.operation) == 1 and origin_digests.count(scope.worker_transfer_commitment) == 1)
+    # One observer may report a single record as both its transcript and terminal.
+    application_digests = {application.transcript_sha256, application.terminal_sha256}
+    native_digests = {native.transcript_sha256, native.terminal_sha256}
+    _require(application.terminal_id != native.terminal_id and application_digests.isdisjoint(native_digests))
+    _require(application_digests.union(native_digests).isdisjoint(origin_digests))
+
+
 def _match_initial_text_result(
     origin: _HeldTextResultOrigin, application: _ApplicationTextResult, native: _NativeTextResult,
     now: _BootMoment, /,
@@ -219,6 +236,7 @@ def _match_initial_text_result(
         policy, cutoff = origin.usage_policy, origin.cutoff
         _validate_observation(app, scope, origin.application_observer, policy)
         _validate_observation(holder, scope, origin.native_observer, policy)
+        _validate_result_identities(origin, scope, app.terminal, holder.terminal)
         _require(_valid_moment(cutoff))
         accepted_at = _time_in_scope(origin.receipt.accepted_at, cutoff)
         observed_now = _time_in_scope(now, cutoff)
