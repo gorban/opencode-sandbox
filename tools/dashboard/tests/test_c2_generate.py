@@ -1079,8 +1079,11 @@ class PreSeedOverlay(Env):
                 fault = original_type('final preseed verification failed')
                 interruption = exit_type('publication cleanup interrupted')
                 unlinking_marker = phase == 'marker unlink'
-                owner, attribute = (os, 'unlink') if unlinking_marker else (gen, phase)
-                real_step = getattr(owner, attribute)
+                owner, attribute, real_step = {
+                    '_rollback_created': (gen, '_rollback_created', gen._rollback_created),
+                    '_publication_restored': (gen, '_publication_restored', gen._publication_restored),
+                    'marker unlink': (os, 'unlink', os.unlink),
+                }[phase]
 
                 def interrupt_step(path, *args, **kwargs):
                     if unlinking_marker and path != gen.PUBLICATION_MARKER:
