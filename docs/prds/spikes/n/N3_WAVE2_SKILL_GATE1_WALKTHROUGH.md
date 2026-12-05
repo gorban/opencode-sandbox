@@ -481,13 +481,18 @@ In `oc_workflow/staging.py::_verify_lock_json_digest()`:
 - Verify `workflow_plan_digest == expected_plan_digest` (constant-time), `skill_sha256 == expected_skill_sha256` (constant-time), and `hmac.compare_digest(domain_sha256(PLAN_DIGEST_DOMAIN, plan_body), expected_plan_digest)`.
 - Dispatch strictly on `plan_body.get("semantics_version")`:
   - **`"wave1-statechart-v1"`:** Enforce existing Wave 1 checks (`route_kind == "synthetic"`, `plan_body["skill_sha256"] == expected_skill_sha256`, `oc_workflow.plan.verify_snapshot_integrity(...)`).
-  - **`"wave2-statechart-v1"`:** Enforce closed `WAVE2_LOCK_TOP_LEVEL_KEYS` (`set(parsed.keys()) == WAVE2_LOCK_TOP_LEVEL_KEYS`) and call hardened `verify_wave2_statechart_snapshot_integrity(...)` verifying:
-    1. Constant-time `hmac.compare_digest` on `workflow_plan_digest`, `spec_digest`, `stage_contracts_digest`, `route_pools_digest`, `skill_sha256`, and `skill_domain_digest`;
-    2. Exact top-level-to-`plan_body` canonical parity for every key in `WAVE2_LOCK_BODY_SHARED_KEYS`;
-    3. `route_kind in ("synthetic", "live")`;
-    4. Mandatory `parsed["skill_compiler_version"] == SKILL_COMPILER_VERSION` (never optional);
-    5. Mandatory `validate_skill_source_provenance(workflow_id, parsed["source_provenance"])`;
-    6. Mandatory recomputation and constant-time comparison of `parsed["skill_domain_digest"] == domain_sha256(SKILL_DIGEST_DOMAIN, {"canonical_options": True, "compiler_version": SKILL_COMPILER_VERSION, "plan_digest": expected_plan_digest, "skill_sha256": expected_skill_sha256, "source_provenance": parsed["source_provenance"]})`.
+  - **`"wave2-statechart-v1"`:** Call backward-compatible `verify_wave2_statechart_snapshot_integrity(..., expected_skill_sha256=expected_skill_sha256, require_skill_envelope=True)`. Inside `oc_workflow/statechart_v2.py`:
+    - Constant-time `hmac.compare_digest` is ALWAYS used for all digest comparisons.
+    - Define `WAVE2_LEGACY_SNAPSHOT_KEYS = frozenset({"plan_body", "route_pools_digest", "semantics_version", "spec_digest", "stage_contracts_digest", "workflow_id", "workflow_plan_digest"})` (7-key legacy Wave 2C snapshots in `oc_workflow/restart.py` and existing tests) and `WAVE2_SKILL_ENVELOPE_KEYS = frozenset({"skill_sha256", "skill_compiler_version", "skill_domain_digest", "source_provenance"})`.
+    - Whenever `require_skill_envelope=True` OR `expected_skill_sha256 is not None` OR `bool(set(doc.keys()) & WAVE2_SKILL_ENVELOPE_KEYS)` (rejecting partial skill envelopes fail-closed), enforce `set(doc.keys()) == WAVE2_LOCK_TOP_LEVEL_KEYS` (closed 17-key envelope) and verify all 6 invariants:
+      1. Constant-time `hmac.compare_digest` on `workflow_plan_digest`, `spec_digest`, `stage_contracts_digest`, `route_pools_digest`, `skill_sha256`, and `skill_domain_digest`;
+      2. Exact top-level-to-`plan_body` canonical parity for every key in `WAVE2_LOCK_BODY_SHARED_KEYS`;
+      3. `route_kind in ("synthetic", "live")`;
+      4. Mandatory `doc["skill_compiler_version"] == SKILL_COMPILER_VERSION` (never optional);
+      5. Mandatory `validate_skill_source_provenance(workflow_id, doc["source_provenance"])`;
+      6. Mandatory recomputation and constant-time comparison of `doc["skill_domain_digest"] == domain_sha256(SKILL_DIGEST_DOMAIN, {"canonical_options": True, "compiler_version": SKILL_COMPILER_VERSION, "plan_digest": expected_plan_digest, "skill_sha256": expected_skill_sha256, "source_provenance": doc["source_provenance"]})`.
+    - Only when `require_skill_envelope=False`, `expected_skill_sha256 is None`, and zero keys from `WAVE2_SKILL_ENVELOPE_KEYS` are present does `verify_wave2_statechart_snapshot_integrity()` admit the closed 7-key `WAVE2_LEGACY_SNAPSHOT_KEYS` snapshot format.
+    - `staging.py::_verify_lock_json_digest()` ALWAYS passes `require_skill_envelope=True` and `expected_skill_sha256=expected_skill_sha256`.
   - **Any other `semantics_version`:** Fail closed with `WorkflowStoreError("UNSUPPORTED_LOCK_SEMANTICS_VERSION", ...)`.
 
 ### 4.3 Compatibility, namespace reservation & collision rules with `prd_l3.md` skill sets
@@ -500,7 +505,7 @@ Per [prd_l3.md](../../prd_l3.md#skill-sets), operators register named skill sets
      1. Validates `type(workflow_skill_slug) is str` and `^wf-(?:builtin|user)-[a-z0-9][a-z0-9-]{0,63}$` (else `WorkflowPolicyError("INVALID_SKILL_MOUNT_NAME", ...)`).
      2. Explicitly rejects `isinstance(l3_skill_mount_names, (str, bytes))` or non-`Sequence` inputs with `WorkflowSchemaError("INVALID_SKILL_MOUNT_LIST", ...)` (preventing Python `str`-as-`Sequence[str]` single-character iteration bypass!).
      3. For every `entry` in `l3_skill_mount_names`:
-        - Requires `type(entry) is str` (else `WorkflowSchemaError("INVALID_SKILL_MOUNT_NAME", ...)`).
+        - Requires `type(entry) is str` (else `WorkflowPolicyError("INVALID_SKILL_MOUNT_NAME", ...)`).
         - Runs `check_no_control_or_bidi(entry, label="l3_skill_mount_name", allow_newlines=False)`.
         - Enforces strict single-segment ASCII regex `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (rejecting `/`, `\`, `.`, `..`, leading/trailing whitespace, non-ASCII, empty strings, and `> 64` chars — preventing `"./wf-foo"`, `" wf-foo"`, `"a/../wf-foo"`, or `"wf\u200b-foo"` bypasses) -> else `WorkflowPolicyError("INVALID_SKILL_MOUNT_NAME", ...)`.
         - Rejects `entry.lower().startswith("wf-")` OR `entry.lower() == workflow_skill_slug.lower()` -> raises `WorkflowPolicyError("SKILL_NAMESPACE_COLLISION", ...)` naming both sources in a sanitized ASCII diagnostic and **applying neither**.
@@ -539,7 +544,7 @@ Per [prd_l3.md](../../prd_l3.md#skill-sets), operators register named skill sets
 |---|---|---|
 | `oc_workflow/skill_compiler.py` | Create | Pure `SKILL.md` compiler (Wave 1 + Wave 2 extraction), namespace-preserving `derive_workflow_skill_slug()`, `validate_skill_source_provenance()`, frontmatter & authored-inert sanitizers, `diagram.py` table/Mermaid integration, post-compile `verify_compiled_skill_invariants()`. |
 | `oc_workflow/errors.py` | Modify | Add closed error code constants (`ERR_FORBIDDEN_SKILL_CHAR`, `ERR_SKILL_INVARIANT_VIOLATION`, `ERR_SKILL_SIZE_LIMIT_EXCEEDED`, `ERR_SKILL_LINE_LIMIT_EXCEEDED`, `ERR_SKILL_NAMESPACE_COLLISION`, `ERR_INVALID_SKILL_MOUNT_NAME`, `ERR_INVALID_SKILL_MOUNT_LIST`, `ERR_NON_CANONICAL_SKILL_OPTIONS`, `ERR_PROVENANCE_NAMESPACE_MISMATCH`, `ERR_STAGED_SKILL_CONFLICT`, `ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION`, `ERR_UNSUPPORTED_ORCHESTRATOR_SKILL`). |
-| `oc_workflow/statechart_v2.py` | Modify | Add closed `WAVE2_LOCK_TOP_LEVEL_KEYS` / `to_lock_dict(skill=...)` on `CompiledWave2StatechartPlan`, harden `verify_wave2_statechart_snapshot_integrity()` (closed keys, constant-time digests, top-level/`plan_body` parity, `skill_compiler_version`, `source_provenance`, `skill_domain_digest`), restrict optional `orchestrator_skill` in `_TOP_KEYS` to `None | "compiled" | "builtin/prd-delivery-pipeline-v2-guide"`, and add `workflow_skill_changed` trigger in `compute_wave2_statechart_security_delta()`. |
+| `oc_workflow/statechart_v2.py` | Modify | Add closed `WAVE2_LOCK_TOP_LEVEL_KEYS` / `WAVE2_LEGACY_SNAPSHOT_KEYS` / `to_lock_dict(skill=...)` on `CompiledWave2StatechartPlan`, harden `verify_wave2_statechart_snapshot_integrity(..., expected_skill_sha256=None, require_skill_envelope=False)` with constant-time digests and backward-compatible 7-key legacy vs 17-key skill-envelope dispatch (failing closed on partial skill envelopes), restrict optional `orchestrator_skill` in `_TOP_KEYS` to `None | "compiled" | "builtin/prd-delivery-pipeline-v2-guide"`, and add `workflow_skill_changed` trigger in `compute_wave2_statechart_security_delta()`. |
 | `oc_workflow/builtin_pipeline.py` | Modify | Add `BUILTIN_PRD_DELIVERY_PIPELINE_V2_SKILL_ID`, `BUILTIN_PRD_DELIVERY_PIPELINE_V2_SKILL_SHA256`, and `compile_builtin_prd_delivery_pipeline_v2_with_skill()`. |
 | `oc_workflow/staging.py` | Modify | Add version-dispatched Wave 1 + Wave 2 lock verification in `_verify_lock_json_digest()`, Wave 2 `verify_compiled_skill_invariants()` hook on materialize + readback, `STAGED_SKILL_CONFLICT` guard, closed `ALLOWED_STAGED_SKILL_MODES = frozenset({0o400, 0o444})` + `skill_mode` / `expected_skill_mode` / `StagedPlanArtifacts.skill_mode`, and hardened `assert_no_skill_namespace_collision()`. |
 | `oc_workflow/__init__.py` | Modify | Re-export `CompiledWorkflowSkill`, `SkillRenderOptions`, `compile_workflow_skill`, `derive_workflow_skill_slug`, `validate_skill_source_provenance`, `verify_compiled_skill_invariants`, `assert_no_skill_namespace_collision`, `compile_builtin_prd_delivery_pipeline_v2_with_skill`. |
