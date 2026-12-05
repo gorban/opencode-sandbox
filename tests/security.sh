@@ -2971,6 +2971,26 @@ exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhom
 check "-x refuses pod with published DevTools port 9222" [ "$exec_rc" -ne 0 ]
 check "-x reports unsafe published port bindings" grep -q 'unsafe published port bindings' <<<"$exec_out"
 check "-x stops pod with published DevTools port 9222" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:8080" \
+  STUB_EXEC_PORTS="18080:8080" \
+  STUB_EXEC_BINDINGS='{"08080/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses leading-zero PortBindings key 08080/tcp" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on leading-zero PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:80" \
+  STUB_EXEC_PORTS="18080:80" \
+  STUB_EXEC_BINDINGS=$'{"\u0668\u0660/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses non-ASCII digit PortBindings key" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on non-ASCII digit PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
 rm -rf "$NET_REPO"
 
 echo "image ledger under parallel use (podman stubbed)"

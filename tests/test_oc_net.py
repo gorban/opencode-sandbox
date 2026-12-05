@@ -1134,15 +1134,30 @@ class TestGate2ReviewRegressions(unittest.TestCase):
                         runner=mock.Mock(side_effect=subprocess.TimeoutExpired("podman", 20)),
                     )
 
-            # _candidate_references_netns matches only actual --netns operands (not non-netns args or post-`--`).
+            # _candidate_references_netns is option-aware: skips value operands of known options,
+            # stops at `--` in option position only when no unknown option preceded it, and fails closed
+            # when `--` is consumed as a value operand or follows an unknown/disallowed option.
             self.assertTrue(oc_net._candidate_references_netns(["pasta", "--netns=/a/netns-123"], "/a/netns-123"))
             self.assertTrue(oc_net._candidate_references_netns(["pasta", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "--hostname", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "-P", "--", "--netns=/a/netns-123"], "/a/netns-123"))
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "-dP", "--", "--netns=/a/netns-123"], "/a/netns-123"))
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "-p", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertTrue(oc_net._candidate_references_netns(["pasta", "--pcap", "--", "--netns=/a/netns-123"], "/a/netns-123"))
+
             self.assertFalse(oc_net._candidate_references_netns(["pasta", "--netns"], "/a/netns-123"))
-            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--config-net", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "-d", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "-dP/tmp/p.pid", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--userns=/proc/1/ns/user", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "positional", "--", "--netns", "/a/netns-123"], "/a/netns-123"))
             self.assertFalse(oc_net._candidate_references_netns(["pasta", "--", "/bin/sh"], "/a/netns-123"))
             self.assertFalse(oc_net._candidate_references_netns(["pasta", "--netns", "/a/other"], "/a/netns-123"))
             self.assertFalse(oc_net._candidate_references_netns(["pasta", "-P", "/tmp/netns-123.pid"], "/a/netns-123"))
             self.assertFalse(oc_net._candidate_references_netns(["pasta", "--hostname", "netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--pid", "--netns=/a/netns-123", "--netns", "/a/other"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "-P", "--netns=/a/netns-123"], "/a/netns-123"))
+            self.assertFalse(oc_net._candidate_references_netns(["pasta", "--netns", "--netns", "/a/netns-123"], "/a/netns-123"))
 
 
 class TestGate2R3Regressions(unittest.TestCase):
@@ -1163,15 +1178,25 @@ class TestGate2R3Regressions(unittest.TestCase):
                 proc, 400, euid=uid, starttime=200, exe_target=fake_pasta,
                 argv=[str(fake_pasta), "-P", f"/tmp/{key.name}.pid", "--map-host-loopback", "10.0.0.1"],
             )
-            # Unrelated pasta 2: mentions exact target key path after `--` terminator.
+            # Unrelated pasta 2: mentions exact target key path after real `--` terminator.
             _write_proc_entry(
                 proc, 401, euid=uid, starttime=201, exe_target=fake_pasta,
                 argv=[str(fake_pasta), "--config-net", "--", "--netns", str(key)],
             )
-            # Unrelated pasta 3: passes `--netns=<key>` as the value of `--pid`, targeting a different `--netns`.
+            # Unrelated pasta 3: passes `--netns=<key>` as value of `--pid` PLUS a disallowed flag,
+            # targeting a different `--netns`. Must be skipped BEFORE strict parsing!
             _write_proc_entry(
                 proc, 402, euid=uid, starttime=202, exe_target=fake_pasta,
-                argv=[str(fake_pasta), "--pid", f"--netns={key}", "--netns", f"/run/user/{uid}/netns/other"],
+                argv=[
+                    str(fake_pasta), "--pid", f"--netns={key}",
+                    "--map-host-loopback", "10.0.0.1",
+                    "--netns", f"/run/user/{uid}/netns/other",
+                ],
+            )
+            # Unrelated pasta 4: passes `--netns` as the value of `--netns`, leaving `<key>` positional.
+            _write_proc_entry(
+                proc, 404, euid=uid, starttime=204, exe_target=fake_pasta,
+                argv=[str(fake_pasta), "--netns", "--netns", str(key), "--map-host-loopback", "10.0.0.1"],
             )
             # Target pod pasta.
             _write_proc_entry(
@@ -1196,6 +1221,66 @@ class TestGate2R3Regressions(unittest.TestCase):
                 exe_owner_uid=uid,
             )
             self.assertEqual(oc_net.verify_pasta_proc(spec), (403, 203))
+
+    def test_dashdash_as_option_value_cannot_bypass_pasta_verification(self) -> None:
+        # A rogue same-UID pasta passing `--` as a value operand (or after a pruned/disallowed
+        # option) before `--netns <key>` MUST be selected as a candidate and rejected by verify_pasta_proc.
+        for rogue_argv_fn in (
+            lambda fp, key, excl: [
+                str(fp), "--config-net", "--hostname", "--", "--netns", str(key),
+                "--host-lo-to-ns-lo", "--no-map-gw", "-t", oc_net.pasta_spec("127.0.1.2", excl),
+                "-T", "none", "-u", "none", "-U", "none",
+            ],
+            lambda fp, key, excl: [
+                str(fp), "--config-net", "-dP", "--", f"--netns={key}",
+                "--host-lo-to-ns-lo", "--no-map-gw", "-t", oc_net.pasta_spec("127.0.1.2", excl),
+                "-T", "none", "-u", "none", "-U", "none",
+            ],
+            lambda fp, key, excl: [
+                str(fp), "--config-net", "-p", "--", "--netns", str(key),
+                "--host-lo-to-ns-lo", "--no-map-gw", "-t", oc_net.pasta_spec("127.0.1.2", excl),
+                "-T", "none", "-u", "none", "-U", "none",
+            ],
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                uid = os.geteuid()
+                run_user, _rt_dir, key = _setup_fake_netns(tmp, uid)
+                fake_pasta = tmp / "pasta"
+                fake_pasta.write_bytes(b"elf")
+                os.chmod(fake_pasta, 0o755)
+                excl = oc_net.build_excluded_ports(oc_net.parse_host_excluded_ports(None))
+                proc = tmp / "proc"
+                proc.mkdir()
+                # Legitimate target pasta
+                _write_proc_entry(
+                    proc, 500, euid=uid, starttime=300, exe_target=fake_pasta,
+                    argv=[
+                        str(fake_pasta), "--config-net", "--quiet", "--host-lo-to-ns-lo", "--no-map-gw",
+                        "--netns", str(key),
+                        "-t", oc_net.pasta_spec("127.0.1.2", excl),
+                        "-T", "none", "-u", "none", "-U", "none",
+                    ],
+                )
+                # Rogue second pasta attempting `--` value-operand bypass
+                _write_proc_entry(
+                    proc, 501, euid=uid, starttime=301, exe_target=fake_pasta,
+                    argv=rogue_argv_fn(fake_pasta, key, excl),
+                )
+                spec = oc_net.PastaCheckSpec(
+                    sandbox_key=str(key),
+                    addr="127.0.1.2",
+                    excluded_ports=excl,
+                    expected_ports=(),
+                    sb_roots=(tmp / "sb",),
+                    proc_root=proc,
+                    run_user_root=run_user,
+                    euid=uid,
+                    trusted_exes=frozenset({str(fake_pasta)}),
+                    exe_owner_uid=uid,
+                )
+                with self.assertRaises(oc_net.NetVerifyError):
+                    oc_net.verify_pasta_proc(spec)
 
     def test_pruned_dynamic_control_and_capture_pasta_flags_rejected(self) -> None:
         for bad_argv in (

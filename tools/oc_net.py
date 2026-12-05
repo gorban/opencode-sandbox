@@ -1164,16 +1164,52 @@ def _read_proc_cmdline(cmdline_path: Path) -> list[str]:
     return [p.decode(_ENC_UTF8, "surrogateescape") for p in parts]
 
 
+def _short_flag_consumes_next(token: str) -> tuple[bool, bool]:
+    for pos in range(1, len(token)):
+        ch = token[pos]
+        if ch in SHORT_BOOL_FLAGS:
+            continue
+        if ch in SHORT_VALUE_FLAGS or ch in SHORT_FWD_FLAGS:
+            return (pos + 1 >= len(token), False)
+        return (False, True)
+    return (False, False)
+
+
+def _advance_non_netns_token(tok: str) -> tuple[int, bool]:
+    if tok.startswith("--"):
+        if "=" in tok or tok in LONG_BOOL_FLAGS:
+            return (1, False)
+        if tok in LONG_VALUE_FLAGS or tok in LONG_FWD_FLAGS:
+            return (2, False)
+        return (1, True)
+    if tok.startswith("-") and len(tok) >= 2:
+        consumes_next, unknown = _short_flag_consumes_next(tok)
+        return (2 if consumes_next else 1, unknown)
+    return (1, False)
+
+
+def _is_target_netns_at(
+    argv: Sequence[str], index: int, eq_token: str, sandbox_key: str
+) -> bool:
+    tok = argv[index]
+    return tok == eq_token or (
+        tok == FLAG_NETNS and index + 1 < len(argv) and argv[index + 1] == sandbox_key
+    )
+
+
 def _candidate_references_netns(argv: Sequence[str], sandbox_key: str) -> bool:
     eq_token = f"{FLAG_NETNS}={sandbox_key}"
-    for index in range(1, len(argv)):
+    unknown_seen = False
+    index = 1
+    while index < len(argv):
         tok = argv[index]
-        if tok == "--":
+        if tok == "--" and not unknown_seen:
             return False
-        if tok == eq_token or (
-            tok == FLAG_NETNS and index + 1 < len(argv) and argv[index + 1] == sandbox_key
-        ):
+        if _is_target_netns_at(argv, index, eq_token, sandbox_key):
             return True
+        step, unknown = _advance_non_netns_token(tok)
+        unknown_seen = unknown_seen or unknown
+        index += step
     return False
 
 
@@ -1193,8 +1229,6 @@ def _match_pasta_candidate(
     if not _candidate_references_netns(argv, spec.sandbox_key):
         return None
     flags = parse_pasta_forwarding_flags(argv)
-    if flags.netns != (spec.sandbox_key,):
-        return None
     verify_trusted_pasta_exe(
         proc_dir / "exe",
         spec.sb_roots,
