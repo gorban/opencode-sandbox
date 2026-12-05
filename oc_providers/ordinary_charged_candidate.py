@@ -216,7 +216,12 @@ def _build_charged_candidate(held: _HeldCharge, usage: _ChargedUsage, /) -> _Cha
         _validate_usage(held, scope, usage)
         snapshot = _charged_snapshot(held, scope, usage)
         record = reservation._snapshot_record(snapshot, held.limits)
-        after = replace(snapshot.binding, snapshot_digest=reservation._pool_digest(record))
+        binding = snapshot.binding
+        after = PoolBinding(
+            scope=binding.scope, units=binding.units, window=binding.window,
+            epoch=binding.epoch, revision=binding.revision,
+            snapshot_digest=reservation._pool_digest(record),
+        )
         successor = PoolSnapshot(
             binding=after, settled=snapshot.settled, outstanding=snapshot.outstanding, held=snapshot.held,
         )
