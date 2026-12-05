@@ -89,13 +89,13 @@ from oc_workflow.store import (
     WorkflowStore,
     open_workflow_store,
 )
+from oc_workflow.canonical import PLAN_DIGEST_DOMAIN, domain_sha256
+from oc_workflow.statechart_v2 import STATECHART_ROUTE_POOLS_DIGEST_DOMAIN
 from oc_workflow.supervision_policy import QuotaReservation
 
 _NOW_US = 1_775_000_000_000_000
-_SHA_PLAN = "a" * 64
 _SHA_SPEC = "b" * 64
 _SHA_PARAMS = "c" * 64
-_SHA_POOLS = "d" * 64
 _ROUTE_A = "openai:gpt-5.4"
 _ROUTE_B = "anthropic:claude-opus-4-6"
 _DAEMON_INC = "e" * 64
@@ -110,7 +110,25 @@ _FENCE = ReservationFence(
 )
 
 
-def _default_test_plan_json() -> str:
+def _make_signed_wave2_plan_snapshot(route_pools: dict[str, object]) -> tuple[str, str, str]:
+    pools_digest = domain_sha256(STATECHART_ROUTE_POOLS_DIGEST_DOMAIN, route_pools)
+    plan_body = {
+        "route_pools_digest": pools_digest,
+        "semantics_version": "wave2-statechart-v1",
+        "workflow_id": "wf-test",
+    }
+    plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
+    plan_json = json.dumps(
+        {
+            "plan_body": plan_body,
+            "route_pools": route_pools,
+            "route_pools_digest": pools_digest,
+        }
+    )
+    return plan_digest, pools_digest, plan_json
+
+
+def _default_test_route_pools() -> dict[str, object]:
     entries = [
         {
             "max_reasoning_effort": "high",
@@ -125,53 +143,57 @@ def _default_test_plan_json() -> str:
             "route_id": _ROUTE_B,
         },
     ]
-    return json.dumps(
-        {
-            "route_pools": {
-                "implement": {
-                    "branch_id": None,
-                    "entries": entries,
-                    "selection_policy": "host_auto_fallback",
-                    "slot_id": "implement",
-                    "stage_id": "implement",
-                    "subagent_id": None,
-                },
-                "implement:b1": {
-                    "branch_id": "b1",
-                    "entries": entries,
-                    "selection_policy": "host_auto_fallback",
-                    "slot_id": "implement:b1",
-                    "stage_id": "implement",
-                    "subagent_id": None,
-                },
-                "implement:b2": {
-                    "branch_id": "b2",
-                    "entries": entries,
-                    "selection_policy": "host_auto_fallback",
-                    "slot_id": "implement:b2",
-                    "stage_id": "implement",
-                    "subagent_id": None,
-                },
-                "implement:b3": {
-                    "branch_id": "b3",
-                    "entries": entries,
-                    "selection_policy": "host_auto_fallback",
-                    "slot_id": "implement:b3",
-                    "stage_id": "implement",
-                    "subagent_id": None,
-                },
-                "implement:subagent:search": {
-                    "branch_id": None,
-                    "entries": entries,
-                    "selection_policy": "host_auto_fallback",
-                    "slot_id": "implement:subagent:search",
-                    "stage_id": "implement",
-                    "subagent_id": "search",
-                },
-            },
-            "route_pools_digest": _SHA_POOLS,
-        }
-    )
+    return {
+        "implement": {
+            "branch_id": None,
+            "entries": entries,
+            "selection_policy": "host_auto_fallback",
+            "slot_id": "implement",
+            "stage_id": "implement",
+            "subagent_id": None,
+        },
+        "implement:b1": {
+            "branch_id": "b1",
+            "entries": entries,
+            "selection_policy": "host_auto_fallback",
+            "slot_id": "implement:b1",
+            "stage_id": "implement",
+            "subagent_id": None,
+        },
+        "implement:b2": {
+            "branch_id": "b2",
+            "entries": entries,
+            "selection_policy": "host_auto_fallback",
+            "slot_id": "implement:b2",
+            "stage_id": "implement",
+            "subagent_id": None,
+        },
+        "implement:b3": {
+            "branch_id": "b3",
+            "entries": entries,
+            "selection_policy": "host_auto_fallback",
+            "slot_id": "implement:b3",
+            "stage_id": "implement",
+            "subagent_id": None,
+        },
+        "implement:subagent:search": {
+            "branch_id": None,
+            "entries": entries,
+            "selection_policy": "host_auto_fallback",
+            "slot_id": "implement:subagent:search",
+            "stage_id": "implement",
+            "subagent_id": "search",
+        },
+    }
+
+
+_SHA_PLAN, _SHA_POOLS, _DEFAULT_TEST_PLAN_JSON = _make_signed_wave2_plan_snapshot(
+    _default_test_route_pools()
+)
+
+
+def _default_test_plan_json() -> str:
+    return _DEFAULT_TEST_PLAN_JSON
 
 
 def _seed_run(
@@ -2101,7 +2123,7 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
             attempt_no=1,
             slot_id="stage:implement",
             route_id=_ROUTE_A,
-            reasoning_effort="medium",
+            reasoning_effort="low",
             reserved_microusd=100,
         )
         c2 = RouteReservationSpec(
@@ -2112,7 +2134,7 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
             attempt_no=1,
             slot_id="stage:implement",
             route_id=_ROUTE_B,
-            reasoning_effort="medium",
+            reasoning_effort="low",
             reserved_microusd=100,
         )
         c3 = RouteReservationSpec(
@@ -2163,7 +2185,7 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
             slot_id="branch:implement:b1",
             branch_id="b1",
             route_id=_ROUTE_A,
-            reasoning_effort="medium",
+            reasoning_effort="low",
             reserved_microusd=100,
         )
         b2 = RouteReservationSpec(
@@ -2175,7 +2197,7 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
             slot_id="branch:implement:b2",
             branch_id="b2",
             route_id=_ROUTE_B,
-            reasoning_effort="medium",
+            reasoning_effort="low",
             reserved_microusd=100,
         )
         b3 = RouteReservationSpec(
@@ -3550,7 +3572,10 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             compile_builtin_prd_delivery_pipeline_v2,
         )
         from oc_workflow.builtin_supervisor import compile_builtin_firstmate_supervisor
-        from oc_workflow.controller_adapter import make_wave2_statechart_admit_fn
+        from oc_workflow.controller_adapter import (
+            Wave2AdmissionOptions,
+            make_wave2_statechart_admit_fn,
+        )
         from oc_workflow.engine import WorkflowEngine, _insert_admitted_run_in_tx
         from oc_workflow.ports import LaneCaps, WorkflowRunLeaseGrant
         from oc_workflow.queue import WorkflowQueueService
@@ -3604,6 +3629,20 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 autonomy="nudge_bounded",
                 lease_caps={"decisions_caps": {"max_spend_microusd": True}},
             )
+        with self.assertRaises(WorkflowPolicyError) as ctx_bad_rk:
+            compute_signed_lease_spend_ceiling(
+                route_kind="bogus",
+                autonomy="nudge_bounded",
+                lease_caps={},
+            )
+        self.assertEqual(ctx_bad_rk.exception.code, "INVALID_LEASE_ENVELOPE")
+        with self.assertRaises(WorkflowPolicyError) as ctx_bad_aut:
+            compute_signed_lease_spend_ceiling(
+                route_kind="live",
+                autonomy="unrestricted",
+                lease_caps={},
+            )
+        self.assertEqual(ctx_bad_aut.exception.code, "INVALID_LEASE_ENVELOPE")
         self.assertEqual(
             resolve_admitted_max_route_spend_microusd(
                 explicit_cap=None,
@@ -3848,7 +3887,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             autonomy=w2_syn_plan.autonomy,
             task_inputs_provenance="operator_input",
             daemon_incarnation=_DAEMON_INC,
-            max_route_spend_microusd=300,
+            options=Wave2AdmissionOptions(max_route_spend_microusd=300),
         )
         ca_syn_req = w2_syn_plan.build_lease_request(
             run_id="run-ca-syn-r4",
@@ -3895,6 +3934,45 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
         )
         self.assertEqual(w2_live_plan.route_kind, "live")
         self.assertGreater(w2_live_plan.worst_case_spend_microusd, 300)
+        # Missing route in catalog / drifted catalog digest both fail closed at admission
+        with self.assertRaises(WorkflowPolicyError) as ctx_miss_cat:
+            make_wave2_statechart_admit_fn(
+                self.store,
+                actor=op,
+                plan=w2_live_plan,
+                inputs=ca_params,
+                autonomy=w2_live_plan.autonomy,
+                task_inputs_provenance="operator_input",
+                daemon_incarnation=_DAEMON_INC,
+            )
+        self.assertEqual(ctx_miss_cat.exception.code, "ROUTE_POOLS_DIGEST_MISMATCH")
+        drifted_cat = InMemoryStageRouteCatalog(
+            list(base_cat._entries.values())
+            + [
+                StageRouteCatalogEntry(
+                    route_id=_ROUTE_A,
+                    capability=scout_base.capability,
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external",
+                    supported_reasoning_efforts=scout_base.supported_reasoning_efforts,
+                    estimated_unit_cost_microusd=999,
+                )
+            ]
+        )
+        drifted_opts = Wave2AdmissionOptions(route_catalog=drifted_cat)
+        with self.assertRaises(WorkflowPolicyError) as ctx_drift_cat:
+            make_wave2_statechart_admit_fn(
+                self.store,
+                actor=op,
+                plan=w2_live_plan,
+                inputs=ca_params,
+                autonomy=w2_live_plan.autonomy,
+                task_inputs_provenance="operator_input",
+                daemon_incarnation=_DAEMON_INC,
+                options=drifted_opts,
+            )
+        self.assertEqual(ctx_drift_cat.exception.code, "ROUTE_POOLS_DIGEST_MISMATCH")
+
         ca_live_req = w2_live_plan.build_lease_request(
             run_id="run-ca-r3",
             instance_name="inst-ca-r3",
@@ -3912,7 +3990,10 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             autonomy=w2_live_plan.autonomy,
             task_inputs_provenance="operator_input",
             daemon_incarnation=_DAEMON_INC,
-            max_route_spend_microusd=w2_live_plan.worst_case_spend_microusd + 1,
+            options=Wave2AdmissionOptions(
+                max_route_spend_microusd=w2_live_plan.worst_case_spend_microusd + 1,
+                route_catalog=live_cat,
+            ),
         )
         with self.assertRaises(WorkflowPolicyError) as ctx_ca_over_ceil:
             over_admit_fn(
@@ -3933,7 +4014,10 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             autonomy=w2_live_plan.autonomy,
             task_inputs_provenance="operator_input",
             daemon_incarnation=_DAEMON_INC,
-            max_route_spend_microusd=300,
+            options=Wave2AdmissionOptions(
+                max_route_spend_microusd=300,
+                route_catalog=live_cat,
+            ),
         )
         ca_grant = admit_fn(
             request_id="lr-ca-r3",
@@ -4216,85 +4300,91 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
 
     def test_r4_route_reservation_bound_to_persisted_plan_pool_and_picks(self) -> None:
         unapproved_route = "openai:gpt-5.4-unapproved"
+        restricted_pools: dict[str, object] = {
+            "implement": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "low",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "implement",
+                "stage_id": "implement",
+                "subagent_id": None,
+            },
+            "implement:b1": {
+                "branch_id": "b1",
+                "entries": [
+                    {
+                        "max_reasoning_effort": "medium",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "implement:b1",
+                "stage_id": "implement",
+                "subagent_id": None,
+            },
+            "implement:subagent:search": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "low",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "implement:subagent:search",
+                "stage_id": "implement",
+                "subagent_id": "search",
+            },
+            "stage:canonical": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "low",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "stage:canonical",
+                "stage_id": "canonical",
+                "subagent_id": None,
+            },
+        }
+        r_plan_digest, _, r_plan_json = _make_signed_wave2_plan_snapshot(restricted_pools)
         with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-test', 1, 'wave2-statechart-v1', 'synthetic', 'built-in', ?, ?)
+                """,
+                (r_plan_digest, _SHA_SPEC, r_plan_json, _NOW_US),
+            )
             _seed_run(conn, run_id="run-pool-bind", max_route_spend_microusd=10_000)
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-pool-bind'",
+                (r_plan_digest,),
+            )
             _seed_step(conn, run_id="run-pool-bind", step_id="step-1", attempt_no=0, lease_epoch=0)
             for rid in (_ROUTE_A, _ROUTE_B, unapproved_route):
                 self.ledger.set_budget_limit_in_tx(
                     conn, budget_scope=f"route:{rid}", limit_microusd=10_000, now_us=_NOW_US
                 )
-            # Restrict implement pool to _ROUTE_A with max_reasoning_effort='low' and add subagent + canonical slot
-            restricted_plan = {
-                "route_pools": {
-                    "implement": {
-                        "branch_id": None,
-                        "entries": [
-                            {
-                                "max_reasoning_effort": "low",
-                                "priority": 0,
-                                "reasoning_effort": "low",
-                                "route_id": _ROUTE_A,
-                            }
-                        ],
-                        "selection_policy": "host_auto_fallback",
-                        "slot_id": "implement",
-                        "stage_id": "implement",
-                        "subagent_id": None,
-                    },
-                    "implement:b1": {
-                        "branch_id": "b1",
-                        "entries": [
-                            {
-                                "max_reasoning_effort": "medium",
-                                "priority": 0,
-                                "reasoning_effort": "low",
-                                "route_id": _ROUTE_A,
-                            }
-                        ],
-                        "selection_policy": "host_auto_fallback",
-                        "slot_id": "implement:b1",
-                        "stage_id": "implement",
-                        "subagent_id": None,
-                    },
-                    "implement:subagent:search": {
-                        "branch_id": None,
-                        "entries": [
-                            {
-                                "max_reasoning_effort": "low",
-                                "priority": 0,
-                                "reasoning_effort": "low",
-                                "route_id": _ROUTE_A,
-                            }
-                        ],
-                        "selection_policy": "host_auto_fallback",
-                        "slot_id": "implement:subagent:search",
-                        "stage_id": "implement",
-                        "subagent_id": "search",
-                    },
-                    "stage:canonical": {
-                        "branch_id": None,
-                        "entries": [
-                            {
-                                "max_reasoning_effort": "low",
-                                "priority": 0,
-                                "reasoning_effort": "low",
-                                "route_id": _ROUTE_A,
-                            }
-                        ],
-                        "selection_policy": "host_auto_fallback",
-                        "slot_id": "stage:canonical",
-                        "stage_id": "canonical",
-                        "subagent_id": None,
-                    },
-                },
-                "route_pools_digest": _SHA_POOLS,
-            }
-            conn.execute(
-                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
-                (json.dumps(restricted_plan), _SHA_PLAN),
-            )
 
-        # 1. Local reserve_in_tx: invalid reasoning_effort, unapproved route, over-cap effort, wrong slot
+        # 1. Local reserve_in_tx: invalid effort, unapproved route, over-cap/non-default effort, wrong slot
         bad_eff_fence = ReservationFence(
             supervisor_epoch=1,
             step_id="step-1",
@@ -4312,6 +4402,15 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="stage:implement",
             reasoning_effort="high",
+        )
+        non_default_host_auto_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="branch:implement:b1",
+            reasoning_effort="medium",
         )
         wrong_stage_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4347,7 +4446,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lease_epoch=0,
             lane_key="lane-1",
             slot_id="branch:implement:b1",
-            reasoning_effort="medium",
+            reasoning_effort="low",
         )
         with self.store.write_tx() as conn:
             with self.assertRaises(WorkflowSchemaError):
@@ -4379,6 +4478,17 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                     fence=high_eff_fence,
                 )
             self.assertEqual(ctx_over_eff.exception.code, ERR_REASONING_EFFORT_EXCEEDS_CAP)
+            # host_auto_fallback rejects non-default effort (medium != low) even when <= max (medium)
+            with self.assertRaises(WorkflowPolicyError) as ctx_non_def:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-non-def",
+                    fence=non_default_host_auto_fence,
+                )
+            self.assertEqual(ctx_non_def.exception.code, ERR_REASONING_EFFORT_EXCEEDS_CAP)
             with self.assertRaises(WorkflowPolicyError) as ctx_wstage:
                 self.ledger.reserve_in_tx(
                     conn,
@@ -4399,7 +4509,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                     fence=missing_branch_fence,
                 )
             self.assertEqual(ctx_mbranch.exception.code, ERR_ROUTE_SLOT_MISMATCH)
-            # Valid branch & subagent pool reservations succeed
+            # Valid branch & subagent pool reservations succeed at default effort
             self.assertTrue(
                 self.ledger.reserve_in_tx(
                     conn,
@@ -4420,7 +4530,6 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                     fence=subagent_ok_fence,
                 ).admitted
             )
-            # Exact canonical key in route_pools works too
             _seed_step(
                 conn,
                 run_id="run-pool-bind",
@@ -4448,7 +4557,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 ).admitted
             )
 
-        # 2. External Tx 1 rejects unapproved route / over-cap effort with 0 external calls
+        # 2. External Tx 1 rejects unapproved route with 0 external calls
         ext = _FakeExternalQuotaLedger(self.store)
         ext_unapp = RouteReservationSpec(
             quota_idem_key="ext-pb-unapp",
@@ -4474,48 +4583,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
         self.assertEqual(ctx_ext_unapp.exception.code, ERR_ROUTE_NOT_IN_POOL)
         self.assertEqual(ext.reserve_calls, [])
 
-        # 3. Active workflow_route_picks mismatch rejects; matching pick succeeds
-        with self.store.write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO workflow_route_picks (
-                    run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq, stage_id,
-                    daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest,
-                    candidate_route_id, candidate_reasoning_effort, picked_by, picked_at_us
-                ) VALUES (?, 'lane-1', 'step-1', 1, 'stage:implement', 0, 'implement',
-                          ?, 1, ?, ?, ?, 'low', 'orch-alpha', ?)
-                """,
-                ("run-pool-bind", _DAEMON_INC, _SHA_PLAN, _SHA_POOLS, _ROUTE_A, _NOW_US),
-            )
-            # Active pick for _ROUTE_A@low matches _FENCE
-            self.assertTrue(
-                self.ledger.reserve_in_tx(
-                    conn,
-                    run_id="run-pool-bind",
-                    route_id=_ROUTE_A,
-                    max_cost_microusd=10,
-                    idempotency_key="pb-pick-match",
-                    fence=_FENCE,
-                ).admitted
-            )
-            # Update pick to require _ROUTE_B so reserving _ROUTE_A fails closed
-            conn.execute(
-                "UPDATE workflow_route_picks SET candidate_route_id = ? WHERE run_id = 'run-pool-bind'",
-                (_ROUTE_B,),
-            )
-            with self.assertRaises(WorkflowPolicyError) as ctx_pick_mm:
-                self.ledger.reserve_in_tx(
-                    conn,
-                    run_id="run-pool-bind",
-                    route_id=_ROUTE_A,
-                    max_cost_microusd=10,
-                    idempotency_key="pb-pick-mm",
-                    fence=_FENCE,
-                )
-            self.assertEqual(ctx_pick_mm.exception.code, ERR_ROUTE_NOT_IN_POOL)
-            conn.execute("DELETE FROM workflow_route_picks WHERE run_id = 'run-pool-bind'")
-
-        # 4. External Tx 2 re-verifies plan pool and compensates when snapshot is tampered after Tx 1
+        # 3. External Tx 2 re-verifies plan pool and compensates when snapshot is tampered after Tx 1
         class _TamperOnReserveLedger(_FakeExternalQuotaLedger):
             def reserve(
                 self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
@@ -4529,7 +4597,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 with self.store.write_tx() as conn:
                     conn.execute(
                         "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
-                        (_SHA_PLAN,),
+                        (r_plan_digest,),
                     )
                 return res
 
@@ -4558,12 +4626,35 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
         self.assertEqual(ctx_tx2_tamp.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
         self.assertEqual(len(ext_tamper.release_calls), 1)
 
-        # 5. Corrupt/missing/malformed snapshot & Wave 1 resolved_routes edge cases
+        # 4. Corrupt/tampered snapshots, non-canonical payloads, bad pool metadata, and Wave 1 tamper
+        tampered_body = {"route_pools_digest": _SHA_POOLS, "tampered": True}
+        valid_body_only = json.loads(r_plan_json)["plan_body"]
+        non_canon_body = {"plan_body": {"bad_float": float("nan")}}
+        w1_body = {
+            "resolved_routes": {
+                "implement:implementor": {
+                    "state_name": "implement",
+                    "role": "implementor",
+                    "route": _ROUTE_B,
+                }
+            },
+            "workflow_id": "wf-w1",
+        }
+        w1_digest = domain_sha256(PLAN_DIGEST_DOMAIN, w1_body)
+        bad_snaps = [
+            "not-json",
+            "[]",
+            json.dumps({"plan_body": "not-dict"}),
+            json.dumps({"plan_body": tampered_body, "route_pools": restricted_pools}),
+            json.dumps({"plan_body": valid_body_only}),
+            json.dumps({"plan_body": valid_body_only, "route_pools": "bad"}),
+            json.dumps({"plan_body": valid_body_only, "route_pools": {"implement": {"tampered": True}}}),
+        ]
         with self.store.write_tx() as conn:
-            for bad_json in ("not-json", "[]", json.dumps({"route_pools": "bad"}), json.dumps({"route_pools": {"implement": {"stage_id": "implement", "entries": "bad"}}}), json.dumps({"resolved_routes": "bad"})):
+            for bad_json in bad_snaps:
                 conn.execute(
                     "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
-                    (bad_json, _SHA_PLAN),
+                    (bad_json, r_plan_digest),
                 )
                 with self.assertRaises(WorkflowPolicyError) as ctx_bad_snap:
                     self.ledger.reserve_in_tx(
@@ -4575,13 +4666,159 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                         fence=_FENCE,
                     )
                 self.assertEqual(ctx_bad_snap.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
-            # Wave 1 resolved_routes mismatch rejected
-            w1_snap = json.dumps(
-                {"resolved_routes": {"implement:implementor": {"state_name": "implement", "role": "implementor", "route": _ROUTE_B}}}
-            )
+            # Non-canonical NaN in plan_body fails closed
             conn.execute(
                 "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
-                (w1_snap, _SHA_PLAN),
+                (json.dumps(non_canon_body, allow_nan=True), r_plan_digest),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_nan:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-nan",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_nan.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+            # Non-str route_pools_digest in a signed plan_body fails closed (_ct_utf8_eq non-str guard)
+            non_str_body = {"route_pools_digest": 12345, "workflow_id": "wf-nonstr"}
+            ns_d = domain_sha256(PLAN_DIGEST_DOMAIN, non_str_body)
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-nonstr', 1, 'wave2-statechart-v1', 'synthetic', 'built-in', ?, ?)
+                """,
+                (
+                    ns_d,
+                    _SHA_SPEC,
+                    json.dumps({"plan_body": non_str_body, "route_pools": restricted_pools}),
+                    _NOW_US,
+                ),
+            )
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-pool-bind'",
+                (ns_d,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_ns:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-ns",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_ns.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+
+            # Non-list entries & unsupported selection_policy inside a signed pool both fail closed
+            bad_entries_pools = {
+                "implement": {
+                    "branch_id": None,
+                    "entries": "bad",
+                    "selection_policy": "host_auto_fallback",
+                    "slot_id": "implement",
+                    "stage_id": "implement",
+                    "subagent_id": None,
+                }
+            }
+            be_d, _, be_j = _make_signed_wave2_plan_snapshot(bad_entries_pools)
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-test', 1, 'wave2-statechart-v1', 'synthetic', 'built-in', ?, ?)
+                """,
+                (be_d, _SHA_SPEC, be_j, _NOW_US),
+            )
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-pool-bind'",
+                (be_d,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_be:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-be",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_be.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+
+            bad_pol_pools = {
+                "implement": {
+                    "branch_id": None,
+                    "entries": [],
+                    "selection_policy": "unknown_policy",
+                    "slot_id": "implement",
+                    "stage_id": "implement",
+                    "subagent_id": None,
+                }
+            }
+            bp_d, _, bp_j = _make_signed_wave2_plan_snapshot(bad_pol_pools)
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-test', 1, 'wave2-statechart-v1', 'synthetic', 'built-in', ?, ?)
+                """,
+                (bp_d, _SHA_SPEC, bp_j, _NOW_US),
+            )
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-pool-bind'",
+                (bp_d,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_bp:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-bp",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_bp.exception.code, ERR_ROUTE_NOT_IN_POOL)
+
+            # Wave 1 resolved_routes tamper vs signed plan_body & route mismatch
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-w1', 1, 'wave1-v1', 'live', 'built-in', ?, ?)
+                """,
+                (
+                    w1_digest,
+                    _SHA_SPEC,
+                    json.dumps({"plan_body": w1_body, "resolved_routes": {}}),
+                    _NOW_US,
+                ),
+            )
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-pool-bind'",
+                (w1_digest,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_w1_tamp:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_B,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-w1-tamp",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_w1_tamp.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                (
+                    json.dumps({"plan_body": w1_body, "resolved_routes": w1_body["resolved_routes"]}),
+                    w1_digest,
+                ),
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_w1_mm:
                 self.ledger.reserve_in_tx(
@@ -4593,13 +4830,14 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                     fence=_FENCE,
                 )
             self.assertEqual(ctx_w1_mm.exception.code, ERR_ROUTE_NOT_IN_POOL)
+
         # Missing snapshot row (detached FK check outside tx)
         raw_conn = sqlite3.connect(str(self.store.db_path), isolation_level=None)
         try:
             raw_conn.execute("PRAGMA foreign_keys = OFF")
             raw_conn.execute(
                 "DELETE FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
-                (_SHA_PLAN,),
+                (w1_digest,),
             )
         finally:
             raw_conn.close()
@@ -4614,6 +4852,329 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                     fence=_FENCE,
                 )
             self.assertEqual(ctx_no_snap.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+
+    def test_r5_pick_fallback_scoping_slot_disambiguation_and_tx1_run_reason(self) -> None:
+        # S-P2-1: orchestrator_pick_from_pool with fallback & scoped effort overrides
+        orch_pools: dict[str, object] = {
+            "implement": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    },
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 1,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_B,
+                    },
+                ],
+                "selection_policy": "orchestrator_pick_from_pool",
+                "slot_id": "implement",
+                "stage_id": "implement",
+                "subagent_id": None,
+            },
+            # S-P2-2: stage pool with illegal branch_id metadata & ambiguous multi-branch subagent pools
+            "badstage": {
+                "branch_id": "b1",
+                "entries": [
+                    {
+                        "max_reasoning_effort": "low",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "badstage",
+                "stage_id": "badstage",
+                "subagent_id": None,
+            },
+            "implement:b1:subagent:dup": {
+                "branch_id": "b1",
+                "entries": [
+                    {
+                        "max_reasoning_effort": "low",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "implement:b1:subagent:dup",
+                "stage_id": "implement",
+                "subagent_id": "dup",
+            },
+            "implement:b2:subagent:dup": {
+                "branch_id": "b2",
+                "entries": [
+                    {
+                        "max_reasoning_effort": "low",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "host_auto_fallback",
+                "slot_id": "implement:b2:subagent:dup",
+                "stage_id": "implement",
+                "subagent_id": "dup",
+            },
+        }
+        orch_plan_d, orch_pools_d, orch_plan_j = _make_signed_wave2_plan_snapshot(orch_pools)
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO workflow_daemon_sessions "
+                "(daemon_incarnation, status, started_at_us) VALUES (?, 'active', ?)",
+                (_DAEMON_INC, _NOW_US),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-orch-r5', 1, 'wave2-statechart-v1', 'live', 'built-in', ?, ?)
+                """,
+                (orch_plan_d, _SHA_SPEC, orch_plan_j, _NOW_US),
+            )
+            _seed_run(conn, run_id="run-r5-orch", max_route_spend_microusd=100)
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-r5-orch'",
+                (orch_plan_d,),
+            )
+            _seed_step(conn, run_id="run-r5-orch", step_id="step-1", attempt_no=0)
+            _seed_step(
+                conn,
+                run_id="run-r5-orch",
+                step_id="step-bad",
+                state_name="badstage",
+                attempt_no=0,
+            )
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=10, now_us=_NOW_US
+            )
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_B}", limit_microusd=10_000, now_us=_NOW_US
+            )
+            # Record an active orchestrator pick for _ROUTE_A at high effort
+            conn.execute(
+                """
+                INSERT INTO workflow_route_picks (
+                    run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq, stage_id,
+                    daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest,
+                    candidate_route_id, candidate_reasoning_effort, picked_by, picked_at_us
+                ) VALUES ('run-r5-orch', 'lane-1', 'step-1', 1, 'stage:implement', 0, 'implement',
+                          ?, 1, ?, ?, ?, 'high', 'orch-alpha', ?)
+                """,
+                (_DAEMON_INC, orch_plan_d, orch_pools_d, _ROUTE_A, _NOW_US),
+            )
+
+        # 1. Path A (local) fallback to _ROUTE_B at default effort ('low') SUCCEEDS despite active pick for _ROUTE_A
+        with self.store.write_tx() as conn:
+            fb_local = self.ledger.reserve_in_tx(
+                conn,
+                run_id="run-r5-orch",
+                route_id=_ROUTE_B,
+                max_cost_microusd=20,
+                idempotency_key="r5-fb-local",
+                fence=_FENCE,
+            )
+            self.assertTrue(fb_local.admitted)
+
+            # 2. Effort override (_ROUTE_A at 'high') succeeds with matching active scoped pick
+            high_fence = ReservationFence(
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="high",
+            )
+            ov_ok = self.ledger.reserve_in_tx(
+                conn,
+                run_id="run-r5-orch",
+                route_id=_ROUTE_A,
+                max_cost_microusd=5,
+                idempotency_key="r5-ov-ok",
+                fence=high_fence,
+            )
+            self.assertTrue(ov_ok.admitted)
+
+            # Effort override for _ROUTE_B at 'high' (no pick for _ROUTE_B@high) FAILS closed
+            with self.assertRaises(WorkflowPolicyError) as ctx_no_pick:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r5-orch",
+                    route_id=_ROUTE_B,
+                    max_cost_microusd=10,
+                    idempotency_key="r5-ov-no-pick",
+                    fence=high_fence,
+                )
+            self.assertEqual(ctx_no_pick.exception.code, ERR_ROUTE_NOT_IN_POOL)
+
+            # Consumed pick rejects effort override
+            conn.execute(
+                "UPDATE workflow_route_picks SET consumed_at_us = ? WHERE run_id = 'run-r5-orch'",
+                (_NOW_US,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_cons:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r5-orch",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=5,
+                    idempotency_key="r5-ov-cons",
+                    fence=high_fence,
+                )
+            self.assertEqual(ctx_cons.exception.code, ERR_ROUTE_NOT_IN_POOL)
+
+            # Inactive daemon session rejects effort override
+            conn.execute(
+                "UPDATE workflow_route_picks SET consumed_at_us = NULL WHERE run_id = 'run-r5-orch'"
+            )
+            conn.execute(
+                "UPDATE workflow_daemon_sessions SET status = 'clean_shutdown' WHERE daemon_incarnation = ?",
+                (_DAEMON_INC,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_dead_d:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r5-orch",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=5,
+                    idempotency_key="r5-ov-dead-d",
+                    fence=high_fence,
+                )
+            self.assertEqual(ctx_dead_d.exception.code, ERR_ROUTE_NOT_IN_POOL)
+            conn.execute(
+                "UPDATE workflow_daemon_sessions SET status = 'active' WHERE daemon_incarnation = ?",
+                (_DAEMON_INC,),
+            )
+
+            # Wrong grant_generation rejects effort override
+            conn.execute(
+                "UPDATE workflow_route_picks SET grant_generation = 99 WHERE run_id = 'run-r5-orch'"
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_bad_gen:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r5-orch",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=5,
+                    idempotency_key="r5-ov-bad-gen",
+                    fence=high_fence,
+                )
+            self.assertEqual(ctx_bad_gen.exception.code, ERR_ROUTE_NOT_IN_POOL)
+            conn.execute(
+                "UPDATE workflow_route_picks SET grant_generation = 1 WHERE run_id = 'run-r5-orch'"
+            )
+
+            # S-P2-2: stage: slot with branch_id != None AND ambiguous multi-branch subagent: pool fail closed
+            bad_stage_fence = ReservationFence(
+                supervisor_epoch=1,
+                step_id="step-bad",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:badstage",
+                reasoning_effort="low",
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_bad_sm:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r5-orch",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=5,
+                    idempotency_key="r5-bad-sm",
+                    fence=bad_stage_fence,
+                )
+            self.assertEqual(ctx_bad_sm.exception.code, ERR_ROUTE_SLOT_MISMATCH)
+
+            ambig_sub_fence = ReservationFence(
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="subagent:implement:dup",
+                reasoning_effort="low",
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_ambig:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r5-orch",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=5,
+                    idempotency_key="r5-ambig-sub",
+                    fence=ambig_sub_fence,
+                )
+            self.assertEqual(ctx_ambig.exception.code, ERR_ROUTE_SLOT_MISMATCH)
+
+        # 3. Path B (external): exhausted picked _ROUTE_A (50 > 10) falls back to _ROUTE_B@low cleanly
+        ext_fb = _FakeExternalQuotaLedger(self.store)
+        spec_picked_exh = RouteReservationSpec(
+            quota_idem_key="r5-ext-a-exh",
+            run_id="run-r5-orch",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="high",
+            reserved_microusd=50,
+        )
+        spec_fb_b = RouteReservationSpec(
+            quota_idem_key="r5-ext-b-fb",
+            run_id="run-r5-orch",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=30,
+        )
+        fb_ext_res = execute_external_three_step_reserve(
+            self.store,
+            ext_fb,
+            branch_candidate_intents=((spec_picked_exh, spec_fb_b),),
+            finalize_in_tx=lambda conn, recs: recs,
+            clock=self.clock,
+            expected_supervisor_epoch=1,
+            expected_lease_epoch=0,
+        )
+        self.assertEqual(len(fb_ext_res), 1)
+        self.assertEqual(fb_ext_res[0].route_id, _ROUTE_B)
+        self.assertEqual(ext_fb.reserve_calls, [("r5-ext-b-fb", _ROUTE_B, 30)])
+
+        # 4. G-P3-1: Tx 1 reports run_budget_exhausted when route has headroom (10_000) but run cap (100) is exceeded
+        spec_run_exh = RouteReservationSpec(
+            quota_idem_key="r5-ext-run-exh",
+            run_id="run-r5-orch",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=500,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_run_reason:
+            execute_external_three_step_reserve(
+                self.store,
+                ext_fb,
+                branch_candidate_intents=((spec_run_exh,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_run_reason.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
+        self.assertIn("run_budget_exhausted", str(ctx_run_reason.exception))
 
 
 if __name__ == "__main__":

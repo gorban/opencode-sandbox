@@ -1906,6 +1906,42 @@ def _check_wave2_statechart_admit_preconditions_in_tx(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Wave2AdmissionOptions:
+    """Optional Wave 2 statechart admission bounds and route catalog."""
+
+    max_route_spend_microusd: int | None = None
+    route_catalog: Any | None = None
+
+
+def _serialize_verified_wave2_route_pools(
+    plan: Any, route_catalog: Any | None
+) -> dict[str, Any]:
+    from oc_workflow.canonical import domain_sha256
+    from oc_workflow.statechart_v2 import (
+        STATECHART_ROUTE_POOLS_DIGEST_DOMAIN,
+        build_wave2c_offline_catalog,
+    )
+
+    active_catalog = route_catalog if route_catalog is not None else build_wave2c_offline_catalog()
+    serialized: dict[str, Any] = {}
+    for pool_key, pool in sorted(plan.route_pools.items()):
+        for entry in pool.entries:
+            if active_catalog.get_route(entry.route_id) is None:
+                raise WorkflowPolicyError(
+                    "ROUTE_POOLS_DIGEST_MISMATCH",
+                    f"Route {entry.route_id!r} in plan pool {pool_key!r} is missing from admission catalog",
+                )
+        serialized[pool_key] = pool.to_canonical_dict(active_catalog)
+    computed = domain_sha256(STATECHART_ROUTE_POOLS_DIGEST_DOMAIN, serialized)
+    if not _safe_str_equal(computed, str(plan.route_pools_digest)):
+        raise WorkflowPolicyError(
+            "ROUTE_POOLS_DIGEST_MISMATCH",
+            "Serialized admission route_pools do not match plan.route_pools_digest",
+        )
+    return serialized
+
+
 def make_wave2_statechart_admit_fn(
     store: WorkflowStore,
     *,
@@ -1918,35 +1954,19 @@ def make_wave2_statechart_admit_fn(
     target_scope: EffectiveTargetScope | None = None,
     survives_restart: bool | None = None,
     daemon_incarnation: str,
-    max_route_spend_microusd: int | None = None,
+    options: Wave2AdmissionOptions | None = None,
 ) -> Callable[..., WorkflowRunLeaseGrant]:
     """Create the single-tx Flow A SQLite admission callback for wave2-statechart-v1 runs."""
     from oc_workflow.queue import reserve_worker_capacity_in_tx
 
+    max_route_spend_microusd = options.max_route_spend_microusd if options is not None else None
+    route_catalog = options.route_catalog if options is not None else None
     params = validate_run_parameters_wave1(inputs)
     params_digest = compute_run_parameters_digest(params)
     effective_scope = target_scope or plan.scope
     effective_survives = plan.survives_restart if survives_restart is None else bool(survives_restart)
     reserved_lanes = 0 if autonomy == "observe_only" else max(1, plan.parallel_max_branches)
-    serialized_route_pools = {
-        pool_key: {
-            "branch_id": pool.branch_id,
-            "entries": [
-                {
-                    "max_reasoning_effort": entry.max_reasoning_effort,
-                    "priority": entry.priority,
-                    "reasoning_effort": entry.reasoning_effort,
-                    "route_id": entry.route_id,
-                }
-                for entry in pool.entries
-            ],
-            "selection_policy": pool.selection_policy,
-            "slot_id": pool.slot_id,
-            "stage_id": pool.stage_id,
-            "subagent_id": pool.subagent_id,
-        }
-        for pool_key, pool in sorted(plan.route_pools.items())
-    }
+    serialized_route_pools = _serialize_verified_wave2_route_pools(plan, route_catalog)
     lock_json_str = canonical_json_str(
         {
             "plan_body": dict(plan.plan_body),

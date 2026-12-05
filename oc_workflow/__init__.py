@@ -365,7 +365,7 @@ from oc_workflow.builtin_pipeline import (
     BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML,
     compile_builtin_prd_delivery_pipeline_v2,
 )
-from oc_workflow.controller_adapter import make_wave2_statechart_admit_fn
+from oc_workflow.controller_adapter import Wave2AdmissionOptions, make_wave2_statechart_admit_fn
 from oc_workflow.diagram import (
     MAX_MERMAID_BYTES,
     BindingViewRow,
@@ -813,6 +813,7 @@ __all__ = [
     "compute_wave2_statechart_security_delta",
     "gate_resolver_note_provenance",
     "invalidate_downstream_stage_outputs_in_tx",
+    "Wave2AdmissionOptions",
     "make_wave2_statechart_admit_fn",
     "merge_parallel_branches_deterministic",
     "parse_and_validate_wave2_statechart_toml",
