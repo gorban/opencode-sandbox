@@ -172,6 +172,8 @@ _ERR_MSG_OPERATOR_REQUIRED = "Operator on allowed channel required"
 _FIELD_SCHEMA_VERSION = "schema_version"
 _FIELD_SURFACE_ID = "surface_id"
 _FIELD_OWNER_KIND = "owner_kind"
+_FIELD_OWNER_PRINCIPAL = "owner_principal"
+_FIELD_SCOPE_KIND = "scope_kind"
 _FIELD_PRIORITY = "priority"
 _FIELD_TITLE = "title"
 _FIELD_KIND = "kind"
@@ -329,7 +331,7 @@ def compute_surface_uid(
         {
             _FIELD_OWNER_KIND: owner_kind,
             "scope_id": scope_id,
-            "scope_kind": scope_kind,
+            _FIELD_SCOPE_KIND: scope_kind,
             _FIELD_SURFACE_ID: surface_id,
         },
     )
@@ -358,7 +360,7 @@ def compute_surface_content_digest(
             _FIELD_OWNER_KIND: owner_kind,
             _FIELD_PRIORITY: priority,
             _FIELD_PROJECT_ID: project_id,
-            "scope_kind": scope_kind,
+            _FIELD_SCOPE_KIND: scope_kind,
             "source_label": source_label,
             "spec": spec_obj,
             _FIELD_STATE: state_obj,
@@ -775,7 +777,7 @@ def _parse_verified_enums(
     Literal["workflow_default", "orchestrator_overlay"],
     Literal["builtin", "operator", "orchestrator"],
 ]:
-    raw_scope = str(row["scope_kind"])
+    raw_scope = str(row[_FIELD_SCOPE_KIND])
     raw_owner = str(row[_FIELD_OWNER_KIND])
     raw_source = str(row["source_label"])
     if raw_scope not in VALID_SCOPE_KINDS or raw_owner not in VALID_OWNER_KINDS or raw_source not in VALID_ALL_SOURCES:
@@ -835,7 +837,7 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         project_id=proj_id,
         surface_id=surface_id,
         owner_kind=owner_kind,
-        owner_principal=str(row["owner_principal"]),
+        owner_principal=str(row[_FIELD_OWNER_PRINCIPAL]),
         source_label=source_label,
         component_kind=component_kind,
         title=title,
@@ -990,7 +992,7 @@ class SurfaceService:
         if row is None:
             raise WorkflowAuthError(ERR_MCP_RECORD_FORBIDDEN, _ERR_MSG_RUN_NOT_AUTHORIZED)
         is_owner = str(row["owner_role"]) == SOURCE_ORCHESTRATOR and hmac.compare_digest(
-            str(row["owner_principal"]), caller.principal.identifier
+            str(row[_FIELD_OWNER_PRINCIPAL]), caller.principal.identifier
         )
         try:
             grant = self._verify_live_lease_in_tx(conn, row)
@@ -1243,13 +1245,10 @@ class SurfaceService:
             digest=digest,
             now_us=self._clock.wall_us(),
         )
-        canary_blocked = False
         with self._store.write_tx() as conn:
             self._assert_not_degraded()
             self._authorize_overlay_caller_in_tx(conn, caller, scope_kind=norm_scope, scope_id=scope_id)
-            if self._has_canary_hit(clean_title, component_kind, clean_state):
-                canary_blocked = True
-            else:
+            if not self._has_canary_hit(clean_title, component_kind, clean_state):
                 self._verify_overlay_targets(
                     caller,
                     scope_kind=norm_scope,
@@ -1346,7 +1345,7 @@ class SurfaceService:
             target=spec.uid,
             outcome="ok",
             detail={
-                "scope_kind": spec.scope_kind,
+                _FIELD_SCOPE_KIND: spec.scope_kind,
                 "scope_id": spec.scope_id,
                 _FIELD_SURFACE_ID: spec.surface_id,
                 "revision": 1,
@@ -1389,7 +1388,7 @@ class SurfaceService:
             )
         if str(existing[_FIELD_OWNER_KIND]) != OWNER_ORCHESTRATOR_OVERLAY:
             raise WorkflowPolicyError(ERR_SURFACE_IMMUTABLE_OWNER, "Cannot mutate workflow_default surface")
-        if not hmac.compare_digest(str(existing["owner_principal"]), caller.principal.identifier):
+        if not hmac.compare_digest(str(existing[_FIELD_OWNER_PRINCIPAL]), caller.principal.identifier):
             raise WorkflowAuthError(ERR_SURFACE_NOT_OWNER, "Caller does not own target overlay surface")
         verified = _row_to_verified_record(existing)
         if verified.surface_revision != exp_rev:
@@ -1584,7 +1583,7 @@ class SurfaceService:
                 action="dashboard_surface_deleted",
                 target=uid,
                 outcome="ok",
-                detail={"scope_kind": norm_scope, "scope_id": scope_id, _FIELD_SURFACE_ID: sid},
+                detail={_FIELD_SCOPE_KIND: norm_scope, "scope_id": scope_id, _FIELD_SURFACE_ID: sid},
                 now_us=now_us,
             )
         return {"deleted": True, _FIELD_SURFACE_UID: uid, "surface_seq": new_seq}
