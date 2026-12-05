@@ -353,17 +353,21 @@ capability gates keep the project-scoped overlay decision below open).
       (Wave 1) and the change review (Wave 2), from the
       [design supplement](prd_m3a1.md#design-supplement).
 
-- [ ] Add `human_inbox_items` and `dashboard_surfaces` tables + TOCTOU fingerprint verification +
-      `HumanDecisionReceipt` audit trail in `oc_registry.py` / `oc_daemon.py`.
+- [ ] Add `dashboard_surfaces`, `dashboard_surface_seq`, `metrics_rollups_by_target`, and
+      `human_inbox_notes` STRICT tables + surface TOCTOU verification in `oc_workflow/store.py` and
+      `oc_workflow/surfaces.py` (building on `human_inbox_items` and `HumanDecisionReceipt` already
+      landed in `oc_workflow/store.py` / `oc_workflow/inbox.py` in Wave 1B/1C; see
+      [N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md)).
 - [x] Wave 1C: item-local `gate_kind` and `audience_role` columns, the resolver-role mapping, separate
       stored and projected digests, the `inbox_resolve` classifier order, replacement identity
       with history and current-item indexes, and a compile-time rule that every `code_review` gate
       offers `reject`. Decided by the maintainer on 2026-11-29; see
       [Wave 1 walkthrough §3.6](spikes/n/WAVE1_GATE1_WALKTHROUGH.md#6-maintainer-rulings-2026-11-29-inbox-item-authority-digests--replacement-identity-wave-1c)
       (implemented in PR #215).
-- [ ] Expose `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`, `dashboard_*`, and
-      `calibration_*` MCP tools on `-o`'s private UDS RPC server (`oc_coord_rpc.py` /
-      `oc_config_mcp.py`).
+- [ ] Expose per-record-authorized `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`,
+      `dashboard_*`, and `calibration_*` MCP tools on `-o`'s private `0o700` UDS server via
+      `oc_workflow/mcp_tools.py` (`config_*` remains owned by [prd_l](prd_l.md)'s `oc_config_mcp.py`;
+      see [N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md)).
 - [ ] Build Trusted Host Chrome views in the shell the
       [control-plane decision](prd_m.md#control-plane-decision) selects: the
       [M3b Tauri](prd_m3b.md) app if Tauri qualification passes, the
