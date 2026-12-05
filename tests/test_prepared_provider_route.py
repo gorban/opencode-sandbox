@@ -3615,6 +3615,349 @@ class PreparedRouteRefusalTests(_GrantFixture, unittest.TestCase):
             self.grant.require_prepared(self.grant.reference, self.binding)
 
 
+class _ReadFixtureConfigAdapter(_ConfigAdapter):
+    package = "@opencode/ai/providers/openai-compatible/responses"
+
+    def provider_config_entry(self, item, *, port, worker_token, display_label):
+        entry = super().provider_config_entry(item, port=port, worker_token=worker_token, display_label=display_label)
+        entry["package"] = self.package
+        entry["models"][item.models[0]]["name"] = "Módèle"
+        return entry
+
+
+class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
+    package = _ReadFixtureConfigAdapter.package
+
+    @staticmethod
+    def _bytes(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+    def _digest(self, domain, value):
+        prefix = f"oc-sandbox:prepared-worker-read-{domain}:v1\0".encode()
+        return sha256(prefix + self._bytes(value)).hexdigest()
+
+    def _case(self, kind="google", *, held=False):
+        hold = ExposureHoldSummary("synthetic-held", 1, 0, "c" * 64) if held else None
+        binding = PreparedRouteBinding(
+            ActiveBinding(kind, f"{kind}-registration", "synthetic-generation", "home", "synthetic-epoch"),
+            "subscription", "shared", "synthetic", "synthetic-worker", "synthetic-turn",
+            "a" * 64, "b" * 64, None if hold is None else hold.digest,
+        )
+        sid = binding.scoped_id
+        item = ready(kind, "home", (binding.model, "other"), exposure_hold=hold)
+        acknowledged = {} if hold is None else {hold.scope_id: hold.digest}
+        projection = project_prepared_route(
+            ResolvedLaunchPlan((item,), (), acknowledged, sid, binding.model, "full", "cli"), binding,
+        )
+        ports, tokens = {sid: 8401}, {sid: "synthetic-private-bearer"}
+        baseline = build_prepared_worker_config(projection, {kind: _ReadFixtureConfigAdapter()}, ports, tokens)
+        binary = "9e0cb0e096666f955c3f72d1b517fd2cb5cca65c2876e1012492d955fc974a7b"
+        image = "edc96b3f8ef46d2309577c259167813fc943edd6e344db08848e48ec3ed4f278"
+        declaration = ("read", "function", "1" * 64)
+        observed = [("initial", "present", [declaration], "2" * 64),
+                    ("continuation", "present", [declaration], "3" * 64)]
+        pins = prepared_route._ReadPolicyPins(
+            binding, "synthetic-owner", "full", "4" * 64, "marker.txt", "5" * 64,
+            binary, image, self.package, "6" * 64, self._digest("baseline", baseline),
+            self._digest("manifest", [binary, image, self.package, observed]),
+        )
+        hops = tuple(prepared_route._ReadHop(phase, shape, (prepared_route._ReadDeclaration(*declaration),), body)
+                     for phase, shape, _, body in observed)
+        return {
+            "binding": binding, "projection": projection, "baseline": baseline,
+            "ports": ports, "tokens": tokens, "expected": pins,
+            "qualification": prepared_route._ReadQualification(replace(pins), hops),
+        }
+
+    def _project(self, case, **changes):
+        return prepared_route._project_prepared_worker_read_config(**(case | changes))
+
+    def _refuse(self, case, **changes):
+        with self.assertRaises(ProviderIntegrityError) as refused:
+            self._project(case, **changes)
+        self.assertEqual(str(refused.exception), "prepared_worker_read_projection_refused")
+        self.assertIsNone(refused.exception.__context__)
+        self.assertIsNone(refused.exception.__cause__)
+
+    def _repin(self, case, baseline):
+        pins = replace(case["expected"], baseline_commitment=self._digest("baseline", baseline))
+        return case | {"baseline": baseline, "expected": pins,
+                       "qualification": replace(case["qualification"], pins=replace(pins))}
+
+    def _model(self, config, binding):
+        return config["providers"][binding.scoped_id]["models"][binding.model]
+
+    def test_both_provider_candidates_make_exact_private_delta_and_preserve_proof(self):
+        candidates = []
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self._case(kind, held=kind == "claude")
+                baseline = case["baseline"]
+                snapshot = self._bytes(baseline)
+                binding = case["binding"]
+                projection = case["projection"]
+                with patch.object(socket, "socket", side_effect=AssertionError("unexpected effect")) as effect:
+                    candidate = self._project(case)
+                    effect.assert_not_called()
+                candidates.append(candidate)
+                expected = json.loads(snapshot)
+                self._model(expected, binding)["capabilities"]["tools"] = True
+                expected["permissions"].append({"action": "read", "resource": "marker.txt", "effect": "allow"})
+                expected["plugins"] = ["-opencode.tool.*", "-opencode.tools", "-opencode.tools.*", "opencode.tool.read"]
+                self.assertEqual(candidate.config_bytes, self._bytes(expected))
+                self.assertIn("Módèle".encode(), candidate.config_bytes)
+                self.assertEqual(candidate.config_commitment, self._digest("config", expected))
+                pins = case["expected"]
+                binding_commitment = self._digest("binding", [
+                    kind, "home", f"{kind}-registration", "synthetic-generation", "synthetic-epoch",
+                    "subscription", "shared", "synthetic", "synthetic-worker", "synthetic-turn",
+                    "a" * 64, "b" * 64, None if kind == "google" else "c" * 64,
+                ])
+                self.assertEqual(candidate.binding_commitment, binding_commitment)
+                self.assertEqual(candidate.policy_commitment, self._digest("policy", [
+                    binding_commitment, "synthetic-owner", "full", "marker.txt", self.package,
+                    ["4" * 64, "5" * 64, pins.binary_sha256, pins.image_config_sha256,
+                     "6" * 64, self._digest("baseline", baseline), pins.manifest_commitment],
+                ]))
+                self.assertEqual(candidate.manifest_commitment, pins.manifest_commitment)
+                self.assertEqual(self._project(case, baseline=dict(reversed(tuple(baseline.items())))), candidate)
+                self.assertEqual(self._bytes(baseline), snapshot)
+                self.assertEqual(tuple(row.upstream_model_id for row in projection.discovery), ("other",))
+                self.assertEqual(case["ports"], {binding.scoped_id: 8401})
+                self.assertEqual(case["tokens"], {binding.scoped_id: "synthetic-private-bearer"})
+                with self.assertRaises(AttributeError):
+                    candidate.config_bytes = b"changed"
+                with self.assertRaises(ProviderIntegrityError):
+                    prepared_route.validate_opencode_config(
+                        expected, plan=projection.worker_plan, slot_ports=case["ports"],
+                        slot_tokens=case["tokens"], proof_hardened=True,
+                    )
+        self.assertNotEqual(candidates[0].binding_commitment, candidates[1].binding_commitment)
+        self.assertNotEqual(candidates[0].policy_commitment, candidates[1].policy_commitment)
+
+    def test_independently_expected_binding_refuses_each_crossed_identity(self):
+        case = self._case()
+        qualification = case["qualification"]
+        binding = case["binding"]
+        for field, value in (
+            ("provider", "claude"), ("label", "work"), ("registration_id", "other-registration"),
+            ("generation", "other-generation"), ("selection_epoch", "other-epoch"),
+        ):
+            with self.subTest(field=field):
+                crossed = replace(binding, registration=replace(binding.registration, **{field: value}))
+                self._refuse(case, qualification=replace(qualification, pins=replace(qualification.pins, binding=crossed)))
+        for field, value in (
+            ("auth_mode", "api_key"), ("model", "other"), ("route_policy", "other-policy"),
+            ("worker_incarnation", "other-worker"), ("turn", "other-turn"),
+            ("config_digest", "7" * 64), ("placement_digest", "8" * 64), ("exposure_digest", "9" * 64),
+        ):
+            with self.subTest(field=field):
+                crossed = replace(binding, **{field: value})
+                self._refuse(case, qualification=replace(qualification, pins=replace(qualification.pins, binding=crossed)))
+        self._refuse(case, binding=object())
+        self._refuse(case, binding=object.__new__(PreparedRouteBinding))
+        self._refuse(case, binding=replace(binding, turn="other-turn"))
+
+    def test_qualification_is_closed_and_matches_expected_pins(self):
+        case = self._case()
+        qualification = case["qualification"]
+        for bad in (None, object(), object.__new__(prepared_route._ReadQualification)):
+            self._refuse(case, qualification=bad)
+        self._refuse(case, expected=object.__new__(prepared_route._ReadPolicyPins))
+        for field, value in (
+            ("owner", "other-owner"), ("ui_mode", "mini"), ("workspace_commitment", "7" * 64),
+            ("marker", "./marker.txt"), ("marker_commitment", "8" * 64), ("binary_sha256", "7" * 64),
+            ("image_config_sha256", "8" * 64), ("package", self.package.replace("responses", "chat")),
+            ("baseline_commitment", "8" * 64), ("effect_policy_commitment", "9" * 64),
+            ("manifest_commitment", "7" * 64),
+        ):
+            with self.subTest(field=field):
+                self._refuse(case, qualification=replace(qualification, pins=replace(qualification.pins, **{field: value})))
+        for field, value in (("owner", "bad owner"), ("ui_mode", "unknown"), ("marker", "/marker.txt"),
+                             ("workspace_commitment", "X" * 64)):
+            with self.subTest(untrusted_expected=field):
+                pins = replace(case["expected"], **{field: value})
+                self._refuse(case, expected=pins, qualification=replace(qualification, pins=replace(pins)))
+
+    def test_each_ordered_ingress_hop_is_present_singleton_and_held(self):
+        case = self._case()
+        qualification = case["qualification"]
+        initial, continuation = qualification.hops
+        for hops in ((initial,), (initial, continuation, continuation), (continuation, initial), [initial, continuation]):
+            self._refuse(case, qualification=replace(qualification, hops=hops))
+        for index, hop in enumerate(qualification.hops):
+            declaration = hop.declarations[0]
+            for altered in (
+                object.__new__(prepared_route._ReadHop), replace(hop, shape="missing"),
+                replace(hop, body_sha256="malformed"), replace(hop, body_sha256="7" * 64),
+                replace(hop, declarations=[]), replace(hop, declarations=()),
+                replace(hop, declarations=(declaration, declaration)), replace(hop, declarations=(object(),)),
+                replace(hop, declarations=(replace(declaration, name="write"),)),
+                replace(hop, declarations=(replace(declaration, kind="different"),)),
+                replace(hop, declarations=(replace(declaration, schema_sha256="malformed"),)),
+                replace(hop, declarations=(replace(declaration, schema_sha256="8" * 64),)),
+            ):
+                with self.subTest(index=index, altered=altered):
+                    hops = list(qualification.hops)
+                    hops[index] = altered
+                    self._refuse(case, qualification=replace(qualification, hops=tuple(hops)))
+
+    def test_exact_singleton_route_slot_policy_and_exposure(self):
+        case = self._case(held=True)
+        binding = case["binding"]
+        plan = case["projection"].worker_plan
+        item = plan.admitted[0]
+        for field, value in (
+            ("admitted", (item, item)), ("admitted", (replace(item, models=(binding.model, "other")),)),
+            ("admitted", (replace(item, route_policy="other-policy"),)),
+            ("admitted", (replace(item, exposure_hold=replace(item.exposure_hold, scope_id="bad scope")),)),
+            ("excluded", (object(),)), ("ui_mode", "mini"), ("initial_provider_id", "claude--home"),
+            ("initial_model", "other"), ("acknowledged_digests", {}),
+            ("acknowledged_digests", {"synthetic-held": "7" * 64}),
+            ("acknowledged_digests", plan.acknowledged_digests | {"foreign-hold": "7" * 64}),
+        ):
+            with self.subTest(field=field, value=value):
+                projection = replace(case["projection"], worker_plan=replace(plan, **{field: value}))
+                self._refuse(case, projection=projection)
+        self._refuse(case, projection=replace(case["projection"], discovery=[]))
+        for port in (True, 8400, 8417, "8401", 8402):
+            with self.subTest(port=port):
+                self._refuse(case, ports={binding.scoped_id: port})
+        for token in ("", 123, "different"):
+            with self.subTest(token=token):
+                self._refuse(case, tokens={binding.scoped_id: token})
+        self._refuse(case, ports=case["ports"] | {"claude--home": 8402})
+        self._refuse(case, tokens={"claude--home": "synthetic-private-bearer"})
+
+        no_hold = self._case()
+        projection = no_hold["projection"]
+        plan = replace(projection.worker_plan, acknowledged_digests={"foreign-hold": "7" * 64})
+        self._refuse(no_hold, projection=replace(projection, worker_plan=plan))
+
+    def test_repinning_does_not_bypass_complete_proof_and_responses_text_policy(self):
+        case = self._case()
+        binding = case["binding"]
+        baseline = case["baseline"]
+        for changed in (
+            baseline | {"mcp": {}}, baseline | {"snapshots": True}, baseline | {"plugins": []},
+            baseline | {"plugins": ["-opencode.tool.*", "opencode.tool.read"]},
+            baseline | {"permissions": [{"action": "read", "resource": "marker.txt", "effect": "allow"},
+                                       *baseline["permissions"]]},
+            {key: value for key, value in baseline.items() if key != "plugins"},
+        ):
+            self._refuse(self._repin(case, changed))
+        for field, value in (("package", self.package.replace("responses", "chat")),
+                             ("input", ["text", "image"]), ("output", ["text", "image"])):
+            with self.subTest(field=field):
+                changed = json.loads(self._bytes(baseline))
+                if field == "package":
+                    changed["providers"][binding.scoped_id][field] = value
+                else:
+                    self._model(changed, binding)["capabilities"][field] = value
+                prepared_route.validate_opencode_config(
+                    changed, plan=case["projection"].worker_plan, slot_ports=case["ports"],
+                    slot_tokens=case["tokens"], proof_hardened=True,
+                )
+                self._refuse(self._repin(case, changed))
+        changed = json.loads(self._bytes(baseline))
+        self._model(changed, binding)["limit"]["context"] = 1001
+        self._refuse(case, baseline=changed)
+        self._project(self._repin(case, changed))
+
+    def test_baseline_validation_uses_the_encoded_snapshot_instead_of_the_original_object(self):
+        case = self._case()
+        baseline = case["baseline"]
+        captured = json.loads(self._bytes(baseline))
+        provider = captured["providers"][case["binding"].scoped_id]
+        provider["package"] = self.package.replace("responses", "chat")
+        pinned = self._repin(case, captured)
+        captured_bytes = self._bytes(captured)
+        checked = prepared_route._checked_read_config_bytes
+
+        def encode(payload):
+            if payload is baseline:
+                return captured_bytes
+            return checked(payload)
+
+        with patch.object(prepared_route, "_checked_read_config_bytes", side_effect=encode):
+            self._refuse(pinned, baseline=baseline)
+
+    def test_duplicate_unrelated_commitment_roles_refuse_even_with_matching_records(self):
+        case = self._case(held=True)
+        pins = case["expected"]
+        candidate = self._project(case)
+        for conflict in (pins.binding.config_digest, pins.binding.exposure_digest,
+                         pins.workspace_commitment, candidate.config_commitment):
+            with self.subTest(conflict=conflict):
+                crossed = replace(pins, effect_policy_commitment=conflict)
+                self._refuse(case, expected=crossed, qualification=replace(case["qualification"], pins=replace(crossed)))
+
+    def test_malformed_tree_refuses_before_the_proof_validator(self):
+        case = self._case()
+        baseline = case["baseline"]
+        child = []
+        cyclic = []
+        cyclic.append(cyclic)
+        deep = []
+        for _ in range(17):
+            deep = [deep]
+        malformed = (
+            None, type("DynamicDict", (dict,), {})(baseline), baseline | {42: "invalid"},
+            baseline | {"private": [child, child]}, baseline | {"private": cyclic},
+            baseline | {"private": deep}, baseline | {"private": [None] * 1024},
+            baseline | {"private": "a" * 65_537}, baseline | {"private": "\x00" * 11_000},
+            baseline | {"private": float("nan")}, baseline | {"private": 1 << 64},
+            baseline | {"private": "\ud800"}, baseline | {"private": object()},
+        )
+        with patch.object(prepared_route, "validate_opencode_config") as validate:
+            for index, value in enumerate(malformed):
+                with self.subTest(index=index):
+                    self._refuse(case, baseline=value)
+            validate.assert_not_called()
+
+    def test_return_validates_closed_delta_and_entire_unchanged_projection(self):
+        case = self._case()
+        checked = prepared_route._checked_read_config_bytes
+
+        def perturb_candidate(which):
+            def encode(payload):
+                caps = self._model(payload, case["binding"])["capabilities"]
+                if caps["tools"] is True:
+                    which(payload, caps)
+                return checked(payload)
+            return encode
+
+        for label, mutate in (
+            ("capabilities", lambda _payload, caps: caps.update(output=["image"])),
+            ("permissions", lambda payload, _caps: payload["permissions"].reverse()),
+            ("plugins", lambda payload, _caps: payload["plugins"].reverse()),
+            ("untouched", lambda payload, _caps: payload.update(snapshots=True)),
+        ):
+            with self.subTest(label=label), patch.object(
+                prepared_route, "_checked_read_config_bytes", side_effect=perturb_candidate(mutate),
+            ):
+                self._refuse(case)
+
+    def test_redaction_hides_nested_private_inputs_outputs_and_ordinary_failure(self):
+        case = self._case()
+        pins = case["expected"]
+        qualification = case["qualification"]
+        candidate = self._project(case)
+        for value, label in (
+            (pins, "_ReadPolicyPins"), (qualification, "_ReadQualification"),
+            (qualification.hops[0], "_ReadHop"), (qualification.hops[0].declarations[0], "_ReadDeclaration"),
+            (candidate, "_ReadConfigCandidate"),
+        ):
+            self.assertEqual(repr(value), f"{label}(<redacted>)")
+        with patch.object(prepared_route, "validate_opencode_config", side_effect=ValueError("private failure")):
+            self._refuse(case)
+        stopped = KeyboardInterrupt("synthetic interruption")
+        with patch.object(prepared_route, "validate_opencode_config", side_effect=stopped), \
+                self.assertRaises(KeyboardInterrupt) as raised:
+            self._project(case)
+        self.assertIs(raised.exception, stopped)
+
+
 class _HandoffFixture:
     def setUp(self):
         self.receiver, self.relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
