@@ -982,8 +982,9 @@ class ChargePublicationTests(unittest.TestCase):
                 else:
                     crash = KeyboardInterrupt()
                     case.faults[("advance", "quarantined")] = (False, crash)
+                    attempt = case.attempt()
                     with self.assertRaises(KeyboardInterrupt) as raised:
-                        case.attempt().run()
+                        attempt.run()
                     self.assertIs(raised.exception, crash)
                     self.assertIn(("inspect", "prepared-inspection"), case.trace)
                 case.active_new = False
