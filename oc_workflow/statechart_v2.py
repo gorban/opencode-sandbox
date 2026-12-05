@@ -1939,11 +1939,27 @@ def _ct_str_eq(left: object, right: object) -> bool:
     )
 
 
+def _no_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON object key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token!r}")
+
+
 def _check_wave2_shared_parity(doc: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
     for key in WAVE2_LOCK_BODY_SHARED_KEYS:
         if key not in doc or key not in body:
             return False
-        if canonical_json_bytes(doc[key]) != canonical_json_bytes(body[key]):
+        try:
+            if canonical_json_bytes(doc[key]) != canonical_json_bytes(body[key]):
+                return False
+        except (TypeError, ValueError):
             return False
     return True
 
@@ -2021,7 +2037,11 @@ def verify_wave2_statechart_snapshot_integrity(
     """Cryptographically verify a persisted wave2-statechart-v1 snapshot or 18-key skill lock."""
     if isinstance(plan_json_or_dict, str):
         try:
-            doc = json.loads(plan_json_or_dict)
+            doc = json.loads(
+                plan_json_or_dict,
+                object_pairs_hook=_no_duplicate_object_pairs,
+                parse_constant=_reject_non_finite_json_constant,
+            )
         except ValueError:
             return False
     elif isinstance(plan_json_or_dict, Mapping):
@@ -2033,7 +2053,10 @@ def verify_wave2_statechart_snapshot_integrity(
     body = doc.get("plan_body")
     if not isinstance(body, Mapping):
         return False
-    computed = domain_sha256(PLAN_DIGEST_DOMAIN, dict(body))
+    try:
+        computed = domain_sha256(PLAN_DIGEST_DOMAIN, dict(body))
+    except (TypeError, ValueError):
+        return False
     base_ok = (
         _ct_str_eq(computed, expected_plan_digest)
         and _ct_str_eq(doc.get("workflow_plan_digest"), expected_plan_digest)

@@ -888,6 +888,235 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 )
             self.assertEqual(ctx_sym.exception.code, "NON_REGULAR_TARGET")
 
+    def test_r2_regression_section_identity_order_and_static_templates(self) -> None:
+        plan, skill = compile_builtin_prd_delivery_pipeline_v2_with_skill()
+        base_text = skill.skill_bytes.decode("utf-8")
+
+        def _assert_grammar_fail(mutated: str, **kwargs: Any) -> None:
+            with self.assertRaises(WorkflowPolicyError) as ctx:
+                verify_compiled_skill_invariants(
+                    mutated.encode("utf-8"),
+                    expected_workflow_id=plan.workflow_id,
+                    expected_plan_digest=plan.workflow_plan_digest,
+                    **kwargs,
+                )
+            self.assertEqual(ctx.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # Finding 1a: Section 1 workflow_id & workflow_plan_digest parity
+        _assert_grammar_fail(
+            base_text.replace(
+                f"| `workflow_id` | `{plan.workflow_id}` |",
+                "| `workflow_id` | `user/evil-spoof` |",
+                1,
+            )
+        )
+        _assert_grammar_fail(
+            base_text.replace(
+                f"| `workflow_plan_digest` | `{plan.workflow_plan_digest}` |",
+                f"| `workflow_plan_digest` | `{'0' * 64}` |",
+                1,
+            )
+        )
+        # Missing Section 1 header
+        _assert_grammar_fail(base_text.replace("| Field | Host-Verified Value |\n", "", 1))
+
+        # Finding 1b: Deleting sections 2, 3, 4, or 6, or reordering / duplicating sections
+        sec1_idx = base_text.index("## 1. Plan Identity")
+        sec2_idx = base_text.index("## 2. Parallel Lanes")
+        sec3_idx = base_text.index("## 3. Coupled Route Pools")
+        sec4_idx = base_text.index("## 4. Tier B Human Inbox")
+        sec5_idx = base_text.index("## 5. Host-Generated Workflow View")
+        sec6_idx = base_text.index("## 6. Declarative `oc-ui@1` Overlay")
+        _assert_grammar_fail(base_text[:sec2_idx] + base_text[sec3_idx:])
+        _assert_grammar_fail(base_text[:sec3_idx] + base_text[sec4_idx:])
+        _assert_grammar_fail(base_text[:sec4_idx] + base_text[sec5_idx:])
+        _assert_grammar_fail(base_text[:sec6_idx])
+        # Reordered Section 4 before Section 3
+        _assert_grammar_fail(
+            base_text[:sec3_idx]
+            + base_text[sec4_idx:sec5_idx]
+            + base_text[sec3_idx:sec4_idx]
+            + base_text[sec5_idx:]
+        )
+        # Empty Section 2
+        _assert_grammar_fail(base_text[:sec2_idx] + "## 2. Parallel Lanes, Scout Lane & Execution Caps\n\n" + base_text[sec3_idx:])
+        # Stray line before Section 1
+        _assert_grammar_fail(base_text[:sec1_idx] + "stray line\n\n" + base_text[sec1_idx:])
+        # Stray line directly under Section 5
+        _assert_grammar_fail(
+            base_text.replace(
+                "## 5. Host-Generated Workflow View (`oc_workflow/diagram.py`)\n",
+                "## 5. Host-Generated Workflow View (`oc_workflow/diagram.py`)\n\nstray\n",
+                1,
+            )
+        )
+
+        # Finding 1c: Dropping/duplicating static bullets in Section 4 & Section 6
+        sec4_lines = [ln for ln in base_text[sec4_idx:sec5_idx].splitlines() if ln]
+        bad_sec4 = "\n".join([sec4_lines[0], sec4_lines[1], sec4_lines[1]]) + "\n\n"
+        _assert_grammar_fail(base_text[:sec4_idx] + bad_sec4 + base_text[sec5_idx:])
+        sec6_lines = [ln for ln in base_text[sec6_idx:].splitlines() if ln]
+        bad_sec6 = "\n".join([sec6_lines[0], sec6_lines[1]]) + "\n"
+        _assert_grammar_fail(base_text[:sec6_idx] + bad_sec6)
+
+        # Section 3 header / separator / policy bullet tampering (Wave 2 & Wave 1)
+        _assert_grammar_fail(base_text.replace("|---|---|---|---|\n", "", 1))
+        _assert_grammar_fail(
+            base_text.replace(
+                "| Slot ID | Stage | Policy | Approved `(route_id@max_reasoning_effort)` Pool |",
+                "| Bad | Header | Col | Four |",
+                1,
+            )
+        )
+        _assert_grammar_fail(
+            base_text.replace("- **Active selection policy:**", "- **Tampered policy:**", 1)
+        )
+        w1 = compile_builtin_prd_delivery_pipeline()
+        w1_skill = compile_workflow_skill(w1, source_provenance="built-in")
+        w1_text = w1_skill.skill_bytes.decode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_w1_pol:
+            verify_compiled_skill_invariants(
+                w1_text.replace("- **Wave 1 synthetic containment:**", "- **Tampered:**", 1).encode("utf-8"),
+                expected_workflow_id=w1.workflow_id,
+                expected_plan_digest=w1.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_w1_pol.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # Section 5.1 & 5.2 missing header/separator
+        _assert_grammar_fail(
+            base_text.replace("| Stage | Kind | Effects | Route Pool | Inputs | Outputs | Transitions |\n", "", 1)
+        )
+        _assert_grammar_fail(
+            base_text.replace(
+                "| Consumer Stage | Input Key | Source Ref | Type | Provenance | Max Bytes | Nonce Framed |\n",
+                "",
+                1,
+            )
+        )
+        # Invalid row lines in Sections 1, 3, 5.1, and 5.2
+        _assert_grammar_fail(
+            base_text.replace("| `workflow_rev` | `1` |", "not a table row", 1)
+        )
+        _assert_grammar_fail(
+            base_text.replace("| `scout` | `scout` | `host_auto_fallback` |", "| `BAD!!` | `scout` | `host_auto_fallback` |", 1)
+        )
+        _assert_grammar_fail(
+            base_text.replace("| `done` | `terminal` |", "| `BAD!!` | `terminal` |", 1)
+        )
+        _assert_grammar_fail(
+            base_text.replace(
+                "| `review_gate` | `expected_commit_sha` |",
+                "| `BAD!!` | `expected_commit_sha` |",
+                1,
+            )
+        )
+
+    def test_r2_regression_staging_semantics_downgrade_and_fresh_cleanup(self) -> None:
+        w1 = compile_builtin_prd_delivery_pipeline()
+        w1_lock = canonical_json_bytes(w1.to_lock_dict())
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(mode=0o700)
+            mgr = WorkflowStagingManager(state_dir)
+
+            # Finding 5: cleanup_incomplete_staging on fresh state_dir without staging/
+            rep = mgr.cleanup_incomplete_staging(w1.workflow_plan_digest, live_refcount=0)
+            self.assertEqual(rep.removed_tmp_files, ())
+            self.assertEqual(rep.removed_shared_files, ())
+            self.assertFalse(rep.removed_skill_dir)
+
+            # Finding 2a: Wave 1 verify_staged_artifacts rejects expected_plan_data_sha256
+            with self.assertRaises(WorkflowStoreError) as ctx_w1:
+                mgr.verify_staged_artifacts(
+                    w1.workflow_plan_digest,
+                    expected_skill_sha256=w1.skill_sha256,
+                    expected_plan_data_sha256="0" * 64,
+                    semantics_version="wave1-statechart-v1",
+                )
+            self.assertEqual(ctx_w1.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
+
+            # Wave 2 verify_staged_artifacts validates expected_plan_data_sha256 format
+            with self.assertRaises(WorkflowSchemaError):
+                mgr.verify_staged_artifacts(
+                    w1.workflow_plan_digest,
+                    expected_skill_sha256=w1.skill_sha256,
+                    expected_plan_data_sha256="not-hex",
+                    semantics_version="wave2-statechart-v1",
+                )
+
+            # Finding 2b: Placing Wave 1 lock + SKILL.md at Wave 2 path fails closed when verified as Wave 2
+            w2_sdir = mgr.skills_root / f"wf-{w1.workflow_plan_digest}-{w1.skill_sha256[:16]}"
+            w2_sdir.mkdir(parents=True, mode=0o700)
+            mgr.plans_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for d in (mgr.staging_root, mgr.skills_root, mgr.plans_root, w2_sdir):
+                os.chmod(d, 0o700)
+            skill_file = w2_sdir / "SKILL.md"
+            skill_file.write_bytes(w1.skill_bytes)
+            os.chmod(skill_file, 0o400)
+            lock_file = mgr.plans_root / f"{w1.workflow_plan_digest}.{w1.skill_sha256[:16]}.lock.json"
+            lock_file.write_bytes(w1_lock)
+            os.chmod(lock_file, 0o400)
+            with self.assertRaises(WorkflowStoreError) as ctx_down:
+                mgr.verify_staged_artifacts(
+                    w1.workflow_plan_digest,
+                    expected_skill_sha256=w1.skill_sha256,
+                    semantics_version="wave2-statechart-v1",
+                )
+            self.assertEqual(ctx_down.exception.code, "LOCK_DIGEST_MISMATCH")
+
+    def test_r2_regression_snapshot_integrity_dup_keys_nan_and_non_json(self) -> None:
+        plan, skill = compile_builtin_prd_delivery_pipeline_v2_with_skill()
+        lock = plan.to_lock_dict(skill=skill)
+        common = dict(
+            expected_plan_digest=plan.workflow_plan_digest,
+            expected_spec_digest=plan.spec_digest,
+            expected_workflow_id=plan.workflow_id,
+            expected_route_kind=plan.route_kind,
+            expected_semantics_version=plan.semantics_version,
+            expected_autonomy=plan.autonomy,
+            expected_skill_sha256=skill.skill_sha256,
+            expected_source_provenance="built-in",
+            expected_plan_data_sha256=skill.plan_data_sha256,
+            require_skill_envelope=True,
+        )
+
+        # Duplicate JSON key rejected
+        dup_json = canonical_json_bytes(lock).decode("utf-8")
+        dup_json = dup_json.replace(
+            f'"workflow_id":"{plan.workflow_id}"',
+            f'"workflow_id":"user/spoof","workflow_id":"{plan.workflow_id}"',
+            1,
+        )
+        self.assertFalse(verify_wave2_statechart_snapshot_integrity(dup_json, **common))
+
+        # NaN literal in JSON string rejected
+        nan_json = '{"plan_body":{"x":NaN}}'
+        self.assertFalse(verify_wave2_statechart_snapshot_integrity(nan_json, **common))
+
+        # Non-finite float / non-JSON object in mapping returns False (no unhandled ValueError/TypeError)
+        bad_body_nan = {**lock, "plan_body": {**dict(plan.plan_body), "nan_field": float("nan")}}
+        self.assertFalse(verify_wave2_statechart_snapshot_integrity(bad_body_nan, **common))
+        bad_body_obj = {**lock, "plan_body": {**dict(plan.plan_body), "obj_field": object()}}
+        self.assertFalse(verify_wave2_statechart_snapshot_integrity(bad_body_obj, **common))
+        bad_shared_nan = {**lock, "workflow_rev": float("nan")}
+        self.assertFalse(verify_wave2_statechart_snapshot_integrity(bad_shared_nan, **common))
+
+    def test_r2_regression_opaque_id_subagent_and_io_keys_compile_cleanly(self) -> None:
+        toml_doc = (
+            BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+                'workflow_id = "builtin/prd-delivery-pipeline-v2"',
+                'workflow_id = "user/opaque-ids-demo"',
+                1,
+            )
+            .replace("code_search", "Code-Search")
+            .replace("impl_summary", "Impl-Summary")
+        )
+        plan = compile_wave2_statechart_plan(toml_doc)
+        compiled = compile_workflow_skill(plan, source_provenance="operator-authored")
+        text = compiled.skill_bytes.decode("utf-8")
+        self.assertIn("parallel_build:implement:subagent:Code-Search", text)
+        self.assertIn("Impl-Summary", text)
+
 
 if __name__ == "__main__":
     unittest.main()

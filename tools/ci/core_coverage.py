@@ -116,6 +116,7 @@ PACKAGES = {
         'test_oc_workflow_engine.py',
         'test_oc_workflow_restart.py',
         'test_oc_workflow_builtin_pipeline.py',
+        'test_oc_workflow_skill_compiler.py',
         'test_oc_workflow_probe.py',
         'test_oc_workflow_inbox.py',
         'test_oc_workflow_wave1c.py',

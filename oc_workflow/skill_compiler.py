@@ -69,6 +69,9 @@ _K_WORKFLOW_DESCRIPTION = "workflow_description"
 _K_PLAN_DATA_SHA256 = "plan_data_sha256"
 _K_PLAN_DIGEST = "plan_digest"
 _K_SKILL_SHA256 = "skill_sha256"
+_PROVENANCE_BUILT_IN = "built-in"
+_BOOL_TRUE = "true"
+_BOOL_FALSE = "false"
 
 _WORKFLOW_ID_SPLIT_RE = re.compile(r"^(builtin|user)/([a-z0-9][a-z0-9-]{0,63})$", re.ASCII)
 _SKILL_SLUG_RE = re.compile(r"^wf-(?:builtin|user)-[a-z0-9][a-z0-9-]{0,63}$", re.ASCII)
@@ -225,7 +228,7 @@ _SEC2_V1_SHIP_RE = re.compile(
 )
 
 _SEC3_V2_ROW_RE = re.compile(
-    r"^\| `([a-z][a-z0-9_:]{0,127})` \| `([a-z][a-z0-9_]{0,63})` \| `(host_auto_fallback)` \| "
+    r"^\| `([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})` \| `([a-z][a-z0-9_]{0,63})` \| `(host_auto_fallback)` \| "
     r"`([a-z0-9:._@,-]+)` \|$",
     re.ASCII,
 )
@@ -243,12 +246,12 @@ _SEC4_TIER_B_RE = re.compile(
 _SEC5_1_ROW_RE = re.compile(
     r"^\| `([a-z][a-z0-9_]{0,63})` \| "
     r"`(deterministic|ship_lane|scout_lane|parallel_lanes|human_gate_async|terminal)` \| "
-    r"`(none|[a-z0-9_,]+)` \| `(none|wave1_pinned|[a-z0-9_:,]+)` \| "
-    r"`(none|[a-z0-9_,]+)` \| `(none|[a-z0-9_,]+)` \| `(none|[a-z0-9_,>-]+)` \|$",
+    r"`(none|[a-z0-9_,]+)` \| `(none|wave1_pinned|[A-Za-z0-9_.:,-]+)` \| "
+    r"`(none|[A-Za-z0-9._,-]+)` \| `(none|[A-Za-z0-9._,-]+)` \| `(none|[a-z0-9_,>-]+)` \|$",
     re.ASCII,
 )
 _SEC5_2_ROW_RE = re.compile(
-    r"^\| `([a-z0-9_:]+)` \| `([a-z0-9_]+)` \| `([a-z0-9_.]+)` \| "
+    r"^\| `([a-z0-9_:]+)` \| `([A-Za-z0-9._-]+)` \| `([A-Za-z0-9._-]+)` \| "
     r"`(str|int|bool|enum|sha256|git_oid|ref_id)` \| "
     r"`(host_verified|operator_input|authored_inert|worker_derived)` \| "
     r"`(none|[0-9]+)` \| `(true|false)` \|$",
@@ -324,7 +327,7 @@ def validate_skill_source_provenance(
             f"Unsupported source_provenance: {source_provenance!r}",
         )
     is_builtin_wf = workflow_id.startswith("builtin/")
-    is_builtin_prov = source_provenance == "built-in"
+    is_builtin_prov = source_provenance == _PROVENANCE_BUILT_IN
     if is_builtin_wf != is_builtin_prov:
         raise WorkflowPolicyError(
             ERR_PROVENANCE_NAMESPACE_MISMATCH,
@@ -462,12 +465,12 @@ def _render_section1(
 ) -> list[str]:
     if isinstance(plan, CompiledWave2StatechartPlan):
         autonomy = plan.autonomy
-        survives = "true" if plan.survives_restart else "false"
+        survives = _BOOL_TRUE if plan.survives_restart else _BOOL_FALSE
         contracts_digest = plan.stage_contracts_digest
         pools_digest = plan.route_pools_digest
     else:
         autonomy = plan.spec.autonomy
-        survives = "true" if plan.spec.survives_restart else "false"
+        survives = _BOOL_TRUE if plan.spec.survives_restart else _BOOL_FALSE
         contracts_digest = _WAVE1_NA_TOKEN
         pools_digest = _WAVE1_NA_TOKEN
 
@@ -610,7 +613,7 @@ def _format_stage_row(row: Any) -> str:
 
 def _format_binding_row(brow: Any) -> str:
     max_b = _NONE_TOKEN if brow.max_bytes is None else str(brow.max_bytes)
-    nf = "true" if brow.nonce_framed else "false"
+    nf = _BOOL_TRUE if brow.nonce_framed else _BOOL_FALSE
     return (
         f"| `{brow.consumer_stage}` | `{brow.input_key}` | `{brow.source_ref}` | "
         f"`{brow.value_type}` | `{brow.provenance}` | `{max_b}` | `{nf}` |"
@@ -670,47 +673,87 @@ def _validate_frontmatter_and_banner(
         )
 
 
-def _validate_sec1_line(ln: str, seen_keys: set[str]) -> None:
-    match = _SEC1_ROW_RE.fullmatch(ln)
-    if match is None:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 1 row: {ln!r}")
-    key, val = match.group(1), match.group(2)
-    pat = _SEC1_FIELD_PATTERNS.get(key)
-    if pat is None or key in seen_keys or pat.fullmatch(val) is None:
+def _validate_sec1_block(
+    body_lines: list[str],
+    *,
+    expected_workflow_id: str,
+    expected_plan_digest: str,
+) -> None:
+    if len(body_lines) < 3 or body_lines[0] != _SEC1_HEADER or body_lines[1] != _SEC1_SEP:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 1 missing table header/separator")
+    values: dict[str, str] = {}
+    for ln in body_lines[2:]:
+        match = _SEC1_ROW_RE.fullmatch(ln)
+        if match is None:
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 1 row: {ln!r}")
+        key, val = match.group(1), match.group(2)
+        pat = _SEC1_FIELD_PATTERNS.get(key)
+        if pat is None or key in values or pat.fullmatch(val) is None:
+            raise WorkflowPolicyError(
+                ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid or duplicate Section 1 field {key!r}"
+            )
+        values[key] = val
+    if set(values) != set(_SEC1_FIELD_PATTERNS):
         raise WorkflowPolicyError(
-            ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid or duplicate Section 1 field {key!r}"
+            ERR_SKILL_GRAMMAR_VIOLATION, "Section 1 missing required trust-pin fields"
         )
-    seen_keys.add(key)
-
-
-def _validate_sec2_line(ln: str) -> None:
-    if (
-        _SEC2_V2_CAPS_RE.fullmatch(ln) is not None
-        or _SEC2_V2_SCOUT_RE.fullmatch(ln) is not None
-        or _SEC2_V2_PARALLEL_RE.fullmatch(ln) is not None
-        or ln in _SEC2_PARALLEL_SUBBULLETS
-        or _SEC2_V1_CAPS_RE.fullmatch(ln) is not None
-        or _SEC2_V1_SHIP_RE.fullmatch(ln) is not None
+    if values[_K_WORKFLOW_ID] != expected_workflow_id or not hmac.compare_digest(
+        values[_K_WORKFLOW_PLAN_DIGEST], expected_plan_digest
     ):
-        return
-    raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 2 line: {ln!r}")
+        raise WorkflowPolicyError(
+            ERR_SKILL_GRAMMAR_VIOLATION,
+            "Section 1 identity fields disagree with expected workflow_id or plan_digest",
+        )
 
 
-def _validate_sec3_line(ln: str) -> None:
+def _validate_sec2_block(body_lines: list[str]) -> None:
+    if not body_lines:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 2 must not be empty")
+    for ln in body_lines:
+        if not (
+            _SEC2_V2_CAPS_RE.fullmatch(ln) is not None
+            or _SEC2_V2_SCOUT_RE.fullmatch(ln) is not None
+            or _SEC2_V2_PARALLEL_RE.fullmatch(ln) is not None
+            or ln in _SEC2_PARALLEL_SUBBULLETS
+            or _SEC2_V1_CAPS_RE.fullmatch(ln) is not None
+            or _SEC2_V1_SHIP_RE.fullmatch(ln) is not None
+        ):
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 2 line: {ln!r}")
+
+
+def _validate_sec3_block(body_lines: list[str]) -> None:
+    if len(body_lines) < 3 or body_lines[1] != _SEC3_SEP:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing table header/separator")
+    if body_lines[0] == _SEC3_HEADER_V2:
+        if len(body_lines) < 4 or body_lines[-2:] != list(_SEC3_POLICY_V2_BULLETS):
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing Wave 2 policy bullets")
+        rows = body_lines[2:-2]
+        row_re = _SEC3_V2_ROW_RE
+    elif body_lines[0] == _SEC3_HEADER_V1:
+        if body_lines[-1] != _SEC3_POLICY_V1_BULLET:
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing Wave 1 policy bullet")
+        rows = body_lines[2:-1]
+        row_re = _SEC3_V1_ROW_RE
+    else:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 3 header: {body_lines[0]!r}")
+    for ln in rows:
+        if row_re.fullmatch(ln) is None:
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 3 row: {ln!r}")
+
+
+def _validate_sec4_block(body_lines: list[str]) -> None:
     if (
-        ln in (_SEC3_HEADER_V2, _SEC3_HEADER_V1, _SEC3_SEP, _SEC3_POLICY_V1_BULLET)
-        or ln in _SEC3_POLICY_V2_BULLETS
-        or _SEC3_V2_ROW_RE.fullmatch(ln) is not None
-        or _SEC3_V1_ROW_RE.fullmatch(ln) is not None
+        len(body_lines) != 5
+        or body_lines[0] != _SEC4_STATIC_LINES[0]
+        or _SEC4_TIER_B_RE.fullmatch(body_lines[1]) is None
+        or body_lines[2:] != list(_SEC4_STATIC_LINES[1:])
     ):
-        return
-    raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 3 line: {ln!r}")
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 4 violates closed static template")
 
 
-def _validate_sec4_line(ln: str) -> None:
-    if ln in _SEC4_STATIC_LINES or _SEC4_TIER_B_RE.fullmatch(ln) is not None:
-        return
-    raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 4 line: {ln!r}")
+def _validate_sec5_block(body_lines: list[str]) -> None:
+    if body_lines:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 5 must not contain direct body lines")
 
 
 def _validate_mermaid_block(mermaid_lines: list[str]) -> None:
@@ -729,41 +772,43 @@ def _validate_mermaid_block(mermaid_lines: list[str]) -> None:
             )
 
 
-def _validate_sec5_1_line(ln: str) -> None:
-    if ln not in (_SEC5_1_HEADER, _SEC5_1_SEP) and _SEC5_1_ROW_RE.fullmatch(ln) is None:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 5.1 row: {ln!r}")
+def _validate_sec5_1_block(body_lines: list[str]) -> None:
+    if len(body_lines) < 3 or body_lines[0] != _SEC5_1_HEADER or body_lines[1] != _SEC5_1_SEP:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 5.1 missing table header/separator")
+    for ln in body_lines[2:]:
+        if _SEC5_1_ROW_RE.fullmatch(ln) is None:
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 5.1 row: {ln!r}")
 
 
-def _validate_sec5_2_line(ln: str) -> None:
-    if ln not in (_SEC5_2_HEADER, _SEC5_2_SEP) and _SEC5_2_ROW_RE.fullmatch(ln) is None:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 5.2 row: {ln!r}")
+def _validate_sec5_2_block(body_lines: list[str]) -> None:
+    if len(body_lines) < 2 or body_lines[0] != _SEC5_2_HEADER or body_lines[1] != _SEC5_2_SEP:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 5.2 missing table header/separator")
+    for ln in body_lines[2:]:
+        if _SEC5_2_ROW_RE.fullmatch(ln) is None:
+            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 5.2 row: {ln!r}")
 
 
-def _validate_sec6_line(ln: str) -> None:
-    if ln not in _SEC6_STATIC_LINES:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 6 line: {ln!r}")
+def _validate_sec5_3_block(body_lines: list[str]) -> None:
+    if len(body_lines) < 3 or body_lines[0] != _MERMAID_OPEN or body_lines[-1] != _MERMAID_CLOSE:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 5.3 must be a single closed mermaid fence")
+    _validate_mermaid_block(body_lines[1:-1])
 
 
-_SECTION_LINE_VALIDATORS: dict[str, Any] = {
-    _SEC2_HEADING: _validate_sec2_line,
-    _SEC3_HEADING: _validate_sec3_line,
-    _SEC4_HEADING: _validate_sec4_line,
-    _SEC5_1_HEADING: _validate_sec5_1_line,
-    _SEC5_2_HEADING: _validate_sec5_2_line,
-    _SEC6_HEADING: _validate_sec6_line,
+def _validate_sec6_block(body_lines: list[str]) -> None:
+    if body_lines != list(_SEC6_STATIC_LINES):
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 6 violates closed static template")
+
+
+_SECTION_BLOCK_VALIDATORS: dict[str, Any] = {
+    _SEC2_HEADING: _validate_sec2_block,
+    _SEC3_HEADING: _validate_sec3_block,
+    _SEC4_HEADING: _validate_sec4_block,
+    _SEC5_HEADING: _validate_sec5_block,
+    _SEC5_1_HEADING: _validate_sec5_1_block,
+    _SEC5_2_HEADING: _validate_sec5_2_block,
+    _SEC5_3_HEADING: _validate_sec5_3_block,
+    _SEC6_HEADING: _validate_sec6_block,
 }
-
-
-def _validate_section_body_line(section: str, ln: str, seen_sec1: set[str]) -> None:
-    if section == _SEC1_HEADING:
-        if ln not in (_SEC1_HEADER, _SEC1_SEP):
-            _validate_sec1_line(ln, seen_sec1)
-        return
-    validator = _SECTION_LINE_VALIDATORS.get(section)
-    if validator is None:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Unexpected line in {section!r}: {ln!r}")
-    validator(ln)
-
 
 _ALLOWED_HEADINGS: frozenset[str] = frozenset(
     {
@@ -780,50 +825,75 @@ _ALLOWED_HEADINGS: frozenset[str] = frozenset(
 )
 
 
-def _consume_mermaid_block(lines: list[str], idx: int) -> int:
-    ln = lines[idx]
-    if ln != _MERMAID_OPEN:
-        raise WorkflowPolicyError(
-            ERR_SKILL_GRAMMAR_VIOLATION, f"Expected mermaid fence in Section 5.3, got {ln!r}"
-        )
-    try:
-        close_idx = lines.index(_MERMAID_CLOSE, idx + 1)
-    except ValueError as exc:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Unclosed mermaid code fence") from exc
-    _validate_mermaid_block(lines[idx + 1 : close_idx])
-    return close_idx + 1
-
-
-def _walk_and_validate_body(lines: list[str], *, expect_mermaid_fence: bool) -> None:
-    section = ""
-    seen_sec1: set[str] = set()
-    mermaid_blocks = 0
-    idx = 11
-    total = len(lines)
-    while idx < total:
-        ln = lines[idx]
+def _split_body_sections(lines: list[str]) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = []
+    current_lines: list[str] | None = None
+    for ln in lines[11:]:
         if not ln:
-            idx += 1
-        elif ln in _ALLOWED_HEADINGS:
-            section = ln
-            idx += 1
-        elif section == _SEC5_3_HEADING:
-            idx = _consume_mermaid_block(lines, idx)
-            mermaid_blocks += 1
+            continue
+        if ln in _ALLOWED_HEADINGS:
+            current_lines = []
+            sections.append((ln, current_lines))
         else:
-            _validate_section_body_line(section, ln, seen_sec1)
-            idx += 1
+            if current_lines is None:
+                raise WorkflowPolicyError(
+                    ERR_SKILL_GRAMMAR_VIOLATION, f"Unexpected body line before Section 1: {ln!r}"
+                )
+            current_lines.append(ln)
+    return sections
 
-    if seen_sec1 != set(_SEC1_FIELD_PATTERNS):
-        raise WorkflowPolicyError(
-            ERR_SKILL_GRAMMAR_VIOLATION, "Section 1 missing required trust-pin fields"
-        )
-    expected_blocks = 1 if expect_mermaid_fence else 0
-    if mermaid_blocks != expected_blocks:
+
+def _expected_section_headings(
+    *,
+    expect_route_pool_guidance: bool,
+    expect_inbox_separation_guidance: bool,
+    expect_mermaid_fence: bool,
+    expect_oc_ui_guidance: bool,
+) -> list[str]:
+    expected = [_SEC1_HEADING, _SEC2_HEADING]
+    if expect_route_pool_guidance:
+        expected.append(_SEC3_HEADING)
+    if expect_inbox_separation_guidance:
+        expected.append(_SEC4_HEADING)
+    expected.extend([_SEC5_HEADING, _SEC5_1_HEADING, _SEC5_2_HEADING])
+    if expect_mermaid_fence:
+        expected.append(_SEC5_3_HEADING)
+    if expect_oc_ui_guidance:
+        expected.append(_SEC6_HEADING)
+    return expected
+
+
+def _walk_and_validate_body(
+    lines: list[str],
+    *,
+    expected_workflow_id: str,
+    expected_plan_digest: str,
+    expect_route_pool_guidance: bool,
+    expect_inbox_separation_guidance: bool,
+    expect_mermaid_fence: bool,
+    expect_oc_ui_guidance: bool,
+) -> None:
+    sections = _split_body_sections(lines)
+    expected = _expected_section_headings(
+        expect_route_pool_guidance=expect_route_pool_guidance,
+        expect_inbox_separation_guidance=expect_inbox_separation_guidance,
+        expect_mermaid_fence=expect_mermaid_fence,
+        expect_oc_ui_guidance=expect_oc_ui_guidance,
+    )
+    if [heading for heading, _ in sections] != expected:
         raise WorkflowPolicyError(
             ERR_SKILL_GRAMMAR_VIOLATION,
-            f"Expected {expected_blocks} mermaid block(s), found {mermaid_blocks}",
+            "Compiled SKILL.md section headings are missing, duplicated, or out of order",
         )
+    for heading, body_lines in sections:
+        if heading == _SEC1_HEADING:
+            _validate_sec1_block(
+                body_lines,
+                expected_workflow_id=expected_workflow_id,
+                expected_plan_digest=expected_plan_digest,
+            )
+        else:
+            _SECTION_BLOCK_VALIDATORS[heading](body_lines)
 
 
 def verify_compiled_skill_invariants(
@@ -832,6 +902,9 @@ def verify_compiled_skill_invariants(
     expected_workflow_id: str,
     expected_plan_digest: str,
     expect_mermaid_fence: bool = True,
+    expect_route_pool_guidance: bool = True,
+    expect_inbox_separation_guidance: bool = True,
+    expect_oc_ui_guidance: bool = True,
     expected_canonical_bytes: bytes | None = None,
     max_bytes: int = MAX_COMPILED_SKILL_BYTES,
     max_lines: int = MAX_COMPILED_SKILL_LINES,
@@ -876,7 +949,15 @@ def verify_compiled_skill_invariants(
         expected_workflow_id=expected_workflow_id,
         expected_plan_digest=expected_plan_digest,
     )
-    _walk_and_validate_body(lines, expect_mermaid_fence=expect_mermaid_fence)
+    _walk_and_validate_body(
+        lines,
+        expected_workflow_id=expected_workflow_id,
+        expected_plan_digest=expected_plan_digest,
+        expect_route_pool_guidance=expect_route_pool_guidance,
+        expect_inbox_separation_guidance=expect_inbox_separation_guidance,
+        expect_mermaid_fence=expect_mermaid_fence,
+        expect_oc_ui_guidance=expect_oc_ui_guidance,
+    )
 
     if expected_canonical_bytes is not None:
         if type(expected_canonical_bytes) is not bytes or not hmac.compare_digest(
@@ -940,6 +1021,9 @@ def compile_workflow_skill(
         expected_workflow_id=plan.workflow_id,
         expected_plan_digest=plan.workflow_plan_digest,
         expect_mermaid_fence=active_opts.include_mermaid_diagram,
+        expect_route_pool_guidance=active_opts.include_route_pool_guidance,
+        expect_inbox_separation_guidance=active_opts.include_inbox_separation_guidance,
+        expect_oc_ui_guidance=active_opts.include_oc_ui_guidance,
         expected_canonical_bytes=skill_bytes,
         max_bytes=active_opts.max_bytes,
         max_lines=active_opts.max_lines,
