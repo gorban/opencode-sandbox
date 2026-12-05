@@ -1443,9 +1443,10 @@ class Readme(unittest.TestCase):
         flat = ' '.join(README.split())
         for text in (
             '`box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree hash). '
-            '`box.py image build userspace|browsers` builds through a per-session confined Placement 4-D `oc_egress` relay (`registries-only` allowlist) '
-            'and a `--network=none` loopback shim container (`--network=ns:<recorded-shim>`), with `images.CanaryListener` guarding against any host reachability.',
-            'box.py image build userspace # build via confined Placement 4-D oc_egress relay + CanaryListener',
+            '`box.py image build userspace|browsers` runs directly on the host (refused at entry before provisioning if invoked from inside a distrobox via `distrobox-host-exec`) '
+            'so `box.py` can pass the `--network=none` build shim\'s pinned namespace descriptor directly to Podman via `pass_fds` (`--network=ns:/proc/self/fd/<fd>`) '
+            'through a per-session confined Placement 4-D `oc_egress` relay (`registries-only` allowlist), with `images.CanaryListener` guarding against any host reachability.',
+            'box.py image build userspace # run directly on host (not in devbox): builds via fd-passed shim netns + confined Placement 4-D oc_egress relay + CanaryListener',
             'box.py mcp # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree',
             'box.py mcp-cli list-sections # the skill CLI, closed grammar; needs an installed package tree',
             'box.py canary # canary-none + canary-relay on the verified userspace image; prints what they saw',

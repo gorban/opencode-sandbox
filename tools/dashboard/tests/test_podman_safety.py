@@ -122,7 +122,7 @@ GUARD_NAMES = frozenset((
     '_BUILD_NETNS_PATH', '_MCS_OPT_RE', '_RELAY_CONTAINER_NAME', '_SHIM_CONTAINER_NAME',
     '_build_arg_allowed', '_build_netns_key', '_build_network_binding', '_egress_container_for', '_egress_dirs_for_session',
     '_expected_egress_create', '_extract_egress_security', '_opt_value', '_recorded_build_netns_binding',
-    '_rewrite_build_netns_argv', '_prepare_build_netns_launch', '_record_reap_container',
+    'rewrite_build_netns_argv', '_prepare_build_netns_launch', '_record_reap_container',
     '_removable_container', '_removable_image',
     'clear_build_netns', 'record_build_netns',))
 PATCHERS = {'patch', 'object', 'setattr', 'multiple', 'setitem', 'dict'}

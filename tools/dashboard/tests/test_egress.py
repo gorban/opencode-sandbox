@@ -1800,6 +1800,26 @@ class RelayedStepsAndCanaryTests(StepCase):
         with mock.patch.object(egress, 'RelaySession', StubBuildRelay):
             refused(self, box.cmd_image, ['build', 'userspace'])
 
+    def test_non_build_run_command_interrupt_propagates_without_cleanup_targets(self):
+        with box.isolated_registry(keep_fake=True):
+            cmd = box.host_command([box.PODMAN, 'image', 'exists', 'a' * 64])
+            probe_proc = box.spawn(cmd)
+            probe_proc.communicate()
+            proc_cls = type(probe_proc)
+            calls = {'n': 0}
+
+            def interrupting_communicate(self_proc, input_bytes=None, timeout=None):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise KeyboardInterrupt('non-build interrupted')
+                return b'', b''
+
+            with mock.patch.object(proc_cls, 'communicate', interrupting_communicate):
+                with self.assertRaises(KeyboardInterrupt) as cm:
+                    box.run_command(cmd, timeout=5)
+            self.assertEqual(calls['n'], 2)
+            self.assertFalse(hasattr(cm.exception, 'cleanup_targets'))
+
 
 class ImagesBuildEgressTests(test_images.Base):
     """images.build with BuildEgress(canary=True) runs CanaryListener, passes proxy/canary build-args, and fails closed on hits or lost listener."""
@@ -1904,6 +1924,47 @@ class ImagesBuildEgressTests(test_images.Base):
         with self.assertRaisesRegex(box.PodmanRefused, 'plain build error'):
             test_images.build_image('userspace', host=host2, directory=self.directory, lock=test_images.userspace_lock())
         self.assertEqual(list(self.directory.rglob('*.iid')), [])
+
+    def test_rewrite_build_netns_argv_enforces_single_match_and_split_form(self):
+        key = '/proc/4242/ns/net'
+        eq_out = box.rewrite_build_netns_argv(('/usr/bin/podman', 'build', f'--network=ns:{key}'), key, 11)
+        self.assertEqual(eq_out, ('/usr/bin/podman', 'build', '--network=ns:/proc/self/fd/11'))
+        split_out = box.rewrite_build_netns_argv(('/usr/bin/podman', 'build', '--network', f'ns:{key}'), key, 12)
+        self.assertEqual(split_out, ('/usr/bin/podman', 'build', '--network', 'ns:/proc/self/fd/12'))
+        with self.assertRaisesRegex(box.PodmanRefused, 'could not be bound'):
+            box.rewrite_build_netns_argv(('/usr/bin/podman', 'build', '--network=none'), key, 11)
+        with self.assertRaisesRegex(box.PodmanRefused, 'could not be bound'):
+            box.rewrite_build_netns_argv(
+                ('/usr/bin/podman', 'build', f'--network=ns:{key}', '--network', f'ns:{key}'), key, 11
+            )
+
+    def test_build_nonzero_exit_records_tag_and_optional_id_for_cleanup(self):
+        built_id = '99' * 32
+
+        for include_id in (False, True):
+            rmi_calls = []
+
+            class NonzeroBuildHost(test_images.FakeHost):
+                def podman(self, args, **kwargs):
+                    if args[0] == 'build':
+                        return box.HostResult(124, b'', b'timed out')
+                    if args[0] == 'image' and len(args) > 1 and args[1] == 'inspect':
+                        if include_id:
+                            return box.HostResult(0, (built_id + '\n').encode('ascii'), b'')
+                        return box.HostResult(1, b'', b'not found')
+                    if args[0] == 'rmi':
+                        rmi_calls.append(args[1])
+                        return box.HostResult(0, b'', b'')
+                    return super().podman(args, **kwargs)
+
+            host = NonzeroBuildHost(self.tmp, specs=[test_images.userspace_files()])
+            with self.assertRaisesRegex(images.CheckError, 'podman build of the userspace image'):
+                test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
+            self.assertTrue(any(t.startswith('localhost/oc-dashboard-userspace:build-') for t in rmi_calls))
+            if include_id:
+                self.assertIn(built_id, rmi_calls)
+            else:
+                self.assertEqual(len(rmi_calls), 1)
 
 
 if __name__ == '__main__':

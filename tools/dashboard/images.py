@@ -1072,6 +1072,10 @@ def build_one(kind, host, *, context, containerfile, lock, playwright_lock, crea
             created.cleanup_targets.extend(cleanup_targets)
         raise
     identifier = inspect_id(host, tag)
+    if result.status != 0:
+        created.cleanup_targets.append(tag)
+        if identifier is not None:
+            created.cleanup_targets.append(identifier)
     host_ok(result, f'podman build of the {kind} image')
     if identifier is None:
         raise CheckError('The built image has no ID')

@@ -1006,7 +1006,7 @@ def _recorded_build_netns_binding(network_value):
     return binding if _build_netns_binding_alive(binding) else None
 
 
-def _rewrite_build_netns_argv(words, key, fd):
+def rewrite_build_netns_argv(words, key, fd):
     fd_ns = f'ns:{PROC_PREFIX}self/fd/{fd}'
     exact_eq = f'{NETWORK_PREFIX}ns:{key}'
     exact_val = f'ns:{key}'
@@ -1041,7 +1041,7 @@ def _prepare_build_netns_launch(words, binding):
         fst = os.fstat(dup_fd)
         if (fst.st_dev, fst.st_ino) != (binding.netns_dev, binding.netns_ino):
             guard_refuse('the pinned build netns descriptor changed identity before podman build')
-        return _rewrite_build_netns_argv(words, binding.key, dup_fd), dup_fd
+        return rewrite_build_netns_argv(words, binding.key, dup_fd), dup_fd
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(dup_fd)
@@ -2991,9 +2991,8 @@ def _record_build_cleanup_custody(plan):
         return ()
     identifier = _read_iidfile(plan.iidfile)
     targets = tuple(plan.tags) + ((identifier,) if identifier else ())
-    if targets:
-        with _REGISTRY.lock:
-            _REGISTRY.cleanup_images.update(targets)
+    with _REGISTRY.lock:
+        _REGISTRY.cleanup_images.update(targets)
     return targets
 
 
