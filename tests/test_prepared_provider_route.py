@@ -2043,16 +2043,61 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):
                 case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write(kind)
-                with outer:
+                records = []
+                record_possible_send = reservation.record_possible_send
+
+                def observe_reservation(loan, intent, wire):
+                    recorded = record_possible_send(loan, intent, wire)
+                    records.append(recorded)
+                    return recorded
+
+                with outer, patch.object(reservation, "record_possible_send", observe_reservation):
                     receipt = case.dispatch.write_first(held, offer, observed)
                 self.assertIs(type(receipt), first_dispatch._FirstWriteReceipt)
-                self.assertEqual(receipt.durable_spend_receipt, archive.witness.head.commit_id)
+                witness_head = archive.witness.head
+                proposal = witness_head.proposal
+                self.assertEqual(len(records), 1)
+                recorded = receipt.recorded_reservation
+                self.assertIs(recorded, records[0])
+                self.assertEqual(recorded.pool, proposal.pool)
+                self.assertEqual(recorded.pool.revision, held.prior_pool.revision + 1)
+                self.assertEqual(recorded.file_sha256, proposal.file_sha256)
+                self.assertEqual(recorded.frame_sha256, proposal.frame_sha256)
+                self.assertEqual(recorded.operation, held.operation)
+                self.assertEqual(recorded.commit_id, witness_head.commit_id)
+                self.assertEqual(recorded.provider_application_request_sha256, offer.packet_sha256)
+                self.assertEqual(receipt.durable_spend_receipt, witness_head.commit_id)
                 self.assertEqual(receipt.provider_application_sha256, offer.packet_sha256)
+                transfer_commitment = receipt.original_worker_transfer_commitment
+                self.assertEqual(transfer_commitment, held.body_readback.worker_transfer_commitment)
+                self.assertEqual(transfer_commitment, sha256(b"original transfer-a").hexdigest())
+                self.assertEqual(repr(receipt), "_FirstWriteReceipt(<redacted>)")
                 self.assertEqual(effects, [offer.packet])
                 self.assertEqual(releases, [True])
                 self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry",
                                           "known_loan", "sink_entry", "acceptance"])
                 self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_acceptance_withholds_receipt_for_missing_or_crossed_transfer_readback(self):
+        for transfer_commitment in (None, sha256(b"different transfer").hexdigest()):
+            with self.subTest(transfer_commitment=transfer_commitment):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                validate_acceptance = first_dispatch._validate_acceptance
+
+                def validate_with_other_readback(attempt, accepted):
+                    readback = None if transfer_commitment is None else replace(
+                        attempt.sealed.body_readback, worker_transfer_commitment=transfer_commitment,
+                    )
+                    sealed = replace(attempt.sealed, body_readback=readback)
+                    return validate_acceptance(replace(attempt, sealed=sealed), accepted)
+
+                with outer, patch.object(first_dispatch, "_validate_acceptance", validate_with_other_readback):
+                    with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                        case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertEqual(effects, [offer.packet])
+                self.assertEqual(releases, [True])
 
     def test_nonwrite_states_and_unwitnessed_capture_refuse_before_any_effect(self):
         states = (
