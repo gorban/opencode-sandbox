@@ -2248,6 +2248,33 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                 changed_native = replace(native, observed=replace(native.observed, scope=changed_scope))
                 self.assert_text_result_refused(changed, changed_app, changed_native, now)
 
+    def test_initial_text_result_refuses_route_binding_digests_as_reply_evidence(self):
+        origin, app, native, now = self.make_text_result()
+        # The writer fixture reuses the configuration value as its operation ID
+        # and has no exposure seal. Give each digest its own value here.
+        binding = replace(origin.receipt.binding, config_digest=sha256(b"held config seal").hexdigest(),
+                          exposure_digest=sha256(b"held exposure seal").hexdigest())
+        origin = replace(origin, receipt=replace(origin.receipt, binding=binding), accepted=replace(
+            origin.accepted, key=replace(origin.accepted.key, binding=binding),
+        ))
+        app = replace(app, observed=replace(app.observed, scope=replace(app.observed.scope, binding=binding)))
+        native = replace(native, observed=replace(
+            native.observed, scope=replace(native.observed.scope, binding=binding),
+        ))
+        self.assertIs(text_result._match_initial_text_result(origin, app, native, now).receipt, origin.receipt)
+        for field in ("config_digest", "placement_digest", "exposure_digest"):
+            digest = getattr(binding, field)
+            with self.subTest(field=field, observer="application"):
+                changed = replace(app, observed=replace(
+                    app.observed, terminal=replace(app.observed.terminal, terminal_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, changed, native, now)
+            with self.subTest(field=field, observer="native"):
+                changed = replace(native, observed=replace(
+                    native.observed, terminal=replace(native.observed.terminal, transcript_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, app, changed, now)
+
     def test_initial_text_result_refuses_incomplete_late_or_different_observation(self):
         origin, app, native, now = self.make_text_result()
         observed, usage = app.observed, app.observed.usage

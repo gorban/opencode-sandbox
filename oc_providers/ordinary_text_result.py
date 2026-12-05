@@ -215,7 +215,9 @@ def _validate_result_identities(
     application_digests = {application.transcript_sha256, application.terminal_sha256}
     native_digests = {native.transcript_sha256, native.terminal_sha256}
     _require(application.terminal_id != native.terminal_id and application_digests.isdisjoint(native_digests))
-    _require(application_digests.union(native_digests).isdisjoint(origin_digests))
+    binding = scope.binding
+    binding_digests = (binding.config_digest, binding.placement_digest, binding.exposure_digest)
+    _require(application_digests.union(native_digests).isdisjoint(origin_digests + binding_digests))
 
 
 def _match_initial_text_result(
