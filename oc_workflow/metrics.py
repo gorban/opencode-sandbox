@@ -247,6 +247,7 @@ class HostMetricsAggregator:
         self._untrusted_claims: dict[str, list[UntrustedLaneClaim]] = {}
         self._in_flight_probes: set[str] = set()
         self._pending_rollups: dict[tuple[str, int, int], dict[str, float]] = {}
+        self._pending_target_rollups: dict[tuple[str, str, str, int, int], dict[str, float]] = {}
 
     def register_lane(
         self,
@@ -630,20 +631,76 @@ class HostMetricsAggregator:
     def increment_rollup(self, lane_key: str, counter_name: str, delta: float = 1.0) -> None:
         now_wall = self._clock.wall_us()
         with self._lock:
+            rec = self._lanes.get(lane_key)
             for res_s in _ROLLUP_RESOLUTIONS:
                 bucket_us = (now_wall // (res_s * 1_000_000)) * (res_s * 1_000_000)
                 key = (lane_key, res_s, bucket_us)
                 counters = self._pending_rollups.setdefault(key, {})
                 counters[counter_name] = counters.get(counter_name, 0.0) + delta
+                if rec is not None:
+                    tkey = (lane_key, rec.sandbox_addr, rec.incarnation_id, res_s, bucket_us)
+                    tcounters = self._pending_target_rollups.setdefault(tkey, {})
+                    tcounters[counter_name] = tcounters.get(counter_name, 0.0) + delta
+
+    @staticmethod
+    def _merge_counters_json(existing_json: str | None, deltas: Mapping[str, float]) -> str:
+        merged: dict[str, float] = dict(json.loads(existing_json)) if existing_json is not None else {}
+        for k, v in deltas.items():
+            merged[k] = float(merged.get(k, 0.0)) + float(v)
+        return canonical_json_str(merged)
+
+    def _flush_target_rollups_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        target_batch: Mapping[tuple[str, str, str, int, int], dict[str, float]],
+        now_wall: int,
+    ) -> None:
+        for (lane_key, sandbox_addr, incarnation_id, res_s, bucket_us), deltas in target_batch.items():
+            row = conn.execute(
+                """
+                SELECT counters_json FROM metrics_rollups_by_target
+                 WHERE run_id = ? AND lane_key = ? AND sandbox_addr = ?
+                   AND incarnation_id = ? AND resolution_s = ? AND bucket_start_us = ?
+                """,
+                (self._run_id, lane_key, sandbox_addr, incarnation_id, res_s, bucket_us),
+            ).fetchone()
+            merged_json = self._merge_counters_json(
+                str(row["counters_json"]) if row is not None else None, deltas
+            )
+            conn.execute(
+                """
+                INSERT INTO metrics_rollups_by_target (
+                    run_id, lane_key, sandbox_addr, incarnation_id,
+                    resolution_s, bucket_start_us, counters_json, updated_at_us
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(
+                    run_id, lane_key, sandbox_addr, incarnation_id, resolution_s, bucket_start_us
+                ) DO UPDATE SET
+                    counters_json = excluded.counters_json,
+                    updated_at_us = excluded.updated_at_us
+                """,
+                (
+                    self._run_id,
+                    lane_key,
+                    sandbox_addr,
+                    incarnation_id,
+                    res_s,
+                    bucket_us,
+                    merged_json,
+                    now_wall,
+                ),
+            )
 
     def flush_rollups(self) -> int:
-        """Flush buffered rollup deltas to metrics_rollups in one transaction and prune old buckets."""
+        """Flush buffered rollup deltas to metrics_rollups and metrics_rollups_by_target and prune."""
         now_wall = self._clock.wall_us()
         with self._lock:
             if not self._pending_rollups:
                 return 0
             batch = dict(self._pending_rollups)
             self._pending_rollups.clear()
+            target_batch = dict(self._pending_target_rollups)
+            self._pending_target_rollups.clear()
         written = 0
         with self._store.write_tx() as conn:
             for (lane_key, res_s, bucket_us), deltas in batch.items():
@@ -654,11 +711,9 @@ class HostMetricsAggregator:
                     """,
                     (self._run_id, lane_key, res_s, bucket_us),
                 ).fetchone()
-                merged: dict[str, float] = (
-                    dict(json.loads(str(row["counters_json"]))) if row is not None else {}
+                merged_json = self._merge_counters_json(
+                    str(row["counters_json"]) if row is not None else None, deltas
                 )
-                for k, v in deltas.items():
-                    merged[k] = float(merged.get(k, 0.0)) + float(v)
                 conn.execute(
                     """
                     INSERT INTO metrics_rollups (
@@ -673,17 +728,21 @@ class HostMetricsAggregator:
                         lane_key,
                         res_s,
                         bucket_us,
-                        canonical_json_str(merged),
+                        merged_json,
                         now_wall,
                     ),
                 )
                 written += 1
-            conn.execute(
-                "DELETE FROM metrics_rollups WHERE run_id = ? AND resolution_s = 60 AND bucket_start_us < ?",
-                (self._run_id, now_wall - _RETENTION_1M_US),
-            )
-            conn.execute(
-                "DELETE FROM metrics_rollups WHERE run_id = ? AND resolution_s IN (300, 3600) AND bucket_start_us < ?",
-                (self._run_id, now_wall - _RETENTION_LONG_US),
-            )
+            self._flush_target_rollups_in_tx(conn, target_batch, now_wall)
+            cutoff_1m = now_wall - _RETENTION_1M_US
+            cutoff_long = now_wall - _RETENTION_LONG_US
+            for table in ("metrics_rollups", "metrics_rollups_by_target"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE run_id = ? AND resolution_s = 60 AND bucket_start_us < ?",
+                    (self._run_id, cutoff_1m),
+                )
+                conn.execute(
+                    f"DELETE FROM {table} WHERE run_id = ? AND resolution_s IN (300, 3600) AND bucket_start_us < ?",
+                    (self._run_id, cutoff_long),
+                )
         return written

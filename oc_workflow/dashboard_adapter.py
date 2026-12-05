@@ -24,9 +24,12 @@ from oc_workflow.errors import (
     ERR_INTERNAL,
     ERR_MAX_ACTIVE_RUNS_EXCEEDED,
     ERR_MAX_BATCH_CARD_RUNS_EXCEEDED,
+    ERR_ORCHESTRATOR_OVERLAYS_DISABLED,
     ERR_PLAN_DIGEST_MISMATCH,
+    ERR_PROJECT_OVERLAYS_DISABLED,
     ERR_SNAPSHOT_INTEGRITY_FAILED,
     ERR_STORE_DEGRADED_HALT,
+    ERR_SURFACE_INTEGRITY_FAILED,
     ERR_TARGET_CHANGED,
     ERR_UNAUTHORIZED,
     ERR_WAVE1_USER_WORKFLOW_UNSUPPORTED,
@@ -56,6 +59,7 @@ from oc_workflow.ports import (
 )
 from oc_workflow.restart import WorkflowRestartController
 from oc_workflow.store import WorkflowStore
+from oc_workflow.surfaces import SurfaceService, SurfaceWirePage
 
 START_RUN_ID_DOMAIN = "oc-wf-start-run-id-v1:"
 ERR_START_INPUTS_INVALID = "START_INPUTS_INVALID"
@@ -69,12 +73,15 @@ ERR_FRAME_INVALID = "FRAME_INVALID"
 
 _WIRE_ERROR_MAP: Mapping[str, str] = {
     ERR_SNAPSHOT_INTEGRITY_FAILED: ERR_INTERNAL,
+    ERR_SURFACE_INTEGRITY_FAILED: ERR_INTERNAL,
     ERR_STORE_DEGRADED_HALT: ERR_STORE_DEGRADED,
     ERR_DEGRADED_HALT_RECOVERY_REQUIRED: ERR_STORE_DEGRADED,
     ERR_MAX_ACTIVE_RUNS_EXCEEDED: ERR_CAPACITY_EXCEEDED,
     ERR_MAX_BATCH_CARD_RUNS_EXCEEDED: ERR_CAPACITY_EXCEEDED,
     ERR_PLAN_DIGEST_MISMATCH: ERR_DIGEST_MISMATCH,
     ERR_WAVE1_USER_WORKFLOW_UNSUPPORTED: ERR_OP_DISABLED,
+    ERR_ORCHESTRATOR_OVERLAYS_DISABLED: ERR_OP_DISABLED,
+    ERR_PROJECT_OVERLAYS_DISABLED: ERR_OP_DISABLED,
     ERR_SESSION_FENCED: ERR_SESSION_RETIRED,
 }
 
@@ -331,12 +338,14 @@ class DashboardWireAdapter:
         inbox: HumanInboxService,
         restart: WorkflowRestartController | None = None,
         plans: Mapping[str, CompiledWorkflowPlan] | None = None,
+        surfaces: SurfaceService | None = None,
     ) -> None:
         self._store = store
         self._engine = engine
         self._inbox = inbox
         self._restart = restart
         self._plans: dict[str, CompiledWorkflowPlan] = dict(plans) if plans is not None else {}
+        self._surfaces = surfaces
 
     def register_plan(self, plan: CompiledWorkflowPlan) -> None:
         self._plans[plan.workflow_id] = plan
@@ -532,3 +541,59 @@ class DashboardWireAdapter:
             }
             for r in receipts
         ]
+
+    @staticmethod
+    def _surface_page_to_wire(page: SurfaceWirePage, *, id_field: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            id_field: page.scope_id,
+            "surface_count": page.surface_count,
+        }
+        if page.surface is not None:
+            payload["surface"] = page.surface
+        if page.next_cursor is not None:
+            payload["next_cursor"] = page.next_cursor
+        return payload
+
+    def run_surfaces_page(
+        self,
+        actor: Principal,
+        *,
+        run_id: str,
+        cursor: str | None = None,
+        live_subtree_targets: frozenset[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Serve query.run.surfaces (DP-05: 1 surface per page) matching data_run_surfaces."""
+        if self._surfaces is None:
+            raise DashboardWireError(ERR_INTERNAL, "Surface service not configured")
+        try:
+            page = self._surfaces.page_run_surfaces_for_wire(
+                actor,
+                run_id=run_id,
+                cursor=cursor,
+                live_subtree_targets=live_subtree_targets,
+            )
+        except WorkflowError as exc:
+            raise DashboardWireError(map_error_to_wire_code(exc.code), exc.detail) from exc
+        return self._surface_page_to_wire(page, id_field="run_id")
+
+    def project_surfaces_page(
+        self,
+        actor: Principal,
+        *,
+        project_id: str,
+        cursor: str | None = None,
+        live_subtree_targets: frozenset[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Serve 1-surface-per-page project-scoped overlays (empty when project overlays disabled)."""
+        if self._surfaces is None:
+            raise DashboardWireError(ERR_INTERNAL, "Surface service not configured")
+        try:
+            page = self._surfaces.page_project_surfaces_for_wire(
+                actor,
+                project_id=project_id,
+                cursor=cursor,
+                live_subtree_targets=live_subtree_targets,
+            )
+        except WorkflowError as exc:
+            raise DashboardWireError(map_error_to_wire_code(exc.code), exc.detail) from exc
+        return self._surface_page_to_wire(page, id_field="project_id")

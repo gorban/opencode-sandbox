@@ -82,6 +82,10 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "calibration_replay_candidates",
         "calibration_replay_grants",
         "calibration_replay_calls",
+        "dashboard_surface_seq",
+        "dashboard_surfaces",
+        "metrics_rollups_by_target",
+        "human_inbox_notes",
     }
 )
 
@@ -1826,6 +1830,127 @@ _WAVE3A_POST_CREATE_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_N3_TABLE_NAMES: tuple[str, ...] = (
+    "dashboard_surface_seq",
+    "dashboard_surfaces",
+    "metrics_rollups_by_target",
+    "human_inbox_notes",
+)
+
+_N3_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS dashboard_surface_seq (
+        id          INTEGER PRIMARY KEY CHECK (id = 1),
+        last_seq    INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dashboard_surfaces (
+        surface_uid          TEXT PRIMARY KEY,
+        scope_kind           TEXT NOT NULL CHECK (scope_kind IN ('workflow_run', 'project')),
+        workflow_run_id      TEXT REFERENCES workflow_runs(run_id) ON DELETE RESTRICT,
+        project_id           TEXT,
+        surface_id           TEXT NOT NULL,
+        owner_kind           TEXT NOT NULL CHECK (owner_kind IN ('workflow_default', 'orchestrator_overlay')),
+        owner_principal      TEXT NOT NULL,
+        source_label         TEXT NOT NULL CHECK (source_label IN ('builtin', 'operator', 'orchestrator')),
+        component_kind       TEXT NOT NULL CHECK (component_kind IN (
+                                 'status_card',
+                                 'metric_kpi',
+                                 'kv_table',
+                                 'lane_health_matrix',
+                                 'timeline_log',
+                                 'checklist_progress',
+                                 'sparkline_series',
+                                 'action_chips'
+                             )),
+        title                TEXT NOT NULL,
+        priority             INTEGER NOT NULL CHECK (priority >= 0 AND priority <= 1000),
+        surface_revision     INTEGER NOT NULL DEFAULT 1 CHECK (surface_revision >= 1),
+        content_digest       TEXT NOT NULL CHECK (
+                                 length(content_digest) = 64
+                                 AND content_digest NOT GLOB '*[^0-9a-f]*'
+                             ),
+        spec_json            TEXT NOT NULL CHECK (length(CAST(spec_json AS BLOB)) <= 8192),
+        state_json           TEXT NOT NULL CHECK (length(CAST(state_json AS BLOB)) <= 32768),
+        surface_seq          INTEGER NOT NULL CHECK (surface_seq >= 1),
+        created_at_us        INTEGER NOT NULL CHECK (created_at_us >= 0),
+        updated_at_us        INTEGER NOT NULL CHECK (updated_at_us >= 0),
+        CHECK (
+            (scope_kind = 'workflow_run' AND workflow_run_id IS NOT NULL AND project_id IS NULL)
+            OR
+            (scope_kind = 'project' AND workflow_run_id IS NULL AND project_id IS NOT NULL)
+        ),
+        CHECK (owner_kind != 'workflow_default' OR (scope_kind = 'workflow_run' AND source_label IN ('builtin', 'operator'))),
+        CHECK (owner_kind != 'orchestrator_overlay' OR (source_label = 'orchestrator' AND priority <= 500))
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS metrics_rollups_by_target (
+        run_id               TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE RESTRICT,
+        lane_key             TEXT NOT NULL,
+        sandbox_addr         TEXT NOT NULL,
+        incarnation_id       TEXT NOT NULL,
+        resolution_s         INTEGER NOT NULL CHECK (resolution_s IN (60, 300, 3600)),
+        bucket_start_us      INTEGER NOT NULL CHECK (bucket_start_us >= 0),
+        counters_json        TEXT NOT NULL,
+        updated_at_us        INTEGER NOT NULL CHECK (updated_at_us >= 0),
+        PRIMARY KEY (run_id, lane_key, sandbox_addr, incarnation_id, resolution_s, bucket_start_us)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS human_inbox_notes (
+        item_id              TEXT NOT NULL REFERENCES human_inbox_items(item_id) ON DELETE RESTRICT,
+        request_id           TEXT NOT NULL,
+        author_principal     TEXT NOT NULL,
+        author_role          TEXT NOT NULL CHECK (author_role IN ('operator', 'orchestrator')),
+        note_text            TEXT NOT NULL CHECK (length(CAST(note_text AS BLOB)) <= 2048),
+        note_digest          TEXT NOT NULL CHECK (
+                                 length(note_digest) = 64
+                                 AND note_digest NOT GLOB '*[^0-9a-f]*'
+                             ),
+        created_at_us        INTEGER NOT NULL CHECK (created_at_us >= 0),
+        PRIMARY KEY (item_id, request_id)
+    ) STRICT
+    """,
+)
+
+_N3_POST_CREATE_STATEMENTS: tuple[str, ...] = (
+    "INSERT OR IGNORE INTO dashboard_surface_seq (id, last_seq) VALUES (1, 0)",
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dashboard_surfaces_run_unique
+        ON dashboard_surfaces (workflow_run_id, owner_kind, surface_id)
+        WHERE scope_kind = 'workflow_run'
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dashboard_surfaces_project_unique
+        ON dashboard_surfaces (project_id, owner_kind, surface_id)
+        WHERE scope_kind = 'project'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dashboard_surfaces_run_order
+        ON dashboard_surfaces (workflow_run_id, owner_kind, priority DESC, surface_id ASC)
+        WHERE scope_kind = 'workflow_run'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dashboard_surfaces_project_order
+        ON dashboard_surfaces (project_id, owner_kind, priority DESC, surface_id ASC)
+        WHERE scope_kind = 'project'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dashboard_surfaces_seq
+        ON dashboard_surfaces (surface_seq ASC, surface_uid ASC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_metrics_rollups_by_target_lookup
+        ON metrics_rollups_by_target (run_id, sandbox_addr, incarnation_id, resolution_s, bucket_start_us)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_human_inbox_notes_item_created
+        ON human_inbox_notes (item_id, created_at_us ASC, request_id ASC)
+    """,
+)
+
 
 def _collect_missing_wave1d_columns(conn: sqlite3.Connection) -> list[str]:
     missing: list[str] = []
@@ -1846,27 +1971,21 @@ def _collect_missing_wave1d_tables(conn: sqlite3.Connection) -> list[str]:
         for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
     }
     missing: list[str] = []
-    wave2c_added = False
-    wave3a_added = False
-    all_names = (
-        "workflow_lease_revocations",
-        "workflow_daemon_sessions",
-        *_WAVE2A_TABLE_NAMES,
-        *_WAVE2C_TABLE_NAMES,
-        *_WAVE3A_TABLE_NAMES,
+    wave_groups: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+        (("workflow_lease_revocations", "workflow_daemon_sessions"), _WAVE1D_NEW_TABLES, ()),
+        (_WAVE2A_TABLE_NAMES, _WAVE2A_NEW_TABLES, ()),
+        (_WAVE2C_TABLE_NAMES, _WAVE2C_NEW_TABLES, _WAVE2C_POST_CREATE_STATEMENTS),
+        (_WAVE3A_TABLE_NAMES, _WAVE3A_NEW_TABLES, _WAVE3A_POST_CREATE_STATEMENTS),
+        (_N3_TABLE_NAMES, _N3_NEW_TABLES, _N3_POST_CREATE_STATEMENTS),
     )
-    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES, *_WAVE3A_NEW_TABLES)
-    for tbl_name, create_sql in zip(all_names, all_ddls, strict=True):
-        if tbl_name not in existing_tables:
-            missing.append(create_sql)
-            if tbl_name in _WAVE2C_TABLE_NAMES:
-                wave2c_added = True
-            elif tbl_name in _WAVE3A_TABLE_NAMES:
-                wave3a_added = True
-    if wave2c_added:
-        missing.extend(_WAVE2C_POST_CREATE_STATEMENTS)
-    if wave3a_added:
-        missing.extend(_WAVE3A_POST_CREATE_STATEMENTS)
+    for names, ddls, post_stmts in wave_groups:
+        group_added = False
+        for tbl_name, create_sql in zip(names, ddls, strict=True):
+            if tbl_name not in existing_tables:
+                missing.append(create_sql)
+                group_added = True
+        if group_added and post_stmts:
+            missing.extend(post_stmts)
     return missing
 
 
@@ -1919,6 +2038,8 @@ def _initialize_schema(
         *_WAVE2C_POST_CREATE_STATEMENTS,
         *_WAVE3A_NEW_TABLES,
         *_WAVE3A_POST_CREATE_STATEMENTS,
+        *_N3_NEW_TABLES,
+        *_N3_POST_CREATE_STATEMENTS,
     )
     conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:
