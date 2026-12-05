@@ -201,6 +201,8 @@ def build_prepared_worker_config(
 
 _READ_REFUSED = "prepared_worker_read_projection_refused"
 _READ_MARKER = "marker.txt"
+_READ_MARKER_CONTENT = b"only-local-read-marker-26b2dd07\n"
+_READ_MARKER_DOMAIN = b"oc-sandbox:prepared-worker-read-marker:v1\0"
 _READ_BINARY = "9e0cb0e096666f955c3f72d1b517fd2cb5cca65c2876e1012492d955fc974a7b"
 _READ_IMAGE_CONFIG = "edc96b3f8ef46d2309577c259167813fc943edd6e344db08848e48ec3ed4f278"
 _READ_PLUGIN = ("-opencode.tool.*", "-opencode.tools", "-opencode.tools.*", "opencode.tool.read")
@@ -219,13 +221,22 @@ _PLUGINS = "plugins"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _ReadMarker:
+    path: str
+    content: bytes
+    commitment: str
+
+    def __repr__(self) -> str:
+        return "_ReadMarker(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _ReadPolicyPins:
     binding: PreparedRouteBinding
     owner: str
     ui_mode: str
     workspace_commitment: str
-    marker: str
-    marker_commitment: str
+    marker: _ReadMarker
     binary_sha256: str
     image_config_sha256: str
     package: str
@@ -353,16 +364,26 @@ def _read_binding_commitment(binding: PreparedRouteBinding) -> str:
 
 def _read_policy_digests(pins: _ReadPolicyPins) -> tuple[str, ...]:
     return (
-        pins.workspace_commitment, pins.marker_commitment, pins.binary_sha256, pins.image_config_sha256,
+        pins.workspace_commitment, pins.marker.commitment, pins.binary_sha256, pins.image_config_sha256,
         pins.effect_policy_commitment, pins.baseline_commitment, pins.manifest_commitment,
     )
+
+
+def _validate_read_marker(marker: _ReadMarker) -> None:
+    _require_read(type(marker) is _ReadMarker)
+    _require_read(type(marker.path) is str and marker.path == _READ_MARKER)
+    # The exact measured ASCII sequence fixes the 32-byte bound and its single final LF.
+    _require_read(type(marker.content) is bytes and marker.content == _READ_MARKER_CONTENT)
+    _require_read(_digest(marker.commitment))
+    value = _READ_MARKER_DOMAIN + marker.path.encode("ascii") + b"\0" + marker.content
+    _require_read(sha256(value).hexdigest() == marker.commitment)
 
 
 def _validate_read_pins(pins: _ReadPolicyPins) -> None:
     _require_read(type(pins) is _ReadPolicyPins)
     _validate_read_binding(pins.binding)
     _require_read(_opaque_id(pins.owner) and type(pins.ui_mode) is str and pins.ui_mode == "full")
-    _require_read(type(pins.marker) is str and pins.marker == _READ_MARKER)
+    _validate_read_marker(pins.marker)
     _require_read(type(pins.package) is str and pins.package == _PKG_OPENAI_RESPONSES)
     _require_read(all(map(_digest, _read_policy_digests(pins))))
     _require_read(pins.binary_sha256 == _READ_BINARY and pins.image_config_sha256 == _READ_IMAGE_CONFIG)
@@ -482,7 +503,7 @@ def _make_read_candidate(baseline: bytes, pins: _ReadPolicyPins) -> _ReadConfigC
     candidate = _read_candidate_bytes(baseline, pins.binding)
     binding_commitment = _read_binding_commitment(pins.binding)
     policy_commitment = _read_commitment(_READ_POLICY_DOMAIN, (
-        binding_commitment, pins.owner, pins.ui_mode, pins.marker, pins.package, _read_policy_digests(pins),
+        binding_commitment, pins.owner, pins.ui_mode, pins.marker.path, pins.package, _read_policy_digests(pins),
     ))
     config_commitment = sha256(_READ_CONFIG_DOMAIN + candidate).hexdigest()
     distinct = (*_read_policy_digests(pins), pins.binding.config_digest, pins.binding.placement_digest,

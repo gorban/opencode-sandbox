@@ -3627,6 +3627,7 @@ class _ReadFixtureConfigAdapter(_ConfigAdapter):
 
 class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
     package = _ReadFixtureConfigAdapter.package
+    marker_content = b"only-local-read-marker-26b2dd07\n"
 
     @staticmethod
     def _bytes(value):
@@ -3635,6 +3636,11 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
     def _digest(self, domain, value):
         prefix = f"oc-sandbox:prepared-worker-read-{domain}:v1\0".encode()
         return sha256(prefix + self._bytes(value)).hexdigest()
+
+    @staticmethod
+    def _marker(content, path="marker.txt"):
+        prefix = b"oc-sandbox:prepared-worker-read-marker:v1\0"
+        return prepared_route._ReadMarker(path, content, sha256(prefix + path.encode() + b"\0" + content).hexdigest())
 
     def _case(self, kind="google", *, held=False):
         hold = ExposureHoldSummary("synthetic-held", 1, 0, "c" * 64) if held else None
@@ -3657,7 +3663,7 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
         observed = [("initial", "present", [declaration], "2" * 64),
                     ("continuation", "present", [declaration], "3" * 64)]
         pins = prepared_route._ReadPolicyPins(
-            binding, "synthetic-owner", "full", "4" * 64, "marker.txt", "5" * 64,
+            binding, "synthetic-owner", "full", "4" * 64, self._marker(self.marker_content),
             binary, image, self.package, "6" * 64, self._digest("baseline", baseline),
             self._digest("manifest", [binary, image, self.package, observed]),
         )
@@ -3716,7 +3722,8 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
                 self.assertEqual(candidate.binding_commitment, binding_commitment)
                 self.assertEqual(candidate.policy_commitment, self._digest("policy", [
                     binding_commitment, "synthetic-owner", "full", "marker.txt", self.package,
-                    ["4" * 64, "5" * 64, pins.binary_sha256, pins.image_config_sha256,
+                    ["4" * 64, "8d3aa73408dd4b31d94bab3c14633ae638834aa2b87e257e437ab545cd743b22",
+                     pins.binary_sha256, pins.image_config_sha256,
                      "6" * 64, self._digest("baseline", baseline), pins.manifest_commitment],
                 ]))
                 self.assertEqual(candidate.manifest_commitment, pins.manifest_commitment)
@@ -3766,7 +3773,7 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
         self._refuse(case, expected=object.__new__(prepared_route._ReadPolicyPins))
         for field, value in (
             ("owner", "other-owner"), ("ui_mode", "mini"), ("workspace_commitment", "7" * 64),
-            ("marker", "./marker.txt"), ("marker_commitment", "8" * 64), ("binary_sha256", "7" * 64),
+            ("marker", self._marker(self.marker_content, "./marker.txt")), ("binary_sha256", "7" * 64),
             ("image_config_sha256", "8" * 64), ("package", self.package.replace("responses", "chat")),
             ("baseline_commitment", "8" * 64), ("effect_policy_commitment", "9" * 64),
             ("manifest_commitment", "7" * 64),
@@ -3778,6 +3785,30 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
             with self.subTest(untrusted_expected=field):
                 pins = replace(case["expected"], **{field: value})
                 self._refuse(case, expected=pins, qualification=replace(qualification, pins=replace(pins)))
+
+    def test_fixed_read_marker_refuses_jointly_attested_substitution_and_bad_bytes(self):
+        case = self._case()
+        marker = case["expected"].marker
+        self.assertEqual(len(marker.content), 32)
+        raw_digest = sha256(marker.content).hexdigest()
+        self.assertEqual(raw_digest, "83bc08dfd388712ee50387ba430ed48369aeb59574b3809bace61890dfc593c3")
+        for label, replacement in (
+            ("new suffix", self._marker(b"only-local-read-marker-26b2dd08\n")),
+            ("digest shaped", self._marker(b"5" * 64)),
+            ("non-ASCII", self._marker(marker.content[:-2] + b"\xff\n")),
+            ("embedded NUL", self._marker(b"\0" + marker.content[1:])),
+            ("CRLF", self._marker(marker.content[:-1] + b"\r\n")),
+            ("short", self._marker(marker.content[:-1])),
+            ("long", self._marker(marker.content + b"x" * 4096)),
+            ("mutable content", replace(marker, content=bytearray(marker.content))),
+            ("misplaced commitment", replace(marker, commitment=raw_digest)),
+            ("wrong wire tag", replace(marker, commitment="other")),
+            ("uninitialized marker", object.__new__(prepared_route._ReadMarker)),
+        ):
+            with self.subTest(label=label):
+                pins = replace(case["expected"], marker=replacement)
+                observation = replace(case["qualification"], pins=replace(pins))
+                self._refuse(case, expected=pins, qualification=observation)
 
     def test_each_ordered_ingress_hop_is_present_singleton_and_held(self):
         case = self._case()
@@ -3944,7 +3975,7 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
         qualification = case["qualification"]
         candidate = self._project(case)
         for value, label in (
-            (pins, "_ReadPolicyPins"), (qualification, "_ReadQualification"),
+            (pins, "_ReadPolicyPins"), (pins.marker, "_ReadMarker"), (qualification, "_ReadQualification"),
             (qualification.hops[0], "_ReadHop"), (qualification.hops[0].declarations[0], "_ReadDeclaration"),
             (candidate, "_ReadConfigCandidate"),
         ):
