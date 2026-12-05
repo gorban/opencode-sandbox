@@ -149,6 +149,7 @@ MAX_DETAIL_BYTES = 1200
 
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9_.:/@+-]{1,128}$", re.ASCII)
 SURFACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", re.ASCII)
+_SURFACE_UID_RE = re.compile(r"^surf_[0-9a-f]{32}$", re.ASCII)
 CURSOR_RE = re.compile(r"^[A-Za-z0-9_.-]{3,512}$", re.ASCII)
 _FORBIDDEN_CONTENT_RE = re.compile(
     r"<[/?!a-zA-Z]"
@@ -195,6 +196,9 @@ _FIELD_TEXT = "text"
 _FIELD_CHIPS = "chips"
 _FIELD_CHIP_KIND = "chip_kind"
 _FIELD_TARGET_ID = "target_id"
+_FIELD_TARGET_ADDR = "target_addr"
+_FIELD_TARGET_INC = "target_incarnation_id"
+_CHIP_OPEN_INBOX_ITEM = "open_inbox_item"
 _FIELD_CONTENT_DIGEST = "content_digest"
 _FIELD_SURFACE_UID = "surface_uid"
 _FIELD_WORKFLOW_RUN_ID = "workflow_run_id"
@@ -820,6 +824,119 @@ def _verify_row_pairing_invariants(
     return scope_id
 
 
+def _target_in_live_subtree(
+    target: tuple[str, str],
+    live_subtree_targets: frozenset[tuple[str, str]],
+) -> bool:
+    sandbox_addr, incarnation_id = target
+    try:
+        validate_opaque_id(incarnation_id, label="incarnation_id")
+    except WorkflowSchemaError:
+        return False
+    for live_addr, live_inc in live_subtree_targets:
+        if live_addr == sandbox_addr and live_inc.isascii() and hmac.compare_digest(live_inc, incarnation_id):
+            return True
+    return False
+
+
+class SqliteSurfaceTargetResolver:
+    """Production SQLite + live-target-registry resolver for overlay lane_ref and action_chips."""
+
+    def __init__(
+        self,
+        store: WorkflowStore,
+        *,
+        target_registry: (
+            Callable[[Literal["workflow_run", "project"], str, str, str], tuple[str, str] | None] | None
+        ) = None,
+    ) -> None:
+        self._store = store
+        self._target_registry = target_registry
+
+    def _lookup_lane_in_db(self, run_id: str, lane_ref: str) -> tuple[str, str] | None:
+        with self._store.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT target_addr, target_incarnation_id
+                  FROM workflow_lane_state
+                 WHERE run_id = ? AND lane_key = ?
+                   AND status IN ('active', 'lane_paused')
+                """,
+                (run_id, lane_ref),
+            ).fetchone()
+        if row is None or row[_FIELD_TARGET_ADDR] is None or row[_FIELD_TARGET_INC] is None:
+            return None
+        return str(row[_FIELD_TARGET_ADDR]), str(row[_FIELD_TARGET_INC])
+
+    def is_lane_authorized_for_scope(
+        self,
+        *,
+        scope_kind: Literal["workflow_run", "project"],
+        scope_id: str,
+        lane_ref: str,
+        live_subtree_targets: frozenset[tuple[str, str]],
+    ) -> bool:
+        resolved: tuple[str, str] | None = None
+        if scope_kind == SCOPE_WORKFLOW_RUN:
+            resolved = self._lookup_lane_in_db(scope_id, lane_ref)
+        if resolved is None and self._target_registry is not None:
+            resolved = self._target_registry(scope_kind, scope_id, _FIELD_LANE_REF, lane_ref)
+        return resolved is not None and _target_in_live_subtree(resolved, live_subtree_targets)
+
+    def _authorize_inbox_chip(
+        self,
+        *,
+        scope_kind: Literal["workflow_run", "project"],
+        scope_id: str,
+        item_id: str,
+        live_subtree_targets: frozenset[tuple[str, str]],
+    ) -> bool:
+        with self._store.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT workflow_run_id, owner_scope, target_addr, target_incarnation_id
+                  FROM human_inbox_items
+                 WHERE item_id = ?
+                """,
+                (item_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        if scope_kind == SCOPE_WORKFLOW_RUN:
+            if row[_FIELD_WORKFLOW_RUN_ID] is None or str(row[_FIELD_WORKFLOW_RUN_ID]) != scope_id:
+                return False
+        elif str(row["owner_scope"]) != f"project:{scope_id}":
+            return False
+        t_addr = row[_FIELD_TARGET_ADDR]
+        t_inc = row[_FIELD_TARGET_INC]
+        if t_addr is None and t_inc is None:
+            return True
+        if t_addr is None or t_inc is None:
+            return False
+        return _target_in_live_subtree((str(t_addr), str(t_inc)), live_subtree_targets)
+
+    def is_chip_target_authorized_for_scope(
+        self,
+        *,
+        scope_kind: Literal["workflow_run", "project"],
+        scope_id: str,
+        chip_kind: Literal["open_thread", "open_pty_observe", "open_diff", "open_inbox_item"],
+        target_id: str,
+        live_subtree_targets: frozenset[tuple[str, str]],
+    ) -> bool:
+        if chip_kind == _CHIP_OPEN_INBOX_ITEM:
+            return self._authorize_inbox_chip(
+                scope_kind=scope_kind,
+                scope_id=scope_id,
+                item_id=target_id,
+                live_subtree_targets=live_subtree_targets,
+            )
+        if self._target_registry is None:
+            return False
+        resolved = self._target_registry(scope_kind, scope_id, chip_kind, target_id)
+        return resolved is not None and _target_in_live_subtree(resolved, live_subtree_targets)
+
+
 def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
     scope_kind, owner_kind, source_label = _parse_verified_enums(row)
     wf_run_id = str(row[_FIELD_WORKFLOW_RUN_ID]) if row[_FIELD_WORKFLOW_RUN_ID] is not None else None
@@ -837,7 +954,15 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         raise WorkflowPolicyError(ERR_SURFACE_INTEGRITY_FAILED, "Stored surface JSON exceeds byte cap")
     max_prio = MAX_OVERLAY_PRIORITY if owner_kind == OWNER_ORCHESTRATOR_OVERLAY else MAX_SURFACE_PRIORITY
     try:
+        validate_opaque_id(scope_id, label=_FIELD_SCOPE_ID)
         surface_id = _validate_surface_id(str(row[_FIELD_SURFACE_ID]))
+        stored_uid = str(row[_FIELD_SURFACE_UID])
+        if _SURFACE_UID_RE.fullmatch(stored_uid) is None:
+            raise WorkflowSchemaError("INVALID_SURFACE_UID", "Invalid stored surface_uid")
+        stored_digest = validate_hex_sha256(str(row[_FIELD_CONTENT_DIGEST]), label=_FIELD_CONTENT_DIGEST)
+        owner_principal = str(row[_FIELD_OWNER_PRINCIPAL])
+        if not owner_principal or not owner_principal.isascii():
+            raise WorkflowSchemaError("INVALID_OWNER_PRINCIPAL", "Invalid stored owner_principal")
         component_kind = str(row["component_kind"])
         title = _validate_plain_text(
             str(row[_FIELD_TITLE]), label=_FIELD_TITLE, max_cp=MAX_TITLE_CP, max_bytes=MAX_TITLE_BYTES
@@ -847,7 +972,7 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         )
         spec_obj = _validate_spec_obj(json.loads(raw_spec), owner_kind=owner_kind)
         state_obj = validate_surface_state(component_kind, json.loads(raw_state), owner_kind=owner_kind)
-    except (ValueError, WorkflowSchemaError) as exc:
+    except (ValueError, TypeError, WorkflowSchemaError) as exc:
         raise WorkflowPolicyError(ERR_SURFACE_INTEGRITY_FAILED, "Stored surface failed schema validation") from exc
     expected_uid = compute_surface_uid(
         scope_kind=scope_kind,
@@ -855,7 +980,6 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         owner_kind=owner_kind,
         surface_id=surface_id,
     )
-    stored_uid = str(row[_FIELD_SURFACE_UID])
     if not hmac.compare_digest(expected_uid, stored_uid):
         raise WorkflowPolicyError(ERR_SURFACE_INTEGRITY_FAILED, "Stored surface_uid mismatch")
     expected_digest = compute_surface_content_digest(
@@ -871,7 +995,6 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         spec_obj=spec_obj,
         state_obj=state_obj,
     )
-    stored_digest = str(row[_FIELD_CONTENT_DIGEST])
     if not hmac.compare_digest(expected_digest, stored_digest):
         raise WorkflowPolicyError(ERR_SURFACE_INTEGRITY_FAILED, "Stored surface content_digest mismatch")
     return SurfaceRecord(
@@ -881,7 +1004,7 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         project_id=proj_id,
         surface_id=surface_id,
         owner_kind=owner_kind,
-        owner_principal=str(row[_FIELD_OWNER_PRINCIPAL]),
+        owner_principal=owner_principal,
         source_label=source_label,
         component_kind=component_kind,
         title=title,
@@ -921,6 +1044,36 @@ class SurfaceService:
         self._degraded_checker = degraded_checker
         self._canary_scanner = canary_scanner
         self._live_targets_provider = live_targets_provider
+
+    @classmethod
+    def for_production(
+        cls,
+        store: WorkflowStore,
+        *,
+        clock: ClockPort,
+        lease_port: WorkflowLeasePort,
+        target_registry: (
+            Callable[[Literal["workflow_run", "project"], str, str, str], tuple[str, str] | None] | None
+        ) = None,
+        live_targets_provider: (
+            Callable[[Literal["workflow_run", "project"], str], frozenset[tuple[str, str]]] | None
+        ) = None,
+        policy: SurfacePolicyConfig = SurfacePolicyConfig(),
+        degraded_checker: Callable[[], bool] | None = None,
+        canary_scanner: OverlapCanaryScannerPort | None = None,
+    ) -> "SurfaceService":
+        """Construct a production SurfaceService wired with SqliteSurfaceTargetResolver."""
+        resolver = SqliteSurfaceTargetResolver(store, target_registry=target_registry)
+        return cls(
+            store,
+            clock=clock,
+            target_resolver=resolver,
+            lease_port=lease_port,
+            policy=policy,
+            degraded_checker=degraded_checker,
+            canary_scanner=canary_scanner,
+            live_targets_provider=live_targets_provider,
+        )
 
     def _assert_not_degraded(self) -> None:
         if self._degraded_checker is not None and self._degraded_checker():
@@ -1440,9 +1593,9 @@ class SurfaceService:
             )
         if str(existing[_FIELD_OWNER_KIND]) != OWNER_ORCHESTRATOR_OVERLAY:
             raise WorkflowPolicyError(ERR_SURFACE_IMMUTABLE_OWNER, "Cannot mutate workflow_default surface")
-        if not hmac.compare_digest(str(existing[_FIELD_OWNER_PRINCIPAL]), caller.principal.identifier):
-            raise WorkflowAuthError(ERR_SURFACE_NOT_OWNER, "Caller does not own target overlay surface")
         verified = _row_to_verified_record(existing)
+        if not hmac.compare_digest(verified.owner_principal, caller.principal.identifier):
+            raise WorkflowAuthError(ERR_SURFACE_NOT_OWNER, "Caller does not own target overlay surface")
         if verified.surface_revision != exp_rev:
             raise WorkflowStaleError(ERR_SURFACE_REVISION_CONFLICT, "Stale surface_revision")
         if not hmac.compare_digest(verified.content_digest, exp_digest):
@@ -1941,3 +2094,31 @@ class SurfaceService:
             cursor=cursor,
             live_subtree_targets=live_subtree_targets,
         )
+
+
+def build_surface_service(
+    store: WorkflowStore,
+    *,
+    clock: ClockPort,
+    lease_port: WorkflowLeasePort,
+    target_registry: (
+        Callable[[Literal["workflow_run", "project"], str, str, str], tuple[str, str] | None] | None
+    ) = None,
+    live_targets_provider: (
+        Callable[[Literal["workflow_run", "project"], str], frozenset[tuple[str, str]]] | None
+    ) = None,
+    policy: SurfacePolicyConfig = SurfacePolicyConfig(),
+    degraded_checker: Callable[[], bool] | None = None,
+    canary_scanner: OverlapCanaryScannerPort | None = None,
+) -> SurfaceService:
+    """Host factory constructing a production SurfaceService backed by SqliteSurfaceTargetResolver."""
+    return SurfaceService.for_production(
+        store,
+        clock=clock,
+        lease_port=lease_port,
+        target_registry=target_registry,
+        live_targets_provider=live_targets_provider,
+        policy=policy,
+        degraded_checker=degraded_checker,
+        canary_scanner=canary_scanner,
+    )

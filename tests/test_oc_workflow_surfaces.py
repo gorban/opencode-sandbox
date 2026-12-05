@@ -82,6 +82,7 @@ from oc_workflow.surfaces import (
     SOURCE_BUILTIN,
     SOURCE_OPERATOR,
     SOURCE_ORCHESTRATOR,
+    SqliteSurfaceTargetResolver,
     SurfacePolicyConfig,
     SurfaceService,
     WITHHELD_REASONS,
@@ -90,8 +91,10 @@ from oc_workflow.surfaces import (
     _encode_surface_cursor,
     _parse_verified_enums,
     _row_to_verified_record,
+    _target_in_live_subtree,
     _validate_spec_obj,
     _verify_row_pairing_invariants,
+    build_surface_service,
     compute_surface_uid,
     make_withheld_wire,
     map_lane_state_for_wire,
@@ -1887,8 +1890,9 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             "source_label": SOURCE_BUILTIN,
             "workflow_run_id": "run_1",
             "project_id": None,
-            "surface_uid": "surf_wrong_uid",
+            "surface_uid": "surf_" + "0" * 32,
             "surface_id": "s1",
+            "owner_principal": "system:workflow_engine",
             "component_kind": "status_card",
             "title": "T",
             "priority": 10,
@@ -1906,6 +1910,227 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             with self.assertRaises(WorkflowPolicyError) as ctx_seq:
                 self.service._next_surface_seq_in_tx(conn)
             self.assertEqual(ctx_seq.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+
+    def test_production_sqlite_resolver_and_corrupted_identity_isolation(self) -> None:
+        _seed_workflow_run(self.store, run_id="run_2", instance_name="inst-2")
+        # Seed workflow_lane_state + human_inbox_items (run-scoped, cross-run, project-scoped, half-target)
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq, spawns_used,
+                    iteration_counts_json, status, target_addr, target_incarnation_id, updated_at_us
+                ) VALUES ('run_1', 'lane-live', 'impl', 'impl.s1', 1, 1, '{}', 'active', 'sb-1', 'inc-1', 1000)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq, spawns_used,
+                    iteration_counts_json, status, target_addr, target_incarnation_id, updated_at_us
+                ) VALUES ('run_1', 'lane-stale', 'impl', 'impl.s2', 1, 1, '{}', 'active', 'sb-1', 'inc-old', 1000)
+                """
+            )
+            for item_id, owner_scope, wf_run_id, t_addr, t_inc in (
+                ("item-run1-lane", "run:run_1", "run_1", "sb-1", "inc-1"),
+                ("item-run1-notgt", "run:run_1", "run_1", None, None),
+                ("item-run1-half", "run:run_1", "run_1", "sb-1", None),
+                ("item-run2-other", "run:run_2", "run_2", "sb-1", "inc-1"),
+                ("item-proj1", "project:proj-1", None, "sb-1", "inc-1"),
+                ("item-proj2", "project:proj-2", None, "sb-1", "inc-1"),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO human_inbox_items (
+                        item_id, item_revision, content_digest, review_pin_v2_sha256,
+                        kind, severity, priority_rank, owner_scope, source_kind, source_id,
+                        source_label, lane_paused, awakeable_ref, status, workflow_run_id,
+                        target_addr, target_incarnation_id, title, summary_md, evidence_json,
+                        actions_json, created_at_us, updated_at_us, gate_kind, audience_role
+                    ) VALUES (?, 1, ?, ?, 'advisory', 'normal', 50, ?, 'orchestrator_advisory',
+                              'orch-1', 'proposed-by-o', 0, NULL, 'open', ?, ?, ?, 'Title',
+                              'Summary', '{}', '["ack"]', 1000, 1000, 'decision', 'operator_only')
+                    """,
+                    (item_id, "a" * 64, "b" * 64, owner_scope, wf_run_id, t_addr, t_inc),
+                )
+
+        reg_map: dict[tuple[str, str, str, str], tuple[str, str]] = {
+            (SCOPE_WORKFLOW_RUN, "run_1", "open_thread", "th-live"): ("sb-1", "inc-1"),
+            (SCOPE_WORKFLOW_RUN, "run_1", "open_thread", "th-stale"): ("sb-1", "inc-old"),
+            (SCOPE_WORKFLOW_RUN, "run_1", "open_thread", "th-out"): ("sb-other", "inc-9"),
+            (SCOPE_PROJECT, "proj-1", "lane_ref", "proj-lane-1"): ("sb-1", "inc-1"),
+        }
+        live_targets = frozenset({("sb-1", "inc-1")})
+        prod_svc = build_surface_service(
+            self.store,
+            clock=self.clock,
+            lease_port=self.lease_port,
+            target_registry=lambda sk, sid, tk, tid: reg_map.get((sk, sid, tk, tid)),
+            live_targets_provider=lambda _sk, _sid: live_targets,
+            policy=SurfacePolicyConfig(
+                orchestrator_overlays_enabled=True,
+                orchestrator_project_overlays_enabled=True,
+            ),
+        )
+
+        # Authorized lane_ref + chips succeed via production resolver
+        prod_svc.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="prod-lanes",
+            component_kind="lane_health_matrix",
+            title="Live Lanes",
+            priority=100,
+            state={"lanes": [{"lane_ref": "lane-live", "state": "Active"}]},
+        )
+        prod_svc.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="prod-chips",
+            component_kind="action_chips",
+            title="Live Chips",
+            priority=90,
+            state={
+                "chips": [
+                    {"chip_kind": "open_thread", "target_id": "th-live"},
+                    {"chip_kind": "open_inbox_item", "target_id": "item-run1-lane"},
+                    {"chip_kind": "open_inbox_item", "target_id": "item-run1-notgt"},
+                ]
+            },
+        )
+        prod_svc.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_PROJECT,
+            workflow_run_id=None,
+            project_id="proj-1",
+            surface_id="prod-proj-lanes",
+            component_kind="lane_health_matrix",
+            title="Proj Lanes",
+            priority=80,
+            state={"lanes": [{"lane_ref": "proj-lane-1", "state": "Active"}]},
+        )
+        prod_svc.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_PROJECT,
+            workflow_run_id=None,
+            project_id="proj-1",
+            surface_id="prod-proj-chips",
+            component_kind="action_chips",
+            title="Proj Chips",
+            priority=70,
+            state={"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-proj1"}]},
+        )
+
+        # Stale incarnation, out-of-subtree, cross-run/cross-project/missing/half-target inbox IDOR all fail closed
+        for bad_state_kind, bad_state in (
+            ("lane_health_matrix", {"lanes": [{"lane_ref": "lane-stale", "state": "Stale"}]}),
+            ("lane_health_matrix", {"lanes": [{"lane_ref": "lane-missing", "state": "Missing"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_thread", "target_id": "th-stale"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_thread", "target_id": "th-out"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-run2-other"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-missing"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-run1-half"}]}),
+        ):
+            with self.assertRaises(WorkflowAuthError) as ctx_bad:
+                prod_svc.upsert_orchestrator_overlay(
+                    self.caller,
+                    scope_kind=SCOPE_WORKFLOW_RUN,
+                    workflow_run_id="run_1",
+                    project_id=None,
+                    surface_id="bad-ov",
+                    component_kind=bad_state_kind,
+                    title="Bad",
+                    priority=10,
+                    state=bad_state,
+                )
+            self.assertEqual(ctx_bad.exception.code, ERR_SURFACE_TARGET_FORBIDDEN)
+
+        with self.assertRaises(WorkflowAuthError) as ctx_proj_idor:
+            prod_svc.upsert_orchestrator_overlay(
+                self.caller,
+                scope_kind=SCOPE_PROJECT,
+                workflow_run_id=None,
+                project_id="proj-1",
+                surface_id="bad-proj-idor",
+                component_kind="action_chips",
+                title="Cross proj",
+                priority=10,
+                state={"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-proj2"}]},
+            )
+        self.assertEqual(ctx_proj_idor.exception.code, ERR_SURFACE_TARGET_FORBIDDEN)
+
+        # Resolver without target_registry fails closed on open_thread; invalid incarnation_id returns False
+        no_reg = SqliteSurfaceTargetResolver(self.store)
+        self.assertFalse(
+            no_reg.is_chip_target_authorized_for_scope(
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                scope_id="run_1",
+                chip_kind="open_thread",
+                target_id="th-live",
+                live_subtree_targets=live_targets,
+            )
+        )
+        self.assertFalse(_target_in_live_subtree(("sb-1", "bad inc!"), live_targets))
+
+        # Read-time rotation: passing rotated incarnation omits stale lane/chip entries cleanly
+        dummy: Any = object()
+        adapter = DashboardWireAdapter(store=self.store, engine=dummy, inbox=dummy, surfaces=prod_svc)
+        rotated = frozenset({("sb-1", "inc-2")})
+        p_l = adapter.run_surfaces_page(self.operator, run_id="run_1", live_subtree_targets=rotated)
+        p_c = adapter.run_surfaces_page(
+            self.operator, run_id="run_1", cursor=p_l["next_cursor"], live_subtree_targets=rotated
+        )
+        self.assertEqual(p_l["surface"]["lanes"], [])
+        self.assertEqual(len(p_c["surface"]["chips"]), 1)  # only run-level item-run1-notgt remains
+
+        # P3: corrupted stored identity rows (non-ASCII surface_uid, non-ASCII owner_principal)
+        # MUST be isolated during pagination without crashing valid sibling surfaces
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO dashboard_surfaces (
+                    surface_uid, scope_kind, workflow_run_id, project_id, surface_id,
+                    owner_kind, owner_principal, source_label, component_kind, title,
+                    priority, surface_revision, content_digest, spec_json, state_json,
+                    surface_seq, created_at_us, updated_at_us
+                ) VALUES ('surf_nonascii_\u00e9', 'workflow_run', 'run_1', NULL, 'bad-uid-row',
+                          'orchestrator_overlay', 'orch-1', 'orchestrator', 'status_card', 'Bad',
+                          450, 1, ?, '{"schema_version":"oc-ui@1"}', '{"status":"Ok","detail":"D"}',
+                          500, 1000, 1000)
+                """,
+                ("a" * 64,),
+            )
+            conn.execute(
+                """
+                INSERT INTO dashboard_surfaces (
+                    surface_uid, scope_kind, workflow_run_id, project_id, surface_id,
+                    owner_kind, owner_principal, source_label, component_kind, title,
+                    priority, surface_revision, content_digest, spec_json, state_json,
+                    surface_seq, created_at_us, updated_at_us
+                ) VALUES (?, 'workflow_run', 'run_1', NULL, 'bad-owner-row',
+                          'orchestrator_overlay', 'orch-\u00e9', 'orchestrator', 'status_card', 'Bad',
+                          440, 1, ?, '{"schema_version":"oc-ui@1"}', '{"status":"Ok","detail":"D"}',
+                          501, 1000, 1000)
+                """,
+                (
+                    compute_surface_uid(
+                        scope_kind=SCOPE_WORKFLOW_RUN,
+                        scope_id="run_1",
+                        owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+                        surface_id="bad-owner-row",
+                    ),
+                    "a" * 64,
+                ),
+            )
+        page_isolated = prod_svc.page_run_surfaces_for_wire(self.operator, run_id="run_1")
+        self.assertEqual(page_isolated.surface_count, 2)
+        self.assertEqual(page_isolated.surfaces_unprojectable, 2)
+        assert page_isolated.surface is not None
+        self.assertEqual(page_isolated.surface["surface_id"], "prod-lanes")
 
 
 if __name__ == "__main__":
