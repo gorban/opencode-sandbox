@@ -84,7 +84,7 @@ FLAG_NETNS = "--netns"
 FLAG_NONE = "none"
 SHORT_BOOL_FLAGS = frozenset({"d", "q", "f", "4", "6"})
 SHORT_VALUE_FLAGS = frozenset({
-    "l", "c", "I", "F", "p", "P", "m", "a", "n", "M", "g", "i", "o", "D", "S", "H",
+    "l", "I", "P", "m", "a", "n", "M", "g", "i", "o", "D", "S", "H",
 })
 SHORT_FWD_FLAGS = frozenset({"t", "T", "u", "U"})
 LONG_BOOL_FLAGS = frozenset({
@@ -100,7 +100,6 @@ LONG_BOOL_FLAGS = frozenset({
     "--no-ndp",
     "--no-dhcpv6",
     "--no-ra",
-    "--freebind",
     FLAG_NO_MAP_GW,
     "--chroot-fallback",
     "--ipv4-only",
@@ -116,11 +115,7 @@ LONG_VALUE_FLAGS = frozenset({
     "--stats",
     "--log-file",
     "--log-size",
-    "--runas",
-    "--conf-path",
     "--ns-ifname",
-    "--fd",
-    "--pcap",
     "--pid",
     "--mtu",
     "--address",
@@ -1107,12 +1102,12 @@ def validate_host_netns_path(
         walk = host_tools.trusted_walk(
             key_path, sb_roots, check_ancestor_modes=True, follow_final=False
         )
-    except host_tools.HostToolsError as exc:
+        if walk.leaf != key_path:
+            raise NetVerifyError(f"sandbox_key path mismatch: {sandbox_key!r}")
+        runtime_st = os.lstat(runtime_dir)
+        netns_st = os.lstat(expected_dir)
+    except (host_tools.HostToolsError, OSError) as exc:
         raise NetVerifyError(f"untrusted sandbox_key path: {exc}") from exc
-    if walk.leaf != key_path:
-        raise NetVerifyError(f"sandbox_key path mismatch: {sandbox_key!r}")
-    runtime_st = os.lstat(runtime_dir)
-    netns_st = os.lstat(expected_dir)
     if (
         not stat.S_ISDIR(runtime_st.st_mode)
         or runtime_st.st_uid != uid
@@ -1145,12 +1140,12 @@ def verify_trusted_pasta_exe(
         walk = host_tools.trusted_walk(
             target, sb_roots, check_ancestor_modes=True, follow_final=True
         )
-    except host_tools.HostToolsError as exc:
+        resolved = walk.leaf
+        if resolved is None:
+            raise NetVerifyError(f"missing pasta binary: {target}")
+        info = os.stat(resolved)
+    except (host_tools.HostToolsError, OSError) as exc:
         raise NetVerifyError(f"untrusted pasta binary path: {exc}") from exc
-    resolved = walk.leaf
-    if resolved is None:
-        raise NetVerifyError(f"missing pasta binary: {target}")
-    info = os.stat(resolved)
     if not stat.S_ISREG(info.st_mode):
         raise NetVerifyError(f"pasta binary is not a regular file: {target}")
     if info.st_uid != expected_owner_uid or (info.st_mode & 0o022) != 0:
@@ -1170,8 +1165,16 @@ def _read_proc_cmdline(cmdline_path: Path) -> list[str]:
 
 
 def _candidate_references_netns(argv: Sequence[str], sandbox_key: str) -> bool:
-    key_name = Path(sandbox_key).name
-    return any(tok == sandbox_key or key_name in tok for tok in argv[1:])
+    eq_token = f"{FLAG_NETNS}={sandbox_key}"
+    for index in range(1, len(argv)):
+        tok = argv[index]
+        if tok == "--":
+            return False
+        if tok == eq_token or (
+            tok == FLAG_NETNS and index + 1 < len(argv) and argv[index + 1] == sandbox_key
+        ):
+            return True
+    return False
 
 
 def _match_pasta_candidate(

@@ -633,7 +633,7 @@ try:
     if not isinstance(bindings, dict): raise ValueError("invalid bindings")
     actual = []
     for key, values in bindings.items():
-        m = re.fullmatch(r"([0-9]+)/tcp", key)
+        m = re.fullmatch(r"([1-9][0-9]*)/tcp", key, re.ASCII)
         if not m or not isinstance(values, list): raise ValueError("unsupported binding")
         target = int(m.group(1))
         if not 1 <= target <= 65535: raise ValueError("invalid pod port")
