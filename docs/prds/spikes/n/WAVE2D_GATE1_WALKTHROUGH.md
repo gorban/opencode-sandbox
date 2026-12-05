@@ -177,7 +177,9 @@ def schedule_next_step_v2(*, run_id=None):
     _, wall_now, boot_now, boot_id = read_clock_bracket(clock)  # 4-tuple return
     external_acquired: list[SelectedRouteReservation] = []
 
-    try:
+    if isinstance(quota_ledger, TransactionalQuotaLedgerPort) or plan.route_kind == "synthetic":
+        # Production single-TX path (SqliteQuotaLedger or $0 synthetic):
+        # Everything commits or rolls back atomically in ONE BEGIN IMMEDIATE tx.
         with store.write_tx() as conn:  # BEGIN IMMEDIATE
             # 1. Select candidate (run, lane, pending step) ordered deterministically.
             # 2. _verify_run_lease_in_tx(conn, run, now_us=wall_now, boottime_us=boot_now, boot_id=boot_id)
@@ -195,18 +197,15 @@ def schedule_next_step_v2(*, run_id=None):
             #    idempotency_key = _compute_idempotency_key(run_id, lane_key, step_id, attempt_no),
             #    dispatch_nonce = secrets.token_hex(12).
             #    If attempt_no > step.max_attempts: fail step & settle terminal/on_failure.
-            # 7. Read active outputs in tx:
-            #      stage_outputs = read_stage_outputs_in_tx(conn, run_id=run_id, lane_key=lane_key)
-            # 8. Resolve & verify typed bindings against pinned plan (single-lane or per-branch).
-            # 9. Route selection & durable quota reservation for LLM stages (ship_lane, scout_lane,
+            # 7. Read active outputs in tx (read_stage_outputs_in_tx) & resolve typed bindings.
+            # 8. Route selection & durable quota reservation for LLM stages (ship_lane, scout_lane,
             #    parallel_lanes branches):
             #      - Unique per-dispatch QuotaLedger key:
             #        quota_idem_key = f"{idempotency_key}:{slot_id}:{branch_id or ''}:{subagent_id or ''}:{spawn_seq}:{dispatch_nonce}"
             #      - Look up unconsumed workflow_route_picks row by
             #        (run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq=0)
             #        when pool.selection_policy == "orchestrator_pick_from_pool".
-            #      - Production path (SqliteQuotaLedger implements TransactionalQuotaLedgerPort):
-            #        StageRouteSelector.select_stage_or_subagent_route_in_tx(conn, ...) calls
+            #      - StageRouteSelector.select_stage_or_subagent_route_in_tx(conn, ...) calls
             #        quota_ledger.reserve_in_tx(
             #            conn, run_id=run_id, route_id=..., max_cost_microusd=...,
             #            idempotency_key=quota_idem_key,
@@ -215,25 +214,38 @@ def schedule_next_step_v2(*, run_id=None):
             #        (non-null reservation_id; provider launch boundary NOT yet crossed),
             #        appends workflow.route_selected + audit_log, and consumes the pick row
             #        atomically inside this SAME BEGIN IMMEDIATE tx.
-            #      - External non-SQLite QuotaLedgerPort path (3-step commit boundary, §2.1):
-            #        Tx 1 commits status='pending_reserve' (quota_idem_key PK, reservation_id=NULL)
-            #        BEFORE releasing the SQLite write lock; then invokes idempotent
-            #        quota_ledger.reserve(...) OUTSIDE any SQLite tx (appending admitted rows to
-            #        external_acquired); then Tx 2 updates status -> 'reserved_unstarted' with
-            #        reservation_id, appends audit_log, and advances workflow_steps -> 'leased'.
             #      - (Existing StageRouteSelector.select_stage_or_subagent_route stays intact
             #         and backward-compatible for Wave 2C callers.)
-            # 10. For step_kind == 'execute': transition workflow_steps -> 'leased', insert
-            #     step_idempotency_keys(outcome_status='leased', ...), build immutable
-            #     LaneLaunchSpec(s), and return LeasedStepDispatchV2.
-            #     (human_gate_async steps already have step_kind == 'await_human_gate' at insert
-            #     and transition pending -> 'awaiting_gate' via the gate-posting path,
-            #     strictly preserving store.py:575-576 CHECK constraints.)
+            # 9. For step_kind == 'execute': transition workflow_steps -> 'leased', insert
+            #    step_idempotency_keys(outcome_status='leased', ...), build immutable
+            #    LaneLaunchSpec(s), and return LeasedStepDispatchV2.
+            #    (human_gate_async steps already have step_kind == 'await_human_gate' at insert
+            #    and transition pending -> 'awaiting_gate' via the gate-posting path,
+            #    strictly preserving store.py:575-576 CHECK constraints.)
+        return dispatch
+
+    # External non-SQLite QuotaLedgerPort path (strict 3-step commit boundary, §2.1):
+    # Step 1 (Tx 1 -> COMMIT BEFORE external call): verify fences, resolve bindings,
+    # and commit status='pending_reserve' rows (quota_idem_key PK, reservation_id=NULL).
+    with store.write_tx() as conn:  # BEGIN IMMEDIATE (Tx 1)
+        pending_intents = _prepare_and_commit_pending_reserve_intents_in_tx(conn, ...)
+
+    try:
+        # Step 2 (OUTSIDE any SQLite tx): call idempotent quota_ledger.reserve(...) per intent.
+        # On refusal: mark intent row status='released' (reservation_id=NULL) in a short tx.
+        # On admission: append to external_acquired.
+        external_acquired = _reserve_external_intents(store, quota_ledger, pending_intents, ...)
+
+        # Step 3 (Tx 2 -> COMMIT AFTER external call): re-verify fences, update rows from
+        # 'pending_reserve' -> 'reserved_unstarted' with reservation_id, append
+        # workflow.route_selected + audit_log, consume picks, and advance workflow_steps -> 'leased'.
+        with store.write_tx() as conn:  # BEGIN IMMEDIATE (Tx 2)
+            dispatch = _finalize_external_step_lease_in_tx(conn, external_acquired, ...)
+        return dispatch
     except BaseException:
-        # Non-lossy rollback for external non-SQLite QuotaLedgerPort only
-        # (SqliteQuotaLedger rolls back automatically with SQLite ROLLBACK):
+        # Non-lossy rollback for external non-SQLite QuotaLedgerPort:
         # 1. Durably mark every row in external_acquired as status='pending_release'
-        #    (NEVER deleting or erasing the recovery row).
+        #    (recording reservation_id; NEVER deleting or erasing the recovery row).
         # 2. Attempt quota_ledger.release(res.reservation_id) per item.
         #    - On success: finalize 'pending_release' -> 'released' in SQLite.
         #    - On failure: record workflow.quota_release_deferred audit/log event and
@@ -319,7 +331,7 @@ Every transition of `workflow_runs.status` to **any of the four terminal statuse
 
 | Current Reservation State | Run -> `completed` | Run -> `failed` | Run -> `cancelled` | Run -> `revoked` |
 |---|---|---|---|---|
-| `pending_reserve` | `-> pending_release` -> `release()` -> `released` | `-> pending_release` -> `release()` -> `released` | `-> pending_release` -> `release()` -> `released` | `-> pending_release` -> `release()` -> `released` |
+| `pending_reserve` | Replay idempotent `reserve(idempotency_key=quota_idem_key, ...)`: recovered -> record `reservation_id` -> `pending_release` -> `release()` -> `released`; refused (never admitted) -> `released` (`reservation_id = NULL`); transient/unknown error -> `retained_uncertain` (`reservation_id = NULL`) | Same idempotent `reserve()` recovery -> `released` or `retained_uncertain` | Same idempotent `reserve()` recovery -> `released` or `retained_uncertain` | Same idempotent `reserve()` recovery -> `released` or `retained_uncertain` |
 | `reserved_unstarted` *(never crossed launch boundary)* | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) |
 | `dispatched_inflight` *(crossed launch boundary)* | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` *(never frees unmeasured spend)* | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` *(fences future spend without forgiving uncertain in-flight spend)* |
 | `pending_release` | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* |
@@ -592,7 +604,7 @@ CREATE TABLE IF NOT EXISTS workflow_route_reservations (
     dispatched_at_us            INTEGER CHECK (dispatched_at_us IS NULL OR dispatched_at_us >= 0),
     settled_at_us               INTEGER CHECK (settled_at_us IS NULL OR settled_at_us >= 0),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
-    CHECK (status = 'pending_reserve' OR reservation_id IS NOT NULL)
+    CHECK (status IN ('pending_reserve', 'released', 'retained_uncertain') OR reservation_id IS NOT NULL)
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
