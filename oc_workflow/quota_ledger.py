@@ -8,7 +8,7 @@ import hmac
 import json
 import secrets
 import sqlite3
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from oc_workflow.canonical import (
     check_no_control_or_bidi,
@@ -31,12 +31,14 @@ from oc_workflow.errors import (
     ERR_ROUTE_PICK_LIMIT_EXCEEDED,
     ERR_ROUTE_QUOTA_EXHAUSTED,
     ERR_ROUTE_SLOT_MISMATCH,
+    ERR_STALE_SUPERVISOR_EPOCH,
     WorkflowAuthError,
     WorkflowDegradedError,
     WorkflowLeaseError,
     WorkflowPolicyError,
     WorkflowQuotaConflictError,
     WorkflowSchemaError,
+    WorkflowStaleError,
 )
 from oc_workflow.ports import (
     BootQuotaReconcileReport,
@@ -45,6 +47,7 @@ from oc_workflow.ports import (
     Principal,
     Role,
     RunRoutePickAuthorizerPort,
+    SystemClock,
     TransactionalQuotaLedgerPort,
     WorkflowLeasePort,
     persisted_lease_expiry_reason,
@@ -126,6 +129,14 @@ _MAX_SLOT_ID_LEN = 128
 _MSG_MALFORMED_EXT_RES_ID = (
     "External ledger admitted reservation without valid opaque reservation_id"
 )
+_CODE_DUP_EXT_RES_ID = "DUPLICATE_EXTERNAL_RESERVATION_ID"
+_MSG_DUP_EXT_RES_ID = "External ledger returned a duplicate reservation_id already bound to another key"
+_SCOPE_PREFIX_ROUTE = "route:"
+_SCOPE_PREFIX_RUN = "run:"
+
+
+def _const_eq(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
 def validate_route_slot_id(slot_id: str, *, expected_stage_id: str | None = None) -> str:
@@ -295,13 +306,103 @@ def _sum_settled_for_run_in_tx(conn: sqlite3.Connection, run_id: str) -> int:
 
 
 def _extract_run_cap_from_lease_caps(lease_caps_json: str) -> int | None:
-    caps = json.loads(lease_caps_json)
+    try:
+        caps = json.loads(lease_caps_json)
+    except (ValueError, TypeError) as exc:
+        raise WorkflowPolicyError(
+            "CORRUPT_LEASE_CAPS_JSON", "lease_caps_json is not valid JSON"
+        ) from exc
     if not isinstance(caps, dict):
+        raise WorkflowPolicyError("CORRUPT_LEASE_CAPS_JSON", "lease_caps_json must be a JSON object")
+    if "max_route_spend_microusd" not in caps:
         return None
-    raw = caps.get("max_route_spend_microusd")
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-        return raw
-    return None
+    raw = caps["max_route_spend_microusd"]
+    if type(raw) is not int or raw < 0:
+        raise WorkflowPolicyError(
+            "INVALID_RUN_SPEND_CAP",
+            "max_route_spend_microusd must be a non-negative strict integer",
+        )
+    return raw
+
+
+def _resolve_immutable_run_cap(run_row: Mapping[str, Any]) -> int:
+    col_cap = run_row["max_route_spend_microusd"]
+    if col_cap is not None and (type(col_cap) is not int or col_cap < 0):
+        raise WorkflowPolicyError(
+            "INVALID_RUN_SPEND_CAP",
+            "workflow_runs.max_route_spend_microusd must be a non-negative strict integer",
+        )
+    json_cap = _extract_run_cap_from_lease_caps(str(run_row["lease_caps_json"]))
+    if col_cap is not None and json_cap is not None:
+        if col_cap != json_cap:
+            raise WorkflowPolicyError(
+                "RUN_SPEND_CAP_MISMATCH",
+                "workflow_runs.max_route_spend_microusd disagrees with lease_caps_json",
+            )
+        return col_cap
+    if col_cap is not None:
+        return col_cap
+    if json_cap is not None:
+        return json_cap
+    raise WorkflowPolicyError(
+        "MISSING_RUN_SPEND_CAP",
+        "Run requires an approved immutable max_route_spend_microusd spend cap",
+    )
+
+
+def _verify_active_run_lease_fence_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    wall_now_us: int,
+    boot_now_us: int | None,
+    boot_id: str | None,
+    expected_supervisor_epoch: int | None = None,
+    step_id: str | None = None,
+    lane_key: str | None = None,
+) -> sqlite3.Row:
+    run_row = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
+    if run_row is None:
+        raise WorkflowPolicyError("UNKNOWN_WORKFLOW_RUN", f"Run {run_id!r} not found")
+    if str(run_row["status"]) != "running":
+        raise WorkflowPolicyError(
+            "RUN_NOT_RUNNING",
+            f"Run {run_id!r} is in status {run_row['status']!r}, expected 'running'",
+        )
+    expiry_reason = persisted_lease_expiry_reason(
+        dict(run_row), wall_us=wall_now_us, boottime_us=boot_now_us, boot_id=boot_id
+    )
+    if expiry_reason is not None:
+        raise WorkflowLeaseError("LEASE_EXPIRED", f"Run lease expired ({expiry_reason})")
+    revoked = conn.execute(
+        "SELECT 1 FROM workflow_lease_revocations WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if revoked is not None:
+        raise WorkflowLeaseError("LEASE_REVOKED", "Run lease has been revoked")
+    if expected_supervisor_epoch is not None:
+        require_strict_int(expected_supervisor_epoch, label="expected_supervisor_epoch", min_value=1)
+        meta = conn.execute("SELECT current_epoch FROM supervisor_meta WHERE id = 1").fetchone()
+        if meta is None or int(meta["current_epoch"]) != expected_supervisor_epoch:
+            raise WorkflowStaleError(
+                ERR_STALE_SUPERVISOR_EPOCH,
+                "Reservation rejected due to stale supervisor_epoch",
+            )
+    if step_id is not None:
+        step_row = conn.execute(
+            "SELECT lane_key, status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+            (run_id, step_id),
+        ).fetchone()
+        if (
+            step_row is None
+            or str(step_row["status"]) not in ("pending", "leased")
+            or (lane_key is not None and str(step_row["lane_key"]) != lane_key)
+        ):
+            raise WorkflowPolicyError(
+                "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
+                f"Step {step_id!r} on run {run_id!r} is not in an eligible pending/leased state",
+            )
+    return run_row
 
 
 def _increment_scope_settled_in_tx(
@@ -378,7 +479,7 @@ class SqliteQuotaLedger:
         clock: ClockPort | None = None,
     ) -> None:
         self._store = store
-        self._clock = clock
+        self._clock: ClockPort = clock if clock is not None else SystemClock()
         self._boot_reconciled = False
 
     @property
@@ -391,10 +492,12 @@ class SqliteQuotaLedger:
         self._boot_reconciled = reconciled
 
     def _now_us(self) -> int:
-        if self._clock is not None:
-            _, wall_us, _, _ = read_clock_bracket(self._clock)
-            return wall_us
-        return 0
+        _, wall_us, _, _ = read_clock_bracket(self._clock)
+        return wall_us
+
+    def _clock_bracket(self) -> tuple[int, int, str]:
+        _, wall_us, boot_us, boot_id = read_clock_bracket(self._clock)
+        return wall_us, boot_us, boot_id
 
     def set_budget_limit_in_tx(
         self,
@@ -407,11 +510,11 @@ class SqliteQuotaLedger:
         """Create or update a durable route:<route_id> or run:<run_id> budget ceiling."""
         require_strict_int(limit_microusd, label="limit_microusd", min_value=0)
         require_strict_int(now_us, label="now_us", min_value=0)
-        if budget_scope.startswith("route:"):
-            route_id = validate_route_id(budget_scope[len("route:") :])
+        if budget_scope.startswith(_SCOPE_PREFIX_ROUTE):
+            route_id = validate_route_id(budget_scope.removeprefix(_SCOPE_PREFIX_ROUTE))
             initial_settled = _sum_settled_for_route_in_tx(conn, route_id)
-        elif budget_scope.startswith("run:"):
-            run_id = validate_opaque_id(budget_scope[len("run:") :], label="run_id")
+        elif budget_scope.startswith(_SCOPE_PREFIX_RUN):
+            run_id = validate_opaque_id(budget_scope.removeprefix(_SCOPE_PREFIX_RUN), label="run_id")
             initial_settled = _sum_settled_for_run_in_tx(conn, run_id)
         else:
             raise WorkflowSchemaError(
@@ -433,11 +536,14 @@ class SqliteQuotaLedger:
     def has_headroom(self, route_id: str, needed_microusd: int) -> bool:
         validate_route_id(route_id)
         require_strict_int(needed_microusd, label="needed_microusd", min_value=0)
+        if not self._boot_reconciled:
+            return False
         with self._store.read_conn() as conn:
             row = conn.execute(_SQL_SELECT_BUDGET_BY_SCOPE, (_route_budget_scope(route_id),)).fetchone()
             if row is None:
-                return True
-            used = int(row["settled_microusd"]) + _sum_active_reserved_for_route_in_tx(conn, route_id)
+                return False
+            settled = max(int(row["settled_microusd"]), _sum_settled_for_route_in_tx(conn, route_id))
+            used = settled + _sum_active_reserved_for_route_in_tx(conn, route_id)
             return used + needed_microusd <= int(row["limit_microusd"])
 
     def _check_existing_idempotent_reserve(
@@ -450,7 +556,7 @@ class SqliteQuotaLedger:
         max_cost_microusd: int,
     ) -> tuple[QuotaReservation | None, bool]:
         existing = conn.execute(
-            "SELECT reservation_id, run_id, route_id, reserved_microusd "
+            "SELECT reservation_id, run_id, route_id, reserved_microusd, status "
             "FROM workflow_route_reservations WHERE quota_idem_key = ?",
             (idempotency_key,),
         ).fetchone()
@@ -461,58 +567,69 @@ class SqliteQuotaLedger:
             or str(existing["route_id"]) != route_id
             or int(existing["reserved_microusd"]) != max_cost_microusd
         ):
-            raise WorkflowPolicyError(
+            raise WorkflowQuotaConflictError(
                 "QUOTA_IDEM_KEY_MISMATCH",
                 f"quota_idem_key {idempotency_key!r} bound to different (run_id, route_id, max_cost)",
             )
-        if existing["reservation_id"] is None:
+        st = str(existing["status"])
+        if st == STATUS_PENDING_RESERVE and existing["reservation_id"] is None:
             return None, True
-        return (
-            QuotaReservation(
-                admitted=True,
-                reservation_id=str(existing["reservation_id"]),
-                reserved_microusd=int(existing["reserved_microusd"]),
-            ),
-            False,
+        if st == STATUS_RESERVED_UNSTARTED and existing["reservation_id"] is not None:
+            return (
+                QuotaReservation(
+                    admitted=True,
+                    reservation_id=str(existing["reservation_id"]),
+                    reserved_microusd=int(existing["reserved_microusd"]),
+                ),
+                False,
+            )
+        raise WorkflowQuotaConflictError(
+            "QUOTA_IDEM_KEY_TERMINAL_OR_ACTIVE",
+            f"Cannot replay quota_idem_key {idempotency_key!r} from status {st!r}",
         )
 
     def _check_route_and_run_ceilings_in_tx(
         self,
         conn: sqlite3.Connection,
         *,
-        run_id: str,
+        run_row: Mapping[str, Any],
         route_id: str,
-        lease_caps_json: str,
         max_cost_microusd: int,
         exclude_idem_key: str | None = None,
     ) -> str | None:
+        run_id = str(run_row["run_id"])
         route_row = conn.execute(
             _SQL_SELECT_BUDGET_BY_SCOPE, (_route_budget_scope(route_id),)
         ).fetchone()
-        if route_row is not None:
-            route_used = int(route_row["settled_microusd"]) + _sum_active_reserved_for_route_in_tx(
-                conn, route_id, exclude_idem_key=exclude_idem_key
+        if route_row is None:
+            raise WorkflowPolicyError(
+                "MISSING_ROUTE_BUDGET",
+                f"Route {route_id!r} has no approved budget row in workflow_quota_budgets",
             )
-            if route_used + max_cost_microusd > int(route_row["limit_microusd"]):
-                return _REASON_ROUTE_BUDGET_EXHAUSTED
-        run_row = conn.execute(
+        route_settled = max(
+            int(route_row["settled_microusd"]), _sum_settled_for_route_in_tx(conn, route_id)
+        )
+        route_used = route_settled + _sum_active_reserved_for_route_in_tx(
+            conn, route_id, exclude_idem_key=exclude_idem_key
+        )
+        if route_used + max_cost_microusd > int(route_row["limit_microusd"]):
+            return _REASON_ROUTE_BUDGET_EXHAUSTED
+        approved_run_cap = _resolve_immutable_run_cap(run_row)
+        run_budget_row = conn.execute(
             _SQL_SELECT_BUDGET_BY_SCOPE, (_run_budget_scope(run_id),)
         ).fetchone()
-        run_limit: int | None = None
-        run_settled = 0
-        if run_row is not None:
-            run_limit = int(run_row["limit_microusd"])
-            run_settled = int(run_row["settled_microusd"])
+        durable_run_settled = _sum_settled_for_run_in_tx(conn, run_id)
+        if run_budget_row is not None:
+            run_limit = min(int(run_budget_row["limit_microusd"]), approved_run_cap)
+            run_settled = max(int(run_budget_row["settled_microusd"]), durable_run_settled)
         else:
-            run_limit = _extract_run_cap_from_lease_caps(lease_caps_json)
-            if run_limit is not None:
-                run_settled = _sum_settled_for_run_in_tx(conn, run_id)
-        if run_limit is not None:
-            run_used = run_settled + _sum_active_reserved_for_run_in_tx(
-                conn, run_id, exclude_idem_key=exclude_idem_key
-            )
-            if run_used + max_cost_microusd > run_limit:
-                return _REASON_RUN_BUDGET_EXHAUSTED
+            run_limit = approved_run_cap
+            run_settled = durable_run_settled
+        run_used = run_settled + _sum_active_reserved_for_run_in_tx(
+            conn, run_id, exclude_idem_key=exclude_idem_key
+        )
+        if run_used + max_cost_microusd > run_limit:
+            return _REASON_RUN_BUDGET_EXHAUSTED
         return None
 
     def reserve_in_tx(
@@ -523,8 +640,10 @@ class SqliteQuotaLedger:
         route_id: str,
         max_cost_microusd: int,
         idempotency_key: str,
+        expected_supervisor_epoch: int | None = None,
+        step_id: str | None = None,
     ) -> QuotaReservation:
-        """Atomically verify route + run ceilings and mint a reservation_id inside BEGIN IMMEDIATE."""
+        """Atomically verify run/lease fence + route/run ceilings and mint a reservation_id."""
         if not self._boot_reconciled:
             raise WorkflowPolicyError(
                 ERR_QUOTA_LEDGER_NOT_RECONCILED,
@@ -534,6 +653,16 @@ class SqliteQuotaLedger:
         validate_route_id(route_id)
         require_strict_int(max_cost_microusd, label="max_cost_microusd", min_value=0)
         validate_opaque_id(idempotency_key, label="idempotency_key")
+        wall_now, boot_now, boot_id = self._clock_bracket()
+        run_row = _verify_active_run_lease_fence_in_tx(
+            conn,
+            run_id=run_id,
+            wall_now_us=wall_now,
+            boot_now_us=boot_now,
+            boot_id=boot_id,
+            expected_supervisor_epoch=expected_supervisor_epoch,
+            step_id=step_id,
+        )
         replay, has_pending = self._check_existing_idempotent_reserve(
             conn,
             idempotency_key=idempotency_key,
@@ -543,17 +672,10 @@ class SqliteQuotaLedger:
         )
         if replay is not None:
             return replay
-        run_row = conn.execute(
-            "SELECT run_id, lease_caps_json FROM workflow_runs WHERE run_id = ?",
-            (run_id,),
-        ).fetchone()
-        if run_row is None:
-            raise WorkflowPolicyError("UNKNOWN_WORKFLOW_RUN", f"Run {run_id!r} not found")
         exhausted_reason = self._check_route_and_run_ceilings_in_tx(
             conn,
-            run_id=run_id,
+            run_row=run_row,
             route_id=route_id,
-            lease_caps_json=str(run_row["lease_caps_json"]),
             max_cost_microusd=max_cost_microusd,
             exclude_idem_key=idempotency_key if has_pending else None,
         )
@@ -590,10 +712,10 @@ class SqliteQuotaLedger:
                 ERR_QUOTA_SETTLE_CONFLICT,
                 f"Reservation {reservation_id!r} already settled with different cost",
             )
-        if status == STATUS_RELEASED:
+        if status not in (STATUS_DISPATCHED_INFLIGHT, STATUS_PENDING_SETTLE):
             raise WorkflowQuotaConflictError(
                 ERR_QUOTA_SETTLE_CONFLICT,
-                f"Cannot settle already-released reservation {reservation_id!r}",
+                f"Cannot settle reservation {reservation_id!r} from status {status!r}",
             )
         conn.execute(
             """
@@ -711,6 +833,7 @@ class SqliteQuotaLedger:
                     (STATUS_RETAINED_UNCERTAIN, now_us, str(row["quota_idem_key"])),
                 )
                 retained += 1
+        self._reconcile_budget_settled_totals_in_tx(conn, now_us=now_us)
         return BootQuotaReconcileReport(
             settled_count=settled,
             released_count=released,
@@ -718,6 +841,28 @@ class SqliteQuotaLedger:
             remaining_pending_reserve_count=0,
             barrier_lifted=True,
         )
+
+    def _reconcile_budget_settled_totals_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        now_us: int,
+    ) -> None:
+        budget_rows = conn.execute(
+            "SELECT budget_scope, settled_microusd FROM workflow_quota_budgets"
+        ).fetchall()
+        for b_row in budget_rows:
+            scope = str(b_row["budget_scope"])
+            if scope.startswith(_SCOPE_PREFIX_ROUTE):
+                durable = _sum_settled_for_route_in_tx(conn, scope.removeprefix(_SCOPE_PREFIX_ROUTE))
+            else:
+                durable = _sum_settled_for_run_in_tx(conn, scope.removeprefix(_SCOPE_PREFIX_RUN))
+            if durable > int(b_row["settled_microusd"]):
+                conn.execute(
+                    "UPDATE workflow_quota_budgets SET settled_microusd = ?, updated_at_us = ? "
+                    "WHERE budget_scope = ?",
+                    (durable, now_us, scope),
+                )
 
     def reserve(
         self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
@@ -732,24 +877,31 @@ class SqliteQuotaLedger:
         validate_opaque_id(idempotency_key, label="idempotency_key")
         with self._store.read_conn() as conn:
             existing = conn.execute(
-                "SELECT reservation_id, route_id, reserved_microusd "
+                "SELECT reservation_id, route_id, reserved_microusd, status "
                 "FROM workflow_route_reservations WHERE quota_idem_key = ?",
                 (idempotency_key,),
             ).fetchone()
-        if existing is not None and existing["reservation_id"] is not None:
+        if existing is not None:
             if (
                 str(existing["route_id"]) != route_id
                 or int(existing["reserved_microusd"]) != max_cost_microusd
             ):
-                raise WorkflowPolicyError(
+                raise WorkflowQuotaConflictError(
                     "QUOTA_IDEM_KEY_MISMATCH",
                     f"quota_idem_key {idempotency_key!r} bound to different (route_id, max_cost)",
                 )
-            return QuotaReservation(
-                admitted=True,
-                reservation_id=str(existing["reservation_id"]),
-                reserved_microusd=int(existing["reserved_microusd"]),
-            )
+            st = str(existing["status"])
+            if st == STATUS_RESERVED_UNSTARTED and existing["reservation_id"] is not None:
+                return QuotaReservation(
+                    admitted=True,
+                    reservation_id=str(existing["reservation_id"]),
+                    reserved_microusd=int(existing["reserved_microusd"]),
+                )
+            if st != STATUS_PENDING_RESERVE:
+                raise WorkflowQuotaConflictError(
+                    "QUOTA_IDEM_KEY_TERMINAL_OR_ACTIVE",
+                    f"Cannot replay quota_idem_key {idempotency_key!r} from status {st!r}",
+                )
         raise WorkflowPolicyError(
             "TRANSACTIONAL_RESERVE_REQUIRED",
             "SqliteQuotaLedger requires reserve_in_tx inside BEGIN IMMEDIATE; unpersisted reserve() is forbidden",
@@ -829,6 +981,16 @@ def _authorize_route_picker_actor(actor: Principal) -> None:
     validate_opaque_id(actor.identifier, label="actor.identifier")
 
 
+def _sanitize_audit_label(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw or len(raw) > _MAX_SLOT_ID_LEN:
+        return "unknown"
+    try:
+        check_no_control_or_bidi(raw, label="audit_label")
+    except WorkflowSchemaError:
+        return "unknown"
+    return raw
+
+
 def _audit_route_pick_refusal(
     store: WorkflowStore,
     *,
@@ -837,18 +999,22 @@ def _audit_route_pick_refusal(
     error_code: str,
     now_us: int,
 ) -> None:
+    safe_actor = _sanitize_audit_label(actor.identifier)
+    safe_run = _sanitize_audit_label(target.run_id)
+    safe_step = _sanitize_audit_label(target.step_id)
+    safe_stage = _sanitize_audit_label(target.stage_id)
     with store.write_tx() as conn:
         append_audit_log_in_tx(
             conn,
-            actor=actor.identifier,
+            actor=safe_actor,
             action="workflow.route_pick_refused",
-            target=f"{target.run_id}/{target.step_id}",
+            target=f"{safe_run}/{safe_step}",
             outcome="refused",
             detail={
                 "error_code": error_code,
-                "run_id": target.run_id,
-                "stage_id": target.stage_id,
-                "step_id": target.step_id,
+                "run_id": safe_run,
+                "stage_id": safe_stage,
+                "step_id": safe_step,
             },
             now_us=now_us,
         )
@@ -862,7 +1028,7 @@ def _authorize_route_picker_run_ownership(
 ) -> None:
     owner_role = str(run_row["owner_role"])
     if owner_role == "orchestrator":
-        if not hmac.compare_digest(str(run_row["owner_principal"]), actor.identifier):
+        if not _const_eq(str(run_row["owner_principal"]), actor.identifier):
             raise WorkflowAuthError(
                 ERR_FORBIDDEN_NOT_OWNER,
                 "Orchestrator may pick routes only on runs it owns",
@@ -922,7 +1088,7 @@ def _verify_pick_run_security_in_tx(
             "DAEMON_SESSION_NOT_ACTIVE",
             "Route pick requires an active workflow_daemon_sessions entry",
         )
-    if not hmac.compare_digest(str(run_row["workflow_plan_digest"]), policy.workflow_plan_digest):
+    if not _const_eq(str(run_row["workflow_plan_digest"]), policy.workflow_plan_digest):
         raise WorkflowPolicyError(
             "WORKFLOW_PLAN_DIGEST_MISMATCH",
             "policy.workflow_plan_digest does not match persisted workflow_runs.workflow_plan_digest",
@@ -933,7 +1099,7 @@ def _verify_pick_run_security_in_tx(
     ).fetchone()
     plan_obj = json.loads(str(snap["plan_json"]))
     stored_pools_digest = plan_obj.get("route_pools_digest") if isinstance(plan_obj, dict) else None
-    if not isinstance(stored_pools_digest, str) or not hmac.compare_digest(
+    if not isinstance(stored_pools_digest, str) or not _const_eq(
         stored_pools_digest, policy.route_pools_digest
     ):
         raise WorkflowPolicyError(
@@ -957,11 +1123,17 @@ def _validate_pick_candidate_and_effort(
             ERR_ROUTE_NOT_IN_POOL,
             f"Candidate route {target.candidate_route_id!r} is not in approved pool",
         )
-    eff = target.candidate_reasoning_effort or policy.default_efforts_by_route[target.candidate_route_id]
-    max_eff = policy.max_efforts_by_route[target.candidate_route_id]
+    eff: Any = (
+        policy.default_efforts_by_route[target.candidate_route_id]
+        if target.candidate_reasoning_effort is None
+        else target.candidate_reasoning_effort
+    )
+    max_eff = policy.max_efforts_by_route.get(target.candidate_route_id)
     supported = policy.catalog_supported_efforts_by_route.get(target.candidate_route_id, frozenset())
     if (
-        eff not in _REASONING_INDEX
+        type(eff) is not str
+        or type(max_eff) is not str
+        or eff not in _REASONING_INDEX
         or max_eff not in _REASONING_INDEX
         or _REASONING_INDEX[eff] > _REASONING_INDEX[max_eff]
         or eff not in supported
@@ -978,6 +1150,16 @@ def _verify_pick_step_fence_in_tx(
     target: RoutePickTarget,
     policy: RoutePickPolicyEnvelope,
 ) -> None:
+    if target.spawn_seq == 0 and not target.slot_id.startswith(("stage:", "branch:")):
+        raise WorkflowPolicyError(
+            ERR_ROUTE_SLOT_MISMATCH,
+            "Stage/branch pick (spawn_seq=0) requires stage: or branch: slot_id",
+        )
+    if target.spawn_seq >= 1 and not target.slot_id.startswith("subagent:"):
+        raise WorkflowPolicyError(
+            ERR_ROUTE_SLOT_MISMATCH,
+            "Subagent pick (spawn_seq>=1) requires subagent: slot_id",
+        )
     step_row = conn.execute(
         "SELECT lane_key, state_name, status, attempt_no FROM workflow_steps "
         "WHERE run_id = ? AND step_id = ?",
@@ -1068,21 +1250,21 @@ def submit_orchestrator_route_pick(
             "DEGRADED_HALT_RECOVERY_REQUIRED",
             "Route pick refused while .coord_degraded marker is present or unsafe",
         )
-    _authorize_route_picker_actor(actor)
-    validate_opaque_id(target.run_id, label="run_id")
-    validate_opaque_id(target.lane_key, label="lane_key")
-    validate_opaque_id(target.step_id, label="step_id")
-    validate_opaque_id(target.stage_id, label="stage_id")
-    require_strict_int(target.attempt_no, label="attempt_no", min_value=1)
-    require_strict_int(target.spawn_seq, label="spawn_seq", min_value=0)
-    validate_hex_sha256(policy.workflow_plan_digest, label="workflow_plan_digest")
-    validate_hex_sha256(policy.route_pools_digest, label="route_pools_digest")
-    validate_daemon_incarnation(daemon_incarnation)
     _, wall_now, boot_now, boot_id = read_clock_bracket(clock)
     try:
+        _authorize_route_picker_actor(actor)
+        validate_opaque_id(target.run_id, label="run_id")
+        validate_opaque_id(target.lane_key, label="lane_key")
+        validate_opaque_id(target.step_id, label="step_id")
+        validate_opaque_id(target.stage_id, label="stage_id")
+        require_strict_int(target.attempt_no, label="attempt_no", min_value=1)
+        require_strict_int(target.spawn_seq, label="spawn_seq", min_value=0)
+        validate_hex_sha256(policy.workflow_plan_digest, label="workflow_plan_digest")
+        validate_hex_sha256(policy.route_pools_digest, label="route_pools_digest")
+        validate_daemon_incarnation(daemon_incarnation)
         validate_route_slot_id(target.slot_id, expected_stage_id=target.stage_id)
         eff = _validate_pick_candidate_and_effort(target, policy)
-    except WorkflowPolicyError as exc:
+    except (WorkflowAuthError, WorkflowPolicyError) as exc:
         _audit_route_pick_refusal(
             store, actor=actor, target=target, error_code=exc.code, now_us=wall_now
         )
@@ -1172,7 +1354,7 @@ def submit_orchestrator_route_pick(
                 },
                 now_us=wall_now,
             )
-    except WorkflowPolicyError as exc:
+    except (WorkflowAuthError, WorkflowLeaseError, WorkflowPolicyError) as exc:
         _audit_route_pick_refusal(
             store, actor=actor, target=target, error_code=exc.code, now_us=wall_now
         )
@@ -1439,6 +1621,7 @@ def dispose_fail_fast_sibling_reservations_in_tx(
     now_us: int,
 ) -> ReservationDispositionSummary:
     """Spend-safe fail_fast cancellation: release ONLY unstarted, retain unmeasured in-flight."""
+    require_strict_int(now_us, label="now_us", min_value=0)
     rows = conn.execute(
         """
         SELECT * FROM workflow_route_reservations
@@ -1470,6 +1653,7 @@ def dispose_run_reservations_on_terminal_in_tx(
     now_us: int,
 ) -> ReservationDispositionSummary:
     """Exhaustive reservation disposition across ALL FOUR terminal run statuses."""
+    require_strict_int(now_us, label="now_us", min_value=0)
     if terminal_status not in TERMINAL_RUN_STATUSES:
         raise WorkflowSchemaError(
             "INVALID_TERMINAL_STATUS",
@@ -1525,7 +1709,7 @@ class ExternalReservationRecord:
     reserved_microusd: int
 
 
-def _is_valid_external_reservation_id(reservation_id: Any) -> bool:
+def _is_valid_external_reservation_id(reservation_id: Any) -> TypeGuard[str]:
     if not isinstance(reservation_id, str):
         return False
     try:
@@ -1546,7 +1730,7 @@ def _fence_terminal_conflict_in_tx(
     detail: str,
     now_us: int,
 ) -> None:
-    conn.execute(
+    cur = conn.execute(
         """
         UPDATE workflow_route_reservations
            SET status = ?,
@@ -1556,6 +1740,8 @@ def _fence_terminal_conflict_in_tx(
         """,
         (STATUS_RETAINED_UNCERTAIN, now_us, quota_idem_key),
     )
+    if int(cur.rowcount) != 1:
+        return
     _audit_quota_event_in_tx(
         conn,
         event_type=EVENT_QUOTA_TERMINAL_CONFLICT,
@@ -1693,19 +1879,32 @@ def _recover_inflight_intent_external(
                 now_us=now_us,
             )
         return
-    assert res.reservation_id is not None
-    with store.write_tx() as conn:
-        cur = conn.execute(
-            """
-            UPDATE workflow_route_reservations
-               SET status = 'pending_release',
-                   reservation_id = ?,
-                   settled_at_us = ?
-             WHERE quota_idem_key = ?
-               AND status = 'pending_reserve'
-            """,
-            (res.reservation_id, now_us, intent.quota_idem_key),
-        )
+    try:
+        with store.write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workflow_route_reservations
+                   SET status = 'pending_release',
+                       reservation_id = ?,
+                       settled_at_us = ?
+                 WHERE quota_idem_key = ?
+                   AND status = 'pending_reserve'
+                """,
+                (res.reservation_id, now_us, intent.quota_idem_key),
+            )
+    except sqlite3.IntegrityError:
+        with store.write_tx() as conn:
+            _fence_terminal_conflict_in_tx(
+                conn,
+                quota_idem_key=intent.quota_idem_key,
+                run_id=intent.run_id,
+                lane_key=intent.lane_key,
+                step_id=intent.step_id,
+                conflict_code=_CODE_DUP_EXT_RES_ID,
+                detail=_MSG_DUP_EXT_RES_ID,
+                now_us=now_us,
+            )
+        return
     if int(cur.rowcount) != 1:
         return
     _attempt_external_release(
@@ -1718,6 +1917,41 @@ def _recover_inflight_intent_external(
         step_id=intent.step_id,
         now_us=now_us,
     )
+
+
+def _stage_external_release_row(
+    store: WorkflowStore,
+    rec: ExternalReservationRecord,
+    *,
+    now_us: int,
+) -> bool:
+    try:
+        with store.write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workflow_route_reservations
+                   SET status = 'pending_release',
+                       reservation_id = COALESCE(reservation_id, ?),
+                       settled_at_us = ?
+                 WHERE quota_idem_key = ?
+                   AND status IN ('pending_reserve', 'reserved_unstarted', 'pending_release')
+                """,
+                (rec.reservation_id, now_us, rec.quota_idem_key),
+            )
+    except sqlite3.IntegrityError:
+        with store.write_tx() as conn:
+            _fence_terminal_conflict_in_tx(
+                conn,
+                quota_idem_key=rec.quota_idem_key,
+                run_id=rec.run_id,
+                lane_key=rec.lane_key,
+                step_id=rec.step_id,
+                conflict_code=_CODE_DUP_EXT_RES_ID,
+                detail=_MSG_DUP_EXT_RES_ID,
+                now_us=now_us,
+            )
+        return False
+    return int(cur.rowcount) == 1
 
 
 def compensate_external_reservations_non_lossy(
@@ -1733,22 +1967,9 @@ def compensate_external_reservations_non_lossy(
     acquired_keys = {rec.quota_idem_key for rec in external_acquired}
     inflight_keys = {item.quota_idem_key for item in in_flight_intent}
     if acquired_keys:
-        to_release: list[ExternalReservationRecord] = []
-        with store.write_tx() as conn:
-            for rec in external_acquired:
-                cur = conn.execute(
-                    """
-                    UPDATE workflow_route_reservations
-                       SET status = 'pending_release',
-                           reservation_id = COALESCE(reservation_id, ?),
-                           settled_at_us = ?
-                     WHERE quota_idem_key = ?
-                       AND status IN ('pending_reserve', 'reserved_unstarted', 'pending_release')
-                    """,
-                    (rec.reservation_id, now_us, rec.quota_idem_key),
-                )
-                if int(cur.rowcount) == 1:
-                    to_release.append(rec)
+        to_release = [
+            rec for rec in external_acquired if _stage_external_release_row(store, rec, now_us=now_us)
+        ]
         for rec in to_release:
             _attempt_external_release(
                 store,
@@ -1833,7 +2054,6 @@ def _reserve_branch_candidates_external(
                 ERR_QUOTA_RELEASE_CONFLICT,
                 _MSG_MALFORMED_EXT_RES_ID,
             )
-        assert res.reservation_id is not None
         rec = ExternalReservationRecord(
             quota_idem_key=cand.quota_idem_key,
             reservation_id=res.reservation_id,
@@ -1845,17 +2065,32 @@ def _reserve_branch_candidates_external(
         )
         external_acquired.append(rec)
         in_flight_intent.clear()
-        with store.write_tx() as conn:
-            cur = conn.execute(
-                """
-                UPDATE workflow_route_reservations
-                   SET status = 'reserved_unstarted',
-                       reservation_id = ?
-                 WHERE quota_idem_key = ?
-                   AND status = 'pending_reserve'
-                """,
-                (res.reservation_id, cand.quota_idem_key),
-            )
+        try:
+            with store.write_tx() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE workflow_route_reservations
+                       SET status = 'reserved_unstarted',
+                           reservation_id = ?
+                     WHERE quota_idem_key = ?
+                       AND status = 'pending_reserve'
+                    """,
+                    (res.reservation_id, cand.quota_idem_key),
+                )
+        except sqlite3.IntegrityError as exc:
+            external_acquired.pop()
+            with store.write_tx() as conn:
+                _fence_terminal_conflict_in_tx(
+                    conn,
+                    quota_idem_key=cand.quota_idem_key,
+                    run_id=cand.run_id,
+                    lane_key=cand.lane_key,
+                    step_id=cand.step_id,
+                    conflict_code=_CODE_DUP_EXT_RES_ID,
+                    detail=_MSG_DUP_EXT_RES_ID,
+                    now_us=now_us,
+                )
+            raise WorkflowQuotaConflictError(_CODE_DUP_EXT_RES_ID, _MSG_DUP_EXT_RES_ID) from exc
         if int(cur.rowcount) != 1:
             raise WorkflowPolicyError(
                 "RESERVATION_JOURNAL_MISMATCH",
@@ -1868,6 +2103,33 @@ def _reserve_branch_candidates_external(
     )
 
 
+def _verify_intents_run_lease_fence_in_tx(
+    conn: sqlite3.Connection,
+    intents: Sequence[RouteReservationSpec],
+    *,
+    wall_now_us: int,
+    boot_now_us: int | None,
+    boot_id: str | None,
+    expected_supervisor_epoch: int | None,
+) -> None:
+    seen: set[tuple[str, str, str]] = set()
+    for spec in intents:
+        triple = (spec.run_id, spec.step_id, spec.lane_key)
+        if triple in seen:
+            continue
+        seen.add(triple)
+        _verify_active_run_lease_fence_in_tx(
+            conn,
+            run_id=spec.run_id,
+            wall_now_us=wall_now_us,
+            boot_now_us=boot_now_us,
+            boot_id=boot_id,
+            expected_supervisor_epoch=expected_supervisor_epoch,
+            step_id=spec.step_id,
+            lane_key=spec.lane_key,
+        )
+
+
 def execute_external_three_step_reserve(
     store: WorkflowStore,
     quota_ledger: QuotaLedgerPort,
@@ -1875,8 +2137,11 @@ def execute_external_three_step_reserve(
     branch_candidate_intents: Sequence[Sequence[RouteReservationSpec]],
     finalize_in_tx: Callable[[sqlite3.Connection, tuple[ExternalReservationRecord, ...]], Any],
     now_us: int,
+    clock: ClockPort | None = None,
+    expected_supervisor_epoch: int | None = None,
 ) -> Any:
-    """Execute strict 3-step external QuotaLedgerPort reservation with per-call journaling."""
+    """Execute strict 3-step external QuotaLedgerPort reservation with mandatory Tx 1 & Tx 2 fences."""
+    require_strict_int(now_us, label="now_us", min_value=0)
     if not branch_candidate_intents or any(not group for group in branch_candidate_intents):
         raise WorkflowSchemaError(
             "EMPTY_RESERVATION_INTENTS",
@@ -1889,7 +2154,19 @@ def execute_external_three_step_reserve(
                 "INVALID_INITIAL_RESERVATION_INTENT",
                 "External 3-step intents must start in pending_reserve with reservation_id=None",
             )
+    if clock is not None:
+        _, wall_tx1, boot_tx1, boot_id_tx1 = read_clock_bracket(clock)
+    else:
+        wall_tx1, boot_tx1, boot_id_tx1 = now_us, None, None
     with store.write_tx() as conn:
+        _verify_intents_run_lease_fence_in_tx(
+            conn,
+            all_intents,
+            wall_now_us=wall_tx1,
+            boot_now_us=boot_tx1,
+            boot_id=boot_id_tx1,
+            expected_supervisor_epoch=expected_supervisor_epoch,
+        )
         for spec in all_intents:
             insert_route_reservation_in_tx(conn, spec, now_us=now_us)
 
@@ -1909,7 +2186,19 @@ def execute_external_three_step_reserve(
         unused_keys = [
             spec.quota_idem_key for spec in all_intents if spec.quota_idem_key not in acquired_keys
         ]
+        if clock is not None:
+            _, wall_tx2, boot_tx2, boot_id_tx2 = read_clock_bracket(clock)
+        else:
+            wall_tx2, boot_tx2, boot_id_tx2 = now_us, None, None
         with store.write_tx() as conn:
+            _verify_intents_run_lease_fence_in_tx(
+                conn,
+                all_intents,
+                wall_now_us=wall_tx2,
+                boot_now_us=boot_tx2,
+                boot_id=boot_id_tx2,
+                expected_supervisor_epoch=expected_supervisor_epoch,
+            )
             for key in unused_keys:
                 conn.execute(
                     """

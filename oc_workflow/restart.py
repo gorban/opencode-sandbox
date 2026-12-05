@@ -3867,17 +3867,33 @@ def _boot_release_external_row(
     from oc_workflow.errors import WorkflowQuotaConflictError
     from oc_workflow.quota_ledger import (
         EVENT_QUOTA_RELEASE_DEFERRED,
+        STATUS_PENDING_RELEASE,
         STATUS_RELEASED,
+        STATUS_RESERVED_UNSTARTED,
     )
 
     key = str(row["quota_idem_key"])
+    active_status = expected_status
+    if active_status == STATUS_RESERVED_UNSTARTED:
+        with store.write_tx() as conn:
+            ok_stage = _fenced_update_reservation_in_tx(
+                conn,
+                quota_idem_key=key,
+                expected_status=STATUS_RESERVED_UNSTARTED,
+                new_status=STATUS_PENDING_RELEASE,
+                supervisor_epoch=supervisor_epoch,
+                now_us=now_us,
+            )
+        if not ok_stage:
+            return False
+        active_status = STATUS_PENDING_RELEASE
     try:
         quota_ledger.release(reservation_id)
     except WorkflowQuotaConflictError as exc:
         return _fenced_retain_conflict_boot_row(
             store,
             row=row,
-            expected_status=expected_status,
+            expected_status=active_status,
             conflict_code=exc.code,
             supervisor_epoch=supervisor_epoch,
             now_us=now_us,
@@ -3899,7 +3915,7 @@ def _boot_release_external_row(
         ok = _fenced_update_reservation_in_tx(
             conn,
             quota_idem_key=key,
-            expected_status=expected_status,
+            expected_status=active_status,
             new_status=STATUS_RELEASED,
             supervisor_epoch=supervisor_epoch,
             now_us=now_us,
@@ -4045,16 +4061,27 @@ def _boot_replay_pending_reserve_external(
             now_us=now_us,
             stats=stats,
         )
-    with store.write_tx() as conn:
-        ok = _fenced_update_reservation_in_tx(
-            conn,
-            quota_idem_key=key,
+    try:
+        with store.write_tx() as conn:
+            ok = _fenced_update_reservation_in_tx(
+                conn,
+                quota_idem_key=key,
+                expected_status=STATUS_PENDING_RESERVE,
+                new_status=STATUS_PENDING_RELEASE,
+                supervisor_epoch=supervisor_epoch,
+                now_us=now_us,
+                reservation_id=res.reservation_id,
+                set_reservation_id=True,
+            )
+    except sqlite3.IntegrityError:
+        return _fenced_retain_conflict_boot_row(
+            store,
+            row=row,
             expected_status=STATUS_PENDING_RESERVE,
-            new_status=STATUS_PENDING_RELEASE,
+            conflict_code="DUPLICATE_EXTERNAL_RESERVATION_ID",
             supervisor_epoch=supervisor_epoch,
             now_us=now_us,
-            reservation_id=res.reservation_id,
-            set_reservation_id=True,
+            stats=stats,
         )
     if not ok:
         return False

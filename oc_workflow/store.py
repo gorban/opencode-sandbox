@@ -499,6 +499,7 @@ _DDL_PREFIX_STATEMENTS: tuple[str, ...] = (
         lease_boottime_expires_at_us INTEGER CHECK (lease_boottime_expires_at_us IS NULL OR lease_boottime_expires_at_us >= 0),
         effective_target_scope_json TEXT NOT NULL,
         lease_caps_json             TEXT NOT NULL,
+        max_route_spend_microusd    INTEGER CHECK (max_route_spend_microusd IS NULL OR max_route_spend_microusd >= 0),
         cumulative_usage_json       TEXT NOT NULL DEFAULT '{}',
         owner_principal             TEXT NOT NULL,
         owner_role                  TEXT NOT NULL CHECK (owner_role IN ('operator', 'orchestrator')),
@@ -1407,6 +1408,11 @@ _WAVE1D_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
         "workflow_runs",
         "lease_boottime_expires_at_us",
         "ALTER TABLE workflow_runs ADD COLUMN lease_boottime_expires_at_us INTEGER",
+    ),
+    (
+        "workflow_runs",
+        "max_route_spend_microusd",
+        "ALTER TABLE workflow_runs ADD COLUMN max_route_spend_microusd INTEGER",
     ),
     (
         "workflow_resume_batch_cards",
