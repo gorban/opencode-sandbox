@@ -40,11 +40,12 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
 
 ## Architecture and trust-boundary discovery
 
-- [ ] Inventory candidate extension points and current host-owned behavior before defining an
-      interface: commands/tools, workflows, provider adapters, dashboard surfaces, and data
-      imports. Record for each point the owner, process boundary, input/output contract, grant
-      needed, revocation behavior, and whether it should be extensible at all.
-- [ ] Preserve the required trust boundaries while that inventory is open. [PRD I1](prd_i1.md#dashboard)
+- [x] [Inventory candidate extension points and current host-owned behavior](prd_p1.md)
+      (`codex/extension-point-inventory`). The inventory covers commands/tools, workflows,
+      provider adapters, dashboard surfaces, and data imports, including each point's owner,
+      process boundary, input/output contract, grants, revocation, and suitability for
+      extension. First-slice selection remains open.
+- [ ] Preserve the required trust boundaries through local-loading design and implementation. [PRD I1](prd_i1.md#dashboard)
       requires isolating the operator dashboard from third-party browser extensions;
       [PRD N3](prd_n3.md) requires a closed host-rendered `oc-ui@1` component catalog.
       [PRD L](prd_l.md) requires managed-tier workspace plugin lockout, but its enforcement in
