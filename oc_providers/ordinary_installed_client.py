@@ -89,6 +89,8 @@ class _TerminalCompletion:
 class _InstalledEntryOwner(Protocol):
     def require_current(self, approval: _EntryApproval, /) -> None: ...
 
+    def confirm_transfer(self, approval: _EntryApproval, receipt: _EntryTransferReceipt, /) -> None: ...
+
     def observe_terminal(
         self, receipt: _EntryTransferReceipt, /, *, invocation_sha256: str,
     ) -> _TerminalCompletion: ...
@@ -105,6 +107,7 @@ class _Phase(Enum):
     FRESH = auto()
     PREPARED = auto()
     TRANSFERRING = auto()
+    CONFIRMING_TRANSFER = auto()
     OBSERVING = auto()
     CONFIRMING = auto()
     RETIRING = auto()
@@ -217,7 +220,7 @@ class _InstalledOrdinaryClient:
         try:
             _validate_scope_shape(scope)
             _require(all(callable(getattr(owner, name, None)) for name in (
-                "require_current", "observe_terminal", "confirm_terminal",
+                "require_current", "confirm_transfer", "observe_terminal", "confirm_terminal",
             )))
         except Exception:
             raise OrdinaryInstalledClientRefused() from None
@@ -294,11 +297,19 @@ class _InstalledOrdinaryClient:
         self._phase = _Phase.PREPARED
         return before, intent
 
-    def _observe(self, receipt: _EntryTransferReceipt, before: int) -> tuple[_TerminalCompletion, int]:
-        self._require_live(_Phase.TRANSFERRING)
+    def _confirm_transfer(self, receipt: _EntryTransferReceipt) -> None:
+        self._require_creator()
+        _require(self._phase is _Phase.TRANSFERRING)
+        self._phase = _Phase.CONFIRMING_TRANSFER
+        self._require_live(_Phase.CONFIRMING_TRANSFER)
         _require(type(receipt) is _EntryTransferReceipt)
         _require((receipt.attempt_id, receipt.approval_sha256)
                  == (self._scope.expected_attempt_id, self._scope.approval.approval_sha256))
+        _require(self._call("confirm_transfer", self._scope.approval, receipt) is None)
+        self._require_live(_Phase.CONFIRMING_TRANSFER)
+
+    def _observe(self, receipt: _EntryTransferReceipt, before: int) -> tuple[_TerminalCompletion, int]:
+        self._require_live(_Phase.CONFIRMING_TRANSFER)
         self._phase = _Phase.OBSERVING
         completion = self._call("observe_terminal", receipt, invocation_sha256=self._scope.invocation_sha256)
         self._require_live(_Phase.OBSERVING)
@@ -363,7 +374,7 @@ class _InstalledOrdinaryClient:
         self._commit_closed()
         if isinstance(error, OrdinaryParentEntryRefused) and phase is _Phase.TRANSFERRING:
             raise OrdinaryInstalledClientRefused() from None
-        if phase is _Phase.TRANSFERRING:
+        if phase in (_Phase.TRANSFERRING, _Phase.CONFIRMING_TRANSFER):
             raise OrdinaryInstalledClientTransferUncertain() from None
         raise OrdinaryInstalledClientTerminalUncertain() from None
 
@@ -402,6 +413,7 @@ class _InstalledOrdinaryClient:
             parent_constructed = True
             self._phase = _Phase.TRANSFERRING
             with attempt.transfer(argv) as receipt:
+                self._confirm_transfer(receipt)
                 completion, observed = self._observe(receipt, before)
                 self._confirm(completion, observed)
             _require(self._phase is _Phase.RETIRING and not self._poisoned)

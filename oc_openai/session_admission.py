@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
 import fcntl
+import math
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,7 @@ ADMISSION_SECONDS = 285
 SETUP_SECONDS = 3600
 CREATION_SECONDS = 115
 CLEANUP_SECONDS = 25
+WATCHER_SETTLE_SECONDS = 1.0
 _INTENT_KEYS = frozenset({
     "instance", "cwd", "provider_filter", "cli_ui_mode", "workspace_mode", "caller_cwd",
     "lifecycle_dir", "sandbox", "worktree_repo", "worktree_branch",
@@ -90,6 +92,13 @@ class AdmissionChannel:
         self.cancelled = threading.Event()
         self._finished = threading.Event()
         self._watcher = None
+        self._retained_watcher = None
+        self._watcher_start_succeeded = False
+        self._watcher_unsettled = False
+
+    @staticmethod
+    def _watcher_refusal():
+        return LaunchRefusedError("launch_watcher_unsettled", "Managed launch owner watcher did not settle.")
 
     def _owner_missing(self) -> bool:
         return os.getppid() != self.parent
@@ -132,6 +141,8 @@ class AdmissionChannel:
             os.close(self.writer)
 
     def watch_owner(self):
+        if self._watcher is not None or self._retained_watcher is not None or self._watcher_unsettled:
+            raise self._watcher_refusal()
         self._finished.clear()
 
         def watch():
@@ -140,14 +151,39 @@ class AdmissionChannel:
                     self.cancelled.set()
                     break
 
-        self._watcher = threading.Thread(target=watch, name="oc-launch-owner", daemon=True)
-        self._watcher.start()
+        watcher = threading.Thread(target=watch, name="oc-launch-owner", daemon=True)
+        self._watcher = watcher
+        watcher.start()
+        self._retained_watcher = watcher
+        self._watcher_start_succeeded = True
 
     def finish(self):
-        self._finished.set()
-        if self._watcher is not None:
-            self._watcher.join()
-            self._watcher = None
+        watcher = self._watcher
+        if watcher is None:
+            if self._retained_watcher is not None:
+                self._watcher_unsettled = True
+                raise self._watcher_refusal()
+            return
+        retained = self._retained_watcher
+        if self._watcher_unsettled or (retained is not None and retained is not watcher):
+            self._watcher_unsettled = True
+            raise self._watcher_refusal()
+        seconds = WATCHER_SETTLE_SECONDS
+        if type(seconds) is not float or not math.isfinite(seconds) or seconds <= 0:
+            self._watcher_unsettled = True
+            raise self._watcher_refusal()
+        try:
+            self._finished.set()
+            watcher.join(timeout=seconds)
+            if (watcher.is_alive() is not False or self._watcher is not watcher
+                    or self._watcher_start_succeeded is not True):
+                raise self._watcher_refusal()
+        except BaseException:
+            self._watcher_unsettled = True
+            raise
+        self._retained_watcher = None
+        self._watcher = None
+        self._watcher_start_succeeded = False
 
 
 class AdmissionTerminal(StreamTerminal):
