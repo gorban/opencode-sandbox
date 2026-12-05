@@ -1073,21 +1073,36 @@ class SqliteQuotaLedger:
         fence: ReservationFence,
     ) -> tuple[QuotaReservation | None, bool]:
         existing = conn.execute(
-            "SELECT reservation_id, run_id, route_id, reserved_microusd, status, "
-            "slot_id, reasoning_effort, spawn_seq "
+            "SELECT reservation_id, run_id, lane_key, step_id, attempt_no, "
+            "route_id, reserved_microusd, status, slot_id, reasoning_effort, spawn_seq "
             "FROM workflow_route_reservations WHERE quota_idem_key = ?",
             (idempotency_key,),
         ).fetchone()
         if existing is None:
             return None, False
-        if (
-            str(existing["run_id"]) != run_id
-            or str(existing["route_id"]) != route_id
-            or int(existing["reserved_microusd"]) != max_cost_microusd
-            or str(existing["slot_id"]) != fence.slot_id
-            or str(existing["reasoning_effort"]) != fence.reasoning_effort
-            or int(existing["spawn_seq"]) != fence.spawn_seq
-        ):
+        stored_identity = (
+            str(existing["run_id"]),
+            str(existing["lane_key"]),
+            str(existing["step_id"]),
+            int(existing["attempt_no"]),
+            str(existing["route_id"]),
+            int(existing["reserved_microusd"]),
+            str(existing["slot_id"]),
+            str(existing["reasoning_effort"]),
+            int(existing["spawn_seq"]),
+        )
+        expected_identity = (
+            run_id,
+            fence.lane_key,
+            fence.step_id,
+            fence.attempt_no,
+            route_id,
+            max_cost_microusd,
+            fence.slot_id,
+            fence.reasoning_effort,
+            fence.spawn_seq,
+        )
+        if stored_identity != expected_identity:
             raise WorkflowQuotaConflictError(
                 "QUOTA_IDEM_KEY_MISMATCH",
                 f"quota_idem_key {idempotency_key!r} bound to different reservation identity",

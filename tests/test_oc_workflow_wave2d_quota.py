@@ -5477,6 +5477,267 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
         self.assertEqual(ctx_tx2_shift.exception.code, ERR_ROUTE_NOT_IN_POOL)
         self.assertEqual(len(ext_tx2_shift.release_calls), 1)
 
+    def test_r7_idempotent_reserve_and_pending_exclusion_identity_binding(self) -> None:
+        r7_pools: dict[str, object] = {
+            "implement": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "orchestrator_pick_from_pool",
+                "slot_id": "implement",
+                "stage_id": "implement",
+                "subagent_id": None,
+            },
+            "implement:subagent:review": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                    }
+                ],
+                "selection_policy": "orchestrator_pick_from_pool",
+                "slot_id": "implement:subagent:review",
+                "stage_id": "implement",
+                "subagent_id": "review",
+            },
+        }
+        r7_plan_d, r7_pools_d, r7_plan_j = _make_signed_wave2_plan_snapshot(r7_pools)
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO workflow_daemon_sessions "
+                "(daemon_incarnation, status, started_at_us) VALUES (?, 'active', ?)",
+                (_DAEMON_INC, _NOW_US),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-r7', 1, 'wave2-statechart-v1', 'live', 'built-in', ?, ?)
+                """,
+                (r7_plan_d, _SHA_SPEC, r7_plan_j, _NOW_US),
+            )
+            _seed_run(conn, run_id="run-r7", max_route_spend_microusd=100)
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-r7'",
+                (r7_plan_d,),
+            )
+            # Steps for cross-lane, cross-step, cross-attempt, slot_id, reasoning_effort, spawn_seq
+            _seed_step(conn, run_id="run-r7", lane_key="lane-1", step_id="step-1", attempt_no=0)
+            _seed_step(conn, run_id="run-r7", lane_key="lane-2", step_id="step-2", attempt_no=0)
+            _seed_step(conn, run_id="run-r7", lane_key="lane-1", step_id="step-3", attempt_no=1)
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=100, now_us=_NOW_US
+            )
+            # Record active effort-override pick for subagent:implement:review@high (spawn_seq=1)
+            conn.execute(
+                """
+                INSERT INTO workflow_route_picks (
+                    run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq, stage_id,
+                    daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest,
+                    candidate_route_id, candidate_reasoning_effort, picked_by, picked_at_us
+                ) VALUES ('run-r7', 'lane-1', 'step-1', 1, 'subagent:implement:review', 1, 'implement',
+                          ?, 1, ?, ?, ?, 'high', 'orch-alpha', ?)
+                """,
+                (_DAEMON_INC, r7_plan_d, r7_pools_d, _ROUTE_A, _NOW_US),
+            )
+
+        base_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="subagent:implement:review",
+            reasoning_effort="low",
+            spawn_seq=1,
+        )
+        mismatched_fences = [
+            # cross-lane (+ step on lane-2)
+            (
+                "lane",
+                ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-2",
+                    attempt_no=1,
+                    lease_epoch=0,
+                    lane_key="lane-2",
+                    slot_id="subagent:implement:review",
+                    reasoning_effort="low",
+                    spawn_seq=1,
+                ),
+            ),
+            # cross-step (same lane-1, different step-3 with attempt_no=2 -> also cross-attempt)
+            (
+                "step_and_attempt",
+                ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-3",
+                    attempt_no=2,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="subagent:implement:review",
+                    reasoning_effort="low",
+                    spawn_seq=1,
+                ),
+            ),
+            # slot_id mismatch (stage:implement with spawn_seq=0)
+            (
+                "slot_id",
+                ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-1",
+                    attempt_no=1,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="stage:implement",
+                    reasoning_effort="low",
+                    spawn_seq=0,
+                ),
+            ),
+            # reasoning_effort mismatch (high vs low, authorized by pick)
+            (
+                "reasoning_effort",
+                ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-1",
+                    attempt_no=1,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="subagent:implement:review",
+                    reasoning_effort="high",
+                    spawn_seq=1,
+                ),
+            ),
+            # spawn_seq mismatch (2 vs 1)
+            (
+                "spawn_seq",
+                ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-1",
+                    attempt_no=1,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="subagent:implement:review",
+                    reasoning_effort="low",
+                    spawn_seq=2,
+                ),
+            ),
+        ]
+
+        # Test BOTH pending_reserve (ceiling-exclusion) AND reserved_unstarted (idempotent replay)
+        for status, res_id, idem_key in (
+            (STATUS_PENDING_RESERVE, None, "r7-pending-idem"),
+            (STATUS_RESERVED_UNSTARTED, "res_r7_existing_01", "r7-reserved-idem"),
+        ):
+            with self.store.write_tx() as conn:
+                conn.execute("DELETE FROM workflow_route_reservations WHERE run_id = 'run-r7'")
+                insert_route_reservation_in_tx(
+                    conn,
+                    RouteReservationSpec(
+                        quota_idem_key=idem_key,
+                        reservation_id=res_id,
+                        run_id="run-r7",
+                        lane_key="lane-1",
+                        step_id="step-1",
+                        attempt_no=1,
+                        slot_id="subagent:implement:review",
+                        subagent_id="review",
+                        spawn_seq=1,
+                        route_id=_ROUTE_A,
+                        reasoning_effort="low",
+                        reserved_microusd=100,
+                        status=status,
+                    ),
+                    now_us=_NOW_US,
+                )
+                # Exact identity succeeds (excluding pending_reserve from ceiling or replaying reserved_unstarted)
+                exact_res = self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r7",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=100,
+                    idempotency_key=idem_key,
+                    fence=base_fence,
+                )
+                self.assertTrue(exact_res.admitted)
+                if res_id is not None:
+                    self.assertEqual(exact_res.reservation_id, res_id)
+
+                # Every single mismatched identity dimension fails closed with WorkflowQuotaConflictError
+                for label, bad_fence in mismatched_fences:
+                    with self.assertRaises(WorkflowQuotaConflictError, msg=f"{status}:{label}") as ctx:
+                        self.ledger.reserve_in_tx(
+                            conn,
+                            run_id="run-r7",
+                            route_id=_ROUTE_A,
+                            max_cost_microusd=100,
+                            idempotency_key=idem_key,
+                            fence=bad_fence,
+                        )
+                    self.assertEqual(ctx.exception.code, "QUOTA_IDEM_KEY_MISMATCH")
+
+                # Pure cross-step (same lane_key='lane-1', same attempt_no=1, different step_id='step-4')
+                _seed_step(conn, run_id="run-r7", lane_key="lane-1", step_id="step-4", attempt_no=0)
+                step_only_fence = ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-4",
+                    attempt_no=1,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="subagent:implement:review",
+                    reasoning_effort="low",
+                    spawn_seq=1,
+                )
+                with self.assertRaises(WorkflowQuotaConflictError) as ctx_step:
+                    self.ledger.reserve_in_tx(
+                        conn,
+                        run_id="run-r7",
+                        route_id=_ROUTE_A,
+                        max_cost_microusd=100,
+                        idempotency_key=idem_key,
+                        fence=step_only_fence,
+                    )
+                self.assertEqual(ctx_step.exception.code, "QUOTA_IDEM_KEY_MISMATCH")
+                conn.execute("DELETE FROM workflow_steps WHERE run_id = 'run-r7' AND step_id = 'step-4'")
+
+                # Pure cross-attempt (same lane_key='lane-1', same step_id='step-1', attempt_no=2 vs 1)
+                conn.execute(
+                    "UPDATE workflow_steps SET attempt_no = 1 WHERE run_id = 'run-r7' AND step_id = 'step-1'"
+                )
+                attempt_only_fence = ReservationFence(
+                    supervisor_epoch=1,
+                    step_id="step-1",
+                    attempt_no=2,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="subagent:implement:review",
+                    reasoning_effort="low",
+                    spawn_seq=1,
+                )
+                with self.assertRaises(WorkflowQuotaConflictError) as ctx_att:
+                    self.ledger.reserve_in_tx(
+                        conn,
+                        run_id="run-r7",
+                        route_id=_ROUTE_A,
+                        max_cost_microusd=100,
+                        idempotency_key=idem_key,
+                        fence=attempt_only_fence,
+                    )
+                self.assertEqual(ctx_att.exception.code, "QUOTA_IDEM_KEY_MISMATCH")
+                conn.execute(
+                    "UPDATE workflow_steps SET attempt_no = 0 WHERE run_id = 'run-r7' AND step_id = 'step-1'"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
