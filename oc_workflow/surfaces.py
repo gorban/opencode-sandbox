@@ -10,6 +10,7 @@ import sqlite3
 from typing import Any, Literal, Protocol
 
 from oc_workflow.canonical import (
+    SAFE_IDENT_RE,
     canonical_json_bytes,
     canonical_json_str,
     check_no_control_or_bidi,
@@ -879,7 +880,7 @@ class SqliteSurfaceTargetResolver:
         resolved: tuple[str, str] | None = None
         if scope_kind == SCOPE_WORKFLOW_RUN:
             resolved = self._lookup_lane_in_db(scope_id, lane_ref)
-        if resolved is None and self._target_registry is not None:
+        elif self._target_registry is not None:
             resolved = self._target_registry(scope_kind, scope_id, _FIELD_LANE_REF, lane_ref)
         return resolved is not None and _target_in_live_subtree(resolved, live_subtree_targets)
 
@@ -902,10 +903,12 @@ class SqliteSurfaceTargetResolver:
             ).fetchone()
         if row is None:
             return False
-        if scope_kind == SCOPE_WORKFLOW_RUN:
-            if row[_FIELD_WORKFLOW_RUN_ID] is None or str(row[_FIELD_WORKFLOW_RUN_ID]) != scope_id:
-                return False
-        elif str(row["owner_scope"]) != f"project:{scope_id}":
+        expected_scope = f"run:{scope_id}" if scope_kind == SCOPE_WORKFLOW_RUN else f"project:{scope_id}"
+        if not hmac.compare_digest(str(row["owner_scope"]).encode(_UTF8), expected_scope.encode(_UTF8)):
+            return False
+        if scope_kind == SCOPE_WORKFLOW_RUN and (
+            row[_FIELD_WORKFLOW_RUN_ID] is None or str(row[_FIELD_WORKFLOW_RUN_ID]) != scope_id
+        ):
             return False
         t_addr = row[_FIELD_TARGET_ADDR]
         t_inc = row[_FIELD_TARGET_INC]
@@ -961,7 +964,7 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
             raise WorkflowSchemaError("INVALID_SURFACE_UID", "Invalid stored surface_uid")
         stored_digest = validate_hex_sha256(str(row[_FIELD_CONTENT_DIGEST]), label=_FIELD_CONTENT_DIGEST)
         owner_principal = str(row[_FIELD_OWNER_PRINCIPAL])
-        if not owner_principal or not owner_principal.isascii():
+        if SAFE_IDENT_RE.fullmatch(owner_principal) is None:
             raise WorkflowSchemaError("INVALID_OWNER_PRINCIPAL", "Invalid stored owner_principal")
         component_kind = str(row["component_kind"])
         title = _validate_plain_text(

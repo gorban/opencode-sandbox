@@ -1931,10 +1931,28 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                 ) VALUES ('run_1', 'lane-stale', 'impl', 'impl.s2', 1, 1, '{}', 'active', 'sb-1', 'inc-old', 1000)
                 """
             )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq, spawns_used,
+                    iteration_counts_json, status, target_addr, target_incarnation_id, updated_at_us
+                ) VALUES ('run_1', 'lane-revoked', 'impl', 'impl.s3', 1, 1, '{}', 'completed', 'sb-1', 'inc-1', 1000)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_lane_state (
+                    run_id, lane_key, current_state, active_step_id, lane_seq, spawns_used,
+                    iteration_counts_json, status, target_addr, target_incarnation_id, updated_at_us
+                ) VALUES ('run_1', 'lane-null-tgt', 'impl', 'impl.s4', 1, 1, '{}', 'active', NULL, NULL, 1000)
+                """
+            )
             for item_id, owner_scope, wf_run_id, t_addr, t_inc in (
                 ("item-run1-lane", "run:run_1", "run_1", "sb-1", "inc-1"),
                 ("item-run1-notgt", "run:run_1", "run_1", None, None),
                 ("item-run1-half", "run:run_1", "run_1", "sb-1", None),
+                ("item-run1-bad-scope", "project:other", "run_1", "sb-1", "inc-1"),
+                ("item-run1-null-wfid", "run:run_1", None, "sb-1", "inc-1"),
                 ("item-run2-other", "run:run_2", "run_2", "sb-1", "inc-1"),
                 ("item-proj1", "project:proj-1", None, "sb-1", "inc-1"),
                 ("item-proj2", "project:proj-2", None, "sb-1", "inc-1"),
@@ -1958,6 +1976,11 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             (SCOPE_WORKFLOW_RUN, "run_1", "open_thread", "th-live"): ("sb-1", "inc-1"),
             (SCOPE_WORKFLOW_RUN, "run_1", "open_thread", "th-stale"): ("sb-1", "inc-old"),
             (SCOPE_WORKFLOW_RUN, "run_1", "open_thread", "th-out"): ("sb-other", "inc-9"),
+            # Deliberately populate workflow_run lane_ref entries in target_registry to prove
+            # workflow_lane_state is authoritative and target_registry cannot resurrect revoked/missing lanes
+            (SCOPE_WORKFLOW_RUN, "run_1", "lane_ref", "lane-revoked"): ("sb-1", "inc-1"),
+            (SCOPE_WORKFLOW_RUN, "run_1", "lane_ref", "lane-null-tgt"): ("sb-1", "inc-1"),
+            (SCOPE_WORKFLOW_RUN, "run_1", "lane_ref", "lane-live"): ("sb-1", "inc-1"),
             (SCOPE_PROJECT, "proj-1", "lane_ref", "proj-lane-1"): ("sb-1", "inc-1"),
         }
         live_targets = frozenset({("sb-1", "inc-1")})
@@ -2025,12 +2048,17 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             state={"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-proj1"}]},
         )
 
-        # Stale incarnation, out-of-subtree, cross-run/cross-project/missing/half-target inbox IDOR all fail closed
+        # Stale incarnation, revoked/null-target lanes (even when present in target_registry),
+        # out-of-subtree, cross-run/cross-project/mismatched-owner-scope/missing/half-target inbox IDOR all fail closed
         for bad_state_kind, bad_state in (
             ("lane_health_matrix", {"lanes": [{"lane_ref": "lane-stale", "state": "Stale"}]}),
+            ("lane_health_matrix", {"lanes": [{"lane_ref": "lane-revoked", "state": "Revoked"}]}),
+            ("lane_health_matrix", {"lanes": [{"lane_ref": "lane-null-tgt", "state": "Null"}]}),
             ("lane_health_matrix", {"lanes": [{"lane_ref": "lane-missing", "state": "Missing"}]}),
             ("action_chips", {"chips": [{"chip_kind": "open_thread", "target_id": "th-stale"}]}),
             ("action_chips", {"chips": [{"chip_kind": "open_thread", "target_id": "th-out"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-run1-bad-scope"}]}),
+            ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-run1-null-wfid"}]}),
             ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-run2-other"}]}),
             ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-missing"}]}),
             ("action_chips", {"chips": [{"chip_kind": "open_inbox_item", "target_id": "item-run1-half"}]}),
@@ -2063,7 +2091,7 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             )
         self.assertEqual(ctx_proj_idor.exception.code, ERR_SURFACE_TARGET_FORBIDDEN)
 
-        # Resolver without target_registry fails closed on open_thread; invalid incarnation_id returns False
+        # Resolver without target_registry fails closed on open_thread & project lanes; invalid incarnation_id returns False
         no_reg = SqliteSurfaceTargetResolver(self.store)
         self.assertFalse(
             no_reg.is_chip_target_authorized_for_scope(
@@ -2071,6 +2099,14 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                 scope_id="run_1",
                 chip_kind="open_thread",
                 target_id="th-live",
+                live_subtree_targets=live_targets,
+            )
+        )
+        self.assertFalse(
+            no_reg.is_lane_authorized_for_scope(
+                scope_kind=SCOPE_PROJECT,
+                scope_id="proj-1",
+                lane_ref="proj-lane-1",
                 live_subtree_targets=live_targets,
             )
         )
@@ -2087,8 +2123,24 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
         self.assertEqual(p_l["surface"]["lanes"], [])
         self.assertEqual(len(p_c["surface"]["chips"]), 1)  # only run-level item-run1-notgt remains
 
-        # P3: corrupted stored identity rows (non-ASCII surface_uid, non-ASCII owner_principal)
-        # MUST be isolated during pagination without crashing valid sibling surfaces
+        # Read-time revocation: completing lane-live or mutating item-run1-lane owner_scope omits them even with live_targets
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_lane_state SET status = 'completed' WHERE run_id = 'run_1' AND lane_key = 'lane-live'"
+            )
+            conn.execute("UPDATE human_inbox_items SET owner_scope = 'project:other' WHERE item_id = 'item-run1-lane'")
+        p_l2 = adapter.run_surfaces_page(self.operator, run_id="run_1", live_subtree_targets=live_targets)
+        p_c2 = adapter.run_surfaces_page(
+            self.operator, run_id="run_1", cursor=p_l2["next_cursor"], live_subtree_targets=live_targets
+        )
+        self.assertEqual(p_l2["surface"]["lanes"], [])
+        self.assertEqual(
+            [c["target_id"] for c in p_c2["surface"]["chips"]],
+            ["th-live", "item-run1-notgt"],
+        )
+
+        # Corrupted stored identity rows (non-ASCII surface_uid, non-ASCII owner_principal,
+        # ASCII-but-invalid owner_principal with spaces / control chars) MUST be isolated cleanly
         with self.store.write_tx() as conn:
             conn.execute(
                 """
@@ -2104,31 +2156,43 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                 """,
                 ("a" * 64,),
             )
-            conn.execute(
-                """
-                INSERT INTO dashboard_surfaces (
-                    surface_uid, scope_kind, workflow_run_id, project_id, surface_id,
-                    owner_kind, owner_principal, source_label, component_kind, title,
-                    priority, surface_revision, content_digest, spec_json, state_json,
-                    surface_seq, created_at_us, updated_at_us
-                ) VALUES (?, 'workflow_run', 'run_1', NULL, 'bad-owner-row',
-                          'orchestrator_overlay', 'orch-\u00e9', 'orchestrator', 'status_card', 'Bad',
-                          440, 1, ?, '{"schema_version":"oc-ui@1"}', '{"status":"Ok","detail":"D"}',
-                          501, 1000, 1000)
-                """,
+            for idx, (sid, bad_principal) in enumerate(
                 (
-                    compute_surface_uid(
-                        scope_kind=SCOPE_WORKFLOW_RUN,
-                        scope_id="run_1",
-                        owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
-                        surface_id="bad-owner-row",
-                    ),
-                    "a" * 64,
+                    ("bad-owner-nonascii", "orch-\u00e9"),
+                    ("bad-owner-spaces", "bad principal with spaces"),
+                    ("bad-owner-ctrl", "op\nctrl"),
                 ),
-            )
+                start=1,
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO dashboard_surfaces (
+                        surface_uid, scope_kind, workflow_run_id, project_id, surface_id,
+                        owner_kind, owner_principal, source_label, component_kind, title,
+                        priority, surface_revision, content_digest, spec_json, state_json,
+                        surface_seq, created_at_us, updated_at_us
+                    ) VALUES (?, 'workflow_run', 'run_1', NULL, ?,
+                              'orchestrator_overlay', ?, 'orchestrator', 'status_card', 'Bad',
+                              ?, 1, ?, '{"schema_version":"oc-ui@1"}', '{"status":"Ok","detail":"D"}',
+                              ?, 1000, 1000)
+                    """,
+                    (
+                        compute_surface_uid(
+                            scope_kind=SCOPE_WORKFLOW_RUN,
+                            scope_id="run_1",
+                            owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+                            surface_id=sid,
+                        ),
+                        sid,
+                        bad_principal,
+                        440 - idx,
+                        "a" * 64,
+                        500 + idx,
+                    ),
+                )
         page_isolated = prod_svc.page_run_surfaces_for_wire(self.operator, run_id="run_1")
         self.assertEqual(page_isolated.surface_count, 2)
-        self.assertEqual(page_isolated.surfaces_unprojectable, 2)
+        self.assertEqual(page_isolated.surfaces_unprojectable, 4)
         assert page_isolated.surface is not None
         self.assertEqual(page_isolated.surface["surface_id"], "prod-lanes")
 
