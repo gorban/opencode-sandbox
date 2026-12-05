@@ -273,6 +273,14 @@ In parallel with those steps:
 
 <a id="wave-0-egress-relay"></a>
 
+- [x] **Interim dependency fetch for TypeScript coverage** (operator decision, 2026-12-03).
+      The [K1 coverage job](prd_k1.md#typescript-coverage-dependency-order) may prefetch the
+      existing UI contract harness lockfile's pinned npm tarballs for a token-free offline
+      install and test. The Wave 0 production dependency steps follow the common relay policy
+      below. Skip the interim fetch if the [Slice 1 relay path](prd_l1a.md#ordering-and-cross-links)
+      is ready for the K1 runner first. If the fetch ships first, the relay migration owns
+      switching the K1 job and deleting the temporary path.
+
 - [ ] **Common egress relay** ([prd_l1a](prd_l1a.md); operator direction, 2026-12-01). Every
       networked step of the dashboard lane waits for it: the dependency resolves and installs in
       steps 2 to 4, refresh-install, and image builds. The dashboard box tool (`tools/dashboard/box.py`, PR #235)

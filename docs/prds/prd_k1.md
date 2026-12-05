@@ -644,6 +644,9 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   - Estimate: about 2 to 3 days, for little signal.
   - Instead: keep ShellCheck, the real Podman gates in `AGENTS.md`, and the behavior tests.
     Revisit if launcher logic moves into Python under `src/oc_sandbox/`.
+  - [Standalone Bash qualification replay](spikes/k1/bash-qualification/README.md) records
+    the local paired-build and synthetic parse evidence. Shipped runtime measurement, hosted
+    collection, and scanner registration remain open.
 
 ## 3 · GitHub's own coverage and code quality rules
 
@@ -687,6 +690,21 @@ Change this list together with the matching item in
    including the exact-base freshness cases. The ruleset contexts are updated if needed. For K1-A,
    publisher qualification is not a prerequisite.
 7. A separate PR adds `tools/dashboard/` to the measured scope.
+
+### TypeScript coverage dependency order
+
+- [ ] Use the [Slice 1 `registries-only` relay route](prd_l1a.md#ordering-and-cross-links) when it
+      is qualified for the token-free coverage runner. If qualified before the temporary fetch
+      lands, ship coverage using the relay and skip the fetch exception.
+- [ ] If the relay is still pending, the operator authorized a temporary fetch on 2026-12-03
+      for the existing [UI contract harness lockfile](spikes/m/ui-contract/harness/package-lock.json).
+      The token-free job may fetch only the pinned npm tarballs on `registry.npmjs.org`, verify
+      each SHA-512 integrity digest, and reject off-registry redirects. Installation and tests run
+      offline. [M Wave 0](prd_m.md#wave-0-egress-relay) records the separate scope of this decision.
+- [ ] If the temporary fetch lands first, [the Slice 1 migration](prd_l1a.md#ordering-and-cross-links)
+      owns switching this job to the relay and removing temporary fetch code, cache staging, and
+      the CI exception in that change. Keep the offline test and per-file coverage checks through
+      the migration.
 
 ## 5 · Restrictions on new workflows
 

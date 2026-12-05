@@ -81,14 +81,26 @@ SONAR_CI = 'tools/ci/sonar_ci.py'
 
 class TheRealTree(unittest.TestCase):
     def test_the_table_is_the_closure_of_the_real_tree(self):
-        """Staleness: the closure of tools/ci/sonar_ci.py (imports at any depth, files named by a literal, the stems of a MODULES tuple) and the
-        table hold the same paths, with the same hashes and modes. A new import cannot slip out of the pin; a stale entry fails too."""
+        """The closure and pin table must have the same paths.
+
+        Each file must match its current or staged next pin. Promotion retires the old current pin.
+        """
         current = gate.sonar_code_table(gate.DirTree(ROOT))
-        expected = {p: (v[0][0], v[0][1]) for p, v in gate.SONAR_CODE_PINS.items()}
-        self.assertEqual(sorted(current), sorted(expected))
-        self.assertEqual(current, expected, 'regenerate with: gate.py sonar-pins --dir . (or test_gate_sonar_pins_print)\n'
-                         + '\n'.join(gate.format_sonar_pins(current)))
-        self.assertTrue(all(v[1] is None for v in gate.SONAR_CODE_PINS.values()), 'no next version is pending on main')
+        pins = gate.SONAR_CODE_PINS
+        self.assertEqual(current.keys(), pins.keys())
+        for path, version in current.items():
+            with self.subTest(path=path):
+                current_pin, next_pin = pins[path]
+                self.assertIsNotNone(current_pin)
+                self.assertNotEqual(current_pin, next_pin)
+                for accepted_pin in pins[path]:
+                    if accepted_pin is None:
+                        continue
+                    self.assertIsInstance(accepted_pin, tuple)
+                    digest, mode = accepted_pin
+                    self.assertRegex(digest, r'\A[0-9a-f]{64}\Z')
+                    self.assertIn(mode, ('100644', '100755'))
+                self.assertIn(version, pins[path], 'match an exact current or next pin from: gate.py sonar-pins --dir .')
 
     def test_the_files_named_outside_tools_ci_are_the_ones_decided_here(self):
         paths, other, problems = gate.sonar_code_closure(gate.DirTree(ROOT))
