@@ -202,15 +202,26 @@ class TestSkillCompilerCore(unittest.TestCase):
             build_plan_data_artifact("not-a-plan", source_provenance="built-in")
 
     def test_plan_data_bidi_and_size_refusal(self) -> None:
-        plan = compile_wave2_statechart_plan(_MINIMAL_USER_V2_TOML)
-        object.__setattr__(plan, "description", "bad\u202ebidi")
+        base_plan = compile_wave2_statechart_plan(_MINIMAL_USER_V2_TOML)
+
+        def _with_digested_desc(desc: str) -> Any:
+            new_body = {**dict(base_plan.plan_body), "description": desc}
+            new_digest = domain_sha256(PLAN_DIGEST_DOMAIN, new_body)
+            return replace(
+                base_plan,
+                description=desc,
+                plan_body=new_body,
+                workflow_plan_digest=new_digest,
+            )
+
+        bidi_plan = _with_digested_desc("bad\u202ebidi")
         with self.assertRaises(WorkflowPolicyError) as ctx_bidi:
-            build_plan_data_artifact(plan, source_provenance="operator-authored")
+            build_plan_data_artifact(bidi_plan, source_provenance="operator-authored")
         self.assertEqual(ctx_bidi.exception.code, ERR_FORBIDDEN_SKILL_CHAR)
 
-        object.__setattr__(plan, "description", "x" * (MAX_PLAN_DATA_BYTES + 10))
+        big_plan = _with_digested_desc("x" * (MAX_PLAN_DATA_BYTES + 10))
         with self.assertRaises(WorkflowPolicyError) as ctx_big:
-            build_plan_data_artifact(plan, source_provenance="operator-authored")
+            build_plan_data_artifact(big_plan, source_provenance="operator-authored")
         self.assertEqual(ctx_big.exception.code, ERR_SKILL_SIZE_LIMIT_EXCEEDED)
 
     def test_invariants_closed_grammar_plain_prose_and_canonical_rerender(self) -> None:
@@ -1439,25 +1450,16 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 )
             self.assertEqual(ctx_w1_ver.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
 
-            # 5. Real valid Wave 2 plan emitting typed `authored_inert` provenance in Section 5.2
-            base_user_toml = BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+            # 5. Positive source-compiled Wave 2 plan with authored_inert identifier + typed Section 5.2 provenance check
+            inert_toml = BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
                 'workflow_id = "builtin/prd-delivery-pipeline-v2"',
-                'workflow_id = "user/typed-authored-inert-prov"',
+                'workflow_id = "user/authored-inert-source-plan"',
                 1,
-            )
-            base_user_plan = compile_wave2_statechart_plan(base_user_toml)
-            updated_bindings = dict(base_user_plan.resolved_bindings)
-            updated_bindings["review_gate"] = tuple(
-                replace(b, provenance="authored_inert") if b.input_key == "impl_summary" else b
-                for b in updated_bindings["review_gate"]
-            )
-            inert_plan = replace(base_user_plan, resolved_bindings=updated_bindings)
+            ).replace("impl_summary", "authored_inert_note")
+            inert_plan = compile_wave2_statechart_plan(inert_toml)
             inert_skill = compile_workflow_skill(inert_plan, source_provenance="operator-authored")
             inert_text = inert_skill.skill_bytes.decode("utf-8")
-            self.assertIn(
-                "| `review_gate` | `impl_summary` | `parallel.parallel_build.implement.impl_summary` | `str` | `authored_inert` | `1024` | `false` |",
-                inert_text,
-            )
+            self.assertIn("authored_inert_note", inert_text)
             inert_lock = canonical_json_bytes(inert_plan.to_lock_dict(skill=inert_skill))
             inert_art = mgr.materialize_and_verify(
                 inert_plan.workflow_plan_digest,
@@ -1476,6 +1478,156 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 expected_canonical_bytes=inert_skill.skill_bytes,
             )
             self.assertEqual(inert_verified.plan_data_sha256, inert_skill.plan_data_sha256)
+
+            # Section 5.2 grammar validator also accepts typed `authored_inert` provenance column
+            typed_prov_skill = inert_text.replace(
+                "| `review_gate` | `authored_inert_note` | `parallel.parallel_build.implement.authored_inert_note` | `str` | `worker_derived` | `1024` | `false` |",
+                "| `review_gate` | `authored_inert_note` | `parallel.parallel_build.implement.authored_inert_note` | `str` | `authored_inert` | `1024` | `false` |",
+                1,
+            ).encode("utf-8")
+            verify_compiled_skill_invariants(
+                typed_prov_skill,
+                expected_workflow_id=inert_plan.workflow_id,
+                expected_plan_digest=inert_plan.workflow_plan_digest,
+                expected_semantics_version=inert_plan.semantics_version,
+                expected_source_provenance="operator-authored",
+                expected_plan_data_sha256=inert_skill.plan_data_sha256,
+            )
+
+    def test_r5_regression_compiled_plan_digest_binding_before_render(self) -> None:
+        from oc_workflow.errors import ERR_PLAN_DIGEST_MISMATCH
+        from oc_workflow.statechart_v2 import InMemoryStageRouteCatalog, StageRouteCatalogEntry
+
+        base_plan = compile_builtin_prd_delivery_pipeline_v2()
+
+        # 1. Mutating resolved_bindings provenance disagrees with stage_contracts_digest -> fails closed
+        tampered_bindings = dict(base_plan.resolved_bindings)
+        tampered_bindings["review_gate"] = tuple(
+            replace(b, provenance="authored_inert") if b.input_key == "impl_summary" else b
+            for b in tampered_bindings["review_gate"]
+        )
+        bad_bindings_plan = replace(base_plan, resolved_bindings=tampered_bindings)
+        with self.assertRaises(WorkflowPolicyError) as ctx_bind:
+            compile_workflow_skill(bad_bindings_plan, source_provenance="built-in")
+        self.assertEqual(ctx_bind.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 2. Mutating stage.route_pool to None fails closed
+        bad_stages = dict(base_plan.stages)
+        bad_stages["scout"] = replace(bad_stages["scout"], route_pool=None)
+        missing_pool_plan = replace(base_plan, stages=bad_stages)
+        with self.assertRaises(WorkflowPolicyError) as ctx_no_pool:
+            compile_workflow_skill(missing_pool_plan, source_provenance="built-in")
+        self.assertEqual(ctx_no_pool.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 3. Mutating parallel_max_branches fails closed
+        bad_cap_plan = replace(base_plan, parallel_max_branches=99)
+        with self.assertRaises(WorkflowPolicyError) as ctx_cap:
+            compile_workflow_skill(bad_cap_plan, source_provenance="built-in")
+        self.assertEqual(ctx_cap.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 4. Mutating route_pools_digest fails closed against offline catalog
+        bad_pool_digest_plan = replace(base_plan, route_pools_digest="0" * 64)
+        with self.assertRaises(WorkflowPolicyError) as ctx_pdig:
+            compile_workflow_skill(bad_pool_digest_plan, source_provenance="built-in")
+        self.assertEqual(ctx_pdig.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 5. Mutating workflow_plan_digest or plan_body (including non-JSON NaN) fails closed
+        bad_plan_digest = replace(base_plan, workflow_plan_digest="0" * 64)
+        with self.assertRaises(WorkflowPolicyError) as ctx_wpd:
+            compile_workflow_skill(bad_plan_digest, source_provenance="built-in")
+        self.assertEqual(ctx_wpd.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        nan_body_plan = replace(base_plan, plan_body={**dict(base_plan.plan_body), "x": float("nan")})
+        with self.assertRaises(WorkflowPolicyError) as ctx_nan:
+            compile_workflow_skill(nan_body_plan, source_provenance="built-in")
+        self.assertEqual(ctx_nan.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 6. Custom route catalog: fails closed with catalog=None or missing route, succeeds with matching catalog
+        from oc_workflow.statechart_v2 import RoutePoolEntry
+
+        custom_cat = InMemoryStageRouteCatalog(
+            [
+                StageRouteCatalogEntry(
+                    route_id="synthetic:custom-coder",
+                    capability="code_lane",
+                    egress_kind="local_offline",
+                    provider_egress_tier="local_offline",
+                    supported_reasoning_efforts=frozenset({"low", "medium", "high"}),
+                    estimated_unit_cost_microusd=0,
+                )
+            ]
+        )
+        custom_toml = _MINIMAL_USER_V2_TOML.replace(
+            'synthetic:code-lane-v2', 'synthetic:custom-coder'
+        )
+        custom_plan = compile_wave2_statechart_plan(custom_toml, catalog=custom_cat)
+        # Missing catalog fails closed (no silent skip of route_pools_digest!)
+        with self.assertRaises(WorkflowPolicyError) as ctx_no_cat:
+            compile_workflow_skill(custom_plan, source_provenance="operator-authored")
+        self.assertEqual(ctx_no_cat.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+        # Explicit catalog missing the referenced route fails closed (never AssertionError!)
+        empty_cat = InMemoryStageRouteCatalog([])
+        with self.assertRaises(WorkflowPolicyError) as ctx_empty_cat:
+            compile_workflow_skill(
+                custom_plan, source_provenance="operator-authored", catalog=empty_cat
+            )
+        self.assertEqual(ctx_empty_cat.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+        # Matching catalog verifies route_pools_digest and succeeds
+        custom_skill = compile_workflow_skill(
+            custom_plan, source_provenance="operator-authored", catalog=custom_cat
+        )
+        self.assertIn("synthetic:custom-coder", custom_skill.skill_bytes.decode("utf-8"))
+
+        # PoC A regression: spoofing an unknown route_id in BOTH stages and route_pools fails closed
+        spoof_entry = RoutePoolEntry(
+            route_id="live:evil-spoofed-route",
+            reasoning_effort="low",
+            max_reasoning_effort="low",
+            priority=0,
+        )
+        spoof_pool = replace(base_plan.route_pools["scout"], entries=(spoof_entry,))
+        spoof_stages = dict(base_plan.stages)
+        spoof_stages["scout"] = replace(spoof_stages["scout"], route_pool=spoof_pool)
+        spoof_pools = dict(base_plan.route_pools)
+        spoof_pools["scout"] = spoof_pool
+        spoofed_route_plan = replace(base_plan, stages=spoof_stages, route_pools=spoof_pools)
+        with self.assertRaises(WorkflowPolicyError) as ctx_spoof_route:
+            compile_workflow_skill(spoofed_route_plan, source_provenance="built-in")
+        self.assertEqual(ctx_spoof_route.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 7. Single ship_lane stage with subagent_pools + builtin plan with orchestrator_skill compile cleanly
+        sub_toml = (
+            _MINIMAL_USER_V2_TOML.replace(
+                "max_turns = 4\n",
+                "max_turns = 4\nmax_subagent_spawns = 1\n",
+                1,
+            )
+            + """
+[states.work.subagent_pools.helper]
+selection_policy = "host_auto_fallback"
+entries = [{ route_id = "synthetic:subagent-v2", reasoning_effort = "low", max_reasoning_effort = "low" }]
+"""
+        )
+        sub_plan = compile_wave2_statechart_plan(sub_toml)
+        sub_skill = compile_workflow_skill(sub_plan, source_provenance="operator-authored")
+        self.assertIn("work:subagent:helper", sub_skill.skill_bytes.decode("utf-8"))
+
+        guide_plan = compile_wave2_statechart_plan(
+            BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+                "survives_restart = true\n",
+                f'survives_restart = true\norchestrator_skill = "{BUILTIN_PRD_DELIVERY_PIPELINE_V2_SKILL_ID}"\n',
+                1,
+            )
+        )
+        guide_skill = compile_workflow_skill(guide_plan, source_provenance="built-in")
+        self.assertEqual(guide_skill.workflow_id, BUILTIN_PRD_DELIVERY_PIPELINE_V2_ID)
+
+        # 8. Mutated Wave 1 CompiledWorkflowPlan fails closed before rendering
+        w1 = compile_builtin_prd_delivery_pipeline()
+        bad_w1 = replace(w1, workflow_plan_digest="0" * 64)
+        with self.assertRaises(WorkflowPolicyError) as ctx_w1:
+            compile_workflow_skill(bad_w1, source_provenance="built-in")
+        self.assertEqual(ctx_w1.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
 
 if __name__ == "__main__":

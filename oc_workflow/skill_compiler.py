@@ -9,6 +9,7 @@ import re
 from typing import Any, Literal, cast
 
 from oc_workflow.canonical import (
+    PLAN_DIGEST_DOMAIN,
     canonical_json_bytes,
     check_no_control_or_bidi,
     domain_sha256,
@@ -19,6 +20,7 @@ from oc_workflow.canonical import (
 from oc_workflow.diagram import WorkflowRenderedView, render_workflow_view, verify_mermaid_line_grammar
 from oc_workflow.errors import (
     ERR_FORBIDDEN_SKILL_CHAR,
+    ERR_PLAN_DIGEST_MISMATCH,
     ERR_PROVENANCE_NAMESPACE_MISMATCH,
     ERR_SKILL_CANONICAL_MISMATCH,
     ERR_SKILL_GRAMMAR_VIOLATION,
@@ -27,9 +29,16 @@ from oc_workflow.errors import (
     ERR_SKILL_SIZE_LIMIT_EXCEEDED,
     WorkflowPolicyError,
     WorkflowSchemaError,
+    WorkflowStoreError,
 )
-from oc_workflow.plan import CompiledWorkflowPlan
-from oc_workflow.statechart_v2 import CompiledWave2StatechartPlan
+from oc_workflow.plan import CompiledWorkflowPlan, assert_plan_integrity
+from oc_workflow.statechart_v2 import (
+    STAGE_CONTRACTS_DIGEST_DOMAIN,
+    STATECHART_ROUTE_POOLS_DIGEST_DOMAIN,
+    CompiledWave2StatechartPlan,
+    StageRouteCatalogPort,
+    build_wave2c_offline_catalog,
+)
 
 SKILL_COMPILER_VERSION = "wf-skill-v2"
 SKILL_DIGEST_DOMAIN = "oc-workflow:compiled-skill:v2:"
@@ -68,10 +77,14 @@ _K_WORKFLOW_ID = "workflow_id"
 _K_WORKFLOW_REV = "workflow_rev"
 _K_SEMANTICS_VERSION = "semantics_version"
 _K_ROUTE_KIND = "route_kind"
+_K_AUTONOMY = "autonomy"
 _K_SOURCE_PROVENANCE = "source_provenance"
 _K_WORKFLOW_PLAN_DIGEST = "workflow_plan_digest"
+_K_SPEC_DIGEST = "spec_digest"
 _K_STAGE_CONTRACTS_DIGEST = "stage_contracts_digest"
 _K_ROUTE_POOLS_DIGEST = "route_pools_digest"
+_K_SURVIVES_RESTART = "survives_restart"
+_K_ORCHESTRATOR_SKILL = "orchestrator_skill"
 _K_WORKFLOW_DESCRIPTION = "workflow_description"
 _K_PLAN_DATA_SHA256 = "plan_data_sha256"
 _K_PLAN_DIGEST = "plan_digest"
@@ -183,16 +196,16 @@ _SEC1_FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
     _K_WORKFLOW_REV: re.compile(r"^[1-9][0-9]*$", re.ASCII),
     _K_SEMANTICS_VERSION: re.compile(r"^(?:wave1-statechart-v1|wave2-statechart-v1)$", re.ASCII),
     _K_ROUTE_KIND: re.compile(r"^(?:synthetic|live)$", re.ASCII),
-    "autonomy": re.compile(r"^(?:observe_only|nudge_bounded|orchestrator_signal)$", re.ASCII),
+    _K_AUTONOMY: re.compile(r"^(?:observe_only|nudge_bounded|orchestrator_signal)$", re.ASCII),
     _K_SOURCE_PROVENANCE: re.compile(
         r"^(?:built-in|operator-authored|operator-edited|proposed-by-o)$", re.ASCII
     ),
     _K_WORKFLOW_PLAN_DIGEST: _HEX64_RE,
-    "spec_digest": _HEX64_RE,
+    _K_SPEC_DIGEST: _HEX64_RE,
     _K_STAGE_CONTRACTS_DIGEST: re.compile(r"^(?:[0-9a-f]{64}|n/a \(wave1\))$", re.ASCII),
     _K_ROUTE_POOLS_DIGEST: re.compile(r"^(?:[0-9a-f]{64}|n/a \(wave1\))$", re.ASCII),
     _K_PLAN_DATA_SHA256: _HEX64_RE,
-    "survives_restart": re.compile(r"^(?:true|false)$", re.ASCII),
+    _K_SURVIVES_RESTART: re.compile(r"^(?:true|false)$", re.ASCII),
 }
 
 _SEC2_V2_CAPS_RE = re.compile(
@@ -383,13 +396,152 @@ def _check_description_clean(raw: str, *, label: str) -> str:
         raise WorkflowPolicyError(ERR_FORBIDDEN_SKILL_CHAR, str(exc)) from exc
 
 
+def _collect_single_stage_pools(st: Any, pools: dict[str, Any]) -> int:
+    if st.route_pool is None:
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            f"Stage {st.stage_id!r} missing required route_pool",
+        )
+    pools[st.route_pool.slot_id] = st.route_pool
+    for sp in st.subagent_pools.values():
+        pools[sp.slot_id] = sp
+    return int(st.max_subagent_spawns)
+
+
+def _collect_parallel_stage_pools(st: Any, pools: dict[str, Any]) -> tuple[int, int]:
+    sub_total = 0
+    for br in st.branches:
+        pools[br.route_pool.slot_id] = br.route_pool
+        for sp in br.subagent_pools.values():
+            pools[sp.slot_id] = sp
+        sub_total += int(br.max_subagent_spawns)
+    return len(st.branches), sub_total
+
+
+def _collect_wave2_stage_pools_and_caps(
+    plan: CompiledWave2StatechartPlan,
+) -> tuple[dict[str, Any], int, int]:
+    pools: dict[str, Any] = {}
+    parallel_max = 0
+    sub_total = 0
+    for st in plan.stages.values():
+        if st.kind in ("ship_lane", "scout_lane"):
+            sub_total += _collect_single_stage_pools(st, pools)
+        elif st.kind == "parallel_lanes":
+            branch_count, br_sub = _collect_parallel_stage_pools(st, pools)
+            parallel_max = max(parallel_max, branch_count)
+            sub_total += br_sub
+    return pools, parallel_max, sub_total
+
+
+def _recompute_wave2_stage_contracts_digest(plan: CompiledWave2StatechartPlan) -> str:
+    contracts_canonical = {
+        "bindings": {
+            k: [b.to_canonical_dict() for b in v]
+            for k, v in sorted(plan.resolved_bindings.items())
+        },
+        "stages": {
+            sid: {
+                "inputs": {k: f.to_canonical_dict() for k, f in sorted(st.inputs.items())},
+                "kind": st.kind,
+                "outputs": {k: f.to_canonical_dict() for k, f in sorted(st.outputs.items())},
+                "when_guards": list(st.when_guards),
+            }
+            for sid, st in sorted(plan.stages.items())
+        },
+    }
+    return domain_sha256(STAGE_CONTRACTS_DIGEST_DOMAIN, contracts_canonical)
+
+
+def _verify_wave2_route_pools_digest(
+    plan: CompiledWave2StatechartPlan,
+    *,
+    catalog: StageRouteCatalogPort | None,
+) -> None:
+    active_catalog = catalog if catalog is not None else build_wave2c_offline_catalog()
+    for pool in plan.route_pools.values():
+        for entry in pool.entries:
+            if active_catalog.get_route(entry.route_id) is None:
+                raise WorkflowPolicyError(
+                    ERR_PLAN_DIGEST_MISMATCH,
+                    f"Route {entry.route_id!r} in plan.route_pools is absent from active route catalog",
+                )
+    pools_canonical = {
+        slot_id: pool.to_canonical_dict(active_catalog)
+        for slot_id, pool in sorted(plan.route_pools.items())
+    }
+    recomputed_pools = domain_sha256(STATECHART_ROUTE_POOLS_DIGEST_DOMAIN, pools_canonical)
+    if not hmac.compare_digest(recomputed_pools, plan.route_pools_digest):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan route_pools disagree with route_pools_digest",
+        )
+
+
+def _assert_wave2_plan_integrity(
+    plan: CompiledWave2StatechartPlan,
+    *,
+    catalog: StageRouteCatalogPort | None = None,
+) -> None:
+    """Verify all rendered/binding Wave 2 plan fields match their recomputed constituent digests."""
+    recomputed_contracts = _recompute_wave2_stage_contracts_digest(plan)
+    if not hmac.compare_digest(recomputed_contracts, plan.stage_contracts_digest):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan stages/bindings disagree with stage_contracts_digest",
+        )
+    expected_pools, expected_parallel_max, expected_sub_total = _collect_wave2_stage_pools_and_caps(plan)
+    if (
+        dict(plan.route_pools) != expected_pools
+        or plan.parallel_max_branches != expected_parallel_max
+        or plan.max_subagent_spawns_total != expected_sub_total
+    ):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan route_pools or cap fields disagree with stages",
+        )
+    _verify_wave2_route_pools_digest(plan, catalog=catalog)
+    expected_body: dict[str, Any] = {
+        _K_AUTONOMY: plan.autonomy,
+        "description": plan.description,
+        "initial_state": plan.initial_state,
+        "limits": plan.limits.to_canonical_dict(),
+        "parallel_max_branches": plan.parallel_max_branches,
+        "reachable_effects": sorted(plan.reachable_effects),
+        _K_ROUTE_KIND: plan.route_kind,
+        _K_ROUTE_POOLS_DIGEST: plan.route_pools_digest,
+        "scope": plan.scope.to_canonical_dict(),
+        _K_SEMANTICS_VERSION: plan.semantics_version,
+        _K_SPEC_DIGEST: plan.spec_digest,
+        _K_STAGE_CONTRACTS_DIGEST: recomputed_contracts,
+        _K_SURVIVES_RESTART: plan.survives_restart,
+        _K_WORKFLOW_ID: plan.workflow_id,
+        _K_WORKFLOW_REV: plan.workflow_rev,
+        "worst_case_spend_microusd": plan.worst_case_spend_microusd,
+    }
+    if _K_ORCHESTRATOR_SKILL in plan.plan_body:
+        expected_body[_K_ORCHESTRATOR_SKILL] = plan.plan_body[_K_ORCHESTRATOR_SKILL]
+    try:
+        body_matches = canonical_json_bytes(dict(plan.plan_body)) == canonical_json_bytes(expected_body)
+        recomputed_digest = domain_sha256(PLAN_DIGEST_DOMAIN, expected_body)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowPolicyError(ERR_PLAN_DIGEST_MISMATCH, f"Non-canonical plan_body: {exc}") from exc
+    if not body_matches or not hmac.compare_digest(recomputed_digest, plan.workflow_plan_digest):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan fields or plan_body disagree with workflow_plan_digest",
+        )
+
+
 def build_plan_data_artifact(
     plan: CompiledWave2StatechartPlan | CompiledWorkflowPlan,
     *,
     source_provenance: SkillSourceProvenance,
+    catalog: StageRouteCatalogPort | None = None,
 ) -> tuple[bytes, str]:
     """Build separate read-only canonical JSON artifact holding human/authored descriptions."""
     if isinstance(plan, CompiledWave2StatechartPlan):
+        _assert_wave2_plan_integrity(plan, catalog=catalog)
         provenance = validate_skill_source_provenance(plan.workflow_id, source_provenance)
         wf_desc = _check_description_clean(plan.description, label=_K_WORKFLOW_DESCRIPTION)
         stage_descs = {
@@ -397,6 +549,10 @@ def build_plan_data_artifact(
             for sid in sorted(plan.stages)
         }
     elif isinstance(plan, CompiledWorkflowPlan):
+        try:
+            assert_plan_integrity(plan)
+        except WorkflowStoreError as exc:
+            raise WorkflowPolicyError(ERR_PLAN_DIGEST_MISMATCH, str(exc)) from exc
         provenance = validate_skill_source_provenance(plan.workflow_id, source_provenance)
         wf_desc = _check_description_clean(plan.spec.description, label=_K_WORKFLOW_DESCRIPTION)
         stage_descs = {}
@@ -485,14 +641,14 @@ def _render_section1(
         (_K_WORKFLOW_REV, str(plan.workflow_rev)),
         (_K_SEMANTICS_VERSION, plan.semantics_version),
         (_K_ROUTE_KIND, plan.route_kind),
-        ("autonomy", autonomy),
+        (_K_AUTONOMY, autonomy),
         (_K_SOURCE_PROVENANCE, source_provenance),
         (_K_WORKFLOW_PLAN_DIGEST, plan.workflow_plan_digest),
-        ("spec_digest", plan.spec_digest),
+        (_K_SPEC_DIGEST, plan.spec_digest),
         (_K_STAGE_CONTRACTS_DIGEST, contracts_digest),
         (_K_ROUTE_POOLS_DIGEST, pools_digest),
         (_K_PLAN_DATA_SHA256, plan_data_sha256),
-        ("survives_restart", survives),
+        (_K_SURVIVES_RESTART, survives),
     )
     out = [_SEC1_HEADING, "", _SEC1_HEADER, _SEC1_SEP]
     for key, val in rows:
@@ -1077,6 +1233,7 @@ def compile_workflow_skill(
     *,
     source_provenance: SkillSourceProvenance,
     options: SkillRenderOptions | None = None,
+    catalog: StageRouteCatalogPort | None = None,
 ) -> CompiledWorkflowSkill:
     """Pure, deterministic, side-effect-free host compiler producing :ro SKILL.md + plan-data.json."""
     active_opts = SkillRenderOptions() if options is None else options
@@ -1084,7 +1241,7 @@ def compile_workflow_skill(
         raise WorkflowSchemaError("INVALID_RENDER_OPTIONS", "options must be SkillRenderOptions")
 
     plan_data_bytes, plan_data_sha256 = build_plan_data_artifact(
-        plan, source_provenance=source_provenance
+        plan, source_provenance=source_provenance, catalog=catalog
     )
     provenance = validate_skill_source_provenance(plan.workflow_id, source_provenance)
     skill_slug = derive_workflow_skill_slug(plan.workflow_id)
