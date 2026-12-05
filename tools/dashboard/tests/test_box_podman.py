@@ -10,6 +10,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -164,10 +165,28 @@ class Canaries(RealPodman):
         app = probe / 'apps' / 'dashboard'
         (app / 'node_modules').mkdir(parents=True)
         (app / 'package.json').write_text('{}\n')
+        nested = app / 'src'
+        nested.mkdir()
+        source = nested / 'generated.txt'
+        source.write_text('generated source\n')
+        private_overlay_entries = ((app, 0o700), (nested, 0o700), (source, 0o644))
+        for path, mode in private_overlay_entries:
+            path.chmod(mode)
+        before = [path.stat() for path, _mode in private_overlay_entries]
         node = self.base / 'installs' / 'node' / '26.13.1'
         (node / 'bin').mkdir(parents=True)
         script = node / 'bin' / 'node'
-        script.write_text('#!/bin/sh\necho x > /app/node_modules/x; echo y > /app/package.json; cat /app/package.json\n')
+        script.write_text(
+            '#!/bin/sh\n'
+            'set -eu\n'
+            'test -O /app && test -O /app/src && test -O /app/src/generated.txt || exit 1\n'
+            'cat /app/src/generated.txt\n'
+            'echo changed > /app/src/generated.txt\n'
+            'cat /app/src/generated.txt\n'
+            'echo x > /app/node_modules/x\n'
+            'echo y > /app/package.json\n'
+            'cat /app/package.json\n'
+        )
         script.chmod(0o755)
         spec = box.RunSpec('package', self.image, (box.NODE_BIN,),
                            mounts=(box.Mount(str(node), '/opt/node', 'ro,z'), box.Mount(str(app), '/app', 'O')))
@@ -177,9 +196,15 @@ class Canaries(RealPodman):
                 status, out, err = box.run_box(spec, timeout=90, session=session, node_root=node)
             finally:
                 self.assertTrue(session.finish())
-        self.assertEqual((status, out.decode().strip()), (0, 'y'), err)
+        self.assertEqual((status, out.decode().splitlines()), (0, ['generated source', 'changed', 'y']), err)
+        self.assertEqual(source.read_text(), 'generated source\n')
         self.assertEqual((app / 'package.json').read_text(), '{}\n')
         self.assertEqual(os.listdir(app / 'node_modules'), [])
+        for (path, mode), original in zip(private_overlay_entries, before):
+            current = path.stat()
+            self.assertTrue(os.path.samestat(original, current), path)
+            self.assertEqual(current.st_uid, os.getuid(), path)
+            self.assertEqual(stat.S_IMODE(current.st_mode), mode, path)
 
 
 HOSTILE_USER_CONFIG = """
