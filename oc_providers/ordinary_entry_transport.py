@@ -1,5 +1,6 @@
 """One request record on a connection already owned by the ordinary launcher."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 import ctypes
 import os
@@ -84,19 +85,32 @@ def _retire(connection: socket.socket) -> bool:
         return False
 
 
+def _retire_after_failure(
+    connection: socket.socket, retire_on_failure: Callable[[socket.socket], bool] | None,
+) -> bool:
+    if retire_on_failure is None:
+        return _retire(connection)
+    try:
+        return retire_on_failure(connection) is True
+    except Exception:
+        return False
+
+
 @contextmanager
-def _owned(connection: socket.socket):
+def _owned(
+    connection: socket.socket, retire_on_failure: Callable[[socket.socket], bool] | None = None,
+):
     _require(type(connection) is socket.socket)
     try:
         yield
     except Exception:
-        if _retire(connection):
+        if _retire_after_failure(connection, retire_on_failure):
             raise OrdinaryEntryTransportRefused() from None
         raise OrdinaryEntryTransportCloseUncertain() from None
     except BaseException:
         # Preserve the original interruption even if retirement is interrupted again.
         with suppress(BaseException):
-            _retire(connection)
+            _retire_after_failure(connection, retire_on_failure)
         raise
 
 
@@ -130,9 +144,10 @@ def _native_count(count: int) -> int:
 
 def send_ordinary_request(
     connection: socket.socket, intent: OrdinaryLaunchIntent, *, deadline_boottime_ns: int,
+    retire_on_failure: Callable[[socket.socket], bool] | None = None,
 ) -> socket.socket:
     """Send one record and hand back the same connection only on success."""
-    with _owned(connection):
+    with _owned(connection, retire_on_failure):
         fd = _connection_fd(connection, deadline_boottime_ns)
         payload = encode_ordinary_launch_intent(intent)
         send, _ = _native_calls()
