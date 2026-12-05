@@ -595,6 +595,7 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
              and held.body_readback is sealed.body_readback
              and held.grant is sealed.grant and held.ref is sealed.ref
              and held.grant_commitment == _grant_commitment(sealed.ref))
+    _require(held.transfer_commitment == sealed.body_readback.worker_transfer_commitment)
     _require(all(_opaque_id(value) for value in (
         held.owner_instance, held.holder, held.attempt, held.transfer_id,
         held.credential_generation, held.cohort, held.observer_id,
