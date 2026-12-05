@@ -372,6 +372,7 @@ PYTHON_FILES = (
     'oc_providers/contracts.py',
     'oc_providers/exposure_accounting.py',
     'oc_providers/ordinary_active_turn.py',
+    'oc_providers/ordinary_charged_candidate.py',
     'oc_providers/ordinary_composer.py',
     'oc_providers/ordinary_discovery_config.py',
     'oc_providers/ordinary_discovery_reader.py',
