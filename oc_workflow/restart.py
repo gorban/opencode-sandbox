@@ -1250,7 +1250,7 @@ def verify_callback_fence_in_tx(
             ERR_STALE_SUPERVISOR_EPOCH,
             f"Callback epoch {lease_epoch} != current_epoch {current_epoch}",
         )
-    meta = conn.execute("SELECT current_epoch FROM supervisor_meta WHERE id = 1").fetchone()
+    meta = conn.execute(_SQL_SELECT_SUPERVISOR_EPOCH).fetchone()
     if meta is not None and int(meta["current_epoch"]) != current_epoch:
         raise WorkflowStaleError(
             ERR_STALE_SUPERVISOR_EPOCH,
@@ -1427,6 +1427,9 @@ def _reconcile_supervision_dispatches_at_boot_in_tx(
     ).fetchall():
         uncertain_run_ids.add(str(row["run_id"]))
     return uncertain_run_ids
+
+
+_SQL_SELECT_SUPERVISOR_EPOCH = "SELECT current_epoch FROM supervisor_meta WHERE id = 1"
 
 
 class WorkflowRestartController:
@@ -1820,6 +1823,14 @@ class WorkflowRestartController:
                 conn,
                 run,
                 lease_port=self.lease_port,
+                reason=ERR_STAGING_INCOMPLETE_ON_CRASH,
+                now_us=boot_now_us,
+            )
+            from oc_workflow.queue import requeue_staging_failed_entry_in_tx
+
+            requeue_staging_failed_entry_in_tx(
+                conn,
+                run_id=str(run["run_id"]),
                 reason=ERR_STAGING_INCOMPLETE_ON_CRASH,
                 now_us=boot_now_us,
             )
@@ -3702,3 +3713,502 @@ def reconcile_interrupted_replay_grants(
             current_daemon_incarnation=current_daemon_incarnation,
             now_wall_us=now_wall_us,
         )
+
+
+def _fenced_update_reservation_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    quota_idem_key: str,
+    expected_status: str,
+    new_status: str,
+    supervisor_epoch: int,
+    now_us: int,
+    reservation_id: str | None = None,
+    set_reservation_id: bool = False,
+    actual_cost_microusd: int | None = None,
+) -> bool:
+    meta = conn.execute(_SQL_SELECT_SUPERVISOR_EPOCH).fetchone()
+    if meta is None or int(meta["current_epoch"]) != supervisor_epoch:
+        return False
+    if set_reservation_id:
+        cur = conn.execute(
+            """
+            UPDATE workflow_route_reservations
+               SET status = ?,
+                   reservation_id = ?,
+                   settled_at_us = ?
+             WHERE quota_idem_key = ?
+               AND status = ?
+            """,
+            (new_status, reservation_id, now_us, quota_idem_key, expected_status),
+        )
+    elif actual_cost_microusd is not None:
+        cur = conn.execute(
+            """
+            UPDATE workflow_route_reservations
+               SET status = ?,
+                   actual_cost_microusd = ?,
+                   settled_at_us = ?
+             WHERE quota_idem_key = ?
+               AND status = ?
+            """,
+            (new_status, actual_cost_microusd, now_us, quota_idem_key, expected_status),
+        )
+    else:
+        cur = conn.execute(
+            """
+            UPDATE workflow_route_reservations
+               SET status = ?,
+                   settled_at_us = ?
+             WHERE quota_idem_key = ?
+               AND status = ?
+            """,
+            (new_status, now_us, quota_idem_key, expected_status),
+        )
+    return int(cur.rowcount) == 1
+
+
+def _audit_boot_quota_event_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    event_type: str,
+    row: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    now_us: int,
+) -> None:
+    run_id = str(row["run_id"])
+    lane_key = str(row["lane_key"])
+    step_id = str(row["step_id"])
+    append_workflow_event_in_tx(
+        conn,
+        run_id=run_id,
+        event_type=event_type,
+        lane_key=lane_key,
+        step_id=step_id,
+        payload=payload,
+        now_us=now_us,
+    )
+    append_audit_log_in_tx(
+        conn,
+        actor="host:boot_quota_reconciler",
+        action=event_type,
+        target=f"{run_id}/{step_id}",
+        outcome="recorded",
+        detail=payload,
+        now_us=now_us,
+    )
+
+
+def _fenced_audit_deferred_boot_event(
+    store: WorkflowStore,
+    *,
+    event_type: str,
+    row: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    supervisor_epoch: int,
+    now_us: int,
+) -> bool:
+    with store.write_tx() as conn:
+        meta = conn.execute(_SQL_SELECT_SUPERVISOR_EPOCH).fetchone()
+        if meta is None or int(meta["current_epoch"]) != supervisor_epoch:
+            return False
+        _audit_boot_quota_event_in_tx(
+            conn, event_type=event_type, row=row, payload=payload, now_us=now_us
+        )
+    return True
+
+
+def _fenced_retain_conflict_boot_row(
+    store: WorkflowStore,
+    *,
+    row: Mapping[str, Any],
+    expected_status: str,
+    conflict_code: str,
+    supervisor_epoch: int,
+    now_us: int,
+    stats: dict[str, int],
+) -> bool:
+    from oc_workflow.quota_ledger import EVENT_QUOTA_TERMINAL_CONFLICT, STATUS_RETAINED_UNCERTAIN
+
+    key = str(row["quota_idem_key"])
+    with store.write_tx() as conn:
+        ok = _fenced_update_reservation_in_tx(
+            conn,
+            quota_idem_key=key,
+            expected_status=expected_status,
+            new_status=STATUS_RETAINED_UNCERTAIN,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+        )
+        if ok:
+            _audit_boot_quota_event_in_tx(
+                conn,
+                event_type=EVENT_QUOTA_TERMINAL_CONFLICT,
+                row=row,
+                payload={"conflict_code": conflict_code, "quota_idem_key": key},
+                now_us=now_us,
+            )
+    if ok:
+        stats["retained"] += 1
+    return ok
+
+
+def _boot_release_external_row(
+    store: WorkflowStore,
+    quota_ledger: Any,
+    row: Mapping[str, Any],
+    *,
+    expected_status: str,
+    reservation_id: str,
+    supervisor_epoch: int,
+    now_us: int,
+    stats: dict[str, int],
+) -> bool:
+    from oc_workflow.errors import WorkflowQuotaConflictError
+    from oc_workflow.quota_ledger import (
+        EVENT_QUOTA_RELEASE_DEFERRED,
+        STATUS_RELEASED,
+    )
+
+    key = str(row["quota_idem_key"])
+    try:
+        quota_ledger.release(reservation_id)
+    except WorkflowQuotaConflictError as exc:
+        return _fenced_retain_conflict_boot_row(
+            store,
+            row=row,
+            expected_status=expected_status,
+            conflict_code=exc.code,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        )
+    except Exception as exc:
+        ok = _fenced_audit_deferred_boot_event(
+            store,
+            event_type=EVENT_QUOTA_RELEASE_DEFERRED,
+            row=row,
+            payload={"error": type(exc).__name__, "quota_idem_key": key},
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+        )
+        if ok:
+            stats["deferred_release"] += 1
+        return ok
+    with store.write_tx() as conn:
+        ok = _fenced_update_reservation_in_tx(
+            conn,
+            quota_idem_key=key,
+            expected_status=expected_status,
+            new_status=STATUS_RELEASED,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+        )
+    if ok:
+        stats["released"] += 1
+    return ok
+
+
+def _boot_settle_external_row(
+    store: WorkflowStore,
+    quota_ledger: Any,
+    row: Mapping[str, Any],
+    *,
+    supervisor_epoch: int,
+    now_us: int,
+    stats: dict[str, int],
+) -> bool:
+    from oc_workflow.errors import WorkflowQuotaConflictError
+    from oc_workflow.quota_ledger import (
+        EVENT_QUOTA_SETTLE_DEFERRED,
+        STATUS_PENDING_SETTLE,
+        STATUS_SETTLED,
+    )
+
+    key = str(row["quota_idem_key"])
+    raw_cost = row["actual_cost_microusd"]
+    if raw_cost is None:
+        return _fenced_retain_conflict_boot_row(
+            store,
+            row=row,
+            expected_status=STATUS_PENDING_SETTLE,
+            conflict_code="MISSING_ACTUAL_COST_MICROUSD",
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        )
+    res_id = str(row["reservation_id"])
+    cost = int(raw_cost)
+    try:
+        quota_ledger.settle(res_id, actual_cost_microusd=cost)
+    except WorkflowQuotaConflictError as exc:
+        return _fenced_retain_conflict_boot_row(
+            store,
+            row=row,
+            expected_status=STATUS_PENDING_SETTLE,
+            conflict_code=exc.code,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        )
+    except Exception as exc:
+        ok = _fenced_audit_deferred_boot_event(
+            store,
+            event_type=EVENT_QUOTA_SETTLE_DEFERRED,
+            row=row,
+            payload={"error": type(exc).__name__, "quota_idem_key": key},
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+        )
+        if ok:
+            stats["deferred_settle"] += 1
+        return ok
+    with store.write_tx() as conn:
+        ok = _fenced_update_reservation_in_tx(
+            conn,
+            quota_idem_key=key,
+            expected_status=STATUS_PENDING_SETTLE,
+            new_status=STATUS_SETTLED,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+        )
+    if ok:
+        stats["settled"] += 1
+    return ok
+
+
+def _boot_replay_pending_reserve_external(
+    store: WorkflowStore,
+    quota_ledger: Any,
+    row: Mapping[str, Any],
+    *,
+    supervisor_epoch: int,
+    now_us: int,
+    stats: dict[str, int],
+) -> bool:
+    from oc_workflow.errors import WorkflowQuotaConflictError
+    from oc_workflow.quota_ledger import (
+        EVENT_QUOTA_RELEASE_DEFERRED,
+        STATUS_PENDING_RELEASE,
+        STATUS_PENDING_RESERVE,
+        STATUS_RELEASED,
+        _is_valid_external_reservation_id,
+    )
+
+    key = str(row["quota_idem_key"])
+    try:
+        res = quota_ledger.reserve(
+            idempotency_key=key,
+            route_id=str(row["route_id"]),
+            max_cost_microusd=int(row["reserved_microusd"]),
+        )
+    except WorkflowQuotaConflictError as exc:
+        return _fenced_retain_conflict_boot_row(
+            store,
+            row=row,
+            expected_status=STATUS_PENDING_RESERVE,
+            conflict_code=exc.code,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        )
+    except Exception as exc:
+        return _fenced_audit_deferred_boot_event(
+            store,
+            event_type=EVENT_QUOTA_RELEASE_DEFERRED,
+            row=row,
+            payload={"error": type(exc).__name__, "quota_idem_key": key},
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+        )
+    if not res.admitted:
+        with store.write_tx() as conn:
+            ok = _fenced_update_reservation_in_tx(
+                conn,
+                quota_idem_key=key,
+                expected_status=STATUS_PENDING_RESERVE,
+                new_status=STATUS_RELEASED,
+                supervisor_epoch=supervisor_epoch,
+                now_us=now_us,
+                actual_cost_microusd=0,
+            )
+        if ok:
+            stats["released"] += 1
+        return ok
+    if not _is_valid_external_reservation_id(res.reservation_id):
+        return _fenced_retain_conflict_boot_row(
+            store,
+            row=row,
+            expected_status=STATUS_PENDING_RESERVE,
+            conflict_code="MALFORMED_EXTERNAL_RESERVATION_ID",
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        )
+    with store.write_tx() as conn:
+        ok = _fenced_update_reservation_in_tx(
+            conn,
+            quota_idem_key=key,
+            expected_status=STATUS_PENDING_RESERVE,
+            new_status=STATUS_PENDING_RELEASE,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            reservation_id=res.reservation_id,
+            set_reservation_id=True,
+        )
+    if not ok:
+        return False
+    return _boot_release_external_row(
+        store,
+        quota_ledger,
+        row,
+        expected_status=STATUS_PENDING_RELEASE,
+        reservation_id=res.reservation_id,
+        supervisor_epoch=supervisor_epoch,
+        now_us=now_us,
+        stats=stats,
+    )
+
+
+def _boot_reconcile_external_row(
+    store: WorkflowStore,
+    quota_ledger: Any,
+    row: Mapping[str, Any],
+    *,
+    supervisor_epoch: int,
+    now_us: int,
+    stats: dict[str, int],
+) -> bool:
+    from oc_workflow.quota_ledger import (
+        STATUS_DISPATCHED_INFLIGHT,
+        STATUS_PENDING_RELEASE,
+        STATUS_PENDING_RESERVE,
+        STATUS_RESERVED_UNSTARTED,
+        STATUS_RETAINED_UNCERTAIN,
+    )
+
+    st = str(row["status"])
+    key = str(row["quota_idem_key"])
+    if st == STATUS_PENDING_RESERVE:
+        return _boot_replay_pending_reserve_external(
+            store, quota_ledger, row, supervisor_epoch=supervisor_epoch, now_us=now_us, stats=stats
+        )
+    if st == STATUS_DISPATCHED_INFLIGHT:
+        with store.write_tx() as conn:
+            ok = _fenced_update_reservation_in_tx(
+                conn,
+                quota_idem_key=key,
+                expected_status=STATUS_DISPATCHED_INFLIGHT,
+                new_status=STATUS_RETAINED_UNCERTAIN,
+                supervisor_epoch=supervisor_epoch,
+                now_us=now_us,
+            )
+        if ok:
+            stats["retained"] += 1
+        return ok
+    if st in (STATUS_PENDING_RELEASE, STATUS_RESERVED_UNSTARTED):
+        return _boot_release_external_row(
+            store,
+            quota_ledger,
+            row,
+            expected_status=st,
+            reservation_id=str(row["reservation_id"]),
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        )
+    return _boot_settle_external_row(
+        store, quota_ledger, row, supervisor_epoch=supervisor_epoch, now_us=now_us, stats=stats
+    )
+
+
+def reconcile_route_reservations_on_boot(
+    store: WorkflowStore,
+    quota_ledger: Any,
+    *,
+    supervisor_epoch: int,
+    now_us: int,
+) -> Any:
+    """Host-owned two-path boot reconciler for workflow_route_reservations.
+
+    Path A (TransactionalQuotaLedgerPort): single BEGIN IMMEDIATE tx, lifting
+    boot_reconciled strictly after commit.
+    Path B (external QuotaLedgerPort): epoch-verified committed read -> lock-free
+    remote calls -> short fenced per-row BEGIN IMMEDIATE updates -> barrier lift
+    strictly when epoch still matches, zero pending_reserve rows remain, and all
+    fenced updates succeeded.
+    """
+    from oc_workflow.ports import BootQuotaReconcileReport, TransactionalQuotaLedgerPort
+
+    require_strict_int(supervisor_epoch, label="supervisor_epoch", min_value=1)
+    require_strict_int(now_us, label="now_us", min_value=0)
+    if isinstance(quota_ledger, TransactionalQuotaLedgerPort):
+        with store.write_tx() as conn:
+            meta = conn.execute(_SQL_SELECT_SUPERVISOR_EPOCH).fetchone()
+            if meta is None or int(meta["current_epoch"]) != supervisor_epoch:
+                raise WorkflowStaleError(
+                    ERR_STALE_SUPERVISOR_EPOCH,
+                    "Boot quota reconciliation rejected due to stale supervisor_epoch",
+                )
+            report = quota_ledger.reconcile_on_boot_in_tx(conn, now_us=now_us)
+        quota_ledger.mark_boot_reconciled(report.barrier_lifted)
+        return report
+
+    with store.read_conn() as conn:
+        meta = conn.execute(_SQL_SELECT_SUPERVISOR_EPOCH).fetchone()
+        if meta is None or int(meta["current_epoch"]) != supervisor_epoch:
+            raise WorkflowStaleError(
+                ERR_STALE_SUPERVISOR_EPOCH,
+                "Boot quota reconciliation rejected due to stale supervisor_epoch",
+            )
+        snapshot_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT quota_idem_key, reservation_id, run_id, lane_key, step_id,
+                       route_id, reserved_microusd, actual_cost_microusd, status
+                  FROM workflow_route_reservations
+                 WHERE status IN (
+                     'pending_reserve', 'reserved_unstarted', 'dispatched_inflight',
+                     'pending_release', 'pending_settle'
+                 )
+                 ORDER BY created_at_us ASC, quota_idem_key ASC
+                """
+            ).fetchall()
+        ]
+    stats: dict[str, int] = {
+        "deferred_release": 0,
+        "deferred_settle": 0,
+        "released": 0,
+        "retained": 0,
+        "settled": 0,
+    }
+    all_fenced_ok = True
+    for row in snapshot_rows:
+        if not _boot_reconcile_external_row(
+            store,
+            quota_ledger,
+            row,
+            supervisor_epoch=supervisor_epoch,
+            now_us=now_us,
+            stats=stats,
+        ):
+            all_fenced_ok = False
+    with store.read_conn() as conn:
+        end_meta = conn.execute(_SQL_SELECT_SUPERVISOR_EPOCH).fetchone()
+        epoch_still_current = end_meta is not None and int(end_meta["current_epoch"]) == supervisor_epoch
+        rem_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_route_reservations "
+            "WHERE status = 'pending_reserve'"
+        ).fetchone()
+    remaining = int(rem_row["cnt"])
+    barrier_lifted = epoch_still_current and remaining == 0 and all_fenced_ok
+    return BootQuotaReconcileReport(
+        settled_count=stats["settled"],
+        released_count=stats["released"],
+        retained_uncertain_count=stats["retained"],
+        deferred_release_count=stats["deferred_release"],
+        deferred_settle_count=stats["deferred_settle"],
+        remaining_pending_reserve_count=remaining,
+        barrier_lifted=barrier_lifted,
+    )

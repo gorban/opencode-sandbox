@@ -82,6 +82,9 @@ WORKFLOW_STRICT_TABLES: frozenset[str] = frozenset(
         "calibration_replay_candidates",
         "calibration_replay_grants",
         "calibration_replay_calls",
+        "workflow_route_picks",
+        "workflow_route_reservations",
+        "workflow_quota_budgets",
     }
 )
 
@@ -1826,6 +1829,92 @@ _WAVE3A_POST_CREATE_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_WAVE2D_TABLE_NAMES: tuple[str, ...] = (
+    "workflow_route_picks",
+    "workflow_route_reservations",
+    "workflow_quota_budgets",
+)
+
+_WAVE2D_NEW_TABLES: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_route_picks (
+        run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                    TEXT NOT NULL,
+        step_id                     TEXT NOT NULL,
+        attempt_no                  INTEGER NOT NULL CHECK (attempt_no >= 1),
+        slot_id                     TEXT NOT NULL,
+        spawn_seq                   INTEGER NOT NULL DEFAULT 0 CHECK (spawn_seq >= 0),
+        stage_id                    TEXT NOT NULL,
+        daemon_incarnation          TEXT NOT NULL CHECK (length(daemon_incarnation) = 64),
+        grant_generation            INTEGER NOT NULL CHECK (grant_generation >= 1),
+        workflow_plan_digest        TEXT NOT NULL CHECK (length(workflow_plan_digest) = 64),
+        route_pools_digest          TEXT NOT NULL CHECK (length(route_pools_digest) = 64),
+        candidate_route_id          TEXT NOT NULL,
+        candidate_reasoning_effort  TEXT,
+        picked_by                   TEXT NOT NULL,
+        picked_at_us                INTEGER NOT NULL CHECK (picked_at_us >= 0),
+        consumed_at_us              INTEGER CHECK (consumed_at_us IS NULL OR consumed_at_us >= 0),
+        invalidated_at_us           INTEGER CHECK (invalidated_at_us IS NULL OR invalidated_at_us >= 0),
+        invalidated_reason          TEXT,
+        PRIMARY KEY (run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq),
+        FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
+        CHECK (NOT (consumed_at_us IS NOT NULL AND invalidated_at_us IS NOT NULL))
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_route_reservations (
+        quota_idem_key              TEXT PRIMARY KEY,
+        reservation_id              TEXT UNIQUE,
+        run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
+        lane_key                    TEXT NOT NULL,
+        step_id                     TEXT NOT NULL,
+        attempt_no                  INTEGER NOT NULL CHECK (attempt_no >= 1),
+        slot_id                     TEXT NOT NULL,
+        branch_id                   TEXT,
+        subagent_id                 TEXT,
+        spawn_seq                   INTEGER NOT NULL DEFAULT 0 CHECK (spawn_seq >= 0),
+        route_id                    TEXT NOT NULL,
+        reasoning_effort            TEXT NOT NULL,
+        reserved_microusd           INTEGER NOT NULL CHECK (reserved_microusd >= 0),
+        status                      TEXT NOT NULL CHECK (status IN (
+                                        'pending_reserve', 'reserved_unstarted',
+                                        'dispatched_inflight', 'pending_settle', 'settled',
+                                        'pending_release', 'released', 'retained_uncertain'
+                                    )),
+        actual_cost_microusd        INTEGER CHECK (actual_cost_microusd IS NULL OR actual_cost_microusd >= 0),
+        created_at_us               INTEGER NOT NULL CHECK (created_at_us >= 0),
+        dispatched_at_us            INTEGER CHECK (dispatched_at_us IS NULL OR dispatched_at_us >= 0),
+        settled_at_us               INTEGER CHECK (settled_at_us IS NULL OR settled_at_us >= 0),
+        FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id),
+        CHECK (status IN ('pending_reserve', 'released', 'retained_uncertain') OR reservation_id IS NOT NULL),
+        CHECK (status NOT IN ('pending_settle', 'settled') OR actual_cost_microusd IS NOT NULL)
+    ) STRICT
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_quota_budgets (
+        budget_scope                TEXT PRIMARY KEY,
+        limit_microusd              INTEGER NOT NULL CHECK (limit_microusd >= 0),
+        settled_microusd            INTEGER NOT NULL DEFAULT 0 CHECK (settled_microusd >= 0),
+        updated_at_us               INTEGER NOT NULL CHECK (updated_at_us >= 0)
+    ) STRICT
+    """,
+)
+
+_WAVE2D_POST_CREATE_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_workflow_route_picks_run_open
+        ON workflow_route_picks (run_id, consumed_at_us, invalidated_at_us)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
+        ON workflow_route_reservations (run_id, lane_key, step_id, status)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_route_status
+        ON workflow_route_reservations (route_id, status)
+    """,
+)
+
 
 def _collect_missing_wave1d_columns(conn: sqlite3.Connection) -> list[str]:
     missing: list[str] = []
@@ -1846,27 +1935,21 @@ def _collect_missing_wave1d_tables(conn: sqlite3.Connection) -> list[str]:
         for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'").fetchall()
     }
     missing: list[str] = []
-    wave2c_added = False
-    wave3a_added = False
-    all_names = (
-        "workflow_lease_revocations",
-        "workflow_daemon_sessions",
-        *_WAVE2A_TABLE_NAMES,
-        *_WAVE2C_TABLE_NAMES,
-        *_WAVE3A_TABLE_NAMES,
+    added_waves: set[str] = set()
+    wave_groups = (
+        ("wave1d", ("workflow_lease_revocations", "workflow_daemon_sessions"), _WAVE1D_NEW_TABLES, ()),
+        ("wave2a", _WAVE2A_TABLE_NAMES, _WAVE2A_NEW_TABLES, ()),
+        ("wave2c", _WAVE2C_TABLE_NAMES, _WAVE2C_NEW_TABLES, _WAVE2C_POST_CREATE_STATEMENTS),
+        ("wave3a", _WAVE3A_TABLE_NAMES, _WAVE3A_NEW_TABLES, _WAVE3A_POST_CREATE_STATEMENTS),
+        ("wave2d", _WAVE2D_TABLE_NAMES, _WAVE2D_NEW_TABLES, _WAVE2D_POST_CREATE_STATEMENTS),
     )
-    all_ddls = (*_WAVE1D_NEW_TABLES, *_WAVE2A_NEW_TABLES, *_WAVE2C_NEW_TABLES, *_WAVE3A_NEW_TABLES)
-    for tbl_name, create_sql in zip(all_names, all_ddls, strict=True):
-        if tbl_name not in existing_tables:
-            missing.append(create_sql)
-            if tbl_name in _WAVE2C_TABLE_NAMES:
-                wave2c_added = True
-            elif tbl_name in _WAVE3A_TABLE_NAMES:
-                wave3a_added = True
-    if wave2c_added:
-        missing.extend(_WAVE2C_POST_CREATE_STATEMENTS)
-    if wave3a_added:
-        missing.extend(_WAVE3A_POST_CREATE_STATEMENTS)
+    for wave_key, names, ddls, post_stmts in wave_groups:
+        for tbl_name, create_sql in zip(names, ddls, strict=True):
+            if tbl_name not in existing_tables:
+                missing.append(create_sql)
+                added_waves.add(wave_key)
+        if wave_key in added_waves:
+            missing.extend(post_stmts)
     return missing
 
 
@@ -1919,6 +2002,8 @@ def _initialize_schema(
         *_WAVE2C_POST_CREATE_STATEMENTS,
         *_WAVE3A_NEW_TABLES,
         *_WAVE3A_POST_CREATE_STATEMENTS,
+        *_WAVE2D_NEW_TABLES,
+        *_WAVE2D_POST_CREATE_STATEMENTS,
     )
     conn.execute(_SQL_BEGIN_IMMEDIATE)
     try:

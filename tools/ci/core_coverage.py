@@ -124,6 +124,7 @@ PACKAGES = {
         'test_oc_workflow_supervision_policy.py',
         'test_oc_workflow_supervision_throttler.py',
         'test_oc_workflow_supervision_runtime.py',
+        'test_oc_workflow_wave2d_quota.py',
     ),
     'oc_orchestrator': (
         'test_orchestrator_module_edges.py',

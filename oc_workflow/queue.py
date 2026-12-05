@@ -34,7 +34,7 @@ from oc_workflow.statechart_v2 import (
     validate_worker_target_name,
     validate_workflow_id,
 )
-from oc_workflow.store import WorkflowStore, append_workflow_event_in_tx
+from oc_workflow.store import WorkflowStore, append_audit_log_in_tx, append_workflow_event_in_tx
 
 MAX_ACTIVE_WORKFLOW_RUNS = 16
 MAX_QUEUED_WORKFLOW_RUNS = 128
@@ -403,6 +403,94 @@ def release_worker_reservation_in_tx(conn: sqlite3.Connection, *, run_id: str) -
         (run_id,),
     )
     return int(cur.rowcount)
+
+
+def requeue_staging_failed_entry_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    reason: str,
+    now_us: int,
+) -> QueueEntryView | None:
+    """Atomically requeue a dispatched entry whose run failed before leaving admitted_staging."""
+    validate_opaque_id(run_id, label="run_id")
+    require_strict_int(now_us, label="now_us", min_value=0)
+    if (
+        not isinstance(reason, str)
+        or not reason.strip()
+        or len(reason.encode("utf-8")) > MAX_BLOCKER_SUMMARY_BYTES
+    ):
+        raise WorkflowSchemaError(_ERR_INVALID_QUEUE, "reason must be a non-empty bounded string")
+    check_no_control_or_bidi(reason, label="reason")
+    row = conn.execute(
+        """
+        SELECT * FROM workflow_run_queue
+         WHERE dispatched_run_id = ? AND status = 'dispatched'
+        """,
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    run_row = conn.execute(
+        "SELECT status FROM workflow_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    step_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_steps WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()["cnt"]
+    )
+    lane_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) AS cnt FROM workflow_lane_state WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()["cnt"]
+    )
+    if (
+        run_row is None
+        or str(run_row["status"]) not in ("admitted_staging", "failed")
+        or step_cnt > 0
+        or lane_cnt > 0
+    ):
+        raise WorkflowPolicyError(
+            "RUN_LEFT_ADMITTED_STAGING",
+            f"Run {run_id!r} cannot be staging-requeued after leaving admitted_staging",
+        )
+    entry = _row_to_entry_view(row)
+    next_status: QueueStatus = "blocked" if entry.unresolved_blockers else "queued"
+    conn.execute(
+        """
+        UPDATE workflow_run_queue
+           SET status = ?, dispatched_run_id = NULL, updated_at_us = ?
+         WHERE queue_id = ?
+        """,
+        (next_status, now_us, entry.queue_id),
+    )
+    payload = {
+        "failed_run_id": run_id,
+        "new_status": next_status,
+        "queue_id": entry.queue_id,
+        "reason": reason,
+    }
+    append_workflow_event_in_tx(
+        conn,
+        event_type="workflow.queue_entry_requeued_after_staging_failure",
+        run_id=None,
+        payload=payload,
+        now_us=now_us,
+    )
+    append_audit_log_in_tx(
+        conn,
+        actor="host:workflow_queue",
+        action="workflow.queue_entry_requeued_after_staging_failure",
+        target=entry.queue_id,
+        outcome="requeued",
+        detail=payload,
+        now_us=now_us,
+    )
+    updated_row = conn.execute(_SQL_SELECT_QUEUE_ENTRY, (entry.queue_id,)).fetchone()
+    return _row_to_entry_view(updated_row)
 
 
 class WorkflowQueueService:

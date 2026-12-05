@@ -9,7 +9,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from oc_workflow.canonical import (
     RESUME_CARD_DIGEST_DOMAIN,
@@ -1223,3 +1223,83 @@ class InMemoryWorkflowLeasePort:
                 last_released_boot_id=rel[1],
             )
         return HumanLeaseCheckResult(state="inactive")
+
+
+@dataclass(frozen=True, slots=True)
+class BootQuotaReconcileReport:
+    """Summary returned by host-owned route-reservation boot reconciliation."""
+
+    settled_count: int = 0
+    released_count: int = 0
+    retained_uncertain_count: int = 0
+    deferred_release_count: int = 0
+    deferred_settle_count: int = 0
+    remaining_pending_reserve_count: int = 0
+    barrier_lifted: bool = False
+
+
+@runtime_checkable
+class TransactionalQuotaLedgerPort(Protocol):
+    """Durable SQLite-backed quota ledger sharing WorkflowStore BEGIN IMMEDIATE txs."""
+
+    @property
+    def boot_reconciled(self) -> bool: ...
+
+    def mark_boot_reconciled(self, reconciled: bool) -> None: ...
+
+    def has_headroom(self, route_id: str, needed_microusd: int) -> bool: ...
+
+    def reserve(
+        self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
+    ) -> Any: ...
+
+    def settle(self, reservation_id: str, *, actual_cost_microusd: int) -> None: ...
+
+    def release(self, reservation_id: str) -> None: ...
+
+    def reserve_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run_id: str,
+        route_id: str,
+        max_cost_microusd: int,
+        idempotency_key: str,
+    ) -> Any: ...
+
+    def settle_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        reservation_id: str,
+        *,
+        actual_cost_microusd: int,
+        now_us: int,
+    ) -> None: ...
+
+    def release_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        reservation_id: str,
+        *,
+        now_us: int,
+    ) -> None: ...
+
+    def reconcile_on_boot_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        now_us: int,
+    ) -> BootQuotaReconcileReport: ...
+
+
+@runtime_checkable
+class RunRoutePickAuthorizerPort(Protocol):
+    """Host-authoritative subtree authorization check for operator-owned Option B route picks."""
+
+    def is_authorized_for_run(
+        self,
+        *,
+        actor: Principal,
+        run_id: str,
+        target_scope: EffectiveTargetScope,
+    ) -> bool: ...
