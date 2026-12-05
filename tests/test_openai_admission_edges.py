@@ -987,6 +987,7 @@ class AdmissionWatcherSettlementTests(unittest.TestCase):
         self.assertIs(channel._retained_watcher, watcher)
         self.assertTrue(channel._watcher_unsettled)
         self.assertTrue(channel._finished.is_set())
+        self.assertTrue(channel.cancelled.is_set())
 
     def test_watch_owner_refuses_existing_or_failed_watcher_before_event_mutation(self):
         channel = self.channel(_WatcherStandIn())
@@ -1026,6 +1027,7 @@ class AdmissionWatcherSettlementTests(unittest.TestCase):
                 self.assertEqual(watcher.joins, [])
                 self.assertFalse(channel._finished.is_set())
                 self.assertIs(channel._retained_watcher, watcher)
+                self.assertTrue(channel.cancelled.is_set())
                 self.assert_refused(channel.finish)
 
     def test_join_and_liveness_interruptions_preserve_exact_primary_and_reference(self):
@@ -1099,6 +1101,204 @@ class AdmissionWatcherSettlementTests(unittest.TestCase):
             self.assertIsNone(channel._watcher)
             self.assertIsNone(channel._retained_watcher)
             self.assertFalse(channel._watcher_unsettled)
+
+    def real_pipe_channel(self):
+        request, sender = os.pipe()
+        response, reply = os.pipe()
+        writer = os.fdopen(sender, 'wb', buffering=0)
+        self.addCleanup(writer.close)
+        for fd in (request, response, reply):
+            self.addCleanup(os.close, fd)
+        return admission.AdmissionChannel(request, reply, os.getppid()), writer
+
+    def stopped_faulting_watcher(self, error):
+        channel, _writer = self.real_pipe_channel()
+        unhandled = []
+        with patch.object(admission.select, 'select', side_effect=error), patch.object(
+            admission.threading, 'excepthook', side_effect=unhandled.append,
+        ):
+            channel.watch_owner()
+            watcher = channel._retained_watcher
+            watcher.join(timeout=2.0)
+        self.assertFalse(watcher.is_alive())
+        return channel, watcher, unhandled
+
+    def test_failed_poll_on_valid_pipes_refuses_checkpoint_and_settlement(self):
+        for operation in ('checkpoint', 'finish'):
+            with self.subTest(operation=operation):
+                channel, watcher, unhandled = self.stopped_faulting_watcher(OSError('fixture watcher poll failed'))
+                if operation == 'checkpoint':
+                    with self.assertRaises(LaunchRefusedError) as caught:
+                        channel.checkpoint()
+                    self.assertEqual(caught.exception.code, 'launch_owner_lost')
+                with patch.object(watcher, 'join', wraps=watcher.join) as settle:
+                    self.assert_refused(channel.finish)
+                    self.assert_refused(channel.finish)
+                    settle.assert_called_once_with(timeout=1.0)
+                self.assertTrue(channel.cancelled.is_set())
+                self.assertTrue(channel._watcher_unsettled)
+                self.assertIs(channel._watcher, watcher)
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertEqual(unhandled, [])
+
+    def test_checkpoint_refuses_watcher_failure_published_during_its_own_poll(self):
+        channel, _writer = self.real_pipe_channel()
+        caller = admission.threading.current_thread()
+        caller_polling = admission.threading.Event()
+
+        def competing_polls(*_args):
+            if admission.threading.current_thread() is caller:
+                caller_polling.set()
+                channel._retained_watcher.join(2.0)
+                return [], [], []
+            if not caller_polling.wait(2.0):
+                raise AssertionError('fixture caller did not reach the poll')
+            raise OSError('fixture watcher failure during checkpoint')
+
+        with patch.object(admission.select, 'select', side_effect=competing_polls), patch.object(
+            admission.threading, 'excepthook',
+        ):
+            channel.watch_owner()
+            with self.assertRaises(LaunchRefusedError) as caught:
+                channel.checkpoint()
+        self.assertEqual(caught.exception.code, 'launch_owner_lost')
+        self.assertTrue(channel.cancelled.is_set())
+        self.assert_refused(channel.finish)
+
+    def test_watcher_control_interruption_reaches_first_settlement_by_identity(self):
+        for error in (KeyboardInterrupt(), SystemExit(7), BaseException('fixture worker interruption')):
+            with self.subTest(error=type(error).__name__):
+                channel, watcher, unhandled = self.stopped_faulting_watcher(error)
+                with patch.object(watcher, 'join', wraps=watcher.join) as settle:
+                    with self.assertRaises(type(error)) as caught:
+                        channel.finish()
+                    self.assertIs(caught.exception, error)
+                    self.assert_refused(channel.finish)
+                    settle.assert_called_once_with(timeout=1.0)
+                self.assertTrue(channel.cancelled.is_set())
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertEqual(unhandled, [])
+
+    def test_dead_watcher_with_no_observed_exit_cannot_clear_custody(self):
+        channel, _writer = self.real_pipe_channel()
+        watcher = _WatcherStandIn(alive=False)
+        watcher.start = lambda: None
+        with patch.object(admission.threading, 'Thread', return_value=watcher):
+            channel.watch_owner()
+        self.assert_refused(channel.finish)
+        self.assertIs(channel._retained_watcher, watcher)
+        self.assertTrue(channel._watcher_unsettled)
+        self.assertEqual(watcher.joins, [1.0])
+
+    def test_normally_exited_but_unsettled_watcher_cannot_pass_checkpoint(self):
+        channel, _writer = self.real_pipe_channel()
+        channel.watch_owner()
+        watcher = channel._watcher
+        channel._finished.set()
+        watcher.join(2.0)
+        self.assertFalse(watcher.is_alive())
+        self.assertFalse(channel.cancelled.is_set())
+        with self.assertRaises(LaunchRefusedError) as caught:
+            channel.checkpoint()
+        self.assertEqual(caught.exception.code, 'launch_owner_lost')
+        self.assertTrue(channel.cancelled.is_set())
+        channel.finish()
+        self.assertIsNone(channel._retained_watcher)
+
+    def test_uncertain_finish_rejects_late_worker_control_publication(self):
+        channel, _writer = self.real_pipe_channel()
+        in_poll = admission.threading.Event()
+        resume = admission.threading.Event()
+        interruption = KeyboardInterrupt()
+
+        def wait_and_interrupt(*_):
+            in_poll.set()
+            resume.wait(2.0)
+            raise interruption
+
+        with patch.object(admission.select, 'select', side_effect=wait_and_interrupt), patch.object(
+            admission.threading, 'excepthook',
+        ) as unhandled:
+            channel.watch_owner()
+            watcher = channel._retained_watcher
+            outcome = channel._watcher_outcome
+            try:
+                self.assertTrue(in_poll.wait(2.0))
+                with patch.object(admission, 'WATCHER_SETTLE_SECONDS', 0.0):
+                    self.assert_refused(channel.finish)
+                self.assertTrue(channel.cancelled.is_set())
+            finally:
+                resume.set()
+                watcher.join(2.0)
+            self.assertFalse(watcher.is_alive())
+            self.assertTrue(outcome.failed.is_set())
+            self.assertIsNone(outcome.interruption)
+            self.assert_refused(channel.finish)
+            unhandled.assert_not_called()
+
+    def test_watcher_stores_control_before_publishing_failure_and_cancellation(self):
+        channel, _writer = self.real_pipe_channel()
+        resume = admission.threading.Event()
+        interruption = SystemExit(7)
+        published = []
+
+        def wait_and_interrupt(*_):
+            resume.wait(2.0)
+            raise interruption
+
+        with patch.object(admission.select, 'select', side_effect=wait_and_interrupt):
+            channel.watch_owner()
+            watcher = channel._retained_watcher
+            outcome = channel._retained_outcome
+            original = outcome.failed.set
+
+            def observe_publication():
+                published.append((outcome.interruption, channel.cancelled.is_set()))
+                original()
+
+            with patch.object(outcome.failed, 'set', side_effect=observe_publication):
+                resume.set()
+                watcher.join(2.0)
+        self.assertEqual(published, [(interruption, False)])
+        self.assertTrue(channel.cancelled.is_set())
+        with self.assertRaises(SystemExit) as caught:
+            channel.finish()
+        self.assertIs(caught.exception, interruption)
+        self.assertIsNone(outcome.interruption)
+
+    def test_normal_outcome_from_a_different_watcher_cannot_settle_current_one(self):
+        channel, _writer = self.real_pipe_channel()
+        other, _other_writer = self.real_pipe_channel()
+        other.watch_owner()
+        other_outcome = other._watcher_outcome
+        other.finish()
+        self.assertTrue(other_outcome.completed.is_set())
+
+        channel.watch_owner()
+        current = channel._watcher
+        channel._watcher_outcome = other_outcome
+        try:
+            with self.assertRaises(LaunchRefusedError) as caught:
+                channel.checkpoint()
+            self.assertEqual(caught.exception.code, 'launch_owner_lost')
+        finally:
+            self.assert_refused(channel.finish)
+        self.assertTrue(channel.cancelled.is_set())
+        self.assertIs(channel._retained_watcher, current)
+
+    def test_detected_owner_loss_remains_cancelled_after_normal_watcher_retirement(self):
+        channel, writer = self.real_pipe_channel()
+        channel.watch_owner()
+        watcher = channel._retained_watcher
+        writer.close()
+        self.assertTrue(channel.cancelled.wait(2.0))
+        channel.finish()
+        self.assertFalse(watcher.is_alive())
+        self.assertIsNone(channel._retained_watcher)
+        self.assertTrue(channel.cancelled.is_set())
+        with self.assertRaises(LaunchRefusedError) as caught:
+            channel.checkpoint()
+        self.assertEqual(caught.exception.code, 'launch_owner_lost')
 
     def test_start_failure_retains_thread_and_unstarted_join_error(self):
         channel = admission.AdmissionChannel(-1, -1, os.getppid())
