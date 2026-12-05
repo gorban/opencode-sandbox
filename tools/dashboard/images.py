@@ -43,7 +43,7 @@ KINDS = ('userspace', 'browsers')
 PODMAN = '/usr/bin/podman'
 NETWORK_NONE = '--network=none'
 BUILD_ARG_FLAG = '--build-arg'
-HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
+HostResult = collections.namedtuple('HostResult', 'status stdout stderr cleanup_targets', defaults=((),))
 
 IMAGES_LOCK = 'images.lock'
 PLAYWRIGHT_LOCK = 'playwright-image.lock'
@@ -1056,27 +1056,27 @@ class Created:
 
 def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created,
               build_network=NETWORK_NONE, build_proxy_args=(), canary_args=()):
-    tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{secrets.token_hex(6)}"
+    token = secrets.token_hex(6)
+    tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{token}"
     created.tags.append(tag)
-    # the image ID of this build comes from --iidfile, a file next to the Containerfile that only this build writes
-    iidfile = containerfile.with_suffix('.iid')
+    # the image ID of this build comes from a fresh per-attempt --iidfile inside the 0o700 build context
+    iidfile = context / f'build-{token}.iid'
     try:
         result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
                                         playwright_lock=playwright_lock, iidfile=iidfile,
                                         network=build_network, proxy_args=build_proxy_args, canary_args=canary_args),
                              timeout=BUILD_TIMEOUT, cwd=str(context))
     except BaseException as exc:
-        iidfile.unlink(missing_ok=True)
         cleanup_targets = getattr(exc, 'cleanup_targets', ())
         if cleanup_targets:
             created.cleanup_targets.extend(cleanup_targets)
         raise
-    identifier = inspect_id(host, tag)
+    finally:
+        iidfile.unlink(missing_ok=True)
     if result.status != 0:
-        created.cleanup_targets.append(tag)
-        if identifier is not None:
-            created.cleanup_targets.append(identifier)
+        created.cleanup_targets.extend(getattr(result, 'cleanup_targets', ()) or (tag,))
     host_ok(result, f'podman build of the {kind} image')
+    identifier = inspect_id(host, tag)
     if identifier is None:
         raise CheckError('The built image has no ID')
     if identifier in SEEN_IMAGE_IDS:

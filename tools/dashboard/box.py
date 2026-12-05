@@ -2873,6 +2873,7 @@ class GuardPlan:
     names: tuple = ()
     tags: tuple = ()
     iidfile: str = ''
+    iid_dir_id: tuple = ()
     build_netns_binding: object = None
 
 
@@ -2965,31 +2966,77 @@ def guard_command(command):
     return podman_guard(command.argv, scratch=command.scratch, env=command.env)
 
 
-def _read_iidfile(path):
-    """The image ID a build wrote to its --iidfile (a file the build's own directory holds), read with O_NOFOLLOW: 64 hex or nothing."""
-    if not path:
-        return ''
+def _open_iid_parent(path):
+    parent = os.path.dirname(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        guard_refuse('build --iidfile parent directory could not be opened safely')
+    st = os.fstat(dir_fd)
+    if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
+        os.close(dir_fd)
+        guard_refuse('build --iidfile parent directory must be owner-only writable')
+    return dir_fd, (st.st_dev, st.st_ino), os.path.basename(path)
+
+
+def _prepare_build_iidfile(plan):
+    """Verify before launching podman build that --iidfile does not already exist inside a verified owner-only directory."""
+    if not (isinstance(plan, GuardPlan) and plan.kind == 'build' and plan.iidfile):
+        return
+    dir_fd, dir_id, name = _open_iid_parent(plan.iidfile)
+    try:
+        try:
+            os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            plan.iid_dir_id = dir_id
+            return
+        guard_refuse('build --iidfile already exists before podman build')
+    finally:
+        os.close(dir_fd)
+
+
+def _read_verified_iid(dir_fd, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError:
         return ''
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
             return ''
         text = os.read(fd, 200).decode('ascii', 'replace').strip().removeprefix('sha256:')
     finally:
         os.close(fd)
     with contextlib.suppress(OSError):
-        os.unlink(path)
+        os.unlink(name, dir_fd=dir_fd)
     return text if _IMAGE_ID.fullmatch(text) else ''
 
 
+def _read_iidfile(plan):
+    """The image ID this build attempt wrote to its prepared --iidfile in the exact verified owner-only directory."""
+    if not isinstance(plan, GuardPlan) or not plan.iidfile or not plan.iid_dir_id:
+        return ''
+    expected_dir, plan.iid_dir_id = plan.iid_dir_id, ()
+    parent, name = os.path.dirname(plan.iidfile), os.path.basename(plan.iidfile)
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return ''
+    try:
+        dst = os.fstat(dir_fd)
+        if (dst.st_dev, dst.st_ino) != expected_dir or dst.st_uid != os.geteuid() or (dst.st_mode & 0o022) != 0:
+            return ''
+        return _read_verified_iid(dir_fd, name)
+    finally:
+        os.close(dir_fd)
+
+
 def _record_build_cleanup_custody(plan):
-    """Consume any IID file from a failed, timed-out, or interrupted build and record cleanup-only custody
+    """Consume any IID file produced by this build attempt and record cleanup-only custody
     (admitted by `rmi`, never `tag`) for temporary tags and the built image ID."""
     if not isinstance(plan, GuardPlan) or plan.kind != 'build':
         return ()
-    identifier = _read_iidfile(plan.iidfile)
+    identifier = _read_iidfile(plan)
     targets = tuple(plan.tags) + ((identifier,) if identifier else ())
     with _REGISTRY.lock:
         _REGISTRY.cleanup_images.update(targets)
@@ -3004,7 +3051,7 @@ def _confirm_build(plan):
         exc = PodmanRefused('refused: Podman guard: the build egress shim retired or changed namespace identity during podman build', 1)
         exc.cleanup_targets = targets
         raise exc
-    identifier = _read_iidfile(plan.iidfile)
+    identifier = _read_iidfile(plan)
     with _REGISTRY.lock:
         _REGISTRY.tags.update(plan.tags)
     if identifier:
@@ -3043,16 +3090,16 @@ def confirm_plan(plan, status, out):
         _confirm_rm_plan(plan.names)
     elif plan.kind == 'run' and status not in (125, 127):
         _record_container(*plan.names)
+    elif plan.kind == 'build' and status == 0:
+        _confirm_build(plan)
     elif plan.kind == 'build':
-        if status == 0:
-            _confirm_build(plan)
-        else:
-            _record_build_cleanup_custody(plan)
+        return _record_build_cleanup_custody(plan)
     elif plan.kind == 'mount' and status == 0 and _abs_path(last) and '\n' not in last:
         with _REGISTRY.lock:
             _REGISTRY.mounts.add(last)                    # the path Podman printed for an image this lane mounted: the tree hasher may read it
     elif plan.kind == 'commit' and status == 0 and _IMAGE_ID.fullmatch(last):
         _record_image(last)          # a commit prints the ID of the image it made (no iidfile exists for it)
+    return ()
 
 
 @contextlib.contextmanager
@@ -3939,6 +3986,7 @@ def start(argv, *, env=None, _scratch=False, **popen_kwargs):
             _note_real_host('refused', words)
         guard_refuse('a stubbed test reached the real host (OC_DASHBOARD_NO_REAL_HOST=1): install a fake host (box.fake_host)')
     _fake_still_ok(words)
+    _prepare_build_iidfile(plan)
     binding = plan.build_netns_binding if isinstance(plan, GuardPlan) else None
     words, netns_dup_fd = _prepare_build_netns_launch(words, binding)
     if netns_dup_fd >= 0:
@@ -4078,9 +4126,10 @@ def kill_group(proc, number=signal.SIGKILL):
             proc.send_signal(number)
 
 
-def run_command(command, *, timeout, stdin=None, cwd=None):
+def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None):
     """Run a built command to completion. Returns (status, stdout, stderr); timeout or interruption settles the
-    whole child process group before accounting for cleanup custody."""
+    whole child process group before accounting for cleanup custody. When `receipt` is given, any build cleanup
+    targets recorded by confirm_plan are appended to it."""
     try:
         proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
@@ -4091,7 +4140,9 @@ def run_command(command, *, timeout, stdin=None, cwd=None):
     except subprocess.TimeoutExpired:
         kill_group(proc)
         out, err = proc.communicate()
-        confirm_plan(proc.guard_plan, 124, out)
+        targets = confirm_plan(proc.guard_plan, 124, out)
+        if receipt is not None:
+            receipt.extend(targets)
         return 124, out or b'', err or b''
     except BaseException as exc:
         kill_group(proc)
@@ -4100,13 +4151,15 @@ def run_command(command, *, timeout, stdin=None, cwd=None):
         if targets:
             exc.cleanup_targets = targets
         raise
-    confirm_plan(proc.guard_plan, proc.returncode, out)
+    targets = confirm_plan(proc.guard_plan, proc.returncode, out)
+    if receipt is not None:
+        receipt.extend(targets)
     return proc.returncode, out, err
 
 
 PIPE, DEVNULL, STDOUT, TimeoutExpired = subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT, subprocess.TimeoutExpired       # for the callers of start
 CompletedProcess, CalledProcessError, SubprocessError = subprocess.CompletedProcess, subprocess.CalledProcessError, subprocess.SubprocessError
-HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
+HostResult = collections.namedtuple('HostResult', 'status stdout stderr cleanup_targets', defaults=((),))
 BUILD_ARG_NAMES = ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY',
                    'PACKAGE_SET_SHA256', 'PLAYWRIGHT_VERSION', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE')
 BUILD_PLAIN = (PULL_NEVER_FLAG, '--no-cache', '--layers=false', '--no-hosts', HTTP_PROXY_OFF_FLAG, '--network=none')          # `--network=none` is the one network a build has
@@ -4226,10 +4279,11 @@ class HostRunner:
         args = refuse_networked_build(args)
         check_host_podman(args)
         conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
-        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd)
+        receipt = []
+        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt)
         # (An image ID becomes removable only from a build or commit of this process, recorded by run_command from the
         # command's own output; never from an `image inspect` of a tag, which anything could have moved.)
-        return HostResult(status, out, err)
+        return HostResult(status, out, err, tuple(receipt))
 
     def canary_listener(self, code, words, *, timeout):
         """images.CanaryListener's host process: `podman unshare /usr/bin/python3 -I -B -c CODE WORDS...` (unshare keeps the

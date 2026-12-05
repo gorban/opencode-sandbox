@@ -1511,6 +1511,8 @@ class RelayedStepsAndCanaryTests(StepCase):
                 with self.assertRaises(OSError):
                     os.fstat(dup_fd)  # dup_fd closed cleanly in parent after Popen
                 self.assertIs(proc.guard_plan.build_netns_binding, live_binding)
+                if os.path.exists(iid_path):
+                    os.unlink(iid_path)
 
                 # Two-word `--network ns:<key>` is also rebound cleanly.
                 two_word_cmd = box.host_command(
@@ -1558,51 +1560,157 @@ class RelayedStepsAndCanaryTests(StepCase):
                     with self.assertRaisesRegex(box.PodmanRefused, 'changed identity before podman build'):
                         box.start(real_build_cmd.argv, env=real_build_cmd.env)
 
-                # Post-build confinement failure preserves cleanup-only custody, consumes IID file, refuses `tag`, admits `rmi`!
-                built_id = '77' * 32
-                temp_tag = 'localhost/oc-dashboard-probe-x:t'
+                # Same-attempt IID custody enforcement: pre-existing IID file, missing/symlink/world-writable parent,
+                # hardlinked IID, and unprepared GuardPlan are all refused or granted zero cleanup authority.
                 with open(iid_path, 'w', encoding='ascii') as f:
-                    f.write(built_id + '\n')
-                plan = box.GuardPlan(kind='build', tags=(temp_tag,), iidfile=iid_path, build_netns_binding=live_binding)
-                with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[(live_binding.pidfd, box.select.POLLIN)]])):
+                    f.write('ee' * 32 + '\n')
+                with self.assertRaisesRegex(box.PodmanRefused, 'already exists before podman build'):
+                    box.start(real_build_cmd.argv, env=real_build_cmd.env)
+                os.unlink(iid_path)
+
+                sym_parent = os.path.join(top, 'symdir')
+                os.symlink(top, sym_parent)
+                with self.assertRaisesRegex(box.PodmanRefused, 'has a link in it'):
+                    box.host_command(
+                        [box.PODMAN, 'build', '--pull=never', '--network=none', '--http-proxy=false',
+                         '--iidfile', os.path.join(sym_parent, 'x.iid'),
+                         '--tag', guard_tests.BUILD_TAG, '--file', cf, top],
+                        wrapper=False,
+                    )
+
+                missing_build_cmd = box.host_command(
+                    [box.PODMAN, 'build', '--pull=never', '--network=none', '--http-proxy=false',
+                     '--iidfile', os.path.join(top, 'no-such-dir', 'x.iid'),
+                     '--tag', guard_tests.BUILD_TAG, '--file', cf, top],
+                    wrapper=False,
+                )
+                with self.assertRaisesRegex(box.PodmanRefused, 'could not be opened safely'):
+                    box.start(missing_build_cmd.argv, env=missing_build_cmd.env)
+
+                world_dir = os.path.join(top, 'world')
+                os.mkdir(world_dir)
+                os.chmod(world_dir, 0o777)
+                world_build_cmd = box.host_command(
+                    [box.PODMAN, 'build', '--pull=never', '--network=none', '--http-proxy=false',
+                     '--iidfile', os.path.join(world_dir, 'x.iid'),
+                     '--tag', guard_tests.BUILD_TAG, '--file', cf, top],
+                    wrapper=False,
+                )
+                with self.assertRaisesRegex(box.PodmanRefused, 'owner-only writable'):
+                    box.start(world_build_cmd.argv, env=world_build_cmd.env)
+                os.chmod(world_dir, 0o700)
+
+                # Unprepared GuardPlan (did not pass start()'s pre-launch check) grants zero IID custody.
+                temp_tag_unprep = 'localhost/oc-dashboard-probe-u:t'
+                with open(iid_path, 'w', encoding='ascii') as f:
+                    f.write('dd' * 32 + '\n')
+                self.assertEqual(
+                    box.confirm_plan(box.GuardPlan(kind='build', tags=(temp_tag_unprep,), iidfile=iid_path), 124, b''),
+                    (temp_tag_unprep,),
+                )
+                self.assertTrue(os.path.exists(iid_path))
+                os.unlink(iid_path)
+
+                # Directory vanished / changed permissions / hardlinked IID after prepare -> zero IID custody.
+                sub_dir = os.path.join(top, 'sub')
+                os.mkdir(sub_dir, 0o700)
+                sub_iid = os.path.join(sub_dir, 'sub.iid')
+                sub_st = os.stat(sub_dir)
+                os.chmod(sub_dir, 0o777)
+                self.assertEqual(
+                    box.confirm_plan(
+                        box.GuardPlan(kind='build', tags=(temp_tag_unprep,), iidfile=sub_iid, iid_dir_id=(sub_st.st_dev, sub_st.st_ino)),
+                        124, b'',
+                    ),
+                    (temp_tag_unprep,),
+                )
+                os.chmod(sub_dir, 0o700)
+                # Missing IID file (child never wrote one) -> returns tag only.
+                self.assertEqual(
+                    box.confirm_plan(
+                        box.GuardPlan(kind='build', tags=(temp_tag_unprep,), iidfile=sub_iid, iid_dir_id=(sub_st.st_dev, sub_st.st_ino)),
+                        124, b'',
+                    ),
+                    (temp_tag_unprep,),
+                )
+                # Hardlinked IID file (st_nlink > 1) -> rejected, returns tag only.
+                hard_src = os.path.join(sub_dir, 'victim')
+                with open(hard_src, 'w', encoding='ascii') as f:
+                    f.write('cc' * 32 + '\n')
+                os.link(hard_src, sub_iid)
+                self.assertEqual(
+                    box.confirm_plan(
+                        box.GuardPlan(kind='build', tags=(temp_tag_unprep,), iidfile=sub_iid, iid_dir_id=(sub_st.st_dev, sub_st.st_ino)),
+                        124, b'',
+                    ),
+                    (temp_tag_unprep,),
+                )
+                os.unlink(sub_iid)
+                os.unlink(hard_src)
+                os.rmdir(sub_dir)
+                self.assertEqual(
+                    box.confirm_plan(
+                        box.GuardPlan(kind='build', tags=(temp_tag_unprep,), iidfile=sub_iid, iid_dir_id=(sub_st.st_dev, sub_st.st_ino)),
+                        124, b'',
+                    ),
+                    (temp_tag_unprep,),
+                )
+
+                # Post-build confinement failure on a real same-attempt child write preserves cleanup-only custody,
+                # consumes IID file, refuses `tag`, and admits `rmi`.
+                built_id = '77' * 32
+                temp_tag = guard_tests.BUILD_TAG
+                self.s.set_conf({'build_output': built_id})
+                with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[], [], [], [(live_binding.pidfd, box.select.POLLIN)]])):
                     with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity') as caught:
-                        box.confirm_plan(plan, 0, b'')
+                        box.run_command(real_build_cmd, timeout=30)
                 self.assertEqual(caught.exception.cleanup_targets, (temp_tag, built_id))
                 self.assertFalse(os.path.exists(iid_path))
                 self.assertEqual(run_reg.tags, set())
                 self.assertEqual(run_reg.images, set())
-                # Zero publication authority (`podman tag` refused), full cleanup-only custody (`podman rmi` admitted).
                 refused(self, box.host_command, [box.PODMAN, 'tag', built_id, 'localhost/oc-dashboard-userspace:latest'], wrapper=False)
                 box.host_command([box.PODMAN, 'rmi', temp_tag], wrapper=False)
                 box.host_command([box.PODMAN, 'rmi', built_id], wrapper=False)
 
-                # Failed/timed-out build (nonzero status) also records cleanup-only custody and consumes IID file.
+                # Timed-out build (status 124) where this attempt wrote the fresh IID propagates exact cleanup_targets
+                # through HostRunner.podman -> HostResult.cleanup_targets.
                 built_id2 = '66' * 32
-                temp_tag2 = 'localhost/oc-dashboard-probe-z:t'
-                with open(iid_path, 'w', encoding='ascii') as f:
-                    f.write(built_id2 + '\n')
-                box.confirm_plan(box.GuardPlan(kind='build', tags=(temp_tag2,), iidfile=iid_path), 124, b'')
-                self.assertFalse(os.path.exists(iid_path))
-                refused(self, box.host_command, [box.PODMAN, 'tag', built_id2, 'localhost/oc-dashboard-userspace:latest'], wrapper=False)
-                box.host_command([box.PODMAN, 'rmi', temp_tag2], wrapper=False)
-                box.host_command([box.PODMAN, 'rmi', built_id2], wrapper=False)
-
-                # Interrupted build (KeyboardInterrupt during run_command) kills child, settles it, consumes IID, and attaches cleanup_targets!
-                built_id3 = '55' * 32
-                self.s.set_conf({'build_output': built_id3})
-                with open(iid_path, 'w', encoding='ascii') as f:
-                    f.write(built_id3 + '\n')
+                self.s.set_conf({'build_output': built_id2})
                 popen_cls = type(proc)
                 orig_comm = popen_cls.communicate
+                timed_out = [False]
+
+                def timeout_after_child_writes(self_proc, *a, **kw):
+                    if not timed_out[0]:
+                        timed_out[0] = True
+                        self_proc.wait(timeout=10)
+                        raise box.TimeoutExpired(self_proc.args, 1)
+                    return orig_comm(self_proc, *a, **kw)
+
+                timeout_args = ['build', '--pull=never', '--no-cache', '--layers=false', '--no-hosts', '--http-proxy=false',
+                                '--network=none', '--iidfile', iid_path, '--tag', guard_tests.BUILD_TAG, '--file', cf, top]
+                with mock.patch.object(popen_cls, 'communicate', timeout_after_child_writes):
+                    res_to = box.HostRunner().podman(timeout_args, timeout=30)
+                self.assertEqual(res_to.status, 124)
+                self.assertEqual(res_to.cleanup_targets, (guard_tests.BUILD_TAG, built_id2))
+                self.assertFalse(os.path.exists(iid_path))
+                refused(self, box.host_command, [box.PODMAN, 'tag', built_id2, 'localhost/oc-dashboard-userspace:latest'], wrapper=False)
+                box.host_command([box.PODMAN, 'rmi', built_id2], wrapper=False)
+
+                # Interrupted build (KeyboardInterrupt during run_command) settles child after same-attempt IID write,
+                # consumes IID, and attaches cleanup_targets!
+                built_id3 = '55' * 32
+                self.s.set_conf({'build_output': built_id3})
                 interrupted = [False]
 
-                def interrupt_once(self_proc, *a, **kw):
+                def interrupt_after_child_writes(self_proc, *a, **kw):
                     if not interrupted[0]:
                         interrupted[0] = True
+                        self_proc.wait(timeout=10)
                         raise KeyboardInterrupt('user_cancel')
                     return orig_comm(self_proc, *a, **kw)
 
-                with mock.patch.object(popen_cls, 'communicate', interrupt_once):
+                with mock.patch.object(popen_cls, 'communicate', interrupt_after_child_writes):
                     with self.assertRaises(KeyboardInterrupt) as ki:
                         box.run_command(real_build_cmd, timeout=30)
                 self.assertEqual(ki.exception.cleanup_targets, (guard_tests.BUILD_TAG, built_id3))
@@ -1938,19 +2046,19 @@ class ImagesBuildEgressTests(test_images.Base):
                 ('/usr/bin/podman', 'build', f'--network=ns:{key}', '--network', f'ns:{key}'), key, 11
             )
 
-    def test_build_nonzero_exit_records_tag_and_optional_id_for_cleanup(self):
+    def test_build_nonzero_exit_propagates_host_result_receipt_even_without_tag_inspect(self):
         built_id = '99' * 32
 
-        for include_id in (False, True):
+        for with_receipt in (False, True):
             rmi_calls = []
 
             class NonzeroBuildHost(test_images.FakeHost):
                 def podman(self, args, **kwargs):
                     if args[0] == 'build':
-                        return box.HostResult(124, b'', b'timed out')
+                        tag = args[args.index('--tag') + 1]
+                        receipt = (tag, built_id) if with_receipt else ()
+                        return box.HostResult(124, b'', b'timed out', receipt)
                     if args[0] == 'image' and len(args) > 1 and args[1] == 'inspect':
-                        if include_id:
-                            return box.HostResult(0, (built_id + '\n').encode('ascii'), b'')
                         return box.HostResult(1, b'', b'not found')
                     if args[0] == 'rmi':
                         rmi_calls.append(args[1])
@@ -1961,7 +2069,7 @@ class ImagesBuildEgressTests(test_images.Base):
             with self.assertRaisesRegex(images.CheckError, 'podman build of the userspace image'):
                 test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
             self.assertTrue(any(t.startswith('localhost/oc-dashboard-userspace:build-') for t in rmi_calls))
-            if include_id:
+            if with_receipt:
                 self.assertIn(built_id, rmi_calls)
             else:
                 self.assertEqual(len(rmi_calls), 1)

@@ -88,6 +88,7 @@ GUARD_NAMES = frozenset((
     '_BuildNetnsBinding', '_close_netns_binding', '_open_build_netns_fds', '_build_netns_binding_alive', 'record_egress_image', '_check_pinned_host_probe',
     '_is_egress_container_name', '_invalidate_egress_receipt', '_netns_pid_alive', '_netns_inode_matches',
     '_pidfd_readable', '_record_build_cleanup_custody', '_confirm_create_plan', '_confirm_rm_plan',
+    '_open_iid_parent', '_prepare_build_iidfile', '_read_verified_iid',
     'FILE_LIMITED_EXEC_SHA256', 'GIT', 'GIT_ENV', 'GIT_FLAGS', 'GIT_REV', 'GROUPS', 'GUARD_ENV_NAMES', 'GuardPlan', 'HOST_DISPATCH',
     'HOST_PATH', 'HOST_PROGRAMS', 'HOST_PYTHON', 'HostCommand', 'HostRunner', 'IMAGE_ID', 'IMAGE_REF', 'MIN_STALE_SECONDS',
     'MISE_BINARY_SHA256', 'MOUNT_OPTIONS', 'NAME_OK', 'NAME_PREFIX', 'NETWORK_BUILD', 'NETWORK_RUN', 'OWNER_MARKER', 'PODMAN', 'PROBE_NAME',
