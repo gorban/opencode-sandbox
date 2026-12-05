@@ -466,6 +466,19 @@ def _rollback_disposition(channel, placement):
                 select.select([channel.reader], [], [], 5)
 
 
+@contextmanager
+def _preserve_admission_control(primary: BaseException | None, note: str):
+    if primary is None:
+        yield
+        return
+    with suppress(BaseException):
+        try:
+            yield
+        except BaseException:
+            BaseException.add_note(primary, note)
+            raise
+
+
 def run_admission_session(
     channel: AdmissionChannel, terminal: StreamTerminal, *, prepare_route=None,
     ordinary_owner: OrdinaryAdmissionOwner | None = None,
@@ -475,21 +488,33 @@ def run_admission_session(
         channel.cancelled.set()
 
     replaced = _install_signal_handlers((signal.SIGINT, signal.SIGTERM, signal.SIGHUP), cancel)
+    primary = None
     try:
-        return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
-    except (ValueError, OSError):
-        terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
-        return 1
-    except Exception as error:
-        return broker._report_session_error(terminal, error)
-    finally:
-        # A failed cleanup still ends the call with an error and never with a normal return, and
-        # must not leave the process with handlers that only set an event nobody reads any more.
-        # If a restore also fails, its error ends the call, with the cleanup error as its context.
         try:
-            channel.finish()
+            return _run_admission_session(channel, terminal, prepare_route=prepare_route, ordinary_owner=ordinary_owner)
+        except (ValueError, OSError):
+            terminal.error("Managed launch could not verify its approved placement or owner. Start a fresh launch.")
+            return 1
+        except Exception as error:
+            return broker._report_session_error(terminal, error)
+    except BaseException as error:
+        if not isinstance(error, Exception):
+            primary = error
+        raise
+    finally:
+        try:
+            with _preserve_admission_control(primary, "Managed launch watcher settlement failed."):
+                channel.finish()
+        except BaseException as error:
+            if not isinstance(error, Exception):
+                primary = error
+            raise
         finally:
-            _restore_signal_handlers(replaced)
+            try:
+                with _preserve_admission_control(primary, "Managed launch signal handler restoration failed."):
+                    _restore_signal_handlers(replaced)
+            finally:
+                primary = None
 
 
 def _install_signal_handlers(signals, handler):

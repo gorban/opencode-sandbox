@@ -2200,6 +2200,46 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         self.assertEqual(archive.witness_file.read_bytes(), archive.base)
         self.assertEqual((effects, releases, phases), ([], [], ["preflight"]))
 
+    def test_first_write_refuses_dispatch_and_retirement_when_outer_or_canonical_guard_drifts(self):
+        for phase in ("preflight", "grant_entry"):
+            for changed_guard in ("outer", "canonical"):
+                with self.subTest(phase=phase, guard=changed_guard):
+                    case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                    canonical = held.canonical_guard
+                    original = held.ports.check_phase
+
+                    def change_guard(current_phase):
+                        original(current_phase)
+                        if current_phase != phase:
+                            return
+                        if changed_guard == "outer":
+                            outer.release()
+                        else:
+                            self.assertTrue(canonical.acquire(blocking=False))
+                        if phase == "preflight":
+                            raise RuntimeError("synthetic first-write guard loss")
+
+                    held = replace(held, ports=replace(held.ports, check_phase=change_guard))
+                    outer.acquire()
+                    try:
+                        with (
+                            patch.object(case.grant, "dispatch_once", side_effect=AssertionError) as dispatch,
+                            patch.object(case.grant, "retire", wraps=case.grant.retire) as retire,
+                        ):
+                            with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                                case.dispatch.write_first(held, offer, observed)
+                            dispatch.assert_not_called()
+                            retire.assert_not_called()
+                    finally:
+                        if canonical.locked():
+                            canonical.release()
+                        if outer.locked():
+                            outer.release()
+                    self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                    self.assertFalse(case.grant._spent)
+                    self.assertEqual((effects, releases), ([], []))
+                    self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
     def test_unknown_loan_entry_quarantines_without_guessing_a_close_or_retirement(self):
         case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
         def unavailable():
@@ -2238,6 +2278,107 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         self.assertEqual(releases, [True])
         self.assertEqual(effects, [])
         self.assertNotEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_loan_cleanup_propagates_first_control_interruption(self):
+        for phase in ("release", "readback"):
+            for initial in (RuntimeError("synthetic record refused"), SystemExit(71)):
+                with self.subTest(phase=phase, initial=type(initial).__name__):
+                    case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                    acquire = held.ports.acquire_loan
+                    interruption = KeyboardInterrupt("synthetic loan cleanup interrupted")
+                    expected = interruption if isinstance(initial, Exception) else initial
+
+                    def interrupt_loan_cleanup():
+                        loan = acquire()
+                        original = getattr(loan, phase)
+
+                        def interrupt():
+                            original()
+                            raise interruption
+
+                        return replace(loan, **{phase: interrupt})
+
+                    held = replace(held, ports=replace(held.ports, acquire_loan=interrupt_loan_cleanup))
+                    with (
+                        patch.object(reservation, "record_possible_send", side_effect=initial) as record,
+                        patch.object(case.grant, "retire", wraps=case.grant.retire) as retire,
+                        outer,
+                    ):
+                        with self.assertRaises(type(expected)) as raised:
+                            case.dispatch.write_first(held, offer, observed)
+                        record.assert_called_once()
+                        retire.assert_not_called()
+                    self.assertIs(raised.exception, expected)
+                    self.assertTrue(raised.exception.__suppress_context__)
+                    self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                    self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+                    self.assertEqual((effects, releases), ([], [True]))
+                    self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_ordinary_record_and_loan_cleanup_failures_keep_uncertainty(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        acquire = held.ports.acquire_loan
+
+        def unavailable_readback():
+            loan = acquire()
+            readback = Mock(side_effect=OSError("synthetic loan readback unavailable"))
+            return replace(loan, readback=readback)
+
+        held = replace(held, ports=replace(held.ports, acquire_loan=unavailable_readback))
+        with (
+            patch.object(reservation, "record_possible_send", side_effect=OSError("synthetic record refused")),
+            patch.object(case.grant, "retire", wraps=case.grant.retire) as retire,
+            outer,
+        ):
+            with self.assertRaises(first_dispatch._FirstWriteUncertain) as raised:
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertTrue(raised.exception.__suppress_context__)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assertEqual((effects, releases), ([], [True]))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_retains_verified_record_on_stop_but_refuses_invalid_or_foreign_receipt(self):
+        for mode in ("verified", "invalid", "foreign"):
+            with self.subTest(mode=mode):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                original = reservation.record_possible_send
+                pid = Mock(return_value=os.getpid())
+
+                def record_and_stop(*args):
+                    record = original(*args)
+                    held.stop.set()
+                    if mode == "foreign":
+                        pid.return_value += 1
+                    if mode == "invalid":
+                        return replace(record, operation="b" * 64)
+                    return record
+
+                with (
+                    patch.object(reservation, "record_possible_send", side_effect=record_and_stop),
+                    patch.object(first_dispatch, "getpid", pid),
+                    outer,
+                ):
+                    expected = ProviderIntegrityError if mode == "foreign" else first_dispatch._FirstWriteUncertain
+                    with self.assertRaises(expected):
+                        case.dispatch.write_first(held, offer, observed)
+                    self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                    self.assertEqual(effects, [])
+                    if mode == "foreign":
+                        attempt = case.dispatch._state
+                        self.assertIs(type(attempt), first_dispatch._Attempting)
+                        self.assertIsNone(attempt.recorded)
+                        self.assertIsNone(case.dispatch._quarantine)
+                        self.assertEqual(releases, [])
+                        pid.return_value = os.getpid()
+                        attempt.loan.release()
+                    else:
+                        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                        self.assertFalse(case.dispatch._quarantine.sink_may_have_begun)
+                        expected_receipt = archive.witness.head.commit_id if mode == "verified" else None
+                        self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, expected_receipt)
+                        self.assertEqual(releases, [True])
 
     def test_partial_sink_and_acceptance_mismatch_keep_the_durable_prefix(self):
         for fault in ("short", "acceptance"):
@@ -2297,6 +2438,29 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         self.assertEqual(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
         self.assertEqual((effects, releases), ([], [True]))
 
+    def test_first_write_rechecks_scope_after_the_final_pre_sink_clock(self):
+        for changes in ({"active": False}, {"operation": "b" * 64}):
+            with self.subTest(changes=changes):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                original = held.ports.clock
+
+                def clock():
+                    moment = original()
+                    if phases and phases[-1] == "sink_entry":
+                        self.assertTrue(held.grant_fence.locked())
+                        self.assertFalse(held.canonical_guard.locked())
+                        held.scope_cell.state = replace(held.scope_cell.state, **changes)
+                    return moment
+
+                held = replace(held, ports=replace(held.ports, clock=clock))
+                with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertFalse(case.dispatch._quarantine.sink_may_have_begun)
+                self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                self.assertEqual((effects, releases), ([], [True]))
+
     def test_primary_interrupt_at_sink_retains_identity_and_the_attempt(self):
         case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
         stop = KeyboardInterrupt()
@@ -2352,6 +2516,24 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             retire.assert_called_once_with()
         self.assertEqual((effects, releases), ([], []))
         self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_retirement_propagates_first_control_interruption(self):
+        for initial in (RuntimeError("synthetic preflight refused"), SystemExit(71)):
+            with self.subTest(initial=type(initial).__name__):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                case.current.side_effect = initial
+                interruption = KeyboardInterrupt("synthetic grant retirement interrupted")
+                expected = interruption if isinstance(initial, Exception) else initial
+                with patch.object(case.grant, "retire", side_effect=interruption) as retire, outer:
+                    with self.assertRaises(type(expected)) as raised:
+                        case.dispatch.write_first(held, offer, observed)
+                    retire.assert_called_once_with()
+                self.assertIs(raised.exception, expected)
+                self.assertTrue(raised.exception.__suppress_context__)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNACQUIRED)
+                self.assertEqual((effects, releases), ([], []))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
 
     def test_all_entry_points_preserve_quarantine_and_refuse_foreign_owner(self):
         case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
@@ -5424,6 +5606,26 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                 self.assertIsNone(custody.record)
                 self.assertFalse(acquisition._closed_fd(received))
 
+    def test_invalid_or_crossed_adopted_descriptor_cannot_prove_retirement(self):
+        for expected, reported in ((-1, -1), (71, -1), (71, 72)):
+            with self.subTest(expected=expected, reported=reported):
+                wrapper = Mock(spec=socket.socket)
+                wrapper.fileno.return_value = reported
+                custody = acquisition._ReceiveCustody()
+                fstat = Mock(side_effect=OSError(errno.EBADF, "fixture descriptor unavailable"))
+                with patch.object(acquisition, "os", SimpleNamespace(fstat=fstat)):
+                    acquisition._close_adopted(wrapper, expected, custody)
+                self.assertTrue(custody.quarantined)
+                wrapper.close.assert_not_called()
+                fstat.assert_not_called()
+
+        custody = acquisition._ReceiveCustody()
+        fstat = Mock(side_effect=OSError(errno.EBADF, "fixture descriptor unavailable"))
+        with patch.object(acquisition, "os", SimpleNamespace(fstat=fstat)):
+            acquisition._verify_closed_fd(-1, custody)
+        self.assertTrue(custody.quarantined)
+        fstat.assert_not_called()
+
     def test_received_descriptor_cannot_alias_protected_or_blocking_endpoint(self):
         original, peer = OrdinaryEntryClientTests.pair(self)
         record, received, _ = self.held_received_record(original)
@@ -6068,6 +6270,33 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                     retire.assert_not_called()
                 self.assertEqual(opening.call_count, int(fault != "interrupt_before_socket"))
 
+    def test_issuer_connect_cleanup_keeps_the_original_wrapper_number(self):
+        for failure in (None, KeyboardInterrupt("fixture connect interruption")):
+            with self.subTest(interrupted=failure is not None):
+                connection = Mock(spec=socket.socket)
+                connection.fileno.return_value = 71
+                custody = acquisition._ReceiveCustody()
+                native = Mock(spec=acquisition._ControlNative)
+                def lose_wrapper_identity(*_args):
+                    connection.fileno.return_value = 72
+                    if failure is not None:
+                        raise failure
+                    return False
+
+                native.connect_issuer.side_effect = lose_wrapper_identity
+                with patch.object(acquisition, "_hold_issuer_path", return_value=True), patch.object(
+                    acquisition, "_open_issuer_socket", return_value=connection,
+                ):
+                    if failure is None:
+                        self.assertIsNone(acquisition._connect_protected_issuer(native, object(), custody, 1000))
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            acquisition._connect_protected_issuer(native, object(), custody, 1000)
+                        self.assertIs(raised.exception, failure)
+                native.connect_issuer.assert_called_once_with(connection, 1000)
+                self.assertTrue(custody.quarantined)
+                connection.close.assert_not_called()
+
     def send_bootstrap_grant(self, issuer, offered, policy, deadline, *, crossed):
         raw = issuer.recv(1025)
         request = acquisition._decode_wire(acquisition._BOOTSTRAP_REQUEST, raw)
@@ -6431,7 +6660,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
     def test_acquisition_refuses_unadoptable_grant_before_second_peer(self):
         bridge, _, grant, resources, issuer, _ = self.make_bridge()
         bootstrap = acquisition._InstalledAcquisition(resources.expectation, Mock())
-        record = SimpleNamespace(adopt=Mock(return_value=None))
+        record = SimpleNamespace(adopt=Mock(return_value=None), _raw_fd=resources.data_pin.number)
         with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
             acquisition, "_connect_protected_issuer", return_value=resources.control,
         ), patch.object(type(bootstrap), "_authenticate", return_value=resources.control_identity) as authenticate, patch.object(
@@ -6543,6 +6772,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                 bootstrap = acquisition._InstalledAcquisition(resources.expectation, Mock())
                 owned = acquisition._BootstrapOwned(
                     control=resources.control, control_peer=resources.control_identity, data=resources.data,
+                    control_fd=resources.control_pin.number, data_fd=resources.data_pin.number,
                 )
                 if failure == "not-quiet":
                     data_peer.sendall(b"fixture input")
@@ -6588,6 +6818,27 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             acquisition._BootstrapOwned(wake=wake).retire(uncorroborated)
             self.assertTrue(uncorroborated.quarantined)
             close.assert_not_called()
+
+    def test_bootstrap_retirement_does_not_close_a_wrapper_with_a_lost_authentication_pin(self):
+        bridge, _, _, resources, _, _ = self.make_bridge()
+        owned = acquisition._BootstrapOwned(
+            control=resources.control, data=resources.data,
+            control_peer=resources.control_identity, data_peer=resources.data_identity,
+            control_fd=resources.control_pin.number, data_fd=resources.data_pin.number,
+        )
+        original_pinned_socket = acquisition._pinned_socket
+        def check_pin(connection, pin):
+            return connection is not resources.data and original_pinned_socket(connection, pin)
+
+        try:
+            with patch.object(acquisition, "_pinned_socket", side_effect=check_pin):
+                owned.retire(bridge._custody)
+            self.assertTrue(bridge._custody.quarantined)
+            self.assertEqual(resources.data.fileno(), resources.data_pin.number)
+            self.assertTrue(resources.data_pin.live())
+            self.assertEqual(resources.control.fileno(), -1)
+        finally:
+            resources.data.close()
 
     def issuer_exchange(self, issuer, data_peer, grant, *, stop_after_transfer):
         pre = acquisition._decode_wire(acquisition._PRE_CHALLENGE, issuer.recv(2049))
@@ -7067,11 +7318,35 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             self.assertTrue(resources.control_pin.live())
             retire.assert_called_once_with(bridge)
 
+    def test_monitor_body_hands_off_exact_interrupt_before_reraising(self):
+        for interruption in (KeyboardInterrupt("fixture interrupt"), SystemExit("fixture exit")):
+            with self.subTest(signal=type(interruption)):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                try:
+                    with patch.object(type(bridge), "_is_monitor", return_value=True), patch.object(
+                        type(bridge), "_monitor_pins_live", return_value=True,
+                    ), patch.object(type(bridge), "_monitor_step", side_effect=interruption):
+                        with self.assertRaises(type(interruption)) as raised:
+                            bridge._monitor_body()
+                    self.assertIs(raised.exception, interruption)
+                    self.assertTrue(scope.stop.is_set())
+                    self.assertTrue(bridge._custody.quarantined)
+                    with self.assertRaises(type(interruption)) as creator:
+                        bridge.require_current(scope.approval)
+                    self.assertIs(creator.exception, interruption)
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        bridge.require_current(scope.approval)
+                finally:
+                    resources.data.close()
+                    self.assertFalse(bridge.close())
+
     def test_monitor_interruption_reaches_creator_once_and_quarantines(self):
         bridge, scope, _, resources, issuer, _ = self.make_bridge()
         interruption = KeyboardInterrupt("private monitor interruption")
         try:
-            with patch.object(bridge._native, "_recvmsg", side_effect=interruption) as receive:
+            with patch.object(bridge._native, "_recvmsg", side_effect=interruption) as receive, patch(
+                "threading.excepthook",
+            ) as unhandled:
                 self.assertTrue(bridge.start())
                 issuer.sendall(self.stop_packet(5, "0" * 64))
                 self.assertTrue(scope.stop.wait(1))
@@ -7086,6 +7361,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             resources.data.close()
             self.assertFalse(bridge.close())
         self.assertFalse(bridge._monitor.is_alive())
+        unhandled.assert_not_called()
         self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
 
 

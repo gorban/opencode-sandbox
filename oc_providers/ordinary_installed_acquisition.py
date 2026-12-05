@@ -560,6 +560,8 @@ def _verify_closed_fd(fd: int, custody: _ReceiveCustody) -> None:
 
 
 def _closed_fd(fd: int) -> bool:
+    if not _native_fd(fd):
+        return False
     try:
         os.fstat(fd)
     except OSError as error:
@@ -643,7 +645,7 @@ class _ReceivedRecord:
         except BaseException as interruption:
             self._custody.quarantine()
             with suppress(BaseException):
-                connection.close()
+                _close_adopted(connection, fd, self._custody)
             interruption.__suppress_context__ = True
             raise
         _close_adopted(connection, fd, self._custody)
@@ -665,8 +667,11 @@ def _socket_endpoint(connection: socket.socket) -> bool:
     return True
 
 
-def _close_adopted(connection: socket.socket, fd: int, custody: _ReceiveCustody) -> None:
+def _close_adopted(connection: socket.socket, fd: int | None, custody: _ReceiveCustody) -> None:
     try:
+        if not _native_fd(fd) or connection.fileno() != fd:
+            custody.quarantine()
+            return
         connection.close()
     except OSError:
         custody.quarantine()
@@ -967,11 +972,13 @@ def _connect_protected_issuer(
 ) -> socket.socket | None:
     owned: list[int] = []
     connection = None
+    connection_fd = None
     accepted = False
     try:
         if _hold_issuer_path(native, policy, owned, custody):
             connection = _open_issuer_socket(custody)
             if connection is not None:
+                connection_fd = connection.fileno()
                 connection.setblocking(False)
                 accepted = native.connect_issuer(connection, deadline) and _issuer_path_current(native, policy, owned)
         _close_path_handles(owned, custody)
@@ -984,13 +991,13 @@ def _connect_protected_issuer(
             _close_path_handles(owned, custody)
         with suppress(BaseException):
             if connection is not None:
-                _close_adopted(connection, connection.fileno(), custody)
+                _close_adopted(connection, connection_fd, custody)
         interruption.__suppress_context__ = True
         raise
     if accepted and not custody.quarantined:
         return connection
     if connection is not None:
-        _close_adopted(connection, connection.fileno(), custody)
+        _close_adopted(connection, connection_fd, custody)
     return None
 
 
@@ -1538,6 +1545,11 @@ class _RemoteEntryCurrentness:
         return published
 
     def _monitor_main(self) -> None:
+        # The creator consumes the exact interruption recorded by the monitor body.
+        with suppress(BaseException):
+            self._monitor_body()
+
+    def _monitor_body(self) -> None:
         if not self._is_monitor():
             return
         try:
@@ -1556,6 +1568,7 @@ class _RemoteEntryCurrentness:
                 self._custody.quarantine()
                 with self._condition:
                     self._interruption = interruption
+            raise
         finally:
             if self._is_monitor():
                 with self._condition:
@@ -1738,23 +1751,34 @@ class _BootstrapOwned:
     data_peer: _VerifiedIssuerPeer | None = None
     wake: _DescriptorPin | None = None
     bridge: _RemoteEntryCurrentness | None = None
+    control_fd: int | None = None
+    data_fd: int | None = None
 
     def retire(self, custody: _ReceiveCustody) -> None:
         if custody.record is not None:
             custody.record.close_unclaimed()
         if self.data is not None:
-            _close_adopted(self.data, self.data.fileno(), custody)
+            _retire_bootstrap_socket(self.data, self.data_fd, self.data_peer, custody)
         if self.bridge is not None:
             if not self.bridge.close():
                 custody.quarantine()
             return
         if self.control is not None:
-            _close_adopted(self.control, self.control.fileno(), custody)
+            _retire_bootstrap_socket(self.control, self.control_fd, self.control_peer, custody)
         for peer in (self.control_peer, self.data_peer):
             if peer is not None:
                 _retire_bootstrap_pin(peer.process_pin, custody)
         if self.wake is not None:
             _retire_bootstrap_pin(self.wake, custody)
+
+
+def _retire_bootstrap_socket(
+    connection: socket.socket, fd: int | None, peer: _VerifiedIssuerPeer | None, custody: _ReceiveCustody,
+) -> None:
+    if peer is not None and not _pinned_socket(connection, peer.socket_pin):
+        custody.quarantine()
+        return
+    _close_adopted(connection, fd, custody)
 
 
 def _retire_bootstrap_pin(pin: _DescriptorPin, custody: _ReceiveCustody) -> None:
@@ -1864,6 +1888,7 @@ class _InstalledAcquisition:
         owned.control = _connect_protected_issuer(native, self._expectation.path, self._custody, deadline)
         if owned.control is None:
             return None
+        owned.control_fd = owned.control.fileno()
         owned.control_peer = self._authenticate(native, owned.control, frozenset())
         if owned.control_peer is None:
             return None
@@ -1873,6 +1898,7 @@ class _InstalledAcquisition:
         if delivered is None:
             return None
         grant, record = delivered
+        owned.data_fd = record._raw_fd
         owned.data = record.adopt()
         if owned.data is None:
             return None

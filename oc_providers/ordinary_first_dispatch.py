@@ -1,6 +1,6 @@
 """Seal the first owned worker request before a later provider write."""
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from hashlib import sha256
@@ -29,7 +29,7 @@ from .ordinary_selected_route import (
     HeldOrdinaryDiscovery, OrdinarySelection, PreparedSelectionApproval,
     _resolve_ordinary_row, _validate_plan, project_ordinary_selected_route,
 )
-from .prepared_route import PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
+from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
 
 _REFUSAL = "ordinary_first_dispatch_refused"
 _MAX_FIRST_WRITE_NS = 285_000_000_000
@@ -574,6 +574,18 @@ def _validate_first_write_ports(held: _HeldFirstWrite) -> None:
     _validate_first_write_continuity(ports.held_continuity)
 
 
+def _write_fences_available(held: _HeldFirstWrite) -> bool:
+    lock_type = type(Lock())
+    fences = (held.grant_fence, held.outer_guard, held.canonical_guard)
+    return (
+        all(type(fence) is lock_type for fence in fences)
+        and held.grant._fence is held.grant_fence
+        and len({id(fence) for fence in fences}) == len(fences)
+        and held.outer_guard.locked() and not held.grant_fence.locked()
+        and not held.canonical_guard.locked()
+    )
+
+
 def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
     _require(type(held) is _HeldFirstWrite and type(sealed.body_readback) is _OriginalWorkerBodyReadback)
     verified = sealed.verified
@@ -609,12 +621,7 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
              and held.fence_current.operation == held.operation
              and held.fence_current.stop is held.stop
              and held.fence_current.cell is held.scope_cell)
-    lock_type = type(Lock())
-    _require(type(held.grant_fence) is lock_type and held.grant._fence is held.grant_fence
-             and type(held.outer_guard) is lock_type and type(held.canonical_guard) is lock_type
-             and len({id(held.grant_fence), id(held.outer_guard), id(held.canonical_guard)}) == 3)
-    _require(held.outer_guard.locked() and not held.grant_fence.locked()
-             and not held.canonical_guard.locked())
+    _require(_write_fences_available(held))
     _distinct_digests((
         verified.request_sha256, verified.prompt_sha256, held.body_readback.body_sha256,
         *held.local_handoffs, held.provider_application_request_sha256,
@@ -958,14 +965,10 @@ class _FirstDispatch:
 
     def _write_fence_eligible(self, attempt: _Attempting) -> bool:
         held = attempt.held
-        lock_type = type(Lock())
         return (self._same_owner() and attempt.grant_scope_exited
                 and attempt.loan_custody in (_LoanCustody.UNACQUIRED, _LoanCustody.RELEASED)
-                and type(held.grant_fence) is lock_type and held.grant._fence is held.grant_fence
                 and held.grant is attempt.sealed.grant and held.ref is attempt.sealed.ref
-                and not held.grant_fence.locked()
-                and held.grant_fence is not held.outer_guard
-                and held.grant_fence is not held.canonical_guard)
+                and _write_fences_available(held))
 
     def _dispose_write(self, attempt: _Attempting) -> bool:
         held = attempt.held
@@ -981,19 +984,21 @@ class _FirstDispatch:
         attempt.grant_retired = True
         try:
             held.grant.retire()
-        except BaseException:
+        except Exception:
             return False
+        except BaseException as interruption:
+            raise interruption from None
         if not attempt.reservation_may_have_begun and not attempt.sink_may_have_begun:
             self._state = _Status.CLOSED
             self._quarantine = None
             return True
         return False
 
-    def _release_write_loan(self, attempt: _Attempting) -> BaseException | None:
+    def _release_write_loan(self, attempt: _Attempting) -> None:
         loan = attempt.loan
         if (not self._same_owner() or type(loan) is not _BorrowedLoan
                 or attempt.loan_custody is not _LoanCustody.LIVE):
-            return None
+            return
         before = self._violations
         try:
             loan.release()
@@ -1006,12 +1011,11 @@ class _FirstDispatch:
                      and observed.retired is True)
             _require(self._same_owner() and self._violations == before
                      and self._violations == attempt.violation_floor)
-        except BaseException as error:
+        except BaseException:
             if self._same_owner():
                 attempt.loan_custody = _LoanCustody.UNKNOWN
-            return error
+            raise
         attempt.loan_custody = _LoanCustody.RELEASED
-        return None
 
     def _record_first_write(self, attempt: _Attempting,
                             binding: PreparedRouteBinding, digest: str) -> None:
@@ -1049,21 +1053,27 @@ class _FirstDispatch:
                 held.provider_application_size, held.egress_evidence, held.endpoint_commitment,
             )
             recorded = _reservation.record_possible_send(leaf, held.intent, wire)
-            self._write_guard(attempt)
             _validate_recorded(held, recorded)
+            _require(self._same_owner() and self._active and self._state is attempt)
             attempt.recorded = recorded
+            self._write_guard(attempt)
             self._write_clock(attempt)
         except BaseException as error:
             primary = error
+            raise
         finally:
-            secondary = self._release_write_loan(attempt)
-            if self._same_owner():
-                attempt.loan = None
-            wire = None
-            if primary is None:
-                primary = secondary
-        if primary is not None:
-            raise primary from None
+            try:
+                preserve_control = primary is not None and not isinstance(primary, Exception)
+                cleanup_scope = suppress(BaseException) if preserve_control else nullcontext()
+                with cleanup_scope:
+                    self._release_write_loan(attempt)
+            except Exception:
+                if primary is None:
+                    raise
+            finally:
+                if self._same_owner():
+                    attempt.loan = None
+                wire = None
         _require(attempt.loan_custody is _LoanCustody.RELEASED)
         self._write_guard(attempt)
 
@@ -1075,6 +1085,7 @@ class _FirstDispatch:
                  and type(attempt.packet) is bytes)
         attempt.sink_used = True
         attempt.sink_before = self._write_clock(attempt)
+        _require(held.grant._current_binding is held.fence_current and held.fence_current() == held.binding)
         attempt.sink_may_have_begun = True
         accepted_count = held.ports.sink(attempt.packet)
         self._write_guard(attempt)
@@ -1317,10 +1328,11 @@ class _FirstDispatch:
                 if not isinstance(error, Exception):
                     raise error from None
                 raise ProviderIntegrityError(_REFUSAL) from None
-            settled = self._dispose_write(attempt)
             if not isinstance(error, Exception):
+                with suppress(BaseException):
+                    self._dispose_write(attempt)
                 raise error from None
-            if settled:
+            if self._dispose_write(attempt):
                 raise _FirstWriteRefused() from None
             raise _FirstWriteUncertain() from None
         finally:

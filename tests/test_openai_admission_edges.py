@@ -1148,7 +1148,124 @@ class AdmissionWatcherSettlementTests(unittest.TestCase):
                 self.assertEqual(watcher.joins, [1.0])
                 self.assertIs(channel._retained_watcher, watcher)
 
-    def test_real_legacy_double_finish_keeps_control_context_and_restores_handlers(self):
+    def test_earlier_admission_interruption_survives_refusal_and_restores_handlers(self):
+        class DirectControl(BaseException):
+            pass
+
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        for error in (KeyboardInterrupt(), SystemExit(7), DirectControl('control')):
+            with self.subTest(error=type(error).__name__):
+                watcher = _WatcherStandIn(alive=True)
+                channel = self.channel(watcher)
+                with patch.object(admission, '_run_admission_session', side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        admission.run_admission_session(channel, terminal)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(error.__notes__, ['Managed launch watcher settlement failed.'])
+                self.assertEqual(watcher.joins, [1.0])
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertTrue(channel._watcher_unsettled)
+                self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+
+    def test_admission_interruption_reports_both_cleanup_failures_without_replacement(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        primary = KeyboardInterrupt()
+        watcher = _WatcherStandIn(error=SystemExit(8))
+        channel = self.channel(watcher)
+        restore = admission._restore_signal_handlers
+
+        def restore_then_report_failure(replaced):
+            restore(replaced)
+            raise OSError('private restoration error')
+
+        with patch.object(admission, '_run_admission_session', side_effect=primary), patch.object(
+            admission, '_restore_signal_handlers', side_effect=restore_then_report_failure,
+        ) as restore_call:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                admission.run_admission_session(channel, terminal)
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(primary.__notes__, [
+            'Managed launch watcher settlement failed.',
+            'Managed launch signal handler restoration failed.',
+        ])
+        self.assertEqual(watcher.joins, [1.0])
+        self.assertIs(channel._retained_watcher, watcher)
+        self.assertTrue(channel._watcher_unsettled)
+        restore_call.assert_called_once()
+        self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+        self.assertEqual(terminal.errors.getvalue(), '')
+
+    def test_first_cleanup_interruption_survives_failed_restore_and_note(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        original_restore = admission._restore_signal_handlers
+
+        def restore_then_report_failure(replaced):
+            original_restore(replaced)
+            raise OSError('private restoration error')
+
+        for unattachable in (False, True):
+            with self.subTest(unattachable=unattachable):
+                primary = SystemExit(9)
+                if unattachable:
+                    primary.__notes__ = ()
+                watcher = _WatcherStandIn(error=primary)
+                channel = self.channel(watcher)
+                with patch.object(admission, '_run_admission_session', return_value=0), patch.object(
+                    admission, '_restore_signal_handlers', side_effect=restore_then_report_failure,
+                ) as restore_call:
+                    with self.assertRaises(SystemExit) as caught:
+                        admission.run_admission_session(channel, terminal)
+                self.assertIs(caught.exception, primary)
+                self.assertEqual(primary.code, 9)
+                self.assertEqual(primary.__notes__, () if unattachable else [
+                    'Managed launch signal handler restoration failed.',
+                ])
+                self.assertEqual(watcher.joins, [1.0])
+                self.assertTrue(channel._watcher_unsettled)
+                restore_call.assert_called_once()
+                self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+
+    def test_ambient_caller_exception_does_not_mute_cleanup_refusal(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        channel = self.channel(_WatcherStandIn(alive=True))
+        outer = KeyboardInterrupt('ambient caller interruption')
+        try:
+            raise outer
+        except KeyboardInterrupt:
+            with patch.object(admission, '_run_admission_session', return_value=0):
+                with self.assertRaises(LaunchRefusedError) as caught:
+                    admission.run_admission_session(channel, terminal)
+        self.assertEqual(caught.exception.code, 'launch_watcher_unsettled')
+        self.assertFalse(hasattr(outer, '__notes__'))
+        self.assertTrue(channel._watcher_unsettled)
+
+    def test_only_control_interruption_in_error_reporting_owns_the_unwind(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        for error in (SystemExit(7), RuntimeError('ordinary report failure')):
+            with self.subTest(error=type(error).__name__):
+                channel = self.channel(_WatcherStandIn(alive=True))
+                with patch.object(admission, '_run_admission_session', side_effect=ValueError('fixture')), patch.object(
+                    type(terminal), 'error', side_effect=error,
+                ):
+                    if isinstance(error, SystemExit):
+                        with self.assertRaises(SystemExit) as caught:
+                            admission.run_admission_session(channel, terminal)
+                        self.assertIs(caught.exception, error)
+                        self.assertEqual(error.__notes__, ['Managed launch watcher settlement failed.'])
+                    else:
+                        with self.assertRaises(LaunchRefusedError) as caught:
+                            admission.run_admission_session(channel, terminal)
+                        self.assertIs(caught.exception.__context__, error)
+                        self.assertFalse(hasattr(error, '__notes__'))
+                self.assertTrue(channel._watcher_unsettled)
+
+    def test_real_legacy_double_finish_preserves_control_and_restores_handlers(self):
         terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
         signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         originals = tuple(signal.getsignal(item) for item in signals)
@@ -1169,11 +1286,12 @@ class AdmissionWatcherSettlementTests(unittest.TestCase):
                       patch.object(admission, '_plan_admitted_launch', return_value=(None,) * 6),
                       patch.object(admission, '_verify_admission_snapshot'),
                       patch.object(admission, '_require_open_admission_window')):
-                    with self.assertRaises(LaunchRefusedError) as caught:
+                    with self.assertRaises(type(error)) as caught:
                         admission.run_admission_session(channel, terminal)
-                self.assertEqual(caught.exception.code, 'launch_watcher_unsettled')
-                self.assertIs(caught.exception.__context__, error)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(error.__notes__, ['Managed launch watcher settlement failed.'])
                 self.assertEqual(watcher.joins, [1.0])
+                self.assertTrue(channel._watcher_unsettled)
                 self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
 
 
