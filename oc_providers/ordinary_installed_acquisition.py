@@ -1460,9 +1460,11 @@ class _RemoteEntryCurrentness:
         return self._is_creator() and self._guarded_data and connection is self._resources.data
 
     def check_connection(self, connection: socket.socket, approval: _EntryApproval, /) -> bool:
+        # Local custody can return from the sender even after the issuer has stopped.
         return (
             self._owns_data(connection) and approval is self._state._approval and not self._closing
-            and not self._retiring_data and self._endpoint() is not None
+            and not self._retiring_data and self._data_disposition is _DataDisposition.LIVE
+            and _pinned_socket(connection, self._resources.data_pin)
         )
 
     def socket_closed(self, connection: socket.socket, /) -> bool:
@@ -1473,7 +1475,13 @@ class _RemoteEntryCurrentness:
         )
 
     def normally_retired(self, connection: socket.socket, /) -> bool:
-        return self.socket_closed(connection) and self._normal_retirement and not self._state.stop.is_set()
+        if not self.socket_closed(connection) or self._data_disposition is not _DataDisposition.VOID:
+            return False
+        with self._condition:
+            return (
+                self._normal_retirement and not self._state.stop.is_set()
+                and self._state._observed_at <= _boottime() < self._state._lease_deadline()
+            )
 
     def change_sender(self, connection: socket.socket, approval: _EntryApproval, /, *, exported: bool) -> bool:
         if self._data_exported is exported or not self.check_connection(connection, approval):
@@ -1515,8 +1523,9 @@ class _RemoteEntryCurrentness:
             finally:
                 self._inspection.release()
         except BaseException as interruption:
-            if self._is_creator():
-                self._lose_data_custody()
+            with suppress(BaseException):
+                if self._is_creator():
+                    self._lose_data_custody()
             interruption.__suppress_context__ = True
             raise
         finally:

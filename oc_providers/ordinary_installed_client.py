@@ -330,20 +330,20 @@ class _InstalledOrdinaryClient:
         self._require_live(_Phase.CONFIRMING)
         self._phase = _Phase.RETIRING
 
-    def _data_closed(self, *, normal: bool) -> bool:
+    def _data_closed(self) -> bool:
         scope = self._scope
         if not self._same_owner() or scope is None:
             return False
         retirement = scope.data_retirement
-        if retirement is not None:
-            check = retirement.normally_retired if normal else retirement.socket_closed
-            if check(scope.connection) is not True or not self._same_owner():
-                return False
+        if retirement is not None and (
+            retirement.socket_closed(scope.connection) is not True or not self._same_owner()
+        ):
+            return False
         return scope.connection.fileno() == -1 and self._same_owner()
 
     def _known_closed(self) -> bool:
         try:
-            return self._data_closed(normal=False)
+            return self._data_closed()
         except Exception:
             return False
         except BaseException as interruption:
@@ -359,7 +359,7 @@ class _InstalledOrdinaryClient:
     def _require_final_closed(self) -> None:
         self._require_creator()
         try:
-            closed = self._data_closed(normal=True)
+            closed = self._data_closed()
         except Exception:
             if not self._same_owner():
                 raise OrdinaryInstalledClientRefused() from None
@@ -436,6 +436,9 @@ class _InstalledOrdinaryClient:
             self._require_creator()
             self._require_final_closed()
             self._require_live(_Phase.RETIRING)
+            if retirement is not None:
+                _require(retirement.normally_retired(self._scope.connection) is True)
+                self._require_live(_Phase.RETIRING)
             outcome = (_InstalledOutcome.COMPLETED if completion.status == "completed"
                        else _InstalledOutcome.REFUSED)
             self._commit_closed()
