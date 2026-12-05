@@ -12,9 +12,11 @@ Parent: [prd_e](prd_e.md) · related: [prd_a](prd_a.md)
       - **PostgreSQL 17:** enforce `TLS_AES_256_GCM_SHA384` via a complete host-rendered OpenSSL 3.x
         `OPENSSL_CONF` secret (with `config_diagnostics = 1`) and classical `-c ssl_ecdh_curve=secp384r1`
         (hybrid ML-KEM on managed Postgres requires PostgreSQL 18+ because PostgreSQL 17's
-        `initialize_ecdh()` overrides `OPENSSL_CONF` `Groups`). Verify server enforcement with
-        negative client `OPENSSL_CONF=/dev/null` checks rejecting plain TCP, TLS 1.2,
-        `TLS_AES_128_GCM_SHA256`, and `prime256v1`.
+        `initialize_ecdh()` overrides `OPENSSL_CONF` `Groups`). Refuse unsupported PostgreSQL major
+        versions (`< 17` or unknown builds) and verify server enforcement unconditionally on every
+        startup via an independent pod-local `$AGENT_IMG` (`OPENSSL_CONF=/dev/null`) probe rejecting
+        plain TCP, TLS 1.2, `TLS_AES_128_GCM_SHA256`, and `prime256v1` (even when `$PG_IMAGE` lacks
+        an `openssl` CLI binary).
 - [ ] `pg_hba.conf` (the script-owned template from [prd_a](prd_a.md)): `hostssl … scram-sha-256` for
       TCP and `hostnossl all all all reject`. **Decision (2026-11-15): TLS required**; plain TCP is
       rejected.
