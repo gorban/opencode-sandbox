@@ -19,9 +19,11 @@ from unittest.mock import Mock, patch
 
 from oc_openai.exposure import ExposureLedger
 from oc_openai.scoped_exposure import ScopedClaim, ScopedExposure, _ANCHOR as _LEGACY_ANCHOR, _JOURNAL as _LEGACY_JOURNAL
+from oc_providers import ordinary_charged_candidate as charged
 from oc_providers import ordinary_exposure_reservation as reservation
-from oc_providers.contracts import ActiveBinding, MAX_PROVIDER_SLOTS
+from oc_providers.contracts import ActiveBinding, MAX_PROVIDER_SLOTS, ProviderIntegrityError
 from oc_providers.ordinary_composer import _BootMoment
+from oc_providers.ordinary_first_dispatch import _FirstWriteReceipt
 from oc_providers.prepared_route import PreparedRouteBinding
 from oc_providers.standing_policy_fs import ObjectIdentity
 from oc_providers.exposure_accounting import (
@@ -409,6 +411,287 @@ class _ReservationCase:
 
     def append(self, held=None, intent=None, wire=None):
         return reservation.record_possible_send(held or self.held(), intent or self.intent, wire or self.wire)
+
+
+class ChargedCandidateTests(unittest.TestCase):
+    def fixture(self, *, provider="google", limits=LIMITS, revision=0):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        start = replace(EMPTY, binding=replace(BINDING, revision=revision),
+                        settled=(CHARGED, UNSENT), outstanding=(ACTIVE,))
+        case = _ReservationCase(stack, snapshot=start, limits=limits)
+        binding = replace(case.intent.route, registration=replace(case.intent.route.registration, provider=provider))
+        intent = replace(case.intent, route=binding, generation=binding.registration.generation)
+        case.intent = intent
+        case.authority = replace(case.authority, intent=intent, rule_limits=(limits, limits))
+        recorded = case.append()
+        receipt = _FirstWriteReceipt(
+            binding, intent.owner, "native-holder", "first-attempt", intent.operation,
+            recorded.commit_id, sha256(b"accepted write").hexdigest(), case.wire.packet_sha256,
+            intent.grant_commitment, case.wire.endpoint_commitment, _BootMoment(10, "boot", "resume"),
+            recorded, intent.worker_transfer_commitment,
+        )
+        raw = case.witness_file.read_bytes()
+        journal = charged._ActiveJournalReadback(
+            recorded.pool, "cohort", sha256(raw).hexdigest(), sha256(raw[len(case.base):]).hexdigest(),
+        )
+        pending = OutstandingDebit(intent.operation, recorded.pool.epoch, intent.attempts, intent.reserved_usage, True)
+        current = replace(case.snapshot, binding=recorded.pool, outstanding=(ACTIVE, pending))
+        held = charged._HeldCharge(
+            receipt, recorded, intent, case.witness.head, journal, current, limits, (limits, limits),
+            "usage-observer", "terminal-association", limits.units,
+        )
+        scope = charged._ChargeScope(
+            binding, receipt.owner_instance, receipt.holder, receipt.attempt, receipt.endpoint_commitment,
+            receipt.original_worker_transfer_commitment, receipt.first_write_receipt, receipt.provider_application_sha256,
+            receipt.operation, receipt.durable_spend_receipt, recorded.pool, recorded.file_sha256, recorded.frame_sha256,
+        )
+        usage = charged._ChargedUsage(
+            scope, held.usage_observer, held.terminal_association, limits.units, 1, 2,
+            sha256(b"independent terminal evidence").hexdigest(),
+        )
+        return held, usage
+
+    @staticmethod
+    def fixture_view(held, usage, snapshot, *, limit_override=None):
+        """Model separately supplied complete evidence, with no new journal or witness."""
+        limits = held.limits if limit_override is None else limit_override
+        normalized, _ = _ReservationCase._base(snapshot, limits)
+        recorded = replace(held.recorded, pool=normalized)
+        return (
+            replace(held, recorded=recorded, receipt=replace(held.receipt, recorded_reservation=recorded),
+                    witness=replace(held.witness, proposal=replace(held.witness.proposal, pool=normalized)),
+                    journal=replace(held.journal, pool=normalized), snapshot=replace(snapshot, binding=normalized),
+                    limits=limits, rule_limits=(limits, limits)),
+            replace(usage, scope=replace(usage.scope, pool=normalized)),
+        )
+
+    @staticmethod
+    def next_snapshot(held, usage):
+        debit = SettledDebit(
+            held.intent.operation, held.recorded.pool.epoch, held.intent.attempts, held.intent.reserved_usage,
+            usage.attempts, usage.usage, SettlementOutcome.VERIFIED_CHARGED,
+        )
+        return replace(
+            held.snapshot, binding=replace(held.recorded.pool, revision=held.recorded.pool.revision + 1),
+            settled=(*held.snapshot.settled, debit),
+            outstanding=tuple(row for row in held.snapshot.outstanding if row.operation != held.intent.operation),
+        )
+
+    @contextmanager
+    def no_effects(self):
+        with ExitStack() as stack:
+            spies = [
+                stack.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
+                for module, name in (
+                    (os, "open"), (os, "pread"), (os, "write"), (os, "fsync"), (socket, "socket"),
+                    (reservation, "record_possible_send"), (_Witness, "prepare"), (_Witness, "complete"),
+                )
+            ]
+            try:
+                yield
+            finally:
+                for spy in spies:
+                    spy.assert_not_called()
+
+    def assert_refuses(self, held, usage):
+        with self.no_effects(), self.assertRaisesRegex(
+            ProviderIntegrityError, "^ordinary_charged_candidate_refused$",
+        ) as caught:
+            charged._build_charged_candidate(held, usage)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_exact_canonical_output_keeps_independent_rows_and_is_inert(self):
+        for provider in ("google", "claude"):
+            with self.subTest(provider=provider):
+                held, usage = self.fixture(provider=provider)
+                expected, expected_base = _ReservationCase._base(self.next_snapshot(held, usage), held.limits)
+                charge = [asdict(usage.scope), usage.observer, usage.terminal_association, usage.units,
+                          usage.attempts, usage.usage, usage.terminal_evidence_sha256]
+                charge_bytes = (json.dumps(charge, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                                + "\n").encode("ascii")
+                with self.no_effects():
+                    result = charged._build_charged_candidate(held, usage)
+                    reordered = replace(held.snapshot, settled=held.snapshot.settled[::-1],
+                                        outstanding=held.snapshot.outstanding[::-1])
+                    self.assertEqual(charged._build_charged_candidate(replace(held, snapshot=reordered), usage), result)
+                self.assertEqual((result.operation, result.prior_reservation_commit),
+                                 (held.recorded.operation, held.recorded.commit_id))
+                self.assertEqual((result.prior_file_sha256, result.prior_frame_sha256),
+                                 (held.recorded.file_sha256, held.recorded.frame_sha256))
+                self.assertEqual((result.before, result.after), (held.recorded.pool, expected))
+                self.assertEqual(result.base, expected_base)
+                self.assertEqual(result.base_sha256, sha256(expected_base).hexdigest())
+                self.assertEqual(result.terminal_charge_commitment, sha256(
+                    b"ordinary-exposure-terminal-charge-v1\0" + charge_bytes,
+                ).hexdigest())
+                for item in (held, held.journal, usage, usage.scope, result):
+                    self.assertNotIn(held.intent.operation, repr(item))
+                    self.assertNotIn(usage.terminal_evidence_sha256, repr(item))
+
+    def test_exhaustion_and_hold_settle_but_do_not_allow_next_append(self):
+        for status in ("available", "exhausted", "unresolved", "explicit hold"):
+            with self.subTest(status=status):
+                limits = replace(LIMITS, requests=5) if status == "exhausted" else LIMITS
+                held, usage = self.fixture(limits=limits)
+                if status == "unresolved":
+                    pending = (replace(ACTIVE, unresolved=True), held.snapshot.outstanding[-1])
+                    held, usage = self.fixture_view(held, usage, replace(held.snapshot, outstanding=pending))
+                if status == "explicit hold":
+                    held, usage = self.fixture_view(held, usage, replace(held.snapshot, held=True))
+                with self.no_effects():
+                    result = charged._build_charged_candidate(held, usage)
+                settled = self.next_snapshot(held, usage)
+                self.assertEqual(result.base, _ReservationCase._base(settled, limits)[1])
+                next_case = _ReservationCase(self.enterContext(ExitStack()), snapshot=settled, limits=limits)
+                with self.no_effects():
+                    if status == "available":
+                        new_intent = replace(next_case.intent, operation="8" * 64)
+                        self.assertEqual(reservation._candidate(next_case.authority, new_intent, next_case.wire).base,
+                                         result.base)
+                    else:
+                        with self.assertRaisesRegex(PolicyError, "^ordinary_exposure_reservation_refused$"):
+                            reservation._candidate(next_case.authority, next_case.intent, next_case.wire)
+
+    def test_equal_amounts_on_different_routes_cannot_substitute(self):
+        google, google_usage = self.fixture(provider="google")
+        claude, claude_usage = self.fixture(provider="claude")
+        self.assertEqual((google_usage.attempts, google_usage.usage), (claude_usage.attempts, claude_usage.usage))
+        self.assert_refuses(google, claude_usage)
+        self.assert_refuses(claude, google_usage)
+
+    def test_usage_observation_must_bind_exact_attempt_and_use_strict_counts(self):
+        held, valid = self.fixture()
+        for changed in (
+            {"observer": "other-observer"}, {"terminal_association": "other-association"},
+            {"terminal_evidence_sha256": "missing"}, {"units": "requests"},
+            {"attempts": True}, {"attempts": 2}, {"usage": False}, {"usage": -1}, {"usage": 5},
+        ):
+            with self.subTest(changed=tuple(changed)):
+                self.assert_refuses(held, replace(valid, **changed))
+        for field in (
+            "endpoint_commitment", "worker_transfer_commitment", "first_write_receipt", "application_request_sha256",
+            "operation", "reservation_commit", "file_sha256", "frame_sha256",
+        ):
+            with self.subTest(field=field):
+                self.assert_refuses(held, replace(valid, scope=replace(valid.scope, **{field: "5" * 64})))
+        with self.no_effects():
+            zero = charged._build_charged_candidate(held, replace(valid, usage=0))
+        self.assertEqual(json.loads(zero.base)["settled"][-1]["usage"], 0)
+
+    def test_terminal_evidence_cannot_alias_existing_commitment_domains(self):
+        held, valid = self.fixture()
+        for token in (
+            valid.scope.application_request_sha256, valid.scope.worker_transfer_commitment,
+            held.journal.file_sha256, held.recorded.pool.snapshot_digest,
+            held.witness.proposal.base.file_sha256, held.intent.submission_commitment,
+            held.receipt.binding.config_digest, held.receipt.binding.placement_digest, held.receipt.binding.exposure_digest,
+        ):
+            with self.subTest(token=token):
+                self.assert_refuses(held, replace(valid, terminal_evidence_sha256=token))
+
+    def test_intent_generation_and_operation_transfer_domains_are_independent(self):
+        held, usage = self.fixture()
+        intent = replace(held.intent, generation="crossed-generation")
+        owner = reservation._commitment(
+            "ordinary-exposure-owner-v1", [intent.owner, intent.generation, intent.submission_commitment],
+        )
+        rewritten = replace(held.witness.proposal, generation=intent.generation, owner_commitment=owner)
+        self.assert_refuses(replace(held, intent=intent, witness=replace(held.witness, proposal=rewritten)), usage)
+        alias = held.receipt.endpoint_commitment
+        receipt = replace(held.receipt, original_worker_transfer_commitment=alias)
+        scope = replace(usage.scope, worker_transfer_commitment=alias)
+        self.assert_refuses(
+            replace(held, receipt=receipt, intent=replace(held.intent, worker_transfer_commitment=alias)),
+            replace(usage, scope=scope),
+        )
+
+    def test_scope_requires_ordinary_subscription_route_and_exact_witness_revision_step(self):
+        openai, openai_usage = self.fixture(provider="openai")
+        self.assert_refuses(openai, openai_usage)
+        held, usage = self.fixture()
+        snapshot = held.snapshot
+        skip_revision = replace(snapshot, binding=replace(snapshot.binding, revision=snapshot.binding.revision + 1))
+        self.assert_refuses(*self.fixture_view(held, usage, skip_revision))
+        for change in ({"window": "other-window"}, {"epoch": snapshot.binding.epoch + 1}):
+            with self.subTest(change=change):
+                crossed = replace(snapshot, binding=replace(snapshot.binding, **change))
+                self.assert_refuses(*self.fixture_view(held, usage, crossed))
+
+    def test_original_records_and_independent_readback_are_required(self):
+        held, usage = self.fixture()
+        proposal = held.witness.proposal
+        for changed in (
+            {"recorded": replace(held.recorded)},
+            {"receipt": replace(held.receipt, durable_spend_receipt="1" * 64)},
+            {"witness": replace(held.witness, commit_id="1" * 64)},
+            {"witness": replace(held.witness, phase=reservation._Phase.PREPARED_BLOCKING)},
+            {"witness": replace(held.witness, proposal=replace(proposal, owner_commitment="1" * 64))},
+            {"journal": replace(held.journal, file_sha256=proposal.base.file_sha256)},
+            {"journal": replace(held.journal, frame_sha256="1" * 64)},
+            {"journal": replace(held.journal, cohort="crossed-cohort")},
+            {"snapshot": replace(held.snapshot, binding=replace(held.snapshot.binding, window="other-window"))},
+            {"rule_limits": (replace(held.limits, requests=held.limits.requests + 1),)},
+            {"limits": replace(held.limits, requests=held.limits.requests + 1)},
+        ):
+            with self.subTest(changed=tuple(changed)):
+                self.assert_refuses(replace(held, **changed), usage)
+
+    def test_self_consistent_wrong_views_cannot_replace_held_snapshot(self):
+        held, usage = self.fixture()
+        reordered_charges = (replace(CHARGED, operation=UNSENT.operation), replace(UNSENT, operation=CHARGED.operation))
+        swapped = replace(held.snapshot, settled=reordered_charges)
+        swapped_binding, _ = _ReservationCase._base(swapped, held.limits)
+        unchanged_totals = replace(swapped, binding=swapped_binding)
+        before = project_exposure(
+            held.limits, expected=held.recorded.pool, rule_limits=held.rule_limits, snapshot=held.snapshot,
+        )
+        self.assertEqual(project_exposure(
+            held.limits, expected=swapped_binding, rule_limits=held.rule_limits, snapshot=unchanged_totals,
+        ), before)
+        for candidate in (
+            unchanged_totals,
+            replace(held.snapshot, settled=(UNSENT,)),
+            replace(held.snapshot, binding=replace(held.snapshot.binding, revision=3)),
+            replace(held.snapshot, binding=replace(held.snapshot.binding, epoch=BINDING.epoch + 1)),
+            replace(held.snapshot, outstanding=held.snapshot.outstanding + (held.snapshot.outstanding[-1],)),
+        ):
+            with self.subTest(candidate=type(candidate)):
+                self.assert_refuses(replace(held, snapshot=candidate), usage)
+
+    def test_exact_row_must_be_unresolved_and_keep_its_original_bounds(self):
+        held, usage = self.fixture()
+        pending = held.snapshot.outstanding[-1]
+        for outstanding in (
+            (ACTIVE,), (ACTIVE, replace(pending, unresolved=False)),
+            (ACTIVE, replace(pending, epoch=pending.epoch - 1)),
+            (ACTIVE, replace(pending, attempts=2)),
+            (ACTIVE, replace(pending, reserved_usage=pending.reserved_usage + 1)),
+        ):
+            with self.subTest(outstanding=outstanding):
+                inputs = self.fixture_view(held, usage, replace(held.snapshot, outstanding=outstanding))
+                self.assert_refuses(*inputs)
+
+    def test_revision_row_and_bytes_bounds_refuse(self):
+        held, usage = self.fixture(revision=MAX_NUMBER - 1)
+        self.assert_refuses(held, usage)
+        held, usage = self.fixture()
+        rows = tuple(replace(UNSENT, operation=f"{index:064x}") for index in range(4_095))
+        too_many = self.fixture_view(held, usage, replace(held.snapshot, settled=rows))
+        self.assert_refuses(*too_many)
+        _, raw = _ReservationCase._base(self.next_snapshot(held, usage), held.limits)
+        with patch.object(reservation, "_MAX_BYTES", len(raw) - 1):
+            self.assert_refuses(held, usage)
+
+    def test_incomplete_or_corrupt_records_have_one_fixed_refusal(self):
+        held, usage = self.fixture()
+        for broken in (None, object.__new__(charged._HeldCharge),
+                       replace(held, journal=object.__new__(charged._ActiveJournalReadback))):
+            self.assert_refuses(broken, usage)
+        for broken in (None, object.__new__(charged._ChargedUsage), replace(usage, scope=object())):
+            self.assert_refuses(held, broken)
+        with patch.object(reservation, "_snapshot_record", side_effect=ValueError("private record")):
+            self.assert_refuses(held, usage)
 
 
 class ExposureReservationTests(unittest.TestCase):

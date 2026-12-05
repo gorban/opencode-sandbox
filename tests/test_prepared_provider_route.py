@@ -20,14 +20,14 @@ from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from oc_claude.text_protocol import _WIRE_BYTES
-from oc_google.text_protocol import MAX_HTTP_BODY
+from oc_claude.text_protocol import _WIRE_BYTES, read_native_turn
+from oc_google.text_protocol import MAX_HTTP_BODY, collect_reply
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
 from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers import ordinary_first_dispatch as first_dispatch
-from oc_providers import ordinary_first_request, prepared_route
+from oc_providers import ordinary_first_request, ordinary_text_result as text_result, prepared_route, worker_handoff
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
     DiscoveryBilling,
@@ -2039,20 +2039,336 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         offer = first_dispatch._FirstWriteOffer(packet, len(packet), packet_digest)
         return case, held, offer, observed, outer_guard, archive, effects, release_count, phase_calls
 
+    def make_text_result(self, kind="google"):
+        case, held, offer, observed, outer, archive, _, _, _ = self.make_write(kind)
+        records = []
+        record_possible_send = reservation.record_possible_send
+
+        def observe_reservation(loan, intent, wire):
+            recorded = record_possible_send(loan, intent, wire)
+            records.append(recorded)
+            return recorded
+
+        with outer, patch.object(reservation, "record_possible_send", observe_reservation):
+            receipt = case.dispatch.write_first(held, offer, observed)
+        recorded, = records
+        acceptance = held.ports.observe_acceptance()
+        spend_commit = archive.witness.head.commit_id
+        first_write = first_dispatch._first_write_acceptance_receipt(acceptance)
+        key = active_turn._TurnKey(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.grant_commitment,
+            held.endpoint_commitment,
+        )
+        accepted = active_turn._AcceptedSpend(
+            key, spend_commit, first_write, offer.packet_sha256, acceptance.accepted_at,
+        )
+        scope = text_result._ResultScope(
+            held.binding, held.owner_instance, held.holder, held.attempt, held.operation, spend_commit,
+            first_write, offer.packet_sha256, held.transfer_commitment, held.endpoint_commitment,
+        )
+        session = "1" * 32
+        prompt = "2" * 32
+        require_total = kind == "google"
+        policy = text_result._UsagePolicy("synthetic_tokens", 20, 20, require_total)
+        origin = text_result._HeldTextResultOrigin(
+            receipt, recorded, accepted, held.transfer_commitment, held.cutoff, "app-reader", "response-a",
+            "holder-reader", session, prompt, policy,
+        )
+        terminal, decoded, observed_total = self.decode_text_result(kind, held.binding.model, session, prompt)
+        holder_result = text_result._ObservedTextResult(
+            scope, "holder-reader", terminal, case.moment(470), True, 1, 0, 0, 0, 0, 0,
+            decoded.text.encode(),
+            text_result._TextUsage("synthetic_tokens", decoded.input_tokens, decoded.output_tokens, observed_total),
+        )
+        # An independent, inert fixture supplies the application observation.
+        app_bytes = b'{"output_count":2,"text":"caf\\u00e9 reply","input_count":3}'
+        sample = json.loads(app_bytes)
+        app_digest = sha256(app_bytes).hexdigest()
+        app_terminal = text_result._TerminalResult("application-terminal", app_digest, app_digest)
+        app_result = text_result._ObservedTextResult(
+            scope, "app-reader", app_terminal, case.moment(460), True, 1, 0, 0, 0, 0, 0,
+            sample["text"].encode(),
+            text_result._TextUsage("synthetic_tokens", sample["input_count"], sample["output_count"],
+                                   5 if require_total else None),
+        )
+        return (origin, text_result._ApplicationTextResult("response-a", app_result),
+                text_result._NativeTextResult(session, prompt, holder_result), case.moment(480))
+
+    def decode_text_result(self, kind, model, session, prompt):
+        parts = ("caf", "é reply")
+        if kind == "google":
+            frames = [{"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": part}},
+            }} for part in parts]
+            frames.append({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn", "usage": {
+                "inputTokens": 3, "outputTokens": 2, "totalTokens": 5,
+            }}})
+            lines = tuple(json.dumps(frame).encode() + b"\n" for frame in frames)
+            wire = b"".join(lines)
+            decoded = collect_reply(wire, session_id=session, prompt_limit=20, output_limit=20)
+            observed_total = frames[-1]["result"]["usage"]["totalTokens"]
+        else:
+            route = {"session": session, "challenge": prompt, "model": model}
+            frames = [{"type": "delta", **route, "role": "assistant", "text": part} for part in parts]
+            frames.append({"type": "result", **route, "stop": "end_turn", "tool_calls": 0,
+                           "input_tokens": 3, "output_tokens": 2})
+            lines = tuple(json.dumps(frame).encode() + b"\n" for frame in frames)
+            wire = b"".join(lines)
+            decoded = read_native_turn(lines, session=session, challenge=prompt, model=model,
+                                       max_input=20, max_output=20)
+            observed_total = None
+        terminal = text_result._TerminalResult(
+            "holder-terminal", sha256(wire).hexdigest(), sha256(lines[-1]).hexdigest(),
+        )
+        return terminal, decoded, observed_total
+
+    def test_initial_text_result_matches_both_native_lanes_without_effects(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                origin, app, native, now = self.make_text_result(kind)
+                with patch.object(first_dispatch._FirstDispatch, "write_first") as write, \
+                     patch.object(reservation, "record_possible_send") as settle, \
+                     patch.object(worker_handoff, "send_original_worker") as send:
+                    matched = text_result._match_initial_text_result(origin, app, native, now)
+                for effect in (write, settle, send):
+                    effect.assert_not_called()
+                literal = "café reply".encode()
+                self.assertIs(matched.receipt, origin.receipt)
+                self.assertEqual((matched.text_size, matched.text_sha256), (len(literal), sha256(literal).hexdigest()))
+                self.assertEqual((matched.usage.input_count, matched.usage.output_count), (3, 2))
+                self.assertIs(matched.application_terminal, app.observed.terminal)
+                self.assertIs(matched.native_terminal, native.observed.terminal)
+                self.assertEqual(matched.application_terminal.transcript_sha256,
+                                 matched.application_terminal.terminal_sha256)
+                self.assertNotEqual(matched.application_terminal.transcript_sha256,
+                                    matched.native_terminal.transcript_sha256)
+                self.assertEqual(repr(matched), "_MatchedTextResult(<redacted>)")
+
+    def assert_text_result_refused(self, origin, app, native, now):
+        with patch.object(worker_handoff, "send_original_worker") as send:
+            with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_text_result_refused$"):
+                text_result._match_initial_text_result(origin, app, native, now)
+            send.assert_not_called()
+
+    def test_initial_text_result_refuses_crossed_origin_even_for_equal_text(self):
+        origin, app, native, now = self.make_text_result()
+        _, _, other_native, _ = self.make_text_result("claude")
+        self.assertEqual(app.observed.text, other_native.observed.text)
+        self.assert_text_result_refused(origin, app, other_native, now)
+        scope = app.observed.scope
+        digest = sha256(b"different scope digest").hexdigest()
+        crossed_scopes = (
+            replace(scope, application_request_sha256=digest), replace(scope, worker_transfer_commitment=digest),
+            replace(scope, endpoint_commitment=digest), replace(scope, attempt="another-attempt"),
+            replace(scope, binding=replace(scope.binding, model="another-model")),
+            replace(scope, binding=replace(scope.binding, registration=replace(
+                scope.binding.registration, generation="another-generation",
+            ))),
+            replace(scope, binding=replace(scope.binding, registration=replace(
+                scope.binding.registration, selection_epoch="another-selection",
+            ))),
+            replace(scope, binding=replace(scope.binding, registration=replace(
+                scope.binding.registration, label="another-registration",
+            ))),
+        )
+        for crossed in crossed_scopes:
+            with self.subTest(scope=crossed):
+                self.assert_text_result_refused(origin, replace(app, observed=replace(app.observed, scope=crossed)),
+                                                native, now)
+        self.assert_text_result_refused(origin, replace(app, response_association="other-response"), native, now)
+        self.assert_text_result_refused(origin, app, replace(native, prompt_correlation="other-prompt"), now)
+        self.assert_text_result_refused(origin, app, replace(native, holder_session="other-session"), now)
+        self.assert_text_result_refused(replace(origin, accepted=replace(origin.accepted, first_write_receipt=digest)),
+                                        app, native, now)
+
+        record = origin.recorded_reservation
+        for changed in (replace(record, pool=replace(record.pool, revision=record.pool.revision + 1)),
+                        replace(record, file_sha256=digest), replace(record, frame_sha256=digest), replace(record)):
+            changed_origin = replace(origin, receipt=replace(origin.receipt, recorded_reservation=changed))
+            self.assert_text_result_refused(changed_origin, app, native, now)
+        for corrupted in (replace(record, file_sha256=record.frame_sha256),
+                          replace(record, pool=replace(record.pool, revision=True)),
+                          replace(record, pool=replace(record.pool, revision=0))):
+            changed_origin = replace(origin, recorded_reservation=corrupted,
+                                     receipt=replace(origin.receipt, recorded_reservation=corrupted))
+            self.assert_text_result_refused(changed_origin, app, native, now)
+
+    def test_initial_text_result_refuses_copied_response_identities(self):
+        origin, app, native, now = self.make_text_result()
+        app_terminal, native_terminal = app.observed.terminal, native.observed.terminal
+        copied = {
+            "whole native terminal": native_terminal,
+            "native terminal ID": replace(app_terminal, terminal_id=native_terminal.terminal_id),
+            "native transcript digest": replace(app_terminal, transcript_sha256=native_terminal.transcript_sha256),
+            "native terminal digest": replace(app_terminal, terminal_sha256=native_terminal.terminal_sha256),
+            "native terminal hash in application transcript": replace(
+                app_terminal, transcript_sha256=native_terminal.terminal_sha256,
+            ),
+        }
+        for label, terminal in copied.items():
+            with self.subTest(label=label):
+                changed = replace(app, observed=replace(app.observed, terminal=terminal))
+                self.assert_text_result_refused(origin, changed, native, now)
+
+        scope, record = app.observed.scope, origin.recorded_reservation
+        origin_digests = (
+            scope.application_request_sha256, scope.worker_transfer_commitment, scope.operation,
+            scope.reservation_commit, scope.first_write_receipt, scope.endpoint_commitment,
+            origin.receipt.grant_commitment, record.file_sha256, record.frame_sha256, record.pool.snapshot_digest,
+        )
+        for index, digest in enumerate(origin_digests):
+            with self.subTest(observer="application", origin_digest=index):
+                changed_app = replace(app, observed=replace(
+                    app.observed, terminal=replace(app_terminal, transcript_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, changed_app, native, now)
+            with self.subTest(observer="native", origin_digest=index):
+                changed_native = replace(native, observed=replace(
+                    native.observed, terminal=replace(native_terminal, terminal_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, app, changed_native, now)
+
+    def test_initial_text_result_refuses_overlapping_held_origin_digests(self):
+        origin, app, native, now = self.make_text_result()
+        scope = app.observed.scope
+        record = replace(origin.recorded_reservation, operation=scope.application_request_sha256)
+        operation_alias = replace(origin, recorded_reservation=record, receipt=replace(
+            origin.receipt, operation=record.operation, recorded_reservation=record,
+        ))
+        transfer_alias = replace(origin, worker_transfer_commitment=scope.endpoint_commitment, receipt=replace(
+            origin.receipt, original_worker_transfer_commitment=scope.endpoint_commitment,
+        ))
+        for label, changed, changed_scope in (
+            ("operation", operation_alias, replace(scope, operation=record.operation)),
+            ("worker transfer", transfer_alias, replace(scope, worker_transfer_commitment=scope.endpoint_commitment)),
+        ):
+            with self.subTest(label=label):
+                changed_app = replace(app, observed=replace(app.observed, scope=changed_scope))
+                changed_native = replace(native, observed=replace(native.observed, scope=changed_scope))
+                self.assert_text_result_refused(changed, changed_app, changed_native, now)
+
+    def test_initial_text_result_refuses_route_binding_digests_as_reply_evidence(self):
+        origin, app, native, now = self.make_text_result()
+        # The writer fixture reuses the configuration value as its operation ID
+        # and has no exposure seal. Give each digest its own value here.
+        binding = replace(origin.receipt.binding, config_digest=sha256(b"held config seal").hexdigest(),
+                          exposure_digest=sha256(b"held exposure seal").hexdigest())
+        origin = replace(origin, receipt=replace(origin.receipt, binding=binding), accepted=replace(
+            origin.accepted, key=replace(origin.accepted.key, binding=binding),
+        ))
+        app = replace(app, observed=replace(app.observed, scope=replace(app.observed.scope, binding=binding)))
+        native = replace(native, observed=replace(
+            native.observed, scope=replace(native.observed.scope, binding=binding),
+        ))
+        self.assertIs(text_result._match_initial_text_result(origin, app, native, now).receipt, origin.receipt)
+        for field in ("config_digest", "placement_digest", "exposure_digest"):
+            digest = getattr(binding, field)
+            with self.subTest(field=field, observer="application"):
+                changed = replace(app, observed=replace(
+                    app.observed, terminal=replace(app.observed.terminal, terminal_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, changed, native, now)
+            with self.subTest(field=field, observer="native"):
+                changed = replace(native, observed=replace(
+                    native.observed, terminal=replace(native.observed.terminal, transcript_sha256=digest),
+                ))
+                self.assert_text_result_refused(origin, app, changed, now)
+
+    def test_initial_text_result_refuses_incomplete_late_or_different_observation(self):
+        origin, app, native, now = self.make_text_result()
+        observed, usage = app.observed, app.observed.usage
+        invalid = {
+            "terminal evidence": {"terminal": None}, "incomplete": {"complete": False},
+            "before write": {"observed_at": replace(origin.receipt.accepted_at, nanoseconds=100)},
+            "after owner sample": {"observed_at": replace(now, nanoseconds=now.nanoseconds + 1)},
+            "at cutoff": {"observed_at": origin.cutoff},
+            "other boot": {"observed_at": replace(now, boot_id="other-boot")},
+            "other resume": {"observed_at": replace(now, resume_epoch="other-resume")},
+            "wrong observer": {"observer": native.observed.observer},
+            "extra inference": {"inference_count": 2}, "boolean inference": {"inference_count": True},
+            "boolean tool count": {"tool_attempts": False}, "unknown tool count": {"tool_attempts": None},
+            "invalid UTF-8": {"text": b"\xed\xa0\x80"},
+            "equivalent spelling": {"text": "cafe\u0301 reply".encode()},
+            "too long": {"text": b"x" * 4097}, "empty text": {"text": b""},
+            "different applicable usage": {"usage": replace(usage, output_count=3, total_count=6)},
+            "unknown units": {"usage": replace(usage, units="other_units")},
+            "missing total": {"usage": replace(usage, total_count=None)},
+            "wrong total": {"usage": replace(usage, total_count=4)},
+            "boolean usage": {"usage": replace(usage, input_count=True)},
+            "over limit": {"usage": replace(usage, output_count=21, total_count=24)},
+        }
+        tool_signals = ("tool_callbacks", "tool_attempts", "tool_executions", "tool_declarations", "tool_external_effects")
+        for signal in tool_signals:
+            invalid[signal] = {signal: 1}
+        for label, change in invalid.items():
+            with self.subTest(label=label):
+                changed = replace(app, observed=replace(observed, **change))
+                self.assert_text_result_refused(origin, changed, native, now)
+        invalid_cutoff = replace(origin.cutoff, nanoseconds=float(origin.cutoff.nanoseconds))
+        self.assert_text_result_refused(replace(origin, cutoff=invalid_cutoff), app, native, now)
+        invalid_policy = replace(origin.usage_policy, units="other_units")
+        self.assert_text_result_refused(replace(origin, usage_policy=invalid_policy), app, native, now)
+
     def test_one_real_grant_reservation_release_and_sink_for_gemini_and_claude(self):
         for kind in ("google", "claude"):
             with self.subTest(kind=kind):
                 case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write(kind)
-                with outer:
+                records = []
+                record_possible_send = reservation.record_possible_send
+
+                def observe_reservation(loan, intent, wire):
+                    recorded = record_possible_send(loan, intent, wire)
+                    records.append(recorded)
+                    return recorded
+
+                with outer, patch.object(reservation, "record_possible_send", observe_reservation):
                     receipt = case.dispatch.write_first(held, offer, observed)
                 self.assertIs(type(receipt), first_dispatch._FirstWriteReceipt)
-                self.assertEqual(receipt.durable_spend_receipt, archive.witness.head.commit_id)
+                witness_head = archive.witness.head
+                proposal = witness_head.proposal
+                self.assertEqual(len(records), 1)
+                recorded = receipt.recorded_reservation
+                self.assertIs(recorded, records[0])
+                self.assertEqual(recorded.pool, proposal.pool)
+                self.assertEqual(recorded.pool.revision, held.prior_pool.revision + 1)
+                self.assertEqual(recorded.file_sha256, proposal.file_sha256)
+                self.assertEqual(recorded.frame_sha256, proposal.frame_sha256)
+                self.assertEqual(recorded.operation, held.operation)
+                self.assertEqual(recorded.commit_id, witness_head.commit_id)
+                self.assertEqual(recorded.provider_application_request_sha256, offer.packet_sha256)
+                self.assertEqual(receipt.durable_spend_receipt, witness_head.commit_id)
                 self.assertEqual(receipt.provider_application_sha256, offer.packet_sha256)
+                transfer_commitment = receipt.original_worker_transfer_commitment
+                self.assertEqual(transfer_commitment, held.body_readback.worker_transfer_commitment)
+                self.assertEqual(transfer_commitment, sha256(b"original transfer-a").hexdigest())
+                self.assertEqual(repr(receipt), "_FirstWriteReceipt(<redacted>)")
                 self.assertEqual(effects, [offer.packet])
                 self.assertEqual(releases, [True])
                 self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry",
                                           "known_loan", "sink_entry", "acceptance"])
                 self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_acceptance_withholds_receipt_for_missing_or_crossed_transfer_readback(self):
+        for transfer_commitment in (None, sha256(b"different transfer").hexdigest()):
+            with self.subTest(transfer_commitment=transfer_commitment):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                validate_acceptance = first_dispatch._validate_acceptance
+
+                def validate_with_other_readback(attempt, accepted):
+                    readback = None if transfer_commitment is None else replace(
+                        attempt.sealed.body_readback, worker_transfer_commitment=transfer_commitment,
+                    )
+                    sealed = replace(attempt.sealed, body_readback=readback)
+                    return validate_acceptance(replace(attempt, sealed=sealed), accepted)
+
+                with outer, patch.object(first_dispatch, "_validate_acceptance", validate_with_other_readback):
+                    with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                        case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertEqual(effects, [offer.packet])
+                self.assertEqual(releases, [True])
 
     def test_nonwrite_states_and_unwitnessed_capture_refuse_before_any_effect(self):
         states = (
@@ -6893,6 +7209,24 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                     self.assertTrue(acquisition._closed_fd(owned.wake.number))
                 self.assertEqual(issuer.recv(1), b"")
                 self.assertFalse(bootstrap._custody.quarantined)
+
+    def test_bootstrap_retirement_closes_retained_record_before_bridge(self):
+        custody = acquisition._ReceiveCustody()
+        record = Mock(spec=acquisition._ReceivedRecord)
+        custody.record = record
+
+        with (
+            patch.object(acquisition, "_retire_bootstrap_socket") as retire_socket,
+            patch.object(acquisition, "_retire_bootstrap_pin") as retire_pin,
+            patch.object(acquisition, "_close_raw") as close_raw,
+        ):
+            acquisition._BootstrapOwned().retire(custody)
+
+        record.close_unclaimed.assert_called_once_with()
+        retire_socket.assert_not_called()
+        retire_pin.assert_not_called()
+        close_raw.assert_not_called()
+        self.assertFalse(custody.quarantined)
 
     def test_handoff_retirement_does_not_guess_lost_descriptor_ownership(self):
         custody = acquisition._ReceiveCustody()
