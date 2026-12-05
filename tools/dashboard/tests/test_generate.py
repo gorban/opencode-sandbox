@@ -899,10 +899,11 @@ class RunCheckoutAdmission(Env):
                         default_context.assert_not_called()
                         run.assert_not_called()
                     ctx = self.ctx(FakeBox())
+                    root_path = str(root)
                     out = io.StringIO()
                     with mock.patch.object(os.path, 'lexists') as classify:
                         with self.assertRaisesRegex(gen.GenError, 'publication path is a link or not a directory'):
-                            gen.run_generator(str(root), ctx, out)
+                            gen.run_generator(root_path, ctx, out)
                         classify.assert_not_called()
 
 
