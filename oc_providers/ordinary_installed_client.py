@@ -19,6 +19,7 @@ from .ordinary_parent_entry import (
     OrdinaryParentEntryTransferUncertain,
     _EntryApproval,
     _EntryTransferReceipt,
+    _InstalledDataRetirement,
     _ProtectedParentEntryAttempt,
     _validate_approval,
 )
@@ -62,6 +63,7 @@ class _InstalledEntryScope:
     boot_id: str
     resume_epoch: str
     invocation_sha256: str
+    data_retirement: _InstalledDataRetirement | None = None
 
     def __repr__(self) -> str:
         return "_InstalledEntryScope(<redacted>)"
@@ -328,10 +330,20 @@ class _InstalledOrdinaryClient:
         self._require_live(_Phase.CONFIRMING)
         self._phase = _Phase.RETIRING
 
+    def _data_closed(self, *, normal: bool) -> bool:
+        scope = self._scope
+        if not self._same_owner() or scope is None:
+            return False
+        retirement = scope.data_retirement
+        if retirement is not None:
+            check = retirement.normally_retired if normal else retirement.socket_closed
+            if check(scope.connection) is not True or not self._same_owner():
+                return False
+        return scope.connection.fileno() == -1 and self._same_owner()
+
     def _known_closed(self) -> bool:
         try:
-            return (self._same_owner() and self._scope is not None
-                    and self._scope.connection.fileno() == -1)
+            return self._data_closed(normal=False)
         except Exception:
             return False
         except BaseException as interruption:
@@ -347,7 +359,7 @@ class _InstalledOrdinaryClient:
     def _require_final_closed(self) -> None:
         self._require_creator()
         try:
-            closed = self._scope.connection.fileno() == -1
+            closed = self._data_closed(normal=True)
         except Exception:
             if not self._same_owner():
                 raise OrdinaryInstalledClientRefused() from None
@@ -365,10 +377,12 @@ class _InstalledOrdinaryClient:
 
     def _ordinary_failure(self, error: Exception):
         phase = self._phase
-        if (phase is _Phase.QUARANTINED
-                or isinstance(error, (OrdinaryParentEntryCloseUncertain,
-                                      OrdinaryInstalledClientCloseUncertain))
-                or not self._known_closed()):
+        close_uncertain = phase is _Phase.QUARANTINED or isinstance(
+            error, (OrdinaryParentEntryCloseUncertain, OrdinaryInstalledClientCloseUncertain),
+        )
+        known_closed = not close_uncertain and self._known_closed()
+        self._require_creator()
+        if not known_closed:
             self._phase = _Phase.QUARANTINED
             raise OrdinaryInstalledClientCloseUncertain() from None
         self._commit_closed()
@@ -397,7 +411,7 @@ class _InstalledOrdinaryClient:
             # A second interruption during corroboration must preserve the one being unwound.
             with suppress(BaseException):
                 closed = self._known_closed()
-            if closed:
+            if closed and self._same_owner():
                 self._commit_closed()
 
     def run(self, argv: tuple[str, ...], /) -> _InstalledOutcome:
@@ -405,10 +419,12 @@ class _InstalledOrdinaryClient:
         parent_constructed = False
         try:
             before, _ = self._prepare(argv)
+            retirement = self._scope.data_retirement
+            options = {} if retirement is None else {"data_retirement": retirement}
             attempt = _ProtectedParentEntryAttempt(
                 self._scope.connection, approval=self._scope.approval,
                 expected_attempt_id=self._scope.expected_attempt_id, stop=self._scope.stop,
-                require_current=self._guarded_require_current,
+                require_current=self._guarded_require_current, **options,
             )
             parent_constructed = True
             self._phase = _Phase.TRANSFERRING
