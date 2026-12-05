@@ -1,12 +1,16 @@
 """Seal the first owned worker request before a later provider write."""
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from hashlib import sha256
+import json
+import math
 from os import getpid
-from threading import current_thread
-from typing import Literal, Protocol, cast
+from threading import Event, Lock, current_thread
+from types import MethodType
+import time
+from typing import Callable, Literal, Protocol, cast
 
 from .contracts import ProviderIntegrityError
 from .ordinary_composer import (
@@ -14,6 +18,8 @@ from .ordinary_composer import (
     _check_pins, _literal, _time_in_scope, _valid_moment,
 )
 from .ordinary_discovery_config import StockDiscoveryConfig
+from . import ordinary_exposure_reservation as _reservation
+from .exposure_accounting import PoolBinding
 from . import ordinary_generation_switch as _switch
 from .ordinary_first_request import (
     ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest,
@@ -23,7 +29,7 @@ from .ordinary_selected_route import (
     HeldOrdinaryDiscovery, OrdinarySelection, PreparedSelectionApproval,
     _resolve_ordinary_row, _validate_plan, project_ordinary_selected_route,
 )
-from .prepared_route import PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
+from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
 
 _REFUSAL = "ordinary_first_dispatch_refused"
 _MAX_FIRST_WRITE_NS = 285_000_000_000
@@ -63,7 +69,7 @@ class _PreparedObservation:
         return "_PreparedObservation(<redacted>)"
 
 
-_Phase = Literal["start", "ready", "capture"]
+_Phase = Literal["start", "ready", "capture", "write_preflight", "write_return"]
 _ReplacementPhase = Literal["replacement_start", "replacement_ready", "replacement_capture"]
 _REPLACEMENT_READY: _ReplacementPhase = "replacement_ready"
 _REPLACEMENT_CAPTURE: _ReplacementPhase = "replacement_capture"
@@ -150,6 +156,7 @@ class _ReplacementCurrent(Protocol):
 class _Status(Enum):
     FRESH = auto()
     CLOSED = auto()
+    QUARANTINED = auto()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -183,11 +190,548 @@ class _Sealed:
     pins: _FirstWritePins
     prepared: _PreparedObservation
     verified: VerifiedFirstWorkerRequest
+    sample: int
+    body_readback: "_OriginalWorkerBodyReadback | None"
     grant: PreparedRouteGrant
     ref: PreparedRouteGrantRef
 
     def __repr__(self) -> str:
         return "_Sealed(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _OriginalWorkerBodyReadback:
+    observation_id: str
+    observer_id: str
+    worker_transfer_commitment: str
+    advance_request_id: str
+    selection_event_id: str
+    transfer_id: str
+    binding: PreparedRouteBinding
+    frame_sha256: str
+    body_start: int
+    body_end: int
+    body_sha256: str
+
+    def __repr__(self) -> str:
+        return "_OriginalWorkerBodyReadback(<redacted>)"
+
+
+def _validate_original_body(raw: bytes, verified: VerifiedFirstWorkerRequest,
+                            observed: _OriginalWorkerBodyReadback) -> None:
+    _require(type(observed) is _OriginalWorkerBodyReadback)
+    _require(_opaque_id(observed.observation_id) and _opaque_id(observed.observer_id)
+             and _digest(observed.worker_transfer_commitment)
+             and observed.advance_request_id == verified.request_id
+             and observed.selection_event_id == verified.event_id
+             and observed.transfer_id == verified.transfer_id
+             and observed.binding == verified.binding
+             and observed.frame_sha256 == verified.request_sha256)
+    boundary = raw.find(b"\r\n\r\n") + 4
+    _require(boundary >= 4 and type(observed.body_start) is int and type(observed.body_end) is int
+             and observed.body_start == boundary and observed.body_end == len(raw)
+             and boundary < len(raw) and _digest(observed.body_sha256)
+             and sha256(raw[boundary:]).hexdigest() == observed.body_sha256)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstWriteScopeState:
+    active: bool
+    operation: str
+    binding: PreparedRouteBinding
+
+    def __repr__(self) -> str:
+        return "_FirstWriteScopeState(<redacted>)"
+
+
+@dataclass(slots=True, repr=False)
+class _FirstWriteScopeCell:
+    state: _FirstWriteScopeState
+
+    def __repr__(self) -> str:
+        return "_FirstWriteScopeCell(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FenceFirstWriteCurrent:
+    binding: PreparedRouteBinding
+    operation: str
+    pid: int
+    thread: object
+    stop: Event
+    cell: _FirstWriteScopeCell
+
+    def __repr__(self) -> str:
+        return "_FenceFirstWriteCurrent(<redacted>)"
+
+    def __call__(self) -> PreparedRouteBinding:
+        _require(type(self) is _FenceFirstWriteCurrent and getpid() == self.pid
+                 and current_thread() is self.thread and type(self.stop) is Event
+                 and not Event.is_set(self.stop) and type(self.cell) is _FirstWriteScopeCell)
+        state = self.cell.state
+        _require(type(state) is _FirstWriteScopeState and state.active is True
+                 and state.operation == self.operation and state.binding == self.binding)
+        return self.binding
+
+
+class _ApplicationScope(Enum):
+    PRE_WRITE_PROVIDER_APPLICATION_PLAINTEXT = auto()
+
+
+class _ApplicationPhase(Enum):
+    FIRST_INFERENCE = auto()
+
+
+class _ApplicationShape(Enum):
+    SINGLE_LITERAL_TEXT = auto()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstWriteOffer:
+    packet: bytes
+    declared_size: int
+    packet_sha256: str
+
+    def __repr__(self) -> str:
+        return "_FirstWriteOffer(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ObservedApplication:
+    observation_id: str
+    observer_id: str
+    owner_instance: str
+    holder: str
+    attempt: str
+    operation: str
+    request_id: str
+    event_id: str
+    binding: PreparedRouteBinding
+    credential_generation: str
+    transfer_id: str
+    transfer_commitment: str
+    grant_commitment: str
+    endpoint_commitment: str
+    transport_identity: str
+    transport_transform: str
+    worker_frame_sha256: str
+    worker_body_sha256: str
+    prompt_sha256: str
+    local_handoffs: tuple[str, ...]
+    provider_application_request_sha256: str
+    provider_application_size: int
+    model: str
+    scope: _ApplicationScope
+    phase: _ApplicationPhase
+    shape: _ApplicationShape
+    tool_free: bool
+    prior_history_count: int
+    prior_provider_request_count: int
+    admitted_provider_request_count: int
+    extra_provider_request_count: int
+
+    def __repr__(self) -> str:
+        return "_ObservedApplication(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ProviderWriteAcceptance:
+    observer_id: str
+    acceptance_id: str
+    attempt: str
+    operation: str
+    endpoint_commitment: str
+    transport_identity: str
+    transport_transform: str
+    provider_application_request_sha256: str
+    accepted_count: int
+    accepted_at: _BootMoment
+
+    def __repr__(self) -> str:
+        return "_ProviderWriteAcceptance(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _LoanRelease:
+    attempt: str
+    operation: str
+    acquisition_id: str
+    retired: bool
+
+    def __repr__(self) -> str:
+        return "_LoanRelease(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _BorrowedLoan:
+    held: _reservation.HeldExposureAppend
+    acquisition_id: str
+    release: Callable[[], None]
+    readback: Callable[[], _LoanRelease]
+
+    def __repr__(self) -> str:
+        return "_BorrowedLoan(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstWriteContinuity:
+    check: Callable[[], None]
+    observe: Callable[[], _reservation._BaseHead | _reservation._WitnessHead]
+    stage: Callable[[_reservation._Proposal], _reservation._WitnessHead]
+    commit: Callable[[_reservation._WitnessHead], _reservation._WitnessHead]
+
+    def __repr__(self) -> str:
+        return "_FirstWriteContinuity(<redacted>)"
+
+    def readback(self) -> _reservation._BaseHead | _reservation._WitnessHead:
+        self.check()
+        observed = self.observe()
+        self.check()
+        return observed
+
+    def prepare(self, proposal: _reservation._Proposal) -> _reservation._WitnessHead:
+        self.check()
+        prepared = self.stage(proposal)
+        self.check()
+        return prepared
+
+    def complete(self, prepared: _reservation._WitnessHead) -> _reservation._WitnessHead:
+        self.check()
+        committed = self.commit(prepared)
+        self.check()
+        return committed
+
+
+_FIRST_WRITE_CONTINUITY_METHODS = (
+    ("readback", _FirstWriteContinuity.readback),
+    ("prepare", _FirstWriteContinuity.prepare),
+    ("complete", _FirstWriteContinuity.complete),
+)
+
+
+def _validate_first_write_continuity(adapter: _FirstWriteContinuity) -> None:
+    _require(type(adapter) is _FirstWriteContinuity)
+    namespace = _FirstWriteContinuity.__dict__
+    _require("__getattr__" not in namespace and "__getattribute__" not in namespace)
+    for name, pinned in _FIRST_WRITE_CONTINUITY_METHODS:
+        _require(namespace.get(name) is pinned)
+        bound = getattr(adapter, name)
+        _require(type(bound) is MethodType and bound.__self__ is adapter and bound.__func__ is pinned)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstWritePorts:
+    acquire_loan: Callable[[], _BorrowedLoan]
+    expected_held: _reservation.HeldExposureAppend
+    held_current: object
+    held_measure: object
+    held_continuity: _FirstWriteContinuity
+    sink: Callable[[bytes], int]
+    observe_acceptance: Callable[[], _ProviderWriteAcceptance]
+    clock: Callable[[], _BootMoment]
+    check_phase: Callable[[str], None]
+
+    def __repr__(self) -> str:
+        return "_FirstWritePorts(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _HeldFirstWrite:
+    owner_instance: str
+    holder: str
+    attempt: str
+    operation: str
+    binding: PreparedRouteBinding
+    request_id: str
+    event_id: str
+    transfer_id: str
+    transfer_commitment: str
+    body_readback: _OriginalWorkerBodyReadback
+    grant: PreparedRouteGrant
+    ref: PreparedRouteGrantRef
+    grant_commitment: str
+    grant_fence: object
+    outer_guard: object
+    canonical_guard: object
+    fence_current: _FenceFirstWriteCurrent
+    scope_cell: _FirstWriteScopeCell
+    stop: Event
+    prior_pool: PoolBinding
+    intent: _reservation.ReservationIntent
+    cohort: str
+    reserved_usage: int
+    credential_generation: str
+    endpoint_commitment: str
+    transport_identity: str
+    transport_transform: str
+    egress_evidence: str
+    provider_application_request_sha256: str
+    provider_application_size: int
+    observer_id: str
+    observation_id: str
+    acceptance_observer_id: str
+    local_handoffs: tuple[str, ...]
+    cutoff: _BootMoment
+    ports: _FirstWritePorts
+
+    def __repr__(self) -> str:
+        return "_HeldFirstWrite(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FirstWriteReceipt:
+    binding: PreparedRouteBinding
+    owner_instance: str
+    holder: str
+    attempt: str
+    operation: str
+    durable_spend_receipt: str
+    first_write_receipt: str
+    provider_application_sha256: str
+    grant_commitment: str
+    endpoint_commitment: str
+    accepted_at: _BootMoment
+
+    def __repr__(self) -> str:
+        return "_FirstWriteReceipt(<redacted>)"
+
+
+class _LoanCustody(Enum):
+    UNACQUIRED = auto()
+    LIVE = auto()
+    RELEASED = auto()
+    UNKNOWN = auto()
+
+
+@dataclass(slots=True, repr=False)
+class _Attempting:
+    sealed: _Sealed
+    held: _HeldFirstWrite
+    packet: bytes | None
+    last_sample: int
+    violation_floor: int
+    loan: _BorrowedLoan | None = None
+    loan_custody: _LoanCustody = _LoanCustody.UNACQUIRED
+    reservation_may_have_begun: bool = False
+    sink_may_have_begun: bool = False
+    reservation_used: bool = False
+    sink_used: bool = False
+    recorded: _reservation.RecordedReservation | None = None
+    sink_before: int | None = None
+    sink_after: int | None = None
+    grant_scope_exited: bool = True
+    grant_retired: bool = False
+
+    def __repr__(self) -> str:
+        return "_Attempting(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Quarantine:
+    binding: PreparedRouteBinding
+    attempt: str
+    operation: str
+    reservation_may_have_begun: bool
+    sink_may_have_begun: bool
+    durable_spend_receipt: str | None
+    loan_custody: _LoanCustody
+
+    def __repr__(self) -> str:
+        return "_Quarantine(<redacted>)"
+
+
+class _FirstWriteRefused(ProviderIntegrityError):
+    def __init__(self):
+        super().__init__("ordinary_first_write_refused")
+
+
+class _FirstWriteUncertain(ProviderIntegrityError):
+    def __init__(self):
+        super().__init__("ordinary_first_write_uncertain")
+
+
+def _grant_commitment(ref: PreparedRouteGrantRef) -> str:
+    _require(type(ref) is PreparedRouteGrantRef and _opaque_id(ref.value) and ref.value.isascii())
+    return sha256(b"ordinary-first-write-grant-v1\0" + ref.value.encode("ascii")).hexdigest()
+
+
+def _distinct_digests(values: tuple[str, ...]) -> None:
+    _require(all(_digest(value) for value in values) and len(set(values)) == len(values))
+
+
+def _validate_first_write_ports(held: _HeldFirstWrite) -> None:
+    ports = held.ports
+    _require(type(ports) is _FirstWritePorts and all(callable(port) for port in (
+        ports.acquire_loan, ports.sink, ports.observe_acceptance, ports.clock, ports.check_phase,
+    )))
+    leaf = ports.expected_held
+    _require(type(leaf) is _reservation.HeldExposureAppend
+             and leaf._pid == getpid() and leaf._thread is current_thread()
+             and leaf._used is False and leaf._reentered is False
+             and leaf._current is ports.held_current and leaf._measure is ports.held_measure
+             and leaf._continuity is ports.held_continuity
+             and leaf._authority.intent is held.intent and leaf._authority.cutoff == held.cutoff)
+    _validate_first_write_continuity(ports.held_continuity)
+
+
+def _write_fences_available(held: _HeldFirstWrite) -> bool:
+    lock_type = type(Lock())
+    fences = (held.grant_fence, held.outer_guard, held.canonical_guard)
+    return (
+        all(type(fence) is lock_type for fence in fences)
+        and held.grant._fence is held.grant_fence
+        and len({id(fence) for fence in fences}) == len(fences)
+        and held.outer_guard.locked() and not held.grant_fence.locked()
+        and not held.canonical_guard.locked()
+    )
+
+
+def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
+    _require(type(held) is _HeldFirstWrite and type(sealed.body_readback) is _OriginalWorkerBodyReadback)
+    verified = sealed.verified
+    _require(held.owner_instance == sealed.pins.owner_instance
+             and held.binding == verified.binding and held.request_id == verified.request_id
+             and held.event_id == verified.event_id and held.transfer_id == verified.transfer_id
+             and held.body_readback is sealed.body_readback
+             and held.grant is sealed.grant and held.ref is sealed.ref
+             and held.grant_commitment == _grant_commitment(sealed.ref))
+    _require(all(_opaque_id(value) for value in (
+        held.owner_instance, held.holder, held.attempt, held.transfer_id,
+        held.credential_generation, held.cohort, held.observer_id,
+        held.observation_id, held.acceptance_observer_id, held.egress_evidence,
+    )))
+    _require(type(held.reserved_usage) is int and held.reserved_usage > 0
+             and type(held.provider_application_size) is int
+             and 1 <= held.provider_application_size <= 131_072)
+    _require(type(held.prior_pool) is PoolBinding and type(held.intent) is _reservation.ReservationIntent
+             and held.intent.route == held.binding and held.intent.pool == held.prior_pool
+             and held.intent.operation == held.operation and held.intent.owner == held.owner_instance
+             and held.intent.cohort == held.cohort and held.intent.reserved_usage == held.reserved_usage
+             and held.intent.grant_commitment == held.grant_commitment
+             and held.intent.worker_transfer_commitment == held.transfer_commitment
+             and held.intent.worker_body_sha256 == held.body_readback.body_sha256)
+    _require(_valid_moment(held.cutoff) and held.cutoff == sealed.pins.cutoff
+             and type(held.stop) is Event and not Event.is_set(held.stop))
+    _require(type(held.grant) is PreparedRouteGrant and held.grant._pending_stop is held.stop
+             and held.grant._current_binding is held.fence_current)
+    _require(type(held.fence_current) is _FenceFirstWriteCurrent
+             and held.fence_current.pid == getpid()
+             and held.fence_current.thread is current_thread()
+             and held.fence_current.binding == held.binding
+             and held.fence_current.operation == held.operation
+             and held.fence_current.stop is held.stop
+             and held.fence_current.cell is held.scope_cell)
+    _require(_write_fences_available(held))
+    _distinct_digests((
+        verified.request_sha256, verified.prompt_sha256, held.body_readback.body_sha256,
+        *held.local_handoffs, held.provider_application_request_sha256,
+    ))
+    _distinct_digests((held.operation, held.grant_commitment, held.endpoint_commitment,
+                       held.provider_application_request_sha256))
+    _require(_digest(held.transfer_commitment) and _digest(held.endpoint_commitment)
+             and _digest(held.transport_identity) and _digest(held.transport_transform)
+             and _digest(held.provider_application_request_sha256)
+             and type(held.local_handoffs) is tuple and len(held.local_handoffs) in (1, 2))
+    _validate_first_write_ports(held)
+
+
+def _validate_first_write_evidence(sealed: _Sealed, held: _HeldFirstWrite,
+                                   offer: _FirstWriteOffer, observed: _ObservedApplication) -> bytes:
+    _require(type(offer) is _FirstWriteOffer and type(observed) is _ObservedApplication)
+    packet = offer.packet
+    _require(type(packet) is bytes and type(offer.declared_size) is int
+             and 1 <= offer.declared_size <= 131_072
+             and offer.declared_size == held.provider_application_size == len(packet)
+             and _digest(offer.packet_sha256)
+             and sha256(packet).hexdigest() == offer.packet_sha256
+             == held.provider_application_request_sha256)
+    _require(observed.observation_id == held.observation_id
+             and observed.observer_id == held.observer_id
+             and observed.owner_instance == held.owner_instance
+             and observed.holder == held.holder and observed.attempt == held.attempt
+             and observed.operation == held.operation and observed.request_id == held.request_id
+             and observed.event_id == held.event_id and observed.binding == held.binding
+             and observed.credential_generation == held.credential_generation
+             and observed.transfer_id == held.transfer_id
+             and observed.transfer_commitment == held.transfer_commitment
+             and observed.grant_commitment == held.grant_commitment
+             and observed.endpoint_commitment == held.endpoint_commitment
+             and observed.transport_identity == held.transport_identity
+             and observed.transport_transform == held.transport_transform)
+    _require(observed.worker_frame_sha256 == sealed.verified.request_sha256
+             and observed.worker_body_sha256 == held.body_readback.body_sha256
+             and observed.prompt_sha256 == sealed.verified.prompt_sha256
+             and observed.local_handoffs == held.local_handoffs
+             and observed.provider_application_request_sha256 == offer.packet_sha256
+             and observed.provider_application_size == offer.declared_size
+             and observed.model == held.binding.model)
+    _require(observed.scope is _ApplicationScope.PRE_WRITE_PROVIDER_APPLICATION_PLAINTEXT
+             and observed.phase is _ApplicationPhase.FIRST_INFERENCE
+             and observed.shape is _ApplicationShape.SINGLE_LITERAL_TEXT
+             and observed.tool_free is True
+             and type(observed.prior_history_count) is int and observed.prior_history_count == 0
+             and type(observed.prior_provider_request_count) is int
+             and observed.prior_provider_request_count == 0
+             and type(observed.admitted_provider_request_count) is int
+             and observed.admitted_provider_request_count == 1
+             and type(observed.extra_provider_request_count) is int
+             and observed.extra_provider_request_count == 0)
+    return packet
+
+
+def _first_write_acceptance_receipt(accepted: _ProviderWriteAcceptance) -> str:
+    moment = accepted.accepted_at
+    record = [
+        1, accepted.observer_id, accepted.acceptance_id, accepted.attempt,
+        accepted.operation, accepted.endpoint_commitment, accepted.transport_identity,
+        accepted.transport_transform, accepted.provider_application_request_sha256,
+        accepted.accepted_count, "CLOCK_BOOTTIME", moment.boot_id,
+        moment.resume_epoch, moment.nanoseconds,
+    ]
+    encoded = json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return sha256(b"oc-sandbox:ordinary-first-provider-write-acceptance:v1\0" + encoded).hexdigest()
+
+
+def _validate_recorded(held: _HeldFirstWrite, recorded: _reservation.RecordedReservation) -> None:
+    _require(type(recorded) is _reservation.RecordedReservation
+             and recorded.operation == held.operation
+             and recorded.provider_application_request_sha256 == held.provider_application_request_sha256
+             and type(recorded.pool) is PoolBinding)
+    prior, current = held.prior_pool, recorded.pool
+    _require(current.scope == prior.scope and current.units == prior.units
+             and current.window == prior.window and current.epoch == prior.epoch
+             and type(current.revision) is int and current.revision == prior.revision + 1)
+    _distinct_digests((recorded.file_sha256, recorded.frame_sha256, recorded.commit_id,
+                       current.snapshot_digest))
+
+
+def _validate_acceptance(attempt: _Attempting,
+                         accepted: _ProviderWriteAcceptance) -> _FirstWriteReceipt:
+    held = attempt.held
+    _require(type(accepted) is _ProviderWriteAcceptance
+             and _opaque_id(accepted.observer_id) and _opaque_id(accepted.acceptance_id)
+             and accepted.observer_id == held.acceptance_observer_id
+             and accepted.attempt == held.attempt and accepted.operation == held.operation
+             and accepted.endpoint_commitment == held.endpoint_commitment
+             and accepted.transport_identity == held.transport_identity
+             and accepted.transport_transform == held.transport_transform
+             and accepted.provider_application_request_sha256 == held.provider_application_request_sha256
+             and type(accepted.accepted_count) is int
+             and accepted.accepted_count == held.provider_application_size
+             and attempt.sink_before is not None and attempt.sink_after is not None)
+    accepted_at = _time_in_scope(accepted.accepted_at, held.cutoff)
+    _require(attempt.sink_before <= accepted_at <= attempt.sink_after
+             and type(attempt.recorded) is _reservation.RecordedReservation)
+    first_write_receipt = _first_write_acceptance_receipt(accepted)
+    durable_spend_receipt = attempt.recorded.commit_id
+    _distinct_digests((durable_spend_receipt, first_write_receipt,
+                       held.provider_application_request_sha256, held.grant_commitment,
+                       held.endpoint_commitment))
+    return _FirstWriteReceipt(
+        held.binding, held.owner_instance, held.holder, held.attempt, held.operation,
+        durable_spend_receipt, first_write_receipt, held.provider_application_request_sha256,
+        held.grant_commitment, held.endpoint_commitment, accepted.accepted_at,
+    )
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -381,8 +925,10 @@ class _FirstDispatch:
         self._thread = current_thread()
         self._active = False
         self._reentered = False
+        self._violations = 0
+        self._quarantine: _Quarantine | None = None
         self._state: (_Status | _Started | _Ready | _Sealed | _ReplacementStarted
-                      | _ReplacementReady | _ReplacementSealed) = _Status.FRESH
+                      | _ReplacementReady | _ReplacementSealed | _Attempting) = _Status.FRESH
 
     def __repr__(self) -> str:
         return "_FirstDispatch(<redacted>)"
@@ -393,22 +939,185 @@ class _FirstDispatch:
     def _returned(self) -> None:
         _require(self._same_owner() and not self._reentered)
 
-    @contextmanager
-    def _operation(self):
+    def _rank_violation(self) -> None:
+        _require(self._same_owner())
+        self._violations += 1
+        raise ProviderIntegrityError(_REFUSAL) from None
+
+    def _write_guard(self, attempt: _Attempting) -> None:
+        _require(self._same_owner() and self._active and self._state is attempt
+                 and not self._reentered and self._violations == attempt.violation_floor
+                 and not Event.is_set(attempt.held.stop))
+
+    def _write_phase(self, attempt: _Attempting, phase: str) -> None:
+        self._write_guard(attempt)
+        attempt.held.ports.check_phase(phase)
+        self._write_guard(attempt)
+
+    def _write_clock(self, attempt: _Attempting) -> int:
+        self._write_guard(attempt)
+        sample = attempt.held.ports.clock()
+        self._write_guard(attempt)
+        timestamp = _time_in_scope(sample, attempt.held.cutoff)
+        _require(timestamp >= attempt.last_sample)
+        attempt.last_sample = timestamp
+        return timestamp
+
+    def _write_fence_eligible(self, attempt: _Attempting) -> bool:
+        held = attempt.held
+        return (self._same_owner() and attempt.grant_scope_exited
+                and attempt.loan_custody in (_LoanCustody.UNACQUIRED, _LoanCustody.RELEASED)
+                and held.grant is attempt.sealed.grant and held.ref is attempt.sealed.ref
+                and _write_fences_available(held))
+
+    def _dispose_write(self, attempt: _Attempting) -> bool:
+        held = attempt.held
+        self._state = _Status.QUARANTINED
+        self._quarantine = _Quarantine(
+            held.binding, held.attempt, held.operation, attempt.reservation_may_have_begun,
+            attempt.sink_may_have_begun,
+            attempt.recorded.commit_id if type(attempt.recorded) is _reservation.RecordedReservation else None,
+            attempt.loan_custody,
+        )
+        if not self._write_fence_eligible(attempt) or attempt.grant_retired:
+            return False
+        attempt.grant_retired = True
+        try:
+            held.grant.retire()
+        except Exception:
+            return False
+        except BaseException as interruption:
+            BaseException.__cause__.__set__(interruption, None)
+            raise
+        if not attempt.reservation_may_have_begun and not attempt.sink_may_have_begun:
+            self._state = _Status.CLOSED
+            self._quarantine = None
+            return True
+        return False
+
+    def _release_write_loan(self, attempt: _Attempting) -> None:
+        loan = attempt.loan
+        if (not self._same_owner() or type(loan) is not _BorrowedLoan
+                or attempt.loan_custody is not _LoanCustody.LIVE):
+            return
+        before = self._violations
+        try:
+            loan.release()
+            _require(self._same_owner())
+            observed = loan.readback()
+            _require(type(observed) is _LoanRelease
+                     and observed.attempt == attempt.held.attempt
+                     and observed.operation == attempt.held.operation
+                     and observed.acquisition_id == loan.acquisition_id
+                     and observed.retired is True)
+            _require(self._same_owner() and self._violations == before
+                     and self._violations == attempt.violation_floor)
+        except BaseException:
+            if self._same_owner():
+                attempt.loan_custody = _LoanCustody.UNKNOWN
+            raise
+        attempt.loan_custody = _LoanCustody.RELEASED
+
+    def _record_first_write(self, attempt: _Attempting,
+                            binding: PreparedRouteBinding, digest: str) -> None:
+        held = attempt.held
+        self._write_phase(attempt, "reservation_entry")
+        _require(not attempt.reservation_used and binding == held.binding
+                 and digest == held.provider_application_request_sha256)
+        attempt.reservation_used = True
+        attempt.reservation_may_have_begun = True
+        attempt.loan_custody = _LoanCustody.UNKNOWN
+        primary: BaseException | None = None
+        wire: _reservation.FinalProviderWrite | None = None
+        try:
+            loan = held.ports.acquire_loan()
+            _require(type(loan) is _BorrowedLoan and loan.held is held.ports.expected_held
+                     and _opaque_id(loan.acquisition_id) and callable(loan.release)
+                     and callable(loan.readback))
+            attempt.loan = loan
+            attempt.loan_custody = _LoanCustody.LIVE
+            self._write_guard(attempt)
+            self._write_phase(attempt, "known_loan")
+            leaf = loan.held
+            _require(type(leaf) is _reservation.HeldExposureAppend
+                     and leaf._pid == self._pid and leaf._thread is self._thread
+                     and leaf._authority.intent is held.intent and leaf._authority.cutoff == held.cutoff
+                     and leaf._current is held.ports.held_current
+                     and leaf._measure is held.ports.held_measure
+                     and leaf._continuity is held.ports.held_continuity
+                     and leaf._used is False and leaf._reentered is False)
+            _validate_first_write_continuity(held.ports.held_continuity)
+            self._write_clock(attempt)
+            _require(type(attempt.packet) is bytes)
+            wire = _reservation.FinalProviderWrite(
+                attempt.packet, held.provider_application_request_sha256,
+                held.provider_application_size, held.egress_evidence, held.endpoint_commitment,
+            )
+            recorded = _reservation.record_possible_send(leaf, held.intent, wire)
+            _validate_recorded(held, recorded)
+            _require(self._same_owner() and self._active and self._state is attempt)
+            attempt.recorded = recorded
+            self._write_guard(attempt)
+            self._write_clock(attempt)
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            try:
+                preserve_control = primary is not None and not isinstance(primary, Exception)
+                cleanup_scope = suppress(BaseException) if preserve_control else nullcontext()
+                with cleanup_scope:
+                    self._release_write_loan(attempt)
+            except Exception:
+                if primary is None:
+                    raise
+            finally:
+                if self._same_owner():
+                    attempt.loan = None
+                wire = None
+        _require(attempt.loan_custody is _LoanCustody.RELEASED)
+        self._write_guard(attempt)
+
+    def _sink_first_write(self, attempt: _Attempting) -> int:
+        held = attempt.held
+        self._write_phase(attempt, "sink_entry")
+        _require(not attempt.sink_used and type(attempt.recorded) is _reservation.RecordedReservation
+                 and attempt.loan_custody is _LoanCustody.RELEASED
+                 and type(attempt.packet) is bytes)
+        attempt.sink_used = True
+        attempt.sink_before = self._write_clock(attempt)
+        _require(held.grant._current_binding is held.fence_current and held.fence_current() == held.binding)
+        attempt.sink_may_have_begun = True
+        accepted_count = held.ports.sink(attempt.packet)
+        self._write_guard(attempt)
+        attempt.sink_after = self._write_clock(attempt)
+        _require(type(accepted_count) is int and accepted_count == len(attempt.packet))
+        return accepted_count
+
+    def _entry(self, *, closing: bool = False, writing: bool = False) -> None:
         _require(self._same_owner())
         if self._active:
             self._reentered = True
+            self._violations += 1
             raise ProviderIntegrityError(_REFUSAL) from None
+        if self._state is _Status.QUARANTINED:
+            if closing or writing:
+                raise _FirstWriteUncertain() from None
+            raise ProviderIntegrityError(_REFUSAL) from None
+
+    @contextmanager
+    def _operation(self, *, closing: bool = False):
+        self._entry(closing=closing)
         try:
             self._active = True
             yield
         except Exception:
-            if self._same_owner():
+            if self._same_owner() and self._state is not _Status.QUARANTINED:
                 self._retire()
             raise ProviderIntegrityError(_REFUSAL) from None
         except BaseException as interrupted:
             # An active interruption takes precedence over a retirement failure.
-            if self._same_owner():
+            if self._same_owner() and self._state is not _Status.QUARANTINED:
                 with suppress(BaseException):
                     self._retire()
             raise interrupted from None
@@ -417,6 +1126,9 @@ class _FirstDispatch:
                 self._active = False
 
     def _retire(self) -> None:
+        _require(self._same_owner())
+        if self._state is _Status.QUARANTINED:
+            raise _FirstWriteUncertain() from None
         try:
             state = self._state
             self._state = _Status.CLOSED
@@ -532,7 +1244,8 @@ class _FirstDispatch:
                     started.current, sample, grant, ref,
                 )
 
-    def capture(self, raw: bytes, *, observed: ObservedFirstWorkerRequest) -> None:
+    def capture(self, raw: bytes, *, observed: ObservedFirstWorkerRequest,
+                body_readback: _OriginalWorkerBodyReadback | None = None) -> None:
         with self._operation():
             ready = self._state
             _require(type(ready) in (_Ready, _ReplacementReady))
@@ -540,11 +1253,15 @@ class _FirstDispatch:
                                                      approved=ready.approved, observed=observed)
             self._returned()
             if type(ready) is _Ready:
+                if body_readback is not None:
+                    _validate_original_body(raw, verified, body_readback)
                 ready.grant.require_prepared(ready.ref, verified.binding)
                 self._returned()
-                self._current(ready.pins, "capture", ready.prepared, floor=ready.sample)
-                self._state = _Sealed(ready.pins, ready.prepared, verified, ready.grant, ready.ref)
+                sample = self._current(ready.pins, "capture", ready.prepared, floor=ready.sample)
+                self._state = _Sealed(ready.pins, ready.prepared, verified, sample,
+                                      body_readback, ready.grant, ready.ref)
             else:
+                _require(body_readback is None)
                 sample = self._replacement_current(
                     ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
                     floor=ready.sample,
@@ -560,6 +1277,73 @@ class _FirstDispatch:
                     ready.grant, ready.ref,
                 )
 
+    def write_first(self, pins: _HeldFirstWrite, offer: _FirstWriteOffer,
+                    observed: _ObservedApplication, /) -> _FirstWriteReceipt:
+        self._entry(writing=True)
+        sealed = self._state
+        _require(type(sealed) is _Sealed and sealed.body_readback is not None)
+        try:
+            _validate_first_write_scope(sealed, pins)
+            packet = _validate_first_write_evidence(sealed, pins, offer, observed)
+        except (AttributeError, RecursionError, TypeError, ValueError):
+            raise ProviderIntegrityError(_REFUSAL) from None
+        attempt = _Attempting(sealed, pins, packet, sealed.sample, self._violations)
+        self._active = True
+        self._state = attempt
+        try:
+            self._write_phase(attempt, "preflight")
+            attempt.last_sample = self._current(
+                sealed.pins, "write_preflight", sealed.prepared, floor=attempt.last_sample,
+            )
+            self._write_guard(attempt)
+            self._write_clock(attempt)
+            self._write_phase(attempt, "grant_entry")
+            _require(self._write_fence_eligible(attempt))
+            attempt.grant_scope_exited = False
+            try:
+                result = pins.grant.dispatch_once(
+                    pins.ref, pins.binding, pins.provider_application_request_sha256,
+                    record_possibly_sent=lambda binding, digest: self._record_first_write(attempt, binding, digest),
+                    write=lambda: self._sink_first_write(attempt),
+                )
+            finally:
+                if self._same_owner():
+                    attempt.grant_scope_exited = True
+            self._write_guard(attempt)
+            _require(type(result) is int and result == pins.provider_application_size)
+            self._write_phase(attempt, "acceptance")
+            accepted = pins.ports.observe_acceptance()
+            self._write_guard(attempt)
+            receipt = _validate_acceptance(attempt, accepted)
+            returned = self._current(
+                sealed.pins, "write_return", sealed.prepared, floor=attempt.sink_after,
+            )
+            self._write_guard(attempt)
+            _require(_time_in_scope(receipt.accepted_at, pins.cutoff) <= returned)
+            attempt.last_sample = returned
+            self._write_clock(attempt)
+            self._state = _Status.CLOSED
+            return receipt
+        except BaseException as error:
+            if not self._same_owner():
+                if not isinstance(error, Exception):
+                    raise error from None
+                raise ProviderIntegrityError(_REFUSAL) from None
+            if not isinstance(error, Exception):
+                with suppress(BaseException):
+                    self._dispose_write(attempt)
+                raise error from None
+            if self._dispose_write(attempt):
+                raise _FirstWriteRefused() from None
+            raise _FirstWriteUncertain() from None
+        finally:
+            packet = None
+            offer = None
+            observed = None
+            if self._same_owner():
+                attempt.packet = None
+                self._active = False
+
     def close(self) -> None:
-        with self._operation():
+        with self._operation(closing=True):
             self._retire()
