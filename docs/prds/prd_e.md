@@ -40,8 +40,10 @@ certificate for any site (your bank, GitHub) and intercept host traffic. Therefo
   kept behind a single `ALGO_PROFILE` constant in `tools/oc_tls.py` so swapping to `ML-DSA-87`
   (`id-ml-dsa-87`, OID `2.16.840.1.101.3.4.3.19`) is clean once sandbox client runtimes verify
   ML-DSA X.509 chains. TLS transport targets TLS 1.3 minimum, `TLS_AES_256_GCM_SHA384`, and hybrid
-  post-quantum key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`, with `secp384r1` classical
-  fallback where older runtimes lack ML-KEM).
+  post-quantum key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`) where supported by the server
+  and runtime (e.g., PostgreSQL 18+ `ssl_groups` with OpenSSL 3.5+, or Go 1.24+), falling back to
+  classical `secp384r1` on PostgreSQL 17 (whose `initialize_ecdh()` overrides `OPENSSL_CONF`
+  `Groups`) or older runtimes lacking ML-KEM.
 
 ## Items
 

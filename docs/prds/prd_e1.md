@@ -345,11 +345,14 @@ NC='permitted;DNS:.oc-sandbox.internal,permitted;DNS:oc-sandbox.internal,permitt
 
 If the suffix changes (prd_d2), change the first two entries and keep both the dotted and the bare form.
 
-Rules the probes support: EC P-256; `CN` = the primary DNS name (never an IP; `localhost` only under D); every
-SAN inside the constraints; `serverAuth` only; `CA:FALSE`; short validity (30 days). Wildcards are accepted
-by all clients but not needed. The host script issues leaves directly with pinned OpenSSL using this profile
-and manages NSS trust directly with pinned `certutil` (Option A in [prd_f](prd_f.md); `mkcert` is not used
-for `-install` or leaf issuance).
+Rules the historical `spike-e1` probes exercised: EC P-256; `CN` = the primary DNS name (never an IP;
+`localhost` only under D); every SAN inside the constraints; `serverAuth` only; `CA:FALSE`; short
+validity (30 days). Wildcards are accepted by all clients but not needed. Under the 2026-12-04 NSA
+PP-26-4956 / CNSA 2.0 alignment recorded in the production items below, production CA and leaf
+certificates upgrade keys and signatures from spike P-256 to EC P-384 (`secp384r1`) +
+`ecdsa-with-SHA384` (behind a single `ALGO_PROFILE` constant for future `ML-DSA-87`). The host script
+issues leaves directly with pinned OpenSSL using this profile and manages NSS trust directly with
+pinned `certutil` (Option A in [prd_f](prd_f.md); `mkcert` is not used for `-install` or leaf issuance).
 
 ### Risk statement for the PRD
 
