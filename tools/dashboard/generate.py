@@ -71,6 +71,7 @@ TARBALLS = (
 
 GENERATOR_MANIFEST = 'GENERATOR.manifest'
 GENERATOR_MD = 'GENERATOR.md'
+PUBLICATION_MARKER = '.oc-dashboard-generation-incomplete'
 PACKAGE_JSON = 'package.json'
 VITE_CONFIG = 'vite.config.ts'
 NPMRC = '.npmrc'
@@ -828,6 +829,81 @@ def scan_preseed_tree(dest):
     return hashes
 
 
+def _lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _preseed_inventory(dest):
+    """Capture the scanner's complete allowed tree, including inode-bound files and directories."""
+    files = scan_preseed_tree(dest)
+    directory_paths = {''}
+    for rel, _digest, _mode in files:
+        parts = rel.split('/')
+        directory_paths.update('/'.join(parts[:i]) for i in range(1, len(parts)))
+    directories = []
+    for rel in sorted(directory_paths, key=os.fsencode):
+        fd = _open_existing_dir_chain_nofollow(dest, rel.split('/') if rel else [])
+        try:
+            st = os.fstat(fd)
+            directories.append((rel, st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode)))
+        finally:
+            os.close(fd)
+    file_rows = []
+    for rel, digest, mode in files:
+        parts = rel.split('/')
+        fd = _open_existing_dir_chain_nofollow(dest, parts[:-1])
+        try:
+            st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != mode:
+                raise GenError('pre-seed tree changed during inventory')
+            file_rows.append((rel, digest, mode, st.st_size, st.st_dev, st.st_ino))
+        finally:
+            os.close(fd)
+    return tuple(file_rows), tuple(directories)
+
+
+def _publication_baseline(dest, allow_overlay):
+    if allow_overlay:
+        return ('overlay', _preseed_inventory(dest))
+    parent = os.path.dirname(dest)
+    st = _lstat_or_none(parent)
+    identity = None if st is None else (st.st_dev, st.st_ino, st.st_mode)
+    return ('absent', identity)
+
+
+def _publication_restored(dest, baseline):
+    if baseline[0] == 'overlay':
+        return _preseed_inventory(dest) == baseline[1]
+    if _lstat_or_none(dest) is not None:
+        return False
+    st = _lstat_or_none(os.path.dirname(dest))
+    identity = None if st is None else (st.st_dev, st.st_ino, st.st_mode)
+    return identity == baseline[1]
+
+
+def _restore_failed_publication(dest, created_files, created_dirs, created_roots, publication_repo,
+                                marker_identity, baseline, original):
+    """Preserve the write failure; clear the marker only after exact baseline readback."""
+    notes = []
+    try:
+        _rollback_created(dest, created_files, created_dirs, created_roots)
+    except BaseException as exc:
+        notes.append('rollback raised ' + type(exc).__name__)
+    if marker_identity is not None:
+        try:
+            if _publication_restored(dest, baseline):
+                _clear_marker(publication_repo, marker_identity)
+            else:
+                notes.append('publication cleanup incomplete; marker retained')
+        except BaseException as exc:
+            notes.append('publication readback or marker cleanup raised ' + type(exc).__name__)
+    for note in notes:
+        original.add_note(note)
+
+
 def _open_existing_dir_chain_nofollow(dest, rel_parts):
     """Open each existing directory component below dest without following links; caller closes returned fd."""
     cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -851,6 +927,63 @@ def _cleanup_new_entry(name, is_dir, dir_fd=None):
             os.unlink(name, dir_fd=dir_fd)
     except OSError:
         pass
+
+
+def _marker_parent(repo):
+    """Open the trusted checkout root, refusing a linked or writable-by-others parent."""
+    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise GenError('generator publication root is not owned and private to its writer')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _marker_present(repo):
+    fd = _marker_parent(repo)
+    try:
+        return os.stat(PUBLICATION_MARKER, dir_fd=fd, follow_symlinks=False) is not None
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _require_no_marker(repo):
+    if _marker_present(repo):
+        raise GenError('generator publication is incomplete; inspect the checkout before retry')
+
+
+def _create_marker(repo):
+    """An unrecorded marker remains on any post-creation fault and blocks a later run."""
+    root_fd = _marker_parent(repo)
+    try:
+        fd = os.open(PUBLICATION_MARKER,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=root_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise GenError('generator publication marker has invalid identity')
+            return st.st_dev, st.st_ino
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def _clear_marker(repo, identity):
+    root_fd = _marker_parent(repo)
+    try:
+        st = os.stat(PUBLICATION_MARKER, dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_dev, st.st_ino) != identity:
+            raise GenError('generator publication marker identity changed')
+        os.unlink(PUBLICATION_MARKER, dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
 
 
 def _ensure_dir_step(cur, part, prefix, created_dirs):
@@ -1025,8 +1158,23 @@ def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, created_r
     return None
 
 
-def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None, records=()):
-    """Write generated files (and optional records) under dest, rolling back only verified new entries on failure."""
+def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None, records=(), publication_repo=None):
+    """Write generated files; completion records require a marker-bound first publication."""
+    if any(rel in RECORD_FILES for rel, _sha, _size, _mode in entries):
+        raise GenError('completion record names cannot be generated entries')
+    if records:
+        names = [name for name, _data in records]
+        if (publication_repo is None or names != [GENERATOR_MANIFEST, GENERATOR_MD]
+                or os.path.abspath(dest) != os.path.join(os.path.abspath(publication_repo), TARGET)):
+            raise GenError('completion records require a marker-bound dashboard publication')
+    elif publication_repo is not None:
+        raise GenError('marker-bound publication requires both completion records')
+    baseline = None
+    marker_identity = None
+    if publication_repo is not None:
+        _require_no_marker(publication_repo)
+        baseline = _publication_baseline(dest, allow_overlay)
+        marker_identity = _create_marker(publication_repo)
     created_files = []
     created_dirs = []
     created_roots = []
@@ -1041,13 +1189,18 @@ def copy_generated(src_root, entries, dest, allow_overlay=False, expected_presee
             _write_file_at(dest, rec_name, rec_data, 0o644, created_files, created_dirs)
         if preseed is not None:
             _verify_preseed_entries(dest, preseed)
-    except BaseException:
-        _rollback_created(dest, created_files, created_dirs, created_roots)
+    except BaseException as original:
+        _restore_failed_publication(dest, created_files, created_dirs, created_roots, publication_repo,
+                                    marker_identity, baseline, original)
         raise
+    if marker_identity is not None:
+        # Terminal commit-point attempt: an interrupt here must never enter rollback.
+        _clear_marker(publication_repo, marker_identity)
 
 
 def _verify_committed_records(app, headers, entries, node_version, out):
     """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs via bounded no-follow reads."""
+    _require_no_marker(str(app.parent.parent))
     try:
         raw_manifest = _read_app_file(str(app), GENERATOR_MANIFEST)
         if raw_manifest is None:
@@ -1075,6 +1228,7 @@ def _verify_committed_records(app, headers, entries, node_version, out):
 
 def run_generator(repo, ctx, out):
     """The `run` command. Returns the exit status."""
+    _require_no_marker(repo)
     app = pathlib.Path(repo) / 'apps' / 'dashboard'
     manifest_path = app / GENERATOR_MANIFEST
     app_exists = os.path.lexists(app)
@@ -1101,7 +1255,7 @@ def run_generator(repo, ctx, out):
                 (GENERATOR_MANIFEST, render_manifest(headers, entries).encode()),
                 (GENERATOR_MD, generator_md(ctx.node_version).encode()),
             )
-            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records)
+            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records, repo)
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
             return 0
         return _verify_committed_records(app, headers, entries, ctx.node_version, out)
@@ -1127,13 +1281,13 @@ def git_lines(repo, args):
 
 
 def read_tracked(repo, rev):
-    """{path: (mode, oid)} of everything under apps/dashboard in the index (rev None) or in the commit rev, and the unmerged paths."""
+    """Index or commit entries under apps/dashboard and at the reserved publication marker."""
     unmerged = []
     tracked = {}
     if rev is None:
-        raw = git_lines(repo, ['ls-files', '-s', '-z', '--', TARGET])
+        raw = git_lines(repo, ['ls-files', '-s', '-z', '--', TARGET, PUBLICATION_MARKER])
     else:
-        raw = git_lines(repo, ['ls-tree', '-r', '-z', rev, '--', TARGET])
+        raw = git_lines(repo, ['ls-tree', '-r', '-z', rev, '--', TARGET, PUBLICATION_MARKER])
     for rec in raw.split(b'\0'):
         if not rec:
             continue
@@ -1166,6 +1320,11 @@ def commit_check(repo, rev=None):
     problems = []
     tracked, unmerged = read_tracked(repo, rev)
     problems.extend('unmerged index entry: ' + ascii(p) for p in unmerged)
+    if _marker_present(repo):
+        problems.append('generator publication is incomplete in the working tree')
+    marker_paths = tuple(tracked) + tuple(unmerged)
+    if any(p == PUBLICATION_MARKER or p.startswith(PUBLICATION_MARKER + '/') for p in marker_paths):
+        problems.append('generator publication marker is ' + ('staged' if rev is None else 'in the commit'))
     rel_tracked = {p[len(prefix):]: v for p, v in tracked.items() if p.startswith(prefix)}
     where = 'staged' if rev is None else 'in the commit'
     if GENERATOR_MANIFEST not in rel_tracked:

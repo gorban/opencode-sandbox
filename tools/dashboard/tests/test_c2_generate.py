@@ -228,6 +228,20 @@ class TheCopyOfTheGeneratedFiles(unittest.TestCase):
             gen.copy_generated(str(top / 'src'), entries, str(top / 'out' / 'dest'))
         self.assertFalse((top / 'out' / 'dest' / 'f').exists())
 
+    def test_completion_records_require_a_marker_bound_publication(self):
+        top, entries = self.source()
+        dest = top / 'out' / 'dest'
+        with self.assertRaisesRegex(gen.GenError, 'marker-bound dashboard publication'):
+            gen.copy_generated(str(top / 'src'), entries, str(dest), records=((gen.GENERATOR_MANIFEST, b'record'),))
+        self.assertFalse(dest.exists())
+        for name in gen.RECORD_FILES:
+            with self.assertRaisesRegex(gen.GenError, 'completion record names cannot be generated entries'):
+                gen.copy_generated(str(top / 'src'), [(name, gen.sha256_hex(b'content'), 7, '644')], str(dest))
+            self.assertFalse(dest.exists())
+        with self.assertRaisesRegex(gen.GenError, 'requires both completion records'):
+            gen.copy_generated(str(top / 'src'), entries, str(dest), False, None, (), str(top))
+        self.assertFalse(dest.exists())
+
     def test_the_files_are_written_with_their_modes(self):
         top, entries = self.source()
         gen.copy_generated(str(top / 'src'), entries, str(top / 'out' / 'dest'))
@@ -774,7 +788,11 @@ class PreSeedOverlay(Env):
                 raise OSError('fstat failed')
             return st
 
-        with mock.patch.object(os, 'fstat', side_effect=fail_first_write_fstat):
+        def fail_during_generated_write(dest, rel, data, mode, created_files, created_dirs):
+            with mock.patch.object(os, 'fstat', side_effect=fail_first_write_fstat):
+                return real_write(dest, rel, data, mode, created_files, created_dirs)
+
+        with mock.patch.object(gen, '_write_file_at', side_effect=fail_during_generated_write):
             with self.assertRaisesRegex(OSError, 'fstat failed'):
                 gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO())
         self.assertEqual(len(fstat_seen), 1)
@@ -799,16 +817,20 @@ class PreSeedOverlay(Env):
 
         lstat_repo = scratch(self) / 'root-lstat-repo'
         lstat_repo.mkdir()
+        lstat_dest = lstat_repo / 'apps' / 'dashboard'
         real_lstat = os.lstat
+        lstat_seen = []
 
         def fail_dest_lstat(path, *args, **kwargs):
-            if str(path).endswith('/apps/dashboard'):
+            if str(path) == str(lstat_dest) and lstat_dest.exists() and not lstat_seen:
+                lstat_seen.append(path)
                 raise OSError('dest lstat failed')
             return real_lstat(path, *args, **kwargs)
 
         with mock.patch.object(os, 'lstat', side_effect=fail_dest_lstat):
             with self.assertRaisesRegex(OSError, 'dest lstat failed'):
                 gen.run_generator(str(lstat_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertEqual(len(lstat_seen), 1)
         self.assertFalse((lstat_repo / 'apps').exists())
         self.assertEqual(gen.run_generator(str(lstat_repo), self.ctx(FakeBox()), io.StringIO()), 0)
 
@@ -905,6 +927,244 @@ class PreSeedOverlay(Env):
         gen._create_fresh_dest(str(dest), str(parent), created_roots)
         self.assertTrue(dest.is_dir())
         self.assertEqual(seed.read_bytes(), b'original seed')
+
+    def test_incomplete_rollback_keeps_marker_and_refuses_both_run_paths(self):
+        app, seeded = self.seed_preseed()
+        marker = self.repo / '.oc-dashboard-generation-incomplete'
+        fault = OSError('final preseed readback failed')
+        with mock.patch.object(gen, '_verify_preseed_entries', side_effect=fault), \
+                mock.patch.object(gen, '_rollback_created', return_value=None):
+            with self.assertRaises(OSError) as caught:
+                self.run_gen(FakeBox())
+        later = FakeBox()
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            self.run_gen(later)
+        self.assertIs(caught.exception, fault)
+        self.assertTrue(marker.is_file())
+        self.assertTrue((app / gen.GENERATOR_MANIFEST).is_file())
+        self.assertTrue((app / gen.GENERATOR_MD).is_file())
+        for rel, body in seeded.items():
+            self.assertEqual((app / rel).read_bytes(), body)
+        self.assertEqual(later.specs, [])
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            gen._verify_committed_records(app, [], [], '26.13.1', io.StringIO())
+
+    def test_preseed_inventory_rejects_type_or_mode_drift_before_publication(self):
+        app, seeded = self.seed_preseed()
+        real_stat = os.stat
+        for reported_mode in (gen.stat.S_IFLNK | 0o777, gen.stat.S_IFREG | 0o600):
+            def changed_stat(path, *args, **kwargs):
+                if path == 'parse.ts' and kwargs.get('follow_symlinks') is False:
+                    return types.SimpleNamespace(st_mode=reported_mode)
+                return real_stat(path, *args, **kwargs)
+
+            with mock.patch.object(os, 'stat', side_effect=changed_stat):
+                with self.assertRaisesRegex(gen.GenError, 'changed during inventory'):
+                    gen._preseed_inventory(str(app))
+            for rel, body in seeded.items():
+                self.assertEqual((app / rel).read_bytes(), body)
+        self.assertFalse((self.repo / gen.PUBLICATION_MARKER).exists())
+
+    def test_absent_destination_and_rollback_fault_keep_marker(self):
+        marker = self.repo / gen.PUBLICATION_MARKER
+        app = self.repo / 'apps' / 'dashboard'
+        fault = OSError('first generated write refused')
+        with mock.patch.object(gen, '_write_file_at', side_effect=fault), \
+                mock.patch.object(gen, '_rollback_created', return_value=None):
+            with self.assertRaises(OSError) as caught:
+                self.run_gen(FakeBox())
+        self.assertIs(caught.exception, fault)
+        self.assertTrue(marker.is_file())
+        self.assertTrue(app.is_dir())
+        self.assertIn('publication cleanup incomplete; marker retained', fault.__notes__)
+        later = FakeBox()
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            self.run_gen(later)
+        self.assertEqual(later.specs, [])
+
+        another = scratch(self) / 'repo'
+        another.mkdir()
+        other_app, seeded = self.seed_preseed(another)
+        real_write = gen._write_file_at
+        original = OSError('write failed after first file')
+
+        def write_then_fail(*args):
+            real_write(*args)
+            raise original
+
+        with mock.patch.object(gen, '_write_file_at', side_effect=write_then_fail), \
+                mock.patch.object(gen, '_rollback_created', side_effect=OSError('rollback unavailable')):
+            with self.assertRaises(OSError) as caught:
+                gen.run_generator(str(another), self.ctx(FakeBox()), io.StringIO())
+        self.assertIs(caught.exception, original)
+        self.assertTrue(any('rollback raised OSError' in note for note in original.__notes__))
+        self.assertIn('publication readback or marker cleanup raised GenError', original.__notes__)
+        self.assertTrue((another / gen.PUBLICATION_MARKER).is_file())
+        for rel, body in seeded.items():
+            self.assertEqual((other_app / rel).read_bytes(), body)
+
+    def test_marker_parent_and_identity_checks_refuse_uncertain_creation(self):
+        os.chmod(self.repo, 0o777)
+        try:
+            runner = FakeBox()
+            with self.assertRaisesRegex(gen.GenError, 'root is not owned and private'):
+                self.run_gen(runner)
+            self.assertEqual(runner.specs, [])
+        finally:
+            os.chmod(self.repo, 0o700)
+        marker = self.repo / gen.PUBLICATION_MARKER
+        held = self.repo / 'held-marker'
+        real_fstat = os.fstat
+
+        def linked_marker_fstat(fd):
+            st = real_fstat(fd)
+            if marker.exists() and os.path.samestat(st, os.lstat(marker)):
+                os.link(marker, held)
+                return real_fstat(fd)
+            return st
+
+        with mock.patch.object(os, 'fstat', side_effect=linked_marker_fstat):
+            with self.assertRaisesRegex(gen.GenError, 'marker has invalid identity'):
+                gen._create_marker(str(self.repo))
+        self.assertTrue(marker.is_file())
+        self.assertTrue(held.is_file())
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            self.run_gen(FakeBox())
+
+    def test_terminal_marker_clear_never_enters_rollback_after_unlink(self):
+        app, seeded = self.seed_preseed()
+        marker = self.repo / gen.PUBLICATION_MARKER
+        real_clear = gen._clear_marker
+        interrupt = KeyboardInterrupt('terminal clear interrupted')
+
+        def clear_then_interrupt(repo, identity):
+            real_clear(repo, identity)
+            raise interrupt
+
+        with mock.patch.object(gen, '_clear_marker', side_effect=clear_then_interrupt), \
+                mock.patch.object(gen, '_rollback_created') as rollback:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.run_gen(FakeBox())
+        self.assertIs(caught.exception, interrupt)
+        rollback.assert_not_called()
+        self.assertFalse(marker.exists())
+        self.assertTrue((app / gen.GENERATOR_MANIFEST).is_file())
+        self.assertTrue((app / gen.GENERATOR_MD).is_file())
+        for rel, body in seeded.items():
+            self.assertEqual((app / rel).read_bytes(), body)
+        self.assertEqual(self.run_gen(FakeBox())[0], 0)
+
+    def test_failed_terminal_clear_and_marker_creation_stat_refuse_retry(self):
+        app, seeded = self.seed_preseed()
+        marker = self.repo / gen.PUBLICATION_MARKER
+        fault = OSError('terminal unlink refused')
+        with mock.patch.object(gen, '_clear_marker', side_effect=fault):
+            with self.assertRaises(OSError) as caught:
+                self.run_gen(FakeBox())
+        self.assertIs(caught.exception, fault)
+        self.assertTrue(marker.is_file())
+        self.assertTrue((app / gen.GENERATOR_MANIFEST).is_file())
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            self.run_gen(FakeBox())
+        for rel, body in seeded.items():
+            self.assertEqual((app / rel).read_bytes(), body)
+
+        another = scratch(self) / 'repo'
+        another.mkdir()
+        other_app, other_seeded = self.seed_preseed(another)
+        other_marker = another / gen.PUBLICATION_MARKER
+        real_fstat = os.fstat
+        stat_fault = OSError('marker identity unavailable')
+
+        def fail_marker_fstat(fd):
+            st = real_fstat(fd)
+            if other_marker.exists() and os.path.samestat(st, os.lstat(other_marker)):
+                raise stat_fault
+            return st
+
+        with mock.patch.object(os, 'fstat', side_effect=fail_marker_fstat):
+            with self.assertRaises(OSError) as caught:
+                gen.run_generator(str(another), self.ctx(FakeBox()), io.StringIO())
+        self.assertIs(caught.exception, stat_fault)
+        self.assertTrue(other_marker.is_file())
+        self.assertFalse((other_app / gen.GENERATOR_MANIFEST).exists())
+        for rel, body in other_seeded.items():
+            self.assertEqual((other_app / rel).read_bytes(), body)
+        later = FakeBox()
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            gen.run_generator(str(another), self.ctx(later), io.StringIO())
+        self.assertEqual(later.specs, [])
+
+    def test_changed_marker_identity_is_never_cleared(self):
+        marker = self.repo / gen.PUBLICATION_MARKER
+        identity = gen._create_marker(str(self.repo))
+        marker.rename(self.repo / 'original-marker')
+        marker.write_bytes(b'replacement')
+        with self.assertRaisesRegex(gen.GenError, 'marker identity changed'):
+            gen._clear_marker(str(self.repo), identity)
+        self.assertEqual(marker.read_bytes(), b'replacement')
+        with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+            self.run_gen(FakeBox())
+
+    def test_uncertain_readback_or_changed_marker_keeps_original_failure(self):
+        for change_marker in (False, True):
+            repo = scratch(self) / ('changed' if change_marker else 'unreadable')
+            repo.mkdir()
+            app, seeded = self.seed_preseed(repo)
+            marker = repo / gen.PUBLICATION_MARKER
+            fault = OSError('final preseed verification failed')
+            real_restored = gen._publication_restored
+
+            def interrupted_readback(dest, baseline):
+                if not change_marker:
+                    raise OSError('inventory readback unavailable')
+                restored = real_restored(dest, baseline)
+                marker.rename(repo / 'original-marker')
+                marker.write_bytes(b'replacement')
+                return restored
+
+            with mock.patch.object(gen, '_verify_preseed_entries', side_effect=fault), \
+                    mock.patch.object(gen, '_publication_restored', side_effect=interrupted_readback):
+                with self.assertRaises(OSError) as caught:
+                    gen.run_generator(str(repo), self.ctx(FakeBox()), io.StringIO())
+            self.assertIs(caught.exception, fault)
+            self.assertTrue(any('publication readback or marker cleanup raised' in note for note in fault.__notes__))
+            self.assertTrue(marker.is_file())
+            if change_marker:
+                self.assertEqual(marker.read_bytes(), b'replacement')
+            for rel, body in seeded.items():
+                self.assertEqual((app / rel).read_bytes(), body)
+            self.assertFalse((app / gen.GENERATOR_MANIFEST).exists())
+            later = FakeBox()
+            with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+                gen.run_generator(str(repo), self.ctx(later), io.StringIO())
+            self.assertEqual(later.specs, [])
+
+    def test_commit_check_refuses_worktree_index_and_commit_markers(self):
+        repo = pathlib.Path(box.make_scratch_dir('oc-box-scratch-'))
+        self.addCleanup(shutil.rmtree, repo, True)
+        box.run_git_writer(repo, ['init', '-q', '-b', 'main'])
+        self.seed_preseed(repo)
+        self.assertEqual(gen.run_generator(str(repo), self.ctx(FakeBox()), io.StringIO()), 0)
+        box.run_git_writer(repo, ['add', '-f', '--', 'apps/dashboard'])
+        box.run_git_writer(repo, ['commit', '-q', '-m', 'seed'])
+        marker = repo / gen.PUBLICATION_MARKER
+        marker.write_bytes(b'')
+        self.assertIn('generator publication is incomplete in the working tree', gen.commit_check(str(repo), 'HEAD'))
+        box.run_git_writer(repo, ['add', '-f', '--', gen.PUBLICATION_MARKER])
+        marker.unlink()
+        self.assertIn('generator publication marker is staged', gen.commit_check(str(repo)))
+        box.run_git_writer(repo, ['commit', '-q', '-m', 'marker'])
+        self.assertIn('generator publication marker is in the commit', gen.commit_check(str(repo), 'HEAD'))
+        box.run_git_writer(repo, ['rm', '-q', '--cached', '--', gen.PUBLICATION_MARKER])
+        marker.mkdir()
+        (marker / 'child').write_bytes(b'')
+        box.run_git_writer(repo, ['add', '-f', '--', gen.PUBLICATION_MARKER])
+        (marker / 'child').unlink()
+        marker.rmdir()
+        self.assertIn('generator publication marker is staged', gen.commit_check(str(repo)))
+        box.run_git_writer(repo, ['commit', '-q', '-m', 'marker directory'])
+        self.assertIn('generator publication marker is in the commit', gen.commit_check(str(repo), 'HEAD'))
 
     def test_commit_check_rejects_bad_mode_or_forbidden_name_in_preseed_trees(self):
         from tools.dashboard.tests.test_generate import tree_files
