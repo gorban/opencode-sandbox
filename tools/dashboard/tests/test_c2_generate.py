@@ -629,7 +629,20 @@ class PreSeedOverlay(Env):
             with self.assertRaises(OSError):
                 gen._open_dir_chain_nofollow(str(app), ['fresh_dir_for_fchmod'])
         self.assertEqual(len(closed_fds), 2)
-        (app / 'fresh_dir_for_fchmod').rmdir()
+        self.assertFalse((app / 'fresh_dir_for_fchmod').exists())
+
+        generated = top / 'src' / 'generated'
+        generated.mkdir()
+        (generated / 'README.md').write_bytes(b'readme')
+        preseed = gen.scan_preseed_tree(str(app))
+        entries = [('generated/README.md', gen.sha256_hex(b'readme'), 6, '644')]
+        fault = OSError('generated directory fchmod denied')
+        with mock.patch.object(os, 'fchmod', side_effect=fault):
+            with self.assertRaises(OSError) as caught:
+                gen.copy_generated(str(top / 'src'), entries, str(app), True)
+        self.assertIs(caught.exception, fault)
+        self.assertFalse((app / 'generated').exists())
+        self.assertEqual(gen.scan_preseed_tree(str(app)), preseed)
 
         # Post-overlay revalidation catches executable mode drift, non-executable mode drift, byte tamper, vanished file, and vanished parent dir
         real_write = gen._write_file_at
@@ -715,14 +728,17 @@ class PreSeedOverlay(Env):
         ki_repo = scratch(self) / 'ki-repo'
         ki_app, ki_seeded = self.seed_preseed(ki_repo)
 
+        ki = KeyboardInterrupt('operator cancel')
+
         def interrupt_on_manifest(dest, rel, data, mode, created_files, created_dirs):
             if rel == gen.GENERATOR_MANIFEST:
-                raise KeyboardInterrupt('operator cancel')
+                raise ki
             return real_write(dest, rel, data, mode, created_files, created_dirs)
 
         with mock.patch.object(gen, '_write_file_at', side_effect=interrupt_on_manifest):
-            with self.assertRaises(KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt) as caught:
                 gen.run_generator(str(ki_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertIs(caught.exception, ki)
         self.assertFalse((ki_app / 'package.json').exists())
         self.assertFalse((ki_app / 'src' / 'routes').exists())
         for rel, body in ki_seeded.items():
@@ -761,6 +777,7 @@ class PreSeedOverlay(Env):
         with mock.patch.object(os, 'fstat', side_effect=fail_first_write_fstat):
             with self.assertRaisesRegex(OSError, 'fstat failed'):
                 gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO())
+        self.assertEqual(len(fstat_seen), 1)
         self.assertFalse((fstat_app / 'package.json').exists())
         self.assertEqual(gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO()), 0)
 
@@ -825,6 +842,69 @@ class PreSeedOverlay(Env):
         gen._rollback_created(str(rb), [], [], [(str(rb), st_rb.st_dev, st_rb.st_ino)])
         self.assertTrue(rb.exists())
         gen._cleanup_new_entry(str(rb / 'nonexistent'), True)
+
+    def test_new_directory_stat_failure_removes_untracked_entry_and_preserves_seed(self):
+        top = scratch(self)
+        dest = top / 'dashboard'
+        dest.mkdir()
+        seed = dest / 'seed.txt'
+        seed.write_bytes(b'original seed')
+        new_dir = dest / 'generated'
+        real_fstat = os.fstat
+        real_lstat = os.lstat
+        fault = OSError('new directory fstat failed')
+        seen = []
+        created_dirs = []
+
+        def fail_new_directory_fstat(fd):
+            st = real_fstat(fd)
+            if new_dir.exists() and os.path.samestat(st, real_lstat(new_dir)):
+                seen.append(fd)
+                raise fault
+            return st
+
+        with mock.patch.object(os, 'fstat', side_effect=fail_new_directory_fstat):
+            with self.assertRaises(OSError) as caught:
+                gen._open_dir_chain_nofollow(str(dest), ['generated'], created_dirs)
+        self.assertIs(caught.exception, fault)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(created_dirs, [])
+        self.assertFalse(new_dir.exists())
+        self.assertEqual(seed.read_bytes(), b'original seed')
+        fd = gen._open_dir_chain_nofollow(str(dest), ['generated'], created_dirs)
+        os.close(fd)
+        self.assertTrue(new_dir.is_dir())
+        self.assertEqual(seed.read_bytes(), b'original seed')
+
+    def test_new_parent_stat_failure_removes_untracked_entry_and_preserves_seed(self):
+        top = scratch(self)
+        seed = top / 'seed.txt'
+        seed.write_bytes(b'original seed')
+        parent = top / 'apps'
+        dest = parent / 'dashboard'
+        real_lstat = os.lstat
+        fault = OSError('new parent lstat failed')
+        seen = []
+        created_roots = []
+
+        def fail_new_parent_lstat(path, *args, **kwargs):
+            if str(path) == str(parent):
+                seen.append(path)
+                raise fault
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'lstat', side_effect=fail_new_parent_lstat):
+            with self.assertRaises(OSError) as caught:
+                gen._create_fresh_dest(str(dest), str(parent), created_roots)
+        self.assertIs(caught.exception, fault)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(created_roots, [])
+        self.assertFalse(parent.exists())
+        self.assertFalse(dest.exists())
+        self.assertEqual(seed.read_bytes(), b'original seed')
+        gen._create_fresh_dest(str(dest), str(parent), created_roots)
+        self.assertTrue(dest.is_dir())
+        self.assertEqual(seed.read_bytes(), b'original seed')
 
     def test_commit_check_rejects_bad_mode_or_forbidden_name_in_preseed_trees(self):
         from tools.dashboard.tests.test_generate import tree_files

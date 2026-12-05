@@ -869,13 +869,17 @@ def _ensure_dir_step(cur, part, prefix, created_dirs):
         raise
     prefix.append(part)
     if created:
+        tracked = False
         try:
             if created_dirs is not None:
                 st = os.fstat(nxt)
                 created_dirs.append((tuple(prefix), st.st_dev, st.st_ino))
+                tracked = True
             os.fchmod(nxt, 0o755)
         except BaseException:
             os.close(nxt)
+            if not tracked:
+                _cleanup_new_entry(part, True, dir_fd=cur)
             raise
     return nxt
 
@@ -984,7 +988,11 @@ def _create_fresh_dest(dest, parent, created_roots):
     parent_existed = os.path.isdir(parent)
     os.makedirs(parent, mode=0o755, exist_ok=True)
     if not parent_existed:
-        st_parent = os.lstat(parent)
+        try:
+            st_parent = os.lstat(parent)
+        except BaseException:
+            _cleanup_new_entry(parent, True)
+            raise
         created_roots.append((parent, st_parent.st_dev, st_parent.st_ino))
         os.chmod(parent, 0o755)
     os.mkdir(dest, 0o755)
