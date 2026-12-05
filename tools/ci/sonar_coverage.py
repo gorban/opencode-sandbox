@@ -1,12 +1,16 @@
 """Validate and rewrite the only data accepted from coverage execution."""
 
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 import re
+from types import MappingProxyType
 from xml.etree import ElementTree as XML
 
-from core_coverage import open_directory, read_bounded
+from core_coverage import open_directory, read_bounded, within
+import sonar_checkout as checkout
 from sonar_exec import PublishError
 
 
@@ -21,6 +25,10 @@ GENERIC_REPORT = 'generic-coverage.xml'
 GENERIC_SOURCE_LIMIT = 2_000_000
 GENERIC_LINE_LIMIT = 60_000
 GENERIC_PATH = re.compile(r'[A-Za-z0-9_.@+/\-]+')
+GENERIC_ASSET_LIMIT = 2 * 1024**2
+GENERIC_ASSETS_LIMIT = 4 * 1024**2
+ASSET_DIGEST = re.compile(r'[0-9a-f]{64}')
+HUNK = re.compile(rb'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
 # Activate a cohort only with its own offline measurement and scanner scope review.
 GENERIC_COHORTS = ()
 
@@ -32,37 +40,163 @@ class Coverage:
     generic_xml: bytes | None = None
 
 
-def validate_generic_path(name):
+@dataclass(frozen=True)
+class GenericCohort:
+    paths: tuple[str, ...]
+    pins: tuple[str, ...]
+    measure: Callable
+    assets: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class _GenericAssetSnapshot:
+    digests: Mapping[str, str]
+    _data: Mapping[str, bytes]
+
+    def reader(self, declarations):
+        owned = {name: self._data[name] for name, _ in declarations}
+
+        def read_asset(name):
+            if not isinstance(name, str) or name not in owned:
+                raise PublishError('Generic coverage asset is outside the cohort inventory')
+            return owned[name]
+
+        return read_asset
+
+
+def validate_generic_path(name, kind='source'):
     if (not isinstance(name, str) or not GENERIC_PATH.fullmatch(name)
             or any(part.lower() in ('', '.', '..', '.git') for part in name.split('/'))):
-        raise PublishError('Generic coverage has an invalid source path')
+        raise PublishError(f'Generic coverage has an invalid {kind} path')
 
 
-def generic_paths():
-    """Exact, disjoint repository paths owned by cohorts in this trusted checkout."""
+def cohort_assets(cohort):
+    if type(cohort.assets) is not tuple:
+        raise PublishError('Generic coverage asset declaration is invalid')
+    for declaration in cohort.assets:
+        if type(declaration) is not tuple or len(declaration) != 2:
+            raise PublishError('Generic coverage asset declaration is invalid')
+        name, digest = declaration
+        validate_generic_path(name, 'asset')
+        if not isinstance(digest, str) or not ASSET_DIGEST.fullmatch(digest):
+            raise PublishError('Generic coverage asset SHA-256 is invalid')
+        yield name, digest
+
+
+def _generic_inventory():
     names = set()
-    for paths, _, _ in GENERIC_COHORTS:
-        if not paths:
+    assets = {}
+    asset_names = set()
+    for cohort in GENERIC_COHORTS:
+        if not cohort.paths:
             raise PublishError('Generic coverage cohort inventory is empty')
-        for name in paths:
+        for name in cohort.paths:
             validate_generic_path(name)
             if name in names:
                 raise PublishError('Generic coverage cohorts overlap')
             names.add(name)
-    return names
+        for name, digest in cohort_assets(cohort):
+            if name.lower() in asset_names:
+                raise PublishError('Generic coverage asset inventories overlap')
+            asset_names.add(name.lower())
+            assets[name] = digest
+    return names, assets
 
 
-def with_generic(report, source, store):
+def generic_paths():
+    """Exact, disjoint repository paths owned by cohorts in this trusted checkout."""
+    return _generic_inventory()[0]
+
+
+def generic_asset_digests():
+    """Validated expected assets named in the reviewed registry."""
+    return _generic_inventory()[1]
+
+
+def baseline_scope(measures, exact_python=None):
+    """Use an exact known Python scope, or the pinned policy for a separately bound tree."""
+    names = set(measures)
+    generic = generic_paths()
+    if exact_python is not None:
+        return names == exact_python | generic
+    return generic <= names and all(within(name) for name in names - generic)
+
+
+def new_coverable(repo, env, merge_base, revision, report_xml, generic_xml=None):
+    """Lines the PR adds or changes in measured files that the report marks as coverable."""
+    if revision.number is None:
+        return None
+    coverable = {}
+    for entry in XML.fromstring(report_xml).iter('class'):
+        coverable[entry.get('filename')] = {int(line.get('number')) for line in entry.iter('line')}
+    if generic_xml is not None:
+        for entry in XML.fromstring(generic_xml).iter('file'):
+            coverable[entry.get('path')] = {int(line.get('lineNumber')) for line in entry.iter('lineToCover')}
+    total = 0
+    for name, lines in sorted(coverable.items()):
+        # Sonar's changed-line formatter uses histogram diff with whitespace ignored.
+        diff = checkout.git(repo, env, 'diff', '-U0', '-w', '--diff-algorithm=histogram', '--no-indent-heuristic',
+                            '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
+                            merge_base, revision.head, '--', name, limit=4_000_000)
+        for match in HUNK.finditer(diff):
+            start, count = int(match[1]), int(match[2] or 1)
+            total += len(lines.intersection(range(start, start + count)))
+    return total
+
+
+def capture_generic_assets(read_asset):
+    """Capture exact reviewed bytes from a trusted bounded reader before any measurement."""
+    _, expected = _generic_inventory()
+    digests, data = {}, {}
+    remaining = GENERIC_ASSETS_LIMIT
+    for name, digest in sorted(expected.items()):
+        budget = min(GENERIC_ASSET_LIMIT, remaining)
+        if budget <= 0:
+            raise PublishError('Generic coverage assets exceed the snapshot byte limit')
+        payload = read_asset(name, budget)
+        if type(payload) is not bytes or not 0 < len(payload) <= budget:
+            raise PublishError('Generic coverage asset is empty, mutable, or exceeds its byte budget')
+        actual = sha256(payload).hexdigest()
+        if actual != digest:
+            raise PublishError('Generic coverage asset SHA-256 differs from its declaration')
+        digests[name], data[name] = actual, payload
+        remaining -= len(payload)
+    return _GenericAssetSnapshot(MappingProxyType(digests), MappingProxyType(data))
+
+
+def checkout_generic_assets(trusted_checkout):
+    """Read only the declared assets relative to a held trusted checkout directory."""
+    with ExitStack() as held:
+        directory = None
+
+        def read_asset(name, budget):
+            nonlocal directory
+            if directory is None:
+                directory = open_directory(trusted_checkout, None, 'asset checkout')
+                held.callback(os.close, directory)
+            return _read_generic_path(directory, name, budget)
+
+        try:
+            return capture_generic_assets(read_asset)
+        except (OSError, ValueError) as error:
+            raise PublishError('Generic coverage asset is invalid') from error
+
+
+def with_generic(report, source, store, *, assets=None):
     """Measure any configured cohorts in the token-free store and keep their report separate."""
     if not GENERIC_COHORTS:
         return report
-    required = generic_paths()
+    required, expected_assets = _generic_inventory()
     if required & report.metrics.keys():
         raise PublishError('Generic coverage overlaps Python coverage')
+    if assets is None and not expected_assets:
+        assets = _GenericAssetSnapshot(MappingProxyType({}), MappingProxyType({}))
+    if not isinstance(assets, _GenericAssetSnapshot) or assets.digests != expected_assets:
+        raise PublishError('Generic coverage asset snapshot does not match the registry')
     rows = {}
-    for paths, _, measure in GENERIC_COHORTS:
-        measured = measure(store, source)
-        if set(measured) != set(paths):
+    for cohort in GENERIC_COHORTS:
+        measured = cohort.measure(store, source, assets.reader(cohort.assets))
+        if set(measured) != set(cohort.paths):
             raise PublishError('Generic coverage does not hold exactly the files owned by the cohort')
         rows.update(measured)
     generic = canonical_generic(source, rows)
@@ -90,16 +224,22 @@ def canonical_generic(source, rows):
     return Coverage(xml, metrics)
 
 
-def _generic_line_count(source, name):
+def _read_generic_path(directory, name, limit):
     *folders, filename = name.split('/')
+    with ExitStack() as opened:
+        for folder in folders:
+            directory = open_directory(folder, directory, f'path {name}')
+            opened.callback(os.close, directory)
+        return read_bounded(filename, name, limit, directory)
+
+
+def _generic_line_count(source, name):
     try:
-        with ExitStack() as opened:
-            current = open_directory(source, None, 'checkout')
-            opened.callback(os.close, current)
-            for folder in folders:
-                current = open_directory(folder, current, f'path {name}')
-                opened.callback(os.close, current)
-            data = read_bounded(filename, name, GENERIC_SOURCE_LIMIT, current)
+        directory = open_directory(source, None, 'checkout')
+        try:
+            data = _read_generic_path(directory, name, GENERIC_SOURCE_LIMIT)
+        finally:
+            os.close(directory)
     except (OSError, ValueError) as error:
         raise PublishError('Generic coverage source is invalid') from error
     return len(data.splitlines())

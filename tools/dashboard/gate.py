@@ -5447,14 +5447,13 @@ SONAR_CODE_PINS = {
     'tools/ci/core_coverage.py': (('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'), None),
     'tools/ci/sonar-project.properties': (('af207e9861bd155345253f6f94239f8e19bdfb9f1df5b3311e9d5936e5349092', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
-    'tools/ci/sonar_ci.py': (('93993665e18aaefa031aebe2c330de621134a0d0a4f25cfae002aa4d613f688b', '100644'),
-                            ('3adf40c249d6c325a75ac920aa83631b57eb6143d224fe861a11e7581d0f610a', '100644')),
+    'tools/ci/sonar_ci.py': (('5d9f528cc412c2716d11a31b576113ea056f5c22169f48131ff9032fc7d313ae', '100644'), None),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
-    'tools/ci/sonar_coverage.py': (('b6f89e2939099257ff722131871d185e96209f86b5702bece62877b77f3bf3fb', '100644'), None),
+    'tools/ci/sonar_coverage.py': (('68f99e50d786f87449c136f77271d59029ee5a296e69541d82aa9e61000b619c', '100644'), None),
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
     'tools/ci/sonar_http.py': (('18b04a1f68fba0f9e8923b6240c33b9aaeb923457242c904cfd4660a62bbce49', '100644'), None),
-    'tools/ci/sonar_publish.py': (('c7478e86e469aafed7a6c7865ebda46d34b6220ef7e03d1cb825af3874e64924', '100644'), None),
-    'tools/ci/sonar_sandbox.py': (('97c9835e7b1cc047df436b3136beb4a148b38c38d826706af60234d0795e7e3d', '100644'), None),
+    'tools/ci/sonar_publish.py': (('6db32e81dd4426bd308cfe05edfc5eb0ced5457900859b8e839611ee133ad733', '100644'), None),
+    'tools/ci/sonar_sandbox.py': (('f280b70c673a9173bc1c41e79208ee92dd8ec1a93cf1a8865fc27f163441aced', '100644'), None),
     'tools/ci/sonar_state.py': (('33f8758f5de81dad12e96b6886c79e15d905d5b779c4680e18dc7095a3e6e418', '100644'), None),
 }
 # String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar
