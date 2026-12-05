@@ -620,8 +620,8 @@ step.
       mandatory `QuotaLedger` reservation/settlement. Worker-direct subagent route selection
       remains forbidden in Wave 2C (engine dispatch-loop wiring follows separately).
 - [x] **Decided by the operator on 2026-12-02: Option B (`orchestrator_pick_from_pool`).** Operator's words: *"The orchestrator can help change including on-the-fly (necessary to unstuck switching between model families if over quota), the workflow can define the list and the default (human approval required to accept any changes even if orchestrator(s) help write workflow changes); that's the host clamp."*
-  - **Plan:** Follow-up wave; Gate 1 review required before enabling. Wave 2C's host-only `host_auto_fallback` behavior remains active until then.
-  - [ ] Implementation requirement: implement `orchestrator_pick_from_pool` host-clamped to the workflow-approved pool list and default (with human approval required for any change to the list or default), plus host enforcement against `ModelCatalog` and `QuotaLedger` and `workflow.route_selected` audit recording/binding.
+  - **Plan:** Wave 2D Gate 1 design walkthrough staged in [WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md) (`semantics_version = "wave2-statechart-v2"`). Wave 2C's host-only `host_auto_fallback` behavior remains active until Wave 2D Gate 2 merges.
+  - [ ] Implementation requirement: implement `orchestrator_pick_from_pool` host-clamped to the workflow-approved pool list and default (with human approval required for any change to the list or default), plus host enforcement against `ModelCatalog` and `QuotaLedger` and `workflow.route_selected` audit recording/binding (Gate 2 implementation tracked against [WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md)).
   - **Option A (Initial Wave 2C baseline):** Host-only quota-aware selection (`host_auto_fallback`).
   - **Option B (Chosen):** `orchestrator_pick_from_pool` clamped by the host to the workflow-defined list and default, with human approval required to accept any changes even if orchestrator(s) help write workflow changes.
 - [x] **Typed stage contracts & default-deny provenance bindings (`oc_workflow/statechart_v2.py` —
@@ -668,10 +668,7 @@ step.
       `make_wave2_statechart_admit_fn`, and reconciliation, and 100% statement + branch coverage
       across all `oc_workflow/` files and all new/modified lines in `oc_controller.py` (branch
       `prd-n-wave2c`).
-- [ ] **Live `WorkflowEngine` statechart-v2 dispatch-loop integration:** wire `StageRouteSelector`,
-      `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`,
-      `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine`
-      tick/dispatch execution (deferred from library/controller PR #269).
+- [ ] **Live `WorkflowEngine` statechart-v2 dispatch-loop integration & PRD L3 workflow-layer integration:** wire `StageRouteSelector` (including Option B `orchestrator_pick_from_pool`), `resolve_stage_bindings`, `record_stage_output_in_tx`, `merge_parallel_branches_deterministic`, `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine` tick/dispatch execution, and consume the workflow configuration layer and named skill-set references from [prd_l3.md#workflow-integration-and-review](prd_l3.md#workflow-integration-and-review) (merged at `cd97d7d3`) under `semantics_version = "wave2-statechart-v2"` (Gate 1 design in [WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md); implementation remains open until Gate 2).
   - [x] Resolve the open Wave 2C Gate 2 parallel-merge hardening follow-ups before any live caller
         invokes `merge_parallel_branches_deterministic` (branch `prd-n-wave2c-hardening`: host-owned
         `dir_fd + O_NOFOLLOW` repo snapshotting, host `git merge-tree --write-tree` tree verification,
