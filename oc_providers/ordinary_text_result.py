@@ -184,7 +184,7 @@ def _validate_usage(usage: _TextUsage, policy: _UsagePolicy) -> None:
 
 def _validate_observation(
     observed: _ObservedTextResult, scope: _ResultScope, observer: str, policy: _UsagePolicy,
-) -> None:
+) -> str:
     _require(type(observed) is _ObservedTextResult)
     _validate_scope(observed.scope)
     _require(observed.scope == scope and _opaque_id(observed.observer) and observed.observer == observer)
@@ -197,8 +197,8 @@ def _validate_observation(
         observed.tool_declarations, observed.tool_external_effects,
     )))
     _require(type(observed.text) is bytes and 1 <= len(observed.text) <= _MAX_TEXT_BYTES)
-    observed.text.decode("utf-8", errors="strict")
     _validate_usage(observed.usage, policy)
+    return observed.text.decode("utf-8", errors="strict")
 
 
 def _validate_result_identities(
@@ -236,8 +236,11 @@ def _match_initial_text_result(
                  and native.prompt_correlation == origin.prompt_correlation)
         app, holder = application.observed, native.observed
         policy, cutoff = origin.usage_policy, origin.cutoff
-        _validate_observation(app, scope, origin.application_observer, policy)
-        _validate_observation(holder, scope, origin.native_observer, policy)
+        # Strict UTF-8 is one-to-one, so equality without normalization preserves byte identity.
+        texts_agree = (
+            _validate_observation(app, scope, origin.application_observer, policy)
+            == _validate_observation(holder, scope, origin.native_observer, policy)
+        )
         _validate_result_identities(origin, scope, app.terminal, holder.terminal)
         _require(_valid_moment(cutoff))
         accepted_at = _time_in_scope(origin.receipt.accepted_at, cutoff)
@@ -245,7 +248,7 @@ def _match_initial_text_result(
         _require(all(
             accepted_at <= _time_in_scope(result.observed_at, cutoff) <= observed_now for result in (app, holder)
         ))
-        _require(app.text == holder.text and app.usage == holder.usage)
+        _require(texts_agree and app.usage == holder.usage)
     except Exception:
         raise ProviderIntegrityError(_REFUSAL) from None
     return _MatchedTextResult(

@@ -198,9 +198,12 @@ def _charged_snapshot(held: _HeldCharge, scope: _ChargeScope, usage: _ChargedUsa
         row.operation, row.epoch, intent.attempts, intent.reserved_usage, usage.attempts, usage.usage,
         SettlementOutcome.VERIFIED_CHARGED,
     )
-    return replace(snapshot, binding=replace(scope.pool, revision=scope.pool.revision + 1),
-                   settled=snapshot.settled + (debit,),
-                   outstanding=tuple(candidate for candidate in snapshot.outstanding if candidate is not row))
+    return PoolSnapshot(
+        binding=replace(scope.pool, revision=scope.pool.revision + 1),
+        settled=snapshot.settled + (debit,),
+        outstanding=tuple(candidate for candidate in snapshot.outstanding if candidate is not row),
+        held=snapshot.held,
+    )
 
 
 def _build_charged_candidate(held: _HeldCharge, usage: _ChargedUsage, /) -> _ChargedCandidate:
@@ -214,7 +217,9 @@ def _build_charged_candidate(held: _HeldCharge, usage: _ChargedUsage, /) -> _Cha
         snapshot = _charged_snapshot(held, scope, usage)
         record = reservation._snapshot_record(snapshot, held.limits)
         after = replace(snapshot.binding, snapshot_digest=reservation._pool_digest(record))
-        successor = replace(snapshot, binding=after)
+        successor = PoolSnapshot(
+            binding=after, settled=snapshot.settled, outstanding=snapshot.outstanding, held=snapshot.held,
+        )
         project_exposure(held.limits, expected=after, rule_limits=held.rule_limits, snapshot=successor)
         base = canonical({"version": 1, "kind": "base", "cohort": held.intent.cohort, **record})
         _require(len(base) <= reservation._MAX_BYTES)

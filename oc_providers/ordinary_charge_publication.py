@@ -312,7 +312,7 @@ def _validate_record(record: _WitnessRecord, transition: _Transition, candidate:
     _validate_transition(record.transition, candidate)
     _require(record.transition == transition)
     previous = transition.prior.commit_id
-    seen = set((*_purpose_digests(transition), *_remaining_digests(transition)))
+    seen = {*_purpose_digests(transition), *_remaining_digests(transition)}
     phase_edge = (None, False)
     for step in record.history:
         _require(type(step) is _Step and type(step.phase) is _Phase
