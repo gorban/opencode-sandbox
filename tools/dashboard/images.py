@@ -1027,9 +1027,16 @@ class Created:
     """Images made by this run, removed again unless the run succeeds."""
 
     def __init__(self, host):
-        self.host, self.ids, self.tags = host, [], []
+        self.host, self.ids, self.tags, self.cleanup_targets = host, [], [], []
 
     def remove(self, ids=None):
+        if ids is None:
+            while self.cleanup_targets:
+                target = self.cleanup_targets.pop(0)
+                try:
+                    self.host.podman(['rmi', target], timeout=300)
+                except Exception:
+                    pass
         for image in list(ids if ids is not None else self.ids):
             try:
                 # never --force: Podman then refuses while another name or a container holds the image, and the host
@@ -1047,10 +1054,17 @@ def build_one(kind, host, *, context, containerfile, lock, playwright_lock, crea
     created.tags.append(tag)
     # the image ID of this build comes from --iidfile, a file next to the Containerfile that only this build writes
     iidfile = containerfile.with_suffix('.iid')
-    result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
-                                    playwright_lock=playwright_lock, iidfile=iidfile,
-                                    network=build_network, proxy_args=build_proxy_args, canary_args=canary_args),
-                         timeout=BUILD_TIMEOUT, cwd=str(context))
+    try:
+        result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
+                                        playwright_lock=playwright_lock, iidfile=iidfile,
+                                        network=build_network, proxy_args=build_proxy_args, canary_args=canary_args),
+                             timeout=BUILD_TIMEOUT, cwd=str(context))
+    except BaseException as exc:
+        iidfile.unlink(missing_ok=True)
+        cleanup_targets = getattr(exc, 'cleanup_targets', ())
+        if cleanup_targets:
+            created.cleanup_targets.extend(cleanup_targets)
+        raise
     identifier = inspect_id(host, tag)
     host_ok(result, f'podman build of the {kind} image')
     if identifier is None:
@@ -1461,6 +1475,7 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
     finally:
         shutil.rmtree(context, ignore_errors=True)
         containerfile.unlink(missing_ok=True)
+        containerfile.with_suffix('.iid').unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import ipaddress
+import json
 import os
 from pathlib import Path
 import queue
@@ -803,16 +804,34 @@ class ControlIpcAndSymlinkTrapTests(unittest.TestCase):
         cli_eof.serve_forever()
         cli_eof.close()
 
+        # push_snapshot OSError terminates serve_forever, pushes revoke, and closes the channel
         s7, s8 = socket.socketpair()
         cli4 = HostViewControlClient(s7, backend, nonce=nonce, heartbeat_interval_s=0.0)
         with patch.object(cli4, "push_snapshot", side_effect=OSError("broken")):
             cli4.serve_forever()
-        # poll_change raising OSError exits serve_forever cleanly without propagating
-        cli4.serve_forever(poll_change=lambda _t: (_ for _ in ()).throw(OSError("netlink_closed")))
-        cli4._stop.set()
-        cli4.serve_forever()
+        s8.settimeout(1.0)
+        self.assertEqual(json.loads(s8.recv(4096).decode("utf-8").strip()), {"op": "revoke"})
+        self.assertEqual(s8.recv(4096), b"")
         s8.close()
-        cli4.close()
+
+        # poll_change OSError terminates serve_forever, pushes revoke, and delivers EOF to peer
+        s9, s10 = socket.socketpair()
+        cli5 = HostViewControlClient(s9, backend, nonce=nonce, heartbeat_interval_s=10.0)
+        cli5.serve_forever(poll_change=lambda _t: (_ for _ in ()).throw(OSError("netlink_closed")))
+        s10.settimeout(1.0)
+        self.assertEqual(json.loads(s10.recv(4096).decode("utf-8").strip()), {"op": "revoke"})
+        self.assertEqual(s10.recv(4096), b"")
+        s10.close()
+
+        # Already-stopped client exits immediately and still closes its socket
+        s11, s12 = socket.socketpair()
+        cli6 = HostViewControlClient(s11, backend, nonce=nonce, heartbeat_interval_s=10.0)
+        cli6._stop.set()
+        cli6.serve_forever()
+        s12.settimeout(1.0)
+        self.assertEqual(json.loads(s12.recv(4096).decode("utf-8").strip()), {"op": "revoke"})
+        self.assertEqual(s12.recv(4096), b"")
+        s12.close()
 
     def test_on_snapshot_callback_check_route_no_deadlock_and_relay_local_expiry(self) -> None:
         nonce = "aa" * 32

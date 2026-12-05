@@ -340,12 +340,15 @@ class RelaySessionLifecycleTests(BoundedTestCase):
     def _make_stub_box(self, scratch_root, *, create_rc=(0, 0), start_rc=(0, 0),
                        relay_pid=12345, relay_running=True, shim_running=True,
                        spawn_sockets=True, write_shim_ready=True, fail_auth=False,
-                       sandbox_key=None, remove_ok=True):
+                       sandbox_key=None, remove_ok=True, create_out=None):
         if sandbox_key is None:
             sandbox_key = f'/run/user/{os.getuid()}/netns/netns-deadbeef'
+        relay_cid = '11' * 32
+        shim_cid = '22' * 32
         state = {
             'create_calls': 0,
             'start_calls': 0,
+            'started': [],
             'engine_checked': 0,
             'mounts_conf_checked': 0,
             'verified': [],
@@ -355,6 +358,8 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             'servers': [],
             'sockets': [],
             'relay_dirs': None,
+            'relay_cid': relay_cid,
+            'shim_cid': shim_cid,
         }
 
         def run_command(cmd, timeout=30.0):
@@ -366,10 +371,13 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                 idx = state['create_calls']
                 state['create_calls'] += 1
                 rc = create_rc[idx] if idx < len(create_rc) else 0
-                return (rc, b'cid\n' if rc == 0 else b'', b'create failed' if rc else b'')
+                default_out = (relay_cid if idx == 0 else shim_cid).encode('ascii') + b'\n'
+                out = (create_out[idx] if create_out and idx < len(create_out) else default_out) if rc == 0 else b''
+                return (rc, out, b'create failed' if rc else b'')
             if sub == 'start':
                 idx = state['start_calls']
                 state['start_calls'] += 1
+                state['started'].append(cmd[-1])
                 rc = start_rc[idx] if idx < len(start_rc) else 0
                 if rc == 0 and idx == 0 and spawn_sockets:
                     dirs = state['relay_dirs']
@@ -381,11 +389,11 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                     (dirs.shim_ready_dir / 'ready').write_text('18080\n', encoding='ascii')
                 return (rc, b'', b'start failed' if rc else b'')
             if sub == 'inspect':
-                name = cmd[-1]
-                if name.startswith(egress.RELAY_NAME_PREFIX):
-                    doc = [{'Name': name, 'State': {'Pid': relay_pid, 'Running': relay_running}}]
+                ref = cmd[-1]
+                if ref == relay_cid or ref.startswith(egress.RELAY_NAME_PREFIX):
+                    doc = [{'Id': relay_cid, 'Name': f'{egress.RELAY_NAME_PREFIX}{SID}', 'State': {'Pid': relay_pid, 'Running': relay_running}}]
                 else:
-                    doc = [{'Name': name, 'State': {'Pid': 22222, 'Running': shim_running},
+                    doc = [{'Id': shim_cid, 'Name': f'{egress.SHIM_NAME_PREFIX}{SID}', 'State': {'Pid': 22222, 'Running': shim_running},
                             'HostConfig': {'NetworkMode': 'none'},
                             'NetworkSettings': {'SandboxKey': sandbox_key}}]
                 return (0, json.dumps(doc).encode('utf-8'), b'')
@@ -396,7 +404,8 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             return doc['NetworkSettings']['SandboxKey']
 
         def verify_egress_container(name, **kw):
-            state['verified'].append((name, kw['expected_network']))
+            state['verified'].append((name, kw['cid'], kw['expected_network']))
+            return kw['cid']
 
         def verify_egress_host_placement():
             state['engine_checked'] += 1
@@ -405,6 +414,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
         fake_box = types.SimpleNamespace(
             PODMAN='/usr/bin/podman',
             IMAGE_ID=box.IMAGE_ID,
+            CONTAINER_ID=box.CONTAINER_ID,
             host_command=lambda argv: argv,
             run_command=run_command,
             refuse=box.refuse,
@@ -464,11 +474,16 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                             self.assertEqual(state['mounts_conf_checked'], 1)
                             self.assertEqual(active.host_canary_ip, '192.0.2.50')
                             if with_shim:
-                                self.assertEqual(state['verified'], [(relay.relay_name, 'pasta'), (relay.shim_name, 'none')])
+                                self.assertEqual(state['verified'], [
+                                    (relay.relay_name, state['relay_cid'], 'pasta'),
+                                    (relay.shim_name, state['shim_cid'], 'none'),
+                                ])
+                                self.assertEqual(state['started'], [state['relay_cid'], state['shim_cid']])
                                 self.assertEqual(active.build_network_arg, f'--network=ns:/run/user/{os.getuid()}/netns/netns-deadbeef')
                                 self.assertEqual(len(state['recorded']), 1)
                             else:
-                                self.assertEqual(state['verified'], [(relay.relay_name, 'pasta')])
+                                self.assertEqual(state['verified'], [(relay.relay_name, state['relay_cid'], 'pasta')])
+                                self.assertEqual(state['started'], [state['relay_cid']])
                     self.assertTrue(backend.closed)
                     self.assertTrue(state['servers'][0].revoked.wait(timeout=2.0))
                     self.assertIn(relay.relay_name, state['removed'])
@@ -484,6 +499,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
         session = types.SimpleNamespace(id=SID, label=f'{box.LABEL_KEY}={SID}')
         cases = (
             ('create_relay_fail', dict(create_rc=(1, 0), with_shim=False), 'could not create the egress relay'),
+            ('bad_relay_cid', dict(create_out=(b'not-a-cid\n',), with_shim=False), 'did not return a valid container ID'),
             ('start_relay_fail', dict(start_rc=(1, 0), with_shim=False), 'could not start the egress relay'),
             ('bad_pid', dict(relay_pid=0, with_shim=False), 'is not running'),
             ('not_running', dict(relay_running=False, with_shim=False), 'is not running'),
@@ -849,6 +865,14 @@ class GuardBuildNetnsAndEgressContainersTests(guard_tests.Base):
             with self.assertRaisesRegex(box.PodmanRefused, 'not a valid container netns path'):
                 box.record_build_netns(scratch_doc, shim_name, 18081)
 
+    def test_reaper_discovered_ids_are_removal_only(self):
+        reap_cid = '99' * 32
+        self.answer(reap_cid + '\n')
+        self.assertTrue(box.remove_labelled(SID, deadline=time.monotonic() + 30))
+        self.assertAllowed(['rm', '-f', reap_cid])
+        self.assertRefused(['start', reap_cid])
+        self.assertRefused(['init', reap_cid])
+
 
 VALID_EGRESS_OCI_SECCOMP = {
     'defaultAction': 'SCMP_ACT_ERRNO',
@@ -1120,26 +1144,36 @@ class RelayedStepsAndCanaryTests(StepCase):
         rc, out, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
         self.assertEqual(rc, 0)
         relay_cid = out.decode('ascii').strip()
-        # S-P2-1: Before verify_egress_container passes, guard refuses starting by BOTH name AND 64-hex container ID.
+        # Before verify_egress_container passes, guard refuses starting by BOTH name AND 64-hex container ID.
         refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
         refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
-        # S-P3-1: Unknown Image ID in inspect is refused by verify_egress_container.
+        # Bad or unregistered CIDs are refused by verify_egress_container before init/inspect.
+        refused(self, box.verify_egress_container, relay_name, cid='short', expected_network='pasta', expected_mcs=mcs,
+                expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+                expected_cmd=relay_cmd, session_label=self.session.label)
+        refused(self, box.verify_egress_container, relay_name, cid='ee' * 32, expected_network='pasta', expected_mcs=mcs,
+                expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+                expected_cmd=relay_cmd, session_label=self.session.label)
+        # Unknown Image ID in inspect is refused by verify_egress_container.
         bad_img_conf = json.loads(json.dumps(good_relay_conf))
         bad_img_conf['inspect_patch']['Image'] = 'ff' * 32
         self.s.set_conf(bad_img_conf)
-        refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+        refused(self, box.verify_egress_container, relay_name, cid=relay_cid, expected_network='pasta', expected_mcs=mcs,
                 expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                 expected_cmd=relay_cmd, session_label=self.session.label)
         self.s.set_conf(good_relay_conf)
-        box.verify_egress_container(
-            relay_name, expected_network='pasta', expected_mcs=mcs,
-            expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
-            expected_cmd=relay_cmd, session_label=self.session.label,
+        self.assertEqual(
+            box.verify_egress_container(
+                relay_name, cid=relay_cid, expected_network='pasta', expected_mcs=mcs,
+                expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+                expected_cmd=relay_cmd, session_label=self.session.label,
+            ),
+            relay_cid,
         )
-        # Once verified, guard admits `podman start` by both name and matching verified 64-hex container ID.
-        box.host_command([box.PODMAN, 'start', relay_name])
+        # Once verified, guard STILL refuses starting egress containers by mutable name, admitting ONLY exact verified CID.
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
         box.host_command([box.PODMAN, 'start', relay_cid])
-        # Removing the container by CID through the real guard invalidates its receipt for both name and CID.
+        # Removing the container by CID through the real guard invalidates its receipt.
         rc, _, _ = box.run_command(box.host_command([box.PODMAN, 'rm', '-f', relay_cid]), timeout=30)
         self.assertEqual(rc, 0)
         refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
@@ -1153,26 +1187,29 @@ class RelayedStepsAndCanaryTests(StepCase):
         refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
         refused(self, box.host_command, [box.PODMAN, 'start', relay_cid2])
         box.verify_egress_container(
-            relay_name, expected_network='pasta', expected_mcs=mcs,
+            relay_name, cid=relay_cid2, expected_network='pasta', expected_mcs=mcs,
             expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
             expected_cmd=relay_cmd, session_label=self.session.label,
         )
-        # After verifying the recreated container, name and new CID are allowed while the stale CID stays refused.
-        box.host_command([box.PODMAN, 'start', relay_name])
+        # After verifying the recreated container, exact new CID is allowed while name and stale CID stay refused.
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
         box.host_command([box.PODMAN, 'start', relay_cid2])
         refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
-        # Removing the stale CID fails closed without deleting the active CID mapping, then removing by name clears it too.
+        # Generation-conditioned invalidation: removing stale CID does NOT revoke active relay_cid2 receipt!
         rc, _, _ = box.run_command(box.host_command([box.PODMAN, 'rm', '-f', relay_cid]), timeout=30)
         self.assertEqual(rc, 0)
-        refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
+        box.host_command([box.PODMAN, 'start', relay_cid2])
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid])
+        # Removing by name invalidates the active receipt for relay_cid2.
         rc, _, _ = box.run_command(box.host_command([box.PODMAN, 'rm', '-f', relay_name]), timeout=30)
         self.assertEqual(rc, 0)
         refused(self, box.host_command, [box.PODMAN, 'start', relay_name])
         refused(self, box.host_command, [box.PODMAN, 'start', relay_cid2])
-        rc, _, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
+        rc, out3, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
         self.assertEqual(rc, 0)
+        relay_cid3 = out3.decode('ascii').strip()
         box.verify_egress_container(
-            relay_name, expected_network='pasta', expected_mcs=mcs,
+            relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
             expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
             expected_cmd=relay_cmd, session_label=self.session.label,
         )
@@ -1183,26 +1220,26 @@ class RelayedStepsAndCanaryTests(StepCase):
             [{'type': 'pid', 'path': uid_ns}, {'type': 'network'}, {'type': 'ipc'}, {'type': 'uts'}, {'type': 'mount'}, {'type': 'cgroup'}],
         ):
             self.s.set_conf({**good_relay_conf, 'oci_patch': {**good_relay_conf['oci_patch'], 'linux.namespaces': bad_ns}})
-            refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+            refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                     expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                     expected_cmd=relay_cmd, session_label=self.session.label)
 
         # Planted non-empty /run/secrets is refused; empty /run/secrets passes.
         self.s.set_conf({**good_relay_conf, 'plant_secrets': {}})
         box.verify_egress_container(
-            relay_name, expected_network='pasta', expected_mcs=mcs,
+            relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
             expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
             expected_cmd=relay_cmd, session_label=self.session.label,
         )
         self.s.set_conf({**good_relay_conf, 'plant_secrets': {'leak.txt': 'secret'}})
-        refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+        refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                 expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                 expected_cmd=relay_cmd, session_label=self.session.label)
 
         # Unreadable OCI config, non-dict OCI config, init failure, inspect failure, and malformed inspect all fail closed.
         self.s.set_conf(good_relay_conf)
         with mock.patch.object(box, 'OCI_CONFIG_LIMIT', 1):
-            refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+            refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                     expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                     expected_cmd=relay_cmd, session_label=self.session.label)
         real_loads = json.loads
@@ -1211,22 +1248,22 @@ class RelayedStepsAndCanaryTests(StepCase):
             return 'not-a-dict' if isinstance(text, str) and '"ociVersion"' in text else real_loads(text, *a, **kw)
 
         with mock.patch.object(box.json, 'loads', side_effect=oci_non_dict):
-            refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+            refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                     expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                     expected_cmd=relay_cmd, session_label=self.session.label)
         self.s.set_conf({'init_fail': True})
-        refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+        refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                 expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                 expected_cmd=relay_cmd, session_label=self.session.label)
         self.s.set_conf({'inspect_fail': True})
-        refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+        refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                 expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                 expected_cmd=relay_cmd, session_label=self.session.label)
         self.s.set_conf({'inspect_patch': {'Name': 'wrong-name'}})
-        refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+        refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                 expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                 expected_cmd=relay_cmd, session_label=self.session.label)
-        # S-P3-2: OCI uidMappings, gidMappings, and resources.devices are rejected on egress containers.
+        # OCI uidMappings, gidMappings, and resources.devices are rejected on egress containers.
         for bad_oci_key, bad_oci_val in (
             ('linux.uidMappings', [{'containerID': 0, 'hostID': 1000, 'size': 1}]),
             ('linux.gidMappings', [{'containerID': 0, 'hostID': 1000, 'size': 1}]),
@@ -1235,7 +1272,7 @@ class RelayedStepsAndCanaryTests(StepCase):
             bad_conf = json.loads(json.dumps(good_relay_conf))
             bad_conf['oci_patch'][bad_oci_key] = bad_oci_val
             self.s.set_conf(bad_conf)
-            refused(self, box.verify_egress_container, relay_name, expected_network='pasta', expected_mcs=mcs,
+            refused(self, box.verify_egress_container, relay_name, cid=relay_cid3, expected_network='pasta', expected_mcs=mcs,
                     expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
                     expected_cmd=relay_cmd, session_label=self.session.label)
         box.remove_named(relay_name, deadline=time.monotonic() + 10)
@@ -1296,11 +1333,21 @@ class RelayedStepsAndCanaryTests(StepCase):
             # S-P2-2: Even when host_netns_id=None, matching /proc/self/ns/net is ALWAYS refused in real mode!
             with self.assertRaisesRegex(box.PodmanRefused, 'matches the host network namespace'):
                 box.record_build_netns(doc, shim_name, 18080)
+            # Bind-mounted /run/user/<uid>/netns/netns-... key whose inode matches fstat(netns_fd) while
+            # /proc/<pid>/ns/net diverges must also be refused.
+            uid_key = f'/run/user/{os.getuid()}/netns/netns-deadbeef'
+            uid_doc = {**doc, 'NetworkSettings': {'SandboxKey': uid_key}}
+            real_open_fd = os.open
+            mismatched_proc_st = types.SimpleNamespace(st_dev=my_st.st_dev, st_ino=my_st.st_ino + 42)
+            with mock.patch.object(box.os, 'open', side_effect=lambda p, *a, **kw: real_open_fd(my_ns, *a, **kw) if p == uid_key else real_open_fd(p, *a, **kw)), \
+                 mock.patch.object(box.os, 'stat', side_effect=lambda p, *a, **kw: distinct_host_st if p == '/proc/self/ns/net' else (my_st if p == uid_key else (mismatched_proc_st if p == my_ns else real_stat(p, *a, **kw)))):
+                with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
+                    box.record_build_netns(uid_doc, shim_name, 18080, host_netns_id=(0, 0))
+
             with mock.patch.object(box.os, 'stat', side_effect=stat_distinct_self):
                 with self.assertRaisesRegex(box.PodmanRefused, 'matches the host network namespace'):
                     box.record_build_netns(doc, shim_name, 18080, host_netns_id=(my_st.st_dev, my_st.st_ino))
-                # S-P2-2: SandboxKey inode differing from /proc/<pid>/ns/net (e.g., foreign bind-mounted pasta netns) is refused.
-                mismatched_proc_st = types.SimpleNamespace(st_dev=my_st.st_dev, st_ino=my_st.st_ino + 42)
+                # SandboxKey inode differing from /proc/<pid>/ns/net is refused.
                 with mock.patch.object(box.os, 'stat', side_effect=lambda p, *a, **kw: distinct_host_st if p == '/proc/self/ns/net' else (mismatched_proc_st if p == my_ns else real_stat(p, *a, **kw))):
                     with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
@@ -1323,6 +1370,11 @@ class RelayedStepsAndCanaryTests(StepCase):
             self.assertGreaterEqual(binding.pidfd, 0)
             self.assertGreaterEqual(binding.netns_fd, 0)
 
+            # CID mismatch in verified_egress rejects the binding.
+            reg.verified_egress[shim_name] = 'ef' * 32
+            refused(self, box.check_build_args, build_argv)
+            reg.verified_egress[shim_name] = cid
+
             # Retirement (pidfd readable), select OSError, start_ticks change, netns inode swap, stat OSError, and removed name all fail liveness.
             with mock.patch.object(box.select, 'select', return_value=([binding.pidfd], [], [])):
                 refused(self, box.check_build_args, build_argv)
@@ -1336,17 +1388,6 @@ class RelayedStepsAndCanaryTests(StepCase):
                 refused(self, box.check_build_args, build_argv)
             with mock.patch.object(box.os, 'stat', side_effect=OSError('enoent')):
                 refused(self, box.check_build_args, build_argv)
-            # confirm_plan (build) refuses if shim retired during podman build (before recording tags or image ID).
-            plan = box.GuardPlan(kind='build', tags=('localhost/oc-dashboard-probe-x:t',), build_netns_key=key)
-            with mock.patch.object(box.select, 'select', return_value=([binding.pidfd], [], [])):
-                with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity'):
-                    box.confirm_plan(plan, 0, b'')
-            self.assertEqual(reg.tags, set())
-            # Passing confirm_plan records tags when binding is still live (and for --network=none builds).
-            box.confirm_plan(plan, 0, b'')
-            self.assertIn('localhost/oc-dashboard-probe-x:t', reg.tags)
-            box.confirm_plan(box.GuardPlan(kind='build', tags=('localhost/oc-dashboard-probe-y:t',)), 0, b'')
-            self.assertIn('localhost/oc-dashboard-probe-y:t', reg.tags)
             # Removing the container from reg.names also invalidates the binding.
             reg.names.discard(shim_name)
             refused(self, box.check_build_args, build_argv)
@@ -1366,6 +1407,114 @@ class RelayedStepsAndCanaryTests(StepCase):
             os.fstat(leftover.pidfd)
         with self.assertRaises(OSError):
             os.fstat(leftover.netns_fd)
+
+        # Real-mode start() rebinds `--network=ns:<key>` to owned fd-passed `--network=ns:/proc/self/fd/<dup_fd>`!
+        # Execute through the active fake host binary under keep_fake=True while holding real pidfd + netns_fd.
+        with box.isolated_registry(keep_fake=True) as run_reg:
+            fake_host_ref = run_reg.fake
+            run_reg.names.add(shim_name)
+            run_reg.verified_egress[shim_name] = cid
+            run_reg.fake = None
+            try:
+                with mock.patch.object(box.os, 'stat', side_effect=stat_distinct_self):
+                    live_key = box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+            finally:
+                run_reg.fake = fake_host_ref
+            live_binding = run_reg.build_netns[live_key]
+            top = box.make_scratch_dir()
+            try:
+                cf = os.path.join(top, 'Containerfile')
+                with open(cf, 'w', encoding='utf-8') as f:
+                    f.write('FROM scratch\n')
+                iid_path = os.path.join(top, 'build.iid')
+                real_build_cmd = box.host_command(
+                    [box.PODMAN, 'build', '--pull=never', f'--network=ns:{live_key}', '--http-proxy=false',
+                     '--tag', guard_tests.BUILD_TAG, '--file', cf, '--iidfile', iid_path, *proxy_args, top],
+                    wrapper=False,
+                )
+                with box.observe_spawns() as seen:
+                    proc = box.start(real_build_cmd.argv, env=real_build_cmd.env)
+                    proc.wait(timeout=10)
+                self.assertEqual(len(seen), 1)
+                launched_words, launched_kw = seen[0]
+                self.assertEqual(len(launched_kw['pass_fds']), 1)
+                dup_fd = launched_kw['pass_fds'][0]
+                self.assertIn(f'--network=ns:/proc/self/fd/{dup_fd}', launched_words)
+                self.assertNotIn(f'--network=ns:{live_key}', launched_words)
+                with self.assertRaises(OSError):
+                    os.fstat(dup_fd)  # dup_fd closed cleanly in parent after Popen
+                self.assertIs(proc.guard_plan.build_netns_binding, live_binding)
+
+                # Two-word `--network ns:<key>` is also rebound cleanly.
+                two_word_cmd = box.host_command(
+                    [box.PODMAN, 'build', '--pull=never', '--network', f'ns:{live_key}', '--http-proxy=false',
+                     '--tag', guard_tests.BUILD_TAG, '--file', cf, *proxy_args, top],
+                    wrapper=False,
+                )
+                with box.observe_spawns() as seen2:
+                    proc2 = box.start(two_word_cmd.argv, env=two_word_cmd.env)
+                    proc2.wait(timeout=10)
+                launched_words2, launched_kw2 = seen2[0]
+                dup_fd2 = launched_kw2['pass_fds'][0]
+                idx_net = launched_words2.index('--network')
+                self.assertEqual(launched_words2[idx_net + 1], f'ns:/proc/self/fd/{dup_fd2}')
+
+                # Wrapped distrobox-host-exec cannot fd-pass a live netns descriptor -> fail closed.
+                wrapped_cmd = box.host_command(
+                    [box.PODMAN, 'build', '--pull=never', f'--network=ns:{live_key}', '--http-proxy=false',
+                     '--tag', guard_tests.BUILD_TAG, '--file', cf, *proxy_args, top],
+                    wrapper=True,
+                )
+                with self.assertRaisesRegex(box.PodmanRefused, 'cannot be fd-passed across distrobox-host-exec'):
+                    box.start(wrapped_cmd.argv, env=wrapped_cmd.env)
+
+                # TOCTOU retirement between _judge and _prepare_build_netns_launch fails closed.
+                with mock.patch.object(box.select, 'select', side_effect=[([], [], []), ([live_binding.pidfd], [], [])]):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity before podman build'):
+                        box.start(real_build_cmd.argv, env=real_build_cmd.env)
+
+                # os.dup failure and fstat mismatch before Popen both fail closed (and close dup_fd).
+                with mock.patch.object(box.os, 'dup', side_effect=OSError('emfile')):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'could not duplicate pinned build netns descriptor'):
+                        box.start(real_build_cmd.argv, env=real_build_cmd.env)
+                bad_fst = types.SimpleNamespace(st_dev=my_st.st_dev, st_ino=my_st.st_ino + 77)
+                real_fstat = os.fstat
+
+                def fstat_mismatch_dup(fd):
+                    st_real = real_fstat(fd)
+                    if fd != live_binding.netns_fd and (st_real.st_dev, st_real.st_ino) == (my_st.st_dev, my_st.st_ino):
+                        return bad_fst
+                    return st_real
+
+                with mock.patch.object(box.os, 'fstat', side_effect=fstat_mismatch_dup):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'changed identity before podman build'):
+                        box.start(real_build_cmd.argv, env=real_build_cmd.env)
+
+                # Post-build confinement failure preserves cleanup-only custody, consumes IID file, refuses `tag`, admits `rmi`!
+                built_id = '77' * 32
+                temp_tag = 'localhost/oc-dashboard-probe-x:t'
+                with open(iid_path, 'w', encoding='ascii') as f:
+                    f.write(built_id + '\n')
+                plan = box.GuardPlan(kind='build', tags=(temp_tag,), iidfile=iid_path, build_netns_binding=live_binding)
+                with mock.patch.object(box.select, 'select', return_value=([live_binding.pidfd], [], [])):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity') as caught:
+                        box.confirm_plan(plan, 0, b'')
+                self.assertEqual(caught.exception.cleanup_targets, (temp_tag, built_id))
+                self.assertFalse(os.path.exists(iid_path))
+                self.assertEqual(run_reg.tags, set())
+                self.assertEqual(run_reg.images, set())
+                # Zero publication authority (`podman tag` refused), full cleanup-only custody (`podman rmi` admitted).
+                refused(self, box.host_command, [box.PODMAN, 'tag', built_id, 'localhost/oc-dashboard-userspace:latest'], wrapper=False)
+                box.host_command([box.PODMAN, 'rmi', temp_tag], wrapper=False)
+                box.host_command([box.PODMAN, 'rmi', built_id], wrapper=False)
+
+                # Passing confirm_plan records tags when binding is still live (and for --network=none builds).
+                box.confirm_plan(box.GuardPlan(kind='build', tags=(temp_tag,), build_netns_binding=live_binding), 0, b'')
+                self.assertIn(temp_tag, run_reg.tags)
+                box.confirm_plan(box.GuardPlan(kind='build', tags=('localhost/oc-dashboard-probe-y:t',)), 0, b'')
+                self.assertIn('localhost/oc-dashboard-probe-y:t', run_reg.tags)
+            finally:
+                box.remove_scratch_tree(top)
 
     def test_run_box_auto_opens_relay_and_wraps_spec(self):
         sec, mounts = self._egress_setup()
@@ -1602,6 +1751,47 @@ class ImagesBuildEgressTests(test_images.Base):
             self._run_build(hits=[('127.0.0.1', 50000)])
         with self.assertRaisesRegex(images.CheckError, 'collided with build egress shim port'):
             self._run_build(listener_port=18080)
+
+    def test_build_post_confinement_refusal_retires_cleanup_targets_and_iidfile(self):
+        built_id = '88' * 32
+        rmi_calls = []
+
+        class FailingConfinementHost(test_images.FakeHost):
+            def podman(self, args, **kwargs):
+                if args[0] == 'build':
+                    tag = args[args.index('--tag') + 1]
+                    iid_arg = pathlib.Path(args[args.index('--iidfile') + 1])
+                    iid_arg.write_text(built_id + '\n', encoding='ascii')
+                    exc = box.PodmanRefused('refused: post-build confinement failed', 1)
+                    exc.cleanup_targets = (tag, built_id)
+                    raise exc
+                if args[0] == 'rmi':
+                    rmi_calls.append(args[1])
+                    if args[1] == built_id:
+                        raise box.PodmanRefused('already removed', 1)
+                    return box.HostResult(0, b'', b'')
+                return super().podman(args, **kwargs)
+
+        host = FailingConfinementHost(self.tmp, specs=[test_images.userspace_files()])
+        with self.assertRaisesRegex(box.PodmanRefused, 'post-build confinement failed'):
+            test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
+        self.assertEqual(len(rmi_calls), 2)
+        self.assertTrue(rmi_calls[0].startswith('localhost/oc-dashboard-userspace:build-'))
+        self.assertEqual(rmi_calls[1], built_id)
+        self.assertEqual(list(self.directory.rglob('*.iid')), [])
+
+        # Plain exception without cleanup_targets still cleans up iidfile and leaves cleanup_targets empty.
+        class PlainFailHost(test_images.FakeHost):
+            def podman(self, args, **kwargs):
+                if args[0] == 'build':
+                    pathlib.Path(args[args.index('--iidfile') + 1]).write_text(built_id + '\n', encoding='ascii')
+                    raise box.PodmanRefused('plain build error', 1)
+                return super().podman(args, **kwargs)
+
+        host2 = PlainFailHost(self.tmp, specs=[test_images.userspace_files()])
+        with self.assertRaisesRegex(box.PodmanRefused, 'plain build error'):
+            test_images.build_image('userspace', host=host2, directory=self.directory, lock=test_images.userspace_lock())
+        self.assertEqual(list(self.directory.rglob('*.iid')), [])
 
 
 if __name__ == '__main__':

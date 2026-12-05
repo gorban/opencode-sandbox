@@ -472,10 +472,18 @@ def _read_ready_port(path: pathlib.Path) -> str | None:
         return None
 
 
+def _parse_created_cid(box_mod, out: bytes, label: str) -> str:
+    lines = (out or b'').decode(ASCII_ENCODING, DECODE_ERRORS).strip().splitlines()
+    cid = lines[-1].strip().removeprefix('sha256:') if lines else ''
+    if not box_mod.CONTAINER_ID.fullmatch(cid):
+        box_mod.refuse(f'refused: Podman did not return a valid container ID for the {label}')
+    return cid
+
+
 def _wait_for_shim_ready(
     box_mod,
     ready_path: pathlib.Path,
-    shim_name: str,
+    shim_ref: str,
     expected_port: int,
     timeout_s: float,
 ) -> dict:
@@ -483,7 +491,7 @@ def _wait_for_shim_ready(
     wanted = str(expected_port)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        doc = _inspect_container_doc(box_mod, shim_name)
+        doc = _inspect_container_doc(box_mod, shim_ref)
         if (doc.get('State') or {}).get('Running') is not True:
             box_mod.refuse('refused: build egress shim exited before becoming ready')
         if _read_ready_port(ready_path) == wanted:
@@ -574,6 +582,8 @@ class RelaySession:
         self.dirs: EgressDirs | None = None
         self.relay_name = f'{RELAY_NAME_PREFIX}{session.id}'
         self.shim_name = f'{SHIM_NAME_PREFIX}{session.id}'
+        self.relay_cid = ''
+        self.shim_cid = ''
         self.sandbox_key = ''
         self.host_canary_ip = ''
         self._backend = None
@@ -584,13 +594,15 @@ class RelaySession:
         create_args = build_relay_create_args(
             self.step_name, image_id, self.session.id, self.session.label, dirs, self.mcs_level
         )
-        status, _, err = self._box.run_command(
+        status, out, err = self._box.run_command(
             self._box.host_command([self._box.PODMAN, *create_args]), timeout=60.0
         )
         if status != 0:
             self._box.refuse('refused: Podman could not create the egress relay: ' + _decode_stderr(err))
+        self.relay_cid = _parse_created_cid(self._box, out, 'egress relay')
         self._box.verify_egress_container(
             self.relay_name,
+            cid=self.relay_cid,
             expected_network='pasta',
             expected_mcs=self.mcs_level,
             expected_seccomp=str(dirs.seccomp_path),
@@ -599,14 +611,14 @@ class RelaySession:
             session_label=self.session.label,
         )
         status, _, err = self._box.run_command(
-            self._box.host_command([self._box.PODMAN, 'start', self.relay_name]), timeout=30.0
+            self._box.host_command([self._box.PODMAN, 'start', self.relay_cid]), timeout=30.0
         )
         if status != 0:
             self._box.refuse('refused: Podman could not start the egress relay: ' + _decode_stderr(err))
-        doc = _inspect_container_doc(self._box, self.relay_name)
+        doc = _inspect_container_doc(self._box, self.relay_cid)
         state = doc.get('State') or {}
         pid = state.get('Pid')
-        if state.get('Running') is not True or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        if str(doc.get('Id') or '') != self.relay_cid or state.get('Running') is not True or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             self._box.refuse('refused: egress relay container is not running')
         try:
             _wait_for_socket_file(dirs.ctrl_dir / 'hostview.sock', self._ready_timeout_s)
@@ -644,13 +656,15 @@ class RelaySession:
         create_args = build_shim_create_args(
             image_id, self.session.id, self.session.label, dirs, self.mcs_level, self.shim_port
         )
-        status, _, err = self._box.run_command(
+        status, out, err = self._box.run_command(
             self._box.host_command([self._box.PODMAN, *create_args]), timeout=60.0
         )
         if status != 0:
             self._box.refuse('refused: Podman could not create the build egress shim: ' + _decode_stderr(err))
+        self.shim_cid = _parse_created_cid(self._box, out, 'build egress shim')
         self._box.verify_egress_container(
             self.shim_name,
+            cid=self.shim_cid,
             expected_network='none',
             expected_mcs=self.mcs_level,
             expected_seccomp=str(dirs.seccomp_path),
@@ -659,14 +673,14 @@ class RelaySession:
             session_label=self.session.label,
         )
         status, _, err = self._box.run_command(
-            self._box.host_command([self._box.PODMAN, 'start', self.shim_name]), timeout=30.0
+            self._box.host_command([self._box.PODMAN, 'start', self.shim_cid]), timeout=30.0
         )
         if status != 0:
             self._box.refuse('refused: Podman could not start the build egress shim: ' + _decode_stderr(err))
         doc = _wait_for_shim_ready(
             self._box,
             dirs.shim_ready_dir / 'ready',
-            self.shim_name,
+            self.shim_cid,
             self.shim_port,
             self._ready_timeout_s,
         )
@@ -676,7 +690,7 @@ class RelaySession:
 
     @property
     def build_network_arg(self) -> str:
-        """The recorded `--network=ns:<SandboxKey>` flag for `podman build`."""
+        """Guard-registered `--network=ns:<key>` token; `box.start()` rebinds it to an owned fd-passed `/proc/self/fd/<fd>`."""
         return f'--network=ns:{self.sandbox_key}'
 
     def __enter__(self) -> RelaySession:

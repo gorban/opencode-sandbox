@@ -627,20 +627,24 @@ class HostViewControlClient:
     ) -> None:
         """Serve route queries, periodic heartbeats, and live multicast refreshes until stopped."""
         last_push = clock()
-        while not self._stop.is_set():
-            if not self.handle_one_request(timeout_s=0.1):
-                break
-            now = clock()
-            try:
-                mcast_changed = poll_change(0.0) if poll_change is not None else False
-            except OSError:
-                break
-            if mcast_changed or (now - last_push) >= self._heartbeat_interval_s:
+        try:
+            while not self._stop.is_set():
+                if not self.handle_one_request(timeout_s=0.1):
+                    break
+                now = clock()
                 try:
-                    self.push_snapshot()
+                    mcast_changed = poll_change(0.0) if poll_change is not None else False
                 except OSError:
                     break
-                last_push = clock()
+                if mcast_changed or (now - last_push) >= self._heartbeat_interval_s:
+                    try:
+                        self.push_snapshot()
+                    except OSError:
+                        break
+                    last_push = clock()
+        finally:
+            self.revoke()
+            self.close()
 
     def revoke(self) -> None:
         """Push an immediate revoke frame and stop the serving loop."""
