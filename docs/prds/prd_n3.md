@@ -344,7 +344,10 @@ approving a workflow does not turn its text into host text.
 ## Concrete checkboxes and open decisions
 
 The order these are delivered in is in [prd_n](prd_n.md#delivery-order). The Human Inbox and the
-minimal crew pipeline come first.
+minimal crew pipeline come first. Backend Gate 1 design for `dashboard_surfaces` (`oc-ui@1` store
+and TOCTOU verification) and per-record-authorized `-o` MCP tools is documented in
+[N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md) (default-deny
+capability gates keep the project-scoped overlay decision below open).
 
 - [ ] Build the [workflow list, definition and run views](#4-workflow-views-and-change-review)
       (Wave 1) and the change review (Wave 2), from the
