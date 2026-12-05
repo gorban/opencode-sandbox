@@ -1027,16 +1027,22 @@ class Created:
     """Images made by this run, removed again unless the run succeeds."""
 
     def __init__(self, host):
-        self.host, self.ids, self.tags, self.cleanup_targets = host, [], [], []
+        self.host, self.ids, self.tags, self.cleanup_targets, self.failed_cleanup = host, [], [], [], []
 
     def remove(self, ids=None):
         if ids is None:
-            while self.cleanup_targets:
-                target = self.cleanup_targets.pop(0)
+            remaining = []
+            for target in list(self.cleanup_targets):
+                removed = False
                 try:
-                    self.host.podman(['rmi', target], timeout=300)
+                    result = self.host.podman(['rmi', target], timeout=300)
+                    removed = getattr(result, 'status', 1) == 0
                 except Exception:
-                    pass
+                    removed = False
+                if not removed:
+                    remaining.append(target)
+            self.cleanup_targets = remaining
+            self.failed_cleanup = list(remaining)
         for image in list(ids if ids is not None else self.ids):
             try:
                 # never --force: Podman then refuses while another name or a container holds the image, and the host
@@ -1471,6 +1477,11 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         return record
     except BaseException:
         created.remove()
+        if created.failed_cleanup:
+            sys.stderr.write(
+                'images.py: warning: failed to retire build cleanup targets: '
+                + ', '.join(created.failed_cleanup) + '\n'
+            )
         raise
     finally:
         shutil.rmtree(context, ignore_errors=True)

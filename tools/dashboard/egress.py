@@ -694,6 +694,8 @@ class RelaySession:
         return f'--network=ns:{self.sandbox_key}'
 
     def __enter__(self) -> RelaySession:
+        if self.with_build_shim and hasattr(self._box, 'require_direct_host_for_build_shim'):
+            self._box.require_direct_host_for_build_shim()
         self._dial_uid, self._host_netns_id = self._box.verify_egress_host_placement()
         self._box.check_mounts_conf()
         image_id = resolve_relay_image(self._box)
@@ -737,11 +739,13 @@ class RelaySession:
         deadline = time.monotonic() + 15.0
         shim_removed = True
         if self.with_build_shim:
+            shim_target = self.shim_cid or self.shim_name
             shim_removed = bool(_run_teardown_step(
-                lambda: self._box.remove_named(self.shim_name, deadline=deadline), deferred
+                lambda: self._box.remove_named(shim_target, deadline=deadline), deferred
             ))
+        relay_target = self.relay_cid or self.relay_name
         relay_removed = bool(_run_teardown_step(
-            lambda: self._box.remove_named(self.relay_name, deadline=deadline), deferred
+            lambda: self._box.remove_named(relay_target, deadline=deadline), deferred
         ))
         if self.dirs is not None and shim_removed and relay_removed:
             dirs_root, self.dirs = self.dirs.root, None

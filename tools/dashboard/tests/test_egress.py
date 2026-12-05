@@ -1,6 +1,7 @@
 """Unit and integration tests for Slice 1B: confined Placement 4-D oc_egress relay wiring in tools/dashboard."""
 
 import contextlib
+import io
 import ipaddress
 import json
 import os
@@ -8,6 +9,7 @@ import pathlib
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -486,9 +488,9 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                                 self.assertEqual(state['started'], [state['relay_cid']])
                     self.assertTrue(backend.closed)
                     self.assertTrue(state['servers'][0].revoked.wait(timeout=2.0))
-                    self.assertIn(relay.relay_name, state['removed'])
+                    self.assertIn(state['relay_cid'], state['removed'])
                     if with_shim:
-                        self.assertIn(relay.shim_name, state['removed'])
+                        self.assertIn(state['shim_cid'], state['removed'])
                         self.assertEqual(state['cleared'], [f'/run/user/{os.getuid()}/netns/netns-deadbeef'])
                     self.assertFalse((scratch / 'egress').exists())
                     relay.close()  # idempotent second close when dirs is already None
@@ -539,7 +541,7 @@ class RelaySessionLifecycleTests(BoundedTestCase):
                         with self.assertRaisesRegex(box.BoxError, expected):
                             with relay:
                                 pass
-                    self.assertIn(relay.relay_name, state['removed'])
+                    self.assertIn(relay.relay_cid or relay.relay_name, state['removed'])
                     self.assertFalse((scratch / 'egress').exists())
                 finally:
                     self._cleanup_state(state)
@@ -1277,6 +1279,27 @@ class RelayedStepsAndCanaryTests(StepCase):
                     expected_cmd=relay_cmd, session_label=self.session.label)
         box.remove_named(relay_name, deadline=time.monotonic() + 10)
 
+        # Active-generation recheck: if container is removed while verify_egress_container runs read-back,
+        # receipt publication is refused and the stale CID remains unstartable.
+        self.s.set_conf(good_relay_conf)
+        rc, out4, _ = box.run_command(box.host_command([box.PODMAN, *relay_argv]), timeout=30)
+        self.assertEqual(rc, 0)
+        relay_cid4 = out4.decode('ascii').strip()
+        real_loads2 = json.loads
+
+        def rm_during_oci_read(text, *a, **kw):
+            parsed = real_loads2(text, *a, **kw)
+            if isinstance(parsed, dict) and 'ociVersion' in parsed:
+                box.confirm_plan(box.GuardPlan(kind='rm', names=(relay_cid4,)), 0, b'')
+            return parsed
+
+        with mock.patch.object(box.json, 'loads', side_effect=rm_during_oci_read):
+            refused(self, box.verify_egress_container, relay_name, cid=relay_cid4, expected_network='pasta',
+                    expected_mcs=mcs, expected_seccomp=str(dirs.seccomp_path), expected_mounts=relay_mounts,
+                    expected_cmd=relay_cmd, session_label=self.session.label)
+        refused(self, box.host_command, [box.PODMAN, 'start', relay_cid4])
+        box.remove_named(relay_name, deadline=time.monotonic() + 10)
+
     def test_verify_egress_host_placement_binds_namespace_and_uid(self):
         st = os.stat('/proc/self/ns/net')
         self.s.set_conf({})
@@ -1351,11 +1374,41 @@ class RelayedStepsAndCanaryTests(StepCase):
                 with mock.patch.object(box.os, 'stat', side_effect=lambda p, *a, **kw: distinct_host_st if p == '/proc/self/ns/net' else (mismatched_proc_st if p == my_ns else real_stat(p, *a, **kw))):
                     with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
-                # Open failure and exited checks during _open_build_netns_fds refuse and close FDs cleanly.
+                # Open failure, poll ValueError (releasing acquired FDs), and exited checks refuse cleanly.
+                class _FakePoll:
+                    def __init__(self, results):
+                        self._results = list(results)
+                        self._idx = 0
+
+                    def register(self, _fd, _mask):
+                        return None
+
+                    def poll(self, _timeout):
+                        val = self._results[min(self._idx, len(self._results) - 1)]
+                        self._idx += 1
+                        if isinstance(val, BaseException):
+                            raise val
+                        return val
+
                 with mock.patch.object(box.os, 'pidfd_open', side_effect=OSError('no pidfd')):
                     with self.assertRaisesRegex(box.PodmanRefused, 'could not pin'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
-                with mock.patch.object(box.select, 'select', return_value=([1], [], [])):
+                opened_fds = []
+                real_pidfd_open = os.pidfd_open
+
+                def track_pidfd(p, flags):
+                    fd = real_pidfd_open(p, flags)
+                    opened_fds.append(fd)
+                    return fd
+
+                with mock.patch.object(box.os, 'pidfd_open', side_effect=track_pidfd), \
+                     mock.patch.object(box.select, 'poll', return_value=_FakePoll([ValueError('fd range')])):
+                    with self.assertRaisesRegex(box.PodmanRefused, 'could not pin'):
+                        box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
+                self.assertEqual(len(opened_fds), 1)
+                with self.assertRaises(OSError):
+                    os.fstat(opened_fds[0])  # acquired pidfd released in finally on ValueError
+                with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[(1, box.select.POLLIN)]])):
                     with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
 
@@ -1375,10 +1428,12 @@ class RelayedStepsAndCanaryTests(StepCase):
             refused(self, box.check_build_args, build_argv)
             reg.verified_egress[shim_name] = cid
 
-            # Retirement (pidfd readable), select OSError, start_ticks change, netns inode swap, stat OSError, and removed name all fail liveness.
-            with mock.patch.object(box.select, 'select', return_value=([binding.pidfd], [], [])):
+            # Retirement (pidfd readable), poll OSError/ValueError, start_ticks change, netns inode swap, stat OSError, and removed name all fail liveness.
+            with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[(binding.pidfd, box.select.POLLIN)]])):
                 refused(self, box.check_build_args, build_argv)
-            with mock.patch.object(box.select, 'select', side_effect=OSError('ebadf')):
+            with mock.patch.object(box.select, 'poll', return_value=_FakePoll([OSError('ebadf')])):
+                refused(self, box.check_build_args, build_argv)
+            with mock.patch.object(box.select, 'poll', return_value=_FakePoll([ValueError('bad fd')])):
                 refused(self, box.check_build_args, build_argv)
             real_open = open
             with mock.patch('builtins.open', side_effect=lambda p, *a, **kw: (_ for _ in ()).throw(OSError('gone')) if p == f'/proc/{my_pid}/stat' else real_open(p, *a, **kw)):
@@ -1407,6 +1462,18 @@ class RelayedStepsAndCanaryTests(StepCase):
             os.fstat(leftover.pidfd)
         with self.assertRaises(OSError):
             os.fstat(leftover.netns_fd)
+
+        # Direct-host guard fails fast before provisioning when wrapped inside distrobox (`use_wrapper() == True`).
+        with box.isolated_registry(keep_fake=False):
+            with mock.patch.object(box, 'use_wrapper', return_value=True):
+                refused(self, box.require_direct_host_for_build_shim)
+                with mock.patch.object(box, 'reap') as reap_mock:
+                    refused(self, box.cmd_image, ['build', 'userspace'])
+                    reap_mock.assert_not_called()
+                relay_devbox = egress.RelaySession(box, 'image-build-userspace', self.session, with_build_shim=True)
+                with mock.patch.object(box, 'verify_egress_host_placement') as probe_mock:
+                    refused(self, relay_devbox.__enter__)
+                    probe_mock.assert_not_called()
 
         # Real-mode start() rebinds `--network=ns:<key>` to owned fd-passed `--network=ns:/proc/self/fd/<dup_fd>`!
         # Execute through the active fake host binary under keep_fake=True while holding real pidfd + netns_fd.
@@ -1469,7 +1536,8 @@ class RelayedStepsAndCanaryTests(StepCase):
                     box.start(wrapped_cmd.argv, env=wrapped_cmd.env)
 
                 # TOCTOU retirement between _judge and _prepare_build_netns_launch fails closed.
-                with mock.patch.object(box.select, 'select', side_effect=[([], [], []), ([live_binding.pidfd], [], [])]):
+                toctou_poller = _FakePoll([[], [(live_binding.pidfd, box.select.POLLIN)]])
+                with mock.patch.object(box.select, 'poll', return_value=toctou_poller):
                     with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity before podman build'):
                         box.start(real_build_cmd.argv, env=real_build_cmd.env)
 
@@ -1496,7 +1564,7 @@ class RelayedStepsAndCanaryTests(StepCase):
                 with open(iid_path, 'w', encoding='ascii') as f:
                     f.write(built_id + '\n')
                 plan = box.GuardPlan(kind='build', tags=(temp_tag,), iidfile=iid_path, build_netns_binding=live_binding)
-                with mock.patch.object(box.select, 'select', return_value=([live_binding.pidfd], [], [])):
+                with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[(live_binding.pidfd, box.select.POLLIN)]])):
                     with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity') as caught:
                         box.confirm_plan(plan, 0, b'')
                 self.assertEqual(caught.exception.cleanup_targets, (temp_tag, built_id))
@@ -1507,6 +1575,40 @@ class RelayedStepsAndCanaryTests(StepCase):
                 refused(self, box.host_command, [box.PODMAN, 'tag', built_id, 'localhost/oc-dashboard-userspace:latest'], wrapper=False)
                 box.host_command([box.PODMAN, 'rmi', temp_tag], wrapper=False)
                 box.host_command([box.PODMAN, 'rmi', built_id], wrapper=False)
+
+                # Failed/timed-out build (nonzero status) also records cleanup-only custody and consumes IID file.
+                built_id2 = '66' * 32
+                temp_tag2 = 'localhost/oc-dashboard-probe-z:t'
+                with open(iid_path, 'w', encoding='ascii') as f:
+                    f.write(built_id2 + '\n')
+                box.confirm_plan(box.GuardPlan(kind='build', tags=(temp_tag2,), iidfile=iid_path), 124, b'')
+                self.assertFalse(os.path.exists(iid_path))
+                refused(self, box.host_command, [box.PODMAN, 'tag', built_id2, 'localhost/oc-dashboard-userspace:latest'], wrapper=False)
+                box.host_command([box.PODMAN, 'rmi', temp_tag2], wrapper=False)
+                box.host_command([box.PODMAN, 'rmi', built_id2], wrapper=False)
+
+                # Interrupted build (KeyboardInterrupt during run_command) kills child, settles it, consumes IID, and attaches cleanup_targets!
+                built_id3 = '55' * 32
+                self.s.set_conf({'build_output': built_id3})
+                with open(iid_path, 'w', encoding='ascii') as f:
+                    f.write(built_id3 + '\n')
+                popen_cls = type(proc)
+                orig_comm = popen_cls.communicate
+                interrupted = [False]
+
+                def interrupt_once(self_proc, *a, **kw):
+                    if not interrupted[0]:
+                        interrupted[0] = True
+                        raise KeyboardInterrupt('user_cancel')
+                    return orig_comm(self_proc, *a, **kw)
+
+                with mock.patch.object(popen_cls, 'communicate', interrupt_once):
+                    with self.assertRaises(KeyboardInterrupt) as ki:
+                        box.run_command(real_build_cmd, timeout=30)
+                self.assertEqual(ki.exception.cleanup_targets, (guard_tests.BUILD_TAG, built_id3))
+                self.assertFalse(os.path.exists(iid_path))
+                box.host_command([box.PODMAN, 'rmi', built_id3], wrapper=False)
+                self.s.set_conf({})
 
                 # Passing confirm_plan records tags when binding is still live (and for --network=none builds).
                 box.confirm_plan(box.GuardPlan(kind='build', tags=(temp_tag,), build_netns_binding=live_binding), 0, b'')
@@ -1773,12 +1875,22 @@ class ImagesBuildEgressTests(test_images.Base):
                 return super().podman(args, **kwargs)
 
         host = FailingConfinementHost(self.tmp, specs=[test_images.userspace_files()])
-        with self.assertRaisesRegex(box.PodmanRefused, 'post-build confinement failed'):
-            test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sys, 'stderr', stderr_buf):
+            with self.assertRaisesRegex(box.PodmanRefused, 'post-build confinement failed'):
+                test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
         self.assertEqual(len(rmi_calls), 2)
         self.assertTrue(rmi_calls[0].startswith('localhost/oc-dashboard-userspace:build-'))
         self.assertEqual(rmi_calls[1], built_id)
+        self.assertIn(built_id, stderr_buf.getvalue())
         self.assertEqual(list(self.directory.rglob('*.iid')), [])
+
+        # Nonzero `rmi` status also retains failed cleanup target on Created.
+        created = images.Created(types.SimpleNamespace(podman=lambda _a, timeout=0: box.HostResult(1, b'', b'in use')))
+        created.cleanup_targets.append(built_id)
+        created.remove()
+        self.assertEqual(created.cleanup_targets, [built_id])
+        self.assertEqual(created.failed_cleanup, [built_id])
 
         # Plain exception without cleanup_targets still cleans up iidfile and leaves cleanup_targets empty.
         class PlainFailHost(test_images.FakeHost):

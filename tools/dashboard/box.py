@@ -881,38 +881,47 @@ def _close_netns_binding(binding):
                 os.close(fd)
 
 
+def _pidfd_readable(pidfd):
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
 def _open_build_netns_fds(key, pid, host_netns_id):
     pidfd = netns_fd = -1
+    transferred = False
     proc_ns_path = f'{PROC_PREFIX}{pid}{NETNS_SUFFIX}'
     try:
-        pidfd = os.pidfd_open(pid, os.PIDFD_NONBLOCK)
-        netns_fd = os.open(key, os.O_RDONLY | os.O_CLOEXEC)
-        fst = os.fstat(netns_fd)
-        st = os.stat(key)
-        proc_st = os.stat(proc_ns_path)
-        self_st = os.stat(f'{PROC_PREFIX}self{NETNS_SUFFIX}')
-        ticks = _start_ticks(pid)
-        alive = not select.select([pidfd], [], [], 0)[0]
-    except OSError as exc:
-        _close_netns_binding(_BuildNetnsBinding(key, 0, '', '', pid, None, pidfd, netns_fd, 0, 0))
-        guard_refuse(f'could not pin build egress shim namespace: {exc.__class__.__name__}')
-    ns_id = (fst.st_dev, fst.st_ino)
-    if not alive or ticks is None or (st.st_dev, st.st_ino) != ns_id or (proc_st.st_dev, proc_st.st_ino) != ns_id:
-        _close_netns_binding(_BuildNetnsBinding(key, 0, '', '', pid, None, pidfd, netns_fd, 0, 0))
-        guard_refuse('the build egress shim exited or its SandboxKey does not match /proc/<pid>/ns/net')
-    if ns_id == (self_st.st_dev, self_st.st_ino) or (host_netns_id is not None and ns_id == host_netns_id):
-        _close_netns_binding(_BuildNetnsBinding(key, 0, '', '', pid, None, pidfd, netns_fd, 0, 0))
-        guard_refuse('the build egress shim namespace matches the host network namespace')
-    return ticks, pidfd, netns_fd, fst.st_dev, fst.st_ino
+        try:
+            pidfd = os.pidfd_open(pid, os.PIDFD_NONBLOCK)
+            netns_fd = os.open(key, os.O_RDONLY | os.O_CLOEXEC)
+            fst = os.fstat(netns_fd)
+            st = os.stat(key)
+            proc_st = os.stat(proc_ns_path)
+            self_st = os.stat(f'{PROC_PREFIX}self{NETNS_SUFFIX}')
+            ticks = _start_ticks(pid)
+            alive = not _pidfd_readable(pidfd)
+        except (OSError, ValueError) as exc:
+            guard_refuse(f'could not pin build egress shim namespace: {exc.__class__.__name__}')
+        ns_id = (fst.st_dev, fst.st_ino)
+        if not alive or ticks is None or (st.st_dev, st.st_ino) != ns_id or (proc_st.st_dev, proc_st.st_ino) != ns_id:
+            guard_refuse('the build egress shim exited or its SandboxKey does not match /proc/<pid>/ns/net')
+        if ns_id == (self_st.st_dev, self_st.st_ino) or (host_netns_id is not None and ns_id == host_netns_id):
+            guard_refuse('the build egress shim namespace matches the host network namespace')
+        transferred = True
+        return ticks, pidfd, netns_fd, fst.st_dev, fst.st_ino
+    finally:
+        if not transferred:
+            _close_netns_binding(_BuildNetnsBinding(key, 0, '', '', pid, None, pidfd, netns_fd, 0, 0))
 
 
 def _netns_pid_alive(binding):
     if binding.pidfd < 0:
         return True
     try:
-        if select.select([binding.pidfd], [], [], 0)[0]:
+        if _pidfd_readable(binding.pidfd):
             return False
-    except OSError:
+    except (OSError, ValueError):
         return False
     return _start_ticks(binding.pid) == binding.start_ticks
 
@@ -1002,11 +1011,16 @@ def _rewrite_build_netns_argv(words, key, fd):
     exact_eq = f'{NETWORK_PREFIX}ns:{key}'
     exact_val = f'ns:{key}'
     out = list(words)
+    rewritten = 0
     for i, word in enumerate(out):
         if word == exact_eq:
             out[i] = f'{NETWORK_PREFIX}{fd_ns}'
+            rewritten += 1
         elif word == exact_val and i > 0 and out[i - 1] == '--network':
             out[i] = fd_ns
+            rewritten += 1
+    if rewritten != 1:
+        guard_refuse('build egress shim network flag could not be bound to its pinned descriptor')
     return tuple(out)
 
 
@@ -2970,33 +2984,52 @@ def _read_iidfile(path):
     return text if _IMAGE_ID.fullmatch(text) else ''
 
 
-def _confirm_build(plan):
-    """A build that succeeded: consume its IID file, verify any exact pinned build shim netns survived, then record
-    publication custody. If post-build confinement fails, record cleanup-only custody (never publication authority)
-    for temporary tags and the built image ID before raising."""
+def _record_build_cleanup_custody(plan):
+    """Consume any IID file from a failed, timed-out, or interrupted build and record cleanup-only custody
+    (admitted by `rmi`, never `tag`) for temporary tags and the built image ID."""
+    if not isinstance(plan, GuardPlan) or plan.kind != 'build':
+        return ()
     identifier = _read_iidfile(plan.iidfile)
-    if plan.build_netns_binding is not None and not _build_netns_binding_alive(plan.build_netns_binding):
-        targets = tuple(plan.tags) + ((identifier,) if identifier else ())
+    targets = tuple(plan.tags) + ((identifier,) if identifier else ())
+    if targets:
         with _REGISTRY.lock:
             _REGISTRY.cleanup_images.update(targets)
+    return targets
+
+
+def _confirm_build(plan):
+    """A build that succeeded: verify any exact pinned build shim netns survived before granting publication
+    custody. If post-build confinement fails, record cleanup-only custody and consume the IID file first."""
+    if plan.build_netns_binding is not None and not _build_netns_binding_alive(plan.build_netns_binding):
+        targets = _record_build_cleanup_custody(plan)
         exc = PodmanRefused('refused: Podman guard: the build egress shim retired or changed namespace identity during podman build', 1)
         exc.cleanup_targets = targets
         raise exc
+    identifier = _read_iidfile(plan.iidfile)
     with _REGISTRY.lock:
         _REGISTRY.tags.update(plan.tags)
     if identifier:
         _record_image(identifier)
 
 
-def _confirm_egress_create(names, last):
+def _confirm_create_plan(names, last):
+    """Atomically classify egress container CIDs and register created container ownership under one lock."""
     has_cid = bool(CONTAINER_ID.fullmatch(last))
-    for cname in names:
-        if _is_egress_container_name(cname):
-            _invalidate_egress_receipt(cname)
-            if has_cid:
-                with _REGISTRY.lock:
+    with _REGISTRY.lock:
+        for cname in names:
+            if _is_egress_container_name(cname):
+                _invalidate_egress_receipt(cname)
+                if has_cid:
                     _REGISTRY.egress_cids[last] = cname
                     _REGISTRY.egress_name_cids[cname] = last
+        _record_container(*names)
+        if has_cid:
+            _record_container(last)
+
+
+def _confirm_rm_plan(names):
+    for target in names:
+        _invalidate_egress_receipt(target)
 
 
 def confirm_plan(plan, status, out):
@@ -3006,17 +3039,16 @@ def confirm_plan(plan, status, out):
     text = (out or b'').decode('ascii', 'replace').strip().splitlines()
     last = text[-1].strip().removeprefix('sha256:') if text else ''
     if plan.kind == 'create' and status == 0:
-        _record_container(*plan.names)
-        if CONTAINER_ID.fullmatch(last):
-            _record_container(last)
-        _confirm_egress_create(plan.names, last)
+        _confirm_create_plan(plan.names, last)
     elif plan.kind == 'rm':
-        for target in plan.names:
-            _invalidate_egress_receipt(target)
+        _confirm_rm_plan(plan.names)
     elif plan.kind == 'run' and status not in (125, 127):
         _record_container(*plan.names)
-    elif plan.kind == 'build' and status == 0:
-        _confirm_build(plan)
+    elif plan.kind == 'build':
+        if status == 0:
+            _confirm_build(plan)
+        else:
+            _record_build_cleanup_custody(plan)
     elif plan.kind == 'mount' and status == 0 and _abs_path(last) and '\n' not in last:
         with _REGISTRY.lock:
             _REGISTRY.mounts.add(last)                    # the path Podman printed for an image this lane mounted: the tree hasher may read it
@@ -4048,7 +4080,8 @@ def kill_group(proc, number=signal.SIGKILL):
 
 
 def run_command(command, *, timeout, stdin=None, cwd=None):
-    """Run a built command to completion. Returns (status, stdout, stderr); a timeout kills the whole group and returns 124."""
+    """Run a built command to completion. Returns (status, stdout, stderr); timeout or interruption settles the
+    whole child process group before accounting for cleanup custody."""
     try:
         proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
@@ -4061,6 +4094,13 @@ def run_command(command, *, timeout, stdin=None, cwd=None):
         out, err = proc.communicate()
         confirm_plan(proc.guard_plan, 124, out)
         return 124, out or b'', err or b''
+    except BaseException as exc:
+        kill_group(proc)
+        proc.communicate()
+        targets = _record_build_cleanup_custody(proc.guard_plan)
+        if targets:
+            exc.cleanup_targets = targets
+        raise
     confirm_plan(proc.guard_plan, proc.returncode, out)
     return proc.returncode, out, err
 
@@ -6738,8 +6778,18 @@ def verify_egress_container(name, *, cid, expected_network, expected_mcs, expect
     if problems:
         refuse(f'refused: {name} differs from the confined egress specification (' + ascii('; '.join(problems[:4])) + ')')
     with _REGISTRY.lock:
-        _REGISTRY.verified_egress[name] = cid
+        still_active = _REGISTRY.egress_cids.get(cid) == name and _REGISTRY.egress_name_cids.get(name) == cid
+        if still_active:
+            _REGISTRY.verified_egress[name] = cid
+    if not still_active:
+        refuse(f'refused: container ID {ascii(cid)} is no longer the active created container for {name}')
     return cid
+
+
+def require_direct_host_for_build_shim():
+    """Fail closed before provisioning when a build shim would run across distrobox-host-exec."""
+    if use_wrapper() and _REGISTRY.fake is None:
+        refuse('refused: `box.py image build` requires direct host execution (cannot fd-pass the build egress shim netns across distrobox-host-exec)')
 
 
 def create_box(spec, *, extra_env=(), timeout=60.0, session=None, egress_security=None, **context):
@@ -7303,6 +7353,7 @@ def cmd_image(argv):
         if action == 'verify':
             record = images.verify(kind, host=HostRunner())
         else:
+            require_direct_host_for_build_shim()
             toolchain = import_lane('toolchain')
             egress = import_lane('egress')
             try:
