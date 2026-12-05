@@ -1888,9 +1888,12 @@ def compute_wave2_stage_contracts_digest(
 
 
 def _ct_utf8_eq(actual: object, expected: str) -> bool:
-    return type(actual) is str and hmac.compare_digest(
-        actual.encode("utf-8"), expected.encode("utf-8")
-    )
+    if type(actual) is not str:
+        return False
+    try:
+        return hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 def verify_wave2_derived_plan_fields(plan: CompiledWave2StatechartPlan) -> None:

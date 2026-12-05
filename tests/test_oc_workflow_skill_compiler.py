@@ -1608,6 +1608,12 @@ max_bytes = 256
             compile_workflow_skill(drifted_desc_plan, source_provenance="built-in")
         self.assertEqual(ctx_desc.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
+        # P3-2: Non-canonical top-level plan field (e.g. NaN) fails closed with ERR_PLAN_DIGEST_MISMATCH
+        nan_top_plan = replace(base_plan, workflow_rev=float("nan"))
+        with self.assertRaises(WorkflowPolicyError) as ctx_nan_top:
+            compile_workflow_skill(nan_top_plan, source_provenance="built-in")
+        self.assertEqual(ctx_nan_top.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
         # 6. Custom route catalog: fails closed with catalog=None or missing route, succeeds with matching catalog
         from oc_workflow.statechart_v2 import RoutePoolEntry
 
@@ -1740,8 +1746,8 @@ entries = [{ route_id = "synthetic:subagent-v2", reasoning_effort = "low", max_r
             compile_workflow_skill(bad_join_plan, source_provenance="built-in")
         self.assertEqual(ctx_join.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
-        # (e) S-P3-1: Forged non-str or non-ASCII digests fail closed with ERR_PLAN_DIGEST_MISMATCH (never TypeError)
-        for bad_digest in (123, "é" * 64):
+        # (e) S-P3-1 / G-P3-1: Forged non-str, non-ASCII, or lone-surrogate digests fail closed with ERR_PLAN_DIGEST_MISMATCH
+        for bad_digest in (123, "é" * 64, "\ud800" * 64):
             bad_sc = replace(base_plan, stage_contracts_digest=bad_digest)
             with self.assertRaises(WorkflowPolicyError) as ctx_sc:
                 compile_workflow_skill(bad_sc, source_provenance="built-in")
@@ -1895,6 +1901,7 @@ entries = [{ route_id = "synthetic:subagent-v2", reasoning_effort = "low", max_r
         for bad_rt_plan in (
             replace(base_plan, stage_contracts_digest=123),
             replace(base_plan, stage_contracts_digest="é" * 64),
+            replace(base_plan, stage_contracts_digest="\ud800" * 64),
             bad_body_digest_plan,
             non_canon_body_plan,
             bad_wpd_plan,

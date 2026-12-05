@@ -435,9 +435,12 @@ def _collect_wave2_stage_pools_and_caps(
 
 
 def _const_eq_str(actual: object, expected: str) -> bool:
-    return type(actual) is str and hmac.compare_digest(
-        actual.encode(_UTF8), expected.encode(_UTF8)
-    )
+    if type(actual) is not str:
+        return False
+    try:
+        return hmac.compare_digest(actual.encode(_UTF8), expected.encode(_UTF8))
+    except UnicodeEncodeError:
+        return False
 
 
 def _verify_wave2_route_pools_digest(
@@ -509,7 +512,13 @@ def _assert_wave2_plan_integrity(
     }
     if _K_ORCHESTRATOR_SKILL in plan.plan_body:
         expected_body[_K_ORCHESTRATOR_SKILL] = plan.plan_body[_K_ORCHESTRATOR_SKILL]
-    if canonical_json_bytes(dict(plan.plan_body)) != canonical_json_bytes(expected_body):
+    try:
+        body_matches = canonical_json_bytes(dict(plan.plan_body)) == canonical_json_bytes(expected_body)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH, f"Non-canonical plan fields: {exc}"
+        ) from exc
+    if not body_matches:
         raise WorkflowPolicyError(
             ERR_PLAN_DIGEST_MISMATCH,
             "Compiled Wave 2 plan fields disagree with plan_body",
