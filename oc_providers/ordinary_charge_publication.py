@@ -23,10 +23,12 @@ _STAGE = "ordinary-exposure-next-v1.jsonl"
 _NAMES = (reservation._LOCK, _ACTIVE, _STAGE)
 _MAX_BYTES = reservation._MAX_BYTES
 _Redacted = reservation._Redacted
+_SPENT_DOMAIN = "ordinary-exposure-spent-checkpoint-v1"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _SpentCheckpoint(_Redacted):
+    predecessor_sequence: int
     sequence: int
     seal: str
     reservation_commit: str
@@ -113,6 +115,7 @@ class _HistoryReadback(_Redacted):
     lease: _Lease
     prior: reservation._WitnessHead
     receipt: _FirstWriteReceipt
+    spent_predecessor_sequence: int
     spent: _SpentCheckpoint
     terminal_attribution: str
     terminal_charge: str
@@ -178,9 +181,19 @@ def _identities(values: tuple[ObjectIdentity, ...]) -> bool:
     return True
 
 
-def _validate_spent(spent: _SpentCheckpoint) -> None:
-    _require(type(spent) is _SpentCheckpoint and number(spent.sequence, 0)
+def _validate_spent(spent: _SpentCheckpoint, prior: reservation._WitnessHead) -> None:
+    _require(type(spent) is _SpentCheckpoint and number(spent.predecessor_sequence, 0)
+             and number(spent.sequence) and spent.sequence == spent.predecessor_sequence + 1
              and all(_digest(value) for value in (spent.seal, spent.reservation_commit, spent.predecessor_commit)))
+    base = prior.proposal.base
+    pool = prior.proposal.pool
+    _require((spent.reservation_commit, spent.predecessor_commit) == (prior.commit_id, base.commit_id))
+    # This checks content binding only. The separate history port authenticates the predecessor and current seal.
+    expected = reservation._commitment(_SPENT_DOMAIN, [
+        1, pool.scope, base.cohort, pool.units, pool.window, pool.epoch,
+        spent.predecessor_sequence, spent.sequence, spent.predecessor_commit, spent.reservation_commit,
+    ])
+    _require(spent.seal == expected)
 
 
 def _validate_receipt(receipt: _FirstWriteReceipt) -> None:
@@ -210,6 +223,9 @@ def _validate_origin(transition: _Transition, candidate: _ChargedCandidate) -> N
     recorded, proposal = receipt.recorded_reservation, prior.proposal
     _require((proposal.generation, proposal.grant_commitment)
              == (receipt.binding.registration.generation, receipt.grant_commitment))
+    _require(proposal.owner_commitment == reservation._commitment(
+        "ordinary-exposure-owner-v1", [receipt.owner_instance, proposal.generation, proposal.submission_commitment],
+    ))
     base = proposal.base
     _require(_same_window(base.pool, proposal.pool) and proposal.pool.revision == base.pool.revision + 1
              and base.pool.snapshot_digest != proposal.pool.snapshot_digest and base.file_sha256 != proposal.file_sha256)
@@ -218,24 +234,39 @@ def _validate_origin(transition: _Transition, candidate: _ChargedCandidate) -> N
     _require((candidate.operation, candidate.prior_reservation_commit, candidate.prior_file_sha256,
               candidate.prior_frame_sha256, candidate.before)
              == (recorded.operation, recorded.commit_id, recorded.file_sha256, recorded.frame_sha256, recorded.pool))
-    _validate_spent(transition.spent)
-    _require((transition.spent.reservation_commit, transition.spent.predecessor_commit)
-             == (recorded.commit_id, proposal.base.commit_id))
+    _validate_spent(transition.spent, prior)
 
 
-def _input_digests(transition: _Transition) -> tuple[str, ...]:
+def _purpose_digests(transition: _Transition) -> tuple[str, ...]:
+    receipt = transition.receipt
+    return (
+        transition.prior.proposal.base.commit_id, transition.prior.commit_id, transition.spent.seal,
+        transition.terminal_attribution, transition.terminal_charge, receipt.operation,
+        receipt.original_worker_transfer_commitment,
+    )
+
+
+def _remaining_digests(transition: _Transition) -> tuple[str, ...]:
     receipt, proposal = transition.receipt, transition.prior.proposal
     route = receipt.binding
     optional = () if route.exposure_digest is None else (route.exposure_digest,)
     return (
-        transition.prior.commit_id, proposal.base.commit_id, receipt.operation, receipt.first_write_receipt,
-        receipt.provider_application_sha256, receipt.original_worker_transfer_commitment, receipt.grant_commitment,
+        receipt.first_write_receipt, receipt.provider_application_sha256, receipt.grant_commitment,
         receipt.endpoint_commitment, proposal.owner_commitment, proposal.submission_commitment,
-        proposal.grant_commitment, proposal.base.file_sha256, proposal.base.pool.snapshot_digest,
+        proposal.base.file_sha256, proposal.base.pool.snapshot_digest,
         proposal.frame_sha256, transition.before.snapshot_digest, transition.after.snapshot_digest,
-        transition.old.sha256, transition.new.sha256, transition.terminal_attribution, transition.terminal_charge,
-        transition.spent.seal, route.config_digest, route.placement_digest, *optional,
+        transition.old.sha256, transition.new.sha256, route.config_digest, route.placement_digest, *optional,
     )
+
+
+def _validate_digests(transition: _Transition) -> None:
+    roles, other = _purpose_digests(transition), _remaining_digests(transition)
+    _require(all(_digest(value) for value in (*roles, *other)))
+    distinct = set(roles)
+    _require(len(distinct) == len(roles) and distinct.isdisjoint(other))
+    base = transition.prior.proposal.base
+    _require(transition.after.snapshot_digest not in (transition.before.snapshot_digest, base.pool.snapshot_digest)
+             and transition.new.sha256 not in (transition.old.sha256, base.file_sha256))
 
 
 def _validate_transition(transition: _Transition, candidate: _ChargedCandidate) -> None:
@@ -256,8 +287,7 @@ def _validate_transition(transition: _Transition, candidate: _ChargedCandidate) 
              and digest(candidate.base) == transition.new.sha256 == candidate.base_sha256
              and transition.old.sha256 == candidate.prior_file_sha256
              and transition.terminal_charge == candidate.terminal_charge_commitment)
-    _require(all(_digest(value) for value in _input_digests(transition)))
-    _require(transition.prior.commit_id != transition.prior.proposal.base.commit_id)
+    _validate_digests(transition)
 
 
 def _step_commit(transition: _Transition, phase: _Phase, inspection: str | None, previous: str) -> str:
@@ -282,7 +312,7 @@ def _validate_record(record: _WitnessRecord, transition: _Transition, candidate:
     _validate_transition(record.transition, candidate)
     _require(record.transition == transition)
     previous = transition.prior.commit_id
-    seen = set(_input_digests(transition))
+    seen = set((*_purpose_digests(transition), *_remaining_digests(transition)))
     phase_edge = (None, False)
     for step in record.history:
         _require(type(step) is _Step and type(step.phase) is _Phase
@@ -295,8 +325,8 @@ def _validate_record(record: _WitnessRecord, transition: _Transition, candidate:
         previous, phase_edge = step.commit, next_edge
 
 
-def _readback_identities(pair: _PairReadback, lease: _Lease) -> tuple[ObjectIdentity, ...]:
-    _require(type(pair) is _PairReadback and pair.lease is lease and pair.no_follow is True)
+def _readback_identities(pair: _PairReadback) -> tuple[ObjectIdentity, ...]:
+    _require(pair.no_follow is True)
     descriptors = (pair.directory, pair.lock, pair.old, pair.new)
     for value in descriptors:
         _require(type(value) is _DescriptorReadback)
@@ -307,6 +337,15 @@ def _readback_identities(pair: _PairReadback, lease: _Lease) -> tuple[ObjectIden
     _require(type(pair.old_bytes) is bytes and len(pair.old_bytes) <= _MAX_BYTES + 1
              and type(pair.new_bytes) is bytes and len(pair.new_bytes) <= _MAX_BYTES + 1)
     return pins
+
+
+def _validate_history(observed: _HistoryReadback) -> None:
+    reservation._check_head(observed.prior)
+    _validate_receipt(observed.receipt)
+    _validate_spent(observed.spent, observed.prior)
+    _require(number(observed.spent_predecessor_sequence, 0)
+             and observed.spent_predecessor_sequence == observed.spent.predecessor_sequence
+             and _digest(observed.terminal_attribution) and _digest(observed.terminal_charge))
 
 
 def _descriptor_matches(pair: _PairReadback, fds: _Descriptors, uid: int) -> bool:
@@ -336,19 +375,21 @@ class _PublicationAttempt:
     attribution owners. Filesystem evidence never stands in for their readback.
     """
 
-    __slots__ = ("_transition", "_candidate", "_lease", "_fds", "_ports", "_used", "_poisoned", "_last")
+    __slots__ = ("_transition", "_candidate", "_lease", "_fds", "_ports", "_pid", "_thread",
+                 "_used", "_poisoned", "_last")
 
     def __init__(self, transition: _Transition, candidate: _ChargedCandidate,
                  lease: _Lease, fds: _Descriptors, ports: _Ports, /):
         self._transition, self._candidate = transition, candidate
         self._lease, self._fds, self._ports = lease, fds, ports
+        self._pid, self._thread = getpid(), current_thread()
         self._used = self._poisoned = False
         self._last = 0
 
     def _actor(self) -> None:
         lease = self._lease
-        _require(type(lease) is _Lease and number(lease.pid) and lease.pid == getpid()
-                 and lease.thread is current_thread() and not self._poisoned)
+        _require(type(lease) is _Lease and number(lease.pid) and lease.pid == self._pid == getpid()
+                 and lease.thread is self._thread is current_thread() and not self._poisoned)
 
     def _burn(self) -> None:
         self._actor()
@@ -414,7 +455,11 @@ class _PublicationAttempt:
 
     def _pair(self, *, exchanged: bool) -> None:
         pair = self._call(self._ports.inspect_pair, self._fds, _NAMES, _MAX_BYTES + 1)
-        actual = _readback_identities(pair, self._lease)
+        _require(type(pair) is _PairReadback and pair.lease is self._lease)
+        try:
+            actual = _readback_identities(pair)
+        except Exception:
+            raise _Contradiction() from None
         t = self._transition
         expected = (t.directory, t.lock, t.old.identity, t.new.identity)
         active, stage = (t.new.identity, t.old.identity) if exchanged else (t.old.identity, t.new.identity)
@@ -428,10 +473,10 @@ class _PublicationAttempt:
     def _history(self) -> None:
         observed = self._call(self._ports.read_history, self._lease)
         _require(type(observed) is _HistoryReadback and observed.lease is self._lease)
-        reservation._check_head(observed.prior)
-        _validate_receipt(observed.receipt)
-        _validate_spent(observed.spent)
-        _require(_digest(observed.terminal_attribution) and _digest(observed.terminal_charge))
+        try:
+            _validate_history(observed)
+        except Exception:
+            raise _Contradiction() from None
         t = self._transition
         if (observed.prior, observed.receipt, observed.spent, observed.terminal_attribution, observed.terminal_charge) != (
             t.prior, t.receipt, t.spent, t.terminal_attribution, t.terminal_charge,

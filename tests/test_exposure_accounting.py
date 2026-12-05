@@ -705,9 +705,11 @@ class _PublicationCase:
         candidate = charged._build_charged_candidate(held, usage)
         identities = tuple(ObjectIdentity("fixture-mount", 1, inode, f"object-{inode}") for inode in range(1, 5))
         directory, lock, old, new = identities
+        self.spent_predecessor_sequence = 36
         spent = publication._SpentCheckpoint(
-            37, sha256(b"external spent seal").hexdigest(), held.witness.commit_id, held.witness.proposal.base.commit_id,
+            self.spent_predecessor_sequence, 37, "0" * 64, held.witness.commit_id, held.witness.proposal.base.commit_id,
         )
+        spent = replace(spent, seal=self.checkpoint_seal(candidate.before, held.intent.cohort, spent))
         self.transition = publication._Transition(
             held.receipt, held.witness, candidate.before, candidate.after, usage.terminal_evidence_sha256,
             candidate.terminal_charge_commitment, directory, lock,
@@ -728,6 +730,13 @@ class _PublicationCase:
         self.history_observation = {}
         self.read_override = None
         self.live = True
+
+    @staticmethod
+    def checkpoint_seal(pool, cohort, spent):
+        record = [1, pool.scope, cohort, pool.units, pool.window, pool.epoch,
+                  spent.predecessor_sequence, spent.sequence, spent.predecessor_commit, spent.reservation_commit]
+        encoded = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+        return sha256(b"ordinary-exposure-spent-checkpoint-v1\0" + encoded).hexdigest()
 
     def attempt(self, **lease_changes):
         self.owner_count += 1
@@ -803,7 +812,8 @@ class _PublicationCase:
             raise AssertionError("history used unexpected lease")
         t = self.transition
         return replace(publication._HistoryReadback(
-            lease, t.prior, t.receipt, t.spent, t.terminal_attribution, t.terminal_charge,
+            lease, t.prior, t.receipt, self.spent_predecessor_sequence, t.spent, t.terminal_attribution,
+            t.terminal_charge,
         ), **self.history_observation)
 
     def sync(self, fd):
@@ -922,24 +932,26 @@ class ChargePublicationTests(unittest.TestCase):
                 self.assertEqual(case.exchange_count, 1)
 
     def test_all_sync_failures_block_progress_in_normal_and_recovery_phases(self):
-        for phase in ("recorded", "prepared-inspection", "exchange_armed-inspection"):
+        cases = (
+            ("recorded", None),
+            ("prepared-inspection", ("advance", "prepared")),
+            ("exchange_armed-inspection", None),
+            ("exchange_armed-inspection", ("exchange", "exchange_armed")),
+        )
+        for phase, recover_from in cases:
             for fd in (41, 44):
-                for recovering in (False, True) if phase == "exchange_armed-inspection" else (False,):
-                    with self.subTest(phase=phase, fd=fd, recovering=recovering):
-                        case = _PublicationCase(self)
-                        if phase == "prepared-inspection":
-                            case.faults[("advance", "prepared")] = (True, False)
-                            self.refuse(case.attempt())
-                        if recovering:
-                            case.faults[("exchange", "exchange_armed")] = (True, False)
-                            self.refuse(case.attempt())
-                        case.faults[("sync", fd, phase)] = False
+                with self.subTest(phase=phase, fd=fd, recover_from=recover_from):
+                    case = _PublicationCase(self)
+                    if recover_from is not None:
+                        case.faults[recover_from] = (True, False)
                         self.refuse(case.attempt())
-                        self.assertIn(("sync", fd, phase), case.trace)
-                        if fd == 44:
-                            self.assertNotIn(("sync", 41, phase), case.trace)
-                        self.assertNotIn(("advance", "committed"), case.trace)
-                        self.assertEqual(case.exchange_count, int(phase == "exchange_armed-inspection"))
+                    case.faults[("sync", fd, phase)] = False
+                    self.refuse(case.attempt())
+                    self.assertIn(("sync", fd, phase), case.trace)
+                    if fd == 44:
+                        self.assertNotIn(("sync", 41, phase), case.trace)
+                    self.assertNotIn(("advance", "committed"), case.trace)
+                    self.assertEqual(case.exchange_count, int(phase == "exchange_armed-inspection"))
 
     def test_durable_quarantine_stays_closed_when_the_files_later_look_right(self):
         case = _PublicationCase(self)
@@ -981,7 +993,7 @@ class ChargePublicationTests(unittest.TestCase):
                 self.assertEqual(case.exchange_count, 0)
 
     def test_wrong_inode_mount_or_history_is_quarantined_under_a_mark(self):
-        for control in ("inode", "mount", "advanced", "regressed", "checkpoint", "terminal"):
+        for control in ("inode", "mount", "stage peer", "advanced", "regressed", "checkpoint", "terminal"):
             with self.subTest(control=control):
                 case = _PublicationCase(self)
                 case.faults[("exchange", "exchange_armed")] = (True, False)
@@ -990,6 +1002,9 @@ class ChargePublicationTests(unittest.TestCase):
                     identity = case.transition.new.identity
                     change = {"inode": identity.inode + 1} if control == "inode" else {"mount": "wrong-mount"}
                     case.observation["active"] = replace(identity, **change)
+                elif control == "stage peer":
+                    identity = case.transition.old.identity
+                    case.observation["stage"] = replace(identity, inode=identity.inode + 1)
                 elif control == "terminal":
                     case.history_observation["terminal_attribution"] = "8" * 64
                 else:
@@ -1001,6 +1016,117 @@ class ChargePublicationTests(unittest.TestCase):
                 self.assertEqual(case.phase(case.state), "quarantined")
                 self.assertNotIn(("advance", "committed"), case.trace)
                 self.assertEqual(case.exchange_count, 1)
+
+    def test_digest_shaped_checkpoint_cannot_substitute_for_context_bound_seal(self):
+        case = _PublicationCase(self)
+        forged = replace(case.transition.spent, seal=sha256(b"unrelated checkpoint seal").hexdigest())
+        case.transition = replace(case.transition, spent=forged)
+        case.history_observation["spent"] = forged
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [])
+        self.assertEqual(case.exchange_count, 0)
+
+    def test_checkpoint_seal_covers_the_exact_scope_cohort_and_window(self):
+        case = _PublicationCase(self)
+        t = case.transition
+        cohort = t.prior.proposal.base.cohort
+        for pool, label in (
+            (replace(t.before, scope="other-scope"), cohort),
+            (replace(t.before, units="other-units"), cohort),
+            (replace(t.before, window="other-window"), cohort),
+            (replace(t.before, epoch=t.before.epoch + 1), cohort),
+            (t.before, "other-cohort"),
+        ):
+            with self.subTest(pool=pool, cohort=label):
+                crossed = replace(t.spent, seal=case.checkpoint_seal(pool, label, t.spent))
+                case.transition = replace(t, spent=crossed)
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [])
+
+    def test_checkpoint_seal_does_not_substitute_for_sequence_or_predecessor_validation(self):
+        case = _PublicationCase(self)
+        t = case.transition
+        for forged in (
+            replace(t.spent, predecessor_sequence=35),
+            replace(t.spent, predecessor_sequence=True, sequence=2),
+            replace(t.spent, predecessor_sequence=0, sequence=-1),
+            replace(t.spent, predecessor_sequence=MAX_NUMBER, sequence=MAX_NUMBER + 1),
+            replace(t.spent, predecessor_commit="5" * 64),
+            replace(t.spent, reservation_commit="5" * 64),
+        ):
+            with self.subTest(forged=forged):
+                framed = replace(forged, seal=case.checkpoint_seal(t.before, t.prior.proposal.base.cohort, forged))
+                case.transition = replace(t, spent=framed)
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [])
+
+        advanced = replace(t.spent, predecessor_sequence=37, sequence=38)
+        advanced = replace(advanced, seal=case.checkpoint_seal(t.before, t.prior.proposal.base.cohort, advanced))
+        case.transition = replace(t, spent=advanced)
+        case.history_observation["spent"] = advanced
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [("read", "recorded"), ("inspect", "recorded"), ("history", "recorded")])
+
+    def test_malformed_authenticated_pair_or_history_is_durably_quarantined(self):
+        for side in ("named pair", "spent history"):
+            with self.subTest(side=side):
+                case = _PublicationCase(self)
+                case.faults[("exchange", "exchange_armed")] = (True, False)
+                self.refuse(case.attempt())
+                if side == "named pair":
+                    case.observation["no_follow"] = False
+                else:
+                    case.history_observation["spent"] = replace(case.transition.spent, sequence=True)
+                case.trace.clear()
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace[-2:], [("advance", "quarantined"), ("read", "quarantined")])
+                self.assertEqual(case.phase(case.state), "quarantined")
+                self.assertEqual(case.exchange_count, 1)
+
+    def test_malformed_committed_observation_leaves_witness_untouched(self):
+        case = _PublicationCase(self)
+        case.attempt().run()
+        committed = case.state
+        case.observation["no_follow"] = False
+        case.trace.clear()
+        self.refuse(case.attempt())
+        self.assertIs(case.state, committed)
+        self.assertEqual(case.trace, [("read", "committed"), ("inspect", "committed")])
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_unavailable_or_off_lease_observation_cannot_mutate_witness(self):
+        for port in ("inspect_pair", "read_history"):
+            for unavailable in (False, True):
+                with self.subTest(port=port, unavailable=unavailable):
+                    case = _PublicationCase(self)
+                    case.faults[("exchange", "exchange_armed")] = (True, False)
+                    self.refuse(case.attempt())
+                    attempt = case.attempt()
+                    foreign = replace(case.lease)
+                    case.observation["lease"] = foreign if port == "inspect_pair" else case.lease
+                    case.history_observation["lease"] = foreign if port == "read_history" else case.lease
+                    if unavailable:
+                        attempt._ports = replace(attempt._ports, **{port: lambda *args: None})
+                    case.trace.clear()
+                    self.refuse(attempt)
+                    self.assertEqual(case.phase(case.state), "exchange_armed-inspection")
+                    self.assertNotIn(("advance", "quarantined"), case.trace)
+                    self.assertNotIn(("advance", "committed"), case.trace)
+                    self.assertEqual(case.exchange_count, 1)
+
+    def test_lost_malformed_observation_quarantine_remains_closed(self):
+        case = _PublicationCase(self)
+        case.faults[("exchange", "exchange_armed")] = (True, False)
+        self.refuse(case.attempt())
+        case.observation["no_follow"] = False
+        case.faults[("advance", "quarantined")] = (False, OSError("lost quarantine"))
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace[-2:], [("advance", "quarantined"), ("read", "exchange_armed-inspection")])
+        case.observation.clear()
+        case.trace.clear()
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [("read", "exchange_armed-inspection")])
+        self.assertEqual(case.exchange_count, 1)
 
     def test_committed_receipt_recovery_rechecks_without_mutation(self):
         case = _PublicationCase(self)
@@ -1029,6 +1155,20 @@ class ChargePublicationTests(unittest.TestCase):
         case.attempt()
         self.refuse(stale)
         self.assertEqual(case.trace, [])
+
+    def test_clock_rollback_refuses_before_first_namespace_observation(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+
+        def rollback(lease):
+            current = case.current(lease)
+            if case.trace:
+                return replace(current, moment=replace(current.moment, nanoseconds=0))
+            return current
+
+        attempt._ports = replace(attempt._ports, current=rollback)
+        self.refuse(attempt)
+        self.assertEqual(case.trace, [("read", "recorded")])
 
     def test_revocation_after_arm_readback_blocks_exchange(self):
         case = _PublicationCase(self)
@@ -1080,6 +1220,73 @@ class ChargePublicationTests(unittest.TestCase):
                 case.transition = replace(case.transition, prior=case.state)
                 self.refuse(case.attempt())
                 self.assertEqual(case.trace, [])
+
+    def test_proposal_owner_commitment_cannot_name_another_owner(self):
+        case = _PublicationCase(self)
+        t = case.transition
+        prior, proposal = t.prior, t.prior.proposal
+        foreign = reservation._commitment(
+            "ordinary-exposure-owner-v1", ["other-owner", proposal.generation, proposal.submission_commitment],
+        )
+        case.state = replace(prior, proposal=replace(proposal, owner_commitment=foreign))
+        case.transition = replace(t, prior=case.state)
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [])
+
+    def test_purpose_commitments_cannot_alias_other_bound_digests(self):
+        for role in ("terminal charge", "terminal attribution", "original transfer"):
+            with self.subTest(role=role):
+                case = _PublicationCase(self)
+                t = case.transition
+                if role == "terminal charge":
+                    case.transition = replace(t, terminal_charge=t.prior.commit_id)
+                    case.candidate = replace(case.candidate, terminal_charge_commitment=t.prior.commit_id)
+                elif role == "terminal attribution":
+                    case.transition = replace(t, terminal_attribution=t.spent.seal)
+                else:
+                    crossed = replace(t.receipt, original_worker_transfer_commitment=t.receipt.binding.config_digest)
+                    case.transition = replace(t, receipt=crossed)
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [])
+
+    def test_successor_binding_and_file_digest_must_both_advance(self):
+        for role in ("prior snapshot", "base snapshot", "prior bytes", "base bytes"):
+            with self.subTest(role=role):
+                case = _PublicationCase(self)
+                t = case.transition
+                base = t.prior.proposal.base
+                if role in ("prior snapshot", "base snapshot"):
+                    reused = t.before.snapshot_digest if role == "prior snapshot" else base.pool.snapshot_digest
+                    after = replace(t.after, snapshot_digest=reused)
+                    case.transition = replace(t, after=after)
+                    case.candidate = replace(case.candidate, after=after)
+                else:
+                    old_bytes, _, _ = case.old_bytes.rsplit(b"\n", 2)
+                    reused_bytes = case.old_bytes if role == "prior bytes" else old_bytes + b"\n"
+                    checksum = sha256(reused_bytes).hexdigest()
+                    case.transition = replace(t, new=replace(t.new, size=len(reused_bytes), sha256=checksum))
+                    case.candidate = replace(case.candidate, base=reused_bytes, base_sha256=checksum)
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [])
+
+    def test_attempt_cannot_be_constructed_for_a_different_thread(self):
+        case = _PublicationCase(self)
+        results = []
+
+        def run():
+            try:
+                results.append(attempt.run())
+            except ProviderIntegrityError as error:
+                results.append(error)
+
+        actor = Thread(target=run)
+        attempt = case.attempt(thread=actor)
+        actor.start()
+        actor.join(timeout=5)
+        self.assertFalse(actor.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assertIs(type(results[0]), ProviderIntegrityError)
+        self.assertEqual(case.trace, [])
 
     def test_exact_file_pair_cannot_supply_independent_route_or_acceptance_evidence(self):
         for control in ("route", "accepted_at", "first_write_receipt", "terminal_charge"):
