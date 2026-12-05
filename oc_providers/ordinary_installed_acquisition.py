@@ -377,20 +377,20 @@ class _CurrentnessState:
             "transfer_receipt_sha256": commitment,
         })
 
-    def _retired_fences(self) -> tuple[str, ...]:
+    def _matches_retired_fence(self, candidate: str) -> bool:
         if self._current is None or self.phase is _ControlPhase.CONFIRMED:
-            return (_NO_FENCE,)
+            return candidate == _NO_FENCE
         fence = self._current["send_fence_sha256"]
         if self.phase in (_ControlPhase.PRE_CHALLENGING, _ControlPhase.FENCE_ARMED):
-            return (fence,)
+            return candidate == fence
         # The creator may have sent a record before the issuer committed STOP.
-        return (fence, _NO_FENCE)
+        return candidate in (fence, _NO_FENCE)
 
     def _accept_stop(self, stopped: dict, observed_at: int) -> None:
         if (
             not _same_lineage(self._grant, stopped) or stopped["state_sequence"] != self._sequence + 1
             or not self._issuer_at <= stopped["stopped_boottime_ns"] <= observed_at
-            or stopped["retired_send_fence_sha256"] not in self._retired_fences()
+            or not self._matches_retired_fence(stopped["retired_send_fence_sha256"])
         ):
             self.refuse()
             return
@@ -1558,8 +1558,9 @@ class _RemoteEntryCurrentness:
             with self._condition:
                 self._started = True
                 self._condition.notify_all()
-            while self._monitor_step():
-                pass
+            while True:
+                if not self._monitor_step():
+                    break
         except Exception:
             if self._is_monitor():
                 self._custody.quarantine()

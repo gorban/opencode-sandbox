@@ -987,7 +987,8 @@ class _FirstDispatch:
         except Exception:
             return False
         except BaseException as interruption:
-            raise interruption from None
+            BaseException.__cause__.__set__(interruption, None)
+            raise
         if not attempt.reservation_may_have_begun and not attempt.sink_may_have_begun:
             self._state = _Status.CLOSED
             self._quarantine = None
