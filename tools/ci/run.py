@@ -387,6 +387,7 @@ PYTHON_FILES = (
     'oc_providers/ordinary_installed_client.py',
     'oc_providers/ordinary_parent_entry.py',
     'oc_providers/ordinary_selected_route.py',
+    'oc_providers/ordinary_text_result.py',
     'oc_providers/prepared_route.py',
     'oc_providers/registry.py',
     'oc_providers/relay_launch_identity.py',
