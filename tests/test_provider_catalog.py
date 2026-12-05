@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -49,6 +50,7 @@ from oc_providers.ordinary_entry_codec import (
     encode_ordinary_launch_intent,
     parse_ordinary_launch_args,
 )
+from oc_providers.ordinary_discovery_config import _encode_config
 from oc_providers.registry import UnqualifiedProviderAdapter, default_session_adapters
 from oc_providers.standing_policy import PolicySnapshot
 from oc_providers.standing_policy_records import (
@@ -889,13 +891,56 @@ class OrdinaryDiscoveryTests(unittest.TestCase):
         inputs = self.inputs(self.rule(), self.rule("google"), self.rule("claude"), self.rule("google", "work"))
         catalog = project_ordinary_discovery(**inputs)
         self.assertEqual([row.scoped_provider_id for row in catalog.rows],
-                         ["claude--personal", "google--personal", "openai--personal", "google--work"])
+                         ["claude--personal", "google--personal", "google--work", "openai--personal"])
         self.assertEqual([row.display_label for row in catalog.rows],
                          [f"{self.shared} - {label}" for label in ("claude/personal", "google/personal",
-                                                                   "openai/personal", "work")])
+                                                                   "google/work", "openai/personal")])
         self.assertEqual({(row.credit, row.overage) for row in catalog.rows},
                          {(DiscoveryBilling.KNOWN_CHARGE, DiscoveryBilling.NO_CHARGE)})
         self.assertEqual(catalog.exclusions, ())
+
+    def test_shared_exact_slug_qualifies_distinct_profiles_in_stock_picker(self):
+        inputs = self.inputs(
+            self.rule(models=("Model-common", self.shared, "solo")),
+            self.rule("google", "home"),
+            self.rule("google", "work", models=("google-only",)),
+            self.rule("claude", "work", models=("claude-only",)),
+        )
+        default = DiscoveryTarget("openai", "personal", self.shared)
+        inputs["config"] = replace(inputs["config"], configured_default=default)
+        catalog = project_ordinary_discovery(**inputs)
+        self.assertEqual([(row.scoped_provider_id, row.display_label) for row in catalog.rows], [
+            ("claude--work", "claude-only - claude/work"),
+            ("google--work", "google-only - google/work"),
+            ("openai--personal", "Model-common - personal"),
+            ("google--home", "model-common - google/home"),
+            ("openai--personal", "model-common - openai/personal"),
+            ("openai--personal", "solo - personal"),
+        ])
+        self.assertEqual(catalog.suggestion, default)
+        self.assertIs(catalog.suggestion_status, DiscoverySuggestionStatus.SELECTED)
+        stock = json.loads(_encode_config(catalog))
+        self.assertEqual(stock["model"], "openai--personal/model-common")
+        self.assertEqual(stock["providers"]["google--home"]["models"][self.shared]["name"],
+                         "model-common - google/home")
+        self.assertEqual(stock["providers"]["openai--personal"]["models"][self.shared]["name"],
+                         "model-common - openai/personal")
+
+    def test_hidden_or_same_kind_rows_do_not_qualify_an_exact_slug(self):
+        same_kind = project_ordinary_discovery(**self.inputs(self.rule(), self.rule("openai", "work")))
+        self.assertEqual([row.display_label for row in same_kind.rows],
+                         ["model-common - personal", "model-common - work"])
+
+        inputs = self.inputs(self.rule(), self.rule("claude", "work"))
+        claude, openai = inputs["observations"]
+        held = replace(claude, exposure=replace(claude.exposure, held=True))
+        unfiltered = project_ordinary_discovery(**{**inputs, "observations": (held, openai)})
+        scoped = project_ordinary_discovery(
+            **{**inputs, "provider_filter": "openai/personal", "observations": (openai,)},
+        )
+        for catalog in (unfiltered, scoped):
+            self.assertEqual([row.display_label for row in catalog.rows], ["model-common - personal"])
+        self.assertEqual([item.reason for item in unfiltered.exclusions], [DiscoveryExclusionReason.HELD])
 
     def test_inventory_removes_unavailable_models_after_whole_rule_qualification(self):
         inputs = self.inputs(self.rule(models=(self.shared, "model-other")))
