@@ -18,11 +18,11 @@ Wave 2D delivers three tightly coupled backend capabilities inside `oc_workflow/
 
 1. **Live `WorkflowEngine` statechart-v2 dispatch-loop integration (`oc_workflow/engine.py`, `oc_workflow/restart.py`, `oc_workflow/store.py`, `oc_workflow/staging.py`):**
    - Wire `StageRouteSelector`, `resolve_stage_bindings`, `record_stage_output_in_tx`, `invalidate_downstream_stage_outputs_in_tx`, `read_stage_outputs_in_tx`, `merge_parallel_branches_deterministic`, `render_workflow_view`, and `WorkflowQueueService` promotion directly into `WorkflowEngine` admission, tick/dispatch, result settlement, parallel join/merge, gate resolution, terminal cleanup, and crash/restart recovery.
-   - Dispatch cleanly on `semantics_version` so `"wave1-statechart-v1"` keeps its exact Wave 1 execution path while `"wave2-statechart-v1"` and `"wave2-statechart-v2"` execute the full statechart-v2 lifecycle with tamper-evident snapshot reconstruction, two-phase durable quota reservation settlement/release, and single-transaction state + output + lease checks.
+   - Dispatch cleanly on `semantics_version` so `"wave1-statechart-v1"` keeps its exact Wave 1 execution path while `"wave2-statechart-v1"` and `"wave2-statechart-v2"` execute the full statechart-v2 lifecycle with tamper-evident snapshot reconstruction, SQLite-backed durable quota accounting (`SqliteQuotaLedger` + boot reconciliation barrier), explicit reservation execution-lifecycle states, and single-transaction state + output + lease checks.
 2. **Operator-approved Option B (`orchestrator_pick_from_pool`, decided 2026-12-02):**
    - Enable `selection_policy = "orchestrator_pick_from_pool"` on `StageRoutePool` slots in `"wave2-statechart-v2"` workflows (`"wave2-statechart-v1"` remains strictly `"host_auto_fallback"`).
    - Provide a host-clamped on-the-fly route selection API (`submit_orchestrator_route_pick`) callable strictly by `Role.ORCHESTRATOR` (`CoordRole.ORCHESTRATOR`) over the trusted orchestrator MCP channel for runs it is authorized to steer; worker-direct (`Role.JOB`) and any non-`Role.ORCHESTRATOR` selection is unconditionally refused.
-   - Validate candidate `(route_id, reasoning_effort)` strictly inside the workflow-approved coupled pool list and `max_reasoning_effort` ceiling, enforce `ModelCatalog` + mandatory `QuotaLedger` reservation/settlement, record a host-authoritative `workflow.route_selected` audit event bound to `(run_id, stage_id, step_id, attempt_no, spawn_seq, workflow_plan_digest, route_pools_digest)`, and preserve the `host_auto_fallback` default whenever `-o` has not picked or when `-o`'s pick is unavailable or quota-exhausted.
+   - Validate candidate `(route_id, reasoning_effort)` strictly inside the workflow-approved coupled pool list and `max_reasoning_effort` ceiling, enforce `ModelCatalog` + mandatory durable `QuotaLedger` reservation/settlement, record a host-authoritative `workflow.route_selected` audit event bound to `(run_id, stage_id, step_id, attempt_no, spawn_seq, workflow_plan_digest, route_pools_digest)` with host-derived actor and host-stamped timestamp, and preserve the `host_auto_fallback` default whenever `-o` has not picked or when `-o`'s pick is unavailable or quota-exhausted.
 3. **PRD L3 workflow-layer configuration overrides & named skill-set integration ([prd_l3.md#workflow-integration-and-review](../../prd_l3.md#workflow-integration-and-review), `cd97d7d3`):**
    - Introduce `SEMANTICS_VERSION_WAVE2_STATECHART_V2 = "wave2-statechart-v2"` with versioned canonical plan-digest inputs (`effective_config_digest` and `resolved_skill_sets_digest`) bound into `workflow_plan_digest`, the closed **28-key** `oc_controller.py` `workflow_run_lease` covered body, `OperatorDisplayConfirmation`, `make_wave2_statechart_admit_fn`, `workflow_runs.state_json` `state_meta` reconciliation, and `restart.py` resume re-verification.
    - Consume PRD L's effective-configuration resolver and skill-set catalog strictly through narrow host ports (`EffectiveConfigResolverPort`, `SkillSetCatalogPort`) without hardcoding L3's open `(decision needed)` scalar precedence choice, while enforcing L3's host policy floor, privacy/attribution defaults, canonical `(provider_id, model_id, model_version?, reasoning_effort?)` selectors reusing N1's pool vocabulary, strict exhaustive-coverage default + explicit opt-out preview, cross-layer conflict refusal, `dir_fd + O_NOFOLLOW` host-state custody + byte-exact SHA-256 pinning, secret-free MCP broker references, closed security-delta triggers, and PRD N's pinned-snapshot live-migration rule.
@@ -40,7 +40,7 @@ Wave 2D delivers three tightly coupled backend capabilities inside `oc_workflow/
 
 ## 2. Live `WorkflowEngine` Statechart-v2 Dispatch-Loop Integration
 
-### 2.1 Engine wiring, tamper-evident snapshot reconstruction & `semantics_version` dispatch
+### 2.1 Engine wiring, tamper-evident snapshot reconstruction & durable `SqliteQuotaLedger`
 
 `WorkflowEngine.__init__` accepts optional Wave 2D collaborators (defaulting to `None` so every existing Wave 1 caller and test continues working unchanged):
 
@@ -52,13 +52,31 @@ Wave 2D delivers three tightly coupled backend capabilities inside `oc_workflow/
 - `skill_set_catalog: SkillSetCatalogPort | None = None`
 - `subtree_authorizer: OrchestratorSubtreeAuthorizerPort | None = None`
 
-For any run with `semantics_version in ("wave2-statechart-v1", "wave2-statechart-v2")`:
-- Production startup (`WorkflowEngine.for_production(...)` or admitting a live `"wave2-statechart-*"` run) **fails closed** with `MISSING_QUOTA_LEDGER` if `plan.route_kind == "live"` and `quota_ledger is None`, or `MISSING_ROUTE_CATALOG` if `route_catalog is None`.
-- **Tamper-evident snapshot persistence & reconstruction (`workflow_spec_snapshots.plan_json`):**
-  - `"wave1-statechart-v1"` keeps `require_snapshot_integrity(...)` unchanged.
-  - `"wave2-statechart-v1"` keeps its exact existing `plan_body` and `workflow_plan_digest` unchanged (zero legacy digest drift). `verify_wave2_statechart_snapshot_integrity(...)` accepts **both** legacy 7-key `"wave2-statechart-v1"` snapshot envelopes (`controller_adapter.py:1930-1940`, failing closed with a clear diagnostic `LEGACY_SNAPSHOT_MISSING_SPEC_TOML` only if live v2 tick reconstruction is attempted without `"spec_toml"`) **and** the extended 8-key envelope (`+ "spec_toml"`, required for all new Wave 2D admissions of `"wave2-statechart-v1"`). When `"spec_toml"` is present, `verify_wave2_statechart_snapshot_integrity` verifies `hmac.compare_digest(domain_sha256(SPEC_DIGEST_DOMAIN, spec_toml), expected_spec_digest)` and reconstructs `CompiledWave2StatechartPlan` against the pinned snapshot digests.
-  - `"wave2-statechart-v2"` requires a closed lock envelope containing `"spec_toml"`, `"resolved_effective_config"`, and `"resolved_skill_sets_manifest"` alongside the Wave 2C fields, AND commits the complete canonical graph (`stages` including `transitions`, `branches`, `verify_profile`, `max_turns`, `join_policy`, `terminal_outcome`, `evidence_inputs`, `when_guards`), `resolved_bindings`, `route_pools` (including pinned catalog egress/cost/efforts per entry), `effective_config_digest`, `resolved_skill_sets_digest`, `workflow_config_overrides`, `privacy_attribution_snapshot`, and `resolved_skill_sets` directly into `plan_body`.
-  - **Zero live-config / catalog-price drift on reconstruction:** For `"wave2-statechart-v2"`, `verify_wave2_statechart_snapshot_integrity(...)` checks closed envelope keys, re-hashes `spec_toml` (`SPEC_DIGEST_DOMAIN`), `resolved_effective_config` (`EFFECTIVE_CONFIG_DIGEST_DOMAIN`), `resolved_skill_sets_manifest` (`RESOLVED_SKILL_SETS_DIGEST_DOMAIN`), and `plan_body` (`PLAN_DIGEST_DOMAIN`), constant-time verifies every digest against `expected_*` AND `workflow_runs.state_json` `state_meta` (including at `restart.py:510`), and reconstructs `CompiledWave2StatechartPlan` **strictly from the pinned snapshot data** without re-resolving live workstation/provider config or mutable catalog prices.
+#### Durable `SqliteQuotaLedger` & Boot Reconciliation Barrier
+
+`QuotaLedgerPort` (`oc_workflow/supervision_policy.py:91-97`) defines `has_headroom`, `reserve`, `settle`, and `release`; its Wave 2A/2C implementation `InMemoryQuotaLedger` (`supervision_policy.py:100`) keeps balances only in process memory and loses them on restart. To prevent post-restart quota over-admission and eliminate reserve-vs-audit split-brain (`statechart_v2.py:2304`):
+
+1. **Production `SqliteQuotaLedger` (backed by `WorkflowStore` SQLite DB):**
+   - Implements `QuotaLedgerPort` (`has_headroom`, `reserve`, `settle`, `release`) **plus** an additive `TransactionalQuotaLedgerPort` protocol exposing:
+     - `reserve_in_tx(conn, *, idempotency_key: str, route_id: str, max_cost_microusd: int) -> QuotaReservation`
+     - `settle_in_tx(conn, reservation_id: str, *, actual_cost_microusd: int) -> None`
+     - `release_in_tx(conn, reservation_id: str) -> None`
+     - `reconcile_on_boot(conn, *, now_us: int) -> BootQuotaReconcileReport`
+   - Persists durable per-route and run-wide budget ceilings and cumulative settled spend in the additive STRICT table `workflow_quota_budgets` (see §5), computing live used budget directly inside SQLite from `workflow_quota_budgets.settled_microusd + COALESCE(SUM(reserved_microusd) FROM workflow_route_reservations WHERE status IN ('pending_reserve', 'reserved_unstarted', 'dispatched_inflight', 'pending_settle', 'pending_release', 'retained_uncertain'))`.
+   - **Mandatory boot reconciliation admission barrier:** `SqliteQuotaLedger` maintains a `_boot_reconciled: bool = False` gate. Any call to `reserve(...)` or `reserve_in_tx(...)` before `reconcile_on_boot(conn)` completes fails closed with `WorkflowPolicyError("QUOTA_LEDGER_NOT_RECONCILED", ...)`. `WorkflowEngine.for_production(...)` refuses a non-durable `InMemoryQuotaLedger` when `plan.route_kind == "live"` (`DURABLE_QUOTA_LEDGER_REQUIRED`) and requires `reconcile_on_boot` to run inside `restart.py` boot recovery strictly BEFORE any new route reservation is admitted.
+   - **Atomic single-TX reservation:** With `SqliteQuotaLedger`, `reserve_in_tx(conn, ...)` + `workflow_route_reservations` insert (`status = 'reserved_unstarted'`) + `workflow.route_selected` event + `audit_log` append + `workflow_steps` update all commit or roll back atomically in ONE `BEGIN IMMEDIATE` transaction — a failure in `audit_log.append()` or a subsequent parallel branch rolls back the entire transaction cleanly with zero orphaned quota slots.
+2. **External / non-SQLite `QuotaLedgerPort` path (pre-reservation durable intent + non-lossy compensation):**
+   - When an external or test `QuotaLedgerPort` does not implement `TransactionalQuotaLedgerPort`, `WorkflowEngine` enforces durable pre-reservation intent:
+     1. **Before** calling `quota_ledger.reserve(...)`, persist a committed `workflow_route_reservations` row with `status = 'pending_reserve'` recording `(quota_idem_key, run_id, lane_key, step_id, attempt_no, slot_id, branch_id, subagent_id, spawn_seq, route_id, reasoning_effort, reserved_microusd)`.
+     2. Call `quota_ledger.reserve(idempotency_key=quota_idem_key, route_id=..., max_cost_microusd=...)`. On refusal, mark the intent row `'released'` (`actual_cost_microusd = 0`). On admission, record `reservation_id` and transition `'pending_reserve' -> 'reserved_unstarted'` inside the step-lease transaction.
+     3. If any post-reserve step fails (e.g., `audit_log.append()` raises, a later parallel branch hits `ROUTE_QUOTA_EXHAUSTED`, or `BaseException`), durably mark every affected reservation row `'pending_release'` in SQLite (never deleting or erasing the recovery row), then invoke `quota_ledger.release(reservation_id)` per row. On confirmed success, finalize `'pending_release' -> 'released'`. If `quota_ledger.release(...)` raises, record a durable `workflow.quota_release_deferred` audit/log event and leave the row durably marked `'pending_release'` so background/boot reconciliation retries `release()` until confirmed (never silently swallowing the error or marking `'released'`).
+
+#### Tamper-evident snapshot persistence & reconstruction (`workflow_spec_snapshots.plan_json`)
+
+- `"wave1-statechart-v1"` keeps `require_snapshot_integrity(...)` unchanged.
+- `"wave2-statechart-v1"` keeps its exact existing `plan_body` and `workflow_plan_digest` unchanged (zero legacy digest drift). `verify_wave2_statechart_snapshot_integrity(...)` accepts **both** legacy 7-key `"wave2-statechart-v1"` snapshot envelopes (`controller_adapter.py:1930-1940`, failing closed with `LEGACY_SNAPSHOT_MISSING_SPEC_TOML` only if live v2 tick reconstruction is attempted without `"spec_toml"`) **and** the extended 8-key envelope (`+ "spec_toml"`, required for all new Wave 2D admissions of `"wave2-statechart-v1"`). When `"spec_toml"` is present, `verify_wave2_statechart_snapshot_integrity` verifies `hmac.compare_digest(domain_sha256(SPEC_DIGEST_DOMAIN, spec_toml), expected_spec_digest)` and reconstructs `CompiledWave2StatechartPlan` against the pinned snapshot digests.
+- `"wave2-statechart-v2"` requires a closed lock envelope containing `"spec_toml"`, `"resolved_effective_config"`, and `"resolved_skill_sets_manifest"` alongside the Wave 2C fields, AND commits the complete canonical graph (`stages` including `transitions`, `branches`, `verify_profile`, `max_turns`, `join_policy`, `terminal_outcome`, `evidence_inputs`, `when_guards`), `resolved_bindings`, `route_pools` (including pinned catalog egress/cost/efforts per entry), `effective_config_digest`, `resolved_skill_sets_digest`, `workflow_config_overrides`, `privacy_attribution_snapshot`, and `resolved_skill_sets` directly into `plan_body`.
+- **Zero live-config / catalog-price drift on reconstruction:** For `"wave2-statechart-v2"`, `verify_wave2_statechart_snapshot_integrity(...)` checks closed envelope keys, re-hashes `spec_toml` (`SPEC_DIGEST_DOMAIN`), `resolved_effective_config` (`EFFECTIVE_CONFIG_DIGEST_DOMAIN`), `resolved_skill_sets_manifest` (`RESOLVED_SKILL_SETS_DIGEST_DOMAIN`), and `plan_body` (`PLAN_DIGEST_DOMAIN`), constant-time verifies every digest against `expected_*` AND `workflow_runs.state_json` `state_meta` (including at `restart.py:510`), and reconstructs `CompiledWave2StatechartPlan` **strictly from the pinned snapshot data** without re-resolving live workstation/provider config or mutable catalog prices.
 - `render_run_workflow_view(run_id)` loads and verifies the snapshot from `workflow_spec_snapshots` and invokes pure `oc_workflow.diagram.render_workflow_view(plan)` so callers always derive stage/binding/pool tables and the allowlisted Mermaid flowchart directly from the pinned compiled plan.
 
 ### 2.2 End-to-end dispatch-loop pseudocode
@@ -143,14 +161,14 @@ def admit_from_queue_or_direct(
     #      engine.py:1153-1165.
 ```
 
-#### Phase B — Step Lease, Binding Resolution & Route Selection (`schedule_next_step_v2`)
+#### Phase B — Step Lease, Binding Resolution & Atomic / Durable Route Reservation (`schedule_next_step_v2`)
 
 ```python
 def schedule_next_step_v2(*, run_id=None):
     assert_store_not_degraded()
     assert boot_barrier_completed
     _, wall_now, boot_now, boot_id = read_clock_bracket(clock)  # 4-tuple return
-    acquired_reservations: list[SelectedRouteReservation] = []
+    external_acquired: list[SelectedRouteReservation] = []
 
     try:
         with store.write_tx() as conn:  # BEGIN IMMEDIATE
@@ -158,7 +176,7 @@ def schedule_next_step_v2(*, run_id=None):
             # 2. _verify_run_lease_in_tx(conn, run, now_us=wall_now, boottime_us=boot_now, boot_id=boot_id)
             #    - Verifies run.status == 'running', dual-clock (wall + CLOCK_BOOTTIME) expiry,
             #      not revoked, grant_generation matches active controller grant.
-            #    - On expired lease: atomically revokes run + releases reservations/leases/awakeables.
+            #    - On expired lease: atomically revokes run + applies §2.3 terminal disposition.
             # 3. Reconstruct & verify CompiledWave2StatechartPlan from workflow_spec_snapshots.
             # 4. _verify_target_ownership_in_tx(conn, run, lane).
             # 5. Check cumulative run caps (cumulative_usage_json: turns, spawns, review_rounds)
@@ -172,75 +190,59 @@ def schedule_next_step_v2(*, run_id=None):
             #    If attempt_no > step.max_attempts: fail step & settle terminal/on_failure.
             # 7. Read active outputs in tx:
             #      stage_outputs = read_stage_outputs_in_tx(conn, run_id=run_id, lane_key=lane_key)
-            # 8. Resolve & verify typed bindings against pinned plan:
-            #      - Single-lane stage (deterministic, ship_lane, scout_lane, human_gate_async):
-            #        resolved_inputs = resolve_stage_bindings(
-            #            plan, binding_owner_key=stage_id, run_inputs=run_params,
-            #            stage_outputs=stage_outputs, task_inputs_provenance=run_task_prov,
-            #        )
-            #      - parallel_lanes stage:
-            #        For each branch in sorted(stage.branches, key=lambda b: b.branch_id):
-            #          resolved_branch_inputs[branch.branch_id] = resolve_stage_bindings(
-            #              plan, binding_owner_key=f"{stage_id}:{branch.branch_id}", ...
-            #          )
-            #    (Any missing upstream output, type/bound mismatch, or provenance violation
-            #     aborts the tx fail-closed with MISSING_UPSTREAM_STAGE_OUTPUT / BINDING_CONTRACT_VIOLATION.)
-            # 9. Route selection & quota reservation for LLM stages (ship_lane, scout_lane,
+            # 8. Resolve & verify typed bindings against pinned plan (single-lane or per-branch).
+            # 9. Route selection & durable quota reservation for LLM stages (ship_lane, scout_lane,
             #    parallel_lanes branches):
-            #      - Derive unique per-dispatch QuotaLedger key:
+            #      - Unique per-dispatch QuotaLedger key:
             #        quota_idem_key = f"{idempotency_key}:{slot_id}:{branch_id or ''}:{subagent_id or ''}:{spawn_seq}:{dispatch_nonce}"
-            #        (eliminates InMemoryQuotaLedger._by_idempotency collisions across parallel
-            #         branches and prevents a rolled-back branch from poisoning the next tick).
             #      - Look up unconsumed workflow_route_picks row by
             #        (run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq=0)
             #        when pool.selection_policy == "orchestrator_pick_from_pool".
-            #      - Invoke StageRouteSelector.select_stage_or_subagent_route_in_tx(
-            #            conn, run_id=run_id, lane_key=lane_key, step_id=step_id,
-            #            stage_id=stage_id, branch_id=branch_id, subagent_id=None,
-            #            slot_id=slot_id, attempt_no=attempt_no, spawn_seq=0,
-            #            reserve_units=branch_or_stage.max_turns,
-            #            idempotency_key=quota_idem_key, pick=active_pick, now_us=wall_now,
-            #        )
-            #        (Existing StageRouteSelector.select_stage_or_subagent_route stays intact
-            #         and backward-compatible for Wave 2C callers; _in_tx avoids nested
-            #         BEGIN IMMEDIATE inside schedule_next_step_v2.)
-            #      - Append each returned reservation to acquired_reservations BEFORE continuing
-            #        to the next parallel branch, persist a durable workflow_route_reservations
-            #        row (status='reserved', spawn_seq=0), write durable workflow.route_selected
-            #        event, and mark the pick row consumed in the SAME tx.
-            #      - If any branch hits ROUTE_QUOTA_EXHAUSTED, the exception aborts the tx
-            #        and the BaseException rollback guard releases every prior reservation.
+            #      - Production path (SqliteQuotaLedger implements TransactionalQuotaLedgerPort):
+            #        StageRouteSelector.select_stage_or_subagent_route_in_tx(conn, ...) calls
+            #        quota_ledger.reserve_in_tx(conn, ...), inserts workflow_route_reservations
+            #        with status='reserved_unstarted' (provider launch boundary NOT yet crossed),
+            #        appends workflow.route_selected + audit_log, and consumes the pick row
+            #        atomically inside this SAME BEGIN IMMEDIATE tx.
+            #      - External non-SQLite QuotaLedgerPort path:
+            #        Pre-persists status='pending_reserve' BEFORE quota_ledger.reserve(...),
+            #        appends admitted reservations to external_acquired, and updates to
+            #        status='reserved_unstarted' inside the step-lease tx.
+            #      - (Existing StageRouteSelector.select_stage_or_subagent_route stays intact
+            #         and backward-compatible for Wave 2C callers.)
             # 10. For step_kind == 'execute': transition workflow_steps -> 'leased', insert
             #     step_idempotency_keys(outcome_status='leased', ...), build immutable
-            #     LaneLaunchSpec(s) (read_only_workspace=True, allow_git_push=False,
-            #     network_egress="none" for scout_lane), and return LeasedStepDispatchV2.
+            #     LaneLaunchSpec(s), and return LeasedStepDispatchV2.
             #     (human_gate_async steps already have step_kind == 'await_human_gate' at insert
             #     and transition pending -> 'awaiting_gate' via the gate-posting path,
-            #     strictly preserving store.py:579-580 CHECK constraints.)
+            #     strictly preserving store.py:575-576 CHECK constraints.)
     except BaseException:
-        # Rollback guard: release every pre-COMMIT QuotaLedger reservation via release()
-        # (supervision_policy.py:97) under per-item try/except so failed parallel-branch
-        # checks, KeyboardInterrupt/CancelledError, or SQLite aborts never leak quota.
-        for res in acquired_reservations:
-            if quota_ledger is not None and not res.reservation_id.startswith("offline:"):
-                try:
-                    quota_ledger.release(res.reservation_id)
-                except Exception:
-                    pass
+        # Non-lossy rollback for external non-SQLite QuotaLedgerPort only
+        # (SqliteQuotaLedger rolls back automatically with SQLite ROLLBACK):
+        # 1. Durably mark every row in external_acquired as status='pending_release'
+        #    (NEVER deleting or erasing the recovery row).
+        # 2. Attempt quota_ledger.release(res.reservation_id) per item.
+        #    - On success: finalize 'pending_release' -> 'released' in SQLite.
+        #    - On failure: record workflow.quota_release_deferred audit/log event and
+        #      leave status='pending_release' for background/boot reconciliation retry.
+        _compensate_external_reservations_non_lossy(
+            store, quota_ledger, external_acquired, now_us=wall_now
+        )
         raise
 ```
 
 > [!IMPORTANT]
-> **No network/container I/O inside `BEGIN IMMEDIATE`:** `QuotaLedger.reserve` is an in-process / local-SQLite atomic ledger operation guarded by the `BaseException` `release()` rollback loop above; container launches, LLM turns, and `merge_parallel_branches_deterministic` execute strictly **outside** the SQLite transaction using the returned `LeasedStepDispatchV2` token and are fenced on return by `(run_id, step_id, lease_epoch, attempt_no, grant_generation)`.
+> **Durable launch boundary (`reserved_unstarted` -> `dispatched_inflight`):** Before invoking the sandbox/provider launcher for a leased stage or parallel branch, `WorkflowEngine` durably commits `workflow_route_reservations.status = 'dispatched_inflight'` in SQLite (matching `prd_m1`'s durable first-write rule). Container launches, LLM turns, and `merge_parallel_branches_deterministic` execute strictly **outside** SQLite write locks and are fenced on return by `(run_id, step_id, lease_epoch, attempt_no, grant_generation)`.
 
 #### Phase C — Parallel Fan-Out, `fail_fast` Sibling Fencing & Containerized Deterministic Merge
 
 For `stage.kind == "parallel_lanes"`:
-1. Each branch (`2..4` branches) runs in its own isolated worktree `worktree/<run_id>/<stage_id>/<branch_id>` checked out at `base_commit_sha`, with its own `LaneLaunchSpec`, its own durable `workflow_route_reservations` entry (with unique `quota_idem_key`), and its own exclusive `workflow_lane_leases` row.
-2. Under `join_policy == "fail_fast"`, the first branch failure immediately fences and cancels all running sibling branches:
-   - Inside a `BEGIN IMMEDIATE` tx: revoke sibling lane leases, mark unused sibling `workflow_route_reservations` rows `status = 'pending_release'`, and settle the stage with `outcome_code = "failed"`.
-   - Outside the tx: call `quota_ledger.release(res_id)` for each `'pending_release'` reservation, then finalize `'pending_release' -> 'released'` in SQLite (and if the daemon crashes between the two phases, Phase E boot recovery drains `'pending_release'` cleanly).
-   - Discard sibling worktrees and ignore any late branch results via the `(lease_epoch, attempt_no, grant_generation)` fence.
+1. Each branch (`2..4` branches) runs in its own isolated worktree `worktree/<run_id>/<stage_id>/<branch_id>` checked out at `base_commit_sha`, with its own `LaneLaunchSpec`, its own durable `workflow_route_reservations` row (starting in `'reserved_unstarted'`, advancing to `'dispatched_inflight'` strictly before launch), and its own exclusive `workflow_lane_leases` row.
+2. Under `join_policy == "fail_fast"`, the first branch failure immediately fences and cancels all sibling branches with **strict spend-safe reservation disposition** (never releasing uncertain in-flight provider spend):
+   - **Confirmed unstarted sibling (`status == 'reserved_unstarted'` — never crossed launch boundary or rejected before spawn):** transition to `'pending_release'` -> `release()` (or `release_in_tx`) -> `'released'`.
+   - **Sibling with confirmed provider usage telemetry (`actual_cost_microusd` measured):** transition to `'pending_settle'` (recording `actual_cost_microusd`) -> `settle()` -> `'settled'`.
+   - **Running/cancelled sibling already in `status == 'dispatched_inflight'` without confirmed final usage telemetry:** transition to **`'retained_uncertain'`** (holding the full conservative `reserved_microusd` in the durable quota ledger, **NEVER** released) pending explicit operator reconciliation or late confirmed usage settlement.
+   - Revoke sibling lane leases, discard sibling worktrees, ignore late branch results via the `(lease_epoch, attempt_no, grant_generation)` fence, and settle the stage with `outcome_code = "failed"`.
 3. Once all required branches finish with `succeeded`:
    - `scout_lane` branches contribute typed `worker_derived` outputs only (zero filesystem mutations).
    - Mutating `ship_lane` branches are passed in sorted `branch_id` order to `merge_parallel_branches_deterministic(...)` (hardened in PR `#276`: `dir_fd + O_NOFOLLOW` copy, `--network=none` container merge with `transfer.fsckObjects=true` and `core.attributesFile=/dev/null`, host bare-repo `git merge-tree --write-tree` + `git commit-tree` identity verification, and locked per-merge ref delivery).
@@ -257,27 +259,25 @@ def apply_step_result_v2(
 ):
     assert_store_not_degraded()
     _, wall_now, boot_now, boot_id = read_clock_bracket(clock)  # 4-tuple return
-    pending_settlements: list[tuple[str, int]] = []
+    pending_external_settlements: list[tuple[str, int]] = []
 
-    with store.write_tx() as conn:  # BEGIN IMMEDIATE (Phase 1: durable commit)
+    with store.write_tx() as conn:  # BEGIN IMMEDIATE
         # 1. _verify_result_fence_in_tx(conn, run_id, step_id, lease_epoch, grant_generation, ...)
         #    PLUS verify step.attempt_no == attempt_no (intra-epoch retry fence).
-        #    Rejects stale lease_epoch, stale attempt_no, stale grant_generation,
-        #    revoked/paused/terminal run, expired dual-clock lease, or lost lane ownership.
         # 2. Reconstruct & verify CompiledWave2StatechartPlan from workflow_spec_snapshots.
         # 3. Validate outcome_code against stage.transitions (fail closed on unknown outcome).
         # 4. If outcome_code == "succeeded":
         #    - For deterministic verify stage: validate VerifyEvidence against pinned commit/tree.
-        #    - For parallel_lanes: persist each branch output via record_stage_output_in_tx
-        #      (stage_id=f"{stage.stage_id}.{branch_id}", attempt_epoch=step.step_order + 1)
-        #      AND persist host-verified merged_commit_sha / merged_tree_oid
-        #      (stage_id=stage.stage_id, attempt_epoch=step.step_order + 1).
-        #    - For single-lane stages: persist each declared output via record_stage_output_in_tx
+        #    - For parallel_lanes: persist each branch output + host-verified
+        #      merged_commit_sha / merged_tree_oid via record_stage_output_in_tx.
+        #    - For single-lane stages: persist declared outputs via record_stage_output_in_tx
         #      (provenance strictly derived from compiled plan, never from caller).
-        # 5. Update cumulative_usage_json (turns, spawns, review_rounds), update
-        #    workflow_steps -> 'completed' (or 'failed_terminal'), and transition
-        #    this step's workflow_route_reservations rows to status='pending_settle'
-        #    with durable actual_cost_microusd (collecting pending_settlements).
+        # 5. Update cumulative_usage_json, update workflow_steps -> 'completed' / 'failed_terminal',
+        #    and settle this step's workflow_route_reservations:
+        #    - With SqliteQuotaLedger: settle_in_tx(conn, ...) + status='settled' atomically
+        #      (or status='retained_uncertain' if dispatched_inflight lacks usage telemetry).
+        #    - With external QuotaLedgerPort: transition to status='pending_settle' with
+        #      durable actual_cost_microusd and append to pending_external_settlements.
         # 6. Look up dst_state = stage.transitions[outcome_code]:
         #    - LOOP / RETRY EPOCH INVALIDATION:
         #      If dst_state was previously executed in this lane (loop back-edge or retry),
@@ -288,34 +288,45 @@ def apply_step_result_v2(
         #      workflow_route_picks for those stages in the SAME transaction.
         #    - If dst_state.kind == "terminal":
         #      _settle_terminal_run_in_tx(...) -> transitions workflow_runs.status to
-        #      completed | failed | cancelled, deletes workflow_worker_reservations,
-        #      releases workflow_lane_leases & workflow_observer_subscriptions,
-        #      invalidates open awakeables/timers/picks, and releases run lease.
+        #      completed | failed | cancelled, applies §2.3 terminal reservation disposition,
+        #      deletes workflow_worker_reservations, releases workflow_lane_leases &
+        #      workflow_observer_subscriptions, invalidates open awakeables/timers/picks,
+        #      and releases run lease.
         #    - Else:
         #      insert next pending workflow_steps row for dst_state (monotonic step_order + 1,
         #      unique step_id) and increment lane_seq.
-    # 7. Phase 2 (outside SQLite write lock, crash-safe via 'pending_settle'):
-    #    For each (reservation_id, actual_cost_microusd) in pending_settlements:
-    #      call StageRouteSelector.settle_route_reservation(...) (auditing spend overage),
-    #      then finalize workflow_route_reservations status 'pending_settle' -> 'settled'
-    #      (settled_at_us = wall_now) in a short SQLite tx.
-    #    If the daemon crashes before Phase 2 finishes, Phase E boot recovery drains
-    #    every remaining 'pending_settle' row idempotently.
+    # 7. External QuotaLedgerPort Phase 2 (outside SQLite write lock):
+    #    Drain pending_external_settlements -> settle_route_reservation(...) -> finalize
+    #    'pending_settle' -> 'settled' (leaving 'pending_settle' on error for retry/boot drain).
 ```
 
-#### Phase E — Terminal Cleanup, Crash/Restart Recovery & Second-Restart Idempotency
+### 2.3 Exhaustive Terminal Run Status × Reservation State Disposition Matrix
 
-- **Terminal cleanup invariant (all 4 terminal statuses):** Every transition to `completed | failed | cancelled | revoked` (via `_settle_terminal_run_in_tx`, `revoke_run_in_tx`, `store_revoke_run_in_tx`, or `stop_paused_run`) atomically deletes `workflow_worker_reservations`, `workflow_lane_leases`, `workflow_observer_subscriptions`, cancels pending `workflow_timers` and unconsumed `workflow_route_picks`, and invalidates open `workflow_awakeables` in the same SQLite transaction.
-- **Crash/restart recovery (`oc_workflow/restart.py`):**
-  - `_fail_staging_runs_in_tx` (`restart.py:1801-1831`) fails any interrupted `'admitted_staging'` runs, deletes their `workflow_worker_reservations`, and invokes `requeue_staging_failed_entry_in_tx(...)` in the same transaction so no queue entry is stranded in `'dispatched'`.
-  - **Two-phase quota drain at boot:** Before transitioning in-flight steps, boot recovery drains any `'pending_settle'` rows (invoking `quota_ledger.settle` and finalizing `'settled'`) and any `'pending_release'` rows (including interrupted `fail_fast` cancellations, invoking `quota_ledger.release` and finalizing `'released'`).
-  - Boot recovery marks every in-flight side-effecting step (`ship_lane`, `scout_lane`, `parallel_lanes`, or in-flight merge) as `uncertain_needs_reconcile`, transitions remaining `'reserved'` `workflow_route_reservations` rows for those steps to `status = 'retained_uncertain'` (retaining `QuotaLedger` spend reservations for operator reconciliation; never silently releasing spend or auto-retrying blindly), pauses non-`observe_only` runs with `["lease_reconfirm_required"]` (plus `"needs_reconcile"` if any uncertain step exists), and suspends open `OPERATOR_ONLY` awakeable TTLs.
-  - **Durable subagent spawn caps (per-branch AND run-wide):** `StageRouteSelector` replaces its in-memory `_subagent_spawns_used` dictionary with two durable SQLite queries over `workflow_route_reservations` (`status NOT IN ('released', 'pending_release')`):
-    1. Per-stage/per-branch cap: `WHERE run_id = ? AND lane_key = ? AND step_id = ? AND COALESCE(branch_id, '') = COALESCE(?, '') AND subagent_id IS NOT NULL` checked against `stage.max_subagent_spawns` / `branch.max_subagent_spawns`.
-    2. Run-wide cap: `WHERE run_id = ? AND subagent_id IS NOT NULL` checked against `plan.max_subagent_spawns_total` (and `lane_caps.max_spawns`).
-  - Unconsumed `workflow_route_picks` bound to pre-restart `daemon_incarnation` or pre-restart `grant_generation` are invalidated at boot so a stale `-o` pick can never fire after restart.
-  - `restart.py` dispatches `"wave2-statechart-v2"` alongside `"wave2-statechart-v1"` at both snapshot verification (`restart.py:510`, verifying `effective_config_digest` and `resolved_skill_sets_digest` against `plan_body` and `state_meta`) and `_extract_reachable_effects_in_tx` (`restart.py:2570`), excluding any run with `digest_mismatch`.
-  - **Second-restart idempotency:** Re-running boot recovery a second time before or after resume produces identical paused state, never duplicates `workflow_stage_outputs` or `workflow_worker_reservations`, and rejects any earlier resume batch card bound to the prior `daemon_incarnation`.
+Every transition of `workflow_runs.status` to **any of the four terminal statuses** (`completed`, `failed`, `cancelled`, `revoked` — via `_settle_terminal_run_in_tx`, `revoke_run_in_tx`, `store_revoke_run_in_tx`, or `stop_paused_run`) atomically deletes `workflow_worker_reservations`, `workflow_lane_leases`, `workflow_observer_subscriptions`, cancels pending `workflow_timers` and unconsumed `workflow_route_picks`, invalidates open `workflow_awakeables`, AND disposes every outstanding `workflow_route_reservations` row for `run_id` according to this exact matrix:
+
+| Current Reservation State | Run -> `completed` | Run -> `failed` | Run -> `cancelled` | Run -> `revoked` |
+|---|---|---|---|---|
+| `pending_reserve` | `-> pending_release` -> `release()` -> `released` | `-> pending_release` -> `release()` -> `released` | `-> pending_release` -> `release()` -> `released` | `-> pending_release` -> `release()` -> `released` |
+| `reserved_unstarted` *(never crossed launch boundary)* | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) | `-> pending_release` -> `release()` -> `released` (or atomic `release_in_tx`) |
+| `dispatched_inflight` *(crossed launch boundary)* | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` *(never frees unmeasured spend)* | Confirmed telemetry: `-> pending_settle` -> `settle(actual)` -> `settled`; missing telemetry: `-> retained_uncertain` *(fences future spend without forgiving uncertain in-flight spend)* |
+| `pending_release` | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* | Drain `release()` -> `released` *(stays `pending_release` on error for retry)* |
+| `pending_settle` | Drain `settle(actual)` -> `settled` *(stays `pending_settle` on error for retry)* | Drain `settle(actual)` -> `settled` *(stays `pending_settle` on error for retry)* | Drain `settle(actual)` -> `settled` *(stays `pending_settle` on error for retry)* | Drain `settle(actual)` -> `settled` *(stays `pending_settle` on error for retry)* |
+| `retained_uncertain` | Stays `retained_uncertain` *(conservative full `reserved_microusd` held until operator reconcile)* | Stays `retained_uncertain` *(conservative full `reserved_microusd` held until operator reconcile)* | Stays `retained_uncertain` *(conservative full `reserved_microusd` held until operator reconcile)* | Stays `retained_uncertain` *(conservative full `reserved_microusd` held until operator reconcile)* |
+
+#### Phase E — Crash/Restart Recovery & Second-Restart Idempotency (`oc_workflow/restart.py`)
+
+- `_fail_staging_runs_in_tx` (`restart.py:1801-1831`) fails any interrupted `'admitted_staging'` runs, deletes their `workflow_worker_reservations`, and invokes `requeue_staging_failed_entry_in_tx(...)` in the same transaction so no queue entry is stranded in `'dispatched'`.
+- **Quota ledger boot reconstruction & drain (`reconcile_on_boot`):** Runs strictly BEFORE `WorkflowEngine` opens its admission barrier (`_boot_reconciled = True`):
+  1. Drains every `'pending_settle'` row (calling `settle` and finalizing `'settled'`) and every `'pending_release'` row (calling `release` and finalizing `'released'`, leaving `'pending_release'` on transient error for retry).
+  2. Transitions `'pending_reserve'` / `'reserved_unstarted'` rows of paused/interrupted steps cleanly to `'pending_release'` -> `'released'`, and transitions `'dispatched_inflight'` rows of in-flight steps to `'retained_uncertain'` (retaining full conservative `reserved_microusd` in `SqliteQuotaLedger` for operator reconciliation; never silently freeing spend).
+  3. Verifies durable `workflow_quota_budgets` balances against live `workflow_route_reservations` rows and lifts the `_boot_reconciled` admission barrier.
+- Boot recovery marks every in-flight side-effecting step (`ship_lane`, `scout_lane`, `parallel_lanes`, or in-flight merge) as `uncertain_needs_reconcile`, pauses non-`observe_only` runs with `["lease_reconfirm_required"]` (plus `"needs_reconcile"` if any uncertain step exists), and suspends open `OPERATOR_ONLY` awakeable TTLs.
+- **Durable subagent spawn caps (per-branch AND run-wide):** `StageRouteSelector` replaces its in-memory `_subagent_spawns_used` dictionary with two durable SQLite queries over `workflow_route_reservations` (`status NOT IN ('released', 'pending_release')`):
+  1. Per-stage/per-branch cap: `WHERE run_id = ? AND lane_key = ? AND step_id = ? AND COALESCE(branch_id, '') = COALESCE(?, '') AND subagent_id IS NOT NULL` checked against `stage.max_subagent_spawns` / `branch.max_subagent_spawns`.
+  2. Run-wide cap: `WHERE run_id = ? AND subagent_id IS NOT NULL` checked against `plan.max_subagent_spawns_total` (and `lane_caps.max_spawns`).
+- Unconsumed `workflow_route_picks` bound to pre-restart `daemon_incarnation` or pre-restart `grant_generation` are invalidated at boot so a stale `-o` pick can never fire after restart.
+- `restart.py` dispatches `"wave2-statechart-v2"` alongside `"wave2-statechart-v1"` at both snapshot verification (`restart.py:510`, verifying `effective_config_digest` and `resolved_skill_sets_digest` against `plan_body` and `state_meta`) and `_extract_reachable_effects_in_tx` (`restart.py:2570`), excluding any run with `digest_mismatch`.
+- **Second-restart idempotency:** Re-running boot recovery a second time before or after resume produces identical paused state, never duplicates `workflow_stage_outputs`, `workflow_worker_reservations`, or `workflow_quota_budgets` charges, and rejects any earlier resume batch card bound to the prior `daemon_incarnation`.
 
 ---
 
@@ -333,7 +344,7 @@ Per the operator's 2026-12-02 decision ([prd_n1.md](../../prd_n1.md#wave-2c-open
   - Under `"orchestrator_pick_from_pool"`: `effort_rank(reasoning_effort) <= effort_rank(max_reasoning_effort)`, where `reasoning_effort` is the entry's pinned default effort and `max_reasoning_effort` is the hard ceiling. Both must be in `catalog_entry.supported_reasoning_efforts`.
 - **Host clamp invariant:** The workflow TOML defines both the approved pool list (`entries[0..N-1]`) and the default (`entries[0]` with `entries[0].reasoning_effort`, falling back in order `0..N-1`). Changing the pool list, entry order/default, `max_reasoning_effort`, or `selection_policy` changes `route_pools_digest`, emits `workflow_route_pool_changed` (and `workflow_route_selection_policy_changed` if policy changed), and unconditionally requires Tier-A human approval via workflow change review.
 
-### 3.2 Runtime API, Authorization, Run/Step Fencing & Fallback Semantics
+### 3.2 Runtime API, Trusted Identity/Clock, Run/Step Fencing & Fallback Semantics
 
 ```python
 MAX_OPEN_ROUTE_PICKS_PER_RUN = 64
@@ -351,13 +362,14 @@ class OrchestratorRoutePick:
     spawn_seq: int            # 0 for stage/branch slots; 1..max_subagent_spawns for subagent slots
     candidate_route_id: str
     candidate_reasoning_effort: str | None  # None -> use entry's default reasoning_effort
-    picked_by: str
-    picked_at_us: int
+    picked_by: str            # host-derived authenticated principal only (never caller-supplied)
+    picked_at_us: int         # host-clock stamped only (never caller-supplied)
     daemon_incarnation: str
     grant_generation: int
 ```
 
-1. **Strict role, channel & unforgeable ownership enforcement (`submit_orchestrator_route_pick`):**
+1. **Strict host-authenticated identity, host clock & ownership enforcement (`submit_orchestrator_route_pick`):**
+   - **Never trust caller-supplied `actor` or `timestamp`:** `submit_orchestrator_route_pick()` accepts ONLY the host-authenticated session/caller principal (derived exclusively from the trusted orchestrator MCP transport + verified `Role.ORCHESTRATOR` + active lease `(run_id, grant_generation)` — never from a payload field) and stamps `picked_at_us` / `recorded_at_us` exclusively from the host clock (`_, wall_now, boot_now, boot_id = read_clock_bracket(self._clock)`).
    - Caller MUST hold `actor.role == Role.ORCHESTRATOR` (`ports.py:119-123` defines `OPERATOR`, `ORCHESTRATOR`, `JOB`; any `actor.role != Role.ORCHESTRATOR` including `Role.JOB` and `Role.OPERATOR` fails closed with `WorkflowAuthError("FORBIDDEN_ROUTE_SELECTOR_ROLE", ...)` and appends a security audit event).
    - Caller channel MUST be the trusted orchestrator MCP channel (`actor.channel == "orchestrator_mcp"`).
    - Run ownership & subtree authorization (fail-closed):
@@ -375,15 +387,15 @@ class OrchestratorRoutePick:
    - Effective effort `eff = candidate_reasoning_effort or entry.reasoning_effort` MUST satisfy `eff in _REASONING_INDEX`, `effort_rank(eff) <= effort_rank(entry.max_reasoning_effort)`, and `eff in catalog_entry.supported_reasoning_efforts` -> otherwise **hard refusal** `WorkflowPolicyError("REASONING_EFFORT_EXCEEDS_CAP", ...)`.
    - `catalog_entry.capability` MUST match `_expected_capability_for_pool(pool)`.
    - Persists one collision-free row in `workflow_route_picks` keyed by `(run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq)` bound to `(daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest)`.
-3. **Selection, mandatory `QuotaLedger` reservation & `host_auto_fallback` preservation:**
+3. **Selection, mandatory durable `QuotaLedger` reservation & `host_auto_fallback` preservation:**
    - At step dispatch (or subagent spawn), `StageRouteSelector.select_stage_or_subagent_route_in_tx` checks for an unconsumed `workflow_route_picks` row matching `(run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq, daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest)`.
-   - **If a valid pick is present:** host re-verifies pool membership + effort ceiling + `ModelCatalog`, then calls `QuotaLedger.reserve(...)` with the unique per-dispatch `quota_idem_key` (or offline `$0` reservation for `local_offline` routes).
+   - **If a valid pick is present:** host re-verifies pool membership + effort ceiling + `ModelCatalog`, then reserves quota via `SqliteQuotaLedger.reserve_in_tx` (or pre-intent external `QuotaLedgerPort.reserve`) with the unique per-dispatch `quota_idem_key` (or offline `$0` reservation for `local_offline` routes).
      - If admitted -> selects the picked `(route_id, eff)` with `fallback_used = False`.
-     - If `ModelCatalog` marks the route unavailable OR `QuotaLedger.reserve` declines (quota exhausted) -> falls back deterministically to `host_auto_fallback` walking `pool.entries` in pinned priority order (`0..N-1`) using each entry's default `entry.reasoning_effort`, setting `fallback_used = True`, `fallback_reason = "pick_quota_exhausted" | "pick_route_unavailable"`.
+     - If `ModelCatalog` marks the route unavailable OR `QuotaLedger` declines (quota exhausted) -> falls back deterministically to `host_auto_fallback` walking `pool.entries` in pinned priority order (`0..N-1`) using each entry's default `entry.reasoning_effort`, setting `fallback_used = True`, `fallback_reason = "pick_quota_exhausted" | "pick_route_unavailable"`.
    - **If no pick is present:** host executes `host_auto_fallback` in pinned priority order (`0..N-1`) using each entry's default `entry.reasoning_effort` (`selected_by_role = "host"`, `fallback_used = False`).
    - If every entry in the pool fails quota reservation -> fails closed with `ROUTE_QUOTA_EXHAUSTED`.
 4. **Host-authoritative `workflow.route_selected` audit event:**
-   - Appended inside the dispatch transaction (`append_workflow_event_in_tx` + `append_audit_log_in_tx`) with exact binding fields:
+   - Appended inside the dispatch transaction (`append_workflow_event_in_tx` + `append_audit_log_in_tx`) with exact binding fields (host-derived actor and host-stamped `wall_now`):
      `run_id`, `lane_key`, `step_id`, `stage_id`, `branch_id`, `subagent_id`, `slot_id`, `attempt_no`, `spawn_seq`, `workflow_plan_digest`, `route_pools_digest`, `selection_policy`, `selected_by_role` (`"orchestrator"` | `"host"`), `selected_by`, `requested_route_id`, `requested_reasoning_effort`, `route_id`, `reasoning_effort`, `fallback_used`, `fallback_reason`, `reservation_id`, `reserved_microusd`.
 
 ---
@@ -513,7 +525,7 @@ Extended with five closed triggers alongside the five existing Wave 2C triggers 
 
 ## 5. SQLite STRICT Schema Deltas & Migration (`oc_workflow/store.py`)
 
-All 34 existing `WORKFLOW_STRICT_TABLES` plus `audit_log` remain backward-compatible with zero destructive migrations. Wave 2D adds **two** additive STRICT tables (bringing `WORKFLOW_STRICT_TABLES` to 36 tables), created idempotently in `open_workflow_store` **and** wired into `_collect_missing_wave1d_tables` / `_ensure_wave1d_schema_additions` (`store.py:1873-1922`) so existing Wave 2C/3A SQLite databases migrate cleanly on open:
+All 34 existing `WORKFLOW_STRICT_TABLES` plus `audit_log` remain backward-compatible with zero destructive migrations. Wave 2D adds **three** additive STRICT tables (bringing `WORKFLOW_STRICT_TABLES` to 37 tables), created idempotently in `open_workflow_store` **and** wired into `_collect_missing_wave1d_tables` / `_ensure_wave1d_schema_additions` (`store.py:1873-1922`) so existing Wave 2C/3A SQLite databases migrate cleanly on open:
 
 ```sql
 CREATE TABLE IF NOT EXISTS workflow_route_picks (
@@ -545,6 +557,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_route_picks_run_open
 
 CREATE TABLE IF NOT EXISTS workflow_route_reservations (
     reservation_id              TEXT PRIMARY KEY,
+    quota_idem_key              TEXT NOT NULL UNIQUE,
     run_id                      TEXT NOT NULL REFERENCES workflow_runs(run_id),
     lane_key                    TEXT NOT NULL,
     step_id                     TEXT NOT NULL,
@@ -557,17 +570,26 @@ CREATE TABLE IF NOT EXISTS workflow_route_reservations (
     reasoning_effort            TEXT NOT NULL,
     reserved_microusd           INTEGER NOT NULL CHECK (reserved_microusd >= 0),
     status                      TEXT NOT NULL CHECK (status IN (
-                                    'reserved', 'pending_settle', 'settled',
+                                    'pending_reserve', 'reserved_unstarted',
+                                    'dispatched_inflight', 'pending_settle', 'settled',
                                     'pending_release', 'released', 'retained_uncertain'
                                 )),
     actual_cost_microusd        INTEGER CHECK (actual_cost_microusd IS NULL OR actual_cost_microusd >= 0),
     created_at_us               INTEGER NOT NULL CHECK (created_at_us >= 0),
+    dispatched_at_us            INTEGER CHECK (dispatched_at_us IS NULL OR dispatched_at_us >= 0),
     settled_at_us               INTEGER CHECK (settled_at_us IS NULL OR settled_at_us >= 0),
     FOREIGN KEY (run_id, step_id) REFERENCES workflow_steps(run_id, step_id)
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
     ON workflow_route_reservations (run_id, lane_key, step_id, status);
+
+CREATE TABLE IF NOT EXISTS workflow_quota_budgets (
+    budget_scope                TEXT PRIMARY KEY,  -- 'route:<route_id>' or 'run:<run_id>'
+    limit_microusd              INTEGER NOT NULL CHECK (limit_microusd >= 0),
+    settled_microusd            INTEGER NOT NULL DEFAULT 0 CHECK (settled_microusd >= 0),
+    updated_at_us               INTEGER NOT NULL CHECK (updated_at_us >= 0)
+) STRICT;
 ```
 
 - Existing `workflow_stage_outputs`, `workflow_worker_concurrency_limits`, `workflow_run_queue`, `workflow_worker_reservations`, `workflow_steps`, and `step_idempotency_keys` tables require **zero** schema changes.
@@ -613,7 +635,7 @@ CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
    - `oc_workflow/ports.py`: add optional `effective_config_digest: str | None = None` and `resolved_skill_sets_digest: str | None = None` to `WorkflowRunLeaseRequest` and `OperatorDisplayConfirmation`.
    - `oc_workflow/statechart_v2.py`: widen `CompiledWave2StatechartPlan.semantics_version` (`statechart_v2.py:514`).
    - `oc_workflow/controller_adapter.py`:
-     - `_build_wave2_statechart_lease_body` (`controller_adapter.py:693`) & `build_workflow_run_lease_body` (`controller_adapter.py:724`): build 28-key body for `"wave2-statechart-v2"` using `req.semantics_version`.
+     - `_build_wave2_statechart_run_lease_body` (`controller_adapter.py:659, 693`) & `build_workflow_run_lease_body` (`controller_adapter.py:724`): build 28-key body for `"wave2-statechart-v2"` using `req.semantics_version`.
      - `_resume_entry_to_body_dict` (`controller_adapter.py:849, 859`): preserve `entry.semantics_version` (`"wave2-statechart-v1"` or `"wave2-statechart-v2"`) on 18-key resume entries.
      - `_assert_wave2_statechart_admit_matches_request` (`controller_adapter.py:1842`) & `make_wave2_statechart_admit_fn` (`controller_adapter.py:1909, 2028-2036`): accept `req.semantics_version == plan.semantics_version` for both v1 and v2, verify `effective_config_digest`, `resolved_skill_sets_digest`, and fresh 10-line `display_summary` parity, and persist `effective_config_digest` + `resolved_skill_sets_digest` inside `workflow_runs.state_json` `state_meta`.
      - `_wave2_statechart_reconcile_meta_matches` (`controller_adapter.py:1350`): verify `effective_config_digest` and `resolved_skill_sets_digest` against persisted `state_meta` during reconciliation.
@@ -631,25 +653,26 @@ CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
 
 | # | Threat / Failure Scenario | Enforcement Point | Fail-Closed Outcome |
 |---|---|---|---|
-| **F1** | Sandboxed worker (`Role.JOB`) or any non-`Role.ORCHESTRATOR` caller attempts `submit_orchestrator_route_pick` | `WorkflowEngine.submit_orchestrator_route_pick` | `WorkflowAuthError("FORBIDDEN_ROUTE_SELECTOR_ROLE")` + audit entry; zero state change |
+| **F1** | Sandboxed worker (`Role.JOB`) or any non-`Role.ORCHESTRATOR` caller attempts `submit_orchestrator_route_pick`, or caller tries to spoof `actor`/`timestamp` | `WorkflowEngine.submit_orchestrator_route_pick` (host-derived principal + host clock only) | `WorkflowAuthError("FORBIDDEN_ROUTE_SELECTOR_ROLE")` + audit entry; caller-supplied actor/timestamp ignored/rejected |
 | **F2** | `-o` submits candidate `route_id` outside workflow-approved pool or `reasoning_effort` above `entry.max_reasoning_effort` | `submit_orchestrator_route_pick` & `StageRouteSelector` | Hard refusal `ROUTE_NOT_IN_POOL` / `REASONING_EFFORT_EXCEEDS_CAP` + audit entry (never silently downgraded) |
 | **F3** | `-o` submits pick on a `host_auto_fallback` slot, wrong channel, unauthorized operator-owned run, paused/expired run, wrong step state, duplicate pick, or above 64 open picks | `submit_orchestrator_route_pick` + `_verify_run_lease_in_tx` + `OrchestratorSubtreeAuthorizerPort` | `ORCHESTRATOR_PICK_NOT_ENABLED` / `FORBIDDEN_NOT_OWNER` / `DUPLICATE_ROUTE_PICK` / `ROUTE_PICK_LIMIT_EXCEEDED` |
 | **F4** | `-o`'s valid in-pool pick hits exhausted quota or unavailable route in `ModelCatalog` | `StageRouteSelector` | Automatic `host_auto_fallback` in pinned priority order (`fallback_used=True`, `fallback_reason` logged in `workflow.route_selected`); `ROUTE_QUOTA_EXHAUSTED` if entire pool exhausted |
-| **F5** | Parallel branch quota failure mid-tx or `BaseException` rollback after reserving branch 1; next tick retry | Unique per-dispatch `quota_idem_key` + `except BaseException:` `quota_ledger.release(...)` | Branch 1 reservation cleanly released without poisoning `_by_idempotency`; next tick reserves full spend |
-| **F6** | Crash between SQLite COMMIT and `QuotaLedger.settle` / `fail_fast` `release` | Two-phase `'pending_settle'` / `'pending_release'` in `workflow_route_reservations` + Phase E boot drain | Boot recovery drains every pending settlement/release idempotently before marking remaining in-flight rows `'retained_uncertain'` |
-| **F7** | Stale `-o` route pick from prior loop iteration, prior daemon incarnation, or prior grant generation | `workflow_route_picks` PK `(run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq)` + boot invalidation | Pick ignored/invalidated; loop iterations and multi-spawns never collide on PK |
-| **F8** | Loop/retry reads stale output from `dst_state` or downstream stage of superseded epoch | `invalidate_downstream_stage_outputs_in_tx` on `{dst_state} \| reachable_from(plan, dst_state)` | Superseded outputs & picks deleted atomically; missing upstream raises `MISSING_UPSTREAM_STAGE_OUTPUT` |
-| **F9** | Direct `start_run` or queue promotion attempted on blocked `instance_name` | `assert_instance_not_blocked_in_tx` & `WorkflowQueueService` | `WORKFLOW_QUEUE_ENTRY_BLOCKED` inside `BEGIN IMMEDIATE` tx |
-| **F10** | Parallel branch merge conflict, symlink escape, or `.gitattributes` `merge=union` attempt | `merge_parallel_branches_deterministic` | `PARALLEL_BRANCH_MERGE_CONFLICT`, worktrees discarded, stage routes to `on_failure`, zero `merged_commit_sha` emitted |
-| **F11** | Workflow or sandbox config override attempts to weaken privacy/attribution defaults, set nonessential-traffic var to `"0"`, or raise spend/lease caps | `EffectiveConfigResolverPort` + compiler floor check | `POLICY_FLOOR_VIOLATION` / `DISALLOWED_WORKFLOW_CONFIG_OVERRIDE` |
-| **F12** | Two providers share a model display name; mapped skill set targets provider A's model | `CanonicalRouteSelector(provider_id, model_id)` | Strict composite identity match — provider B never cross-matches |
-| **F13** | New model added to catalog without matching selector in strict mapped skill set, or incomplete catalog | `EnumerableStageRouteCatalogPort` + `compile_wave2_statechart_plan` | `SKILL_SET_UNCOVERED_ROUTES` / `INCOMPLETE_MODEL_CATALOG` listing exact uncovered tuples |
-| **F14** | Skill-set folder mapping references an unapproved route or higher reasoning effort | `compile_wave2_statechart_plan` | Pool and `max_reasoning_effort` remain strictly clamped to `route_pool`; unapproved routes never admitted |
-| **F15** | Skill-set folder modified on disk between compile/preview and `WorkflowStagingManager.materialize_and_verify`, or hostile `relpath` (`..`, symlink, >128 files / >1 MiB) | `dir_fd + O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK` + `fstat` (`{0o400, 0o600}`) + single-`fd` SHA-256 + staging rollback cleanup | `MaterializationError("STALE_SKILL_SET_CONTENT")` / `INVALID_SKILL_SET_PATH`; partial staged files unlinked, reservations released, queue entry atomically requeued via `requeue_staging_failed_entry_in_tx` |
-| **F16** | Cross-layer conflict between workstation/provider/workflow/sandbox skill sets | `SkillSetCatalogPort` composition | `SKILL_SET_CONFLICT` with sanitized both-sources diagnostic; zero config applied |
-| **F17** | Skill-set MCP declaration embeds raw API key / bearer token instead of broker reference | Compiler MCP validator | `SECRET_IN_MCP_DECLARATION_FORBIDDEN` with secret redacted from errors, diffs, and logs |
-| **F18** | Tampered `workflow_spec_snapshots.plan_json` graph, `resolved_effective_config`, or `resolved_skill_sets_manifest` | `verify_wave2_statechart_snapshot_integrity` (re-hashing `spec_toml`, L3 manifests, and `plan_body` against `state_meta`) | `ERR_SNAPSHOT_INTEGRITY_FAILED` / `digest_mismatch` exclusion |
-| **F19** | `.coord_degraded` set during tick, pick, promotion, or resume | `assert_store_not_degraded` in every entry point | `DEGRADED_HALT_RECOVERY_REQUIRED`; zero execution until `confirm_recovery()` |
+| **F5** | Failure inside `select_route()` AFTER `quota_ledger.reserve()` (e.g., `audit_log.append()` raises), or `release()` raises during Phase B rollback | Atomic `SqliteQuotaLedger.reserve_in_tx` OR pre-reservation `'pending_reserve'` + non-lossy `'pending_release'` compensation | Zero orphaned quota slots; failed `release()` leaves row durably `'pending_release'` (never deleted or marked `'released'`) for reconciliation retry |
+| **F6** | Daemon restart attempts new route reservation before quota state is reconstructed, or loses in-memory quota balances across restart | `SqliteQuotaLedger` + `workflow_quota_budgets` + `_boot_reconciled` admission barrier | `QUOTA_LEDGER_NOT_RECONCILED` until `reconcile_on_boot()` verifies durable balances and drains `'pending_settle'`/`'pending_release'` |
+| **F7** | `fail_fast` cancellation or terminal `cancelled`/`revoked` run tries to free budget for a running sibling that already crossed provider launch boundary | Explicit `reserved_unstarted` vs `dispatched_inflight` lifecycle + §2.3 4-status disposition matrix | Only `reserved_unstarted` is released; `dispatched_inflight` without measured telemetry transitions to `'retained_uncertain'` (full reserved amount held) |
+| **F8** | Stale `-o` route pick from prior loop iteration, prior daemon incarnation, or prior grant generation | `workflow_route_picks` PK `(run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq)` + boot invalidation | Pick ignored/invalidated; loop iterations and multi-spawns never collide on PK |
+| **F9** | Loop/retry reads stale output from `dst_state` or downstream stage of superseded epoch | `invalidate_downstream_stage_outputs_in_tx` on `{dst_state} \| reachable_from(plan, dst_state)` | Superseded outputs & picks deleted atomically; missing upstream raises `MISSING_UPSTREAM_STAGE_OUTPUT` |
+| **F10** | Direct `start_run` or queue promotion attempted on blocked `instance_name` | `assert_instance_not_blocked_in_tx` & `WorkflowQueueService` | `WORKFLOW_QUEUE_ENTRY_BLOCKED` inside `BEGIN IMMEDIATE` tx |
+| **F11** | Parallel branch merge conflict, symlink escape, or `.gitattributes` `merge=union` attempt | `merge_parallel_branches_deterministic` | `PARALLEL_BRANCH_MERGE_CONFLICT`, worktrees discarded, stage routes to `on_failure`, zero `merged_commit_sha` emitted |
+| **F12** | Workflow or sandbox config override attempts to weaken privacy/attribution defaults, set nonessential-traffic var to `"0"`, or raise spend/lease caps | `EffectiveConfigResolverPort` + compiler floor check | `POLICY_FLOOR_VIOLATION` / `DISALLOWED_WORKFLOW_CONFIG_OVERRIDE` |
+| **F13** | Two providers share a model display name; mapped skill set targets provider A's model | `CanonicalRouteSelector(provider_id, model_id)` | Strict composite identity match — provider B never cross-matches |
+| **F14** | New model added to catalog without matching selector in strict mapped skill set, or incomplete catalog | `EnumerableStageRouteCatalogPort` + `compile_wave2_statechart_plan` | `SKILL_SET_UNCOVERED_ROUTES` / `INCOMPLETE_MODEL_CATALOG` listing exact uncovered tuples |
+| **F15** | Skill-set folder mapping references an unapproved route or higher reasoning effort | `compile_wave2_statechart_plan` | Pool and `max_reasoning_effort` remain strictly clamped to `route_pool`; unapproved routes never admitted |
+| **F16** | Skill-set folder modified on disk between compile/preview and `WorkflowStagingManager.materialize_and_verify`, or hostile `relpath` (`..`, symlink, >128 files / >1 MiB) | `dir_fd + O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK` + `fstat` (`{0o400, 0o600}`) + single-`fd` SHA-256 + staging rollback cleanup | `MaterializationError("STALE_SKILL_SET_CONTENT")` / `INVALID_SKILL_SET_PATH`; partial staged files unlinked, reservations released, queue entry atomically requeued via `requeue_staging_failed_entry_in_tx` |
+| **F17** | Cross-layer conflict between workstation/provider/workflow/sandbox skill sets | `SkillSetCatalogPort` composition | `SKILL_SET_CONFLICT` with sanitized both-sources diagnostic; zero config applied |
+| **F18** | Skill-set MCP declaration embeds raw API key / bearer token instead of broker reference | Compiler MCP validator | `SECRET_IN_MCP_DECLARATION_FORBIDDEN` with secret redacted from errors, diffs, and logs |
+| **F19** | Tampered `workflow_spec_snapshots.plan_json` graph, `resolved_effective_config`, or `resolved_skill_sets_manifest` | `verify_wave2_statechart_snapshot_integrity` (re-hashing `spec_toml`, L3 manifests, and `plan_body` against `state_meta`) | `ERR_SNAPSHOT_INTEGRITY_FAILED` / `digest_mismatch` exclusion |
+| **F20** | `.coord_degraded` set during tick, pick, promotion, or resume | `assert_store_not_degraded` in every entry point | `DEGRADED_HALT_RECOVERY_REQUIRED`; zero execution until `confirm_recovery()` |
 
 ---
 
@@ -658,12 +681,12 @@ CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
 ### 8.1 Target files for Gate 2 implementation PR
 
 - `oc_workflow/statechart_v2.py`: `"wave2-statechart-v2"` schema/compiler (`statechart_v2.py:514`), `orchestrator_pick_from_pool`, `EffectiveConfigResolverPort`, `SkillSetCatalogPort`, `EnumerableStageRouteCatalogPort`, `CanonicalRouteSelector`, exhaustive-coverage & conflict checks, MCP secret refusal, 10-line display summary, tamper-evident snapshot reconstruction (legacy 7-key + extended 8-key v1 + full v2 without live config/price re-resolution), extended `compute_wave2_statechart_security_delta`, and `StageRouteSelector.select_stage_or_subagent_route_in_tx` (preserving `select_stage_or_subagent_route`).
-- `oc_workflow/engine.py`: live statechart-v2 dispatch loop (`admit_from_queue_or_direct`, Phase 3 lane/step insertion matching `engine.py:1153-1165`, `schedule_next_step_v2` with unique `quota_idem_key` and `BaseException` `release()` rollback guard, `apply_step_result_v2` with two-phase `'pending_settle'`/`'pending_release'`, `submit_orchestrator_route_pick` with lease/step/first-pick-wins/cap fencing, `render_run_workflow_view`, parallel fan-out/`fail_fast`/merge integration, `{dst_state} | reachable_from` loop invalidation, terminal cleanup).
+- `oc_workflow/supervision_policy.py` & `oc_workflow/store.py`: `TransactionalQuotaLedgerPort`, SQLite-backed `SqliteQuotaLedger` with `_boot_reconciled` admission barrier, additive `workflow_route_picks`, `workflow_route_reservations`, and `workflow_quota_budgets` STRICT tables + indexes (`WORKFLOW_STRICT_TABLES` = 37 tables), wired into `_collect_missing_wave1d_tables` / `_ensure_wave1d_schema_additions` (`store.py:1873-1922`), plus terminal/boot invalidation hooks.
+- `oc_workflow/engine.py`: live statechart-v2 dispatch loop (`admit_from_queue_or_direct`, Phase 3 lane/step insertion matching `engine.py:1153-1165`, `schedule_next_step_v2` with unique `quota_idem_key`, `SqliteQuotaLedger.reserve_in_tx`, and non-lossy external rollback compensation, explicit `reserved_unstarted -> dispatched_inflight` launch boundary, `apply_step_result_v2`, §2.3 4-terminal-status reservation disposition, `submit_orchestrator_route_pick` with host-derived actor/clock + lease/step/first-pick-wins/cap fencing, `render_run_workflow_view`, parallel fan-out/`fail_fast`/merge integration, `{dst_state} | reachable_from` loop invalidation, terminal cleanup).
 - `oc_workflow/queue.py`: `requeue_staging_failed_entry_in_tx(conn, *, run_id, reason, now_us)`.
-- `oc_workflow/store.py`: additive `workflow_route_picks` and `workflow_route_reservations` STRICT tables + indexes (`WORKFLOW_STRICT_TABLES` = 36 tables), wired into `_collect_missing_wave1d_tables` / `_ensure_wave1d_schema_additions` (`store.py:1873-1922`), plus terminal/boot invalidation hooks.
 - `oc_workflow/staging.py`: Wave 2 / v2 `_verify_lock_json_digest` dispatch (`staging.py:672-725`), strict `relpath` confinement + file/byte caps, `dir_fd + O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + `fstat` (`{0o400, 0o600}`) + single-`fd` SHA-256 verification and partial-file rollback cleanup in `WorkflowStagingManager.materialize_and_verify` (`staging.py:849-883`).
-- `oc_workflow/restart.py`: `"wave2-statechart-v2"` snapshot/digest re-verification (`restart.py:510`), `_extract_reachable_effects_in_tx` (`restart.py:2570`), `_fail_staging_runs_in_tx` queue requeue (`restart.py:1801-1831`), boot drain of `'pending_settle'`/`'pending_release'` + `'reserved' -> 'retained_uncertain'`, and boot-time invalidation of pre-restart `workflow_route_picks`.
-- `oc_workflow/ports.py` & `oc_workflow/controller_adapter.py`: optional `effective_config_digest` / `resolved_skill_sets_digest` on `WorkflowRunLeaseRequest` & `OperatorDisplayConfirmation`, `"wave2-statechart-v2"` dispatch at `controller_adapter.py:693, 724, 849, 859, 1350, 1842, 1909, 2028-2036, 2425, 3421, 3482`, and `mint_auto_observer_lease` refusal.
+- `oc_workflow/restart.py`: `"wave2-statechart-v2"` snapshot/digest re-verification (`restart.py:510`), `_extract_reachable_effects_in_tx` (`restart.py:2570`), `_fail_staging_runs_in_tx` queue requeue (`restart.py:1801-1831`), `SqliteQuotaLedger.reconcile_on_boot()` before lifting admission barrier, boot drain of `'pending_settle'`/`'pending_release'` + `'dispatched_inflight' -> 'retained_uncertain'`, and boot-time invalidation of pre-restart `workflow_route_picks`.
+- `oc_workflow/ports.py` & `oc_workflow/controller_adapter.py`: optional `effective_config_digest` / `resolved_skill_sets_digest` on `WorkflowRunLeaseRequest` & `OperatorDisplayConfirmation`, `"wave2-statechart-v2"` dispatch at `controller_adapter.py:659, 693, 724, 849, 859, 1350, 1842, 1909, 2028-2036, 2425, 3421, 3482`, and `mint_auto_observer_lease` refusal.
 - `oc_controller.py`: `_SEMANTICS_VERSION_WAVE2_STATECHART_V2`, 28-key `_WAVE2_STATECHART_V2_RUN_LEASE_KEYS`, 10-line display summary closed-grammar regex validation (preserving Line 3 TTL at `oc_controller.py:1422`), `propose_typed` clock-TTL validation (`oc_controller.py:2054`), and `"wave2-statechart-v2"` resume-entry dispatch.
 - `tests/test_oc_workflow_wave2d_engine.py`, `tests/test_oc_workflow_wave2d_l3_skills.py`, `tests/test_controller_core.py`, `tools/ci/core_coverage.py`, `tests/test_ci.py`.
 
@@ -677,16 +700,21 @@ CREATE INDEX IF NOT EXISTS idx_workflow_route_reservations_run_step
    - **Secret-bearing MCP declaration:** raw credential in MCP declaration fails closed (`SECRET_IN_MCP_DECLARATION_FORBIDDEN`) with zero secret bytes in errors, diffs, or audit log; broker-referenced MCP declaration compiles, pins digest, and raises `workflow_mcp_declaration_changed` on change.
    - **Floor & conflict enforcement:** workflow/sandbox override weakening privacy/attribution defaults, setting nonessential-traffic var to `"0"`, or exceeding budget/lease caps fails closed (`POLICY_FLOOR_VIOLATION`); cross-layer skill-set conflict fails closed (`SKILL_SET_CONFLICT`) naming both sources in sanitized form; L3 scalar precedence comes strictly from `EffectiveConfigResolverPort`; account-managed/unsupported controls render faithfully in `display_summary`.
 2. **Option B (`orchestrator_pick_from_pool`) acceptance items:**
-   - `-o` valid in-pool pick with `effort <= max_reasoning_effort` succeeds, reserves `QuotaLedger`, persists `workflow_route_reservations`, and records `workflow.route_selected` bound to `(run_id, step_id, stage_id, attempt_no, spawn_seq, workflow_plan_digest, route_pools_digest)`.
+   - `-o` valid in-pool pick with `effort <= max_reasoning_effort` succeeds, derives `picked_by` exclusively from authenticated caller and `picked_at_us` from host clock, reserves `SqliteQuotaLedger`, persists `workflow_route_reservations`, and records `workflow.route_selected` bound to `(run_id, step_id, stage_id, attempt_no, spawn_seq, workflow_plan_digest, route_pools_digest)`.
    - Worker (`Role.JOB`) or non-`Role.ORCHESTRATOR` pick rejected (`FORBIDDEN_ROUTE_SELECTOR_ROLE`); unauthorized operator-run pick rejected (`FORBIDDEN_NOT_OWNER`); paused/expired run, wrong step state, duplicate pick (`DUPLICATE_ROUTE_PICK`), and `>64` open picks (`ROUTE_PICK_LIMIT_EXCEEDED`) rejected fail-closed; out-of-pool route (`ROUTE_NOT_IN_POOL`), over-cap effort (`REASONING_EFFORT_EXCEEDS_CAP`), and `host_auto_fallback` slot (`ORCHESTRATOR_PICK_NOT_ENABLED`) rejected.
    - Exhausted/unavailable `-o` pick falls back deterministically to `host_auto_fallback` default and audits `fallback_used = True` + `fallback_reason`.
    - Loop iteration 2 and multiple subagent spawns on the same slot do not collide on `workflow_route_picks` PK; per-branch and run-wide durable subagent spawn caps survive restart.
    - Changing pool list, default, or `selection_policy` alters `route_pools_digest` and emits `workflow_route_pool_changed` / `workflow_route_selection_policy_changed`.
-3. **Live `WorkflowEngine` statechart-v2 dispatch-loop acceptance items:**
-   - Full `builtin/prd-delivery-pipeline-v2` live engine run: queue promotion -> Phase 3 lane/step creation -> `scout_lane` (`:ro`, `network_egress="none"`) -> `parallel_lanes` fan-out -> containerized deterministic merge -> `verify` -> `human_gate_async` -> terminal cleanup (`workflow_worker_reservations` and `workflow_lane_leases` released across `completed`, `failed`, `cancelled`, `revoked`).
-   - Retry keeps `lease_epoch == supervisor_epoch` and fences stale `attempt_no`; loop back-edge invalidates `{dst_state} | reachable_from(plan, dst_state)` outputs and open picks atomically; mid-tx `ROUTE_QUOTA_EXHAUSTED` on Branch 2 calls `quota_ledger.release(...)` on Branch 1 and next tick reserves full spend without `_by_idempotency` collision.
-   - Blocked queue entry refuses both promotion and direct `start_run` (`WORKFLOW_QUEUE_ENTRY_BLOCKED`); crash in `admitted_staging` atomically fails run and requeues queue entry via `requeue_staging_failed_entry_in_tx`.
-   - Crash/restart recovery drains `'pending_settle'`/`'pending_release'` rows (including `fail_fast` cancellations), marks in-flight side-effecting step `uncertain_needs_reconcile`, transitions remaining `'reserved'` `workflow_route_reservations` to `'retained_uncertain'`, invalidates pre-restart `workflow_route_picks`, verifies tampered `plan_json` / `resolved_effective_config` / `resolved_skill_sets_manifest` fails closed without live re-resolution, migrates existing Wave 2C/3A DBs via `_ensure_wave1d_schema_additions`, and enforces second-restart resume-card refusal.
+3. **Live `WorkflowEngine` statechart-v2 dispatch-loop, durable quota & terminal-disposition acceptance items:**
+   - Full `builtin/prd-delivery-pipeline-v2` live engine run: queue promotion -> Phase 3 lane/step creation -> `scout_lane` (`:ro`, `network_egress="none"`) -> `parallel_lanes` fan-out -> containerized deterministic merge -> `verify` -> `human_gate_async` -> terminal cleanup.
+   - **Pre-reservation durability & non-lossy rollback tests (both failure points):**
+     - (a) Failure inside `select_route()` AFTER `quota_ledger.reserve()` succeeds (e.g., `audit_log.append()` raises): `SqliteQuotaLedger` rolls back atomically with zero leaked quota; external `QuotaLedgerPort` transitions pre-persisted `'pending_reserve'` row to `'pending_release'` and releases without orphaning.
+     - (b) `quota_ledger.release()` raises during Phase B rollback: row remains durably marked `'pending_release'` (never deleted or marked `'released'`), logs `workflow.quota_release_deferred`, and is reconciled to `'released'` on subsequent retry/boot drain.
+   - **Durable `SqliteQuotaLedger` & boot barrier tests:** calling `reserve()` before `reconcile_on_boot()` fails closed (`QUOTA_LEDGER_NOT_RECONCILED`); after restart, durable `workflow_quota_budgets` + `workflow_route_reservations` balances prevent post-restart over-admission.
+   - **`fail_fast` spend-safety test:** cancelling a parallel stage releases ONLY `reserved_unstarted` siblings, settles measured siblings, and transitions `dispatched_inflight` siblings without confirmed telemetry to `'retained_uncertain'` (never freeing uncertain spend).
+   - **Exhaustive 4-terminal-status disposition tests:** exercise ALL FOUR terminal run statuses (`completed`, `failed`, `cancelled`, `revoked`) across `pending_reserve`, `reserved_unstarted`, `dispatched_inflight` (with and without telemetry), `pending_release`, `pending_settle`, and `retained_uncertain`, verifying exact SQLite + `QuotaLedger` transitions and `workflow_worker_reservations` / `workflow_lane_leases` cleanup.
+   - Retry keeps `lease_epoch == supervisor_epoch` and fences stale `attempt_no`; loop back-edge invalidates `{dst_state} | reachable_from(plan, dst_state)` outputs and open picks atomically; blocked queue entry refuses both promotion and direct `start_run` (`WORKFLOW_QUEUE_ENTRY_BLOCKED`); crash in `admitted_staging` atomically fails run and requeues queue entry via `requeue_staging_failed_entry_in_tx`.
+   - Crash/restart recovery verifies tampered `plan_json` / `resolved_effective_config` / `resolved_skill_sets_manifest` fails closed without live re-resolution, migrates existing Wave 2C/3A DBs via `_ensure_wave1d_schema_additions`, and enforces second-restart resume-card refusal.
    - Backward compatibility: legacy `"wave1-statechart-v1"` (20-key) and `"wave2-statechart-v1"` (26-key, both 7-key and 8-key snapshots) plans, leases, and resume cards continue passing unchanged alongside `"wave2-statechart-v2"` (28-key), including `propose_typed` clock-TTL validation (Line 3) and `restart.py` reachable-effects extraction.
 
 ### 8.3 Quality & CI gates (Gate 2)
