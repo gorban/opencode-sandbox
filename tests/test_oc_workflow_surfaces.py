@@ -95,6 +95,7 @@ from oc_workflow.surfaces import (
     _validate_spec_obj,
     _verify_row_pairing_invariants,
     build_surface_service,
+    compute_surface_content_digest,
     compute_surface_uid,
     make_withheld_wire,
     map_lane_state_for_wire,
@@ -2139,8 +2140,30 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             ["th-live", "item-run1-notgt"],
         )
 
-        # Corrupted stored identity rows (non-ASCII surface_uid, non-ASCII owner_principal,
-        # ASCII-but-invalid owner_principal with spaces / control chars) MUST be isolated cleanly
+        # Write-boundary principal grammar: invalid caller.principal.identifier rejected BEFORE any write
+        for bad_ident in ("bad principal\n", "orch-\u00e9", "", "a" * 129):
+            bad_caller = _make_caller(identifier=bad_ident)
+            with self.assertRaises(WorkflowAuthError) as ctx_bad_id:
+                prod_svc.upsert_orchestrator_overlay(
+                    bad_caller,
+                    scope_kind=SCOPE_WORKFLOW_RUN,
+                    workflow_run_id="run_1",
+                    project_id=None,
+                    surface_id="bad-caller-ov",
+                    component_kind="status_card",
+                    title="Bad Caller",
+                    priority=10,
+                    state={"status": "Ok", "detail": "D"},
+                )
+            self.assertEqual(ctx_bad_id.exception.code, ERR_UNAUTHORIZED)
+        with self.store.read_conn() as conn:
+            bad_row = conn.execute(
+                "SELECT 1 FROM dashboard_surfaces WHERE surface_id = 'bad-caller-ov'"
+            ).fetchone()
+        self.assertIsNone(bad_row)
+
+        # Corrupted stored identity rows (non-ASCII surface_uid plus non-ASCII/spaces/ctrl/empty/over-length
+        # owner_principal WITH independently valid content_digest) MUST be isolated cleanly
         with self.store.write_tx() as conn:
             conn.execute(
                 """
@@ -2161,9 +2184,25 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                     ("bad-owner-nonascii", "orch-\u00e9"),
                     ("bad-owner-spaces", "bad principal with spaces"),
                     ("bad-owner-ctrl", "op\nctrl"),
+                    ("bad-owner-empty", ""),
+                    ("bad-owner-long", "a" * 129),
                 ),
                 start=1,
             ):
+                prio = 440 - idx
+                valid_digest = compute_surface_content_digest(
+                    scope_kind=SCOPE_WORKFLOW_RUN,
+                    workflow_run_id="run_1",
+                    project_id=None,
+                    surface_id=sid,
+                    owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+                    source_label=SOURCE_ORCHESTRATOR,
+                    component_kind="status_card",
+                    title="Bad",
+                    priority=prio,
+                    spec_obj={"schema_version": "oc-ui@1"},
+                    state_obj={"status": "Ok", "detail": "D"},
+                )
                 conn.execute(
                     """
                     INSERT INTO dashboard_surfaces (
@@ -2173,7 +2212,7 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                         surface_seq, created_at_us, updated_at_us
                     ) VALUES (?, 'workflow_run', 'run_1', NULL, ?,
                               'orchestrator_overlay', ?, 'orchestrator', 'status_card', 'Bad',
-                              ?, 1, ?, '{"schema_version":"oc-ui@1"}', '{"status":"Ok","detail":"D"}',
+                              ?, 1, ?, '{"schema_version":"oc-ui@1"}', '{"detail":"D","status":"Ok"}',
                               ?, 1000, 1000)
                     """,
                     (
@@ -2185,14 +2224,14 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                         ),
                         sid,
                         bad_principal,
-                        440 - idx,
-                        "a" * 64,
+                        prio,
+                        valid_digest,
                         500 + idx,
                     ),
                 )
         page_isolated = prod_svc.page_run_surfaces_for_wire(self.operator, run_id="run_1")
         self.assertEqual(page_isolated.surface_count, 2)
-        self.assertEqual(page_isolated.surfaces_unprojectable, 4)
+        self.assertEqual(page_isolated.surfaces_unprojectable, 6)
         assert page_isolated.surface is not None
         self.assertEqual(page_isolated.surface["surface_id"], "prod-lanes")
 

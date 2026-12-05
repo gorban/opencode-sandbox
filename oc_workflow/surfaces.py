@@ -1159,6 +1159,7 @@ class SurfaceService:
             caller.principal.role is not Role.ORCHESTRATOR
             or caller.principal.channel != "orchestrator_mcp"
             or caller.coord_role != SOURCE_ORCHESTRATOR
+            or SAFE_IDENT_RE.fullmatch(caller.principal.identifier) is None
         ):
             raise WorkflowAuthError(ERR_UNAUTHORIZED, "Orchestrator MCP caller required")
         if not self._policy.orchestrator_overlays_enabled:
