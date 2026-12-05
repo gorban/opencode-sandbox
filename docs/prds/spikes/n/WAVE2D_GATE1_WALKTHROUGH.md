@@ -61,22 +61,23 @@ Wave 2D delivers three tightly coupled backend capabilities inside `oc_workflow/
      - `reserve_in_tx(conn, *, run_id: str, route_id: str, max_cost_microusd: int, idempotency_key: str) -> QuotaReservation`
      - `settle_in_tx(conn, reservation_id: str, *, actual_cost_microusd: int) -> None`
      - `release_in_tx(conn, reservation_id: str) -> None`
-     - `reconcile_on_boot(conn, *, now_us: int) -> BootQuotaReconcileReport`
+     - `reconcile_on_boot_in_tx(conn, *, now_us: int) -> BootQuotaReconcileReport`
    - **Trusted `run_id` binding & dual-scope ceiling enforcement (inside ONE `BEGIN IMMEDIATE` tx):**
      - `reserve_in_tx` requires an explicit `run_id: str` and verifies/cross-binds it against the active `workflow_runs` row and `workflow_route_reservations.run_id` inside the same `BEGIN IMMEDIATE` transaction (never trusting a caller-supplied budget ceiling).
      - Enforces **both** ceilings on `workflow_quota_budgets` atomically before mutating either budget row:
        1. **Route ceiling (`budget_scope = f"route:{route_id}"`):** `settled_microusd + active_reserved_for_route + max_cost_microusd <= limit_microusd` (computed over `workflow_route_reservations WHERE route_id = ? AND status IN ('pending_reserve', 'reserved_unstarted', 'dispatched_inflight', 'pending_settle', 'pending_release', 'retained_uncertain')`, indexed by `idx_workflow_route_reservations_route_status`).
        2. **Run-wide ceiling (`budget_scope = f"run:{run_id}"`):** `settled_microusd + active_reserved_for_run + max_cost_microusd <= run_cap` (where `run_cap` is derived strictly from the run's immutable snapshot/lease budget cap).
-     - If **either** ceiling would be exceeded, raises `WorkflowPolicyError("QUOTA_EXCEEDED", ...)` / `QuotaExceededError` atomically before mutating either scope (zero partial updates). `settle_in_tx` and `release_in_tx` atomically update **both** `'route:<route_id>'` and `'run:<run_id>'` budget rows in the same transaction.
-   - **Mandatory boot reconciliation admission barrier:** `SqliteQuotaLedger` maintains a `_boot_reconciled: bool = False` gate. Any call to `reserve(...)` or `reserve_in_tx(...)` before `reconcile_on_boot(conn)` completes fails closed with `WorkflowPolicyError("QUOTA_LEDGER_NOT_RECONCILED", ...)`. `WorkflowEngine.for_production(...)` refuses a non-durable `InMemoryQuotaLedger` when `plan.route_kind == "live"` (`DURABLE_QUOTA_LEDGER_REQUIRED`) and requires `reconcile_on_boot` to run inside `restart.py` boot recovery strictly BEFORE any new route reservation is admitted.
+     - If **either** ceiling would be exceeded, `reserve_in_tx` returns `QuotaReservation(admitted=False, reason="route_budget_exhausted" | "run_budget_exhausted")` with **zero DB mutation** (aligning with `oc_workflow/supervision_policy.py:84-97` so `StageRouteSelector` at `statechart_v2.py:2434-2455` can cleanly fall back to the next candidate route in the pool; if every pool entry returns `admitted=False`, `StageRouteSelector` raises `ROUTE_QUOTA_EXHAUSTED`). `settle_in_tx` and `release_in_tx` atomically update **both** `'route:<route_id>'` and `'run:<run_id>'` budget rows in the same transaction.
+   - **Mandatory boot reconciliation admission barrier:** `SqliteQuotaLedger` maintains a `_boot_reconciled: bool = False` gate (lifted strictly AFTER `reconcile_on_boot_in_tx(conn)` commits inside `restart.py:reconcile_route_reservations_on_boot`). Any call to `reserve(...)` or `reserve_in_tx(...)` before reconciliation completes fails closed with `WorkflowPolicyError("QUOTA_LEDGER_NOT_RECONCILED", ...)`. `WorkflowEngine.for_production(...)` refuses a non-durable `InMemoryQuotaLedger` when `plan.route_kind == "live"` (`DURABLE_QUOTA_LEDGER_REQUIRED`).
    - **Atomic single-TX reservation:** With `SqliteQuotaLedger`, `reserve_in_tx(conn, run_id=..., ...)` + `workflow_route_reservations` insert (`status = 'reserved_unstarted'`, non-null `reservation_id`) + `workflow.route_selected` event + `audit_log` append + `workflow_steps` update all commit or roll back atomically in ONE `BEGIN IMMEDIATE` transaction — a failure in `audit_log.append()` or a subsequent parallel branch rolls back the entire transaction cleanly with zero orphaned quota slots.
-2. **External / non-SQLite `QuotaLedgerPort` path (3-step commit boundary + deterministic crash recovery):**
+2. **External / non-SQLite `QuotaLedgerPort` path (3-step commit boundary + per-call journaling + host-owned boot reconciler):**
    - Any external `QuotaLedgerPort` implementation MUST honor idempotency on `idempotency_key`: replaying `reserve(idempotency_key=K, route_id=R, max_cost_microusd=C)` MUST return the existing `reservation_id` for `K` rather than double-charging.
+   - Each candidate route attempt derives a distinct per-candidate `quota_idem_key = domain_sha256("oc-wf-quota-idem-v2:", {"run_id": run_id, "step_id": step_id, "slot_id": slot_id, "branch_id": branch_id, "subagent_id": subagent_id, "spawn_seq": spawn_seq, "dispatch_nonce": dispatch_nonce, "route_id": candidate_route_id})` so pool fallback to a second candidate route never collides with the first candidate's `quota_idem_key`.
    - When a caller injects a non-transactional `QuotaLedgerPort`, `WorkflowEngine` executes a strict **3-step commit boundary** (never invoking external `reserve()` while holding an uncommitted SQLite write lock):
-     1. **Tx 1 (`BEGIN IMMEDIATE` -> `COMMIT` BEFORE external call):** Verify run/lease/step fences and insert the `workflow_route_reservations` intent row keyed by `quota_idem_key` with `reservation_id = NULL` and `status = 'pending_reserve'`, then **COMMIT** to release the SQLite write lock.
-     2. **External Call (OUTSIDE any SQLite tx):** Invoke `quota_ledger.reserve(idempotency_key=quota_idem_key, route_id=..., max_cost_microusd=...)`. On refusal, mark the intent row `'released'` (`actual_cost_microusd = 0`) in a short tx.
-     3. **Tx 2 (`BEGIN IMMEDIATE` -> `COMMIT` AFTER external call):** Re-verify fences, update the row from `'pending_reserve'` to `'reserved_unstarted'` with `reservation_id = <returned_id>`, append `workflow.route_selected` + `audit_log`, and advance `workflow_steps -> 'leased'`. If Tx 2 fails or `select_route()` throws after `reserve()` succeeds, durably transition the row to `'pending_release'` (recording `reservation_id` if known; never deleting the row) and attempt `quota_ledger.release(reservation_id)` per row. On confirmed success, finalize `'pending_release' -> 'released'`; if `release()` raises, record `workflow.quota_release_deferred` and leave the row durably marked `'pending_release'` for background/boot reconciliation retry.
-   - **Boot / crash recovery for `'pending_reserve'` with `reservation_id IS NULL`:** If the process crashes after external `reserve()` succeeded (Step 2) but before Tx 2 committed, `reconcile_on_boot` replays idempotent `quota_ledger.reserve(idempotency_key=row.quota_idem_key, route_id=row.route_id, max_cost_microusd=row.reserved_microusd)` (or `lookup_by_idempotency_key` if supported) to deterministically recover the exact external `reservation_id`. If a `reservation_id` is returned, boot recovery immediately records `reservation_id`, transitions the row to `'pending_release'`, and calls `quota_ledger.release(reservation_id)` (finalizing `'released'` on confirmation); if `reserve()` or `release()` fails with a transient/unknown error, boot recovery holds the row conservatively in `'retained_uncertain'` until operator/reconciler confirmation.
+     1. **Tx 1 (`BEGIN IMMEDIATE` -> `COMMIT` BEFORE external call):** Verify run/lease/step fences and insert the `workflow_route_reservations` intent row(s) keyed by `quota_idem_key` with `reservation_id = NULL` and `status = 'pending_reserve'`, then **COMMIT** to release the SQLite write lock.
+     2. **External Call (OUTSIDE any SQLite tx, journaling each success BEFORE the next call):** For each branch/candidate intent, invoke `quota_ledger.reserve(idempotency_key=quota_idem_key, route_id=..., max_cost_microusd=...)`. On refusal, mark that intent row `'released'` (`reservation_id = NULL`, `actual_cost_microusd = 0`) in a short tx and proceed to the next pool candidate. **Immediately after EACH single external `reserve()` succeeds and BEFORE invoking the next branch/candidate**, durably journal the returned `reservation_id` into that `workflow_route_reservations` row in a short fenced tx (`status = 'reserved_unstarted'`, `reservation_id = <returned_id>`) AND append to the caller-owned in-place `external_acquired` list (also recording the currently-attempted intent in `in_flight_intent` so a mid-fan-out exception never loses track of any prior or in-flight branch).
+     3. **Tx 2 (`BEGIN IMMEDIATE` -> `COMMIT` AFTER external calls):** Re-verify fences, append `workflow.route_selected` + `audit_log`, consume picks, and advance `workflow_steps -> 'leased'`. On any `BaseException` during Step 2 or Step 3, `_compensate_external_reservations_non_lossy(store, quota_ledger, external_acquired, pending_intents, in_flight_intent, ...)` immediately: (a) transitions every succeeded row in `external_acquired` to `'pending_release'` and calls `quota_ledger.release(reservation_id)` outside SQLite (finalizing `'released'` on success, or logging `workflow.quota_release_deferred` and leaving `'pending_release'` on failure), (b) recovers any raising `in_flight_intent` via idempotent `reserve()` replay -> `'pending_release'` -> `release()` (or `'retained_uncertain'` on transient/unknown error), and (c) immediately transitions all un-attempted `'pending_reserve'` sibling intents in `pending_intents` to `'released'` (`reservation_id = NULL`).
+   - **Host-owned boot / crash recovery (`restart.py:reconcile_route_reservations_on_boot`, Path B in Phase E):** Runs strictly outside SQLite write locks for every remote `reserve()` / `release()` / `settle()` call using short fenced per-row `BEGIN IMMEDIATE` updates, keeping the engine admission barrier closed until zero `'pending_reserve'` rows remain.
 
 #### Tamper-evident snapshot persistence & reconstruction (`workflow_spec_snapshots.plan_json`)
 
@@ -175,9 +176,9 @@ def schedule_next_step_v2(*, run_id=None):
     assert_store_not_degraded()
     assert boot_barrier_completed
     _, wall_now, boot_now, boot_id = read_clock_bracket(clock)  # 4-tuple return
-    external_acquired: list[SelectedRouteReservation] = []
 
-    if isinstance(quota_ledger, TransactionalQuotaLedgerPort) or plan.route_kind == "synthetic":
+    # Check ledger type BEFORE Tx 1 ("synthetic" plans are also handled atomically inside Tx 1).
+    if isinstance(quota_ledger, TransactionalQuotaLedgerPort) or quota_ledger is None:
         # Production single-TX path (SqliteQuotaLedger or $0 synthetic):
         # Everything commits or rolls back atomically in ONE BEGIN IMMEDIATE tx.
         with store.write_tx() as conn:  # BEGIN IMMEDIATE
@@ -187,6 +188,7 @@ def schedule_next_step_v2(*, run_id=None):
             #      not revoked, grant_generation matches active controller grant.
             #    - On expired lease: atomically revokes run + applies §2.3 terminal disposition.
             # 3. Reconstruct & verify CompiledWave2StatechartPlan from workflow_spec_snapshots.
+            #    (If quota_ledger is None and plan.route_kind == "live": raise MISSING_QUOTA_LEDGER.)
             # 4. _verify_target_ownership_in_tx(conn, run, lane).
             # 5. Check cumulative run caps (cumulative_usage_json: turns, spawns, review_rounds)
             #    against lease_caps_json BEFORE leasing.
@@ -200,16 +202,19 @@ def schedule_next_step_v2(*, run_id=None):
             # 7. Read active outputs in tx (read_stage_outputs_in_tx) & resolve typed bindings.
             # 8. Route selection & durable quota reservation for LLM stages (ship_lane, scout_lane,
             #    parallel_lanes branches):
-            #      - Unique per-dispatch QuotaLedger key:
-            #        quota_idem_key = f"{idempotency_key}:{slot_id}:{branch_id or ''}:{subagent_id or ''}:{spawn_seq}:{dispatch_nonce}"
+            #      - Per-candidate unique QuotaLedger key (includes route_id so pool fallback
+            #        to a second candidate never collides with the first candidate):
+            #        quota_idem_key = domain_sha256("oc-wf-quota-idem-v2:", {..., "route_id": candidate_route_id})
             #      - Look up unconsumed workflow_route_picks row by
             #        (run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq=0)
             #        when pool.selection_policy == "orchestrator_pick_from_pool".
             #      - StageRouteSelector.select_stage_or_subagent_route_in_tx(conn, ...) calls
             #        quota_ledger.reserve_in_tx(
-            #            conn, run_id=run_id, route_id=..., max_cost_microusd=...,
-            #            idempotency_key=quota_idem_key,
-            #        ) (enforcing BOTH route:<route_id> and run:<run_id> ceilings atomically),
+            #            conn, run_id=run_id, route_id=candidate_route_id,
+            #            max_cost_microusd=..., idempotency_key=quota_idem_key,
+            #        ) (enforcing BOTH route:<route_id> and run:<run_id> ceilings atomically;
+            #        returns QuotaReservation(admitted=False, reason=...) with zero DB mutation
+            #        on exhaustion so pool fallback tries the next entry),
             #        inserts workflow_route_reservations with status='reserved_unstarted'
             #        (non-null reservation_id; provider launch boundary NOT yet crossed),
             #        appends workflow.route_selected + audit_log, and consumes the pick row
@@ -225,33 +230,50 @@ def schedule_next_step_v2(*, run_id=None):
         return dispatch
 
     # External non-SQLite QuotaLedgerPort path (strict 3-step commit boundary, §2.1):
-    # Step 1 (Tx 1 -> COMMIT BEFORE external call): verify fences, resolve bindings,
-    # and commit status='pending_reserve' rows (quota_idem_key PK, reservation_id=NULL).
+    # Step 1 (Tx 1 -> COMMIT BEFORE external call): verify fences, resolve bindings;
+    # if plan.route_kind == "synthetic", finish atomically in Tx 1 and return dispatch.
+    # Otherwise commit per-candidate status='pending_reserve' rows (quota_idem_key PK,
+    # reservation_id=NULL) and release the SQLite write lock.
     with store.write_tx() as conn:  # BEGIN IMMEDIATE (Tx 1)
-        pending_intents = _prepare_and_commit_pending_reserve_intents_in_tx(conn, ...)
+        tx1_result = _prepare_and_commit_pending_reserve_intents_in_tx(conn, ...)
+        if tx1_result.synthetic_dispatch is not None:
+            return tx1_result.synthetic_dispatch
+        pending_intents = tx1_result.pending_intents
 
+    external_acquired: list[ExternalReservationRecord] = []
+    in_flight_intent: list[PendingReserveIntent] = []
     try:
-        # Step 2 (OUTSIDE any SQLite tx): call idempotent quota_ledger.reserve(...) per intent.
-        # On refusal: mark intent row status='released' (reservation_id=NULL) in a short tx.
-        # On admission: append to external_acquired.
-        external_acquired = _reserve_external_intents(store, quota_ledger, pending_intents, ...)
+        # Step 2 (OUTSIDE any SQLite tx): iterate pending_intents, mutating external_acquired
+        # and in_flight_intent IN PLACE. Immediately after EACH single external reserve()
+        # succeeds and BEFORE calling the next candidate/branch, durably journal
+        # reservation_id into workflow_route_reservations (status='reserved_unstarted') in a
+        # short fenced tx and append to external_acquired in place.
+        _reserve_external_intents(
+            store, quota_ledger, pending_intents,
+            external_acquired=external_acquired,
+            in_flight_intent=in_flight_intent,
+        )
 
-        # Step 3 (Tx 2 -> COMMIT AFTER external call): re-verify fences, update rows from
-        # 'pending_reserve' -> 'reserved_unstarted' with reservation_id, append
+        # Step 3 (Tx 2 -> COMMIT AFTER external calls): re-verify fences, append
         # workflow.route_selected + audit_log, consume picks, and advance workflow_steps -> 'leased'.
         with store.write_tx() as conn:  # BEGIN IMMEDIATE (Tx 2)
             dispatch = _finalize_external_step_lease_in_tx(conn, external_acquired, ...)
         return dispatch
     except BaseException:
         # Non-lossy rollback for external non-SQLite QuotaLedgerPort:
-        # 1. Durably mark every row in external_acquired as status='pending_release'
-        #    (recording reservation_id; NEVER deleting or erasing the recovery row).
-        # 2. Attempt quota_ledger.release(res.reservation_id) per item.
-        #    - On success: finalize 'pending_release' -> 'released' in SQLite.
-        #    - On failure: record workflow.quota_release_deferred audit/log event and
-        #      leave status='pending_release' for background/boot reconciliation retry.
+        # 1. Every already-succeeded reservation in external_acquired -> 'pending_release' ->
+        #    release() outside SQLite (finalize 'released' on success, or log
+        #    workflow.quota_release_deferred and keep 'pending_release' on failure).
+        # 2. Any currently-raising in_flight_intent -> replay idempotent reserve() ->
+        #    release (or mark 'retained_uncertain' on transient/unknown error).
+        # 3. All un-attempted 'pending_reserve' sibling intents in pending_intents ->
+        #    immediately mark 'released' (reservation_id=NULL) without waiting for restart.
         _compensate_external_reservations_non_lossy(
-            store, quota_ledger, external_acquired, now_us=wall_now
+            store, quota_ledger,
+            external_acquired=external_acquired,
+            pending_intents=pending_intents,
+            in_flight_intent=in_flight_intent,
+            now_us=wall_now,
         )
         raise
 ```
@@ -341,10 +363,24 @@ Every transition of `workflow_runs.status` to **any of the four terminal statuse
 #### Phase E — Crash/Restart Recovery & Second-Restart Idempotency (`oc_workflow/restart.py`)
 
 - `_fail_staging_runs_in_tx` (`restart.py:1801-1831`) fails any interrupted `'admitted_staging'` runs, deletes their `workflow_worker_reservations`, and invokes `requeue_staging_failed_entry_in_tx(...)` in the same transaction so no queue entry is stranded in `'dispatched'`.
-- **Quota ledger boot reconstruction & drain (`reconcile_on_boot`):** Runs strictly BEFORE `WorkflowEngine` opens its admission barrier (`_boot_reconciled = True`):
-  1. Drains every `'pending_settle'` row (calling `settle` and finalizing `'settled'`) and every `'pending_release'` row (calling `release` and finalizing `'released'`, leaving `'pending_release'` on transient error for retry).
-  2. Recovers `'pending_reserve'` rows with `reservation_id IS NULL` (crash after external `reserve()` before Tx 2) by replaying idempotent `quota_ledger.reserve(idempotency_key=row.quota_idem_key, route_id=row.route_id, max_cost_microusd=row.reserved_microusd)` to recover `reservation_id`, recording it, transitioning to `'pending_release'`, and calling `release(reservation_id)` (or holding conservatively in `'retained_uncertain'` on transient/unknown error); transitions `'reserved_unstarted'` rows of paused/interrupted steps cleanly to `'pending_release'` -> `'released'`, and transitions `'dispatched_inflight'` rows of in-flight steps to `'retained_uncertain'` (retaining full conservative `reserved_microusd` in `SqliteQuotaLedger` for operator reconciliation; never silently freeing spend).
-  3. Verifies durable `workflow_quota_budgets` balances against live `workflow_route_reservations` rows and lifts the `_boot_reconciled` admission barrier.
+- **Host-owned quota boot reconciler (`restart.py:reconcile_route_reservations_on_boot(store, quota_ledger, *, supervisor_epoch)`):** Runs strictly BEFORE `WorkflowEngine` opens its admission barrier (`_boot_reconciled = True`), split cleanly into two explicit paths with **zero remote I/O inside any SQLite write lock**:
+  - **Path A (`isinstance(quota_ledger, TransactionalQuotaLedgerPort)` — production `SqliteQuotaLedger`):** One `with store.write_tx() as conn:` calls `quota_ledger.reconcile_on_boot_in_tx(conn, now_us=wall_now)` (zero external I/O: verifies durable `workflow_quota_budgets` balances against active `workflow_route_reservations`, settles/releases `'pending_settle'`/`'pending_release'`/`'reserved_unstarted'` rows in-tx, and marks `'dispatched_inflight'` rows `'retained_uncertain'`). Lifts `_boot_reconciled = True` strictly AFTER the SQLite transaction commits.
+  - **Path B (external non-SQLite `QuotaLedgerPort` — host-owned multi-step loop, ZERO remote calls inside any SQLite tx):**
+    1. **Committed intent read (read-only tx, then close):** Query all rows in `workflow_route_reservations` with `status IN ('pending_reserve', 'reserved_unstarted', 'dispatched_inflight', 'pending_release', 'pending_settle')`, snapshotting `(quota_idem_key, reservation_id, route_id, run_id, reserved_microusd, actual_cost_microusd, status)`, and close the SQLite transaction completely BEFORE any remote call.
+    2. **Remote replay / action (strictly OUTSIDE any SQLite lock):**
+       - `'pending_reserve'` (`reservation_id IS NULL`): invoke idempotent `quota_ledger.reserve(route_id=..., max_cost_microusd=..., idempotency_key=quota_idem_key)` to determine outcome (`admitted` with `reservation_id`, `refused`, or `transient/unknown error`).
+       - `'pending_release'` or `'reserved_unstarted'` (`reservation_id IS NOT NULL`): invoke `quota_ledger.release(reservation_id)`.
+       - `'pending_settle'` (`reservation_id IS NOT NULL`): invoke `quota_ledger.settle(reservation_id, actual_cost_microusd=...)`.
+    3. **Fenced per-row state update (short `BEGIN IMMEDIATE` tx checking `WHERE quota_idem_key = ? AND status = <expected_prior_status>` and current `supervisor_epoch`):**
+       - `'pending_reserve'` recovered `reservation_id` -> update `status = 'pending_release', reservation_id = <recovered_id>` & **COMMIT** -> THEN invoke `quota_ledger.release(<recovered_id>)` OUTSIDE the SQLite lock -> final fenced short `BEGIN IMMEDIATE` update to `status = 'released'` (keeping `'pending_release'` + logging `workflow.quota_release_deferred` if `release()` fails).
+       - `'pending_reserve'` refused -> fenced update `status = 'released'` (`reservation_id = NULL`).
+       - `'pending_reserve'` transient/unknown error -> fenced update `status = 'retained_uncertain'` (`reservation_id = NULL`).
+       - `'dispatched_inflight'` -> fenced update `status = 'retained_uncertain'` (retaining full conservative `reserved_microusd`).
+       - `'pending_release'` / `'reserved_unstarted'` confirmed released -> fenced update `status = 'released'`; if `release()` raised -> keep `'pending_release'` (never delete/swallow) and log `workflow.quota_release_deferred`.
+       - `'pending_settle'` confirmed settled -> fenced update `status = 'settled'`; if `settle()` raised -> keep `'pending_settle'` and log.
+    4. **Deterministic admission-barrier lift rule (`_boot_reconciled = True`):** Inside a final short read-only verification tx, confirm `COUNT(*) FROM workflow_route_reservations WHERE status = 'pending_reserve' == 0`.
+       - If ANY `'pending_reserve'` row remains OR any fenced SQLite update failed, keep `_boot_reconciled = False` (fail closed on all new admissions).
+       - Once `'pending_reserve'` count is `0` and durable state is consistent, lift `_boot_reconciled = True` and schedule background retry for any remaining `'pending_release'` / `'pending_settle'` rows (conservative over-counting: un-released reservations only tighten remaining quota and can never over-admit).
 - Boot recovery marks every in-flight side-effecting step (`ship_lane`, `scout_lane`, `parallel_lanes`, or in-flight merge) as `uncertain_needs_reconcile`, pauses non-`observe_only` runs with `["lease_reconfirm_required"]` (plus `"needs_reconcile"` if any uncertain step exists), and suspends open `OPERATOR_ONLY` awakeable TTLs.
 - **Durable subagent spawn caps (per-branch AND run-wide):** `StageRouteSelector` replaces its in-memory `_subagent_spawns_used` dictionary with two durable SQLite queries over `workflow_route_reservations` (`status NOT IN ('released', 'pending_release')`):
   1. Per-stage/per-branch cap: `WHERE run_id = ? AND lane_key = ? AND step_id = ? AND COALESCE(branch_id, '') = COALESCE(?, '') AND subagent_id IS NOT NULL` checked against `stage.max_subagent_spawns` / `branch.max_subagent_spawns`.
@@ -687,7 +723,7 @@ CREATE TABLE IF NOT EXISTS workflow_quota_budgets (
 | **F3** | `-o` submits pick on a `host_auto_fallback` slot, wrong channel, unauthorized operator-owned run, paused/expired run, wrong step state, duplicate pick, or above 64 open picks | `submit_orchestrator_route_pick` + `_verify_run_lease_in_tx` + `OrchestratorSubtreeAuthorizerPort` | `ORCHESTRATOR_PICK_NOT_ENABLED` / `FORBIDDEN_NOT_OWNER` / `DUPLICATE_ROUTE_PICK` / `ROUTE_PICK_LIMIT_EXCEEDED` |
 | **F4** | `-o`'s valid in-pool pick hits exhausted quota or unavailable route in `ModelCatalog` | `StageRouteSelector` | Automatic `host_auto_fallback` in pinned priority order (`fallback_used=True`, `fallback_reason` logged in `workflow.route_selected`); `ROUTE_QUOTA_EXHAUSTED` if entire pool exhausted |
 | **F5** | Failure inside `select_route()` AFTER `quota_ledger.reserve()` (e.g., `audit_log.append()` raises), or `release()` raises during Phase B rollback | Atomic `SqliteQuotaLedger.reserve_in_tx` OR pre-reservation `'pending_reserve'` + non-lossy `'pending_release'` compensation | Zero orphaned quota slots; failed `release()` leaves row durably `'pending_release'` (never deleted or marked `'released'`) for reconciliation retry |
-| **F6** | Daemon restart attempts new route reservation before quota state is reconstructed, or loses in-memory quota balances across restart | `SqliteQuotaLedger` + `workflow_quota_budgets` + `_boot_reconciled` admission barrier | `QUOTA_LEDGER_NOT_RECONCILED` until `reconcile_on_boot()` verifies durable balances and drains `'pending_settle'`/`'pending_release'` |
+| **F6** | Daemon restart attempts new route reservation before quota state is reconstructed, or loses in-memory quota balances across restart | `SqliteQuotaLedger` + `workflow_quota_budgets` + `_boot_reconciled` admission barrier | `QUOTA_LEDGER_NOT_RECONCILED` until `reconcile_route_reservations_on_boot()` verifies durable balances and drains `'pending_reserve'`/`'pending_settle'`/`'pending_release'` |
 | **F7** | `fail_fast` cancellation or terminal `cancelled`/`revoked` run tries to free budget for a running sibling that already crossed provider launch boundary | Explicit `reserved_unstarted` vs `dispatched_inflight` lifecycle + §2.3 4-status disposition matrix | Only `reserved_unstarted` is released; `dispatched_inflight` without measured telemetry transitions to `'retained_uncertain'` (full reserved amount held) |
 | **F8** | Stale `-o` route pick from prior loop iteration, prior daemon incarnation, or prior grant generation | `workflow_route_picks` PK `(run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq)` + boot invalidation | Pick ignored/invalidated; loop iterations and multi-spawns never collide on PK |
 | **F9** | Loop/retry reads stale output from `dst_state` or downstream stage of superseded epoch | `invalidate_downstream_stage_outputs_in_tx` on `{dst_state} \| reachable_from(plan, dst_state)` | Superseded outputs & picks deleted atomically; missing upstream raises `MISSING_UPSTREAM_STAGE_OUTPUT` |
@@ -714,7 +750,7 @@ CREATE TABLE IF NOT EXISTS workflow_quota_budgets (
 - `oc_workflow/engine.py`: live statechart-v2 dispatch loop (`admit_from_queue_or_direct`, Phase 3 lane/step insertion matching `engine.py:1153-1165`, `schedule_next_step_v2` with unique `quota_idem_key`, `SqliteQuotaLedger.reserve_in_tx`, and non-lossy external rollback compensation, explicit `reserved_unstarted -> dispatched_inflight` launch boundary, `apply_step_result_v2`, §2.3 4-terminal-status reservation disposition, `submit_orchestrator_route_pick` with host-derived actor/clock + lease/step/first-pick-wins/cap fencing, `render_run_workflow_view`, parallel fan-out/`fail_fast`/merge integration, `{dst_state} | reachable_from` loop invalidation, terminal cleanup).
 - `oc_workflow/queue.py`: `requeue_staging_failed_entry_in_tx(conn, *, run_id, reason, now_us)`.
 - `oc_workflow/staging.py`: Wave 2 / v2 `_verify_lock_json_digest` dispatch (`staging.py:672-725`), strict `relpath` confinement + file/byte caps, `dir_fd + O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + `fstat` (`{0o400, 0o600}`) + single-`fd` SHA-256 verification and partial-file rollback cleanup in `WorkflowStagingManager.materialize_and_verify` (`staging.py:849-883`).
-- `oc_workflow/restart.py`: `"wave2-statechart-v2"` snapshot/digest re-verification (`restart.py:510`), `_extract_reachable_effects_in_tx` (`restart.py:2570`), `_fail_staging_runs_in_tx` queue requeue (`restart.py:1801-1831`), `SqliteQuotaLedger.reconcile_on_boot()` before lifting admission barrier, boot drain of `'pending_settle'`/`'pending_release'` + `'dispatched_inflight' -> 'retained_uncertain'`, and boot-time invalidation of pre-restart `workflow_route_picks`.
+- `oc_workflow/restart.py`: `"wave2-statechart-v2"` snapshot/digest re-verification (`restart.py:510`), `_extract_reachable_effects_in_tx` (`restart.py:2570`), `_fail_staging_runs_in_tx` queue requeue (`restart.py:1801-1831`), host-owned `reconcile_route_reservations_on_boot()` (Path A `SqliteQuotaLedger.reconcile_on_boot_in_tx` / Path B lock-free external replay + fenced per-row updates) before lifting admission barrier, boot drain of `'pending_reserve'`/`'pending_settle'`/`'pending_release'` + `'dispatched_inflight' -> 'retained_uncertain'`, and boot-time invalidation of pre-restart `workflow_route_picks`.
 - `oc_workflow/ports.py` & `oc_workflow/controller_adapter.py`: optional `effective_config_digest` / `resolved_skill_sets_digest` on `WorkflowRunLeaseRequest` & `OperatorDisplayConfirmation`, `"wave2-statechart-v2"` dispatch at `controller_adapter.py:659, 693, 724, 849, 859, 1350, 1842, 1909, 2028-2036, 2425, 3421, 3482`, and `mint_auto_observer_lease` refusal.
 - `oc_controller.py`: `_SEMANTICS_VERSION_WAVE2_STATECHART_V2`, 28-key `_WAVE2_STATECHART_V2_RUN_LEASE_KEYS`, 10-line display summary closed-grammar regex validation (preserving Line 3 TTL at `oc_controller.py:1422`), `propose_typed` clock-TTL validation (`oc_controller.py:2054`), and `"wave2-statechart-v2"` resume-entry dispatch.
 - `tests/test_oc_workflow_wave2d_engine.py`, `tests/test_oc_workflow_wave2d_l3_skills.py`, `tests/test_controller_core.py`, `tools/ci/core_coverage.py`, `tests/test_ci.py`.
@@ -736,14 +772,15 @@ CREATE TABLE IF NOT EXISTS workflow_quota_budgets (
    - Changing pool list, default, or `selection_policy` alters `route_pools_digest` and emits `workflow_route_pool_changed` / `workflow_route_selection_policy_changed`.
 3. **Live `WorkflowEngine` statechart-v2 dispatch-loop, durable quota & terminal-disposition acceptance items:**
    - Full `builtin/prd-delivery-pipeline-v2` live engine run: queue promotion -> Phase 3 lane/step creation -> `scout_lane` (`:ro`, `network_egress="none"`) -> `parallel_lanes` fan-out -> containerized deterministic merge -> `verify` -> `human_gate_async` -> terminal cleanup.
-   - **Pre-reservation durability, 3-step external recovery & non-lossy rollback tests (all three failure points):**
+   - **Pre-reservation durability, 3-step external recovery, mid-fan-out compensation & host-owned boot reconciler tests:**
      - (a) Failure inside `select_route()` AFTER `quota_ledger.reserve()` succeeds (e.g., `audit_log.append()` raises): `SqliteQuotaLedger` rolls back atomically with zero leaked quota; external `QuotaLedgerPort` transitions pre-persisted `'pending_reserve'` row to `'pending_release'` and releases without orphaning.
      - (b) `quota_ledger.release()` raises during Phase B rollback: row remains durably marked `'pending_release'` (never deleted or marked `'released'`), logs `workflow.quota_release_deferred`, and is reconciled to `'released'` on subsequent retry/boot drain.
-     - (c) Crash after external `reserve()` succeeds but before Tx 2 commits (`status = 'pending_reserve'`, `reservation_id IS NULL`): `reconcile_on_boot()` replays idempotent `reserve(idempotency_key=row.quota_idem_key, ...)`, recovers `reservation_id`, transitions to `'pending_release'`, and releases cleanly without leaking budget (or holds `'retained_uncertain'` on transient/unknown error).
+     - (c) Crash after external `reserve()` succeeds but before Tx 2 commits (`status = 'pending_reserve'`, `reservation_id IS NULL`): host-owned `reconcile_route_reservations_on_boot()` replays idempotent `reserve(idempotency_key=row.quota_idem_key, ...)` strictly OUTSIDE any SQLite lock, recovers `reservation_id` via fenced update, transitions to `'pending_release'`, and releases cleanly (or holds `'retained_uncertain'` on transient/unknown error); admission barrier stays closed until `'pending_reserve'` count reaches `0`.
+     - (d) Multi-branch fan-out where branch #1 succeeds and branch #2 raises: branch #1 (already journaled in-place in `external_acquired`) is immediately compensated/released, branch #2 (in-flight) is recovered via idempotent `reserve()` replay -> released/retained, and branch #3 (un-attempted `'pending_reserve'`) is immediately marked `'released'` (`reservation_id = NULL`) without waiting for restart; per-candidate `quota_idem_key` includes `route_id` so fallback to a second route never collides.
    - **Durable `SqliteQuotaLedger`, dual-scope (`route:` + `run:`) caps & boot barrier tests:**
-     - Calling `reserve()` / `reserve_in_tx()` before `reconcile_on_boot()` fails closed (`QUOTA_LEDGER_NOT_RECONCILED`); after restart, durable `workflow_quota_budgets` + `workflow_route_reservations` balances prevent post-restart over-admission.
-     - (a) Route ceiling (`route:<route_id>`) hit while run ceiling (`run:<run_id>`) has headroom -> rejected atomically with zero mutation to either budget row.
-     - (b) Run ceiling (`run:<run_id>`) hit while route ceiling (`route:<route_id>`) has headroom -> rejected atomically with zero mutation to either budget row.
+     - Calling `reserve()` / `reserve_in_tx()` before `reconcile_route_reservations_on_boot()` completes fails closed (`QUOTA_LEDGER_NOT_RECONCILED`); after restart, durable `workflow_quota_budgets` + `workflow_route_reservations` balances prevent post-restart over-admission.
+     - (a) Route ceiling (`route:<route_id>`) hit while run ceiling (`run:<run_id>`) has headroom -> returns `QuotaReservation(admitted=False, reason="route_budget_exhausted")` atomically with zero mutation to either budget row (allowing pool fallback to the next candidate route).
+     - (b) Run ceiling (`run:<run_id>`) hit while route ceiling (`route:<route_id>`) has headroom -> returns `QuotaReservation(admitted=False, reason="run_budget_exhausted")` atomically with zero mutation to either budget row.
      - (c) Concurrent multi-route dispatches under the same `run_id` serialized by `BEGIN IMMEDIATE` respect the combined run ceiling.
      - (d) `settle_in_tx` and `release_in_tx` atomically credit/adjust both `'route:<route_id>'` and `'run:<run_id>'` budget rows in the same transaction.
    - **`fail_fast` spend-safety test:** cancelling a parallel stage releases ONLY `reserved_unstarted` siblings, settles measured siblings, and transitions `dispatched_inflight` siblings without confirmed telemetry to `'retained_uncertain'` (never freeing uncertain spend).
