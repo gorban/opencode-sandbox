@@ -220,6 +220,8 @@ Who may start, and when:
 - The [conversion lane](#conversion-lane) starts when part 3 is done. It builds presentational
   components, which read no data.
 - Every other UI stream starts when part 4 is done.
+  The [Wave 1 Tier B drawer draft](spikes/m/WAVE1_TIER_B_DRAWER_GATE1.md) records its
+  shared-client seam and the fixture and host evidence it will need.
 - Host and backend streams do not wait for any of this
   ([prd_m](prd_m.md#wave-1-thin-live-slice)).
 - If the shared frontend qualification fails, UI work stops. Contract and fixture work is plain
