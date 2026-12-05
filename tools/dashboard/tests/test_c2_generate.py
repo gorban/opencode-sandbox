@@ -1031,6 +1031,23 @@ class PreSeedOverlay(Env):
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
             self.run_gen(FakeBox())
 
+    def test_marker_parent_normalizes_trailing_separator_and_dot_before_nofollow_open(self):
+        real_open = os.open
+        for spelling in (str(self.repo) + '/', str(self.repo) + '/.'):
+            opened = []
+
+            def record_open(path, flags, *args, **kwargs):
+                opened.append((path, flags))
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(os, 'open', side_effect=record_open):
+                fd = gen._marker_parent(spelling)
+            os.close(fd)
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(opened[0][0], str(self.repo))
+            self.assertTrue(opened[0][1] & os.O_NOFOLLOW)
+            self.assertTrue(opened[0][1] & os.O_DIRECTORY)
+
     def test_terminal_marker_clear_never_enters_rollback_after_unlink(self):
         app, seeded = self.seed_preseed()
         marker = self.repo / gen.PUBLICATION_MARKER

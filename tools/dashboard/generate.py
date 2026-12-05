@@ -931,7 +931,7 @@ def _cleanup_new_entry(name, is_dir, dir_fd=None):
 
 def _marker_parent(repo):
     """Open the trusted checkout root, refusing a linked or writable-by-others parent."""
-    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(str(pathlib.Path(repo)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         st = os.fstat(fd)
         if st.st_uid != os.getuid() or st.st_mode & 0o022:
