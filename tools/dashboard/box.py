@@ -2972,11 +2972,16 @@ def _open_iid_parent(path):
         dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         guard_refuse('build --iidfile parent directory could not be opened safely')
-    st = os.fstat(dir_fd)
-    if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
-        os.close(dir_fd)
-        guard_refuse('build --iidfile parent directory must be owner-only writable')
-    return dir_fd, (st.st_dev, st.st_ino), os.path.basename(path)
+    ok = False
+    try:
+        st = os.fstat(dir_fd)
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
+            guard_refuse('build --iidfile parent directory must be owner-only writable')
+        ok = True
+        return dir_fd, (st.st_dev, st.st_ino), os.path.basename(path)
+    finally:
+        if not ok:
+            os.close(dir_fd)
 
 
 def _prepare_build_iidfile(plan):

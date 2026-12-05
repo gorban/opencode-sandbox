@@ -747,7 +747,7 @@ class Images(Base):
             self.assertRefused(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, context])
         self.assertRefused(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', HOME + '/.ssh/config', self.top])
         persistent = box.default_persistent() + '/build/image-abc123'
-        os.makedirs(os.path.dirname(persistent), exist_ok=True)
+        os.makedirs(os.path.dirname(persistent), mode=0o700, exist_ok=True)
         pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', persistent + '.Containerfile', persistent + '/context'])
         self.assertAllowed(['build', '--pull=never', '--network=none', '--tag', BUILD_TAG, '--file', self.cf, self.top])
@@ -1031,7 +1031,7 @@ class Allowed(Base):
     def test_the_real_build_argv_of_images_py(self):
         persistent = box.default_persistent() + '/build/image-abc'
         words = images.build_argv('userspace', containerfile=persistent + '.Containerfile', context=persistent + '/context', tag=BUILD_TAG, iidfile=persistent + '.iid')
-        os.makedirs(os.path.dirname(persistent), exist_ok=True)
+        os.makedirs(os.path.dirname(persistent), mode=0o700, exist_ok=True)
         pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')
@@ -2545,7 +2545,7 @@ class NetworksAndBuilds(Base):
 
     def test_the_tag_command_of_images_py_still_gets_its_id(self):
         persistent = box.default_persistent() + '/build/image-abc'
-        os.makedirs(os.path.dirname(persistent), exist_ok=True)
+        os.makedirs(os.path.dirname(persistent), mode=0o700, exist_ok=True)
         pathlib.Path(persistent + '.Containerfile').write_text('FROM scratch\n')
         with open(self.iid, 'w') as stream:
             stream.write(IMAGE_ID + '\n')

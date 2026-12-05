@@ -500,10 +500,11 @@ class BoxArgv(unittest.TestCase):
         self.assertEqual(box.STEPS['refresh-install'].egress_step, 'refresh-install')
         self.assertNotIn('refresh-install', box.NETWORKED_STEPS)
         # Unshimmed / no egress_security spec is refused fail-closed.
+        persistent_dir = str(self.persistent)
         for other in ('bin/pnpm.mjs', 'bin/pnpx.mjs', 'dist/pnpm.mjs'):
+            other_spec = sd.box_spec('install', self.IMAGE, self.scratch, self.node, other)
             with self.assertRaises(box.BoxError):
-                sd.box_argv(sd.box_spec('install', self.IMAGE, self.scratch, self.node, other),
-                            self.node, str(self.persistent), self.session)
+                sd.box_argv(other_spec, self.node, persistent_dir, self.session)
         # With egress mounts, pinned shim prefix, and session MCS + seccomp, the exact pnpm entry point succeeds.
         egress_root = self.scratch / 'egress'
         sock_dir, shim_dir = egress_root / 'sock', egress_root / 'shim'
@@ -533,7 +534,7 @@ class BoxArgv(unittest.TestCase):
                 mounts=relayed.mounts,
             )
             with self.assertRaises(box.BoxError):
-                sd.box_argv(bad_spec, self.node, str(self.persistent), self.session, egress_security=sec)
+                sd.box_argv(bad_spec, self.node, persistent_dir, self.session, egress_security=sec)
 
     def spec(self, kind, **kw):
         return sd.box_spec(kind, kw.get('image', self.IMAGE), kw.get('scratch', self.scratch), self.node, 'bin/pnpm.mjs')

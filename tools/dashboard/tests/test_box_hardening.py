@@ -284,7 +284,7 @@ class ApiSurfaces(BoundedTestCase):
         tag = 'localhost/oc-dashboard-userspace:local'
         build_tag = 'localhost/oc-dashboard-userspace:build-' + 'a' * 12
         work = os.path.join(box.default_persistent(), 'build', 'image-abc')
-        os.makedirs(os.path.dirname(work), exist_ok=True)         # the build writes its --iidfile here
+        os.makedirs(os.path.dirname(work), mode=0o700, exist_ok=True)         # the build writes its --iidfile here
         pathlib.Path(work + '.Containerfile').write_text('FROM scratch\n')
         build = images.build_argv('userspace', containerfile=work + '.Containerfile', context=work + '/context', tag=build_tag, iidfile=work + '.iid')
         # the build's own output (its last line, the image ID) is what makes the ID one this process may tag and remove

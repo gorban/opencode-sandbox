@@ -179,8 +179,9 @@ class TheInstallProbeIsRefused(unittest.TestCase):
             session = box.Session.start(host.base)
             scratch = pathlib.Path(box.new_scratch(session))
             spec = sd.box_spec('install', 'ab' * 32, scratch, host.node, 'bin/pnpm.mjs')
+            base_dir = str(host.base)
             with self.assertRaises(box.BoxError) as caught:
-                sd.box_argv(spec, host.node, str(host.base), session, repo_root=host.repo)
+                sd.box_argv(spec, host.node, base_dir, session, repo_root=host.repo)
             self.assertIn('egress', str(caught.exception))
             self.assertEqual((host.calls(), host.runs(), host.starts()), ([], [], []))
             session.finish()

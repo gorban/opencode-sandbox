@@ -314,8 +314,9 @@ class StagingAndHelpersTests(BoundedTestCase):
             {'Name': 'ok'},
         )
         for bad_out in ((1, b'', b'nope'), (0, b'not-json', b''), (0, b'[]', b'')):
+            bad_fake = make_fake(lambda cmd, timeout=20.0, r=bad_out: r)
             with self.assertRaises(box.BoxError):
-                egress._inspect_container_doc(make_fake(lambda cmd, timeout=20.0, r=bad_out: r), 'ok')
+                egress._inspect_container_doc(bad_fake, 'ok')
 
         # resolve_relay_image: ok (records image ID) and missing.
         self.assertEqual(
@@ -323,8 +324,9 @@ class StagingAndHelpersTests(BoundedTestCase):
             RELAY_IMAGE,
         )
         self.assertEqual(recorded_imgs, [RELAY_IMAGE])
+        missing_fake = make_fake(lambda cmd, timeout=30.0: (1, b'', b'not found'))
         with self.assertRaises(box.BoxError):
-            egress.resolve_relay_image(make_fake(lambda cmd, timeout=30.0: (1, b'', b'not found')))
+            egress.resolve_relay_image(missing_fake)
 
 
 @contextlib.contextmanager
@@ -1570,13 +1572,11 @@ class RelayedStepsAndCanaryTests(StepCase):
 
                 sym_parent = os.path.join(top, 'symdir')
                 os.symlink(top, sym_parent)
+                sym_iid = os.path.join(sym_parent, 'x.iid')
+                sym_argv = [box.PODMAN, 'build', '--pull=never', '--network=none', '--http-proxy=false',
+                            '--iidfile', sym_iid, '--tag', guard_tests.BUILD_TAG, '--file', cf, top]
                 with self.assertRaisesRegex(box.PodmanRefused, 'has a link in it'):
-                    box.host_command(
-                        [box.PODMAN, 'build', '--pull=never', '--network=none', '--http-proxy=false',
-                         '--iidfile', os.path.join(sym_parent, 'x.iid'),
-                         '--tag', guard_tests.BUILD_TAG, '--file', cf, top],
-                        wrapper=False,
-                    )
+                    box.host_command(sym_argv, wrapper=False)
 
                 missing_build_cmd = box.host_command(
                     [box.PODMAN, 'build', '--pull=never', '--network=none', '--http-proxy=false',
@@ -2003,10 +2003,11 @@ class ImagesBuildEgressTests(test_images.Base):
                 return super().podman(args, **kwargs)
 
         host = FailingConfinementHost(self.tmp, specs=[test_images.userspace_files()])
+        lock = test_images.userspace_lock()
         stderr_buf = io.StringIO()
         with mock.patch.object(sys, 'stderr', stderr_buf):
             with self.assertRaisesRegex(box.PodmanRefused, 'post-build confinement failed'):
-                test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
+                test_images.build_image('userspace', host=host, directory=self.directory, lock=lock)
         self.assertEqual(len(rmi_calls), 2)
         self.assertTrue(rmi_calls[0].startswith('localhost/oc-dashboard-userspace:build-'))
         self.assertEqual(rmi_calls[1], built_id)
@@ -2030,7 +2031,7 @@ class ImagesBuildEgressTests(test_images.Base):
 
         host2 = PlainFailHost(self.tmp, specs=[test_images.userspace_files()])
         with self.assertRaisesRegex(box.PodmanRefused, 'plain build error'):
-            test_images.build_image('userspace', host=host2, directory=self.directory, lock=test_images.userspace_lock())
+            test_images.build_image('userspace', host=host2, directory=self.directory, lock=lock)
         self.assertEqual(list(self.directory.rglob('*.iid')), [])
 
     def test_rewrite_build_netns_argv_enforces_single_match_and_split_form(self):
@@ -2048,6 +2049,7 @@ class ImagesBuildEgressTests(test_images.Base):
 
     def test_build_nonzero_exit_propagates_host_result_receipt_even_without_tag_inspect(self):
         built_id = '99' * 32
+        lock = test_images.userspace_lock()
 
         for with_receipt in (False, True):
             rmi_calls = []
@@ -2067,7 +2069,7 @@ class ImagesBuildEgressTests(test_images.Base):
 
             host = NonzeroBuildHost(self.tmp, specs=[test_images.userspace_files()])
             with self.assertRaisesRegex(images.CheckError, 'podman build of the userspace image'):
-                test_images.build_image('userspace', host=host, directory=self.directory, lock=test_images.userspace_lock())
+                test_images.build_image('userspace', host=host, directory=self.directory, lock=lock)
             self.assertTrue(any(t.startswith('localhost/oc-dashboard-userspace:build-') for t in rmi_calls))
             if with_receipt:
                 self.assertIn(built_id, rmi_calls)

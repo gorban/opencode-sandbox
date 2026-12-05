@@ -956,9 +956,10 @@ class TheCommandsThatRefuse(BoundedTestCase):
 
     def test_no_environment_variable_re_enables_a_networked_step(self):
         names = ('OC_BOX_NETWORK', 'OC_ALLOW_NETWORK', 'OC_PASTA', 'OC_EGRESS', 'OC_EGRESS_RELAY', 'OC_NETWORKED', 'OC_BUILD_NETWORK', 'OC_SANDBOX_EGRESS', 'OC_PRD_L1')
+        spec = box.RunSpec('canary-pasta', IMAGE, ('/bin/bash', '-c', 'true'), ())
         with mock.patch.dict(os.environ, {name: '1' for name in names}):
             with self.assertRaises(box.BoxError):
-                box.build_run_args(box.RunSpec('canary-pasta', IMAGE, ('/bin/bash', '-c', 'true'), ()), repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
+                box.build_run_args(spec, repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
             with self.assertRaises(box.BoxError):
                 box.build_run_args(box.RunSpec('resolve', IMAGE, ('/opt/node/bin/npm',), ()), repo_root=self.s.repo, persistent=self.s.base, node_root=self.s.node, session=SID)
 
