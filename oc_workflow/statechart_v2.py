@@ -1835,6 +1835,57 @@ def _inspect_parallel_stage(
     return live, cost, len(stage.branches), total_sub
 
 
+def _canonical_parallel_branch_dict(br: ParallelBranchSpec) -> dict[str, Any]:
+    return {
+        "bindings": dict(sorted(br.bindings.items())),
+        "branch_id": br.branch_id,
+        "inputs": {k: f.to_canonical_dict() for k, f in sorted(br.inputs.items())},
+        "kind": br.kind,
+        "max_subagent_spawns": br.max_subagent_spawns,
+        "max_turns": br.max_turns,
+        "outputs": {k: f.to_canonical_dict() for k, f in sorted(br.outputs.items())},
+        "route_pool_slot_id": br.route_pool.slot_id,
+        "subagent_pool_slot_ids": sorted(sp.slot_id for sp in br.subagent_pools.values()),
+    }
+
+
+def _canonical_stage_contract_dict(st: StageSpecV2) -> dict[str, Any]:
+    return {
+        "bindings": dict(sorted(st.bindings.items())),
+        "branches": [_canonical_parallel_branch_dict(br) for br in st.branches],
+        "description": st.description,
+        "evidence_inputs": list(st.evidence_inputs),
+        "inputs": {k: f.to_canonical_dict() for k, f in sorted(st.inputs.items())},
+        "join_policy": st.join_policy,
+        "kind": st.kind,
+        "max_subagent_spawns": st.max_subagent_spawns,
+        "max_turns": st.max_turns,
+        "outputs": {k: f.to_canonical_dict() for k, f in sorted(st.outputs.items())},
+        "route_pool_slot_id": None if st.route_pool is None else st.route_pool.slot_id,
+        "stage_id": st.stage_id,
+        "subagent_pool_slot_ids": sorted(sp.slot_id for sp in st.subagent_pools.values()),
+        "template_ref": st.template_ref,
+        "terminal_outcome": st.terminal_outcome,
+        "transitions": dict(sorted(st.transitions.items())),
+        "verify_profile": st.verify_profile,
+        "when_guards": list(st.when_guards),
+    }
+
+
+def compute_wave2_stage_contracts_digest(
+    stages: Mapping[str, StageSpecV2],
+    resolved_bindings: Mapping[str, tuple[StageBindingSpec, ...]],
+) -> str:
+    """Compute canonical domain-separated digest over 100% of Wave 2 stage and branch contracts."""
+    contracts_canonical = {
+        "bindings": {
+            k: [b.to_canonical_dict() for b in v] for k, v in sorted(resolved_bindings.items())
+        },
+        "stages": {sid: _canonical_stage_contract_dict(st) for sid, st in sorted(stages.items())},
+    }
+    return domain_sha256(STAGE_CONTRACTS_DIGEST_DOMAIN, contracts_canonical)
+
+
 def compile_wave2_statechart_plan(
     toml_text: str,
     *,
@@ -1857,21 +1908,7 @@ def compile_wave2_statechart_plan(
         worst_case_spend,
     ) = _collect_effects_pools_and_caps(spec, active_catalog)
 
-    contracts_canonical = {
-        "bindings": {
-            k: [b.to_canonical_dict() for b in v] for k, v in sorted(resolved_bindings.items())
-        },
-        "stages": {
-            sid: {
-                "inputs": {k: f.to_canonical_dict() for k, f in sorted(st.inputs.items())},
-                "kind": st.kind,
-                "outputs": {k: f.to_canonical_dict() for k, f in sorted(st.outputs.items())},
-                "when_guards": list(st.when_guards),
-            }
-            for sid, st in sorted(spec.states.items())
-        },
-    }
-    stage_contracts_digest = domain_sha256(STAGE_CONTRACTS_DIGEST_DOMAIN, contracts_canonical)
+    stage_contracts_digest = compute_wave2_stage_contracts_digest(spec.states, resolved_bindings)
     pools_canonical = {
         slot_id: pool.to_canonical_dict(active_catalog) for slot_id, pool in sorted(pools.items())
     }

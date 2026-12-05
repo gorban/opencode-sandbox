@@ -33,11 +33,11 @@ from oc_workflow.errors import (
 )
 from oc_workflow.plan import CompiledWorkflowPlan, assert_plan_integrity
 from oc_workflow.statechart_v2 import (
-    STAGE_CONTRACTS_DIGEST_DOMAIN,
     STATECHART_ROUTE_POOLS_DIGEST_DOMAIN,
     CompiledWave2StatechartPlan,
     StageRouteCatalogPort,
     build_wave2c_offline_catalog,
+    compute_wave2_stage_contracts_digest,
 )
 
 SKILL_COMPILER_VERSION = "wf-skill-v2"
@@ -434,23 +434,10 @@ def _collect_wave2_stage_pools_and_caps(
     return pools, parallel_max, sub_total
 
 
-def _recompute_wave2_stage_contracts_digest(plan: CompiledWave2StatechartPlan) -> str:
-    contracts_canonical = {
-        "bindings": {
-            k: [b.to_canonical_dict() for b in v]
-            for k, v in sorted(plan.resolved_bindings.items())
-        },
-        "stages": {
-            sid: {
-                "inputs": {k: f.to_canonical_dict() for k, f in sorted(st.inputs.items())},
-                "kind": st.kind,
-                "outputs": {k: f.to_canonical_dict() for k, f in sorted(st.outputs.items())},
-                "when_guards": list(st.when_guards),
-            }
-            for sid, st in sorted(plan.stages.items())
-        },
-    }
-    return domain_sha256(STAGE_CONTRACTS_DIGEST_DOMAIN, contracts_canonical)
+def _const_eq_str(actual: object, expected: str) -> bool:
+    return type(actual) is str and hmac.compare_digest(
+        actual.encode(_UTF8), expected.encode(_UTF8)
+    )
 
 
 def _verify_wave2_route_pools_digest(
@@ -471,7 +458,7 @@ def _verify_wave2_route_pools_digest(
         for slot_id, pool in sorted(plan.route_pools.items())
     }
     recomputed_pools = domain_sha256(STATECHART_ROUTE_POOLS_DIGEST_DOMAIN, pools_canonical)
-    if not hmac.compare_digest(recomputed_pools, plan.route_pools_digest):
+    if not _const_eq_str(plan.route_pools_digest, recomputed_pools):
         raise WorkflowPolicyError(
             ERR_PLAN_DIGEST_MISMATCH,
             "Compiled Wave 2 plan route_pools disagree with route_pools_digest",
@@ -484,8 +471,8 @@ def _assert_wave2_plan_integrity(
     catalog: StageRouteCatalogPort | None = None,
 ) -> None:
     """Verify all rendered/binding Wave 2 plan fields match their recomputed constituent digests."""
-    recomputed_contracts = _recompute_wave2_stage_contracts_digest(plan)
-    if not hmac.compare_digest(recomputed_contracts, plan.stage_contracts_digest):
+    recomputed_contracts = compute_wave2_stage_contracts_digest(plan.stages, plan.resolved_bindings)
+    if not _const_eq_str(plan.stage_contracts_digest, recomputed_contracts):
         raise WorkflowPolicyError(
             ERR_PLAN_DIGEST_MISMATCH,
             "Compiled Wave 2 plan stages/bindings disagree with stage_contracts_digest",
@@ -526,7 +513,7 @@ def _assert_wave2_plan_integrity(
         recomputed_digest = domain_sha256(PLAN_DIGEST_DOMAIN, expected_body)
     except (TypeError, ValueError) as exc:
         raise WorkflowPolicyError(ERR_PLAN_DIGEST_MISMATCH, f"Non-canonical plan_body: {exc}") from exc
-    if not body_matches or not hmac.compare_digest(recomputed_digest, plan.workflow_plan_digest):
+    if not body_matches or not _const_eq_str(plan.workflow_plan_digest, recomputed_digest):
         raise WorkflowPolicyError(
             ERR_PLAN_DIGEST_MISMATCH,
             "Compiled Wave 2 plan fields or plan_body disagree with workflow_plan_digest",

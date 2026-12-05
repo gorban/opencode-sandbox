@@ -1450,13 +1450,21 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 )
             self.assertEqual(ctx_w1_ver.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
 
-            # 5. Positive source-compiled Wave 2 plan with authored_inert identifier + typed Section 5.2 provenance check
-            inert_toml = BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
-                'workflow_id = "builtin/prd-delivery-pipeline-v2"',
-                'workflow_id = "user/authored-inert-source-plan"',
-                1,
-            ).replace("impl_summary", "authored_inert_note")
+            # 5a. Pure source-compiled Wave 2 plan with authored_inert identifier & terminal output provenance
+            inert_toml = (
+                BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+                    'workflow_id = "builtin/prd-delivery-pipeline-v2"',
+                    'workflow_id = "user/authored-inert-source-plan"',
+                    1,
+                ).replace("impl_summary", "authored_inert_note")
+                + """
+[states.done.outputs.final_note]
+value_type = "str"
+max_bytes = 256
+"""
+            )
             inert_plan = compile_wave2_statechart_plan(inert_toml)
+            self.assertEqual(inert_plan.output_provenances.get("stages.done.final_note"), "authored_inert")
             inert_skill = compile_workflow_skill(inert_plan, source_provenance="operator-authored")
             inert_text = inert_skill.skill_bytes.decode("utf-8")
             self.assertIn("authored_inert_note", inert_text)
@@ -1479,7 +1487,53 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
             )
             self.assertEqual(inert_verified.plan_data_sha256, inert_skill.plan_data_sha256)
 
-            # Section 5.2 grammar validator also accepts typed `authored_inert` provenance column
+            # 5b. 100% digest-consistent Wave 2 plan whose resolved_bindings carries `authored_inert`
+            # (statechart_v2 TOML currently assigns `authored_inert` only to terminal outputs which have
+            # no downstream consumers, so we recompute stage_contracts_digest + plan_body + workflow_plan_digest
+            # honestly and run the full compile_workflow_skill + staging pipeline end-to-end).
+            from oc_workflow.statechart_v2 import compute_wave2_stage_contracts_digest
+
+            ai_bindings = dict(inert_plan.resolved_bindings)
+            ai_bindings["review_gate"] = tuple(
+                replace(b, provenance="authored_inert") if b.input_key == "authored_inert_note" else b
+                for b in ai_bindings["review_gate"]
+            )
+            ai_contracts = compute_wave2_stage_contracts_digest(inert_plan.stages, ai_bindings)
+            ai_body = {**dict(inert_plan.plan_body), "stage_contracts_digest": ai_contracts}
+            ai_digest = domain_sha256(PLAN_DIGEST_DOMAIN, ai_body)
+            ai_plan = replace(
+                inert_plan,
+                resolved_bindings=ai_bindings,
+                stage_contracts_digest=ai_contracts,
+                plan_body=ai_body,
+                workflow_plan_digest=ai_digest,
+            )
+            self.assertTrue(
+                any(
+                    b.provenance == "authored_inert"
+                    for blist in ai_plan.resolved_bindings.values()
+                    for b in blist
+                )
+            )
+            ai_skill = compile_workflow_skill(ai_plan, source_provenance="operator-authored")
+            ai_text = ai_skill.skill_bytes.decode("utf-8")
+            self.assertIn(
+                "| `review_gate` | `authored_inert_note` | `parallel.parallel_build.implement.authored_inert_note` | `str` | `authored_inert` | `1024` | `false` |",
+                ai_text,
+            )
+            ai_lock = canonical_json_bytes(ai_plan.to_lock_dict(skill=ai_skill))
+            ai_art = mgr.materialize_and_verify(
+                ai_plan.workflow_plan_digest,
+                skill_bytes=ai_skill.skill_bytes,
+                expected_skill_sha256=ai_skill.skill_sha256,
+                lock_json_bytes=ai_lock,
+                plan_data_bytes=ai_skill.plan_data_bytes,
+                expected_plan_data_sha256=ai_skill.plan_data_sha256,
+                expected_canonical_bytes=ai_skill.skill_bytes,
+            )
+            self.assertEqual(ai_art.skill_path.read_bytes(), ai_skill.skill_bytes)
+
+            # 5c. Grammar-only check: verify_compiled_skill_invariants accepts typed `authored_inert` column
             typed_prov_skill = inert_text.replace(
                 "| `review_gate` | `authored_inert_note` | `parallel.parallel_build.implement.authored_inert_note` | `str` | `worker_derived` | `1024` | `false` |",
                 "| `review_gate` | `authored_inert_note` | `parallel.parallel_build.implement.authored_inert_note` | `str` | `authored_inert` | `1024` | `false` |",
@@ -1511,10 +1565,17 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
             compile_workflow_skill(bad_bindings_plan, source_provenance="built-in")
         self.assertEqual(ctx_bind.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
-        # 2. Mutating stage.route_pool to None fails closed
+        # 2. Mutating stage.route_pool to None fails closed (even if stage_contracts_digest is recomputed)
+        from oc_workflow.statechart_v2 import compute_wave2_stage_contracts_digest
+
         bad_stages = dict(base_plan.stages)
         bad_stages["scout"] = replace(bad_stages["scout"], route_pool=None)
-        missing_pool_plan = replace(base_plan, stages=bad_stages)
+        missing_pool_contracts = compute_wave2_stage_contracts_digest(
+            bad_stages, base_plan.resolved_bindings
+        )
+        missing_pool_plan = replace(
+            base_plan, stages=bad_stages, stage_contracts_digest=missing_pool_contracts
+        )
         with self.assertRaises(WorkflowPolicyError) as ctx_no_pool:
             compile_workflow_skill(missing_pool_plan, source_provenance="built-in")
         self.assertEqual(ctx_no_pool.exception.code, ERR_PLAN_DIGEST_MISMATCH)
@@ -1628,6 +1689,68 @@ entries = [{ route_id = "synthetic:subagent-v2", reasoning_effort = "low", max_r
         with self.assertRaises(WorkflowPolicyError) as ctx_w1:
             compile_workflow_skill(bad_w1, source_provenance="built-in")
         self.assertEqual(ctx_w1.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+    def test_r6_regression_full_stage_contract_transitions_caps_join_and_non_ascii_digests(self) -> None:
+        from oc_workflow.errors import ERR_PLAN_DIGEST_MISMATCH
+
+        base_plan = compile_builtin_prd_delivery_pipeline_v2()
+
+        # (a) Mutating stage transitions fails closed before rendering
+        bad_trans_stages = dict(base_plan.stages)
+        bad_trans_stages["scout"] = replace(
+            bad_trans_stages["scout"], transitions={"ok": "done", "failed": "failed"}
+        )
+        bad_trans_plan = replace(base_plan, stages=bad_trans_stages)
+        with self.assertRaises(WorkflowPolicyError) as ctx_trans:
+            compile_workflow_skill(bad_trans_plan, source_provenance="built-in")
+        self.assertEqual(ctx_trans.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # (b) Mutating per-stage max_turns fails closed before rendering
+        bad_turns_stages = dict(base_plan.stages)
+        bad_turns_stages["scout"] = replace(bad_turns_stages["scout"], max_turns=99)
+        bad_turns_plan = replace(base_plan, stages=bad_turns_stages)
+        with self.assertRaises(WorkflowPolicyError) as ctx_turns:
+            compile_workflow_skill(bad_turns_plan, source_provenance="built-in")
+        self.assertEqual(ctx_turns.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # (c) Mutating parallel branch max_turns fails closed before rendering
+        bad_br_stages = dict(base_plan.stages)
+        pb = bad_br_stages["parallel_build"]
+        bad_branches = tuple(
+            replace(br, max_turns=99) if br.branch_id == "implement" else br for br in pb.branches
+        )
+        bad_br_stages["parallel_build"] = replace(pb, branches=bad_branches)
+        bad_br_plan = replace(base_plan, stages=bad_br_stages)
+        with self.assertRaises(WorkflowPolicyError) as ctx_br:
+            compile_workflow_skill(bad_br_plan, source_provenance="built-in")
+        self.assertEqual(ctx_br.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # (d) Mutating parallel join_policy fails closed before rendering
+        bad_join_stages = dict(base_plan.stages)
+        bad_join_stages["parallel_build"] = replace(
+            bad_join_stages["parallel_build"], join_policy="all_succeeded"
+        )
+        bad_join_plan = replace(base_plan, stages=bad_join_stages)
+        with self.assertRaises(WorkflowPolicyError) as ctx_join:
+            compile_workflow_skill(bad_join_plan, source_provenance="built-in")
+        self.assertEqual(ctx_join.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # (e) S-P3-1: Forged non-str or non-ASCII digests fail closed with ERR_PLAN_DIGEST_MISMATCH (never TypeError)
+        for bad_digest in (123, "é" * 64):
+            bad_sc = replace(base_plan, stage_contracts_digest=bad_digest)
+            with self.assertRaises(WorkflowPolicyError) as ctx_sc:
+                compile_workflow_skill(bad_sc, source_provenance="built-in")
+            self.assertEqual(ctx_sc.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+            bad_rp = replace(base_plan, route_pools_digest=bad_digest)
+            with self.assertRaises(WorkflowPolicyError) as ctx_rp:
+                compile_workflow_skill(bad_rp, source_provenance="built-in")
+            self.assertEqual(ctx_rp.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+            bad_wp = replace(base_plan, workflow_plan_digest=bad_digest)
+            with self.assertRaises(WorkflowPolicyError) as ctx_wp:
+                compile_workflow_skill(bad_wp, source_provenance="built-in")
+            self.assertEqual(ctx_wp.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
 
 if __name__ == "__main__":
