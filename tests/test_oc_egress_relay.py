@@ -2447,14 +2447,13 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
 
             for bad_timeout in ("0", "-1", "nan", "inf"):
+                bad_relay_argv = [
+                    "--instance-id", "inst-bad", "--egress-sock", os.fspath(egress_sock2),
+                    "--ctrl-sock", os.fspath(ctrl_sock2), "--nonce-file", os.fspath(nonce_dir / "control.nonce"),
+                    "--step", "resolve", "--allow-host", "registry.npmjs.org", "--auth-timeout", bad_timeout,
+                ]
                 with self.assertRaises(ValueError):
-                    relay_mod.main(
-                        [
-                            "--instance-id", "inst-bad", "--egress-sock", os.fspath(egress_sock2),
-                            "--ctrl-sock", os.fspath(ctrl_sock2), "--nonce-file", os.fspath(nonce_dir / "control.nonce"),
-                            "--step", "resolve", "--allow-host", "registry.npmjs.org", "--auth-timeout", bad_timeout,
-                        ]
-                    )
+                    relay_mod.main(bad_relay_argv)
 
         with (
             patch.object(sys, "argv", ["oc_egress.relay", "--help"]),
@@ -2519,11 +2518,13 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
             t2.join(timeout=3.0)
 
             for bad_port in ("-1", "65536"):
+                bad_shim_argv = ["--relay-sock", os.fspath(relay_sock), "--listen-port", bad_port]
                 with self.assertRaises(ValueError):
-                    shim_mod.main(["--relay-sock", os.fspath(relay_sock), "--listen-port", bad_port])
+                    shim_mod.main(bad_shim_argv)
+            fail_ready_path = Path(tmp) / "fail-ready"
             with patch("oc_egress.shim.os.fsync", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
-                    shim_mod._write_ready_file(Path(tmp) / "fail-ready", 18080)
+                    shim_mod._write_ready_file(fail_ready_path, 18080)
 
         with (
             patch.object(sys, "argv", ["oc_egress.shim", "--help"]),
