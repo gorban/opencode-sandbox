@@ -886,11 +886,11 @@ def _publication_restored(dest, baseline):
 
 def _restore_failed_publication(dest, created_files, created_dirs, created_roots, publication_repo,
                                 marker_identity, baseline, original):
-    """Preserve the write failure; clear the marker only after exact baseline readback."""
+    """Annotate the write failure and clear the marker only after exact baseline readback."""
     notes = []
     try:
         _rollback_created(dest, created_files, created_dirs, created_roots)
-    except BaseException as exc:
+    except Exception as exc:
         notes.append('rollback raised ' + type(exc).__name__)
     if marker_identity is not None:
         try:
@@ -898,7 +898,7 @@ def _restore_failed_publication(dest, created_files, created_dirs, created_roots
                 _clear_marker(publication_repo, marker_identity)
             else:
                 notes.append('publication cleanup incomplete; marker retained')
-        except BaseException as exc:
+        except Exception as exc:
             notes.append('publication readback or marker cleanup raised ' + type(exc).__name__)
     for note in notes:
         original.add_note(note)

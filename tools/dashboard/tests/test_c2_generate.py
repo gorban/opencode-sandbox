@@ -231,15 +231,19 @@ class TheCopyOfTheGeneratedFiles(unittest.TestCase):
     def test_completion_records_require_a_marker_bound_publication(self):
         top, entries = self.source()
         dest = top / 'out' / 'dest'
+        source_path = str(top / 'src')
+        dest_path = str(dest)
         with self.assertRaisesRegex(gen.GenError, 'marker-bound dashboard publication'):
-            gen.copy_generated(str(top / 'src'), entries, str(dest), records=((gen.GENERATOR_MANIFEST, b'record'),))
+            gen.copy_generated(source_path, entries, dest_path, records=((gen.GENERATOR_MANIFEST, b'record'),))
         self.assertFalse(dest.exists())
         for name in gen.RECORD_FILES:
+            record_entries = [(name, gen.sha256_hex(b'content'), 7, '644')]
             with self.assertRaisesRegex(gen.GenError, 'completion record names cannot be generated entries'):
-                gen.copy_generated(str(top / 'src'), [(name, gen.sha256_hex(b'content'), 7, '644')], str(dest))
+                gen.copy_generated(source_path, record_entries, dest_path)
             self.assertFalse(dest.exists())
+        work_path = str(top)
         with self.assertRaisesRegex(gen.GenError, 'requires both completion records'):
-            gen.copy_generated(str(top / 'src'), entries, str(dest), False, None, (), str(top))
+            gen.copy_generated(source_path, entries, dest_path, False, None, (), work_path)
         self.assertFalse(dest.exists())
 
     def test_the_files_are_written_with_their_modes(self):
@@ -423,13 +427,15 @@ class PreSeedOverlay(Env):
     def test_preseed_rejects_empty_unexpected_symlink_executable_oversize_nonutf8_and_fifo(self):
         # Empty apps/dashboard (zero entries) still fails closed before launching a box
         (self.repo / 'apps' / 'dashboard').mkdir(parents=True)
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'needs it absent'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
 
         # Empty contract directory (zero files inside a directory) is rejected
         (self.repo / 'apps' / 'dashboard' / 'src' / 'lib' / 'contract').mkdir(parents=True)
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'holds empty directory'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
 
         # Unexpected file at root, under src/lib/index.ts, or forbidden filename inside contract/
         bad_files = (
@@ -454,8 +460,9 @@ class PreSeedOverlay(Env):
         for rel in bad_files:
             sub = scratch(self) / 'repo'
             self.seed_preseed(sub, {rel: b'x\n'})
+            app_path = str(sub / 'apps' / 'dashboard')
             with self.assertRaisesRegex(gen.GenError, 'unexpected (file|directory)', msg=rel):
-                gen.scan_preseed_tree(str(sub / 'apps' / 'dashboard'))
+                gen.scan_preseed_tree(app_path)
 
         # Unexpected or forbidden-name directories
         for bad_dir in (
@@ -469,15 +476,17 @@ class PreSeedOverlay(Env):
             sub = scratch(self) / 'repo'
             self.seed_preseed(sub)
             (sub / 'apps' / 'dashboard' / bad_dir).mkdir(parents=True)
+            app_path = str(sub / 'apps' / 'dashboard')
             with self.assertRaisesRegex(gen.GenError, 'unexpected directory', msg=bad_dir):
-                gen.scan_preseed_tree(str(sub / 'apps' / 'dashboard'))
+                gen.scan_preseed_tree(app_path)
 
         # Empty subdirectory inside pre-seed tree is rejected
         sub_empty = scratch(self) / 'repo'
         app_empty, _ = self.seed_preseed(sub_empty)
         (app_empty / 'src' / 'lib' / 'contract' / 'empty_sub').mkdir(parents=True)
+        app_path = str(app_empty)
         with self.assertRaisesRegex(gen.GenError, 'holds empty directory'):
-            gen.scan_preseed_tree(str(app_empty))
+            gen.scan_preseed_tree(app_path)
 
         # Depth limit exceeded
         sub_depth = scratch(self) / 'repo'
@@ -486,8 +495,9 @@ class PreSeedOverlay(Env):
         deep.mkdir(parents=True)
         (deep / 'leaf.ts').write_bytes(b'x\n')
         with mock.patch.object(gen, 'PRESEED_MAX_DEPTH', 4):
+            app_path = str(app_depth)
             with self.assertRaisesRegex(gen.GenError, 'exceeds depth limit'):
-                gen.scan_preseed_tree(str(app_depth))
+                gen.scan_preseed_tree(app_path)
 
         # Symlink parent, symlink target, non-dir target, internal symlink
         sub = scratch(self)
@@ -495,34 +505,39 @@ class PreSeedOverlay(Env):
         (real_apps / 'dashboard' / 'src' / 'lib' / 'contract').mkdir(parents=True)
         (real_apps / 'dashboard' / 'src' / 'lib' / 'contract' / 'a.ts').write_bytes(b'x')
         (sub / 'apps-link').symlink_to(real_apps)
+        app_path = str(sub / 'apps-link' / 'dashboard')
         with self.assertRaisesRegex(gen.GenError, 'a parent of the target is a link'):
-            gen.scan_preseed_tree(str(sub / 'apps-link' / 'dashboard'))
+            gen.scan_preseed_tree(app_path)
 
         sub2 = scratch(self) / 'repo'
         (sub2 / 'apps').mkdir(parents=True)
         (sub2 / 'apps' / 'dashboard').write_bytes(b'not a dir')
+        app_path = str(sub2 / 'apps' / 'dashboard')
         with self.assertRaisesRegex(gen.GenError, 'target is a link or not a directory'):
-            gen.scan_preseed_tree(str(sub2 / 'apps' / 'dashboard'))
+            gen.scan_preseed_tree(app_path)
 
         sub3 = scratch(self) / 'repo'
         app3, _ = self.seed_preseed(sub3)
         (app3 / 'src' / 'lib' / 'contract' / 'link.ts').symlink_to(app3 / 'src' / 'lib' / 'contract' / 'parse.ts')
+        app_path = str(app3)
         with self.assertRaisesRegex(gen.GenError, 'holds a symlink'):
-            gen.scan_preseed_tree(str(app3))
+            gen.scan_preseed_tree(app_path)
 
         # Executable file
         sub4 = scratch(self) / 'repo'
         app4, _ = self.seed_preseed(sub4)
         os.chmod(app4 / 'src' / 'lib' / 'contract' / 'parse.ts', 0o755)
+        app_path = str(app4)
         with self.assertRaisesRegex(gen.GenError, 'pre-seed file is executable'):
-            gen.scan_preseed_tree(str(app4))
+            gen.scan_preseed_tree(app_path)
 
         # Oversize file
         sub5 = scratch(self) / 'repo'
         app5, _ = self.seed_preseed(sub5)
         with mock.patch.object(gen, 'MAX_FILE', 4):
+            app_path = str(app5)
             with self.assertRaisesRegex(gen.GenError, 'pre-seed file too large'):
-                gen.scan_preseed_tree(str(app5))
+                gen.scan_preseed_tree(app_path)
 
         # Entry limit exceeded incrementally via os.scandir without materializing the full directory
         sub6 = scratch(self) / 'repo'
@@ -553,8 +568,9 @@ class PreSeedOverlay(Env):
 
         with mock.patch.object(gen, 'PRESEED_MAX_ENTRIES', 7), \
                 mock.patch.object(os, 'scandir', side_effect=lambda fd: CountingScan(real_scandir(fd))):
+            app_path = str(app6)
             with self.assertRaisesRegex(gen.GenError, 'exceeds entry limit'):
-                gen.scan_preseed_tree(str(app6))
+                gen.scan_preseed_tree(app_path)
         self.assertLessEqual(len(yielded), 8)
 
         # Cumulative byte budget exceeded even when each individual file is below MAX_FILE
@@ -565,16 +581,18 @@ class PreSeedOverlay(Env):
             'src/lib/contract/c.ts': b'c' * 10,
         })
         with mock.patch.object(gen, 'PRESEED_MAX_TOTAL_BYTES', 25):
+            app_path = str(sub_bytes / 'apps' / 'dashboard')
             with self.assertRaisesRegex(gen.GenError, 'exceeds total size limit'):
-                gen.scan_preseed_tree(str(sub_bytes / 'apps' / 'dashboard'))
+                gen.scan_preseed_tree(app_path)
 
         # Non-regular file (FIFO in directory walk AND direct _read_preseed_file TOCTOU guard)
         sub7 = scratch(self) / 'repo'
         app7, _ = self.seed_preseed(sub7)
         fifo = app7 / 'src' / 'lib' / 'contract' / 'pipe'
         os.mkfifo(fifo)
+        app_path = str(app7)
         with self.assertRaisesRegex(gen.GenError, 'non-regular file'):
-            gen.scan_preseed_tree(str(app7))
+            gen.scan_preseed_tree(app_path)
         dir_fd = os.open(str(app7 / 'src' / 'lib' / 'contract'), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             with self.assertRaisesRegex(gen.GenError, 'non-regular file'):
@@ -588,8 +606,9 @@ class PreSeedOverlay(Env):
         bad_bytes = os.fsencode(str(app8 / 'src' / 'lib' / 'contract')) + b'/bad\xff.ts'
         with open(bad_bytes, 'wb') as fh:
             fh.write(b'x')
+        app_path = str(app8)
         with self.assertRaisesRegex(gen.GenError, 'not UTF-8'):
-            gen.scan_preseed_tree(str(app8))
+            gen.scan_preseed_tree(app_path)
 
     def test_overlay_collision_dir_chain_error_and_post_overlay_tamper_detection(self):
         top = scratch(self)
@@ -601,8 +620,10 @@ class PreSeedOverlay(Env):
 
         # Collision with pre-seeded path is refused before any write
         collide_entries = [('src/lib/contract/parse.ts', gen.sha256_hex(b'clash'), 5, '644')]
+        source_path = str(top / 'src')
+        app_path = str(app)
         with self.assertRaisesRegex(gen.GenError, 'generated path collides'):
-            gen.copy_generated(str(top / 'src'), collide_entries, str(app), True)
+            gen.copy_generated(source_path, collide_entries, app_path, True)
 
         # File-as-ancestor collision (generated entry nested under a pre-seeded regular file) is refused before any write
         nested_collide = [
@@ -610,25 +631,26 @@ class PreSeedOverlay(Env):
             ('src/lib/contract/parse.ts/nested.txt', gen.sha256_hex(b'clash'), 5, '644'),
         ]
         with self.assertRaisesRegex(gen.GenError, 'generated path collides'):
-            gen.copy_generated(str(top / 'src'), nested_collide, str(app), True)
+            gen.copy_generated(source_path, nested_collide, app_path, True)
         self.assertFalse((app / 'README.md').exists())
 
         # Disappeared pre-seed target refuses overlay instead of recreating dest
         missing_app = top / 'vanished' / 'apps' / 'dashboard'
         missing_app.parent.mkdir(parents=True)
         ok_entries = [('README.md', gen.sha256_hex(b'readme'), 6, '644')]
+        missing_app_path = str(missing_app)
         with self.assertRaisesRegex(gen.GenError, 'pre-seed target disappeared'):
-            gen.copy_generated(str(top / 'src'), ok_entries, str(missing_app), True)
+            gen.copy_generated(source_path, ok_entries, missing_app_path, True)
         self.assertFalse(missing_app.exists())
 
         # Snapshot drift between initial scan and overlay is refused before any write
         with self.assertRaisesRegex(gen.GenError, 'pre-seed tree changed before overlay'):
-            gen.copy_generated(str(top / 'src'), ok_entries, str(app), True, [('src/lib/contract/parse.ts', '0' * 64, 0o644)])
+            gen.copy_generated(source_path, ok_entries, app_path, True, [('src/lib/contract/parse.ts', '0' * 64, 0o644)])
         self.assertFalse((app / 'README.md').exists())
 
         # _open_dir_chain_nofollow fails closed on non-directory component and closes fd
         with self.assertRaises(OSError):
-            gen._open_dir_chain_nofollow(str(app), ['src', 'lib', 'contract', 'parse.ts', 'child'])
+            gen._open_dir_chain_nofollow(app_path, ['src', 'lib', 'contract', 'parse.ts', 'child'])
 
         # _open_dir_chain_nofollow closes newly opened fd when os.fchmod raises (no fd leak)
         closed_fds = []
@@ -640,8 +662,9 @@ class PreSeedOverlay(Env):
 
         with mock.patch.object(os, 'fchmod', side_effect=OSError('fchmod denied')), \
                 mock.patch.object(os, 'close', side_effect=track_close):
+            app_path = str(app)
             with self.assertRaises(OSError):
-                gen._open_dir_chain_nofollow(str(app), ['fresh_dir_for_fchmod'])
+                gen._open_dir_chain_nofollow(app_path, ['fresh_dir_for_fchmod'])
         self.assertEqual(len(closed_fds), 2)
         self.assertFalse((app / 'fresh_dir_for_fchmod').exists())
 
@@ -652,8 +675,10 @@ class PreSeedOverlay(Env):
         entries = [('generated/README.md', gen.sha256_hex(b'readme'), 6, '644')]
         fault = OSError('generated directory fchmod denied')
         with mock.patch.object(os, 'fchmod', side_effect=fault):
+            source_path = str(top / 'src')
+            app_path = str(app)
             with self.assertRaises(OSError) as caught:
-                gen.copy_generated(str(top / 'src'), entries, str(app), True)
+                gen.copy_generated(source_path, entries, app_path, True)
         self.assertIs(caught.exception, fault)
         self.assertFalse((app / 'generated').exists())
         self.assertEqual(gen.scan_preseed_tree(str(app)), preseed)
@@ -677,8 +702,10 @@ class PreSeedOverlay(Env):
                 _m(_a)
 
             with mock.patch.object(gen, '_write_file_at', side_effect=write_then_mutate):
+                source_path = str(case_top / 'src')
+                app_path = str(case_app)
                 with self.assertRaisesRegex(gen.GenError, 'pre-seed file changed during overlay'):
-                    gen.copy_generated(str(case_top / 'src'), ok_entries, str(case_app), True)
+                    gen.copy_generated(source_path, ok_entries, app_path, True)
             # Failed overlay rolls back newly created README.md
             self.assertFalse((case_app / 'README.md').exists())
 
@@ -693,8 +720,9 @@ class PreSeedOverlay(Env):
             return real_write(dest, rel, data, mode, created_files, created_dirs)
 
         with mock.patch.object(gen, '_write_file_at', side_effect=fail_on_generator_md):
+            runner = FakeBox()
             with self.assertRaisesRegex(OSError, 'simulated disk full'):
-                self.run_gen(FakeBox())
+                self.run_gen(runner)
 
         # Every newly created file and directory was rolled back; pre-seeded files remain untouched
         self.assertFalse((app / gen.GENERATOR_MANIFEST).exists())
@@ -712,11 +740,13 @@ class PreSeedOverlay(Env):
 
         # Subsequent run independently verifies GENERATOR.md (missing or tampered fails closed)
         (app / gen.GENERATOR_MD).unlink()
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'GENERATOR.md is missing'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
         (app / gen.GENERATOR_MD).write_text('tampered\n', encoding='utf-8')
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'GENERATOR.md does not match'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
 
         # Subsequent run reads GENERATOR.manifest through bounded no-follow checks (rejects symlink, FIFO, and oversized manifest)
         (app / gen.GENERATOR_MD).write_text(gen.generator_md('26.13.1'), encoding='utf-8')
@@ -726,16 +756,19 @@ class PreSeedOverlay(Env):
         outside.write_bytes(manifest_bytes)
         manifest_file.unlink()
         manifest_file.symlink_to(outside)
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
         manifest_file.unlink()
         os.mkfifo(manifest_file)
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
         manifest_file.unlink()
         manifest_file.write_bytes(b'#' * (gen.MAX_FILE + 1))
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'cannot read the committed manifest'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
         manifest_file.write_bytes(manifest_bytes)
 
         # KeyboardInterrupt during overlay preserves control-exception identity, rolls back cleanly, and allows immediate retry
@@ -750,8 +783,11 @@ class PreSeedOverlay(Env):
             return real_write(dest, rel, data, mode, created_files, created_dirs)
 
         with mock.patch.object(gen, '_write_file_at', side_effect=interrupt_on_manifest):
+            repo_path = str(ki_repo)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaises(KeyboardInterrupt) as caught:
-                gen.run_generator(str(ki_repo), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertIs(caught.exception, ki)
         self.assertFalse((ki_app / 'package.json').exists())
         self.assertFalse((ki_app / 'src' / 'routes').exists())
@@ -770,8 +806,11 @@ class PreSeedOverlay(Env):
             return real_open(path, flags, *args, **kwargs)
 
         with mock.patch.object(os, 'open', side_effect=fail_reopen_routes):
+            repo_path = str(reopen_repo)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaisesRegex(OSError, 'reopen failed'):
-                gen.run_generator(str(reopen_repo), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertFalse((reopen_app / 'src' / 'routes').exists())
         self.assertEqual(gen.run_generator(str(reopen_repo), self.ctx(FakeBox()), io.StringIO()), 0)
 
@@ -793,8 +832,11 @@ class PreSeedOverlay(Env):
                 return real_write(dest, rel, data, mode, created_files, created_dirs)
 
         with mock.patch.object(gen, '_write_file_at', side_effect=fail_during_generated_write):
+            repo_path = str(fstat_repo)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaisesRegex(OSError, 'fstat failed'):
-                gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertEqual(len(fstat_seen), 1)
         self.assertFalse((fstat_app / 'package.json').exists())
         self.assertEqual(gen.run_generator(str(fstat_repo), self.ctx(FakeBox()), io.StringIO()), 0)
@@ -810,8 +852,11 @@ class PreSeedOverlay(Env):
             return real_chmod(path, mode, *args, **kwargs)
 
         with mock.patch.object(os, 'chmod', side_effect=fail_dest_chmod):
+            repo_path = str(root_repo)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaisesRegex(OSError, 'dest chmod failed'):
-                gen.run_generator(str(root_repo), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertFalse((root_repo / 'apps').exists())
         self.assertEqual(gen.run_generator(str(root_repo), self.ctx(FakeBox()), io.StringIO()), 0)
 
@@ -828,8 +873,11 @@ class PreSeedOverlay(Env):
             return real_lstat(path, *args, **kwargs)
 
         with mock.patch.object(os, 'lstat', side_effect=fail_dest_lstat):
+            repo_path = str(lstat_repo)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaisesRegex(OSError, 'dest lstat failed'):
-                gen.run_generator(str(lstat_repo), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertEqual(len(lstat_seen), 1)
         self.assertFalse((lstat_repo / 'apps').exists())
         self.assertEqual(gen.run_generator(str(lstat_repo), self.ctx(FakeBox()), io.StringIO()), 0)
@@ -845,8 +893,10 @@ class PreSeedOverlay(Env):
             ('sub/b.txt', '0' * 64, 1, '644'),
         ]
         target = top / 'fresh' / 'apps' / 'dashboard'
+        source_path = str(top / 'src')
+        target_path = str(target)
         with self.assertRaisesRegex(gen.GenError, 'changed while it was copied'):
-            gen.copy_generated(str(top / 'src'), bad_entries, str(target))
+            gen.copy_generated(source_path, bad_entries, target_path)
         self.assertFalse(target.exists())
 
         # Direct rollback checks: preserves inode-mismatched file, tolerates missing parent/file and non-empty root
@@ -886,8 +936,9 @@ class PreSeedOverlay(Env):
             return st
 
         with mock.patch.object(os, 'fstat', side_effect=fail_new_directory_fstat):
+            dest_path = str(dest)
             with self.assertRaises(OSError) as caught:
-                gen._open_dir_chain_nofollow(str(dest), ['generated'], created_dirs)
+                gen._open_dir_chain_nofollow(dest_path, ['generated'], created_dirs)
         self.assertIs(caught.exception, fault)
         self.assertEqual(len(seen), 1)
         self.assertEqual(created_dirs, [])
@@ -916,8 +967,10 @@ class PreSeedOverlay(Env):
             return real_lstat(path, *args, **kwargs)
 
         with mock.patch.object(os, 'lstat', side_effect=fail_new_parent_lstat):
+            dest_path = str(dest)
+            parent_path = str(parent)
             with self.assertRaises(OSError) as caught:
-                gen._create_fresh_dest(str(dest), str(parent), created_roots)
+                gen._create_fresh_dest(dest_path, parent_path, created_roots)
         self.assertIs(caught.exception, fault)
         self.assertEqual(len(seen), 1)
         self.assertEqual(created_roots, [])
@@ -934,8 +987,9 @@ class PreSeedOverlay(Env):
         fault = OSError('final preseed readback failed')
         with mock.patch.object(gen, '_verify_preseed_entries', side_effect=fault), \
                 mock.patch.object(gen, '_rollback_created', return_value=None):
+            runner = FakeBox()
             with self.assertRaises(OSError) as caught:
-                self.run_gen(FakeBox())
+                self.run_gen(runner)
         later = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
             self.run_gen(later)
@@ -946,8 +1000,9 @@ class PreSeedOverlay(Env):
         for rel, body in seeded.items():
             self.assertEqual((app / rel).read_bytes(), body)
         self.assertEqual(later.specs, [])
+        out = io.StringIO()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-            gen._verify_committed_records(app, [], [], '26.13.1', io.StringIO())
+            gen._verify_committed_records(app, [], [], '26.13.1', out)
 
     def test_preseed_inventory_rejects_type_or_mode_drift_before_publication(self):
         app, seeded = self.seed_preseed()
@@ -959,8 +1014,9 @@ class PreSeedOverlay(Env):
                 return real_stat(path, *args, **kwargs)
 
             with mock.patch.object(os, 'stat', side_effect=changed_stat):
+                app_path = str(app)
                 with self.assertRaisesRegex(gen.GenError, 'changed during inventory'):
-                    gen._preseed_inventory(str(app))
+                    gen._preseed_inventory(app_path)
             for rel, body in seeded.items():
                 self.assertEqual((app / rel).read_bytes(), body)
         self.assertFalse((self.repo / gen.PUBLICATION_MARKER).exists())
@@ -971,8 +1027,9 @@ class PreSeedOverlay(Env):
         fault = OSError('first generated write refused')
         with mock.patch.object(gen, '_write_file_at', side_effect=fault), \
                 mock.patch.object(gen, '_rollback_created', return_value=None):
+            runner = FakeBox()
             with self.assertRaises(OSError) as caught:
-                self.run_gen(FakeBox())
+                self.run_gen(runner)
         self.assertIs(caught.exception, fault)
         self.assertTrue(marker.is_file())
         self.assertTrue(app.is_dir())
@@ -994,14 +1051,74 @@ class PreSeedOverlay(Env):
 
         with mock.patch.object(gen, '_write_file_at', side_effect=write_then_fail), \
                 mock.patch.object(gen, '_rollback_created', side_effect=OSError('rollback unavailable')):
+            repo_path = str(another)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaises(OSError) as caught:
-                gen.run_generator(str(another), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertIs(caught.exception, original)
         self.assertTrue(any('rollback raised OSError' in note for note in original.__notes__))
         self.assertIn('publication readback or marker cleanup raised GenError', original.__notes__)
         self.assertTrue((another / gen.PUBLICATION_MARKER).is_file())
         for rel, body in seeded.items():
             self.assertEqual((other_app / rel).read_bytes(), body)
+
+    def test_new_interruption_during_cleanup_propagates_with_safe_marker_state(self):
+        for phase, after_step, original_type, exit_type in (
+            ('_rollback_created', False, OSError, KeyboardInterrupt),
+            ('_rollback_created', True, KeyboardInterrupt, SystemExit),
+            ('_publication_restored', False, OSError, SystemExit),
+            ('marker unlink', False, OSError, KeyboardInterrupt),
+            ('marker unlink', True, OSError, SystemExit),
+        ):
+            with self.subTest(phase=phase, after_step=after_step, exit_type=exit_type):
+                repo = scratch(self) / 'repo'
+                repo.mkdir()
+                app, seeded = self.seed_preseed(repo)
+                marker = repo / gen.PUBLICATION_MARKER
+                fault = original_type('final preseed verification failed')
+                interruption = exit_type('publication cleanup interrupted')
+                unlinking_marker = phase == 'marker unlink'
+                owner, attribute = (os, 'unlink') if unlinking_marker else (gen, phase)
+                real_step = getattr(owner, attribute)
+
+                def interrupt_step(path, *args, **kwargs):
+                    if unlinking_marker and path != gen.PUBLICATION_MARKER:
+                        return real_step(path, *args, **kwargs)
+                    if after_step:
+                        real_step(path, *args, **kwargs)
+                    raise interruption
+
+                with mock.patch.object(gen, '_verify_preseed_entries', side_effect=fault), \
+                        mock.patch.object(owner, attribute, side_effect=interrupt_step):
+                    repo_path = str(repo)
+                    ctx = self.ctx(FakeBox())
+                    out = io.StringIO()
+                    with self.assertRaises(exit_type) as caught:
+                        gen.run_generator(repo_path, ctx, out)
+                self.assertIs(caught.exception, interruption)
+                self.assertIs(caught.exception.__context__, fault)
+                for rel, body in seeded.items():
+                    self.assertEqual((app / rel).read_bytes(), body)
+                records_remain = phase == '_rollback_created' and not after_step
+                for name in (gen.GENERATOR_MANIFEST, gen.GENERATOR_MD):
+                    self.assertEqual((app / name).exists(), records_remain)
+
+                retry = FakeBox()
+                if unlinking_marker and after_step:
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(gen.run_generator(str(repo), self.ctx(retry), io.StringIO()), 0)
+                    self.assertEqual(len(retry.specs), 2)
+                    later = FakeBox()
+                    self.assertEqual(gen.run_generator(str(repo), self.ctx(later), io.StringIO()), 0)
+                    self.assertEqual(len(later.specs), 1)
+                else:
+                    self.assertTrue(marker.is_file())
+                    retry_ctx = self.ctx(retry)
+                    retry_out = io.StringIO()
+                    with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+                        gen.run_generator(repo_path, retry_ctx, retry_out)
+                    self.assertEqual(retry.specs, [])
 
     def test_marker_parent_and_identity_checks_refuse_uncertain_creation(self):
         os.chmod(self.repo, 0o777)
@@ -1024,12 +1141,14 @@ class PreSeedOverlay(Env):
             return st
 
         with mock.patch.object(os, 'fstat', side_effect=linked_marker_fstat):
+            repo_path = str(self.repo)
             with self.assertRaisesRegex(gen.GenError, 'marker has invalid identity'):
-                gen._create_marker(str(self.repo))
+                gen._create_marker(repo_path)
         self.assertTrue(marker.is_file())
         self.assertTrue(held.is_file())
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
 
     def test_marker_parent_normalizes_trailing_separator_and_dot_before_nofollow_open(self):
         real_open = os.open
@@ -1060,8 +1179,9 @@ class PreSeedOverlay(Env):
 
         with mock.patch.object(gen, '_clear_marker', side_effect=clear_then_interrupt), \
                 mock.patch.object(gen, '_rollback_created') as rollback:
+            runner = FakeBox()
             with self.assertRaises(KeyboardInterrupt) as caught:
-                self.run_gen(FakeBox())
+                self.run_gen(runner)
         self.assertIs(caught.exception, interrupt)
         rollback.assert_not_called()
         self.assertFalse(marker.exists())
@@ -1076,13 +1196,15 @@ class PreSeedOverlay(Env):
         marker = self.repo / gen.PUBLICATION_MARKER
         fault = OSError('terminal unlink refused')
         with mock.patch.object(gen, '_clear_marker', side_effect=fault):
+            runner = FakeBox()
             with self.assertRaises(OSError) as caught:
-                self.run_gen(FakeBox())
+                self.run_gen(runner)
         self.assertIs(caught.exception, fault)
         self.assertTrue(marker.is_file())
         self.assertTrue((app / gen.GENERATOR_MANIFEST).is_file())
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
         for rel, body in seeded.items():
             self.assertEqual((app / rel).read_bytes(), body)
 
@@ -1100,16 +1222,22 @@ class PreSeedOverlay(Env):
             return st
 
         with mock.patch.object(os, 'fstat', side_effect=fail_marker_fstat):
+            repo_path = str(another)
+            context = self.ctx(FakeBox())
+            out = io.StringIO()
             with self.assertRaises(OSError) as caught:
-                gen.run_generator(str(another), self.ctx(FakeBox()), io.StringIO())
+                gen.run_generator(repo_path, context, out)
         self.assertIs(caught.exception, stat_fault)
         self.assertTrue(other_marker.is_file())
         self.assertFalse((other_app / gen.GENERATOR_MANIFEST).exists())
         for rel, body in other_seeded.items():
             self.assertEqual((other_app / rel).read_bytes(), body)
         later = FakeBox()
+        repo_path = str(another)
+        context = self.ctx(later)
+        out = io.StringIO()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-            gen.run_generator(str(another), self.ctx(later), io.StringIO())
+            gen.run_generator(repo_path, context, out)
         self.assertEqual(later.specs, [])
 
     def test_changed_marker_identity_is_never_cleared(self):
@@ -1117,11 +1245,13 @@ class PreSeedOverlay(Env):
         identity = gen._create_marker(str(self.repo))
         marker.rename(self.repo / 'original-marker')
         marker.write_bytes(b'replacement')
+        repo_path = str(self.repo)
         with self.assertRaisesRegex(gen.GenError, 'marker identity changed'):
-            gen._clear_marker(str(self.repo), identity)
+            gen._clear_marker(repo_path, identity)
         self.assertEqual(marker.read_bytes(), b'replacement')
+        runner = FakeBox()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-            self.run_gen(FakeBox())
+            self.run_gen(runner)
 
     def test_uncertain_readback_or_changed_marker_keeps_original_failure(self):
         for change_marker in (False, True):
@@ -1142,8 +1272,11 @@ class PreSeedOverlay(Env):
 
             with mock.patch.object(gen, '_verify_preseed_entries', side_effect=fault), \
                     mock.patch.object(gen, '_publication_restored', side_effect=interrupted_readback):
+                repo_path = str(repo)
+                context = self.ctx(FakeBox())
+                out = io.StringIO()
                 with self.assertRaises(OSError) as caught:
-                    gen.run_generator(str(repo), self.ctx(FakeBox()), io.StringIO())
+                    gen.run_generator(repo_path, context, out)
             self.assertIs(caught.exception, fault)
             self.assertTrue(any('publication readback or marker cleanup raised' in note for note in fault.__notes__))
             self.assertTrue(marker.is_file())
@@ -1153,8 +1286,11 @@ class PreSeedOverlay(Env):
                 self.assertEqual((app / rel).read_bytes(), body)
             self.assertFalse((app / gen.GENERATOR_MANIFEST).exists())
             later = FakeBox()
+            repo_path = str(repo)
+            context = self.ctx(later)
+            out = io.StringIO()
             with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-                gen.run_generator(str(repo), self.ctx(later), io.StringIO())
+                gen.run_generator(repo_path, context, out)
             self.assertEqual(later.specs, [])
 
     def test_commit_check_refuses_worktree_index_and_commit_markers(self):
