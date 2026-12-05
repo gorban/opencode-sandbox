@@ -5,12 +5,11 @@
   [prd_m3a3](../../../prd_m3a3.md), [prd_m3b](../../../prd_m3b.md#tech-stack-spike))
 - **Companion draft:** [Frontend Style Guide & Story Review Checklist](STYLE_GUIDE.md)
   (drafted here prior to Wave 0 Step 2 scaffolding; promoted to `apps/dashboard/STYLE_GUIDE.md` in Step 4)
-- **State:** Gate 1 design walkthrough for independent security and general PR review before any
-  Wave 0 Step 2–5 code is generated or written.
+- **State:** Gate 1 walkthrough merged in [PR #319](https://github.com/gorban/opencode-sandbox/pull/319)
+  after security and general review of `259bbf67`. Step 2A awaits the prerequisites below.
 - **Operator decision recorded (`2026-12-03`):** **Option A** — wait for the
   [PRD L1a](../../../prd_l1a.md) Slice 1 `registries-only` egress relay (`oc_egress/` Slice 1A merged
-  in `#305`; Slice 1B `tools/dashboard/box.py` wiring queued immediately behind PR `#235`). No
-  trusted-fetcher exception is taken.
+  in `#305`; Slice 1B supplies the `tools/dashboard/box.py` wiring).
 
 ---
 
@@ -20,7 +19,7 @@
 
 | Step | Branch / PR(s) | Owned files | Prerequisite(s) |
 |---|---|---|---|
-| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PR `#235` (`dashboard-gates`) merged, `oc-sandbox dashboard / required` set as required check, and PRD L1a Slice 1B (`box.py` `registries-only` wiring) merged |
+| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PR `#235` merged, generator overlay tooling merged, PRD L1a Slice 1B merged, and trusted dashboard check qualified and required |
 | **Step 2B** | `dashboard-docs` | `apps/dashboard/svelte-docs/` (lock, manifest, `sections.json`, pages) verified via second-party re-derivation and `svelte_docs.py compare` | Step 2A (`dashboard-base`) merged |
 | **Step 3** | `wave0-tech-stack-spike` (throwaway spike; retained findings & probes in docs PR) | `docs/prds/spikes/m/tech-stack/` only (never edits `apps/dashboard/`); records Shared Frontend Qualification + `devtools` Qualification + feeds UI SDK decision + Tauri Qualification handoff | Step 2A merged (plus Rust toolchain pin under `prd_f` before Tauri half runs) |
 | **Step 4** | `dashboard-foundation-finish` | Promoted Storybook framework (and `devtools` only if every Step 3 & Step 4 check passes), `GENERATOR.finish.manifest`, updated production `package-lock.json` + review stamp, two-engine Chromium + WebKit test harness, ESLint rules (`apps/dashboard/eslint-rules/`), fixture-exclusion checks, `apps/dashboard/STYLE_GUIDE.md` | Step 3 Shared Frontend Qualification must-pass checks green |
@@ -56,9 +55,11 @@
 ```mermaid
 flowchart LR
     P235["PR #235\ndashboard-gates\n(Step 1)"] --> L1B["PRD L1a Slice 1B\nbox.py registries-only\n(uses merged #305 oc_egress)"]
-    P235 --> REQ["Enable required check:\noc-sandbox dashboard / required"]
+    P235 --> REQ["Qualify and require:\noc-sandbox dashboard-trusted / required"]
+    P235 --> OVERLAY["Merge generator overlay tooling"]
     L1B --> S2A["Step 2A: dashboard-base\n(sv create in scratch + zero-collision\noverlay onto apps/dashboard/)"]
     REQ --> S2A
+    OVERLAY --> S2A
     S2A --> S2B["Step 2B: dashboard-docs\n(svelte-docs snapshot + 2nd-party compare)"]
     S2A --> S3["Step 3: Tech-Stack Spike\n(docs/prds/spikes/m/tech-stack/)"]
     S3 -->|"Shared Frontend Qual PASS"| S4["Step 4: Foundation Finish\n(Storybook, 2-engine harness,\nESLint rules, STYLE_GUIDE.md)"]
@@ -75,6 +76,11 @@ flowchart LR
 
 ### 1.1 Normal flow (`Step 2A: dashboard-base`)
 
+Review the active ruleset and complete the [hosted qualification and operator checks](../../../../../tools/dashboard/README.md#operator-items)
+before starting Step 2A. Use `oc-sandbox dashboard-trusted / required` from the base-owned workflow
+as the intended required status. Verify the ruleset accepts that run for its PR and that the merger
+can verify the latest run against the current base. The ordinary dashboard workflow remains advisory.
+
 Every networked command runs inside a rootless Podman box launched by `tools/dashboard/box.py`
 configured with `--network=none` + loopback shim + per-instance UDS to the confined Placement `4-D`
 `oc_egress` L7 relay (`registries-only` allowlist, verified TLS SNI/certificate chain, ECH rejected).
@@ -84,17 +90,16 @@ Host `npm`/`node` are never invoked directly against `apps/dashboard/`.
 procedure seed_dashboard_base():
     # Pre-existing files under apps/dashboard/ MUST be strictly limited to the merged
     # Shared UI contract & fixtures trees (src/lib/contract/** and src/lib/fixtures/**).
-    # Any other file at apps/dashboard/ root or under src/ causes immediate refusal.
+    # Check the working tree, including untracked and ignored entries, before running.
     assert only_allowed_preexisting_trees(
         "apps/dashboard",
         allowed=["src/lib/contract/", "src/lib/fixtures/"],
     )
-    assert required_check_enabled("oc-sandbox dashboard / required")
+    assert trusted_dashboard_check_qualified_and_required("oc-sandbox dashboard-trusted / required")
     assert l1a_slice1b_registries_only_active()
+    assert generator_overlay_tooling_merged()
 
-    # 1. Generate stock skeleton WITHOUT installing in a clean scratch directory
-    #    (align tools/dashboard/generate.py precheck in a prerequisite tooling PR if PR #235
-    #     requires strict emptiness of apps/dashboard/ rather than scratch-and-overlay)
+    # 1. Generate the stock skeleton in clean scratch directories without installing.
     #    - Exact pinned tool: sv@<pinned_exact_version> (e.g., 1.7.1, subject to 7-day cooldown)
     #    - Template: minimal, TypeScript
     #    - Base add-ons ONLY: eslint, prettier, vitest (unit+component), playwright,
@@ -103,20 +108,13 @@ procedure seed_dashboard_base():
     #    - Explicitly OMITTED from base: storybook, devtools, tailwindcss, drizzle,
     #      better-auth, mdsvex, paraglide, enhanced-img
     #    - Flags: non-interactive (all answers on CLI) + --no-install
-    scratch_gen = create_empty_scratch_dir()
-    run_in_box(policy="registries-only", cmd=tools/dashboard/generate.py run --out scratch_gen ...)
-
-    # 2. Capture generator manifest BEFORE overlay and BEFORE any manual edit
-    #    Covers generator-owned files ONLY (never includes src/lib/{contract,fixtures}/)
-    run_in_box(policy="none", cmd=tools/dashboard/generate.py capture-manifest scratch_gen)
-    # Produces GENERATOR.md and GENERATOR.manifest
-
-    # 2b. Assert zero path collision against existing apps/dashboard/src/lib/{contract,fixtures}/
-    #     and overlay generator-owned files + GENERATOR.{md,manifest} into apps/dashboard/
-    assert disjoint_paths(scratch_gen, existing_files("apps/dashboard"))
-    overlay_files(scratch_gen -> "apps/dashboard")
-    assert unchanged_tree("apps/dashboard/src/lib/contract")
-    assert unchanged_tree("apps/dashboard/src/lib/fixtures")
+    # 2. The host driver runs the generator twice in confined boxes, compares the outputs,
+    #    captures the generated manifest, and publishes only generated paths after checking
+    #    for collisions. It writes GENERATOR.md and GENERATOR.manifest before manual edits.
+    run_host_driver("tools/dashboard/generate.py run --repo <checkout>")
+    # Compare subtree IDs from git write-tree or the new commit to the pre-generation base.
+    # Check the working tree for extra files (including ignored files), symlinks and mode changes.
+    assert unchanged_seed_subtrees("apps/dashboard/src/lib/{contract,fixtures}")
 
     # 3. Apply ONLY recorded departures (each logged with rationale in apps/dashboard/DEVIATIONS.md)
     apply_recorded_departures():
@@ -163,7 +161,8 @@ verify with `tools/dashboard/svelte_docs.py compare` from a `main` checkout.
 
 | Failure | Behavior (fail closed) | Recovery |
 |---|---|---|
-| Unexpected files in `apps/dashboard/` outside `src/lib/{contract,fixtures}/`, or generator path collision with `src/lib/{contract,fixtures}/` | Precheck or collision check refuses immediately before overlay | Remove untracked/stray files; if a generator path collides with `src/lib/{contract,fixtures}/`, stop and coordinate before overlaying; if PR `#235`'s `generate.py` rejects `src/lib/{contract,fixtures}/`, land a small tooling PR updating its precheck to scratch-and-overlay first |
+| Seeded app and the generator overlay tooling is still pending | The generator from PR `#235` refuses the first run | Wait for the separately reviewed overlay PR to merge and update the checkout |
+| Unexpected files in `apps/dashboard/` or a generator path collision with `src/lib/{contract,fixtures}/` | Precheck or collision check refuses before overlay | Inspect unexpected entries and preserve existing work. Coordinate a path collision with Shared UI contract before retrying |
 | Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run `generate.py` and `gate.py` |
 | Candidate lockfile fails 7-day `--before` cooldown, OSV advisory, licence check, or non-registry spec | `lock_review.py` fails; zero packages installed | Pick newest version passing `--before` or wait for cooldown; never bypass with unreviewed override |
 | Precondition 1 check detects edit to `.github/`, `tools/dashboard/`, `tools/ci/`, or `.sonarcloud.properties` | Merge blocked | Split tooling changes into their own reviewed PR first |

@@ -218,8 +218,9 @@ In order:
 - [ ] **Step 1: production code home and toolchain pins.** Decided by the operator on
       2026-11-28: the frontend lives in `apps/dashboard/`, which holds the generated project as
       it comes, with the Tauri shell in `src-tauri/` inside it
-      ([prd_m3a3](prd_m3a3.md#code-home)). Still to do in this step: pin Node and Rust
-      ([prd_f](prd_f.md)). Where the daemon modules live is not decided here. It stays with
+      ([prd_m3a3](prd_m3a3.md#code-home)). PR `#235` merged the Node pins and dashboard tooling.
+      The Rust pin ([prd_f](prd_f.md)) is due before the Step 3 Tauri qualification.
+      Where the daemon modules live is not decided here. It stays with
       [prd_k](prd_k.md#later-runtime-layout) and is needed before the Wave 1 daemon port, not
       before steps 2 to 5.
 - [ ] **Step 2: seed the common base** ([prd_m3a3](prd_m3a3.md#skeleton)). Generate the stock
@@ -254,7 +255,7 @@ Who starts when:
 
 - **Critical path.** Steps 2 to 4 each resolve or install packages, which are networked steps, and
   they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (Slice 1A
-  `oc_egress/` merged in `#305`; Slice 1B `tools/dashboard/box.py` wiring queued behind PR `#235`;
+  `oc_egress/` merged in `#305`; Slice 1B supplies the remaining `tools/dashboard/box.py` wiring;
   operator decided on `2026-12-03` to wait for the `registries-only` slice rather than take an
   interim trusted-fetcher exception). Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
   are already merged on `main` (Step 2A generates `sv create` in scratch, captures
@@ -300,7 +301,7 @@ In parallel with those steps:
             - **Wait for the relay's `registries-only` slice (chosen 2026-12-03; recommended)** —
               that slice is exactly the control, and the generator and the installs of steps 3 and
               4 need it anyway. `oc_egress/` Slice 1A is merged in `#305`; Slice 1B (`box.py`
-              wiring) follows PR `#235`. Every networked step runs in a box with zero trusted-fetcher
+              wiring) is the remaining relay prerequisite. Every networked step runs in a box with zero trusted-fetcher
               exception.
             - **A trusted-fetcher exception (not chosen)**, recorded as a one-off and not a box: a
               pinned package-manager image with an **empty `HOME`** and no host `~/.npmrc` or other
