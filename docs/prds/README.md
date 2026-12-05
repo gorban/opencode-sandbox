@@ -228,12 +228,14 @@ reservation explicitly in this index.
   speedups, caching & test tiers** (`ci/prd-o-reserve`, then phase branches after open decisions
   and Gate 1 review). Owns `docs/prds/prd_o*.md` and PRD O CI speedup, caching, and test-tier
   changes in `.github/workflows/pr.yml`, `.github/workflows/ci-baselines.yml`, `tools/ci/run.py`,
-  `tools/ci/toolchain.py`, and `tests/test_ci*.py` (excluding `tests/test_ci_supervisor.py` while
-  PR `#235` is open; other lanes remain free to register new suites in `tools/ci/run.py` and
-  update the matching suite-inventory test in `tests/test_ci.py`). Leaves
-  `tools/ci/sonar-project.properties`, `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`,
-  `.github/workflows/dashboard.yml`, and `tools/dashboard/**` untouched while PR `#235` finishes
-  review; coordinates before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
+  `tools/ci/toolchain.py`, and `tests/test_ci*.py`. PR `#235` has merged; its temporary sequencing
+  hold no longer applies. Other lanes remain free to register
+  new suites in `tools/ci/run.py` and update the matching suite-inventory test in
+  `tests/test_ci.py`. Future edits to `tools/ci/sonar-project.properties`,
+  `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`, `.github/workflows/dashboard.yml`,
+  and `tools/dashboard/**` require coordination with the dashboard and Sonar owners under their
+  current reservations; this PRD O reservation assigns no new ownership of those paths. Coordinates
+  before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
   `tools/ci/sonar_ci.py`, or shared `mise` pinning ([prd_f](prd_f.md)). Does not alter
   [prd_k](prd_k.md) required-check ownership or the two-workflow Sonar trust boundary.
 - [*] Pinned host tools, per-instance DNS, and local HTTPS

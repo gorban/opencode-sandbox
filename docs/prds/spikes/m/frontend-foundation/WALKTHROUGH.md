@@ -95,6 +95,15 @@ procedure seed_dashboard_base():
         "apps/dashboard",
         allowed=["src/lib/contract/", "src/lib/fixtures/"],
     )
+    # Pin the pre-generation base commit and enumerate every tracked seed path from its
+    # Git tree. Before generation, compare each working-tree file's bytes, type and mode
+    # with that commit's blob/entry; also compare the staged seed tree separately.
+    # Refuse any mismatch without cleaning, resetting or overwriting local work.
+    base = pin_pre_generation_base()
+    seed_entries = git_seed_entries(base, "apps/dashboard/src/lib/{contract,fixtures}")
+    assert_worktree_seed_equals_git_blobs(seed_entries)
+    assert_staged_seed_tree_equals_base(base, seed_entries)
+    assert_no_extra_seed_entries_or_links()
     assert trusted_dashboard_check_qualified_and_required("oc-sandbox dashboard-trusted / required")
     assert l1a_slice1b_registries_only_active()
     assert generator_overlay_tooling_merged()
@@ -112,9 +121,13 @@ procedure seed_dashboard_base():
     #    captures the generated manifest, and publishes only generated paths after checking
     #    for collisions. It writes GENERATOR.md and GENERATOR.manifest before manual edits.
     run_host_driver("tools/dashboard/generate.py run --repo <checkout>")
-    # Compare subtree IDs from git write-tree or the new commit to the pre-generation base.
-    # Check the working tree for extra files (including ignored files), symlinks and mode changes.
-    assert unchanged_seed_subtrees("apps/dashboard/src/lib/{contract,fixtures}")
+    # Recompare every tracked seed path's working-tree bytes, type and mode to the
+    # pinned base Git blob/entry. Separately compare the staged tree (git write-tree)
+    # or committed tree IDs to the same base. Neither tree check substitutes for the
+    # working-tree comparison. Check extra files, including ignored entries, and links.
+    assert_worktree_seed_equals_git_blobs(seed_entries)
+    assert_staged_or_committed_seed_tree_equals_base(base, seed_entries)
+    assert_no_extra_seed_entries_or_links()
 
     # 3. Apply ONLY recorded departures (each logged with rationale in apps/dashboard/DEVIATIONS.md)
     apply_recorded_departures():
@@ -161,7 +174,8 @@ verify with `tools/dashboard/svelte_docs.py compare` from a `main` checkout.
 
 | Failure | Behavior (fail closed) | Recovery |
 |---|---|---|
-| Seeded app and the generator overlay tooling is still pending | The generator from PR `#235` refuses the first run | Wait for the separately reviewed overlay PR to merge and update the checkout |
+| Seeded app before the overlay tooling lands | The generator on `main` refuses the first run | Wait for the separately reviewed overlay PR to merge and update the checkout |
+| A tracked seed file differs in working-tree bytes, type or mode from the pinned pre-generation base, or the staged/committed seed tree differs | Refuse before generation or after overlay; no seed preservation claim from `git write-tree` alone | Preserve dirty and untracked work without reset or cleanup; inspect the mismatch, coordinate with Shared UI contract if needed, and retry only from a verified checkout |
 | Unexpected files in `apps/dashboard/` or a generator path collision with `src/lib/{contract,fixtures}/` | Precheck or collision check refuses before overlay | Inspect unexpected entries and preserve existing work. Coordinate a path collision with Shared UI contract before retrying |
 | Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run `generate.py` and `gate.py` |
 | Candidate lockfile fails 7-day `--before` cooldown, OSV advisory, licence check, or non-registry spec | `lock_review.py` fails; zero packages installed | Pick newest version passing `--before` or wait for cooldown; never bypass with unreviewed override |
