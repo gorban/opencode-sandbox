@@ -137,7 +137,9 @@ _SCOPE_PREFIX_ROUTE = "route:"
 _SCOPE_PREFIX_RUN = "run:"
 
 
-def _const_eq(left: str, right: str) -> bool:
+def _const_eq(left: Any, right: Any) -> bool:
+    if type(left) is not str or type(right) is not str:
+        return False
     return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
@@ -516,12 +518,6 @@ def _check_batch_ceilings_in_tx(
 _ERR_MISSING_RUN_PLAN_SNAPSHOT = "MISSING_RUN_PLAN_SNAPSHOT"
 
 
-def _ct_utf8_eq(left: Any, right: Any) -> bool:
-    if type(left) is not str or type(right) is not str:
-        return False
-    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
-
-
 def _compute_canonical_digest_or_fail(domain: str, payload: Any, *, detail: str) -> str:
     try:
         return domain_sha256(domain, payload)
@@ -562,7 +558,7 @@ def _load_run_plan_snapshot_in_tx(
     actual_plan_digest = _compute_canonical_digest_or_fail(
         PLAN_DIGEST_DOMAIN, plan_body, detail="Persisted plan_body is not canonicalizable"
     )
-    if not _ct_utf8_eq(actual_plan_digest, workflow_plan_digest):
+    if not _const_eq(actual_plan_digest, workflow_plan_digest):
         raise WorkflowPolicyError(
             _ERR_MISSING_RUN_PLAN_SNAPSHOT,
             "Persisted plan_body digest does not match workflow_plan_digest",
@@ -638,7 +634,7 @@ def _verify_route_in_wave2_pool(
         route_pools,
         detail="Persisted route_pools payload is not canonicalizable",
     )
-    if not _ct_utf8_eq(actual_pools_digest, expected_pools_digest):
+    if not _const_eq(actual_pools_digest, expected_pools_digest):
         raise WorkflowPolicyError(
             _ERR_MISSING_RUN_PLAN_SNAPSHOT,
             "Persisted route_pools digest does not match plan_body.route_pools_digest",
@@ -667,12 +663,17 @@ def _verify_route_in_wave2_pool(
         )
     default_eff = matched.get("reasoning_effort")
     max_eff = matched.get("max_reasoning_effort")
+    supported_efforts = matched.get("supported_reasoning_efforts")
+    unsupported_eff = supported_efforts is not None and (
+        not isinstance(supported_efforts, list) or reasoning_effort not in supported_efforts
+    )
     if (
         type(default_eff) is not str
         or type(max_eff) is not str
         or default_eff not in _REASONING_INDEX
         or max_eff not in _REASONING_INDEX
         or _REASONING_INDEX[reasoning_effort] > _REASONING_INDEX[max_eff]
+        or unsupported_eff
         or (selection_policy == "host_auto_fallback" and reasoning_effort != default_eff)
     ):
         raise WorkflowPolicyError(
@@ -717,16 +718,10 @@ def _verify_route_in_wave1_routes(
 def _verify_scoped_route_pick_in_tx(
     conn: sqlite3.Connection,
     *,
-    run_id: str,
-    lane_key: str,
-    step_id: str,
-    attempt_no: int,
-    slot_id: str,
-    grant_generation: int,
-    workflow_plan_digest: str,
+    run_row: Mapping[str, Any],
+    checked: ReservationFence,
     route_pools_digest: str,
     route_id: str,
-    reasoning_effort: str,
 ) -> None:
     pick_row = conn.execute(
         """
@@ -740,6 +735,7 @@ def _verify_scoped_route_pick_in_tx(
            AND p.step_id = ?
            AND p.attempt_no = ?
            AND p.slot_id = ?
+           AND p.spawn_seq = ?
            AND p.grant_generation = ?
            AND p.workflow_plan_digest = ?
            AND p.route_pools_digest = ?
@@ -750,22 +746,23 @@ def _verify_scoped_route_pick_in_tx(
          LIMIT 1
         """,
         (
-            run_id,
-            lane_key,
-            step_id,
-            attempt_no,
-            slot_id,
-            grant_generation,
-            workflow_plan_digest,
+            str(run_row["run_id"]),
+            checked.lane_key,
+            checked.step_id,
+            checked.attempt_no,
+            checked.slot_id,
+            checked.spawn_seq,
+            int(run_row["grant_generation"]),
+            str(run_row["workflow_plan_digest"]),
             route_pools_digest,
             route_id,
-            reasoning_effort,
+            checked.reasoning_effort,
         ),
     ).fetchone()
     if pick_row is None:
         raise WorkflowPolicyError(
             ERR_ROUTE_NOT_IN_POOL,
-            f"Effort override ({route_id!r}, {reasoning_effort!r}) requires an active, unconsumed, scoped route pick for {slot_id!r}",
+            f"Effort override ({route_id!r}, {checked.reasoning_effort!r}) requires an active, unconsumed, scoped route pick for {checked.slot_id!r}",
         )
 
 
@@ -792,16 +789,10 @@ def _verify_candidate_approved_for_run_in_tx(
         if needs_pick_override:
             _verify_scoped_route_pick_in_tx(
                 conn,
-                run_id=str(run_row["run_id"]),
-                lane_key=checked.lane_key,
-                step_id=checked.step_id,
-                attempt_no=checked.attempt_no,
-                slot_id=checked.slot_id,
-                grant_generation=int(run_row["grant_generation"]),
-                workflow_plan_digest=workflow_plan_digest,
+                run_row=run_row,
+                checked=checked,
                 route_pools_digest=pools_digest,
                 route_id=route_id,
-                reasoning_effort=checked.reasoning_effort,
             )
     elif "resolved_routes" in plan_obj:
         _verify_route_in_wave1_routes(
@@ -827,6 +818,18 @@ def _validate_reservation_fence(fence: Any) -> ReservationFence:
     require_strict_int(fence.lease_epoch, label="lease_epoch", min_value=0)
     validate_opaque_id(fence.lane_key, label="lane_key")
     validate_route_slot_id(fence.slot_id)
+    require_strict_int(fence.spawn_seq, label="spawn_seq", min_value=0)
+    if fence.slot_id.startswith("subagent:"):
+        if fence.spawn_seq < 1:
+            raise WorkflowPolicyError(
+                ERR_ROUTE_SLOT_MISMATCH,
+                f"subagent slot {fence.slot_id!r} requires spawn_seq >= 1",
+            )
+    elif fence.spawn_seq != 0:
+        raise WorkflowPolicyError(
+            ERR_ROUTE_SLOT_MISMATCH,
+            f"non-subagent slot {fence.slot_id!r} requires spawn_seq == 0",
+        )
     if type(fence.reasoning_effort) is not str or fence.reasoning_effort not in _REASONING_INDEX:
         raise WorkflowSchemaError(
             "INVALID_REASONING_EFFORT",
@@ -1067,9 +1070,11 @@ class SqliteQuotaLedger:
         run_id: str,
         route_id: str,
         max_cost_microusd: int,
+        fence: ReservationFence,
     ) -> tuple[QuotaReservation | None, bool]:
         existing = conn.execute(
-            "SELECT reservation_id, run_id, route_id, reserved_microusd, status "
+            "SELECT reservation_id, run_id, route_id, reserved_microusd, status, "
+            "slot_id, reasoning_effort, spawn_seq "
             "FROM workflow_route_reservations WHERE quota_idem_key = ?",
             (idempotency_key,),
         ).fetchone()
@@ -1079,10 +1084,13 @@ class SqliteQuotaLedger:
             str(existing["run_id"]) != run_id
             or str(existing["route_id"]) != route_id
             or int(existing["reserved_microusd"]) != max_cost_microusd
+            or str(existing["slot_id"]) != fence.slot_id
+            or str(existing["reasoning_effort"]) != fence.reasoning_effort
+            or int(existing["spawn_seq"]) != fence.spawn_seq
         ):
             raise WorkflowQuotaConflictError(
                 "QUOTA_IDEM_KEY_MISMATCH",
-                f"quota_idem_key {idempotency_key!r} bound to different (run_id, route_id, max_cost)",
+                f"quota_idem_key {idempotency_key!r} bound to different reservation identity",
             )
         st = str(existing["status"])
         if st == STATUS_PENDING_RESERVE and existing["reservation_id"] is None:
@@ -1137,6 +1145,7 @@ class SqliteQuotaLedger:
             run_id=run_id,
             route_id=route_id,
             max_cost_microusd=max_cost_microusd,
+            fence=fence,
         )
         if replay is not None:
             return replay
@@ -1562,15 +1571,9 @@ def _verify_pick_run_security_in_tx(
             "WORKFLOW_PLAN_DIGEST_MISMATCH",
             "policy.workflow_plan_digest does not match persisted workflow_runs.workflow_plan_digest",
         )
-    snap = conn.execute(
-        "SELECT plan_json FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
-        (policy.workflow_plan_digest,),
-    ).fetchone()
-    plan_obj = json.loads(str(snap["plan_json"]))
-    stored_pools_digest = plan_obj.get("route_pools_digest") if isinstance(plan_obj, dict) else None
-    if not isinstance(stored_pools_digest, str) or not _const_eq(
-        stored_pools_digest, policy.route_pools_digest
-    ):
+    _, plan_body = _load_run_plan_snapshot_in_tx(conn, policy.workflow_plan_digest)
+    stored_pools_digest = plan_body.get("route_pools_digest")
+    if not _const_eq(stored_pools_digest, policy.route_pools_digest):
         raise WorkflowPolicyError(
             "ROUTE_POOLS_DIGEST_MISMATCH",
             "policy.route_pools_digest must match persisted workflow_spec_snapshots.route_pools_digest",
@@ -2599,6 +2602,7 @@ def _verify_intents_run_lease_fence_in_tx(
                 lane_key=spec.lane_key,
                 slot_id=spec.slot_id,
                 reasoning_effort=spec.reasoning_effort,
+                spawn_seq=spec.spawn_seq,
             ),
         )
     return run_rows_by_id

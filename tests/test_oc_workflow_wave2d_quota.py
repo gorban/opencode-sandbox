@@ -41,7 +41,6 @@ from oc_workflow.ports import (
     Role,
     RunRoutePickAuthorizerPort,
     TransactionalQuotaLedgerPort,
-    WorkflowRunLeaseRequest,
 )
 from oc_workflow.queue import (
     WorkflowBlocker,
@@ -107,6 +106,7 @@ _FENCE = ReservationFence(
     lane_key="lane-1",
     slot_id="stage:implement",
     reasoning_effort="low",
+    spawn_seq=0,
 )
 
 
@@ -546,7 +546,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     attempt_no=1,
                     slot_id="stage:implement",
                     route_id=_ROUTE_A,
-                    reasoning_effort="medium",
+                    reasoning_effort="low",
                     reserved_microusd=700,
                     status=STATUS_RESERVED_UNSTARTED,
                 ),
@@ -1074,6 +1074,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowStaleError):
                 self.ledger.reserve_in_tx(
@@ -1092,6 +1093,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_st:
                 self.ledger.reserve_in_tx(
@@ -1133,6 +1135,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     lane_key="lane-1",
                     slot_id="stage:implement",
                     reasoning_effort="low",
+                    spawn_seq=0,
                 ),
             )
             self.assertTrue(r_ok.admitted)
@@ -1737,14 +1740,18 @@ class OrchestratorRoutePickTests(unittest.TestCase):
         self.assertEqual(ctx_sess.exception.code, "DAEMON_SESSION_NOT_ACTIVE")
 
         # Reactivate session, test route_pools_digest mismatch against workflow_spec_snapshots
+        wrong_rpd_policy = RoutePickPolicyEnvelope(
+            workflow_plan_digest=_SHA_PLAN,
+            route_pools_digest="f" * 64,
+            selection_policy="orchestrator_pick_from_pool",
+            default_efforts_by_route={_ROUTE_A: "medium"},
+            max_efforts_by_route={_ROUTE_A: "high"},
+            catalog_supported_efforts_by_route={_ROUTE_A: frozenset({"medium", "high"})},
+        )
         with self.store.write_tx() as conn:
             conn.execute(
                 "UPDATE workflow_daemon_sessions SET status = 'active' WHERE daemon_incarnation = ?",
                 (_DAEMON_INC,),
-            )
-            conn.execute(
-                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
-                (json.dumps({"route_pools_digest": "f" * 64}), _SHA_PLAN),
             )
         with self.assertRaises(WorkflowPolicyError) as ctx_rpd:
             submit_orchestrator_route_pick(
@@ -1753,7 +1760,7 @@ class OrchestratorRoutePickTests(unittest.TestCase):
                 self.clock,
                 self.orch_actor,
                 target=base_target,
-                policy=self.policy,
+                policy=wrong_rpd_policy,
                 daemon_incarnation=_DAEMON_INC,
             )
         self.assertEqual(ctx_rpd.exception.code, "ROUTE_POOLS_DIGEST_MISMATCH")
@@ -1774,7 +1781,7 @@ class OrchestratorRoutePickTests(unittest.TestCase):
                 policy=self.policy,
                 daemon_incarnation=_DAEMON_INC,
             )
-        self.assertEqual(ctx_omit_rpd.exception.code, "ROUTE_POOLS_DIGEST_MISMATCH")
+        self.assertEqual(ctx_omit_rpd.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
 
         # R2 P1-2: policy.workflow_plan_digest mismatch against workflow_runs rejected directly
         unknown_plan_policy = RoutePickPolicyEnvelope(
@@ -1843,7 +1850,7 @@ class OrchestratorRoutePickTests(unittest.TestCase):
         with self.store.write_tx() as conn:
             conn.execute(
                 "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
-                (json.dumps({"route_pools_digest": _SHA_POOLS}), _SHA_PLAN),
+                (_default_test_plan_json(), _SHA_PLAN),
             )
         # S-P2-4: spawn_seq=0 with subagent: slot and spawn_seq>=1 with stage: slot both fail closed
         t_seq0_sub = RoutePickTarget(
@@ -3318,6 +3325,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_wa:
                 self.ledger.reserve_in_tx(
@@ -3337,6 +3345,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_wle:
                 self.ledger.reserve_in_tx(
@@ -3447,6 +3456,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                     lane_key="lane-1",
                     slot_id="stage:implement",
                     reasoning_effort="low",
+                    spawn_seq=0,
                 ),
             )
             self.assertTrue(leased_ok.admitted)
@@ -3458,6 +3468,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_wl_att:
                 self.ledger.reserve_in_tx(
@@ -3845,6 +3856,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement_and_review",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             r_eng_ok = self.ledger.reserve_in_tx(
                 conn,
@@ -4262,6 +4274,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_leased_ep:
                 self.ledger.reserve_in_tx(
@@ -4286,6 +4299,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_max_att:
                 self.ledger.reserve_in_tx(
@@ -4393,6 +4407,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="stage:implement",
             reasoning_effort="ultra",
+            spawn_seq=0,
         )
         high_eff_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4402,6 +4417,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="stage:implement",
             reasoning_effort="high",
+            spawn_seq=0,
         )
         non_default_host_auto_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4411,6 +4427,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="branch:implement:b1",
             reasoning_effort="medium",
+            spawn_seq=0,
         )
         wrong_stage_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4420,6 +4437,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="stage:other",
             reasoning_effort="low",
+            spawn_seq=0,
         )
         missing_branch_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4429,6 +4447,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="branch:implement:missing",
             reasoning_effort="low",
+            spawn_seq=0,
         )
         subagent_ok_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4438,6 +4457,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="subagent:implement:search",
             reasoning_effort="low",
+            spawn_seq=1,
         )
         branch_ok_fence = ReservationFence(
             supervisor_epoch=1,
@@ -4447,6 +4467,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             slot_id="branch:implement:b1",
             reasoning_effort="low",
+            spawn_seq=0,
         )
         with self.store.write_tx() as conn:
             with self.assertRaises(WorkflowSchemaError):
@@ -4545,6 +4566,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:canonical",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             self.assertTrue(
                 self.ledger.reserve_in_tx(
@@ -4993,6 +5015,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:implement",
                 reasoning_effort="high",
+                spawn_seq=0,
             )
             ov_ok = self.ledger.reserve_in_tx(
                 conn,
@@ -5082,6 +5105,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="stage:badstage",
                 reasoning_effort="low",
+                spawn_seq=0,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_bad_sm:
                 self.ledger.reserve_in_tx(
@@ -5102,6 +5126,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 lane_key="lane-1",
                 slot_id="subagent:implement:dup",
                 reasoning_effort="low",
+                spawn_seq=1,
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_ambig:
                 self.ledger.reserve_in_tx(
@@ -5175,6 +5200,282 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             )
         self.assertEqual(ctx_run_reason.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
         self.assertIn("run_budget_exhausted", str(ctx_run_reason.exception))
+
+    def test_r6_spawn_seq_custody_and_supported_efforts(self) -> None:
+        r6_pools: dict[str, object] = {
+            "implement:subagent:review": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                        "supported_reasoning_efforts": ["low", "high"],
+                    },
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 1,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_B,
+                        "supported_reasoning_efforts": ["low"],
+                    },
+                ],
+                "selection_policy": "orchestrator_pick_from_pool",
+                "slot_id": "implement:subagent:review",
+                "stage_id": "implement",
+                "subagent_id": "review",
+            },
+            "implement": {
+                "branch_id": None,
+                "entries": [
+                    {
+                        "max_reasoning_effort": "high",
+                        "priority": 0,
+                        "reasoning_effort": "low",
+                        "route_id": _ROUTE_A,
+                        "supported_reasoning_efforts": ["low", "high"],
+                    }
+                ],
+                "selection_policy": "orchestrator_pick_from_pool",
+                "slot_id": "implement",
+                "stage_id": "implement",
+                "subagent_id": None,
+            },
+        }
+        r6_plan_d, r6_pools_d, r6_plan_j = _make_signed_wave2_plan_snapshot(r6_pools)
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO workflow_daemon_sessions "
+                "(daemon_incarnation, status, started_at_us) VALUES (?, 'active', ?)",
+                (_DAEMON_INC, _NOW_US),
+            )
+            conn.execute(
+                """
+                INSERT INTO workflow_spec_snapshots (
+                    workflow_plan_digest, spec_digest, workflow_id, workflow_rev,
+                    semantics_version, route_kind, source_provenance, plan_json, created_at_us
+                ) VALUES (?, ?, 'wf-r6', 1, 'wave2-statechart-v1', 'live', 'built-in', ?, ?)
+                """,
+                (r6_plan_d, _SHA_SPEC, r6_plan_j, _NOW_US),
+            )
+            _seed_run(conn, run_id="run-r6", max_route_spend_microusd=10_000)
+            conn.execute(
+                "UPDATE workflow_runs SET workflow_plan_digest = ? WHERE run_id = 'run-r6'",
+                (r6_plan_d,),
+            )
+            _seed_step(conn, run_id="run-r6", step_id="step-1", attempt_no=0)
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=10_000, now_us=_NOW_US
+            )
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_B}", limit_microusd=10_000, now_us=_NOW_US
+            )
+            # Active effort-override pick for subagent:implement:review ONLY for spawn_seq=1
+            conn.execute(
+                """
+                INSERT INTO workflow_route_picks (
+                    run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq, stage_id,
+                    daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest,
+                    candidate_route_id, candidate_reasoning_effort, picked_by, picked_at_us
+                ) VALUES ('run-r6', 'lane-1', 'step-1', 1, 'subagent:implement:review', 1, 'implement',
+                          ?, 1, ?, ?, ?, 'high', 'orch-alpha', ?)
+                """,
+                (_DAEMON_INC, r6_plan_d, r6_pools_d, _ROUTE_A, _NOW_US),
+            )
+
+        # 1. Local reserve_in_tx: slot prefix vs spawn_seq parity, spawn_seq=1 succeeds, spawn_seq=2 fails closed
+        bad_stage_seq = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="stage:implement",
+            reasoning_effort="low",
+            spawn_seq=1,
+        )
+        bad_sub_seq0 = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="subagent:implement:review",
+            reasoning_effort="high",
+            spawn_seq=0,
+        )
+        sub_seq1_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="subagent:implement:review",
+            reasoning_effort="high",
+            spawn_seq=1,
+        )
+        sub_seq2_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="subagent:implement:review",
+            reasoning_effort="high",
+            spawn_seq=2,
+        )
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowPolicyError) as ctx_st_seq:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r6",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r6-bad-st-seq",
+                    fence=bad_stage_seq,
+                )
+            self.assertEqual(ctx_st_seq.exception.code, ERR_ROUTE_SLOT_MISMATCH)
+            with self.assertRaises(WorkflowPolicyError) as ctx_sub_seq0:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r6",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r6-bad-sub-seq0",
+                    fence=bad_sub_seq0,
+                )
+            self.assertEqual(ctx_sub_seq0.exception.code, ERR_ROUTE_SLOT_MISMATCH)
+            # spawn_seq=1 matches active pick -> succeeds
+            self.assertTrue(
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r6",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r6-loc-seq1",
+                    fence=sub_seq1_fence,
+                ).admitted
+            )
+            # spawn_seq=2 has NO pick -> fails closed
+            with self.assertRaises(WorkflowPolicyError) as ctx_loc_seq2:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r6",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r6-loc-seq2",
+                    fence=sub_seq2_fence,
+                )
+            self.assertEqual(ctx_loc_seq2.exception.code, ERR_ROUTE_NOT_IN_POOL)
+            # S-P3-1: unsupported reasoning_effort ('high' not in ['low']) rejected even though <= max ('high')
+            with self.assertRaises(WorkflowPolicyError) as ctx_unsupp:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r6",
+                    route_id=_ROUTE_B,
+                    max_cost_microusd=10,
+                    idempotency_key="r6-unsupp-eff",
+                    fence=sub_seq1_fence,
+                )
+            self.assertEqual(ctx_unsupp.exception.code, ERR_REASONING_EFFORT_EXCEEDS_CAP)
+
+        # 2. External execute_external_three_step_reserve: Tx 1 allows spawn_seq=1, rejects spawn_seq=2 (0 RPCs)
+        ext = _FakeExternalQuotaLedger(self.store)
+        ext_seq1 = RouteReservationSpec(
+            quota_idem_key="r6-ext-seq1",
+            run_id="run-r6",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="subagent:implement:review",
+            subagent_id="review",
+            spawn_seq=1,
+            route_id=_ROUTE_A,
+            reasoning_effort="high",
+            reserved_microusd=15,
+        )
+        ext_seq2 = RouteReservationSpec(
+            quota_idem_key="r6-ext-seq2",
+            run_id="run-r6",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="subagent:implement:review",
+            subagent_id="review",
+            spawn_seq=2,
+            route_id=_ROUTE_A,
+            reasoning_effort="high",
+            reserved_microusd=15,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_ext_seq2:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((ext_seq2,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_ext_seq2.exception.code, ERR_ROUTE_NOT_IN_POOL)
+        self.assertEqual(ext.reserve_calls, [])
+
+        res_ext1 = execute_external_three_step_reserve(
+            self.store,
+            ext,
+            branch_candidate_intents=((ext_seq1,),),
+            finalize_in_tx=lambda conn, recs: recs,
+            clock=self.clock,
+            expected_supervisor_epoch=1,
+            expected_lease_epoch=0,
+        )
+        self.assertEqual(len(res_ext1), 1)
+
+        # 3. External Tx 2 re-verifies spawn_seq on active pick and compensates if pick shifts to spawn_seq=2
+        class _ShiftPickSeqOnReserveLedger(_FakeExternalQuotaLedger):
+            def reserve(
+                self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
+            ) -> QuotaReservation:
+                res = super().reserve(
+                    idempotency_key=idempotency_key,
+                    route_id=route_id,
+                    max_cost_microusd=max_cost_microusd,
+                )
+                assert self.store is not None
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_route_picks SET spawn_seq = 2 "
+                        "WHERE run_id = 'run-r6' AND spawn_seq = 1"
+                    )
+                return res
+
+        ext_tx2_shift = _ShiftPickSeqOnReserveLedger(self.store)
+        ext_seq1_tx2 = RouteReservationSpec(
+            quota_idem_key="r6-ext-seq1-tx2",
+            run_id="run-r6",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="subagent:implement:review",
+            subagent_id="review",
+            spawn_seq=1,
+            route_id=_ROUTE_A,
+            reasoning_effort="high",
+            reserved_microusd=15,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_tx2_shift:
+            execute_external_three_step_reserve(
+                self.store,
+                ext_tx2_shift,
+                branch_candidate_intents=((ext_seq1_tx2,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_tx2_shift.exception.code, ERR_ROUTE_NOT_IN_POOL)
+        self.assertEqual(len(ext_tx2_shift.release_calls), 1)
 
 
 if __name__ == "__main__":
