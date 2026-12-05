@@ -448,6 +448,13 @@ _STATECHART_BINDINGS_RE = re.compile(
     rf"worker_derived_prompt_bindings: \[(?:{_STATECHART_BINDING_TOK}(?:, {_STATECHART_BINDING_TOK})*)?\]",
     re.ASCII,
 )
+_SKILL_APPROVAL_BINDING_DOMAIN = b"oc-workflow:skill-approval-binding:v1:"
+_STATECHART_SKILL_BINDING_RE = re.compile(
+    r"skill_approval_binding=([0-9a-f]{64}) skill_sha256=([0-9a-f]{64}) "
+    r"compiler=(wf-skill-v[1-9][0-9]{0,7}) "
+    r"provenance=(built-in|operator-authored|operator-edited|proposed-by-o)",
+    re.ASCII,
+)
 _STATECHART_TTL_TOLERANCE_MS = 60_000
 _RUN_LEASE_KEYS = frozenset({
     "semantics_version", "is_resume_batch", "resume_from_run_id",
@@ -1356,12 +1363,35 @@ def _is_printable_ascii_lines(text: str) -> bool:
     return True
 
 
+def _validate_statechart_skill_binding_line(line: str, body: dict[str, Any]) -> None:
+    match = _STATECHART_SKILL_BINDING_RE.fullmatch(line)
+    if match is None:
+        raise InvalidRequest()
+    binding_digest, skill_sha256, compiler_ver, provenance = match.groups()
+    is_builtin_wf = body["workflow_id"].startswith("builtin/")
+    if is_builtin_wf != (provenance == "built-in"):
+        raise InvalidRequest()
+    expected = sha256(
+        _SKILL_APPROVAL_BINDING_DOMAIN
+        + _canonical_json_bytes(
+            {
+                "plan_digest": body["workflow_plan_digest"],
+                "skill_compiler_version": compiler_ver,
+                "skill_sha256": skill_sha256,
+                "source_provenance": provenance,
+            }
+        )
+    ).hexdigest()
+    if not hmac.compare_digest(binding_digest, expected):
+        raise InvalidRequest()
+
+
 def _validate_statechart_display_summary(body: dict[str, Any]) -> None:
     summary = _extract_verified_display_summary(body)
     if not _is_printable_ascii_lines(summary):
         raise InvalidRequest()
     lines = summary.split("\n")
-    if len(lines) != 8:
+    if len(lines) not in (8, 9):
         raise InvalidRequest()
     expected_header = (
         f"workflow={body['workflow_id']} mode=statechart autonomy={body['autonomy']} "
@@ -1401,17 +1431,20 @@ def _validate_statechart_display_lines(lines: list[str], body: dict[str, Any]) -
         raise InvalidRequest()
     dec_cap = body["decisions_caps"]["max_spend_microusd"]
     blind_cap = body["blind_check_caps"]["max_spend_microusd"]
+    desc_line = lines[8] if len(lines) == 9 else lines[7]
     if (
         int(spend_match.group(1)) < dec_cap + blind_cap
         or int(spend_match.group(2)) != dec_cap
         or int(spend_match.group(3)) != blind_cap
         or _STATECHART_POOLS_RE.fullmatch(lines[5]) is None
         or _STATECHART_BINDINGS_RE.fullmatch(lines[6]) is None
-        or not lines[7].startswith("authored_description_json=")
+        or not desc_line.startswith("authored_description_json=")
     ):
         raise InvalidRequest()
+    if len(lines) == 9:
+        _validate_statechart_skill_binding_line(lines[7], body)
     try:
-        desc_val = json.loads(lines[7][len("authored_description_json="):])
+        desc_val = json.loads(desc_line[len("authored_description_json="):])
     except ValueError as exc:
         raise InvalidRequest() from exc
     if type(desc_val) is not str:

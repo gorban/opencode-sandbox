@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import stat
 import threading
@@ -16,25 +17,40 @@ from typing import Any
 from oc_workflow.canonical import (
     PLAN_DIGEST_DOMAIN,
     canonical_json_bytes,
+    check_no_control_or_bidi,
     domain_sha256,
     require_strict_int,
     validate_hex_sha256,
     validate_opaque_id,
 )
 from oc_workflow.errors import (
+    ERR_INVALID_PLAN_DATA_ARGS,
+    ERR_INVALID_SKILL_MOUNT_LIST,
+    ERR_INVALID_SKILL_MOUNT_NAME,
     ERR_PLAN_DIGEST_MISMATCH,
+    ERR_SKILL_NAMESPACE_COLLISION,
+    ERR_STAGED_SKILL_CONFLICT,
+    ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
+    WorkflowPolicyError,
+    WorkflowSchemaError,
     WorkflowStoreError,
 )
 from oc_workflow.plan import verify_snapshot_integrity
 
 DEFAULT_MAX_SKILL_BYTES = 256 * 1024
 DEFAULT_MAX_LOCK_BYTES = 1024 * 1024
+ALLOWED_STAGED_SKILL_MODES: frozenset[int] = frozenset({0o400, 0o444})
 _READ_CHUNK_BYTES = 65536
 _MAX_FILENAME_BYTES = 255
 _HEX_CHARS = frozenset("0123456789abcdef")
 _ANCESTOR_OPEN_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
 _LEAF_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _SKILL_FILENAME = "SKILL.md"
+_PLAN_DATA_FILENAME = "plan-data.json"
+_WAVE1_SEMANTICS = "wave1-statechart-v1"
+_WAVE2_SEMANTICS = "wave2-statechart-v1"
+_WORKFLOW_SKILL_SLUG_RE = re.compile(r"^wf-(?:builtin|user)-[a-z0-9][a-z0-9-]{0,63}$", re.ASCII)
+_L3_SKILL_MOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", re.ASCII)
 _STAGING_DIRNAME = "staging"
 _SKILLS_DIRNAME = "skills"
 _PLANS_DIRNAME = "plans"
@@ -59,6 +75,9 @@ class StagedPlanArtifacts:
     lock_path: Path
     skill_sha256: str
     lock_sha256: str
+    skill_mode: int = 0o400
+    plan_data_path: Path | None = None
+    plan_data_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -657,6 +676,56 @@ def _require_digest_field_match(
         raise WorkflowStoreError(error_code, f"Lock field {key!r} mismatch or missing")
 
 
+def _validate_staged_skill_mode(mode: object) -> int:
+    if type(mode) is not int or mode not in ALLOWED_STAGED_SKILL_MODES:
+        raise WorkflowStoreError(
+            "UNSAFE_FILE_MODE",
+            f"Staged SKILL.md mode must be in (0o400, 0o444), got {mode!r}",
+        )
+    return mode
+
+
+def assert_no_skill_namespace_collision(
+    workflow_skill_slug: str,
+    l3_skill_mount_names: Sequence[str],
+) -> None:
+    """Enforce reserved wf- namespace isolation against prd_l3.md named skill-set mounts."""
+    if type(workflow_skill_slug) is not str or _WORKFLOW_SKILL_SLUG_RE.fullmatch(workflow_skill_slug) is None:
+        raise WorkflowPolicyError(
+            ERR_INVALID_SKILL_MOUNT_NAME,
+            f"Invalid workflow_skill_slug: {workflow_skill_slug!r}",
+        )
+    if isinstance(l3_skill_mount_names, (str, bytes)) or not isinstance(l3_skill_mount_names, Sequence):
+        raise WorkflowSchemaError(
+            ERR_INVALID_SKILL_MOUNT_LIST,
+            "l3_skill_mount_names must be a sequence of strings, not str/bytes",
+        )
+    wf_lower = workflow_skill_slug.lower()
+    seen_lower: set[str] = set()
+    for entry in l3_skill_mount_names:
+        if type(entry) is not str:
+            raise WorkflowPolicyError(
+                ERR_INVALID_SKILL_MOUNT_NAME,
+                f"L3 skill mount name must be str, got {type(entry).__name__}",
+            )
+        try:
+            check_no_control_or_bidi(entry, label="l3_skill_mount_name", allow_newlines=False)
+        except WorkflowSchemaError as exc:
+            raise WorkflowPolicyError(ERR_INVALID_SKILL_MOUNT_NAME, str(exc)) from exc
+        if _L3_SKILL_MOUNT_RE.fullmatch(entry) is None:
+            raise WorkflowPolicyError(
+                ERR_INVALID_SKILL_MOUNT_NAME,
+                f"Invalid L3 skill mount segment: {entry!r}",
+            )
+        lower = entry.lower()
+        if lower.startswith("wf-") or lower == wf_lower or lower in seen_lower:
+            raise WorkflowPolicyError(
+                ERR_SKILL_NAMESPACE_COLLISION,
+                f"Skill mount {entry!r} collides with reserved workflow namespace or duplicate entry",
+            )
+        seen_lower.add(lower)
+
+
 def _extract_plan_body_pins(plan_body: dict[str, Any]) -> tuple[str, str, str, str, str]:
     """Extract required string pin fields from plan_body for full snapshot integrity verification."""
     spec_digest = plan_body.get("spec_digest")
@@ -669,7 +738,9 @@ def _extract_plan_body_pins(plan_body: dict[str, Any]) -> tuple[str, str, str, s
         raise WorkflowStoreError(
             _ERR_INVALID_LOCK_JSON, "Lock plan_body missing required string identity fields"
         )
-    if route_kind != "synthetic":
+    if route_kind not in ("synthetic", "live") or (
+        semantics_version != _WAVE2_SEMANTICS and route_kind != "synthetic"
+    ):
         raise WorkflowStoreError(
             _ERR_INVALID_LOCK_JSON,
             f"Lock plan_body route_kind must be 'synthetic', got {route_kind!r}",
@@ -682,8 +753,9 @@ def _verify_lock_json_digest(
     *,
     expected_plan_digest: str,
     expected_skill_sha256: str,
-) -> str:
-    """Parse lock JSON strictly and enforce full verify_snapshot_integrity() parity."""
+    expected_plan_data_sha256: str | None = None,
+) -> tuple[str, str, str, str | None]:
+    """Parse lock JSON strictly and enforce version-dispatched snapshot integrity parity."""
     parsed = _parse_strict_lock_json(lock_bytes)
     plan_body = parsed.get("plan_body")
     if not isinstance(plan_body, dict):
@@ -694,9 +766,10 @@ def _verify_lock_json_digest(
     _require_digest_field_match(
         parsed, "skill_sha256", expected_skill_sha256, error_code=_ERR_SKILL_SHA_MISMATCH
     )
-    _require_digest_field_match(
-        plan_body, "skill_sha256", expected_skill_sha256, error_code=_ERR_SKILL_SHA_MISMATCH
-    )
+    if "skill_sha256" in plan_body:
+        _require_digest_field_match(
+            plan_body, "skill_sha256", expected_skill_sha256, error_code=_ERR_SKILL_SHA_MISMATCH
+        )
     try:
         computed_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
     except (TypeError, ValueError) as exc:
@@ -709,45 +782,129 @@ def _verify_lock_json_digest(
     spec_digest, workflow_id, route_kind, semantics_version, autonomy = _extract_plan_body_pins(
         plan_body
     )
-    if not verify_snapshot_integrity(
-        parsed,
-        expected_plan_digest=expected_plan_digest,
-        expected_spec_digest=spec_digest,
-        expected_workflow_id=workflow_id,
-        expected_route_kind=route_kind,
-        expected_semantics_version=semantics_version,
-        expected_skill_sha256=expected_skill_sha256,
-        expected_autonomy=autonomy,
-    ):
-        raise WorkflowStoreError(
-            _ERR_LOCK_DIGEST_MISMATCH,
-            "Staged lock JSON failed full snapshot integrity verification",
+    lock_sha = hashlib.sha256(lock_bytes).hexdigest()
+    if semantics_version == _WAVE1_SEMANTICS:
+        _require_digest_field_match(
+            plan_body, "skill_sha256", expected_skill_sha256, error_code=_ERR_SKILL_SHA_MISMATCH
         )
-    return hashlib.sha256(lock_bytes).hexdigest()
+        if not verify_snapshot_integrity(
+            parsed,
+            expected_plan_digest=expected_plan_digest,
+            expected_spec_digest=spec_digest,
+            expected_workflow_id=workflow_id,
+            expected_route_kind=route_kind,
+            expected_semantics_version=semantics_version,
+            expected_skill_sha256=expected_skill_sha256,
+            expected_autonomy=autonomy,
+        ):
+            raise WorkflowStoreError(
+                _ERR_LOCK_DIGEST_MISMATCH,
+                "Staged lock JSON failed full snapshot integrity verification",
+            )
+        return lock_sha, semantics_version, workflow_id, None
+
+    if semantics_version == _WAVE2_SEMANTICS:
+        from oc_workflow.statechart_v2 import verify_wave2_statechart_snapshot_integrity
+
+        if not verify_wave2_statechart_snapshot_integrity(
+            parsed,
+            expected_plan_digest=expected_plan_digest,
+            expected_spec_digest=spec_digest,
+            expected_workflow_id=workflow_id,
+            expected_route_kind=route_kind,
+            expected_semantics_version=semantics_version,
+            expected_autonomy=autonomy,
+            expected_skill_sha256=expected_skill_sha256,
+            expected_plan_data_sha256=expected_plan_data_sha256,
+            require_skill_envelope=True,
+        ):
+            raise WorkflowStoreError(
+                _ERR_LOCK_DIGEST_MISMATCH,
+                "Staged Wave 2 lock JSON failed 18-key skill envelope verification",
+            )
+        return lock_sha, semantics_version, workflow_id, str(parsed["plan_data_sha256"])
+
+    raise WorkflowStoreError(
+        ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
+        f"Unsupported lock semantics_version: {semantics_version!r}",
+    )
 
 
 def _is_hex16(suffix: str) -> bool:
     return len(suffix) == 16 and all(ch in _HEX_CHARS for ch in suffix)
 
 
-def _is_plan_tmp_entry(entry: str, plan_digest: str) -> bool:
-    """Match only temp files scoped to this plan_digest in shared staging/plans/."""
-    for prefix in (f".{plan_digest}.lock.json.tmp.", f"{plan_digest}.lock.json.tmp."):
+def _bundle_names(
+    plan_digest: str,
+    *,
+    skill_sha256: str | None,
+) -> tuple[str, str, str, str]:
+    """Return (mutex_key, skill_dirname, lock_filename, lock_stem) for Wave 1 or Wave 2."""
+    if skill_sha256 is None:
+        return plan_digest, f"wf-{plan_digest}", f"{plan_digest}.lock.json", plan_digest
+    tag = skill_sha256[:16]
+    stem = f"{plan_digest}.{tag}"
+    return f"{plan_digest}:{tag}", f"wf-{plan_digest}-{tag}", f"{stem}.lock.json", stem
+
+
+def _is_plan_tmp_entry(entry: str, lock_stem: str) -> bool:
+    """Match only temp files scoped to this lock_stem in shared staging/plans/."""
+    for prefix in (f".{lock_stem}.lock.json.tmp.", f"{lock_stem}.lock.json.tmp."):
         if entry.startswith(prefix) and _is_hex16(entry[len(prefix) :]):
             return True
     return False
 
 
 def _is_skill_tmp_entry(entry: str) -> bool:
-    """Match scoped SKILL.md temp files or legacy .tmp.<16-hex> entries in per-digest dir."""
-    for prefix in (f".{_SKILL_FILENAME}.tmp.", f"{_SKILL_FILENAME}.tmp.", ".tmp."):
+    """Match scoped SKILL.md, plan-data.json, or legacy .tmp.<16-hex> entries in per-bundle dir."""
+    for prefix in (
+        f".{_SKILL_FILENAME}.tmp.",
+        f"{_SKILL_FILENAME}.tmp.",
+        f".{_PLAN_DATA_FILENAME}.tmp.",
+        f"{_PLAN_DATA_FILENAME}.tmp.",
+        ".tmp.",
+    ):
         if entry.startswith(prefix) and _is_hex16(entry[len(prefix) :]):
             return True
     return False
 
 
+def _check_existing_regular_match(
+    dir_fd: int,
+    filename: str,
+    *,
+    expected_sha256: str,
+    expected_mode: int,
+    max_bytes: int,
+) -> bool:
+    """Directly open filename via O_NOFOLLOW; return False if absent, True if exact match, else fail closed."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise WorkflowStoreError(
+            "NON_REGULAR_TARGET", f"Cannot open existing {filename} without symlinks: {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        _validate_regular_file_stat(st, filename, max_bytes=max_bytes, require_mode=None)
+        raw = _read_bounded_fd(fd, max_bytes, filename)
+    finally:
+        os.close(fd)
+    actual_mode = stat.S_IMODE(st.st_mode)
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if actual_mode != expected_mode or not hmac.compare_digest(actual_sha, expected_sha256):
+        raise WorkflowStoreError(
+            ERR_STAGED_SKILL_CONFLICT,
+            f"Existing staged {filename} conflicts in content or mode",
+        )
+    return True
+
+
 class WorkflowStagingManager:
-    """Manages canonical $STATE/staging skill & lock artifacts with per-digest locking."""
+    """Manages canonical $STATE/staging skill & lock artifacts with per-bundle locking."""
 
     def __init__(
         self,
@@ -769,14 +926,13 @@ class WorkflowStagingManager:
         self._locks_guard = threading.Lock()
         self._digest_locks: dict[str, threading.Lock] = {}
 
-    def _get_digest_lock(self, plan_digest: str) -> threading.Lock:
-        """Return the per-plan-digest in-process mutex."""
-        validate_hex_sha256(plan_digest, label="plan_digest")
+    def _get_bundle_lock(self, mutex_key: str) -> threading.Lock:
+        """Return the per-bundle in-process mutex (plan_digest or plan_digest:skill_tag)."""
         with self._locks_guard:
-            lock = self._digest_locks.get(plan_digest)
+            lock = self._digest_locks.get(mutex_key)
             if lock is None:
                 lock = threading.Lock()
-                self._digest_locks[plan_digest] = lock
+                self._digest_locks[mutex_key] = lock
             return lock
 
     def _verify_staged_fds(
@@ -785,12 +941,18 @@ class WorkflowStagingManager:
         plans_fd: int,
         plan_digest: str,
         *,
+        skill_dirname: str,
+        lock_name: str,
         expected_skill_sha256: str,
+        expected_skill_mode: int,
+        expected_plan_data_sha256: str | None,
     ) -> StagedPlanArtifacts:
-        """Re-read both staged files via open dir_fds and verify mode, hashes, and parity."""
-        lock_name = f"{plan_digest}.lock.json"
+        """Re-read staged files via open dir_fds and verify mode, hashes, invariants, and parity."""
         skill_raw = _read_regular_dirfd(
-            wf_skill_fd, _SKILL_FILENAME, max_bytes=self._max_skill_bytes, require_mode=0o400
+            wf_skill_fd,
+            _SKILL_FILENAME,
+            max_bytes=self._max_skill_bytes,
+            require_mode=expected_skill_mode,
         )
         skill_sha = hashlib.sha256(skill_raw).hexdigest()
         if not hmac.compare_digest(skill_sha, expected_skill_sha256):
@@ -801,12 +963,42 @@ class WorkflowStagingManager:
         lock_raw = _read_regular_dirfd(
             plans_fd, lock_name, max_bytes=self._max_lock_bytes, require_mode=0o400
         )
-        lock_sha = _verify_lock_json_digest(
+        lock_sha, semantics_version, workflow_id, lock_pd_sha = _verify_lock_json_digest(
             lock_raw,
             expected_plan_digest=plan_digest,
             expected_skill_sha256=expected_skill_sha256,
+            expected_plan_data_sha256=expected_plan_data_sha256,
         )
-        skill_dir = self.skills_root / f"wf-{plan_digest}"
+        skill_dir = self.skills_root / skill_dirname
+        plan_data_path: Path | None = None
+        plan_data_sha: str | None = None
+        if semantics_version == _WAVE2_SEMANTICS:
+            from oc_workflow.skill_compiler import (
+                MAX_PLAN_DATA_BYTES,
+                verify_compiled_skill_invariants,
+            )
+
+            verify_compiled_skill_invariants(
+                skill_raw,
+                expected_workflow_id=workflow_id,
+                expected_plan_digest=plan_digest,
+                expect_mermaid_fence=True,
+                expected_canonical_bytes=None,
+            )
+            pd_raw = _read_regular_dirfd(
+                wf_skill_fd,
+                _PLAN_DATA_FILENAME,
+                max_bytes=MAX_PLAN_DATA_BYTES,
+                require_mode=expected_skill_mode,
+            )
+            plan_data_sha = hashlib.sha256(pd_raw).hexdigest()
+            if lock_pd_sha is None or not hmac.compare_digest(plan_data_sha, lock_pd_sha):
+                raise WorkflowStoreError(
+                    _ERR_LOCK_DIGEST_MISMATCH,
+                    "Staged plan-data.json SHA-256 does not match lock plan_data_sha256",
+                )
+            plan_data_path = skill_dir / _PLAN_DATA_FILENAME
+
         return StagedPlanArtifacts(
             plan_digest=plan_digest,
             skill_dir=skill_dir,
@@ -814,6 +1006,9 @@ class WorkflowStagingManager:
             lock_path=self.plans_root / lock_name,
             skill_sha256=skill_sha,
             lock_sha256=lock_sha,
+            skill_mode=expected_skill_mode,
+            plan_data_path=plan_data_path,
+            plan_data_sha256=plan_data_sha,
         )
 
     def _validate_materialization_inputs(
@@ -823,10 +1018,19 @@ class WorkflowStagingManager:
         skill_bytes: bytes,
         expected_skill_sha256: str,
         lock_json_bytes: bytes,
-    ) -> str:
-        """Fail closed before writing to disk; returns expected lock_json_bytes SHA-256."""
+        skill_mode: int,
+        plan_data_bytes: bytes | None,
+        expected_plan_data_sha256: str | None,
+    ) -> tuple[str, str, str]:
+        """Fail closed before writing to disk; returns (expected_lock_sha, semantics_version, workflow_id)."""
         validate_hex_sha256(plan_digest, label="plan_digest")
         validate_hex_sha256(expected_skill_sha256, label="expected_skill_sha256")
+        _validate_staged_skill_mode(skill_mode)
+        if (plan_data_bytes is None) != (expected_plan_data_sha256 is None):
+            raise WorkflowStoreError(
+                ERR_INVALID_PLAN_DATA_ARGS,
+                "plan_data_bytes and expected_plan_data_sha256 must be provided together",
+            )
         if type(skill_bytes) is not bytes or type(lock_json_bytes) is not bytes:
             raise WorkflowStoreError(
                 "INVALID_PAYLOAD_TYPE", "skill_bytes and lock_json_bytes must be bytes"
@@ -840,11 +1044,49 @@ class WorkflowStagingManager:
                 _ERR_SKILL_SHA_MISMATCH,
                 "skill_bytes SHA-256 does not match expected_skill_sha256",
             )
-        return _verify_lock_json_digest(
+        lock_sha, semantics_version, workflow_id, _ = _verify_lock_json_digest(
             lock_json_bytes,
             expected_plan_digest=plan_digest,
             expected_skill_sha256=expected_skill_sha256,
+            expected_plan_data_sha256=expected_plan_data_sha256,
         )
+        if semantics_version == _WAVE1_SEMANTICS:
+            if plan_data_bytes is not None:
+                raise WorkflowStoreError(
+                    ERR_INVALID_PLAN_DATA_ARGS,
+                    "plan_data_bytes is forbidden for wave1-statechart-v1",
+                )
+        else:
+            from oc_workflow.skill_compiler import (
+                MAX_PLAN_DATA_BYTES,
+                verify_compiled_skill_invariants,
+            )
+
+            if plan_data_bytes is None or expected_plan_data_sha256 is None:
+                raise WorkflowStoreError(
+                    ERR_INVALID_PLAN_DATA_ARGS,
+                    "plan_data_bytes and expected_plan_data_sha256 are required for wave2-statechart-v1",
+                )
+            if type(plan_data_bytes) is not bytes:
+                raise WorkflowStoreError("INVALID_PAYLOAD_TYPE", "plan_data_bytes must be bytes")
+            if len(plan_data_bytes) > MAX_PLAN_DATA_BYTES:
+                raise WorkflowStoreError("FILE_TOO_LARGE", "plan_data_bytes exceeds MAX_PLAN_DATA_BYTES")
+            validate_hex_sha256(expected_plan_data_sha256, label="expected_plan_data_sha256")
+            if not hmac.compare_digest(
+                hashlib.sha256(plan_data_bytes).hexdigest(), expected_plan_data_sha256
+            ):
+                raise WorkflowStoreError(
+                    _ERR_LOCK_DIGEST_MISMATCH,
+                    "plan_data_bytes SHA-256 does not match expected_plan_data_sha256",
+                )
+            verify_compiled_skill_invariants(
+                skill_bytes,
+                expected_workflow_id=workflow_id,
+                expected_plan_digest=plan_digest,
+                expect_mermaid_fence=True,
+                expected_canonical_bytes=None,
+            )
+        return lock_sha, semantics_version, workflow_id
 
     def materialize_and_verify(
         self,
@@ -853,28 +1095,77 @@ class WorkflowStagingManager:
         skill_bytes: bytes,
         expected_skill_sha256: str,
         lock_json_bytes: bytes,
+        skill_mode: int = 0o400,
+        plan_data_bytes: bytes | None = None,
+        expected_plan_data_sha256: str | None = None,
     ) -> StagedPlanArtifacts:
-        """Atomically write SKILL.md and <plan_digest>.lock.json via anchored dir_fds and verify."""
-        expected_lock_sha = self._validate_materialization_inputs(
+        """Atomically write SKILL.md, optional plan-data.json, and lock via anchored dir_fds and verify."""
+        expected_lock_sha, semantics_version, _ = self._validate_materialization_inputs(
             plan_digest,
             skill_bytes=skill_bytes,
             expected_skill_sha256=expected_skill_sha256,
             lock_json_bytes=lock_json_bytes,
+            skill_mode=skill_mode,
+            plan_data_bytes=plan_data_bytes,
+            expected_plan_data_sha256=expected_plan_data_sha256,
         )
-        with self._get_digest_lock(plan_digest):
+        is_wave2 = semantics_version == _WAVE2_SEMANTICS
+        mutex_key, skill_dirname, lock_name, _ = _bundle_names(
+            plan_digest, skill_sha256=expected_skill_sha256 if is_wave2 else None
+        )
+        with self._get_bundle_lock(mutex_key):
             state_fd = open_trusted_dir_nofollow(self.state_dir)
             staging_fd = skills_fd = wf_skill_fd = plans_fd = -1
             try:
                 staging_fd = _ensure_subdir_nofollow(state_fd, _STAGING_DIRNAME, mode=0o700)
                 skills_fd = _ensure_subdir_nofollow(staging_fd, _SKILLS_DIRNAME, mode=0o700)
-                wf_skill_fd = _ensure_subdir_nofollow(skills_fd, f"wf-{plan_digest}", mode=0o700)
+                wf_skill_fd = _ensure_subdir_nofollow(skills_fd, skill_dirname, mode=0o700)
                 plans_fd = _ensure_subdir_nofollow(staging_fd, _PLANS_DIRNAME, mode=0o700)
-                _write_temp_and_replace(wf_skill_fd, _SKILL_FILENAME, skill_bytes, mode=0o400)
-                _write_temp_and_replace(
-                    plans_fd, f"{plan_digest}.lock.json", lock_json_bytes, mode=0o400
+
+                skill_matches = _check_existing_regular_match(
+                    wf_skill_fd,
+                    _SKILL_FILENAME,
+                    expected_sha256=expected_skill_sha256,
+                    expected_mode=skill_mode,
+                    max_bytes=self._max_skill_bytes,
                 )
+                lock_matches = _check_existing_regular_match(
+                    plans_fd,
+                    lock_name,
+                    expected_sha256=expected_lock_sha,
+                    expected_mode=0o400,
+                    max_bytes=self._max_lock_bytes,
+                )
+                pd_matches = True
+                if is_wave2 and plan_data_bytes is not None and expected_plan_data_sha256 is not None:
+                    from oc_workflow.skill_compiler import MAX_PLAN_DATA_BYTES
+
+                    pd_matches = _check_existing_regular_match(
+                        wf_skill_fd,
+                        _PLAN_DATA_FILENAME,
+                        expected_sha256=expected_plan_data_sha256,
+                        expected_mode=skill_mode,
+                        max_bytes=MAX_PLAN_DATA_BYTES,
+                    )
+
+                if not skill_matches:
+                    _write_temp_and_replace(wf_skill_fd, _SKILL_FILENAME, skill_bytes, mode=skill_mode)
+                if not pd_matches and plan_data_bytes is not None:
+                    _write_temp_and_replace(
+                        wf_skill_fd, _PLAN_DATA_FILENAME, plan_data_bytes, mode=skill_mode
+                    )
+                if not lock_matches:
+                    _write_temp_and_replace(plans_fd, lock_name, lock_json_bytes, mode=0o400)
+
                 artifacts = self._verify_staged_fds(
-                    wf_skill_fd, plans_fd, plan_digest, expected_skill_sha256=expected_skill_sha256
+                    wf_skill_fd,
+                    plans_fd,
+                    plan_digest,
+                    skill_dirname=skill_dirname,
+                    lock_name=lock_name,
+                    expected_skill_sha256=expected_skill_sha256,
+                    expected_skill_mode=skill_mode,
+                    expected_plan_data_sha256=expected_plan_data_sha256,
                 )
                 if not hmac.compare_digest(artifacts.lock_sha256, expected_lock_sha):
                     raise WorkflowStoreError(
@@ -895,22 +1186,42 @@ class WorkflowStagingManager:
         plan_digest: str,
         *,
         expected_skill_sha256: str,
+        expected_skill_mode: int = 0o400,
+        expected_plan_data_sha256: str | None = None,
+        semantics_version: str = _WAVE1_SEMANTICS,
     ) -> StagedPlanArtifacts:
-        """Verify staged SKILL.md and <plan_digest>.lock.json via anchored dir_fds."""
+        """Verify staged SKILL.md, lock, and (for Wave 2) plan-data.json via anchored dir_fds."""
         validate_hex_sha256(plan_digest, label="plan_digest")
         validate_hex_sha256(expected_skill_sha256, label="expected_skill_sha256")
-        with self._get_digest_lock(plan_digest):
+        _validate_staged_skill_mode(expected_skill_mode)
+        if semantics_version not in (_WAVE1_SEMANTICS, _WAVE2_SEMANTICS):
+            raise WorkflowStoreError(
+                ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
+                f"Unsupported semantics_version: {semantics_version!r}",
+            )
+        is_wave2 = semantics_version == _WAVE2_SEMANTICS
+        mutex_key, skill_dirname, lock_name, _ = _bundle_names(
+            plan_digest, skill_sha256=expected_skill_sha256 if is_wave2 else None
+        )
+        with self._get_bundle_lock(mutex_key):
             state_fd = open_trusted_dir_nofollow(self.state_dir)
             staging_fd = skills_fd = wf_skill_fd = plans_fd = -1
             try:
                 staging_fd = _require_subdir_nofollow(state_fd, _STAGING_DIRNAME, max_mode_mask=0o077)
                 skills_fd = _require_subdir_nofollow(staging_fd, _SKILLS_DIRNAME, max_mode_mask=0o077)
                 wf_skill_fd = _require_subdir_nofollow(
-                    skills_fd, f"wf-{plan_digest}", max_mode_mask=0o077
+                    skills_fd, skill_dirname, max_mode_mask=0o077
                 )
                 plans_fd = _require_subdir_nofollow(staging_fd, _PLANS_DIRNAME, max_mode_mask=0o077)
                 return self._verify_staged_fds(
-                    wf_skill_fd, plans_fd, plan_digest, expected_skill_sha256=expected_skill_sha256
+                    wf_skill_fd,
+                    plans_fd,
+                    plan_digest,
+                    skill_dirname=skill_dirname,
+                    lock_name=lock_name,
+                    expected_skill_sha256=expected_skill_sha256,
+                    expected_skill_mode=expected_skill_mode,
+                    expected_plan_data_sha256=expected_plan_data_sha256,
                 )
             finally:
                 for fd in (plans_fd, wf_skill_fd, skills_fd, staging_fd, state_fd):
@@ -920,17 +1231,16 @@ class WorkflowStagingManager:
     def _cleanup_skill_dir(
         self,
         staging_fd: int,
-        plan_digest: str,
+        skill_dir_name: str,
         *,
         remove_shared: bool,
         removed_tmp: list[str],
         removed_shared: list[str],
     ) -> bool:
-        """Clean staging/skills/wf-<plan_digest> and rmdir when empty and refcount == 0."""
+        """Clean staging/skills/<skill_dir_name> and rmdir when empty and refcount == 0."""
         skills_fd = _open_subdir_nofollow(staging_fd, _SKILLS_DIRNAME, max_mode_mask=0o077)
         if skills_fd is None:
             return False
-        skill_dir_name = f"wf-{plan_digest}"
         try:
             wf_skill_fd = _open_subdir_nofollow(skills_fd, skill_dir_name, max_mode_mask=0o077)
             if wf_skill_fd is None:
@@ -939,8 +1249,10 @@ class WorkflowStagingManager:
                 for entry in sorted(os.listdir(wf_skill_fd)):
                     if _is_skill_tmp_entry(entry) and _unlink_regular_dirfd(wf_skill_fd, entry):
                         removed_tmp.append(entry)
-                if remove_shared and _unlink_regular_dirfd(wf_skill_fd, _SKILL_FILENAME):
-                    removed_shared.append(_SKILL_FILENAME)
+                if remove_shared:
+                    for shared_name in (_SKILL_FILENAME, _PLAN_DATA_FILENAME):
+                        if _unlink_regular_dirfd(wf_skill_fd, shared_name):
+                            removed_shared.append(shared_name)
             finally:
                 os.close(wf_skill_fd)
             if remove_shared:
@@ -956,20 +1268,20 @@ class WorkflowStagingManager:
     def _cleanup_plans_dir(
         self,
         staging_fd: int,
-        plan_digest: str,
+        lock_stem: str,
+        lock_name: str,
         *,
         remove_shared: bool,
         removed_tmp: list[str],
         removed_shared: list[str],
     ) -> None:
-        """Clean only plan_digest-scoped temp files and optionally <plan_digest>.lock.json."""
+        """Clean only lock_stem-scoped temp files and optionally <lock_name>."""
         plans_fd = _open_subdir_nofollow(staging_fd, _PLANS_DIRNAME, max_mode_mask=0o077)
         if plans_fd is None:
             return
-        lock_name = f"{plan_digest}.lock.json"
         try:
             for entry in sorted(os.listdir(plans_fd)):
-                if _is_plan_tmp_entry(entry, plan_digest) and _unlink_regular_dirfd(plans_fd, entry):
+                if _is_plan_tmp_entry(entry, lock_stem) and _unlink_regular_dirfd(plans_fd, entry):
                     removed_tmp.append(entry)
             if remove_shared and _unlink_regular_dirfd(plans_fd, lock_name):
                 removed_shared.append(lock_name)
@@ -981,16 +1293,22 @@ class WorkflowStagingManager:
         plan_digest: str,
         *,
         live_refcount: int,
+        skill_sha256: str | None = None,
     ) -> StagingCleanupReport:
         """Remove scoped .tmp.* partials always; remove shared files & skill dir only if refcount == 0."""
         validate_hex_sha256(plan_digest, label="plan_digest")
+        if skill_sha256 is not None:
+            validate_hex_sha256(skill_sha256, label="skill_sha256")
         refcount = require_strict_int(live_refcount, label="live_refcount", min_value=0)
         remove_shared = refcount == 0
         removed_tmp: list[str] = []
         removed_shared: list[str] = []
         removed_skill_dir = False
+        mutex_key, skill_dirname, lock_name, lock_stem = _bundle_names(
+            plan_digest, skill_sha256=skill_sha256
+        )
 
-        with self._get_digest_lock(plan_digest):
+        with self._get_bundle_lock(mutex_key):
             state_fd = open_trusted_dir_nofollow(self.state_dir)
             try:
                 staging_fd = _open_subdir_nofollow(state_fd, _STAGING_DIRNAME, max_mode_mask=0o077)
@@ -998,14 +1316,15 @@ class WorkflowStagingManager:
                     try:
                         removed_skill_dir = self._cleanup_skill_dir(
                             staging_fd,
-                            plan_digest,
+                            skill_dirname,
                             remove_shared=remove_shared,
                             removed_tmp=removed_tmp,
                             removed_shared=removed_shared,
                         )
                         self._cleanup_plans_dir(
                             staging_fd,
-                            plan_digest,
+                            lock_stem,
+                            lock_name,
                             remove_shared=remove_shared,
                             removed_tmp=removed_tmp,
                             removed_shared=removed_shared,

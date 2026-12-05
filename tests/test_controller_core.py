@@ -2851,6 +2851,63 @@ class TypedPayloadAndBoottimeClockTests(unittest.TestCase):
                         requester=ORCHESTRATOR if cand["owner_role"] == "orchestrator" else OPERATOR,
                     )
 
+    def test_wave2_statechart_9line_skill_approval_binding_summary(self) -> None:
+        sample_box = [(1_000, 1_750_000_000_000, 1_000)]
+        core, _ = self._make_paired_controller(sample_box, lifetime=5_000)
+        base = self._make_wave2_statechart_run_lease_body(run_id="sc2_skill_ok")
+        lines = str(base["display_summary"]).split("\n")
+        skill_sha = "1" * 64
+        plan_digest = str(base["workflow_plan_digest"])
+        binding = sha256(
+            b"oc-workflow:skill-approval-binding:v1:"
+            + json.dumps(
+                {
+                    "plan_digest": plan_digest,
+                    "skill_compiler_version": "wf-skill-v2",
+                    "skill_sha256": skill_sha,
+                    "source_provenance": "built-in",
+                },
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        skill_line = (
+            f"skill_approval_binding={binding} skill_sha256={skill_sha} "
+            "compiler=wf-skill-v2 provenance=built-in"
+        )
+
+        def _with_lines(new_lines: list[str], *, override_body: dict[str, object] | None = None) -> dict[str, object]:
+            text = "\n".join(new_lines)
+            src = base if override_body is None else override_body
+            return {
+                **src,
+                "display_summary": text,
+                "display_summary_sha256": sha256(text.encode("utf-8")).hexdigest(),
+            }
+
+        valid_9 = _with_lines([*lines[:7], skill_line, lines[7]])
+        st = core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=valid_9, ttl_ms=100)
+        self.assertEqual(st.state, State.PENDING)
+
+        bad_cases = [
+            # Forged binding digest
+            _with_lines([*lines[:7], skill_line.replace(binding, "f" * 64), lines[7]]),
+            # Invalid compiler version wf-skill-v0
+            _with_lines([*lines[:7], skill_line.replace("wf-skill-v2", "wf-skill-v0"), lines[7]]),
+            # Provenance namespace mismatch: builtin/* with operator-authored
+            _with_lines([*lines[:7], skill_line.replace("built-in", "operator-authored"), lines[7]]),
+            # Wrong line order (authored_description_json before skill line)
+            _with_lines([*lines[:7], lines[7], skill_line]),
+            # 10 lines rejected
+            _with_lines([*lines[:7], skill_line, skill_line, lines[7]]),
+        ]
+        for idx, cand in enumerate(bad_cases):
+            with self.subTest(bad_9line=idx):
+                with self.assertRaises(InvalidRequest):
+                    core.propose_typed(JOB, APPLY, kind=TYPED_KIND_RUN_LEASE, body=cand, ttl_ms=100)
+
 
 if __name__ == "__main__":
     unittest.main()

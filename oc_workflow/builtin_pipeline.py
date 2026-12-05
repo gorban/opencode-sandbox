@@ -3054,6 +3054,10 @@ terminal_outcome = "fail"
 BUILTIN_PRD_DELIVERY_PIPELINE_V2_SHA256 = hashlib.sha256(
     BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.encode("utf-8")
 ).hexdigest()
+BUILTIN_PRD_DELIVERY_PIPELINE_V2_SKILL_ID = "builtin/prd-delivery-pipeline-v2-guide"
+BUILTIN_PRD_DELIVERY_PIPELINE_V2_SKILL_SHA256 = (
+    "6dddb5a51eadc2e53b028fa89af16506bf6ddc8334f66bef96f8a3ccedc55a09"
+)
 
 
 def compile_builtin_prd_delivery_pipeline_v2(
@@ -3065,3 +3069,14 @@ def compile_builtin_prd_delivery_pipeline_v2(
     return compile_wave2_statechart_plan(
         BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML, catalog=catalog
     )
+
+
+def compile_builtin_prd_delivery_pipeline_v2_with_skill(
+    catalog: Any = None,
+) -> tuple[Any, Any]:
+    """Compile builtin/prd-delivery-pipeline-v2 together with its pure host-compiled SKILL.md."""
+    from oc_workflow.skill_compiler import compile_workflow_skill
+
+    plan = compile_builtin_prd_delivery_pipeline_v2(catalog=catalog)
+    skill = compile_workflow_skill(plan, source_provenance="built-in")
+    return plan, skill

@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import fcntl
+import hmac
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ import uuid
 from oc_workflow.canonical import (
     PLAN_DIGEST_DOMAIN,
     SPEC_DIGEST_DOMAIN,
+    canonical_json_bytes,
     check_no_control_or_bidi,
     domain_sha256,
     require_strict_bool,
@@ -35,7 +37,12 @@ from oc_workflow.canonical import (
     validate_hex_sha256,
     validate_opaque_id,
 )
-from oc_workflow.errors import WorkflowPolicyError, WorkflowSchemaError
+from oc_workflow.errors import (
+    ERR_NON_CANONICAL_SKILL_OPTIONS,
+    ERR_UNSUPPORTED_ORCHESTRATOR_SKILL,
+    WorkflowPolicyError,
+    WorkflowSchemaError,
+)
 from oc_workflow.ports import (
     AutonomyMode,
     EffectiveTargetScope,
@@ -59,6 +66,47 @@ from oc_workflow.supervision_schema import (
 SEMANTICS_VERSION_WAVE2_STATECHART = "wave2-statechart-v1"
 STAGE_CONTRACTS_DIGEST_DOMAIN = "oc-workflow:stage-contracts:v1:"
 STATECHART_ROUTE_POOLS_DIGEST_DOMAIN = "oc-workflow:statechart-route-pools:v1:"
+
+WAVE2_LOCK_BODY_SHARED_KEYS: tuple[str, ...] = (
+    "autonomy",
+    "reachable_effects",
+    "route_kind",
+    "route_pools_digest",
+    "semantics_version",
+    "spec_digest",
+    "stage_contracts_digest",
+    "survives_restart",
+    "workflow_id",
+    "workflow_rev",
+    "worst_case_spend_microusd",
+)
+WAVE2_SKILL_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "plan_data_sha256",
+        "skill_compiler_version",
+        "skill_domain_digest",
+        "skill_sha256",
+        "source_provenance",
+    }
+)
+WAVE2_LOCK_TOP_LEVEL_KEYS: frozenset[str] = (
+    frozenset(WAVE2_LOCK_BODY_SHARED_KEYS)
+    | WAVE2_SKILL_ENVELOPE_KEYS
+    | frozenset({"plan_body", "workflow_plan_digest"})
+)
+WAVE2_LEGACY_SNAPSHOT_KEYS: frozenset[str] = frozenset(
+    {
+        "plan_body",
+        "route_pools_digest",
+        "semantics_version",
+        "spec_digest",
+        "stage_contracts_digest",
+        "workflow_id",
+        "workflow_plan_digest",
+    }
+)
+_BUILTIN_V2_PIPELINE_ID = "builtin/prd-delivery-pipeline-v2"
+_BUILTIN_V2_SKILL_ID = "builtin/prd-delivery-pipeline-v2-guide"
 
 ValueType = Literal["str", "int", "bool", "enum", "sha256", "git_oid", "ref_id"]
 Provenance = Literal["host_verified", "operator_input", "authored_inert", "worker_derived"]
@@ -144,6 +192,7 @@ _TOP_KEYS = frozenset(
         "autonomy",
         "initial_state",
         "survives_restart",
+        "orchestrator_skill",
         "scope",
         "limits",
         "templates",
@@ -500,6 +549,7 @@ class ParsedWave2StatechartSpec:
     templates: Mapping[str, str]
     states: Mapping[str, StageSpecV2]
     spec_digest: str
+    orchestrator_skill: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,6 +580,49 @@ class CompiledWave2StatechartPlan:
     worker_derived_prompt_bindings: tuple[str, ...]
     plan_body: Mapping[str, Any]
 
+    def to_lock_dict(self, *, skill: Any) -> dict[str, Any]:
+        """Build the closed 18-key Wave 2 skill-bound lock envelope."""
+        from oc_workflow.skill_compiler import (
+            CompiledWorkflowSkill,
+            validate_skill_source_provenance,
+        )
+
+        if not isinstance(skill, CompiledWorkflowSkill):
+            raise WorkflowSchemaError("INVALID_COMPILED_SKILL", "skill must be CompiledWorkflowSkill")
+        if not skill.canonical_options:
+            raise WorkflowPolicyError(
+                ERR_NON_CANONICAL_SKILL_OPTIONS,
+                "Non-canonical SkillRenderOptions are forbidden in persisted locks",
+            )
+        if skill.workflow_id != self.workflow_id or not hmac.compare_digest(
+            skill.plan_digest, self.workflow_plan_digest
+        ):
+            raise WorkflowPolicyError(
+                "SKILL_PLAN_MISMATCH",
+                "Compiled skill does not match this plan's workflow_id or workflow_plan_digest",
+            )
+        provenance = validate_skill_source_provenance(self.workflow_id, skill.source_provenance)
+        return {
+            "autonomy": self.autonomy,
+            "plan_body": dict(self.plan_body),
+            "plan_data_sha256": skill.plan_data_sha256,
+            "reachable_effects": sorted(self.reachable_effects),
+            "route_kind": self.route_kind,
+            "route_pools_digest": self.route_pools_digest,
+            "semantics_version": self.semantics_version,
+            "skill_compiler_version": skill.compiler_version,
+            "skill_domain_digest": skill.skill_domain_digest,
+            "skill_sha256": skill.skill_sha256,
+            "source_provenance": provenance,
+            "spec_digest": self.spec_digest,
+            "stage_contracts_digest": self.stage_contracts_digest,
+            "survives_restart": self.survives_restart,
+            "workflow_id": self.workflow_id,
+            "workflow_plan_digest": self.workflow_plan_digest,
+            "workflow_rev": self.workflow_rev,
+            "worst_case_spend_microusd": self.worst_case_spend_microusd,
+        }
+
     def render_display_summary(
         self,
         *,
@@ -537,6 +630,7 @@ class CompiledWave2StatechartPlan:
         task_inputs_provenance: TaskInputsProvenance = "worker_derived",
         target_scope: EffectiveTargetScope | None = None,
         lease_ttl_s: int = 3600,
+        compiled_skill: Any = None,
     ) -> str:
         return render_statechart_display_summary(
             self,
@@ -544,6 +638,7 @@ class CompiledWave2StatechartPlan:
             task_inputs_provenance=task_inputs_provenance,
             target_scope=target_scope or self.scope,
             lease_ttl_s=lease_ttl_s,
+            compiled_skill=compiled_skill,
         )
 
     def build_lease_request(
@@ -560,6 +655,7 @@ class CompiledWave2StatechartPlan:
         requested_ttl_us: int = 3_600_000_000,
         target_scope: EffectiveTargetScope | None = None,
         allowed_orchestrator_signals: frozenset[str] = frozenset(),
+        compiled_skill: Any = None,
     ) -> WorkflowRunLeaseRequest:
         effective_scope = target_scope or self.scope
         ttl_s = max(1, requested_ttl_us // 1_000_000)
@@ -568,6 +664,7 @@ class CompiledWave2StatechartPlan:
             task_inputs_provenance=task_inputs_provenance,
             target_scope=effective_scope,
             lease_ttl_s=ttl_s,
+            compiled_skill=compiled_skill,
         )
         return WorkflowRunLeaseRequest(
             workflow_id=self.workflow_id,
@@ -1086,6 +1183,23 @@ def _parse_limits_v2(raw: object) -> Wave2StatechartLimits:
     )
 
 
+def _parse_orchestrator_skill_v2(raw_skill: object, wf_id: str) -> str | None:
+    if raw_skill is None:
+        return None
+    if type(raw_skill) is not str:
+        raise WorkflowSchemaError(
+            ERR_UNSUPPORTED_ORCHESTRATOR_SKILL, "orchestrator_skill must be a string"
+        )
+    if raw_skill == "compiled":
+        return raw_skill
+    if raw_skill == _BUILTIN_V2_SKILL_ID and wf_id == _BUILTIN_V2_PIPELINE_ID:
+        return raw_skill
+    raise WorkflowSchemaError(
+        ERR_UNSUPPORTED_ORCHESTRATOR_SKILL,
+        f"Unsupported orchestrator_skill {raw_skill!r} for {wf_id!r}",
+    )
+
+
 def parse_and_validate_wave2_statechart_toml(toml_text: str) -> ParsedWave2StatechartSpec:
     """Parse and strictly validate a Wave 2C workflow@1 statechart TOML document."""
     if type(toml_text) is not str or not toml_text.strip():
@@ -1109,6 +1223,7 @@ def parse_and_validate_wave2_statechart_toml(toml_text: str) -> ParsedWave2State
     if autonomy not in ("observe_only", "nudge_bounded", "orchestrator_signal"):
         raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, f"Invalid autonomy {autonomy!r}")
     survives_restart = require_strict_bool(raw.get("survives_restart", True), label="survives_restart")
+    orchestrator_skill = _parse_orchestrator_skill_v2(raw.get("orchestrator_skill"), wf_id)
     scope = _parse_scope_v2(raw.get("scope"))
     limits = _parse_limits_v2(raw.get("limits"))
     raw_templates = raw.get("templates", {})
@@ -1140,6 +1255,7 @@ def parse_and_validate_wave2_statechart_toml(toml_text: str) -> ParsedWave2State
         templates=templates,
         states=states,
         spec_digest=spec_digest,
+        orchestrator_skill=orchestrator_skill,
     )
 
 
@@ -1779,6 +1895,8 @@ def compile_wave2_statechart_plan(
         "workflow_rev": spec.workflow_rev,
         "worst_case_spend_microusd": worst_case_spend,
     }
+    if spec.orchestrator_skill is not None:
+        plan_body["orchestrator_skill"] = spec.orchestrator_skill
     workflow_plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, plan_body)
     output_provs = {k: v[1] for k, v in sorted(output_registry.items())}
     output_fields = {k: v[0] for k, v in sorted(output_registry.items())}
@@ -1811,6 +1929,81 @@ def compile_wave2_statechart_plan(
     )
 
 
+def _ct_str_eq(left: object, right: object) -> bool:
+    return (
+        type(left) is str
+        and type(right) is str
+        and left.isascii()
+        and right.isascii()
+        and hmac.compare_digest(left, right)
+    )
+
+
+def _check_wave2_shared_parity(doc: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
+    for key in WAVE2_LOCK_BODY_SHARED_KEYS:
+        if key not in doc or key not in body:
+            return False
+        if canonical_json_bytes(doc[key]) != canonical_json_bytes(body[key]):
+            return False
+    return True
+
+
+def _verify_wave2_skill_envelope(
+    doc: Mapping[str, Any],
+    body: Mapping[str, Any],
+    *,
+    expected_plan_digest: str,
+    expected_workflow_id: str,
+    expected_skill_sha256: str | None,
+    expected_source_provenance: str | None,
+    expected_plan_data_sha256: str | None,
+) -> bool:
+    from oc_workflow.skill_compiler import (
+        SKILL_COMPILER_VERSION,
+        SKILL_DIGEST_DOMAIN,
+        validate_skill_source_provenance,
+    )
+
+    if expected_skill_sha256 is None or set(doc.keys()) != WAVE2_LOCK_TOP_LEVEL_KEYS:
+        return False
+    if not _check_wave2_shared_parity(doc, body):
+        return False
+    if body.get("route_kind") not in ("synthetic", "live"):
+        return False
+    if not _ct_str_eq(doc.get("skill_compiler_version"), SKILL_COMPILER_VERSION):
+        return False
+    if not _ct_str_eq(doc.get("skill_sha256"), expected_skill_sha256):
+        return False
+    plan_data_sha = doc.get("plan_data_sha256")
+    try:
+        validate_hex_sha256(plan_data_sha, label="plan_data_sha256")
+        provenance = validate_skill_source_provenance(
+            expected_workflow_id, doc.get("source_provenance")
+        )
+    except (WorkflowSchemaError, WorkflowPolicyError):
+        return False
+    if expected_plan_data_sha256 is not None and not _ct_str_eq(
+        plan_data_sha, expected_plan_data_sha256
+    ):
+        return False
+    if expected_source_provenance is not None and not _ct_str_eq(
+        provenance, expected_source_provenance
+    ):
+        return False
+    expected_domain = domain_sha256(
+        SKILL_DIGEST_DOMAIN,
+        {
+            "canonical_options": True,
+            "compiler_version": SKILL_COMPILER_VERSION,
+            "plan_data_sha256": plan_data_sha,
+            "plan_digest": expected_plan_digest,
+            "skill_sha256": expected_skill_sha256,
+            "source_provenance": provenance,
+        },
+    )
+    return _ct_str_eq(doc.get("skill_domain_digest"), expected_domain)
+
+
 def verify_wave2_statechart_snapshot_integrity(
     plan_json_or_dict: str | Mapping[str, Any],
     *,
@@ -1820,8 +2013,12 @@ def verify_wave2_statechart_snapshot_integrity(
     expected_route_kind: str,
     expected_semantics_version: str,
     expected_autonomy: str,
+    expected_skill_sha256: str | None = None,
+    expected_source_provenance: str | None = None,
+    expected_plan_data_sha256: str | None = None,
+    require_skill_envelope: bool = False,
 ) -> bool:
-    """Cryptographically verify a persisted wave2-statechart-v1 workflow_spec_snapshots record."""
+    """Cryptographically verify a persisted wave2-statechart-v1 snapshot or 18-key skill lock."""
     if isinstance(plan_json_or_dict, str):
         try:
             doc = json.loads(plan_json_or_dict)
@@ -1837,27 +2034,49 @@ def verify_wave2_statechart_snapshot_integrity(
     if not isinstance(body, Mapping):
         return False
     computed = domain_sha256(PLAN_DIGEST_DOMAIN, dict(body))
-    return (
-        computed == expected_plan_digest
-        and doc.get("workflow_plan_digest") == expected_plan_digest
-        and doc.get("spec_digest") == expected_spec_digest
-        and body.get("spec_digest") == expected_spec_digest
-        and doc.get("workflow_id") == expected_workflow_id
-        and body.get("workflow_id") == expected_workflow_id
-        and body.get("route_kind") == expected_route_kind
-        and doc.get("semantics_version") == expected_semantics_version
-        and body.get("semantics_version") == expected_semantics_version
-        and body.get("autonomy") == expected_autonomy
-        and doc.get("route_pools_digest") == body.get("route_pools_digest")
-        and doc.get("stage_contracts_digest") == body.get("stage_contracts_digest")
-        and isinstance(body.get("route_pools_digest"), str)
-        and isinstance(body.get("stage_contracts_digest"), str)
+    base_ok = (
+        _ct_str_eq(computed, expected_plan_digest)
+        and _ct_str_eq(doc.get("workflow_plan_digest"), expected_plan_digest)
+        and _ct_str_eq(doc.get("spec_digest"), expected_spec_digest)
+        and _ct_str_eq(body.get("spec_digest"), expected_spec_digest)
+        and _ct_str_eq(doc.get("workflow_id"), expected_workflow_id)
+        and _ct_str_eq(body.get("workflow_id"), expected_workflow_id)
+        and _ct_str_eq(body.get("route_kind"), expected_route_kind)
+        and _ct_str_eq(doc.get("semantics_version"), expected_semantics_version)
+        and _ct_str_eq(body.get("semantics_version"), expected_semantics_version)
+        and _ct_str_eq(body.get("autonomy"), expected_autonomy)
+        and _ct_str_eq(doc.get("route_pools_digest"), body.get("route_pools_digest"))
+        and _ct_str_eq(doc.get("stage_contracts_digest"), body.get("stage_contracts_digest"))
     )
+    if not base_ok:
+        return False
+    has_skill_keys = bool(set(doc.keys()) & WAVE2_SKILL_ENVELOPE_KEYS)
+    needs_skill = (
+        require_skill_envelope
+        or expected_skill_sha256 is not None
+        or expected_source_provenance is not None
+        or expected_plan_data_sha256 is not None
+        or has_skill_keys
+    )
+    if needs_skill:
+        return _verify_wave2_skill_envelope(
+            doc,
+            body,
+            expected_plan_digest=expected_plan_digest,
+            expected_workflow_id=expected_workflow_id,
+            expected_skill_sha256=expected_skill_sha256,
+            expected_source_provenance=expected_source_provenance,
+            expected_plan_data_sha256=expected_plan_data_sha256,
+        )
+    return set(doc.keys()) == WAVE2_LEGACY_SNAPSHOT_KEYS
 
 
 def compute_wave2_statechart_security_delta(
     old_plan: CompiledWave2StatechartPlan,
     new_plan: CompiledWave2StatechartPlan,
+    *,
+    old_skill_sha256: str | None = None,
+    new_skill_sha256: str | None = None,
 ) -> tuple[str, ...]:
     """Compute security delta trigger names between two compiled Wave 2C plans."""
     triggers: list[str] = []
@@ -1871,7 +2090,38 @@ def compute_wave2_statechart_security_delta(
         triggers.append("workflow_autonomy_changed")
     if old_plan.scope != new_plan.scope:
         triggers.append("workflow_scope_changed")
+    if old_skill_sha256 != new_skill_sha256:
+        triggers.append("workflow_skill_changed")
     return tuple(triggers)
+
+
+def _format_skill_approval_line(plan: CompiledWave2StatechartPlan, compiled_skill: Any) -> str:
+    from oc_workflow.skill_compiler import (
+        CompiledWorkflowSkill,
+        validate_skill_source_provenance,
+    )
+
+    if not isinstance(compiled_skill, CompiledWorkflowSkill):
+        raise WorkflowSchemaError("INVALID_COMPILED_SKILL", "compiled_skill must be CompiledWorkflowSkill")
+    if not compiled_skill.canonical_options:
+        raise WorkflowPolicyError(
+            ERR_NON_CANONICAL_SKILL_OPTIONS,
+            "compiled_skill must use canonical default SkillRenderOptions",
+        )
+    if compiled_skill.workflow_id != plan.workflow_id or not hmac.compare_digest(
+        compiled_skill.plan_digest, plan.workflow_plan_digest
+    ):
+        raise WorkflowPolicyError(
+            "SKILL_PLAN_MISMATCH",
+            "compiled_skill does not match plan workflow_id or workflow_plan_digest",
+        )
+    provenance = validate_skill_source_provenance(plan.workflow_id, compiled_skill.source_provenance)
+    return (
+        f"skill_approval_binding={compiled_skill.approval_binding_digest} "
+        f"skill_sha256={compiled_skill.skill_sha256} "
+        f"compiler={compiled_skill.compiler_version} "
+        f"provenance={provenance}"
+    )
 
 
 def render_statechart_display_summary(
@@ -1881,8 +2131,9 @@ def render_statechart_display_summary(
     task_inputs_provenance: TaskInputsProvenance,
     target_scope: EffectiveTargetScope,
     lease_ttl_s: int,
+    compiled_skill: Any = None,
 ) -> str:
-    """Render the exact 8-line host-first anti-forgery Tier-A display summary."""
+    """Render the exact 8-line legacy or 9-line skill-bound host-first Tier-A display summary."""
     validate_worker_target_name(worker_target)
     if task_inputs_provenance not in ("operator_input", "worker_derived"):
         raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, "Invalid task_inputs_provenance")
@@ -1922,8 +2173,10 @@ def render_statechart_display_summary(
         ),
         f"route_pools: policy=host_auto_fallback slots=[{'; '.join(slot_tokens)}]",
         f"worker_derived_prompt_bindings: [{', '.join(plan.worker_derived_prompt_bindings)}]",
-        f"authored_description_json={json.dumps(plan.description, ensure_ascii=True)}",
     ]
+    if compiled_skill is not None:
+        lines.append(_format_skill_approval_line(plan, compiled_skill))
+    lines.append(f"authored_description_json={json.dumps(plan.description, ensure_ascii=True)}")
     return "\n".join(lines)
 
 
