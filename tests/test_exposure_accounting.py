@@ -12,13 +12,14 @@ from pathlib import Path
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread
 from typing import cast
 import unittest
 from unittest.mock import Mock, patch
 
 from oc_openai.exposure import ExposureLedger
 from oc_openai.scoped_exposure import ScopedClaim, ScopedExposure, _ANCHOR as _LEGACY_ANCHOR, _JOURNAL as _LEGACY_JOURNAL
+from oc_providers import ordinary_charge_publication as publication
 from oc_providers import ordinary_charged_candidate as charged
 from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers.contracts import ActiveBinding, MAX_PROVIDER_SLOTS, ProviderIntegrityError
@@ -414,7 +415,7 @@ class _ReservationCase:
 
 
 class ChargedCandidateTests(unittest.TestCase):
-    def fixture(self, *, provider="google", limits=LIMITS, revision=0):
+    def fixture(self, *, provider="google", limits=LIMITS, revision=0, include_journal=False):
         stack = ExitStack()
         self.addCleanup(stack.close)
         start = replace(EMPTY, binding=replace(BINDING, revision=revision),
@@ -450,6 +451,8 @@ class ChargedCandidateTests(unittest.TestCase):
             scope, held.usage_observer, held.terminal_association, limits.units, 1, 2,
             sha256(b"independent terminal evidence").hexdigest(),
         )
+        if include_journal:
+            return held, usage, raw
         return held, usage
 
     @staticmethod
@@ -692,6 +695,424 @@ class ChargedCandidateTests(unittest.TestCase):
             self.assert_refuses(held, broken)
         with patch.object(reservation, "_snapshot_record", side_effect=ValueError("private record")):
             self.assert_refuses(held, usage)
+
+
+class _PublicationCase:
+    def __init__(self, tests):
+        source = ChargedCandidateTests()
+        tests.addCleanup(source.doCleanups)
+        held, usage, old_bytes = source.fixture(include_journal=True)
+        candidate = charged._build_charged_candidate(held, usage)
+        identities = tuple(ObjectIdentity("fixture-mount", 1, inode, f"object-{inode}") for inode in range(1, 5))
+        directory, lock, old, new = identities
+        spent = publication._SpentCheckpoint(
+            37, sha256(b"external spent seal").hexdigest(), held.witness.commit_id, held.witness.proposal.base.commit_id,
+        )
+        self.transition = publication._Transition(
+            held.receipt, held.witness, candidate.before, candidate.after, usage.terminal_evidence_sha256,
+            candidate.terminal_charge_commitment, directory, lock,
+            publication._FilePin(old, len(old_bytes), candidate.prior_file_sha256),
+            publication._FilePin(new, len(candidate.base), candidate.base_sha256), spent,
+        )
+        self.candidate, self.old_bytes = candidate, old_bytes
+        self.fds = publication._Descriptors(41, 42, 43, 44)
+        self.state = held.witness
+        self.lease = None
+        self.moment = 0
+        self.owner_count = 0
+        self.active_new = False
+        self.exchange_count = 0
+        self.trace = []
+        self.faults = {}
+        self.observation = {}
+        self.history_observation = {}
+        self.read_override = None
+        self.live = True
+
+    def attempt(self, **lease_changes):
+        self.owner_count += 1
+        self.lease = replace(publication._Lease(
+            f"invocation-{self.owner_count}", f"lease-{self.owner_count}", os.getpid(), current_thread(),
+            1000, _BootMoment(1000, f"boot-{self.owner_count}", "resume"),
+        ), **lease_changes)
+        self.moment = 0
+        ports = publication._Ports(self.current, self.read, self.advance, self.inspect, self.history,
+                                   self.sync, self.exchange)
+        return publication._PublicationAttempt(self.transition, self.candidate, self.lease, self.fds, ports)
+
+    def current(self, lease):
+        self.moment += 1
+        moment = replace(lease.cutoff, nanoseconds=self.moment)
+        return publication._Live(self.lease, moment, self.live)
+
+    @staticmethod
+    def phase(state):
+        if type(state) is reservation._WitnessHead:
+            return "recorded"
+        step = state.history[-1]
+        return step.phase.value + ("-inspection" if step.inspection else "")
+
+    def read(self):
+        self.trace.append(("read", self.phase(self.state)))
+        if self.read_override is not None:
+            return self.read_override
+        return self.state
+
+    def advance(self, expected, proposed):
+        event = ("advance", self.phase(proposed))
+        self.trace.append(event)
+        if self.state != expected:
+            return False
+        persist, result = self.faults.pop(event, (True, True))
+        if persist:
+            self.state = proposed
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    def observe_phase(self, observer):
+        phase = self.phase(self.state)
+        self.trace.append((observer, phase))
+        if phase not in ("recorded", "committed"):
+            if self.state.history[-1].inspection != self.lease.invocation:
+                raise AssertionError("observation lacks its own authoritative inspection")
+        return phase
+
+    def inspect(self, fds, names, maximum):
+        phase = self.observe_phase("inspect")
+        if fds != self.fds or names != ("exposure.lock", "ordinary-exposure-reservations-v1.jsonl",
+                                        "ordinary-exposure-next-v1.jsonl") or maximum != 131_073:
+            raise AssertionError("observation used unexpected descriptors or names")
+        action = self.faults.pop(("inspect", phase), None)
+        if isinstance(action, BaseException):
+            raise action
+        t = self.transition
+        active, stage = (t.new.identity, t.old.identity) if self.active_new else (t.old.identity, t.new.identity)
+        return replace(publication._PairReadback(
+            self.lease,
+            publication._DescriptorReadback(fds.directory, t.directory, 1000, 0o40700, 2, 0, True),
+            publication._DescriptorReadback(fds.lock, t.lock, 1000, 0o100600, 1, 2, True),
+            publication._DescriptorReadback(fds.old, t.old.identity, 1000, 0o100600, 1, 0, True),
+            publication._DescriptorReadback(fds.new, t.new.identity, 1000, 0o100600, 1, 0, True),
+            t.lock, active, stage, True, self.old_bytes, self.candidate.base,
+        ), **self.observation)
+
+    def history(self, lease):
+        self.observe_phase("history")
+        if lease is not self.lease:
+            raise AssertionError("history used unexpected lease")
+        t = self.transition
+        return replace(publication._HistoryReadback(
+            lease, t.prior, t.receipt, t.spent, t.terminal_attribution, t.terminal_charge,
+        ), **self.history_observation)
+
+    def sync(self, fd):
+        event = ("sync", fd, self.phase(self.state))
+        self.trace.append(event)
+        result = self.faults.pop(event, True)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    def exchange(self, fds, active, stage):
+        if (fds, active, stage) != (self.fds, "ordinary-exposure-reservations-v1.jsonl",
+                                    "ordinary-exposure-next-v1.jsonl"):
+            raise AssertionError("wrong exchange inputs")
+        if self.phase(self.state) != "exchange_armed":
+            raise AssertionError("exchange lacked confirmed arm")
+        self.trace.append(("exchange", "exchange_armed"))
+        self.exchange_count += 1
+        effect, result = self.faults.pop(("exchange", "exchange_armed"), (True, True))
+        if effect:
+            self.active_new = not self.active_new
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+class ChargePublicationTests(unittest.TestCase):
+    def refuse(self, attempt):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_charge_publication_refused$") as caught:
+            attempt.run()
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def assert_ordered(self, trace, sequence):
+        pending = iter(trace)
+        for event in sequence:
+            self.assertIn(event, pending)
+
+    def test_normal_publication_requires_exact_durable_and_file_order(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        result = attempt.run()
+        self.assertEqual(result.after, case.candidate.after)
+        self.assertEqual((result.active, result.retained),
+                         (case.transition.new.identity, case.transition.old.identity))
+        self.assertEqual(result.witness_commit, case.state.history[-1].commit)
+        self.assertEqual(case.exchange_count, 1)
+        self.assert_ordered(case.trace, (
+            ("inspect", "recorded"), ("history", "recorded"), ("sync", 44, "recorded"),
+            ("sync", 41, "recorded"), ("inspect", "recorded"), ("history", "recorded"),
+            ("read", "recorded"), ("advance", "prepared"), ("read", "prepared"),
+            ("advance", "prepared-inspection"), ("read", "prepared-inspection"), ("inspect", "prepared-inspection"),
+            ("advance", "exchange_armed"), ("read", "exchange_armed"), ("exchange", "exchange_armed"),
+            ("advance", "exchange_armed-inspection"), ("read", "exchange_armed-inspection"),
+            ("inspect", "exchange_armed-inspection"), ("history", "exchange_armed-inspection"),
+            ("sync", 44, "exchange_armed-inspection"), ("sync", 41, "exchange_armed-inspection"),
+            ("inspect", "exchange_armed-inspection"), ("history", "exchange_armed-inspection"),
+            ("advance", "committed"), ("read", "committed"),
+        ))
+        self.assertEqual(case.state.transition.spent, case.transition.spent)
+        self.assertNotIn(case.candidate.operation, repr(result))
+        self.refuse(attempt)
+
+    def test_uncertain_arm_acknowledgment_refuses_despite_authoritative_readback(self):
+        case = _PublicationCase(self)
+        case.faults[("advance", "exchange_armed")] = (True, OSError("lost arm result"))
+        self.refuse(case.attempt())
+        self.assertEqual(case.exchange_count, 0)
+        self.assertEqual(case.trace[-1], ("read", "exchange_armed"))
+
+    def test_positive_port_status_cannot_replace_missing_arm_or_inspection_readback(self):
+        for phase, prior in (("exchange_armed", "prepared-inspection"),
+                             ("prepared-inspection", "prepared")):
+            with self.subTest(phase=phase):
+                case = _PublicationCase(self)
+                case.faults[("advance", phase)] = (False, True)
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace[-1], ("read", prior))
+                self.assertEqual(case.exchange_count, 0)
+                if phase == "prepared-inspection":
+                    self.assertNotIn(("inspect", phase), case.trace)
+
+    def test_prepared_recovery_requires_mark_and_sync_before_one_exchange(self):
+        case = _PublicationCase(self)
+        case.faults[("advance", "prepared")] = (True, False)
+        self.refuse(case.attempt())
+        case.trace.clear()
+        case.attempt().run()
+        self.assert_ordered(case.trace, (
+            ("read", "prepared"), ("advance", "prepared-inspection"), ("read", "prepared-inspection"),
+            ("inspect", "prepared-inspection"), ("sync", 44, "prepared-inspection"),
+            ("sync", 41, "prepared-inspection"), ("inspect", "prepared-inspection"),
+            ("advance", "exchange_armed"), ("read", "exchange_armed"), ("exchange", "exchange_armed"),
+        ))
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_equal_uncertain_exchange_results_recover_by_names_without_repeating(self):
+        for effect in (False, True):
+            with self.subTest(effect=effect):
+                case = _PublicationCase(self)
+                case.faults[("exchange", "exchange_armed")] = (effect, OSError("exchange result lost"))
+                self.refuse(case.attempt())
+                self.assertEqual(case.phase(case.state), "exchange_armed")
+                case.trace.clear()
+                if effect:
+                    case.attempt().run()
+                    self.assert_ordered(case.trace, (
+                        ("advance", "exchange_armed-inspection"), ("read", "exchange_armed-inspection"),
+                        ("inspect", "exchange_armed-inspection"), ("sync", 44, "exchange_armed-inspection"),
+                        ("sync", 41, "exchange_armed-inspection"), ("inspect", "exchange_armed-inspection"),
+                        ("advance", "committed"), ("read", "committed"),
+                    ))
+                else:
+                    self.refuse(case.attempt())
+                    self.assertEqual(case.phase(case.state), "quarantined")
+                    self.assertNotIn(("sync", 44, "exchange_armed-inspection"), case.trace)
+                self.assertEqual(case.exchange_count, 1)
+
+    def test_all_sync_failures_block_progress_in_normal_and_recovery_phases(self):
+        for phase in ("recorded", "prepared-inspection", "exchange_armed-inspection"):
+            for fd in (41, 44):
+                for recovering in (False, True) if phase == "exchange_armed-inspection" else (False,):
+                    with self.subTest(phase=phase, fd=fd, recovering=recovering):
+                        case = _PublicationCase(self)
+                        if phase == "prepared-inspection":
+                            case.faults[("advance", "prepared")] = (True, False)
+                            self.refuse(case.attempt())
+                        if recovering:
+                            case.faults[("exchange", "exchange_armed")] = (True, False)
+                            self.refuse(case.attempt())
+                        case.faults[("sync", fd, phase)] = False
+                        self.refuse(case.attempt())
+                        self.assertIn(("sync", fd, phase), case.trace)
+                        if fd == 44:
+                            self.assertNotIn(("sync", 41, phase), case.trace)
+                        self.assertNotIn(("advance", "committed"), case.trace)
+                        self.assertEqual(case.exchange_count, int(phase == "exchange_armed-inspection"))
+
+    def test_durable_quarantine_stays_closed_when_the_files_later_look_right(self):
+        case = _PublicationCase(self)
+        case.faults[("advance", "prepared")] = (True, False)
+        self.refuse(case.attempt())
+        case.active_new = True
+        case.faults[("advance", "quarantined")] = (True, OSError("quarantine response lost"))
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace[-1], ("read", "quarantined"))
+        case.active_new = False
+        case.trace.clear()
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [("read", "quarantined")])
+        self.assertEqual(case.exchange_count, 0)
+
+    def test_unconfirmed_or_abandoned_inspection_never_restarts(self):
+        for missed_readback in (True, False):
+            with self.subTest(missed_readback=missed_readback):
+                case = _PublicationCase(self)
+                initial = case.attempt()
+                case.faults[("advance", "prepared")] = (True, False)
+                self.refuse(initial)
+                case.active_new = True
+                if missed_readback:
+                    case.faults[("advance", "prepared-inspection")] = (True, False)
+                    self.refuse(case.attempt())
+                    self.assertNotIn(("inspect", "prepared-inspection"), case.trace)
+                else:
+                    crash = KeyboardInterrupt()
+                    case.faults[("advance", "quarantined")] = (False, crash)
+                    with self.assertRaises(KeyboardInterrupt) as raised:
+                        case.attempt().run()
+                    self.assertIs(raised.exception, crash)
+                    self.assertIn(("inspect", "prepared-inspection"), case.trace)
+                case.active_new = False
+                case.trace.clear()
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [("read", "prepared-inspection")])
+                self.assertEqual(case.exchange_count, 0)
+
+    def test_wrong_inode_mount_or_history_is_quarantined_under_a_mark(self):
+        for control in ("inode", "mount", "advanced", "regressed", "checkpoint", "terminal"):
+            with self.subTest(control=control):
+                case = _PublicationCase(self)
+                case.faults[("exchange", "exchange_armed")] = (True, False)
+                self.refuse(case.attempt())
+                if control in ("inode", "mount"):
+                    identity = case.transition.new.identity
+                    change = {"inode": identity.inode + 1} if control == "inode" else {"mount": "wrong-mount"}
+                    case.observation["active"] = replace(identity, **change)
+                elif control == "terminal":
+                    case.history_observation["terminal_attribution"] = "8" * 64
+                else:
+                    spent = case.transition.spent
+                    change = ({"seal": "8" * 64} if control == "checkpoint"
+                              else {"sequence": spent.sequence + (1 if control == "advanced" else -1)})
+                    case.history_observation["spent"] = replace(spent, **change)
+                self.refuse(case.attempt())
+                self.assertEqual(case.phase(case.state), "quarantined")
+                self.assertNotIn(("advance", "committed"), case.trace)
+                self.assertEqual(case.exchange_count, 1)
+
+    def test_committed_receipt_recovery_rechecks_without_mutation(self):
+        case = _PublicationCase(self)
+        case.faults[("advance", "committed")] = (True, False)
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace[-1], ("read", "committed"))
+        case.trace.clear()
+        self.assertEqual(case.attempt().run().after, case.candidate.after)
+        self.assertEqual(case.trace, [("read", "committed"), ("inspect", "committed"),
+                                     ("history", "committed"), ("read", "committed")])
+        case.active_new = False
+        case.trace.clear()
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [("read", "committed"), ("inspect", "committed")])
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_wrong_actor_stale_lease_and_cutoff_never_exchange(self):
+        for change in ({"pid": os.getpid() + 1}, {"thread": Thread()},
+                       {"cutoff": _BootMoment(1, "boot-1", "resume")}):
+            with self.subTest(change=tuple(change)):
+                case = _PublicationCase(self)
+                self.refuse(case.attempt(**change))
+                self.assertEqual(case.trace, [])
+        case = _PublicationCase(self)
+        stale = case.attempt()
+        case.attempt()
+        self.refuse(stale)
+        self.assertEqual(case.trace, [])
+
+    def test_revocation_after_arm_readback_blocks_exchange(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+
+        def revoked_readback():
+            state = case.read()
+            if case.phase(state) == "exchange_armed":
+                case.live = False
+            return state
+
+        attempt._ports = replace(attempt._ports, read_witness=revoked_readback)
+        self.refuse(attempt)
+        self.assertEqual(case.trace[-1], ("read", "exchange_armed"))
+        self.assertEqual(case.exchange_count, 0)
+
+    def test_invalid_old_frame_must_not_start_publication(self):
+        case = _PublicationCase(self)
+        raw = b"missing the base and last frame split"
+        checksum = sha256(raw).hexdigest()
+        t = case.transition
+        prior = replace(t.prior, proposal=replace(t.prior.proposal, file_sha256=checksum))
+        receipt = replace(t.receipt, recorded_reservation=replace(t.receipt.recorded_reservation, file_sha256=checksum))
+        case.transition = replace(t, receipt=receipt, prior=prior, old=replace(t.old, size=len(raw), sha256=checksum))
+        case.candidate = replace(case.candidate, prior_file_sha256=checksum)
+        case.state, case.old_bytes = prior, raw
+        self.refuse(case.attempt())
+        self.assertEqual(case.trace, [("read", "recorded"), ("inspect", "recorded")])
+
+    def test_forged_history_or_predecessor_does_not_authorize_any_effect(self):
+        case = _PublicationCase(self)
+        case.faults[("advance", "prepared")] = (True, False)
+        self.refuse(case.attempt())
+        observed = case.state
+        phase = observed.history[-1]
+        for commit in (case.transition.prior.commit_id, "4" * 64):
+            with self.subTest(commit=commit):
+                case.state = replace(observed, history=(replace(phase, commit=commit),))
+                case.trace.clear()
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [("read", "prepared")])
+
+    def test_prior_grant_and_credential_generation_must_match_retained_receipt(self):
+        for change in ({"generation": "different-generation"}, {"grant_commitment": "8" * 64}):
+            with self.subTest(change=tuple(change)):
+                case = _PublicationCase(self)
+                prior = case.transition.prior
+                case.state = replace(prior, proposal=replace(prior.proposal, **change))
+                case.transition = replace(case.transition, prior=case.state)
+                self.refuse(case.attempt())
+                self.assertEqual(case.trace, [])
+
+    def test_exact_file_pair_cannot_supply_independent_route_or_acceptance_evidence(self):
+        for control in ("route", "accepted_at", "first_write_receipt", "terminal_charge"):
+            with self.subTest(control=control):
+                case = _PublicationCase(self)
+                case.faults[("exchange", "exchange_armed")] = (True, False)
+                self.refuse(case.attempt())
+                receipt = case.transition.receipt
+                if control == "terminal_charge":
+                    case.history_observation["terminal_charge"] = "8" * 64
+                else:
+                    replacements = {
+                        "route": {"binding": replace(receipt.binding, model="different-model")},
+                        "accepted_at": {"accepted_at": replace(receipt.accepted_at, nanoseconds=11)},
+                        "first_write_receipt": {"first_write_receipt": "8" * 64},
+                    }
+                    case.history_observation["receipt"] = replace(receipt, **replacements[control])
+                self.refuse(case.attempt())
+                self.assertIn(("history", "exchange_armed-inspection"), case.trace)
+                self.assertEqual(case.phase(case.state), "quarantined")
+                self.assertNotIn(("advance", "committed"), case.trace)
+                self.assertEqual(case.exchange_count, 1)
+
+    def test_foreign_and_unavailable_witness_do_not_engage_effect_ports(self):
+        for invalid in (False, object(), None):
+            with self.subTest(invalid=type(invalid)):
+                case = _PublicationCase(self)
+                attempt = case.attempt()
+                case.read_override = invalid
+                if invalid is None:
+                    case.state = replace(case.transition.prior, commit_id="8" * 64)
+                self.refuse(attempt)
+                self.assertEqual(case.trace, [("read", "recorded")])
 
 
 class ExposureReservationTests(unittest.TestCase):
