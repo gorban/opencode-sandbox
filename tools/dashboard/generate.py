@@ -71,6 +71,7 @@ TARBALLS = (
 
 GENERATOR_MANIFEST = 'GENERATOR.manifest'
 GENERATOR_MD = 'GENERATOR.md'
+PUBLICATION_MARKER = '.oc-dashboard-generation-incomplete'
 PACKAGE_JSON = 'package.json'
 VITE_CONFIG = 'vite.config.ts'
 NPMRC = '.npmrc'
@@ -103,6 +104,18 @@ EXPECTED_PATHS = tuple(sorted((
 ), key=lambda p: p.encode()))
 
 RECORD_FILES = (GENERATOR_MANIFEST, GENERATOR_MD, 'DEVIATIONS.md')
+PRESEED_PREFIXES = ('src/lib/contract/', 'src/lib/fixtures/')
+PRESEED_ANCESTORS = ('src', 'src/lib', 'src/lib/contract', 'src/lib/fixtures')
+PRESEED_MAX_ENTRIES = 2000
+PRESEED_MAX_DEPTH = 32
+PRESEED_MAX_TOTAL_BYTES = 32 * 1024 * 1024
+PRESEED_PART_CHARS = r'[A-Za-z0-9._-]+'
+PRESEED_FORBIDDEN_DIR_PATTERN = r'(?i)node_modules'
+PRESEED_FORBIDDEN_BASE_PATTERN = (
+    r'(?i)(?:package\.(?:json|yaml|json5)|package-lock\.json|npm-shrinkwrap\.json|'
+    r'pnpm-(?:lock\.yaml|workspace\.yaml)|yarn\.lock|bunfig\.toml|'
+    r'deno\.(?:lock|jsonc?))'
+)
 ANCESTOR_FORBIDDEN = (PACKAGE_JSON, 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb',
                       'deno.lock', 'pnpm-workspace.yaml', NPMRC, 'node_modules')     # bun.lock* is matched by prefix in the launcher
 OUTPUT_REQUIRED = ('Project created',
@@ -691,47 +704,647 @@ def generate_once(ctx, scratch, tag, tarballs):
     return header_lines(m.group(1), m.group(2)), entries
 
 
-def copy_generated(src_root, entries, dest):
-    """Write the generated files under dest (which must not exist), modes 644 or 755, never through a link."""
+def _is_forbidden_preseed_name(name):
+    """True when a path component names a config, manifest or lockfile forbidden inside pre-seeded trees."""
+    if re.search(r'(?i)\.config\.', name) is not None:
+        return True
+    if re.match(r'(?i)bun\.lock', name) is not None:
+        return True
+    if re.match(r'(?i)(?:ts|js)config\.', name) is not None and re.search(r'(?i)\.json$', name) is not None:
+        return True
+    return re.fullmatch(PRESEED_FORBIDDEN_BASE_PATTERN, name) is not None
+
+
+def _is_preseed_relpath(rel):
+    """True when `rel` is a valid ASCII regular-file path under the pre-seeded contract/fixtures trees."""
+    if not rel.startswith(PRESEED_PREFIXES):
+        return False
+    for part in rel.split('/'):
+        if (re.fullmatch(PRESEED_PART_CHARS, part) is None
+                or part.startswith('.') or part.endswith('.')
+                or re.fullmatch(PRESEED_FORBIDDEN_DIR_PATTERN, part) is not None
+                or _is_forbidden_preseed_name(part)):
+            return False
+    return True
+
+
+def _read_preseed_file(dir_fd, name, rel, max_bytes=MAX_FILE):
+    """Read and hash one regular non-executable pre-seeded file relative to dir_fd without following links."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise GenError('pre-seed tree holds a non-regular file: ' + ascii(rel))
+        if st.st_mode & 0o111:
+            raise GenError('pre-seed file is executable: ' + ascii(rel))
+        cap = min(MAX_FILE, max_bytes)
+        with os.fdopen(fd, 'rb', closefd=False) as fh:
+            data = fh.read(cap + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_FILE:
+        raise GenError('pre-seed file too large: ' + ascii(rel))
+    if len(data) > max_bytes:
+        raise GenError('pre-seed tree exceeds total size limit')
+    return sha256_hex(data), stat.S_IMODE(st.st_mode), len(data)
+
+
+def _read_bounded_dir_names(dir_fd, seen):
+    """Enumerate directory entries incrementally via scandir up to the remaining entry budget, then sort."""
+    names = []
+    with os.scandir(dir_fd) as it:
+        for entry in it:
+            if len(seen) >= PRESEED_MAX_ENTRIES:
+                raise GenError('pre-seed tree exceeds entry limit')
+            seen.append(None)
+            names.append(entry.name)
+    names.sort(key=os.fsencode)
+    return names
+
+
+def _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, sizes, depth):
+    """Validate and descend into one directory inside a pre-seeded apps/dashboard tree."""
+    if depth >= PRESEED_MAX_DEPTH:
+        raise GenError('pre-seed tree exceeds depth limit')
+    if child_rel not in PRESEED_ANCESTORS and not _is_preseed_relpath(child_rel + '/_'):
+        raise GenError('pre-seed tree holds unexpected directory: ' + ascii(child_rel))
+    before = len(hashes)
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        _walk_preseed_dir(sub_fd, child_rel, hashes, seen, sizes, depth + 1)
+    finally:
+        os.close(sub_fd)
+    if len(hashes) == before:
+        raise GenError('pre-seed tree holds empty directory: ' + ascii(child_rel))
+
+
+def _scan_preseed_entry(dir_fd, name, child_rel, hashes, seen, sizes, depth):
+    """Validate one directory entry inside a pre-seeded apps/dashboard tree without following links."""
+    try:
+        os.fsencode(child_rel).decode('utf-8')
+    except UnicodeError as exc:
+        raise GenError('pre-seed path is not UTF-8: ' + ascii(child_rel)) from exc
+    st = os.lstat(name, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise GenError('pre-seed tree holds a symlink: ' + ascii(child_rel))
+    if stat.S_ISDIR(st.st_mode):
+        _scan_preseed_dir(dir_fd, name, child_rel, hashes, seen, sizes, depth)
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise GenError('pre-seed tree holds a non-regular file: ' + ascii(child_rel))
+    if not _is_preseed_relpath(child_rel):
+        raise GenError('pre-seed tree holds unexpected file: ' + ascii(child_rel))
+    remaining = PRESEED_MAX_TOTAL_BYTES - sum(sizes)
+    digest, mode, size = _read_preseed_file(dir_fd, name, child_rel, remaining)
+    sizes.append(size)
+    hashes.append((child_rel, digest, mode))
+
+
+def _walk_preseed_dir(dir_fd, rel, hashes, seen, sizes, depth):
+    """Recursively validate a pre-seeded apps/dashboard tree without following symlinks."""
+    for name in _read_bounded_dir_names(dir_fd, seen):
+        child_rel = rel + '/' + name if rel else name
+        _scan_preseed_entry(dir_fd, name, child_rel, hashes, seen, sizes, depth)
+
+
+def scan_preseed_tree(dest):
+    """Validate an existing pre-seeded apps/dashboard holding only src/lib/{contract,fixtures}/ regular files."""
     parent = os.path.dirname(dest)
-    if os.path.lexists(dest):
-        raise GenError('target exists: ' + ascii(dest))
     for part in (os.path.dirname(parent), parent):
         if os.path.islink(part):
             raise GenError('a parent of the target is a link')
-    parent_existed = os.path.isdir(parent)
-    os.makedirs(parent, mode=0o755, exist_ok=True)
-    if not parent_existed:
-        os.chmod(parent, 0o755)
-    os.mkdir(dest, 0o755)
-    for rel, sha, size, mode in entries:
-        path = os.path.join(dest, *rel.split('/'))
-        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-        data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
-        if sha256_hex(data) != sha:
-            raise GenError('a generated file changed while it was copied: ' + ascii(rel))
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, int(mode, 8))
-        with os.fdopen(fd, 'wb') as fh:
-            fh.write(data)
-            os.fchmod(fh.fileno(), int(mode, 8))
-    for root, dirs, files in os.walk(dest):
-        os.chmod(root, 0o755)
+    try:
+        root_fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise GenError('target is a link or not a directory: ' + ascii(dest)) from exc
+    hashes = []
+    seen = []
+    sizes = []
+    try:
+        _walk_preseed_dir(root_fd, '', hashes, seen, sizes, 0)
+    finally:
+        os.close(root_fd)
+    if not hashes:
+        raise GenError('apps/dashboard exists and has no GENERATOR.manifest; the first run needs it absent or pre-seeded with src/lib/{contract,fixtures}/')
+    return hashes
 
 
-def write_new(path, data, mode=0o644):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+def _lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _preseed_inventory(dest):
+    """Capture the scanner's complete allowed tree, including inode-bound files and directories."""
+    files = scan_preseed_tree(dest)
+    directory_paths = {''}
+    for rel, _digest, _mode in files:
+        parts = rel.split('/')
+        directory_paths.update('/'.join(parts[:i]) for i in range(1, len(parts)))
+    directories = []
+    for rel in sorted(directory_paths, key=os.fsencode):
+        fd = _open_existing_dir_chain_nofollow(dest, rel.split('/') if rel else [])
+        try:
+            st = os.fstat(fd)
+            directories.append((rel, st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode)))
+        finally:
+            os.close(fd)
+    file_rows = []
+    for rel, digest, mode in files:
+        parts = rel.split('/')
+        fd = _open_existing_dir_chain_nofollow(dest, parts[:-1])
+        try:
+            st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != mode:
+                raise GenError('pre-seed tree changed during inventory')
+            file_rows.append((rel, digest, mode, st.st_size, st.st_dev, st.st_ino))
+        finally:
+            os.close(fd)
+    return tuple(file_rows), tuple(directories)
+
+
+def _publication_baseline(dest, allow_overlay):
+    if allow_overlay:
+        return ('overlay', _preseed_inventory(dest))
+    parent = os.path.dirname(dest)
+    st = _lstat_or_none(parent)
+    identity = None if st is None else (st.st_dev, st.st_ino, st.st_mode)
+    return ('absent', identity)
+
+
+def _publication_restored(dest, baseline):
+    if baseline[0] == 'overlay':
+        return _preseed_inventory(dest) == baseline[1]
+    if _lstat_or_none(dest) is not None:
+        return False
+    st = _lstat_or_none(os.path.dirname(dest))
+    identity = None if st is None else (st.st_dev, st.st_ino, st.st_mode)
+    return identity == baseline[1]
+
+
+def _restore_failed_publication(dest, created_files, created_dirs, created_roots, publication_repo,
+                                marker_identity, baseline, original):
+    """Annotate the write failure and clear the marker only after exact baseline readback."""
+    notes = []
+    try:
+        _rollback_created(dest, created_files, created_dirs, created_roots)
+    except Exception as exc:
+        notes.append('rollback raised ' + type(exc).__name__)
+    if marker_identity is not None:
+        try:
+            if _publication_restored(dest, baseline):
+                _clear_marker(publication_repo, marker_identity)
+            else:
+                notes.append('publication cleanup incomplete; marker retained')
+        except Exception as exc:
+            notes.append('publication readback or marker cleanup raised ' + type(exc).__name__)
+    for note in notes:
+        original.add_note(note)
+
+
+def _open_existing_dir_chain_nofollow(dest, rel_parts):
+    """Open each existing directory component below dest without following links; caller closes returned fd."""
+    cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for part in rel_parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+            old, cur = cur, nxt
+            os.close(old)
+    except BaseException:
+        os.close(cur)
+        raise
+    return cur
+
+
+def _cleanup_new_entry(name, is_dir, *, dir_fd):
+    """Best-effort removal of a file or directory just created in the current step before tracking."""
+    try:
+        if is_dir:
+            os.rmdir(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _marker_parent(repo):
+    """Open the trusted checkout root, refusing a linked or writable-by-others parent."""
+    fd = os.open(str(pathlib.Path(repo)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise GenError('generator publication root is not owned and private to its writer')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _marker_present(repo):
+    fd = _marker_parent(repo)
+    try:
+        os.stat(PUBLICATION_MARKER, dir_fd=fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _require_no_marker(repo):
+    if _marker_present(repo):
+        raise GenError('generator publication is incomplete; inspect the checkout before retry')
+
+
+def _create_marker(repo):
+    """An unrecorded marker remains on any post-creation fault and blocks a later run."""
+    root_fd = _marker_parent(repo)
+    try:
+        fd = os.open(PUBLICATION_MARKER,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=root_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise GenError('generator publication marker has invalid identity')
+            return st.st_dev, st.st_ino
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def _clear_marker(repo, identity):
+    root_fd = _marker_parent(repo)
+    try:
+        st = os.stat(PUBLICATION_MARKER, dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_dev, st.st_ino) != identity:
+            raise GenError('generator publication marker identity changed')
+        os.unlink(PUBLICATION_MARKER, dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _ensure_dir_step(cur, part, prefix, created_dirs):
+    """Open or create one directory component below cur without following links, cleaning up on failed reopen."""
+    created = False
+    try:
+        os.mkdir(part, 0o700, dir_fd=cur)
+        created = True
+    except FileExistsError:
+        pass
+    try:
+        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+    except BaseException:
+        if created:
+            _cleanup_new_entry(part, True, dir_fd=cur)
+        raise
+    prefix.append(part)
+    if created:
+        tracked = False
+        try:
+            if created_dirs is not None:
+                st = os.fstat(nxt)
+                created_dirs.append((tuple(prefix), st.st_dev, st.st_ino))
+                tracked = True
+            os.fchmod(nxt, 0o700)
+        except BaseException:
+            os.close(nxt)
+            if not tracked:
+                _cleanup_new_entry(part, True, dir_fd=cur)
+            raise
+    return nxt
+
+
+def _open_dir_chain_nofollow(dest, rel_parts, created_dirs=None):
+    """Open or create each directory component below dest without following links; caller closes returned fd."""
+    cur = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    prefix = []
+    try:
+        for part in rel_parts:
+            nxt = _ensure_dir_step(cur, part, prefix, created_dirs)
+            old, cur = cur, nxt
+            os.close(old)
+    except BaseException:
+        os.close(cur)
+        raise
+    return cur
+
+
+def _unlink_verified(dest, parts, dev, ino, is_dir):
+    """Remove one newly created file or empty dir only if lstat matches its recorded (dev, ino) and type."""
+    try:
+        dir_fd = _open_existing_dir_chain_nofollow(dest, parts[:-1])
+    except OSError:
+        return
+    try:
+        st = os.lstat(parts[-1], dir_fd=dir_fd)
+        want = stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)
+        if want and st.st_dev == dev and st.st_ino == ino:
+            if is_dir:
+                os.rmdir(parts[-1], dir_fd=dir_fd)
+            else:
+                os.unlink(parts[-1], dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _rollback_created(dest, created_files, created_dirs, created_roots):
+    """Best-effort rollback of only verified newly created files and directories from a failed publication."""
+    for parts, dev, ino in reversed(created_files):
+        _unlink_verified(dest, parts, dev, ino, False)
+    for parts, dev, ino in reversed(created_dirs):
+        _unlink_verified(dest, parts, dev, ino, True)
+    for path, dev, ino in reversed(created_roots):
+        try:
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode) and st.st_dev == dev and st.st_ino == ino:
+                os.rmdir(path)
+        except OSError:
+            pass
+
+
+def _verify_preseed_entries(dest, preseed):
+    """Revalidate every pre-seeded file's regular type, non-executable mode, and SHA-256 without following links."""
+    for rel, want_sha, want_mode in preseed:
+        msg = 'pre-seed file changed during overlay: ' + ascii(rel)
+        parts = rel.split('/')
+        try:
+            dir_fd = _open_existing_dir_chain_nofollow(dest, parts[:-1])
+        except OSError as exc:
+            raise GenError(msg) from exc
+        try:
+            got_sha, got_mode, _size = _read_preseed_file(dir_fd, parts[-1], rel, MAX_FILE)
+        except (OSError, GenError) as exc:
+            raise GenError(msg) from exc
+        finally:
+            os.close(dir_fd)
+        if got_sha != want_sha or got_mode != want_mode:
+            raise GenError(msg)
+
+
+def _write_file_at(dest, rel, data, mode, created_files, created_dirs):
+    """Create one new regular file under dest without following links and record its verified (dev, ino)."""
+    parts = rel.split('/')
+    dir_fd = _open_dir_chain_nofollow(dest, parts[:-1], created_dirs)
+    try:
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            created_files.append((tuple(parts), st.st_dev, st.st_ino))
+        except BaseException:
+            os.close(fd)
+            _cleanup_new_entry(parts[-1], False, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
     with os.fdopen(fd, 'wb') as fh:
         fh.write(data)
         os.fchmod(fh.fileno(), mode)
 
 
+def _check_overlay_collisions(dest, entries, preseed):
+    """Fail closed when any generated or record path collides with an existing entry or nests beneath a pre-seeded file."""
+    preseed_paths = {p for p, _sha, _mode in preseed}
+    for rel in [e[0] for e in entries] + list(RECORD_FILES):
+        parts = rel.split('/')
+        ancestors = ['/'.join(parts[:i]) for i in range(1, len(parts))]
+        if rel in preseed_paths or any(a in preseed_paths for a in ancestors) or os.path.lexists(os.path.join(dest, *parts)):
+            raise GenError('generated path collides with existing path: ' + ascii(rel))
+
+
+def _open_fresh_dir(name, fds, parent_fd=None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    fds.append(fd)
+    return fd
+
+
+def _close_fresh_dirs(fds, original=None):
+    """Release each fd once and keep a fresh control exit active while remaining fds close."""
+    while fds:
+        fd = fds.pop()
+        try:
+            os.close(fd)
+        except BaseException as exc:
+            if original is None:
+                # The publication handler owns any remaining descriptors after the first failure.
+                raise
+            if isinstance(exc, Exception):
+                original.add_note('fresh directory close raised ' + type(exc).__name__)
+                continue
+            _close_fresh_dirs(fds, exc)
+            raise
+
+
+def _fresh_dir_identity(info):
+    return info.st_dev, info.st_ino, info.st_uid
+
+
+def _owned_fresh_dir(fd, path):
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise GenError('fresh directory has invalid identity: ' + ascii(path))
+    return info
+
+
+def _record_fresh_root(path, name, parent_fd, fresh):
+    fds, created, pending = fresh
+    fd = _open_fresh_dir(name, fds, parent_fd)
+    info = _owned_fresh_dir(fd, path)
+    created.append((path, info.st_dev, info.st_ino))
+    pending.pop()
+    return fd, _fresh_dir_identity(info)
+
+
+def _finish_fresh_root(path, name, parent_fd, parent_identity, fresh):
+    _fds, _created, pending = fresh
+    pending.append((path, name, parent_fd, parent_identity))
+    fd, identity = _record_fresh_root(path, name, parent_fd, fresh)
+    named = os.lstat(name, dir_fd=parent_fd)
+    if not stat.S_ISDIR(named.st_mode) or _fresh_dir_identity(named) != identity:
+        raise GenError('fresh directory identity changed: ' + ascii(path))
+    os.fchmod(fd, 0o700)
+    return fd, identity
+
+
+def _recover_fresh_roots(fresh, original):
+    """Reacquire a pending receipt once under the same parent and release all descriptors."""
+    fds, _created, pending = fresh
+    try:
+        if pending:
+            path, name, parent_fd, identity = pending[-1]
+            info = os.fstat(parent_fd)
+            if not stat.S_ISDIR(info.st_mode) or _fresh_dir_identity(info) != identity:
+                raise GenError('fresh directory recovery parent changed: ' + ascii(path))
+            _record_fresh_root(path, name, parent_fd, fresh)
+    except Exception as exc:
+        original.add_note('fresh directory identity recovery raised ' + type(exc).__name__)
+    except BaseException as exc:
+        _close_fresh_dirs(fds, exc)
+        raise
+    _close_fresh_dirs(fds, original)
+
+
+def _open_fresh_ancestors(directory, fds):
+    """Create only the absent steps of a trusted markerless helper's ancestor path."""
+    ancestor = pathlib.Path(directory)
+    missing = []
+    while _lstat_or_none(ancestor) is None:
+        if ancestor.name in ('', '.', '..'):
+            raise GenError('invalid fresh destination ancestor: ' + ascii(str(ancestor)))
+        missing.append(ancestor.name)
+        ancestor = ancestor.parent
+    fd = _open_fresh_dir(str(ancestor), fds)
+    for name in reversed(missing):
+        os.mkdir(name, 0o700, dir_fd=fd)
+        fd = _open_fresh_dir(name, fds, fd)
+        _owned_fresh_dir(fd, name)
+        os.fchmod(fd, 0o700)
+    return fd
+
+
+def _create_fresh_dest(dest, parent, fresh, allow_ancestors):
+    """Only directories exclusively created by this call receive a receipt and a mode change."""
+    fds, _created, _pending = fresh
+    parent_name = pathlib.Path(parent).name or '.'
+    grandparent = os.path.dirname(parent) or '.'
+    if allow_ancestors:
+        grandparent_fd = _open_fresh_ancestors(grandparent, fds)
+    else:
+        grandparent_fd = _open_fresh_dir(grandparent, fds)
+    grandparent_identity = _fresh_dir_identity(os.fstat(grandparent_fd))
+    try:
+        os.mkdir(parent_name, 0o700, dir_fd=grandparent_fd)
+    except FileExistsError:
+        parent_fd = _open_fresh_dir(parent_name, fds, grandparent_fd)
+        parent_identity = _fresh_dir_identity(os.fstat(parent_fd))
+    else:
+        parent_fd, parent_identity = _finish_fresh_root(parent, parent_name, grandparent_fd, grandparent_identity, fresh)
+    dest_name = pathlib.Path(dest).name
+    os.mkdir(dest_name, 0o700, dir_fd=parent_fd)
+    _finish_fresh_root(dest, dest_name, parent_fd, parent_identity, fresh)
+
+
+def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, fresh, allow_ancestors):
+    """Prepare dest for generated files; returns pre-seed entries when overlaying, or None."""
+    parent = os.path.dirname(dest)
+    for part in (os.path.dirname(parent), parent):
+        if os.path.islink(part):
+            raise GenError('a parent of the target is a link')
+    if allow_overlay:
+        if not os.path.lexists(dest):
+            raise GenError('pre-seed target disappeared before overlay: ' + ascii(dest))
+        preseed = scan_preseed_tree(dest)
+        if expected_preseed is not None and preseed != expected_preseed:
+            raise GenError('pre-seed tree changed before overlay')
+        _check_overlay_collisions(dest, entries, preseed)
+        return preseed
+    if os.path.lexists(dest):
+        raise GenError('target exists: ' + ascii(dest))
+    _create_fresh_dest(dest, parent, fresh, allow_ancestors)
+    return None
+
+
+def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None, records=(), publication_repo=None):
+    """Write generated files; completion records require a marker-bound first publication."""
+    dest = str(pathlib.Path(dest))
+    if any(rel in RECORD_FILES for rel, _sha, _size, _mode in entries):
+        raise GenError('completion record names cannot be generated entries')
+    if records:
+        names = [name for name, _data in records]
+        if (publication_repo is None or names != [GENERATOR_MANIFEST, GENERATOR_MD]
+                or os.path.abspath(dest) != os.path.join(os.path.abspath(publication_repo), TARGET)):
+            raise GenError('completion records require a marker-bound dashboard publication')
+    elif publication_repo is not None:
+        raise GenError('marker-bound publication requires both completion records')
+    baseline = None
+    marker_identity = None
+    if publication_repo is not None:
+        _require_no_marker(publication_repo)
+        baseline = _publication_baseline(dest, allow_overlay)
+        marker_identity = _create_marker(publication_repo)
+    created_files = []
+    created_dirs = []
+    fresh_fds, created_roots, pending_root = [], [], []
+    fresh = fresh_fds, created_roots, pending_root
+    try:
+        preseed = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, fresh, publication_repo is None)
+        _close_fresh_dirs(fresh_fds)
+        for rel, sha, _size, mode in entries:
+            data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
+            if sha256_hex(data) != sha:
+                raise GenError('a generated file changed while it was copied: ' + ascii(rel))
+            _write_file_at(dest, rel, data, int(mode, 8), created_files, created_dirs)
+        for rec_name, rec_data in records:
+            _write_file_at(dest, rec_name, rec_data, 0o644, created_files, created_dirs)
+        if preseed is not None:
+            _verify_preseed_entries(dest, preseed)
+    except BaseException as original:
+        _recover_fresh_roots(fresh, original)
+        _restore_failed_publication(dest, created_files, created_dirs, created_roots, publication_repo,
+                                    marker_identity, baseline, original)
+        raise
+    if marker_identity is not None:
+        # Terminal commit-point attempt: an interrupt here must never enter rollback.
+        _clear_marker(publication_repo, marker_identity)
+
+
+def _verify_committed_records(app, headers, entries, node_version, out):
+    """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs via bounded no-follow reads."""
+    _require_no_marker(str(app.parent.parent))
+    try:
+        raw_manifest = _read_app_file(str(app), GENERATOR_MANIFEST)
+        if raw_manifest is None:
+            raise GenError('not a regular file')
+        committed_text = raw_manifest.decode('utf-8')
+    except (GenError, UnicodeDecodeError) as exc:
+        raise GenError('cannot read the committed manifest: %s' % exc) from exc
+    committed_headers, committed = parse_manifest(committed_text)
+    if render_manifest(committed_headers, [(p, v[0], v[1], v[2]) for p, v in committed.items()]) != committed_text:
+        raise GenError('the committed manifest is not in the canonical form the generator writes')
+    diffs = compare_manifests(committed_headers, committed, headers, entries_dict(entries))
+    if diffs:
+        out.write('FAIL the generator output differs from the committed manifest\n')
+        for d in diffs:
+            out.write('  ' + d + '\n')
+        return 1
+    record_bytes = _read_app_file(str(app), GENERATOR_MD)
+    if record_bytes is None:
+        raise GenError('GENERATOR.md is missing from apps/dashboard')
+    if record_bytes != generator_md(node_version).encode():
+        raise GenError('GENERATOR.md does not match the generator record')
+    out.write('OK the generator output equals the committed manifest (%d files)\n' % len(entries))
+    return 0
+
+
+def _check_publication_app(app):
+    """Refuse linked or non-directory components before checking anything beneath them."""
+    for component in (app.parent, app):
+        st = _lstat_or_none(component)
+        if st is None:
+            return
+        if not stat.S_ISDIR(st.st_mode):
+            raise GenError('generator publication path is a link or not a directory: ' + ascii(str(component)))
+
+
 def run_generator(repo, ctx, out):
     """The `run` command. Returns the exit status."""
-    app = pathlib.Path(repo) / 'apps' / 'dashboard'
+    _require_no_marker(repo)
+    app = pathlib.Path(repo) / TARGET
+    _check_publication_app(app)
     manifest_path = app / GENERATOR_MANIFEST
-    first = not os.path.lexists(app)
-    if not first and not os.path.lexists(manifest_path):
-        raise GenError('apps/dashboard exists and has no GENERATOR.manifest; the first run needs it absent')
+    app_exists = os.path.lexists(app)
+    first = not app_exists
+    overlay = False
+    preseed = None
+    if app_exists and not os.path.lexists(manifest_path):
+        preseed = scan_preseed_tree(str(app))
+        first = True
+        overlay = True
     tarballs = verified_tarballs(ctx.fetch, ctx.cache)
     scratch = ctx.new_scratch()
     try:
@@ -744,26 +1357,14 @@ def run_generator(repo, ctx, out):
                 for d in diffs:
                     out.write('  ' + d + '\n')
                 return 1
-            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app))
-            write_new(str(manifest_path), render_manifest(headers, entries).encode())
-            write_new(str(app / GENERATOR_MD), generator_md(ctx.node_version).encode())
+            records = (
+                (GENERATOR_MANIFEST, render_manifest(headers, entries).encode()),
+                (GENERATOR_MD, generator_md(ctx.node_version).encode()),
+            )
+            copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records, repo)
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
             return 0
-        try:
-            committed_text = manifest_path.read_text(encoding='utf-8')
-            committed_headers, committed = parse_manifest(committed_text)
-        except (OSError, UnicodeDecodeError) as exc:
-            raise GenError('cannot read the committed manifest: %s' % exc)
-        if render_manifest(committed_headers, [(p, v[0], v[1], v[2]) for p, v in committed.items()]) != committed_text:
-            raise GenError('the committed manifest is not in the canonical form the generator writes')
-        diffs = compare_manifests(committed_headers, committed, headers, entries_dict(entries))
-        if diffs:
-            out.write('FAIL the generator output differs from the committed manifest\n')
-            for d in diffs:
-                out.write('  ' + d + '\n')
-            return 1
-        out.write('OK the generator output equals the committed manifest (%d files)\n' % len(entries))
-        return 0
+        return _verify_committed_records(app, headers, entries, ctx.node_version, out)
     finally:
         if not ctx.remove_scratch(scratch):
             out.write('NOTICE Podman did not confirm the removal of the generator box; the next box.py start removes it (its reaper)\n')
@@ -786,13 +1387,13 @@ def git_lines(repo, args):
 
 
 def read_tracked(repo, rev):
-    """{path: (mode, oid)} of everything under apps/dashboard in the index (rev None) or in the commit rev, and the unmerged paths."""
+    """Index or commit entries under apps/dashboard and at the reserved publication marker."""
     unmerged = []
     tracked = {}
     if rev is None:
-        raw = git_lines(repo, ['ls-files', '-s', '-z', '--', TARGET])
+        raw = git_lines(repo, ['ls-files', '-s', '-z', '--', TARGET, PUBLICATION_MARKER])
     else:
-        raw = git_lines(repo, ['ls-tree', '-r', '-z', rev, '--', TARGET])
+        raw = git_lines(repo, ['ls-tree', '-r', '-z', rev, '--', TARGET, PUBLICATION_MARKER])
     for rec in raw.split(b'\0'):
         if not rec:
             continue
@@ -817,6 +1418,21 @@ def mode_problem(record, mode, rev):
     return 'mode differs: %s (a record file is 100644, %s %s)' % (record, 'staged' if rev is None else 'committed', mode)
 
 
+def _working_tree_marker_present(repo):
+    """Inspect the marker in an admitted Git subject whose checkout path is stable."""
+    root = pathlib.Path(repo)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise GenError('generator publication root is not owned and private to its writer')
+    if not os.access(root, os.R_OK):
+        raise PermissionError('generator publication root is not readable')
+    try:
+        (root / PUBLICATION_MARKER).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def commit_check(repo, rev=None):
     """Problems (empty = the generator output is committed exactly as its manifest says). Everything is read from git objects: the
     staged blobs of the index (rev None) or the commit rev, never from the working tree; the staged manifest is the one judged and
@@ -825,6 +1441,11 @@ def commit_check(repo, rev=None):
     problems = []
     tracked, unmerged = read_tracked(repo, rev)
     problems.extend('unmerged index entry: ' + ascii(p) for p in unmerged)
+    if _working_tree_marker_present(repo):
+        problems.append('generator publication is incomplete in the working tree')
+    marker_paths = tuple(tracked) + tuple(unmerged)
+    if any(p == PUBLICATION_MARKER or p.startswith(PUBLICATION_MARKER + '/') for p in marker_paths):
+        problems.append('generator publication marker is ' + ('staged' if rev is None else 'in the commit'))
     rel_tracked = {p[len(prefix):]: v for p, v in tracked.items() if p.startswith(prefix)}
     where = 'staged' if rev is None else 'in the commit'
     if GENERATOR_MANIFEST not in rel_tracked:
@@ -871,8 +1492,11 @@ def _record_problems(repo, manifest, rel_tracked, node, problems):
         if record != generator_md(node.group(1)).encode():
             problems.append('GENERATOR.md is not the record the generator writes')
     for path in sorted(rel_tracked):
-        if path not in manifest and path not in RECORD_FILES:
-            problems.append('tracked path outside the manifest: ' + ascii(path))
+        if path in manifest or path in RECORD_FILES:
+            continue
+        if _is_preseed_relpath(path) and rel_tracked[path][0] == '100644':
+            continue
+        problems.append('tracked path outside the manifest: ' + ascii(path))
 
 
 def _index_problems(repo, manifest_blob, manifest, rel_tracked, problems):
@@ -1094,7 +1718,8 @@ def build_parser():
     p = argparse.ArgumentParser(prog='generate.py', allow_abbrev=False)
     sub = p.add_subparsers(dest='command', required=True)
     r = sub.add_parser('run')
-    r.add_argument('--repo', default=str(REPO_ROOT))
+    r.add_argument('--repo', default=None,
+                   help="assert this script's checkout (to publish elsewhere, run the reviewed script from that checkout)")
     r.add_argument('--cache', default=None, help='directory holding the two tarballs (still hash-checked)')
     r.add_argument('--image-id', default=None, help='the 64-hex local image ID (default: images.json userspace)')
     c = sub.add_parser('commit-check')
@@ -1127,12 +1752,43 @@ def _run_commit_check(args, out):
     return 1 if problems else 0
 
 
+RUN_REPO_MESSAGE = "--repo must name this script's checkout; to publish elsewhere, run the reviewed script from that checkout"
+
+
+def _check_run_repo(repo):
+    """Validate an optional checkout spelling; production uses REPO_ROOT for publication."""
+    try:
+        selected = pathlib.Path(repo).lstat()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise GenError(RUN_REPO_MESSAGE) from exc
+    expected = REPO_ROOT.lstat()
+    same_directory = (selected.st_dev, selected.st_ino) == (expected.st_dev, expected.st_ino)
+    if not (stat.S_ISDIR(selected.st_mode) and stat.S_ISDIR(expected.st_mode) and same_directory):
+        raise GenError(RUN_REPO_MESSAGE)
+
+
+def _cli_repo(args):
+    repo = args.repo if args.command in ('run', 'commit-check') else None
+    if args.command == 'run' and repo is not None and (not repo or '\0' in repo):
+        raise GenError(RUN_REPO_MESSAGE)
+    return repo
+
+
+def _run_generator_command(args, context, out):
+    if args.repo is not None:
+        _check_run_repo(args.repo)
+    # Check before context setup here, and in run_generator for direct callers.
+    _check_publication_app(REPO_ROOT / TARGET)
+    ctx = context if context is not None else default_context(args)
+    return run_generator(str(REPO_ROOT), ctx, out)
+
+
 def main(argv=None, stdout=None, context=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)
     try:
         from tools.dashboard import box
-        repo = args.repo if args.command in ('run', 'commit-check') else None
+        repo = _cli_repo(args)
         cache = args.cache if args.command == 'run' else None
         app = args.app if args.command == 'register' else None
         paths = [REPO_ROOT, __file__, os.getcwd(), repo, cache, app]
@@ -1145,8 +1801,7 @@ def main(argv=None, stdout=None, context=None):
             out.write(register_skeleton(args.app))
             return 0
         if args.command == 'run':
-            ctx = context if context is not None else default_context(args)
-            return run_generator(args.repo, ctx, out)
+            return _run_generator_command(args, context, out)
         if args.command == 'commit-check':
             return _run_commit_check(args, out)
     except GenError as exc:

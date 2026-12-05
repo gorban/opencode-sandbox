@@ -6,7 +6,10 @@
 - **Companion draft:** [Frontend Style Guide & Story Review Checklist](STYLE_GUIDE.md)
   (drafted here prior to Wave 0 Step 2 scaffolding; promoted to `apps/dashboard/STYLE_GUIDE.md` in Step 4)
 - **State:** Gate 1 walkthrough merged in [PR #319](https://github.com/gorban/opencode-sandbox/pull/319)
-  after security and general review of `259bbf67`. Step 2A awaits the prerequisites below.
+  after security and general review of `259bbf67`. Generator overlay tooling merged on `main` in
+  [PR #349](https://github.com/gorban/opencode-sandbox/pull/349) (`fab6326b`). Step 2A still awaits
+  PRD L1a Slice 1B, qualified generator artifact acquisition and cache-only launch, and qualification
+  and ruleset enrollment of the trusted dashboard check.
 - **Operator decision recorded (`2026-12-03`):** **Option A** — wait for the
   [PRD L1a](../../../prd_l1a.md) Slice 1 `registries-only` egress relay (`oc_egress/` Slice 1A merged
   in `#305`; Slice 1B supplies the `tools/dashboard/box.py` wiring).
@@ -19,7 +22,7 @@
 
 | Step | Branch / PR(s) | Owned files | Prerequisite(s) |
 |---|---|---|---|
-| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PR `#235` merged, generator overlay tooling merged, PRD L1a Slice 1B merged, and trusted dashboard check qualified and required |
+| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PR `#235` and generator overlay PR `#349` merged; still needs PRD L1a Slice 1B merged, generator artifact acquisition and cache-only launch qualified, and trusted dashboard check qualified and required |
 | **Step 2B** | `dashboard-docs` | `apps/dashboard/svelte-docs/` (lock, manifest, `sections.json`, pages) verified via second-party re-derivation and `svelte_docs.py compare` | Step 2A (`dashboard-base`) merged |
 | **Step 3** | `wave0-tech-stack-spike` (throwaway spike; retained findings & probes in docs PR) | `docs/prds/spikes/m/tech-stack/` only (never edits `apps/dashboard/`); records Shared Frontend Qualification + `devtools` Qualification + feeds UI SDK decision + Tauri Qualification handoff | Step 2A merged (plus Rust toolchain pin under `prd_f` before Tauri half runs) |
 | **Step 4** | `dashboard-foundation-finish` | Promoted Storybook framework (and `devtools` only if every Step 3 & Step 4 check passes), `GENERATOR.finish.manifest`, updated production `package-lock.json` + review stamp, two-engine Chromium + WebKit test harness, ESLint rules (`apps/dashboard/eslint-rules/`), fixture-exclusion checks, `apps/dashboard/STYLE_GUIDE.md` | Step 3 Shared Frontend Qualification must-pass checks green |
@@ -31,9 +34,8 @@
   `.github/workflows/dashboard*.yml`, `.sonarcloud.properties`, `tools/ci/sonar-project.properties`.
   Every Step 2–5 PR satisfies **Precondition 1** (touches nothing under `.github/`, `tools/dashboard/`,
   `tools/ci/`, or `.sonarcloud.properties`), verified via the GitHub PR files API command before merge.
-  If a Step 2, Step 4, or Step 5 requirement needs a tooling or CI update (for example, aligning
-  `tools/dashboard/generate.py`'s precheck for pre-existing `apps/dashboard/src/lib/{contract,fixtures}/`,
-  or adding the `jsonschema` 4.26.0 differential job and `EXPECTED_HOST` bundle diff in
+  If a Step 2, Step 4, or Step 5 requirement needs a tooling or CI update (for example, adding the
+  `jsonschema` 4.26.0 differential job and `EXPECTED_HOST` bundle diff in
   `.github/workflows/dashboard.yml`), that change is landed first as a separate reviewed tooling PR,
   never mixed into an `apps/dashboard/` PR.
 - **Shared UI contract:** `apps/dashboard/src/lib/contract/` (`49` files) and
@@ -56,10 +58,11 @@
 flowchart LR
     P235["PR #235\ndashboard-gates\n(Step 1)"] --> L1B["PRD L1a Slice 1B\nbox.py registries-only\n(uses merged #305 oc_egress)"]
     P235 --> REQ["Qualify and require:\noc-sandbox dashboard-trusted / required"]
-    P235 --> OVERLAY["Merge generator overlay tooling"]
-    L1B --> S2A["Step 2A: dashboard-base\n(sv create in scratch + zero-collision\noverlay onto apps/dashboard/)"]
+    P235 --> OVERLAY["Generator overlay tooling merged\n(PR #349)"]
+    L1B --> ACQUIRE["Qualify generator artifact acquisition\nand cache-only launch"]
+    OVERLAY --> ACQUIRE
+    ACQUIRE --> S2A["Step 2A: dashboard-base\n(sv create in scratch + zero-collision\noverlay onto apps/dashboard/)"]
     REQ --> S2A
-    OVERLAY --> S2A
     S2A --> S2B["Step 2B: dashboard-docs\n(svelte-docs snapshot + 2nd-party compare)"]
     S2A --> S3["Step 3: Tech-Stack Spike\n(docs/prds/spikes/m/tech-stack/)"]
     S3 -->|"Shared Frontend Qual PASS"| S4["Step 4: Foundation Finish\n(Storybook, 2-engine harness,\nESLint rules, STYLE_GUIDE.md)"]
@@ -86,6 +89,21 @@ configured with `--network=none` + loopback shim + per-instance UDS to the confi
 `oc_egress` L7 relay (`registries-only` allowlist, verified TLS SNI/certificate chain, ECH rejected).
 Host `npm`/`node` are never invoked directly against `apps/dashboard/`.
 
+**Stop Step 2A at generator artifact acquisition.** Both pinned tarballs, `sv@1.7.1` and
+`@sveltejs/sv-utils@1.1.4`, must be supplied through the qualified `registries-only` relay under the
+[Wave 0 egress decision](../../../prd_m.md#wave-0-egress-relay). Slice 1B R11 (`007b902a`) has no
+supported command to acquire those tarballs. Step 2A depends on a separate post-Slice-1B PR owned
+by Common Egress Relay & Credential Broker to add relay-backed acquisition and verified handover
+into the generator cache. Generation also requires an established cache-only launch path that
+prevents host egress and fails if either artifact is missing or invalid. The merged
+`generate.py run` CLI lacks a supported cache-only mode. A missing or nonregular cache entry
+triggers direct host HTTPS before the offline generator box starts, including when `--cache` is
+set. Preserve the pinned SHA-512 SRI and SHA-256 checks before extraction.
+
+The qualified launch must invoke the reviewed `tools/dashboard/generate.py` from the intended
+checkout root. Optional `--repo` only asserts the checkout that contains the script. Publication is
+bound to that checkout.
+
 ```text
 procedure seed_dashboard_base():
     # Pre-existing files under apps/dashboard/ MUST be strictly limited to the merged
@@ -106,9 +124,10 @@ procedure seed_dashboard_base():
     assert_no_extra_seed_entries_or_links()
     assert trusted_dashboard_check_qualified_and_required("oc-sandbox dashboard-trusted / required")
     assert l1a_slice1b_registries_only_active()
-    assert generator_overlay_tooling_merged()
+    assert checkout_includes_generator_overlay("fab6326b")
 
-    # 1. Generate the stock skeleton in clean scratch directories without installing.
+    # 1. Once artifact acquisition and cache-only launch are qualified, generate the stock
+    #    skeleton in clean scratch directories without installing.
     #    - Exact pinned tool: sv@<pinned_exact_version> (e.g., 1.7.1, subject to 7-day cooldown)
     #    - Template: minimal, TypeScript
     #    - Base add-ons ONLY: eslint, prettier, vitest (unit+component), playwright,
@@ -120,7 +139,6 @@ procedure seed_dashboard_base():
     # 2. The host driver runs the generator twice in confined boxes, compares the outputs,
     #    captures the generated manifest, and publishes only generated paths after checking
     #    for collisions. It writes GENERATOR.md and GENERATOR.manifest before manual edits.
-    run_host_driver("tools/dashboard/generate.py run --repo <checkout>")
     # Recompare every tracked seed path's working-tree bytes, type and mode to the
     # pinned base Git blob/entry. Separately compare the staged tree (git write-tree)
     # or committed tree IDs to the same base. Neither tree check substitutes for the
@@ -174,10 +192,12 @@ verify with `tools/dashboard/svelte_docs.py compare` from a `main` checkout.
 
 | Failure | Behavior (fail closed) | Recovery |
 |---|---|---|
-| Seeded app before the overlay tooling lands | The generator on `main` refuses the first run | Wait for the separately reviewed overlay PR to merge and update the checkout |
+| Seeded app in a checkout that predates overlay PR `#349` | The older generator refuses the first run | Use a checkout that includes `fab6326b` |
+| `generate.py run --repo` names a different checkout | The selector refuses before generator setup | Use the qualified cache-only path with the reviewed script from the intended checkout root |
+| Either pinned tarball is unavailable through the qualified relay, or the cache-only launch path is missing | Stop before invoking the generator | Resume once both relay-supplied artifacts and a qualified cache-only launch path are available |
 | A tracked seed file differs in working-tree bytes, type or mode from the pinned pre-generation base, or the staged/committed seed tree differs | Refuse before generation or after overlay; no seed preservation claim from `git write-tree` alone | Preserve dirty and untracked work without reset or cleanup; inspect the mismatch, coordinate with Shared UI contract if needed, and retry only from a verified checkout |
 | Unexpected files in `apps/dashboard/` or a generator path collision with `src/lib/{contract,fixtures}/` | Precheck or collision check refuses before overlay | Inspect unexpected entries and preserve existing work. Coordinate a path collision with Shared UI contract before retrying |
-| Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run `generate.py` and `gate.py` |
+| Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run generation through the qualified cache-only path and re-run `gate.py` |
 | Candidate lockfile fails 7-day `--before` cooldown, OSV advisory, licence check, or non-registry spec | `lock_review.py` fails; zero packages installed | Pick newest version passing `--before` or wait for cooldown; never bypass with unreviewed override |
 | Precondition 1 check detects edit to `.github/`, `tools/dashboard/`, `tools/ci/`, or `.sonarcloud.properties` | Merge blocked | Split tooling changes into their own reviewed PR first |
 
@@ -194,6 +214,7 @@ Step 3 follows the spike rules in `AGENTS.md`: all scratch builds live under
 ```text
 procedure run_tech_stack_spike():
     # A. Manifest reproducibility proof
+    # Use the pinned tarballs supplied through the qualified relay and the cache-only launch from Step 2A.
     rerun_pinned_sv_create_in_scratch()
     diff = compare_tree_to("apps/dashboard/GENERATOR.manifest")
     if diff is not empty:
@@ -235,7 +256,7 @@ procedure run_tech_stack_spike():
 
 | # | Requirement (`prd_m3a3`) | Verification & pass criterion |
 |---|---|---|
-| 1 | Manifest rerun + frozen install | Byte-for-byte match against `apps/dashboard/GENERATOR.manifest`; offline frozen install from `apps/dashboard/package-lock.json` exits 0 |
+| 1 | Manifest rerun + frozen install | Rerun with the pinned tarballs supplied through the qualified relay and the cache-only launch from Step 2A. Compare byte-for-byte against `apps/dashboard/GENERATOR.manifest`. Offline frozen install from `apps/dashboard/package-lock.json` exits 0 |
 | 2 | Static client-rendered build | `adapter-static` emits `build/200.html` + `build/_app/**` with `ssr = false`, zero server files, zero runtime Node server |
 | 3 | Enforcing CSP in Chromium & WebKit | Serve static build with enforcing header (`default-src 'none'; script-src 'self' 'sha256-<bootstrap>'; style-src 'self'; img-src 'self'; font-src 'none'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`). Navigate startup + multi-route transitions in Playwright **Chromium** AND **WebKit** with `securitypolicyviolation` listener + console error trap: **0 violations**. Includes SvelteKit 3 route-announcer check: if `@sveltejs/kit/src/runtime/components/root.svelte` still emits an inline style on the announcer, verify exact SHA-256 hash-pinned Vite pre-transform (Choice FF-3) moves it to scoped CSS and fails closed on upstream hash drift |
 | 4 | Storybook framework comparison | Compare `variant_sb_kit` ("Storybook for SvelteKit") vs `variant_sb_vite` ("Storybook for Svelte & Vite") via directly pinned `create-storybook@<exact>` (plus pinned `@types/node`) on SvelteKit 3 + Svelte 5 with `experimental.async: true` in ONE shared `vite.config.ts`. Both variants must render an `await`-using async component story without SvelteKit `$app/*` imports. Select whichever shares `vite.config.ts` with the fewest departures from stock (expected winner: **Storybook for Svelte & Vite**, since SG-01 prohibits `$app/*` imports below routes). If neither works -> **FAIL qualification** (no standing fallback) |

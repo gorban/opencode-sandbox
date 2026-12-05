@@ -1,6 +1,7 @@
 """Offline contracts for shared named-provider admission and original-worker handoff."""
 
 from array import array
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import ctypes
@@ -8,11 +9,14 @@ import errno
 from hashlib import sha256
 import json
 import os
+import select
 import socket
-from threading import Event, Lock, Thread
+import stat
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread, current_thread
 import time
 from traceback import format_exception
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -21,6 +25,7 @@ from oc_google.text_protocol import MAX_HTTP_BODY
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
+from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers import ordinary_first_dispatch as first_dispatch
 from oc_providers import ordinary_first_request, prepared_route
 from oc_providers.catalog import (
@@ -75,6 +80,8 @@ from oc_providers.prepared_route import (
 )
 from oc_providers import ordinary_composer as composer
 from oc_providers import ordinary_generation_switch as switch
+from oc_providers import ordinary_installed_acquisition as acquisition
+from oc_providers import ordinary_installed_client as installed_client
 from oc_providers import ordinary_selected_route, worker_handoff
 from oc_providers.worker_handoff import (
     WorkerHandoffError,
@@ -82,6 +89,7 @@ from oc_providers.worker_handoff import (
     receive_original_worker,
     send_original_worker,
 )
+from tests.test_exposure_accounting import _ReservationCase
 
 
 def ready(kind, label, models, exposure_hold=None):
@@ -1286,7 +1294,9 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertIs(sealed.ref, case.grant.reference)
                 self.assertEqual(sealed.pins, case.pins)
                 self.assertEqual(sealed.prepared, case.prepared)
-                self.assertEqual(set(sealed.__slots__), {"verified", "pins", "prepared", "grant", "ref"})
+                self.assertEqual(set(sealed.__slots__), {
+                    "verified", "pins", "prepared", "sample", "body_readback", "grant", "ref",
+                })
                 for value in (case.dispatch, sealed, case.pins, case.prepared, sealed.verified):
                     self.assertEqual(repr(value), f"{type(value).__name__}(<redacted>)")
                 self.assertEqual([call.args[1] for call in case.current.call_args_list],
@@ -1640,6 +1650,57 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
                 case.dispatch.close()
                 self.assertEqual(case.grant.retire.call_count, int(adopted))
 
+    def test_initial_callbacks_recheck_pid_before_each_state_publication(self):
+        parent = os.getpid()
+
+        case = self.make_dispatch()
+        take = case.composed.session.take_submission
+        pid = Mock(return_value=parent)
+
+        def drift_after_take(owner):
+            result = take(owner)
+            pid.return_value = parent + 1
+            return result
+
+        with patch.object(first_dispatch, "getpid", pid), \
+                patch.object(case.composed.session, "take_submission", side_effect=drift_after_take):
+            self.assert_refuses(case.start)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.assertTrue(case.dispatch._active)
+
+        case = self.make_dispatch()
+        case.start()
+        require_prepared = case.grant.require_prepared
+        pid = Mock(return_value=parent)
+
+        def drift_after_grant(*args):
+            result = require_prepared(*args)
+            pid.return_value = parent + 1
+            return result
+
+        with patch.object(first_dispatch, "getpid", pid), \
+                patch.object(case.grant, "require_prepared", side_effect=drift_after_grant):
+            self.assert_refuses(case.ready)
+        self.assertIs(type(case.dispatch._state), first_dispatch._Started)
+        case.grant.retire.assert_not_called()
+
+        case = self.make_dispatch()
+        case.start()
+        case.ready()
+        verify = first_dispatch.verify_ordinary_first_request
+        pid = Mock(return_value=parent)
+
+        def drift_after_verify(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            pid.return_value = parent + 1
+            return result
+
+        with patch.object(first_dispatch, "getpid", pid), \
+                patch.object(first_dispatch, "verify_ordinary_first_request", side_effect=drift_after_verify):
+            self.assert_refuses(case.capture)
+        self.assertIs(type(case.dispatch._state), first_dispatch._Ready)
+        case.grant.retire.assert_not_called()
+
     def test_grant_reentry_does_not_reacquire_fence_even_if_nested_refusal_is_swallowed(self):
         for adopted in (False, True):
             for swallow in (False, True):
@@ -1802,6 +1863,938 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
         self.assert_refuses(case.dispatch.close)
         self.assert_closed(case)
         case.grant.retire.assert_called_once_with()
+
+
+class _FirstWriteWitness:
+    def __init__(self, head):
+        self.head = head
+        self.phases = []
+
+    def readback(self):
+        self.phases.append("readback")
+        return self.head
+
+    def prepare(self, proposal):
+        self.phases.append("prepare")
+        if self.head != proposal.base:
+            raise AssertionError("reservation base changed")
+        self.head = reservation._WitnessHead(reservation._Phase.PREPARED_BLOCKING, proposal, "8" * 64)
+        return self.head
+
+    def complete(self, prepared):
+        self.phases.append("complete")
+        if self.head != prepared:
+            raise AssertionError("reservation preparation changed")
+        self.head = replace(prepared, phase=reservation._Phase.RECORDED_UNRESOLVED,
+                            commit_id="9" * 64)
+        return self.head
+
+
+class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
+    def make_write(self, kind="google", *, witness=True):
+        mode = DiscoveryUiMode.FULL if kind == "google" else DiscoveryUiMode.MINI
+        composed, approval, submitted = self.make_composed(kind, mode)
+        case = _FirstDispatchCase(
+            composed, approval, submitted, self.make_worker_target(), self.wire(self.request_body()),
+        )
+        case.samples.update(write_preflight=case.moment(320), write_return=case.moment(450))
+        operation = "a" * 64
+        stop = Event()
+        grant_fence, outer_guard, canonical_guard = Lock(), Lock(), Lock()
+        cell = first_dispatch._FirstWriteScopeCell(
+            first_dispatch._FirstWriteScopeState(True, operation, approval.binding),
+        )
+        checker = first_dispatch._FenceFirstWriteCurrent(
+            approval.binding, operation, os.getpid(), current_thread(),
+            stop, cell,
+        )
+        case.grant = PreparedRouteGrant(
+            approval.binding, fence=grant_fence, pending_stop=stop,
+            current_binding=checker, deadline=time.monotonic() + 30,
+        )
+        case.start()
+        case.ready()
+        boundary = case.raw.index(b"\r\n\r\n") + 4
+        body = case.raw[boundary:]
+        transfer_commitment = sha256(b"original transfer-a").hexdigest()
+        body_readback = first_dispatch._OriginalWorkerBodyReadback(
+            "body-observation", "body-observer", transfer_commitment,
+            approval.request_id, approval.event_id, case.observed.transfer_id,
+            approval.binding, sha256(case.raw).hexdigest(), boundary, len(case.raw), sha256(body).hexdigest(),
+        )
+        if witness:
+            case.capture(body_readback=body_readback)
+        else:
+            case.capture()
+
+        archive = _ReservationCase(self.enterContext(ExitStack()))
+        packet = (b'{"provider":"google","model":"shared","text":"caf\xc3\xa9 sandbox"}'
+                  if kind == "google" else
+                  b'{"provider":"claude","model":"shared","text":"caf\xc3\xa9 sandbox"}')
+        packet_digest = sha256(packet).hexdigest()
+        grant_commitment = first_dispatch._grant_commitment(case.grant.reference)
+        intent = replace(
+            archive.intent, route=approval.binding, operation=operation, owner=case.pins.owner_instance,
+            grant_commitment=grant_commitment,
+            submission_commitment=sha256(b"consumed submission").hexdigest(),
+            retirement_commitment=sha256(b"discovery retirement").hexdigest(),
+            custody_commitment=sha256(b"worker custody").hexdigest(),
+            worker_body_sha256=body_readback.body_sha256,
+            worker_transfer_commitment=transfer_commitment,
+        )
+        endpoint = sha256(b"owned endpoint").hexdigest()
+        transport_identity = sha256(b"owned transport").hexdigest()
+        transform = sha256(b"transport transform").hexdigest()
+        archive.intent = intent
+        archive.approved = reservation._ApprovedWire(packet_digest, len(packet), "egress-owner", endpoint, True)
+        archive.witness = _FirstWriteWitness(archive.prior)
+        archive.authority = replace(
+            archive.authority, intent=intent, wire=archive.approved, cutoff=case.pins.cutoff,
+        )
+        tick = 320
+        def clock():
+            nonlocal tick
+            tick += 1
+            return case.moment(tick)
+
+        def current(authority):
+            return reservation._Current(authority, clock(), False)
+
+        def check_continuity():
+            self.assertTrue(outer_guard.locked())
+            self.assertTrue(grant_fence.locked())
+            self.assertTrue(canonical_guard.locked())
+            case.dispatch._write_guard(case.dispatch._state)
+
+        continuity = first_dispatch._FirstWriteContinuity(
+            check_continuity, archive.witness.readback, archive.witness.prepare, archive.witness.complete,
+        )
+        leaf = reservation.HeldExposureAppend._from_owner(
+            archive.authority, require_current=current, measure=archive.measure, continuity=continuity,
+        )
+        effects = []
+        release_count = []
+        accepted_at = []
+        def acquire():
+            if not canonical_guard.acquire(blocking=False):
+                raise AssertionError("canonical loan acquired twice")
+            def release():
+                release_count.append(True)
+                canonical_guard.release()
+            def readback():
+                return first_dispatch._LoanRelease("attempt-a", operation, "loan-a", not canonical_guard.locked())
+            return first_dispatch._BorrowedLoan(leaf, "loan-a", release, readback)
+
+        def sink(buffer):
+            effects.append(buffer)
+            accepted_at.append(clock())
+            return len(buffer)
+
+        def acceptance():
+            return first_dispatch._ProviderWriteAcceptance(
+                "acceptance-observer", "acceptance-a", "attempt-a", operation,
+                endpoint, transport_identity, transform, packet_digest, len(packet), accepted_at[0],
+            )
+
+        phase_calls = []
+        def check_phase(phase):
+            nonlocal tick
+            phase_calls.append(phase)
+            self.assertTrue(outer_guard.locked())
+            self.assertEqual(grant_fence.locked(), phase in ("reservation_entry", "known_loan", "sink_entry"))
+            if phase == "acceptance":
+                tick = max(tick, 450)
+
+        handoffs = (sha256(b"original ACP handoff").hexdigest(),) if kind == "google" else (
+            sha256(b"original SDK handoff").hexdigest(), sha256(b"native holder handoff").hexdigest(),
+        )
+        ports = first_dispatch._FirstWritePorts(
+            acquire, leaf, leaf._current, leaf._measure, leaf._continuity,
+            sink, acceptance, clock, check_phase,
+        )
+        held = first_dispatch._HeldFirstWrite(
+            case.pins.owner_instance, "holder-a", "attempt-a", operation,
+            approval.binding, approval.request_id, approval.event_id,
+            case.observed.transfer_id, transfer_commitment, body_readback,
+            case.grant, case.grant.reference, grant_commitment, grant_fence, outer_guard, canonical_guard,
+            checker, cell, stop, archive.binding, intent, intent.cohort, intent.reserved_usage,
+            approval.binding.registration.generation, endpoint, transport_identity, transform,
+            "egress-owner", packet_digest, len(packet), "application-observer", "application-observation",
+            "acceptance-observer", handoffs, case.pins.cutoff, ports,
+        )
+        observed = first_dispatch._ObservedApplication(
+            "application-observation", "application-observer", held.owner_instance, held.holder,
+            held.attempt, held.operation, held.request_id, held.event_id, held.binding,
+            held.credential_generation, held.transfer_id, held.transfer_commitment,
+            held.grant_commitment, held.endpoint_commitment, held.transport_identity,
+            held.transport_transform, case.observed.request_sha256, body_readback.body_sha256,
+            case.dispatch._state.verified.prompt_sha256,
+            handoffs, packet_digest, len(packet), approval.binding.model,
+            first_dispatch._ApplicationScope.PRE_WRITE_PROVIDER_APPLICATION_PLAINTEXT,
+            first_dispatch._ApplicationPhase.FIRST_INFERENCE,
+            first_dispatch._ApplicationShape.SINGLE_LITERAL_TEXT, True, 0, 0, 1, 0,
+        )
+        offer = first_dispatch._FirstWriteOffer(packet, len(packet), packet_digest)
+        return case, held, offer, observed, outer_guard, archive, effects, release_count, phase_calls
+
+    def test_one_real_grant_reservation_release_and_sink_for_gemini_and_claude(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write(kind)
+                with outer:
+                    receipt = case.dispatch.write_first(held, offer, observed)
+                self.assertIs(type(receipt), first_dispatch._FirstWriteReceipt)
+                self.assertEqual(receipt.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertEqual(receipt.provider_application_sha256, offer.packet_sha256)
+                self.assertEqual(effects, [offer.packet])
+                self.assertEqual(releases, [True])
+                self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry",
+                                          "known_loan", "sink_entry", "acceptance"])
+                self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_nonwrite_states_and_unwitnessed_capture_refuse_before_any_effect(self):
+        states = (
+            first_dispatch._Status.FRESH, first_dispatch._Status.CLOSED,
+            object.__new__(first_dispatch._Started), object.__new__(first_dispatch._Ready),
+            object.__new__(first_dispatch._ReplacementSealed),
+        )
+        for state in states:
+            with self.subTest(state=type(state).__name__):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                case.dispatch._state = state
+                with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, state)
+                self.assertEqual((effects, releases, phases), ([], [], []))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+        case, held, offer, observed, outer, _, effects, releases, phases = self.make_write(witness=False)
+        with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+            case.dispatch.write_first(held, offer, observed)
+        self.assertIs(type(case.dispatch._state), first_dispatch._Sealed)
+        self.assertEqual((effects, releases, phases), ([], [], []))
+        case.dispatch.close()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        self.assertTrue(case.grant._spent)
+
+    def test_crossed_offer_observation_and_held_scope_refuse_before_grant(self):
+        cases = (
+            ("offered bytes", lambda h, o, v: (h, replace(o, packet=o.packet + b' '), v)),
+            ("offered count", lambda h, o, v: (h, replace(o, declared_size=True), v)),
+            ("crossed holder", lambda h, o, v: (h, o, replace(v, holder="other-holder"))),
+            ("wrong model", lambda h, o, v: (h, o, replace(v, model="other-model"))),
+            ("tool declaration", lambda h, o, v: (h, o, replace(v, tool_free=False))),
+            ("extra request", lambda h, o, v: (h, o, replace(v, extra_provider_request_count=1))),
+            ("foreign endpoint", lambda h, o, v: (h, o, replace(v, endpoint_commitment="f" * 64))),
+            ("untrusted body", lambda h, o, v: (replace(h, body_readback=replace(
+                h.body_readback, body_sha256="f" * 64)), o, v)),
+            ("grant alias", lambda h, o, v: (replace(h, grant_fence=h.outer_guard), o, v)),
+        )
+        for label, change in cases:
+            with self.subTest(label=label):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                held, offer, observed = change(held, offer, observed)
+                sealed = case.dispatch._state
+                with outer, self.assertRaises(ProviderIntegrityError):
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, sealed)
+                self.assertEqual((effects, releases, phases), ([], [], []))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_canonical_loan_cutoff_matches_before_dispatch_and_after_acquisition(self):
+        for phase in ("before_dispatch", "known_loan"):
+            with self.subTest(phase=phase):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                leaf = held.ports.expected_held
+                shifted_authority = replace(leaf._authority, cutoff=case.moment(501))
+                sealed = case.dispatch._state
+                original_phase = held.ports.check_phase
+                def change_after_acquisition(current_phase):
+                    original_phase(current_phase)
+                    if current_phase == "known_loan":
+                        leaf._authority = shifted_authority
+
+                if phase == "before_dispatch":
+                    leaf._authority = shifted_authority
+                else:
+                    held = replace(held, ports=replace(held.ports, check_phase=change_after_acquisition))
+                with patch.object(case.grant, "dispatch_once", wraps=case.grant.dispatch_once) as dispatch, \
+                        patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+                    if phase == "before_dispatch":
+                        with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                            case.dispatch.write_first(held, offer, observed)
+                        dispatch.assert_not_called()
+                        retire.assert_not_called()
+                        self.assertIs(case.dispatch._state, sealed)
+                        self.assertEqual((releases, phases), ([], []))
+                    else:
+                        with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                            case.dispatch.write_first(held, offer, observed)
+                        dispatch.assert_called_once()
+                        retire.assert_called_once_with()
+                        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                        self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.RELEASED)
+                        self.assertEqual(releases, [True])
+                        self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry", "known_loan"])
+                self.assertEqual(effects, [])
+                self.assertEqual(archive.witness.phases, [])
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+                self.assertFalse(held.canonical_guard.locked())
+
+    def test_substituted_continuity_methods_and_lookup_refuse_before_any_witness_effect(self):
+        for method in ("readback", "prepare", "complete", "foreign_self", "dynamic_lookup"):
+            for phase in ("preflight", "known_loan"):
+                with self.subTest(method=method, phase=phase), ExitStack() as substitutions:
+                    case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                    continuity_type = type(held.ports.held_continuity)
+                    called = Mock(side_effect=AssertionError("untrusted continuity method was invoked"))
+                    if method == "foreign_self":
+                        name = "readback"
+                        substitute = MethodType(continuity_type.readback, object())
+                    elif method == "dynamic_lookup":
+                        name = "__getattribute__"
+                        def substitute(adapter, field):
+                            if field in ("readback", "prepare", "complete"):
+                                return called
+                            return object.__getattribute__(adapter, field)
+                    else:
+                        name, substitute = method, called
+
+                    original_phase = held.ports.check_phase
+                    def substitute_inside_loan(current_phase):
+                        original_phase(current_phase)
+                        if current_phase == "known_loan":
+                            substitutions.enter_context(patch.object(continuity_type, name, substitute))
+
+                    if phase == "preflight":
+                        substitutions.enter_context(patch.object(continuity_type, name, substitute))
+                        refusal = "^ordinary_first_dispatch_refused$"
+                    else:
+                        held = replace(held, ports=replace(held.ports, check_phase=substitute_inside_loan))
+                        refusal = "^ordinary_first_write_uncertain$"
+                    with outer, self.assertRaisesRegex(ProviderIntegrityError, refusal):
+                        case.dispatch.write_first(held, offer, observed)
+                    called.assert_not_called()
+                    self.assertFalse(held.ports.expected_held._used)
+                    self.assertEqual(archive.witness.phases, [])
+                    self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+                    self.assertEqual(effects, [])
+                    if phase == "preflight":
+                        self.assertEqual((phases, releases), ([], []))
+                        self.assertFalse(case.grant._spent)
+                    else:
+                        self.assertEqual(releases, [True])
+                        self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.RELEASED)
+                        self.assertTrue(case.grant._spent)
+
+    def test_preflight_rewind_retires_once_without_reservation(self):
+        case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+        case.current.side_effect = lambda _pins, phase, _prepared: (
+            case.moment(299) if phase == "write_preflight" else case.samples[phase]
+        )
+        with patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+            with outer, self.assertRaises(first_dispatch._FirstWriteRefused):
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_called_once_with()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+        self.assertEqual((effects, releases, phases), ([], [], ["preflight"]))
+
+    def test_first_write_refuses_dispatch_and_retirement_when_outer_or_canonical_guard_drifts(self):
+        for phase in ("preflight", "grant_entry"):
+            for changed_guard in ("outer", "canonical"):
+                with self.subTest(phase=phase, guard=changed_guard):
+                    case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                    canonical = held.canonical_guard
+                    original = held.ports.check_phase
+
+                    def change_guard(current_phase):
+                        original(current_phase)
+                        if current_phase != phase:
+                            return
+                        if changed_guard == "outer":
+                            outer.release()
+                        else:
+                            self.assertTrue(canonical.acquire(blocking=False))
+                        if phase == "preflight":
+                            raise RuntimeError("synthetic first-write guard loss")
+
+                    held = replace(held, ports=replace(held.ports, check_phase=change_guard))
+                    outer.acquire()
+                    try:
+                        with (
+                            patch.object(case.grant, "dispatch_once", side_effect=AssertionError) as dispatch,
+                            patch.object(case.grant, "retire", wraps=case.grant.retire) as retire,
+                        ):
+                            with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                                case.dispatch.write_first(held, offer, observed)
+                            dispatch.assert_not_called()
+                            retire.assert_not_called()
+                    finally:
+                        if canonical.locked():
+                            canonical.release()
+                        if outer.locked():
+                            outer.release()
+                    self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                    self.assertFalse(case.grant._spent)
+                    self.assertEqual((effects, releases), ([], []))
+                    self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_unknown_loan_entry_quarantines_without_guessing_a_close_or_retirement(self):
+        case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+        def unavailable():
+            raise RuntimeError("borrow uncertain")
+        held = replace(held, ports=replace(held.ports, acquire_loan=unavailable))
+        with patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+            with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertEqual(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+        self.assertEqual((effects, releases), ([], []))
+        with self.assertRaises(first_dispatch._FirstWriteUncertain):
+            case.dispatch.close()
+        with self.assertRaises(first_dispatch._FirstWriteUncertain):
+            case.dispatch.write_first(held, offer, observed)
+        self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry"])
+
+    def test_known_loan_release_failure_preserves_uncertainty_and_zero_sink(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        original = held.ports.acquire_loan
+        def acquire():
+            loan = original()
+            def interrupted_release():
+                loan.release()
+                raise RuntimeError("release readback unavailable")
+            return replace(loan, release=interrupted_release)
+        held = replace(held, ports=replace(held.ports, acquire_loan=acquire))
+        with patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+            with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertEqual(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assertEqual(releases, [True])
+        self.assertEqual(effects, [])
+        self.assertNotEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_loan_cleanup_propagates_first_control_interruption(self):
+        for phase in ("release", "readback"):
+            for initial in (RuntimeError("synthetic record refused"), SystemExit(71)):
+                with self.subTest(phase=phase, initial=type(initial).__name__):
+                    case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                    acquire = held.ports.acquire_loan
+                    interruption = KeyboardInterrupt("synthetic loan cleanup interrupted")
+                    expected = interruption if isinstance(initial, Exception) else initial
+
+                    def interrupt_loan_cleanup():
+                        loan = acquire()
+                        original = getattr(loan, phase)
+
+                        def interrupt():
+                            original()
+                            raise interruption
+
+                        return replace(loan, **{phase: interrupt})
+
+                    held = replace(held, ports=replace(held.ports, acquire_loan=interrupt_loan_cleanup))
+                    with (
+                        patch.object(reservation, "record_possible_send", side_effect=initial) as record,
+                        patch.object(case.grant, "retire", wraps=case.grant.retire) as retire,
+                        outer,
+                    ):
+                        with self.assertRaises(type(expected)) as raised:
+                            case.dispatch.write_first(held, offer, observed)
+                        record.assert_called_once()
+                        retire.assert_not_called()
+                    self.assertIs(raised.exception, expected)
+                    self.assertTrue(raised.exception.__suppress_context__)
+                    self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                    self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+                    self.assertEqual((effects, releases), ([], [True]))
+                    self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_ordinary_record_and_loan_cleanup_failures_keep_uncertainty(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        acquire = held.ports.acquire_loan
+
+        def unavailable_readback():
+            loan = acquire()
+            readback = Mock(side_effect=OSError("synthetic loan readback unavailable"))
+            return replace(loan, readback=readback)
+
+        held = replace(held, ports=replace(held.ports, acquire_loan=unavailable_readback))
+        with (
+            patch.object(reservation, "record_possible_send", side_effect=OSError("synthetic record refused")),
+            patch.object(case.grant, "retire", wraps=case.grant.retire) as retire,
+            outer,
+        ):
+            with self.assertRaises(first_dispatch._FirstWriteUncertain) as raised:
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertTrue(raised.exception.__suppress_context__)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assertEqual((effects, releases), ([], [True]))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_retains_verified_record_on_stop_but_refuses_invalid_or_foreign_receipt(self):
+        for mode in ("verified", "invalid", "foreign"):
+            with self.subTest(mode=mode):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                original = reservation.record_possible_send
+                pid = Mock(return_value=os.getpid())
+
+                def record_and_stop(*args):
+                    record = original(*args)
+                    held.stop.set()
+                    if mode == "foreign":
+                        pid.return_value += 1
+                    if mode == "invalid":
+                        return replace(record, operation="b" * 64)
+                    return record
+
+                with (
+                    patch.object(reservation, "record_possible_send", side_effect=record_and_stop),
+                    patch.object(first_dispatch, "getpid", pid),
+                    outer,
+                ):
+                    expected = ProviderIntegrityError if mode == "foreign" else first_dispatch._FirstWriteUncertain
+                    with self.assertRaises(expected):
+                        case.dispatch.write_first(held, offer, observed)
+                    self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                    self.assertEqual(effects, [])
+                    if mode == "foreign":
+                        attempt = case.dispatch._state
+                        self.assertIs(type(attempt), first_dispatch._Attempting)
+                        self.assertIsNone(attempt.recorded)
+                        self.assertIsNone(case.dispatch._quarantine)
+                        self.assertEqual(releases, [])
+                        pid.return_value = os.getpid()
+                        attempt.loan.release()
+                    else:
+                        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                        self.assertFalse(case.dispatch._quarantine.sink_may_have_begun)
+                        expected_receipt = archive.witness.head.commit_id if mode == "verified" else None
+                        self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, expected_receipt)
+                        self.assertEqual(releases, [True])
+
+    def test_partial_sink_and_acceptance_mismatch_keep_the_durable_prefix(self):
+        for fault in ("short", "acceptance"):
+            with self.subTest(fault=fault):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                if fault == "short":
+                    def short_sink(packet):
+                        effects.append(packet)
+                        return len(packet) - 1
+                    held = replace(held, ports=replace(held.ports, sink=short_sink))
+                else:
+                    original = held.ports.observe_acceptance
+                    held = replace(held, ports=replace(
+                        held.ports, observe_acceptance=lambda: replace(original(), accepted_count=False),
+                    ))
+                with patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+                    with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                        case.dispatch.write_first(held, offer, observed)
+                    retire.assert_called_once_with()
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertEqual(effects, [offer.packet])
+                self.assertEqual(releases, [True])
+                self.assertNotEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_swallowed_reentry_after_a_sink_attempt_never_yields_a_receipt(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        def reentering_sink(packet):
+            effects.append(packet)
+            with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                case.dispatch.close()
+            return len(packet)
+        held = replace(held, ports=replace(held.ports, sink=reentering_sink))
+        with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+            case.dispatch.write_first(held, offer, observed)
+        self.assertEqual(case.dispatch._violations, 1)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertEqual(effects, [offer.packet])
+        self.assertEqual(releases, [True])
+        self.assertNotEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_swallowed_reentry_during_release_leaves_custody_unknown(self):
+        case, held, offer, observed, outer, _, effects, releases, _ = self.make_write()
+        original = held.ports.acquire_loan
+        def acquire():
+            loan = original()
+            def release_then_reenter():
+                loan.release()
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    case.dispatch.close()
+            return replace(loan, release=release_then_reenter)
+        held = replace(held, ports=replace(held.ports, acquire_loan=acquire))
+        with patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+            with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertEqual(case.dispatch._violations, 1)
+        self.assertEqual(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assertEqual((effects, releases), ([], [True]))
+
+    def test_first_write_rechecks_scope_after_the_final_pre_sink_clock(self):
+        for changes in ({"active": False}, {"operation": "b" * 64}):
+            with self.subTest(changes=changes):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                original = held.ports.clock
+
+                def clock():
+                    moment = original()
+                    if phases and phases[-1] == "sink_entry":
+                        self.assertTrue(held.grant_fence.locked())
+                        self.assertFalse(held.canonical_guard.locked())
+                        held.scope_cell.state = replace(held.scope_cell.state, **changes)
+                    return moment
+
+                held = replace(held, ports=replace(held.ports, clock=clock))
+                with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertFalse(case.dispatch._quarantine.sink_may_have_begun)
+                self.assertEqual(case.dispatch._quarantine.durable_spend_receipt, archive.witness.head.commit_id)
+                self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                self.assertEqual((effects, releases), ([], [True]))
+
+    def test_primary_interrupt_at_sink_retains_identity_and_the_attempt(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        stop = KeyboardInterrupt()
+        def interrupt(packet):
+            effects.append(packet)
+            raise stop
+        held = replace(held, ports=replace(held.ports, sink=interrupt))
+        with outer, self.assertRaises(KeyboardInterrupt) as caught:
+            case.dispatch.write_first(held, offer, observed)
+        self.assertIs(caught.exception, stop)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertEqual((effects, releases), ([offer.packet], [True]))
+        self.assertNotEqual(archive.witness_file.read_bytes(), archive.base)
+
+
+    def test_malformed_exact_type_offer_refuses_without_consuming_the_seal(self):
+        case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+        sealed = case.dispatch._state
+        malformed = object.__new__(first_dispatch._FirstWriteOffer)
+        with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$") as refusal:
+            case.dispatch.write_first(held, malformed, observed)
+        self.assertTrue(refusal.exception.__suppress_context__)
+        self.assertIs(case.dispatch._state, sealed)
+        self.assertFalse(case.dispatch._active)
+        self.assertFalse(case.grant._spent)
+        self.assertEqual((effects, releases, phases), ([], [], []))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+        with outer:
+            case.dispatch.write_first(held, offer, observed)
+        self.assertEqual(effects, [offer.packet])
+
+    def test_unconfirmed_grant_retirement_preserves_quarantine_without_sink(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        stop = KeyboardInterrupt()
+        case.current.side_effect = stop
+        def interrupt_retirement():
+            self.assertFalse(held.grant_fence.locked())
+            raise RuntimeError("synthetic cleanup interruption")
+        with patch.object(case.grant, "retire", side_effect=interrupt_retirement) as retire:
+            with outer, self.assertRaises(KeyboardInterrupt) as caught:
+                case.dispatch.write_first(held, offer, observed)
+            self.assertIs(caught.exception, stop)
+            self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+            quarantine = case.dispatch._quarantine
+            self.assertFalse(quarantine.reservation_may_have_begun)
+            self.assertFalse(quarantine.sink_may_have_begun)
+            self.assertIs(quarantine.loan_custody, first_dispatch._LoanCustody.UNACQUIRED)
+            self.assertEqual(repr(quarantine), "_Quarantine(<redacted>)")
+            with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                case.dispatch.close()
+            with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                case.dispatch._retire()
+            retire.assert_called_once_with()
+        self.assertEqual((effects, releases), ([], []))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_first_write_retirement_propagates_first_control_interruption(self):
+        for initial in (RuntimeError("synthetic preflight refused"), SystemExit(71)):
+            with self.subTest(initial=type(initial).__name__):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                case.current.side_effect = initial
+                interruption = KeyboardInterrupt("synthetic grant retirement interrupted")
+                expected = interruption if isinstance(initial, Exception) else initial
+                with patch.object(case.grant, "retire", side_effect=interruption) as retire, outer:
+                    with self.assertRaises(type(expected)) as raised:
+                        case.dispatch.write_first(held, offer, observed)
+                    retire.assert_called_once_with()
+                self.assertIs(raised.exception, expected)
+                self.assertTrue(raised.exception.__suppress_context__)
+                self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+                self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNACQUIRED)
+                self.assertEqual((effects, releases), ([], []))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_all_entry_points_preserve_quarantine_and_refuse_foreign_owner(self):
+        case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+        unavailable = Mock(side_effect=RuntimeError("synthetic loan unavailable"))
+        held = replace(held, ports=replace(held.ports, acquire_loan=unavailable))
+        with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+            case.dispatch.write_first(held, offer, observed)
+        quarantine = case.dispatch._quarantine
+        current_count = case.current.call_count
+        claim = Mock(side_effect=AssertionError("unexpected replacement claim"))
+        def replacement():
+            case.dispatch.start_replacement(
+                pins=case.pins, replacement=None, collected=case.composed.collected,
+                held=case.composed.held, claim_replacement=claim, require_replacement_current=claim,
+            )
+
+        calls = (case.start, replacement, case.ready, case.capture, case.dispatch.close,
+                 lambda: case.dispatch.write_first(held, offer, observed))
+        with patch.object(case.grant, "retire", side_effect=AssertionError) as retire:
+            for call in calls:
+                with patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1):
+                    with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                        call()
+            for call in calls[:-2]:
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    call()
+            for call in calls[-2:]:
+                with self.assertRaises(first_dispatch._FirstWriteUncertain):
+                    call()
+            retire.assert_not_called()
+        self.assertIs(case.dispatch._quarantine, quarantine)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertFalse(case.dispatch._active)
+        self.assertEqual(case.dispatch._violations, 0)
+        self.assertEqual(case.current.call_count, current_count)
+        unavailable.assert_called_once_with()
+        claim.assert_not_called()
+        self.assertEqual((effects, releases, phases), ([], [], ["preflight", "grant_entry", "reservation_entry"]))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_foreign_owner_at_grant_return_cannot_clean_up_or_mask_interrupt(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+                parent = os.getpid()
+                pid = Mock(return_value=parent)
+                stop = KeyboardInterrupt()
+                check_phase = held.ports.check_phase
+                def lose_owner(phase):
+                    check_phase(phase)
+                    if phase == "reservation_entry":
+                        pid.return_value = parent + 1
+                        if interrupted:
+                            raise stop
+                held = replace(held, ports=replace(held.ports, check_phase=lose_owner))
+                expected = KeyboardInterrupt if interrupted else ProviderIntegrityError
+                with patch.object(first_dispatch, "getpid", pid), patch.object(
+                    case.grant, "retire", side_effect=AssertionError,
+                ) as retire:
+                    with outer, self.assertRaises(expected) as caught:
+                        case.dispatch.write_first(held, offer, observed)
+                    retire.assert_not_called()
+                if interrupted:
+                    self.assertIs(caught.exception, stop)
+                else:
+                    self.assertEqual(str(caught.exception), "ordinary_first_dispatch_refused")
+                self.assertTrue(case.dispatch._active)
+                self.assertIs(type(case.dispatch._state), first_dispatch._Attempting)
+                self.assertFalse(case.dispatch._state.grant_scope_exited)
+                self.assertIs(case.dispatch._state.packet, offer.packet)
+                self.assertIsNone(case.dispatch._quarantine)
+                self.assertFalse(held.grant_fence.locked())
+                self.assertFalse(held.canonical_guard.locked())
+                self.assertEqual((effects, releases, phases), ([], [], ["preflight", "grant_entry", "reservation_entry"]))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_owner_drift_after_confirmed_grant_call_withholds_acceptance(self):
+        case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write()
+        parent = os.getpid()
+        pid = Mock(return_value=parent)
+        dispatch = case.grant.dispatch_once
+        def lose_owner_at_return(*args, **kwargs):
+            sent = dispatch(*args, **kwargs)
+            pid.return_value = parent + 1
+            return sent
+
+        with patch.object(first_dispatch, "getpid", pid), patch.object(
+            case.grant, "dispatch_once", side_effect=lose_owner_at_return,
+        ), patch.object(case.grant, "retire", side_effect=AssertionError) as retire:
+            with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertIs(type(case.dispatch._state), first_dispatch._Attempting)
+        self.assertFalse(case.dispatch._state.grant_scope_exited)
+        self.assertIs(case.dispatch._state.packet, offer.packet)
+        self.assertIsNone(case.dispatch._quarantine)
+        self.assertEqual((effects, releases), ([offer.packet], [True]))
+        self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry", "known_loan", "sink_entry"])
+        self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        self.assertFalse(held.grant_fence.locked())
+        self.assertFalse(held.canonical_guard.locked())
+
+    def test_forked_writer_preserves_attempt_and_original_owner_retires_once(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        parent = os.getpid()
+        check_phase = held.ports.check_phase
+        attempts = []
+        child_statuses = []
+        def fork_at_reservation(phase):
+            check_phase(phase)
+            if phase != "reservation_entry":
+                return
+            attempts.append(case.dispatch._state)
+            child = os.fork()
+            if child:
+                _, status = os.waitpid(child, 0)
+                child_statuses.append(os.waitstatus_to_exitcode(status))
+                raise RuntimeError("parent fixture refuses before loan acquisition")
+
+        held = replace(held, ports=replace(held.ports, check_phase=fork_at_reservation))
+        with patch.object(case.grant, "retire", wraps=case.grant.retire) as retire:
+            with outer:
+                try:
+                    case.dispatch.write_first(held, offer, observed)
+                except BaseException as stopped:
+                    if os.getpid() != parent:
+                        safe = (type(stopped) is ProviderIntegrityError
+                                and str(stopped) == "ordinary_first_dispatch_refused"
+                                and attempts[0].packet is offer.packet and not retire.called
+                                and not effects and not releases)
+                        os._exit(0 if safe else 1)
+                    self.assertIs(type(stopped), first_dispatch._FirstWriteRefused)
+                else:
+                    if os.getpid() != parent:
+                        os._exit(2)
+                    self.fail("parent fixture did not refuse")
+            case.dispatch.close()
+            retire.assert_called_once_with()
+        self.assertEqual(child_statuses, [0])
+        self.assertIsNone(attempts[0].packet)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        self.assertEqual((effects, releases), ([], []))
+        self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_foreign_loan_unwind_preserves_handle_and_limits_cleanup_callbacks(self):
+        for drift in ("known_loan", "release", "readback"):
+            with self.subTest(drift=drift):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+                parent = os.getpid()
+                pid = Mock(return_value=parent)
+                original_acquire = held.ports.acquire_loan
+                original_phase = held.ports.check_phase
+                observed_loans = []
+                readbacks = Mock()
+                def check_phase(phase):
+                    original_phase(phase)
+                    if phase == "known_loan" and drift == phase:
+                        pid.return_value = parent + 1
+
+                def acquire():
+                    loan = original_acquire()
+                    def release():
+                        loan.release()
+                        if drift == "release":
+                            pid.return_value = parent + 1
+
+                    def readback():
+                        result = loan.readback()
+                        readbacks()
+                        if drift == "readback":
+                            pid.return_value = parent + 1
+                        return result
+
+                    retained = replace(loan, release=release, readback=readback)
+                    observed_loans.append(retained)
+                    return retained
+
+                held = replace(held, ports=replace(held.ports, acquire_loan=acquire, check_phase=check_phase))
+                with patch.object(first_dispatch, "getpid", pid), patch.object(
+                    case.grant, "retire", side_effect=AssertionError,
+                ) as retire:
+                    with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                        case.dispatch.write_first(held, offer, observed)
+                    retire.assert_not_called()
+                attempt = case.dispatch._state
+                self.assertIs(attempt.loan, observed_loans[0])
+                self.assertIs(attempt.loan_custody, first_dispatch._LoanCustody.LIVE)
+                self.assertIs(attempt.packet, offer.packet)
+                self.assertFalse(attempt.grant_scope_exited)
+                self.assertIsNone(case.dispatch._quarantine)
+                self.assertEqual(effects, [])
+                self.assertEqual(readbacks.call_count, int(drift == "readback"))
+                if drift == "known_loan":
+                    self.assertEqual(releases, [])
+                    self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+                    self.assertTrue(held.canonical_guard.locked())
+                    observed_loans[0].release()
+                else:
+                    self.assertEqual(releases, [True])
+                    self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+                self.assertFalse(held.canonical_guard.locked())
+
+    def test_sticky_rank_refusal_in_release_readback_prevents_sink_and_retirement(self):
+        case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write()
+        acquire = held.ports.acquire_loan
+        def readback_with_rank_refusal():
+            loan = acquire()
+            def readback():
+                self.assertTrue(held.grant_fence.locked())
+                self.assertFalse(held.canonical_guard.locked())
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    case.dispatch._rank_violation()
+                return loan.readback()
+            return replace(loan, readback=readback)
+        held = replace(held, ports=replace(held.ports, acquire_loan=readback_with_rank_refusal))
+        with patch.object(case.grant, "retire", side_effect=AssertionError) as retire:
+            with outer, self.assertRaises(first_dispatch._FirstWriteUncertain):
+                case.dispatch.write_first(held, offer, observed)
+            retire.assert_not_called()
+        self.assertEqual(case.dispatch._violations, 1)
+        self.assertIs(case.dispatch._quarantine.loan_custody, first_dispatch._LoanCustody.UNKNOWN)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.QUARANTINED)
+        self.assertEqual((effects, releases), ([], [True]))
+        self.assertIs(archive.witness.head.phase, reservation._Phase.RECORDED_UNRESOLVED)
+        self.assertTrue(archive.witness_file.read_bytes().startswith(archive.base))
+
+    def test_private_first_write_records_have_fixed_redacted_representations(self):
+        case, held, offer, observed, outer, _, _, _, _ = self.make_write()
+        acquire = held.ports.acquire_loan
+        acceptance = held.ports.observe_acceptance
+        check_phase = held.ports.check_phase
+        values = [held, held.ports, held.body_readback, held.scope_cell, held.scope_cell.state,
+                  held.fence_current, held.ports.held_continuity, offer, observed]
+        def observe_loan():
+            loan = acquire()
+            values.append(loan)
+            def readback():
+                result = loan.readback()
+                values.append(result)
+                return result
+            return replace(loan, readback=readback)
+
+        def observe_acceptance():
+            result = acceptance()
+            values.append(result)
+            return result
+
+        def observe_phase(phase):
+            check_phase(phase)
+            if phase == "preflight":
+                attempt = case.dispatch._state
+                self.assertEqual(attempt.packet, offer.packet)
+                self.assertEqual(repr(attempt), "_Attempting(<redacted>)")
+
+        held = replace(held, ports=replace(held.ports, acquire_loan=observe_loan, check_phase=observe_phase,
+                                           observe_acceptance=observe_acceptance))
+        with outer:
+            values.append(case.dispatch.write_first(held, offer, observed))
+        for record in values:
+            with self.subTest(record=type(record).__name__):
+                self.assertEqual(repr(record), f"{type(record).__name__}(<redacted>)")
 
 
 class OrdinaryComposerTests(_OrdinarySelectionFixture, unittest.TestCase):
@@ -3979,6 +4972,3270 @@ class OrdinaryProtectedParentEntryTests(unittest.TestCase):
         self.assert_owns_live_socket(case)
 
 
+class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
+    endpoint = (3, 71)
+    fence = "f1467756e20d6d8844e83afb8f41e5a1c25923f04314541f2eabd3a27782f767"
+    receipt_digest = "63fe37a2a3c7d4ed7d23c2bbf2706ccb2dbf095b68a3f981ae58f4bef20d4462"
+
+    def setUp(self):
+        intent = parse_ordinary_launch_args(())
+        self.intent_bytes = encode_ordinary_launch_intent(intent)
+        self.approval = parent_entry._EntryApproval(intent, "attempt-fixture", "22" * 32, 1000, *self.endpoint)
+        self.receipt = parent_entry._EntryTransferReceipt(self.approval.attempt_id, self.approval.approval_sha256)
+        self.request = self.packet(acquisition._BOOTSTRAP_REQUEST, {
+            "version": 1, "request_nonce": "11" * 32, "intent_record": self.intent_bytes.decode("ascii"),
+        })
+        self.assertEqual(sha256(self.request).hexdigest(), "b0aeadfc47b4c610717a2903a877eb7ce769b082b3c9b6e009d8429e3feea9e1")
+        self.grant_fields = {
+            "version": 1, "request_nonce": "11" * 32, "request_sha256": json.loads(self.request)["request_sha256"],
+            "attempt_id": self.approval.attempt_id, "approval_sha256": self.approval.approval_sha256,
+            "intent_record": self.intent_bytes.decode("ascii"), "workspace_id": "workspace-fixture",
+            "seat_id": "seat-fixture", "foreground_generation": "foreground-fixture", "boot_id": "boot-fixture",
+            "resume_epoch": "resume-fixture",
+            "invocation_sha256": "c30e7f2c4ff1dd001e3a6418e53901738f9a0f233b86b1b5e61bc024f25af2eb",
+            "deadline_boottime_ns": 1000, "data_socket_device": 3, "data_socket_inode": 71,
+            "issuer_identity_sha256": "33" * 32, "frontend_action_sha256": "44" * 32,
+            "workspace_sha256": "55" * 32, "continuity_sha256": "66" * 32,
+            "currentness_epoch": "currentness-fixture", "state_sequence": 4, "lease_deadline_boottime_ns": 900,
+        }
+        self.grant_wire = self.packet(acquisition._BOOTSTRAP_GRANT, self.grant_fields)
+        self.assertEqual(sha256(self.grant_wire).hexdigest(), "40c322ae304a325f2e426b18eeb734419a04846fac8ce8ccc223dbd9c9ea1cae")
+        self.grant = acquisition._decode_wire(acquisition._BOOTSTRAP_GRANT, self.grant_wire)
+        self.lineage = {key: self.grant[key] for key in acquisition._LINEAGE}
+
+    def packet(self, layout, fields):
+        encoded = acquisition._encode_wire(layout, fields)
+        self.assertIs(type(encoded), bytes)
+        return encoded
+
+    def current(self, **replace_fields):
+        return self.packet(acquisition._CURRENT, {
+            "version": 1, "kind": "current", "phase": "pre_transfer", **self.lineage,
+            "challenge_nonce": "77" * 32, "state_sequence": 5, "evaluated_boottime_ns": 110,
+            "lease_deadline_boottime_ns": 800, "send_fence_id": "fence-fixture", "send_fence_sha256": self.fence,
+            **replace_fields,
+        })
+
+    def consumed(self, **replace_fields):
+        return self.packet(acquisition._CONSUMED, {
+            "version": 1, "kind": "consumed", "phase": "post_transfer", **self.lineage,
+            "challenge_nonce": "88" * 32, "state_sequence": 6, "evaluated_boottime_ns": 140,
+            "lease_deadline_boottime_ns": 800, "consumed_send_fence_sha256": self.fence,
+            "consumed_at_boottime_ns": 120, "client_endpoint_device": 3, "client_endpoint_inode": 71,
+            "issuer_data_peer_device": 3, "issuer_data_peer_inode": 72,
+            "accepted_request_sha256": sha256(self.intent_bytes).hexdigest(), "transfer_receipt_sha256": self.receipt_digest,
+            **replace_fields,
+        })
+
+    def stop_packet(self, sequence, fence):
+        return self.packet(acquisition._STOP, {
+            "version": 1, "kind": "stop", "phase": "async_stop", **self.lineage,
+            "state_sequence": sequence, "stopped_boottime_ns": 125,
+            "reason_code": "approval_revoked", "retired_send_fence_sha256": fence,
+        })
+
+    def state(self):
+        return acquisition._CurrentnessState(self.approval, self.grant, 1000, 90)
+
+    def pre_challenge(self):
+        state = self.state()
+        wire = state.begin_pre(self.approval, "77" * 32, 100)
+        self.assertEqual(sha256(wire).hexdigest(), "b98aee845c0594f016098f8aec5025fdb9b9f40c0ba1241dfda12742a13ddb27")
+        return state
+
+    def after_parent_callback(self):
+        state = self.pre_challenge()
+        current = self.current()
+        self.assertEqual(sha256(current).hexdigest(), "c607cc55bfd3da3208997aca1fb1594024e9f3b49b79c0a20a234dfb53663eaa")
+        state.accept_packet(current, 115)
+        self.assertIs(state.phase, acquisition._ControlPhase.PRE_CHALLENGING)
+        self.assertTrue(state.publish_armed(116))
+        self.assertTrue(state.finish_pre(self.endpoint, 117))
+        return state
+
+    def post_challenge(self):
+        state = self.after_parent_callback()
+        wire = state.begin_post(self.approval, self.receipt, "88" * 32, 130)
+        self.assertEqual(sha256(wire).hexdigest(), "e9e5739b53e10019337dea93c4f735a7948a49fe49ba9d4739b0b1bd52f3053f")
+        return state
+
+    def test_one_original_fence_and_exact_receipt_confirm_once(self):
+        state = self.post_challenge()
+        consumed = self.consumed()
+        self.assertEqual(sha256(consumed).hexdigest(), "9568737672c0fe44617d99e6ad7e08d17e76a960f39c262ab0453db4be6d0c60")
+        state.accept_packet(consumed, 145)
+        self.assertIs(state.phase, acquisition._ControlPhase.CONFIRMED)
+        self.assertTrue(state.finish_post(self.receipt, self.endpoint, 146))
+        self.assertFalse(state.finish_post(self.receipt, self.endpoint, 147))
+        self.assertTrue(state.stop.is_set())
+
+    def test_stop_queued_behind_current_prevents_fence_publication(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                state = self.pre_challenge()
+                if staged:
+                    state.accept_packet(self.current(), 115)
+                wire = self.stop_packet(6 if staged else 5, self.fence if staged else "0" * 64)
+                state.accept_packet(wire, 125)
+                self.assertIs(state.phase, acquisition._ControlPhase.STOPPED)
+                self.assertTrue(state.stop.is_set())
+                self.assertFalse(state.publish_armed(126))
+                self.assertFalse(state.finish_pre(self.endpoint, 127))
+
+    def test_unsolicited_repeated_and_crossed_control_refuse(self):
+        for stage, raw in (
+            (self.state, self.current()),
+            (self.pre_challenge, self.consumed()),
+            (self.after_parent_callback, self.current()),
+            (self.post_challenge, self.current()),
+            (self.pre_challenge, self.current(challenge_nonce="91" * 32)),
+        ):
+            with self.subTest(stage=stage.__name__, kind=json.loads(raw)["kind"]):
+                state = stage()
+                state.accept_packet(raw, 146)
+                self.assertIs(state.phase, acquisition._ControlPhase.QUARANTINED)
+                self.assertTrue(state.stop.is_set())
+        state = self.pre_challenge()
+        state.accept_packet(self.current(), 115)
+        state.accept_packet(self.current(), 116)
+        self.assertFalse(state.publish_armed(117))
+
+    def test_resigned_consumed_reply_cannot_change_lease_data_or_fence(self):
+        for fields in (
+            {"lease_deadline_boottime_ns": 799}, {"lease_deadline_boottime_ns": 801},
+            {"consumed_at_boottime_ns": 110}, {"client_endpoint_inode": 72},
+            {"accepted_request_sha256": "99" * 32}, {"transfer_receipt_sha256": "aa" * 32},
+            {"consumed_send_fence_sha256": "bb" * 32}, {"state_sequence": 7},
+        ):
+            with self.subTest(fields=fields):
+                state = self.post_challenge()
+                state.accept_packet(self.consumed(**fields), 145)
+                self.assertFalse(state.finish_post(self.receipt, self.endpoint, 146))
+                self.assertTrue(state.stop.is_set())
+
+    def test_creator_fresh_endpoint_and_retained_receipt_are_required(self):
+        state = self.pre_challenge()
+        state.accept_packet(self.current(), 115)
+        self.assertTrue(state.publish_armed(116))
+        self.assertFalse(state.finish_pre((3, 72), 117))
+        state = self.post_challenge()
+        state.accept_packet(self.consumed(), 145)
+        self.assertFalse(state.finish_post(replace(self.receipt), self.endpoint, 146))
+        state = self.post_challenge()
+        state.accept_packet(self.consumed(), 145)
+        self.assertFalse(state.finish_post(self.receipt, (3, 72), 146))
+
+    def test_codec_rejects_duplicate_keys_numbers_and_frames_over_limit(self):
+        for raw in (
+            self.request.replace(b'"version":1', b'"version":1,"version":1'),
+            self.request.replace(b'"version":1', b'"version":true'),
+            self.request.replace(b'"version":1', b'"version":1.0'),
+            self.request[:-1], self.request + self.request,
+            self.request.ljust(1025, b" "), self.request.ljust(1024, b" "),
+        ):
+            self.assertIsNone(acquisition._decode_wire(acquisition._BOOTSTRAP_REQUEST, raw))
+        self.assertIsNone(acquisition._decode_wire(acquisition._CURRENT, self.consumed()))
+        self.assertIsNone(acquisition._decode_wire(acquisition._CONSUMED, self.consumed() + b"\0"))
+        self.assertIsNone(acquisition._encode_wire(acquisition._BOOTSTRAP_GRANT, {
+            **self.grant_fields, "deadline_boottime_ns": 2**64,
+        }))
+
+    def test_bootstrap_request_requires_canonical_ascii_intent(self):
+        fields = json.loads(self.request)
+        del fields["request_sha256"]
+        for intent in (None, "\u00e9", "{}"):
+            with self.subTest(intent=intent):
+                invalid = {**fields, "intent_record": intent}
+                self.assertIsNone(acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, invalid))
+        reordered = dict(reversed(tuple(fields.items())))
+        self.assertIsNone(acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, reordered))
+        self.assertIsNone(acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, {**fields, "extra": "field"}))
+        self.assertEqual(acquisition._encode_wire(acquisition._BOOTSTRAP_REQUEST, fields), self.request)
+
+    def test_control_codec_refuses_a_reply_under_the_wrong_phase(self):
+        fields = json.loads(self.current())
+        del fields["reply_sha256"]
+        self.assertIsNone(acquisition._encode_wire(acquisition._CURRENT, {**fields, "phase": "post_transfer"}))
+        self.assertEqual(acquisition._encode_wire(acquisition._CURRENT, fields), self.current())
+
+    def test_pre_challenge_requires_original_approval_and_one_valid_nonce(self):
+        for approval, nonce, sent_at in (
+            (replace(self.approval), "77" * 32, 100),
+            (self.approval, "short-nonce", 100),
+            (self.approval, "77" * 32, 89),
+        ):
+            with self.subTest(approval=approval is self.approval, nonce=nonce, sent_at=sent_at):
+                state = self.state()
+                self.assertIsNone(state.begin_pre(approval, nonce, sent_at))
+                self.assertIs(state.phase, acquisition._ControlPhase.QUARANTINED)
+                self.assertTrue(state.stop.is_set())
+        state = self.pre_challenge()
+        self.assertIsNone(state.begin_pre(self.approval, "88" * 32, 101))
+        self.assertIs(state.phase, acquisition._ControlPhase.QUARANTINED)
+
+    def test_post_challenge_requires_fresh_nonce_and_original_transfer_binding(self):
+        for receipt, nonce in (
+            (self.receipt, "77" * 32),
+            (replace(self.receipt, attempt_id="crossed-attempt"), "88" * 32),
+            (replace(self.receipt, approval_sha256="95" * 32), "88" * 32),
+        ):
+            with self.subTest(attempt=receipt.attempt_id, approval=receipt.approval_sha256, nonce=nonce):
+                state = self.after_parent_callback()
+                self.assertIsNone(state.begin_post(self.approval, receipt, nonce, 130))
+                self.assertIs(state.phase, acquisition._ControlPhase.QUARANTINED)
+                self.assertTrue(state.stop.is_set())
+
+    def test_stop_must_match_current_lineage_sequence_time_and_fence(self):
+        fields = json.loads(self.stop_packet(6, self.fence))
+        del fields["stop_sha256"]
+        for changes in (
+            {"attempt_id": "another-attempt"}, {"state_sequence": 7},
+            {"stopped_boottime_ns": 109}, {"stopped_boottime_ns": 127},
+            {"retired_send_fence_sha256": "99" * 32},
+        ):
+            with self.subTest(changes=changes):
+                state = self.after_parent_callback()
+                state.accept_packet(self.packet(acquisition._STOP, {**fields, **changes}), 126)
+                self.assertIs(state.phase, acquisition._ControlPhase.QUARANTINED)
+                self.assertTrue(state.stop.is_set())
+        state = self.after_parent_callback()
+        state.accept_packet(self.stop_packet(6, self.fence), 126)
+        self.assertIs(state.phase, acquisition._ControlPhase.STOPPED)
+
+    def test_control_packet_at_lease_expiry_does_not_arm_fence(self):
+        state = self.pre_challenge()
+        self.assertEqual(repr(state), "_CurrentnessState(<redacted>)")
+        state.accept_packet(self.current(), 900)
+        self.assertIs(state.phase, acquisition._ControlPhase.QUARANTINED)
+        self.assertTrue(state.stop.is_set())
+        self.assertFalse(state.publish_armed(900))
+
+    def test_control_ancillary_parser_refuses_incomplete_or_unsupported_records(self):
+        header = acquisition._CMSG_HEADER
+
+        def rights(length):
+            return header.pack(length, socket.SOL_SOCKET, socket.SCM_RIGHTS)
+
+        for raw, expected in (
+            (b"\0" * (header.size - 1), None),
+            (rights(header.size + 1), None),
+            (rights(header.size + 1) + b"\0", None),
+            (header.pack(header.size, socket.SOL_SOCKET, socket.SCM_CREDENTIALS), False),
+        ):
+            with self.subTest(raw=raw):
+                exposed = []
+                self.assertIs(acquisition._collect_rights(raw, exposed), expected)
+                self.assertEqual(exposed, [])
+
+    def test_control_descriptor_cleanup_requires_definite_close_and_readback(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        fd = connection.fileno()
+        interruption = KeyboardInterrupt("synthetic close interruption")
+        for failure in (OSError(errno.EIO, "synthetic close refusal"), interruption):
+            with self.subTest(failure=type(failure).__name__):
+                custody = acquisition._ReceiveCustody()
+                with (
+                    patch.object(acquisition.os, "close", side_effect=failure) as close,
+                    patch.object(acquisition, "_verify_closed_fd", wraps=acquisition._verify_closed_fd) as verify,
+                ):
+                    if failure is interruption:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            acquisition._close_raw(fd, custody)
+                        self.assertIs(raised.exception, interruption)
+                    else:
+                        acquisition._close_raw(fd, custody)
+                close.assert_called_once_with(fd)
+                verify.assert_not_called()
+                self.assertTrue(custody.quarantined)
+                self.assertFalse(acquisition._closed_fd(fd))
+        custody = acquisition._ReceiveCustody()
+        acquisition._verify_closed_fd(fd, custody)
+        self.assertTrue(custody.quarantined)
+        custody = acquisition._ReceiveCustody()
+        with patch.object(acquisition, "_closed_fd", side_effect=interruption):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                acquisition._verify_closed_fd(fd, custody)
+            self.assertIs(raised.exception, interruption)
+        self.assertTrue(custody.quarantined)
+
+    def test_native_control_requires_both_abi_layouts_before_loading_libc(self):
+        for layouts, message in (((False,), "control ABI"), ((True, False), "issuer path ABI")):
+            with self.subTest(layouts=layouts):
+                with (
+                    patch.object(acquisition, "_native_calls", return_value=(Mock(), Mock())),
+                    patch.object(acquisition, "_layout_matches", side_effect=layouts),
+                    patch.object(acquisition.ctypes, "CDLL") as load,
+                ):
+                    with self.assertRaisesRegex(OSError, message):
+                        acquisition._ControlNative()
+                load.assert_not_called()
+
+    def test_native_control_poll_rejects_disagreeing_count_and_readiness_bits(self):
+        native = acquisition._ControlNative()
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        watched = ((connection.fileno(), select.POLLIN),)
+        with patch.object(native, "_poll", return_value=-1) as poll:
+            for timeout in (True, -1, acquisition._INT_MAX + 1):
+                self.assertIsNone(native.poll_once(watched, timeout))
+            self.assertIsNone(native.poll_once((), 0))
+            poll.assert_not_called()
+            self.assertIsNone(native.poll_once(watched, 0))
+            poll.assert_called_once()
+
+        def report_unrequested_event(entries, count, timeout):
+            self.assertEqual((count, timeout), (1, 0))
+            entries[0].returned = select.POLLPRI
+            return 1
+
+        with patch.object(native, "_poll", side_effect=report_unrequested_event) as poll:
+            self.assertIsNone(native.poll_once(watched, 0))
+            poll.assert_called_once()
+
+    def test_native_control_refuses_invalid_wake_descriptor_and_failed_mount_readback(self):
+        native = acquisition._ControlNative()
+        with patch.object(native, "_write") as write, patch.object(native, "_read") as read:
+            self.assertFalse(native.wake_once(-1))
+            self.assertFalse(native.drain_wake(True))
+            write.assert_not_called()
+            read.assert_not_called()
+        with patch.object(native, "_statx", return_value=-1) as statx:
+            self.assertIsNone(native.mount_id(acquisition._AT_FDCWD, "/"))
+            statx.assert_called_once()
+
+    def test_native_connect_checks_deadline_readiness_sockerr_and_exact_peer_once(self):
+        native = acquisition._ControlNative()
+        for samples, error, readiness, socket_error, peer, expected in (
+            ((10,), 0, 0, 0, acquisition._ISSUER_ENDPOINT, False),
+            ((2,), errno.ECONNREFUSED, 0, 0, acquisition._ISSUER_ENDPOINT, False),
+            ((2, 10), errno.EINPROGRESS, 0, 0, acquisition._ISSUER_ENDPOINT, False),
+            ((2, 3), errno.EINPROGRESS, select.POLLHUP, 0, acquisition._ISSUER_ENDPOINT, False),
+            ((2, 3), errno.EINPROGRESS, select.POLLOUT, errno.ECONNREFUSED, acquisition._ISSUER_ENDPOINT, False),
+            ((2, 3, 10), errno.EINPROGRESS, select.POLLOUT, 0, acquisition._ISSUER_ENDPOINT, False),
+            ((2, 3, 4), errno.EINPROGRESS, select.POLLOUT, 0, "/synthetic-wrong-peer", False),
+            ((2, 3, 4), errno.EINPROGRESS, select.POLLOUT, 0, acquisition._ISSUER_ENDPOINT, True),
+        ):
+            with self.subTest(samples=samples, error=error, readiness=readiness, socket_error=socket_error, peer=peer):
+                connection = Mock(spec=socket.socket)
+                connection.fileno.return_value = 3
+                connection.getsockopt.return_value = socket_error
+                connection.getpeername.return_value = peer
+
+                def connect(_fd, _address, _length):
+                    ctypes.set_errno(error)
+                    return -1
+
+                def poll(entries, count, timeout):
+                    self.assertEqual((count, timeout), (1, 1))
+                    entries[0].returned = readiness
+                    return int(bool(readiness))
+
+                saved_errno = ctypes.get_errno()
+                try:
+                    with (
+                        patch.object(acquisition, "_boottime", side_effect=samples),
+                        patch.object(native, "_connect", side_effect=connect) as called,
+                        patch.object(native, "_poll", side_effect=poll) as waited,
+                    ):
+                        self.assertIs(native.connect_issuer(connection, 10), expected)
+                finally:
+                    ctypes.set_errno(saved_errno)
+                self.assertEqual(called.call_count, int(samples[0] < 10))
+                valid_wait = bool(len(samples) > 1 and samples[1] < 10)
+                self.assertEqual(waited.call_count, int(valid_wait))
+                self.assertEqual(connection.getsockopt.call_count, int(valid_wait and readiness == select.POLLOUT))
+
+    def test_native_receive_refuses_uncertain_native_result_without_reuse(self):
+        native = acquisition._ControlNative()
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        fd = connection.fileno()
+        for count, extra in ((-2, 0), (1, 1), (OSError(errno.EIO, "synthetic receive fault"), 0)):
+            with self.subTest(count=count, extra=extra):
+                custody = acquisition._ReceiveCustody()
+
+                def receive(_fd, record, _flags):
+                    if isinstance(count, OSError):
+                        raise count
+                    header = ctypes.cast(record, ctypes.POINTER(transport._MessageHeader)).contents
+                    header.control_length = header.control_length + extra
+                    return count
+
+                with patch.object(native, "_recvmsg", side_effect=receive) as called:
+                    self.assertIsNone(native.receive_record(fd, custody, frozenset(), grant=False))
+                    self.assertIsNone(native.receive_record(fd, custody, frozenset(), grant=False))
+                called.assert_called_once()
+                self.assertTrue(custody.quarantined)
+                self.assertIsNone(custody.record)
+                self.assertFalse(acquisition._closed_fd(fd))
+
+    def test_native_receive_rejects_protected_and_duplicate_descriptor_receipts(self):
+        native = acquisition._ControlNative()
+        connection, peer = OrdinaryEntryClientTests.pair(self)
+        fd = connection.fileno()
+        duplicate = os.dup(peer.fileno())
+        original = acquisition._DescriptorPin.capture(duplicate)
+        self.addCleanup(lambda: os.close(duplicate) if original.live() else None)
+        for numbers in ((fd,), (duplicate, duplicate)):
+            with self.subTest(numbers=numbers):
+                custody = acquisition._ReceiveCustody()
+
+                def interpret(_control, exposed):
+                    exposed.extend(numbers)
+                    return True
+
+                with (
+                    patch.object(native, "_recvmsg", return_value=1),
+                    patch.object(acquisition, "_collect_rights", side_effect=interpret),
+                    patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as closed,
+                ):
+                    self.assertIsNone(native.receive_record(fd, custody, frozenset(), grant=True))
+                if numbers[0] == fd:
+                    closed.assert_not_called()
+                else:
+                    closed.assert_called_once_with(duplicate, custody)
+                    self.assertTrue(acquisition._closed_fd(duplicate))
+                self.assertTrue(custody.quarantined)
+                self.assertIsNone(custody.record)
+                self.assertFalse(acquisition._closed_fd(fd))
+
+    def test_native_receive_refuses_blocking_received_socket_and_closes_only_transfer(self):
+        connection, issuer = OrdinaryEntryClientTests.pair(self)
+        donor, _ = OrdinaryEntryClientTests.pair(self)
+        donor.setblocking(True)
+        native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+        issuer.sendmsg([self.grant_wire], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [donor.fileno()]))])
+        with patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as closed:
+            self.assertIsNone(native.receive_record(connection.fileno(), custody, frozenset(), grant=True))
+        closed.assert_called_once()
+        retired = closed.call_args.args[0]
+        self.assertNotEqual(retired, donor.fileno())
+        self.assertTrue(acquisition._closed_fd(retired))
+        self.assertFalse(acquisition._closed_fd(donor.fileno()))
+        self.assertFalse(custody.quarantined)
+        self.assertIsNone(custody.record)
+
+    def test_native_receive_interrupt_after_record_handoff_retires_once(self):
+        connection, issuer = OrdinaryEntryClientTests.pair(self)
+        donor, _ = OrdinaryEntryClientTests.pair(self)
+        native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+        issuer.sendmsg([self.grant_wire], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [donor.fileno()]))])
+        read_armed = native._read_armed
+        interruption = KeyboardInterrupt("synthetic receive handoff interruption")
+
+        def interrupt_after_record(_native, *args):
+            record = read_armed(*args)
+            self.assertIs(record, custody.record)
+            self.assertIsNotNone(record)
+            raise interruption
+
+        with (
+            patch.object(type(native), "_read_armed", autospec=True, side_effect=interrupt_after_record),
+            patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as closed,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                native.receive_record(connection.fileno(), custody, frozenset(), grant=True)
+            self.assertIs(raised.exception, interruption)
+            self.assertTrue(raised.exception.__suppress_context__)
+            self.assertIsNone(native.receive_record(connection.fileno(), custody, frozenset(), grant=True))
+        closed.assert_called_once()
+        self.assertTrue(acquisition._closed_fd(closed.call_args.args[0]))
+        self.assertFalse(acquisition._closed_fd(donor.fileno()))
+        self.assertTrue(custody.quarantined)
+        self.assertIsNone(custody.record)
+
+    def test_control_native_send_and_readiness_on_owned_socketpair(self):
+        connection, peer = OrdinaryEntryClientTests.pair(self)
+        native = acquisition._ControlNative()
+        observed = ((peer.fileno(), select.POLLIN),)
+        self.assertEqual(native.poll_once(observed, 0), (0,))
+        self.assertTrue(native.send_record(connection.fileno(), self.request))
+        self.assertEqual(native.poll_once(observed, 0), (select.POLLIN,))
+        self.assertEqual(peer.recv(len(self.request) + 1), self.request)
+        self.assertEqual(native.poll_once(observed, 0), (0,))
+        self.assertIsNone(native.poll_once(observed + observed, 0))
+        self.assertFalse(native.send_record(connection.fileno(), b""))
+        self.assertFalse(native.send_record(connection.fileno(), b"x" * 2049))
+        peer.close()
+        self.assertFalse(native.send_record(connection.fileno(), self.request))
+
+    def test_poll_deadline_is_bounded_and_never_wraps(self):
+        self.assertGreater(acquisition._boottime(), 0)
+        for observed, deadline, expected in (
+            (0, 1, None), (2, 2, None), (4, 3, None), (2, 2**64, None),
+            (2, 3, 1), (1, 1_000_001, 1), (1, 1_000_002, 2), (1, 2**64 - 1, 2**31 - 1),
+        ):
+            with self.subTest(observed=observed, deadline=deadline):
+                self.assertEqual(acquisition._remaining_poll_ms(observed, deadline), expected)
+
+    def test_native_grant_holds_received_descriptor_until_sole_adoption(self):
+        connection, issuer = OrdinaryEntryClientTests.pair(self)
+        data, data_peer = OrdinaryEntryClientTests.pair(self)
+        native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+        issuer.sendmsg([self.grant_wire], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [data.fileno()]))])
+        record = native.receive_record(connection.fileno(), custody, frozenset(), grant=True)
+        self.assertIs(record, custody.record)
+        self.assertEqual(record.payload, self.grant_wire)
+        self.assertIsNone(native.receive_record(connection.fileno(), custody, frozenset(), grant=False))
+        adopted = record.adopt()
+        self.assertIs(type(adopted), socket.socket)
+        self.addCleanup(adopted.close)
+        self.assertIsNone(custody.record)
+        self.assertIsNone(record.adopt())
+        self.assertNotEqual(adopted.fileno(), data.fileno())
+        self.assertFalse(os.get_blocking(adopted.fileno()))
+        self.assertFalse(os.get_inheritable(adopted.fileno()))
+        self.assertTrue(os.path.samestat(os.fstat(adopted.fileno()), os.fstat(data.fileno())))
+        self.assertTrue(native.send_record(adopted.fileno(), self.request))
+        self.assertEqual(data_peer.recv(1024), self.request)
+        record.close_unclaimed()
+        self.assertGreaterEqual(adopted.fileno(), 0)
+        self.assertFalse(custody.quarantined)
+
+    def held_received_record(self, endpoint):
+        fd = os.dup(endpoint.fileno())
+        identity = os.fstat(fd)
+
+        def retire_fixture_alias():
+            if not acquisition._closed_fd(fd) and os.path.samestat(identity, os.fstat(fd)):
+                os.close(fd)
+
+        self.addCleanup(retire_fixture_alias)
+        custody = acquisition._ReceiveCustody()
+        record = acquisition._ReceivedRecord(self.grant_wire, fd, custody)
+        custody.record = record
+        return record, fd, custody
+
+    def test_received_record_constructor_failure_retires_known_descriptor_once(self):
+        original, _ = OrdinaryEntryClientTests.pair(self)
+        record, received, custody = self.held_received_record(original)
+        self.assertEqual(repr(record), "_ReceivedRecord(<redacted>)")
+        with (
+            patch.object(acquisition.socket, "socket", side_effect=OSError(errno.ENOTSOCK, "synthetic refusal")) as wrap,
+            patch.object(acquisition, "_verify_closed_fd", wraps=acquisition._verify_closed_fd) as verified,
+        ):
+            self.assertIsNone(record.adopt())
+            self.assertIsNone(record.adopt())
+            record.close_unclaimed()
+        wrap.assert_called_once_with(fileno=received)
+        verified.assert_called_once_with(received, custody)
+        self.assertTrue(acquisition._closed_fd(received))
+        self.assertIsNone(custody.record)
+        self.assertFalse(custody.quarantined)
+        self.assertFalse(acquisition._closed_fd(original.fileno()))
+
+    def test_received_record_interrupted_constructor_does_not_retry_numeric_close(self):
+        original, _ = OrdinaryEntryClientTests.pair(self)
+        record, received, custody = self.held_received_record(original)
+        interruption = KeyboardInterrupt("synthetic uncertain wrapper ownership")
+        with (
+            patch.object(acquisition.socket, "socket", side_effect=interruption) as wrap,
+            patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as closed,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                record.adopt()
+            self.assertIs(raised.exception, interruption)
+            self.assertTrue(raised.exception.__suppress_context__)
+            self.assertIsNone(record.adopt())
+            record.close_unclaimed()
+        wrap.assert_called_once_with(fileno=received)
+        closed.assert_not_called()
+        self.assertTrue(custody.quarantined)
+        self.assertIsNone(custody.record)
+        self.assertFalse(acquisition._closed_fd(received))
+
+    def test_received_record_owned_wrapper_retires_on_peer_refusal_or_interrupt(self):
+        interruption = KeyboardInterrupt("synthetic inspection interrupted")
+        for failure in (OSError(errno.ENOTCONN, "synthetic disconnect"), interruption):
+            with self.subTest(failure=type(failure).__name__):
+                original, _ = OrdinaryEntryClientTests.pair(self)
+                record, received, custody = self.held_received_record(original)
+                with patch.object(acquisition, "_socket_endpoint", side_effect=failure) as inspect:
+                    if failure is interruption:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            record.adopt()
+                        self.assertIs(raised.exception, interruption)
+                        self.assertTrue(raised.exception.__suppress_context__)
+                    else:
+                        self.assertIsNone(record.adopt())
+                inspect.assert_called_once()
+                self.assertTrue(acquisition._closed_fd(received))
+                self.assertFalse(acquisition._closed_fd(original.fileno()))
+                self.assertIsNone(record.adopt())
+                self.assertIsNone(custody.record)
+                self.assertIs(custody.quarantined, failure is interruption)
+
+    def test_received_record_interrupted_close_readback_retires_claim_once(self):
+        original, _ = OrdinaryEntryClientTests.pair(self)
+        record, received, custody = self.held_received_record(original)
+        interruption = KeyboardInterrupt("synthetic close readback interrupted")
+        with patch.object(acquisition, "_verify_closed_fd", side_effect=interruption) as verified:
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                record.close_unclaimed()
+            self.assertIs(raised.exception, interruption)
+            record.close_unclaimed()
+        verified.assert_called_once_with(received, custody)
+        self.assertTrue(acquisition._closed_fd(received))
+        self.assertFalse(acquisition._closed_fd(original.fileno()))
+        self.assertTrue(custody.quarantined)
+        self.assertIsNone(custody.record)
+
+    def test_received_record_uncorroborated_wrapper_close_quarantines_without_retry(self):
+        interruption = KeyboardInterrupt("synthetic wrapper close interrupted")
+        for failure in (None, OSError(errno.EIO, "synthetic close failed"), interruption):
+            with self.subTest(failure=type(failure).__name__):
+                original, _ = OrdinaryEntryClientTests.pair(self)
+                record, received, custody = self.held_received_record(original)
+                wrapper = Mock(spec=socket.socket)
+                wrapper.fileno.return_value = received
+                wrapper.close.side_effect = failure
+                with (
+                    patch.object(acquisition.socket, "socket", return_value=wrapper),
+                    patch.object(acquisition, "_socket_endpoint", return_value=False),
+                    patch.object(acquisition, "_verify_closed_fd", wraps=acquisition._verify_closed_fd) as verified,
+                ):
+                    if failure is interruption:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            record.adopt()
+                        self.assertIs(raised.exception, interruption)
+                    else:
+                        self.assertIsNone(record.adopt())
+                    record.close_unclaimed()
+                    self.assertIsNone(record.adopt())
+                wrapper.close.assert_called_once_with()
+                verified.assert_not_called()
+                self.assertTrue(custody.quarantined)
+                self.assertIsNone(custody.record)
+                self.assertFalse(acquisition._closed_fd(received))
+
+    def test_invalid_or_crossed_adopted_descriptor_cannot_prove_retirement(self):
+        for expected, reported in ((-1, -1), (71, -1), (71, 72)):
+            with self.subTest(expected=expected, reported=reported):
+                wrapper = Mock(spec=socket.socket)
+                wrapper.fileno.return_value = reported
+                custody = acquisition._ReceiveCustody()
+                fstat = Mock(side_effect=OSError(errno.EBADF, "fixture descriptor unavailable"))
+                with patch.object(acquisition, "os", SimpleNamespace(fstat=fstat)):
+                    acquisition._close_adopted(wrapper, expected, custody)
+                self.assertTrue(custody.quarantined)
+                wrapper.close.assert_not_called()
+                fstat.assert_not_called()
+
+        custody = acquisition._ReceiveCustody()
+        fstat = Mock(side_effect=OSError(errno.EBADF, "fixture descriptor unavailable"))
+        with patch.object(acquisition, "os", SimpleNamespace(fstat=fstat)):
+            acquisition._verify_closed_fd(-1, custody)
+        self.assertTrue(custody.quarantined)
+        fstat.assert_not_called()
+
+    def test_received_descriptor_cannot_alias_protected_or_blocking_endpoint(self):
+        original, peer = OrdinaryEntryClientTests.pair(self)
+        record, received, _ = self.held_received_record(original)
+        self.assertTrue(acquisition._valid_received_fd(received, frozenset({peer.fileno()})))
+        self.assertFalse(acquisition._valid_received_fd(received, frozenset({original.fileno()})))
+        try:
+            original.setblocking(True)
+            self.assertFalse(acquisition._valid_received_fd(received, frozenset()))
+        finally:
+            original.setblocking(False)
+            record.close_unclaimed()
+
+    def test_native_receive_refuses_rights_on_control_and_truncation_without_leaks(self):
+        for grant, payload, count in (
+            (False, self.current(), 1), (True, self.grant_wire, 2),
+            (False, b"x" * 2050, 1), (True, b"x" * 4098, 1), (True, self.grant_wire, 5),
+        ):
+            with self.subTest(grant=grant, length=len(payload), count=count):
+                connection, issuer = OrdinaryEntryClientTests.pair(self)
+                data, _ = OrdinaryEntryClientTests.pair(self)
+                native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+                rights = array("i", [data.fileno()] * count)
+                issuer.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+                with patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as closed:
+                    self.assertIsNone(native.receive_record(connection.fileno(), custody, frozenset(), grant=grant))
+                retired = [call.args[0] for call in closed.call_args_list]
+                self.assertEqual(len(retired), min(count, 4))
+                self.assertEqual(len(retired), len(set(retired)))
+                self.assertNotIn(data.fileno(), retired)
+                for fd in retired:
+                    with self.assertRaises(OSError) as absent:
+                        os.fstat(fd)
+                    self.assertEqual(absent.exception.errno, errno.EBADF)
+                self.assertIsNone(custody.record)
+                self.assertFalse(custody.quarantined)
+
+    def test_unclaimed_grant_and_wrong_socket_type_each_retire_once(self):
+        for adopt in (False, True):
+            with self.subTest(adopt=adopt):
+                connection, issuer = OrdinaryEntryClientTests.pair(self)
+                wrong, wrong_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self.addCleanup(wrong.close)
+                self.addCleanup(wrong_peer.close)
+                wrong.setblocking(False)
+                native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+                issuer.sendmsg([self.grant_wire], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [wrong.fileno()]))])
+                record = native.receive_record(connection.fileno(), custody, frozenset(), grant=True)
+                self.assertIs(record, custody.record)
+                with patch.object(acquisition, "_verify_closed_fd", wraps=acquisition._verify_closed_fd) as verified:
+                    if adopt:
+                        self.assertIsNone(record.adopt())
+                    record.close_unclaimed()
+                    record.close_unclaimed()
+                verified.assert_called_once()
+                self.assertIsNone(custody.record)
+                self.assertFalse(custody.quarantined)
+                self.assertGreaterEqual(wrong.fileno(), 0)
+
+    def test_native_receive_accepts_maximum_and_fails_closed_on_unknown_custody(self):
+        connection, issuer = OrdinaryEntryClientTests.pair(self)
+        native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+        self.assertIsNone(native.receive_record(connection.fileno(), custody, frozenset(), grant=False))
+        self.assertFalse(custody.quarantined)
+        for length in (2047, 2048, 2049):
+            with self.subTest(length=length):
+                payload = b"x" * length
+                issuer.send(payload)
+                record = native.receive_record(connection.fileno(), custody, frozenset(), grant=False)
+                if length > 2048:
+                    self.assertIsNone(record)
+                else:
+                    self.assertEqual(record.payload, payload)
+                self.assertFalse(custody.quarantined)
+        interruption = KeyboardInterrupt("private interrupted receive")
+        with patch.object(native, "_recvmsg", side_effect=interruption) as receive:
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                native.receive_record(connection.fileno(), custody, frozenset(), grant=False)
+            self.assertIs(raised.exception, interruption)
+            self.assertTrue(custody.quarantined)
+            self.assertIsNone(native.receive_record(connection.fileno(), custody, frozenset(), grant=False))
+            receive.assert_called_once()
+
+    def test_known_number_alias_is_never_closed(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        custody = acquisition._ReceiveCustody()
+        fd = connection.fileno()
+        acquisition._retire_exposed([fd], frozenset({fd}), custody)
+        self.assertTrue(custody.quarantined)
+        self.assertGreater(os.fstat(fd).st_ino, 0)
+
+    def test_wake_is_one_counter_event_and_never_control_confirmation(self):
+        native = acquisition._ControlNative()
+        fd = native.open_wake()
+        self.assertIs(type(fd), int)
+        self.addCleanup(os.close, fd)
+        self.assertFalse(os.get_inheritable(fd))
+        self.assertFalse(os.get_blocking(fd))
+        self.assertFalse(native.drain_wake(fd))
+        self.assertTrue(native.wake_once(fd))
+        self.assertEqual(native.poll_once(((fd, select.POLLIN),), 0), (select.POLLIN,))
+        self.assertTrue(native.drain_wake(fd))
+        self.assertFalse(native.drain_wake(fd))
+        self.assertTrue(native.wake_once(fd))
+        self.assertTrue(native.wake_once(fd))
+        self.assertFalse(native.drain_wake(fd))
+
+    def test_bootstrap_wake_distinguishes_missing_blocking_and_aliased_descriptors(self):
+        custody = acquisition._ReceiveCustody()
+        unavailable = SimpleNamespace(open_wake=Mock(return_value=None))
+        self.assertIsNone(acquisition._bootstrap_wake(unavailable, frozenset(), custody))
+        unavailable.open_wake.assert_called_once_with()
+        self.assertFalse(custody.quarantined)
+        for aliased in (False, True):
+            with self.subTest(aliased=aliased):
+                read_fd, write_fd = os.pipe()
+                self.addCleanup(os.close, write_fd)
+                pin = acquisition._DescriptorPin.capture(read_fd)
+                self.addCleanup(lambda owned=pin: os.close(owned.number) if owned.live() else None)
+                custody = acquisition._ReceiveCustody()
+                supplied = SimpleNamespace(open_wake=Mock(return_value=read_fd))
+                protected = frozenset({read_fd}) if aliased else frozenset()
+                self.assertIsNone(acquisition._bootstrap_wake(supplied, protected, custody))
+                supplied.open_wake.assert_called_once_with()
+                self.assertIs(custody.quarantined, aliased)
+                self.assertIs(pin.live(), aliased)
+                if aliased:
+                    self.assertIsNone(acquisition._bootstrap_wake(supplied, protected, custody))
+                    supplied.open_wake.assert_called_once_with()
+
+    def test_bootstrap_wake_interruption_retires_known_descriptor_once(self):
+        native = acquisition._ControlNative()
+        fd = native.open_wake()
+        pin = acquisition._DescriptorPin.capture(fd)
+        self.addCleanup(lambda: os.close(fd) if pin.live() else None)
+        supplied = SimpleNamespace(open_wake=Mock(return_value=fd))
+        custody = acquisition._ReceiveCustody()
+        interrupt = KeyboardInterrupt()
+        with patch.object(acquisition.os, "get_blocking", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                acquisition._bootstrap_wake(supplied, frozenset(), custody)
+        self.assertIs(caught.exception, interrupt)
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertTrue(custody.quarantined)
+        self.assertTrue(acquisition._closed_fd(fd))
+        self.assertIsNone(acquisition._bootstrap_wake(supplied, frozenset(), custody))
+        supplied.open_wake.assert_called_once_with()
+
+    def test_bootstrap_wake_unavailable_inspection_retires_known_descriptor(self):
+        native = acquisition._ControlNative()
+        fd = native.open_wake()
+        pin = acquisition._DescriptorPin.capture(fd)
+        self.addCleanup(lambda: os.close(fd) if pin.live() else None)
+        custody = acquisition._ReceiveCustody()
+        supplied = SimpleNamespace(open_wake=Mock(return_value=fd))
+        with patch.object(acquisition.os, "get_blocking", side_effect=OSError):
+            self.assertIsNone(acquisition._bootstrap_wake(supplied, frozenset(), custody))
+        self.assertTrue(acquisition._closed_fd(fd))
+        self.assertFalse(custody.quarantined)
+        supplied.open_wake.assert_called_once_with()
+
+    def _filesystem_pin(self, native, path):
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            mount_id = native.mount_id(fd)
+            self.assertIs(type(mount_id), int)
+            return acquisition._FilesystemPin(info.st_dev, info.st_ino, mount_id, info.st_mode, info.st_uid, info.st_gid)
+        finally:
+            os.close(fd)
+
+    def _self_issuer_policy(self, native):
+        proc = self._filesystem_pin(native, "/proc")
+        executable = self._filesystem_pin(native, "/proc/self/exe")
+        namespaces = []
+        for name in ("pid", "user"):
+            info = os.stat(f"/proc/self/ns/{name}")
+            namespaces.append((info.st_dev, info.st_ino))
+        inert_paths = acquisition._IssuerPathPolicy((proc, proc, proc), proc, frozenset())
+        return acquisition._IssuerExpectation(
+            inert_paths, proc, executable, *namespaces, os.getuid(), os.getgid(), "11" * 32, "22" * 32, None,
+        )
+
+    def test_issuer_peer_binds_exact_pidfd_process_and_executable(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        native = acquisition._ControlNative()
+        expectation = self._self_issuer_policy(native)
+        for crossed in (False, True):
+            with self.subTest(crossed=crossed):
+                received = os.pidfd_open(os.getpid())
+                good = acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, received, 4)
+                owner = Mock(return_value=good)
+                policy = replace(expectation, executable=expectation.proc) if crossed else expectation
+                custody = acquisition._ReceiveCustody()
+                result = acquisition._authenticate_issuer_peer(native, connection, owner, policy, frozenset(), custody)
+                owner.assert_called_once_with(connection.fileno())
+                if crossed:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result.credentials, (os.getpid(), os.getuid(), os.getgid()))
+                    self.assertEqual(result.process_pin.number, received)
+                    self.assertEqual(result.issuer_identity_sha256, expectation.issuer_identity_sha256)
+                    self.assertTrue(result.process_pin.live())
+                    acquisition._close_raw(received, custody)
+                self.assertTrue(acquisition._closed_fd(received))
+                self.assertFalse(custody.quarantined)
+        owner = Mock()
+        self.assertIsNone(acquisition._authenticate_issuer_peer(
+            native, connection, owner, replace(expectation, uid=expectation.uid + 1), frozenset(),
+            acquisition._ReceiveCustody(),
+        ))
+        owner.assert_not_called()
+
+    def test_peer_receipt_clean_failure_and_unknown_alias_have_distinct_custody(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        fd = connection.fileno()
+        for state, value, length, uncertain in (
+            (acquisition._PidfdState.FAILED, -1, 0, False),
+            (acquisition._PidfdState.PENDING, -1, 0, True),
+            (acquisition._PidfdState.INSTALLED, fd, 4, True),
+        ):
+            with self.subTest(state=state):
+                custody = acquisition._ReceiveCustody()
+                own = Mock(return_value=acquisition._NativePeerPidfdReceipt(state, value, length))
+                self.assertIsNone(acquisition._acquire_peer_pidfd(fd, own, frozenset({fd}), custody))
+                self.assertIs(custody.quarantined, uncertain)
+                self.assertGreater(os.fstat(fd).st_ino, 0)
+        received = os.pidfd_open(os.getpid())
+        custody = acquisition._ReceiveCustody()
+        own = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, received, 8))
+        self.assertIsNone(acquisition._acquire_peer_pidfd(fd, own, frozenset({fd}), custody))
+        self.assertTrue(acquisition._closed_fd(received))
+        self.assertFalse(custody.quarantined)
+
+    def owned_peer_pidfd(self):
+        fd = os.pidfd_open(os.getpid())
+        pin = acquisition._DescriptorPin.capture(fd)
+        self.addCleanup(lambda: os.close(fd) if pin.live() else None)
+        return fd
+
+    def test_peer_credentials_require_exact_kernel_tuple_and_optional_label(self):
+        expected = replace(self._self_issuer_policy(acquisition._ControlNative()), peer_security=b"synthetic-issuer")
+        credentials = (os.getpid(), expected.uid, expected.gid)
+        packed = acquisition._PEER_CREDENTIALS.pack(*credentials)
+        for raw in (
+            packed[:-1],
+            acquisition._PEER_CREDENTIALS.pack(0, expected.uid, expected.gid),
+            acquisition._PEER_CREDENTIALS.pack(os.getpid(), expected.uid, expected.gid ^ 1),
+        ):
+            with self.subTest(raw=raw):
+                connection = Mock(spec=socket.socket)
+                connection.getsockopt.return_value = raw
+                self.assertIsNone(acquisition._peer_credentials(connection, expected))
+                connection.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_PEERCRED, len(packed))
+        connection = Mock(spec=socket.socket)
+        connection.getsockopt.side_effect = (packed, b"crossed-domain", packed, expected.peer_security)
+        self.assertIsNone(acquisition._peer_credentials(connection, expected))
+        self.assertEqual(acquisition._peer_credentials(connection, expected), credentials)
+        self.assertEqual([entry.args for entry in connection.getsockopt.call_args_list], [
+            (socket.SOL_SOCKET, socket.SO_PEERCRED, len(packed)), (socket.SOL_SOCKET, acquisition._SO_PEERSEC, 4096),
+            (socket.SOL_SOCKET, socket.SO_PEERCRED, len(packed)), (socket.SOL_SOCKET, acquisition._SO_PEERSEC, 4096),
+        ])
+
+    def test_pidfd_receipt_refuses_unknown_completion_without_closing_numeric_slots(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        fd = connection.fileno()
+        for result in (
+            None,
+            acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, fd, True),
+            RuntimeError("synthetic native receipt failure"),
+        ):
+            with self.subTest(result_type=type(result).__name__):
+                owner = Mock(side_effect=result) if isinstance(result, Exception) else Mock(return_value=result)
+                custody = acquisition._ReceiveCustody()
+                with patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as closed:
+                    self.assertIsNone(acquisition._acquire_peer_pidfd(fd, owner, frozenset(), custody))
+                    self.assertIsNone(acquisition._acquire_peer_pidfd(fd, owner, frozenset(), custody))
+                owner.assert_called_once_with(fd)
+                closed.assert_not_called()
+                self.assertTrue(custody.quarantined)
+                self.assertFalse(acquisition._closed_fd(fd))
+
+    def test_definitive_pidfd_install_preserves_one_cleanup_if_pinning_fails(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        interruption = KeyboardInterrupt("synthetic interruption after definite install")
+        for failure in (acquisition.OrdinaryInstalledClientRefused(), interruption):
+            with self.subTest(failure=type(failure).__name__):
+                fd = self.owned_peer_pidfd()
+                own = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, fd, 4))
+                custody = acquisition._ReceiveCustody()
+                with (
+                    patch.object(acquisition._DescriptorPin, "capture", side_effect=failure) as capture,
+                    patch.object(acquisition, "_verify_closed_fd", wraps=acquisition._verify_closed_fd) as closed,
+                ):
+                    if failure is interruption:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            acquisition._acquire_peer_pidfd(connection.fileno(), own, frozenset(), custody)
+                        self.assertIs(raised.exception, interruption)
+                        self.assertTrue(raised.exception.__suppress_context__)
+                    else:
+                        self.assertIsNone(acquisition._acquire_peer_pidfd(connection.fileno(), own, frozenset(), custody))
+                own.assert_called_once_with(connection.fileno())
+                capture.assert_called_once_with(fd)
+                closed.assert_called_once_with(fd, custody)
+                self.assertTrue(acquisition._closed_fd(fd))
+                self.assertIs(custody.quarantined, failure is interruption)
+
+    def test_peer_refuses_unpinned_closed_endpoint_before_acquiring_pidfd(self):
+        wrong_transport, _ = OrdinaryEntryTransportTests.pair(self, kind=socket.SOCK_DGRAM)
+        closed, _ = OrdinaryEntryClientTests.pair(self)
+        clean, _ = OrdinaryEntryClientTests.pair(self)
+        closed.close()
+        native = acquisition._ControlNative()
+        expected = self._self_issuer_policy(native)
+        for connection, policy in (
+            (wrong_transport, expected), (closed, expected),
+            (clean, replace(expected, issuer_identity_sha256="")), (clean, replace(expected, policy_sha256="")),
+        ):
+            with self.subTest(connection=connection.fileno(), valid_policy=policy is expected):
+                own = Mock()
+                self.assertIsNone(acquisition._authenticate_issuer_peer(
+                    native, connection, own, policy, frozenset(), acquisition._ReceiveCustody(),
+                ))
+                own.assert_not_called()
+        own = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.FAILED, -1, 0))
+        custody = acquisition._ReceiveCustody()
+        with patch.object(acquisition, "_verify_bound_peer", wraps=acquisition._verify_bound_peer) as verify:
+            self.assertIsNone(acquisition._authenticate_issuer_peer(
+                native, clean, own, expected, frozenset(), custody,
+            ))
+        own.assert_called_once_with(clean.fileno())
+        verify.assert_not_called()
+        self.assertFalse(custody.quarantined)
+
+    def test_proc_pid_fields_reject_missing_ambiguous_or_mismatched_namespace(self):
+        for raw in (
+            b"Pid:\t42\n", b"Pid:\t42\nNSpid:\t42\nNSpid:\t42\n",
+            b"Pid:\t42\nNSpid:\t41\n", b"Pid:\t42\nNSpid:\t42\t42\n",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(acquisition._pid_lines(raw, 42))
+        self.assertTrue(acquisition._pid_lines(b"Pid:\t42\nNSpid:\t42\n", 42))
+
+    def test_peer_proc_readback_refuses_each_missing_owned_path(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        native = acquisition._ControlNative()
+        expected = self._self_issuer_policy(native)
+        opened = acquisition._open_owned_path
+        for missing in range(8):
+            with self.subTest(missing=missing):
+                fd = self.owned_peer_pidfd()
+                own = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, fd, 4))
+                attempts = []
+                acquired = []
+
+                def open_except_missing(name, flags, parent, held, custody):
+                    attempts.append(name)
+                    if len(attempts) == missing + 1:
+                        return False
+                    if not opened(name, flags, parent, held, custody):
+                        return False
+                    acquired.append(held[-1])
+                    return True
+
+                custody = acquisition._ReceiveCustody()
+                with patch.object(acquisition, "_open_owned_path", side_effect=open_except_missing):
+                    self.assertIsNone(acquisition._authenticate_issuer_peer(
+                        native, connection, own, expected, frozenset(), custody,
+                    ))
+                pid = str(os.getpid())
+                expected_path = ("/proc", pid, "status", "fdinfo", str(fd), pid, "status", "exe")
+                self.assertEqual(tuple(attempts), expected_path[:missing + 1])
+                self.assertTrue(all(acquisition._closed_fd(item) for item in [*acquired, fd]))
+                self.assertFalse(custody.quarantined)
+
+    def test_peer_proc_readback_refuses_changed_mount_or_namespace(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        native = acquisition._ControlNative()
+        expected = self._self_issuer_policy(native)
+        pid_dev, pid_inode = expected.pid_namespace
+        user_dev, user_inode = expected.user_namespace
+        for policy in (
+            replace(expected, proc=replace(expected.proc, mode=expected.proc.mode | 0o020)),
+            replace(expected, proc=replace(expected.proc, mount_id=expected.proc.mount_id + 1)),
+            replace(expected, pid_namespace=(pid_dev, pid_inode + 1)),
+            replace(expected, user_namespace=(user_dev, user_inode + 1)),
+        ):
+            with self.subTest(policy=policy):
+                fd = self.owned_peer_pidfd()
+                own = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, fd, 4))
+                custody = acquisition._ReceiveCustody()
+                self.assertIsNone(acquisition._authenticate_issuer_peer(
+                    native, connection, own, policy, frozenset(), custody,
+                ))
+                self.assertTrue(acquisition._closed_fd(fd))
+                self.assertFalse(custody.quarantined)
+
+    def test_peer_proc_readback_failure_retires_temporary_and_pidfd_handles(self):
+        connection, _ = OrdinaryEntryClientTests.pair(self)
+        native = acquisition._ControlNative()
+        expected = self._self_issuer_policy(native)
+        interruption = KeyboardInterrupt("synthetic interrupted process readback")
+        for failure in (OSError(errno.EIO, "synthetic proc readback failed"), interruption):
+            with self.subTest(failure=type(failure).__name__):
+                fd = self.owned_peer_pidfd()
+                own = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, fd, 4))
+                custody = acquisition._ReceiveCustody()
+                exposed = []
+
+                def fail_after_owned_open(_native, _expected, _pid, _pidfd, owned, receipt_custody):
+                    self.assertTrue(acquisition._open_owned_path(
+                        "/proc", acquisition._DIRECTORY_FLAGS, None, owned, receipt_custody,
+                    ))
+                    exposed.append(owned[-1])
+                    raise failure
+
+                def authenticate():
+                    return acquisition._authenticate_issuer_peer(
+                        native, connection, own, expected, frozenset(), custody,
+                    )
+
+                with patch.object(acquisition, "_issuer_process_matches", side_effect=fail_after_owned_open):
+                    if failure is interruption:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            authenticate()
+                        self.assertIs(raised.exception, interruption)
+                        self.assertTrue(raised.exception.__suppress_context__)
+                    else:
+                        self.assertIsNone(authenticate())
+                self.assertEqual(len(exposed), 1)
+                self.assertTrue(acquisition._closed_fd(exposed[0]))
+                self.assertTrue(acquisition._closed_fd(fd))
+                self.assertFalse(acquisition._closed_fd(connection.fileno()))
+
+    def test_kernel_mount_pin_and_single_connect_use_exact_socket_name(self):
+        native = acquisition._ControlNative()
+        root = self._filesystem_pin(native, "/")
+        self.assertEqual(root.mount_id, native.mount_id(acquisition._AT_FDCWD, "/"))
+        self.assertTrue(acquisition._protected_path(root, stat.S_IFDIR, frozenset()))
+        self.assertFalse(acquisition._protected_path(root, stat.S_IFDIR, frozenset({(root.device, root.inode)})))
+        self.assertFalse(acquisition._protected_path(replace(root, mode=root.mode | 0o020), stat.S_IFDIR, frozenset()))
+        with TemporaryDirectory(prefix=".issuer-") as fixture, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            path = os.path.join(fixture, "issuer.sock")
+            listener.bind(path)
+            listener.listen(1)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK) as connection:
+                with patch.object(acquisition, "_ISSUER_ENDPOINT", path):
+                    self.assertTrue(native.connect_issuer(connection, acquisition._boottime() + 1_000_000_000))
+                peer, _ = listener.accept()
+                peer.close()
+                self.assertEqual(connection.getpeername(), path)
+
+    def test_protected_connect_checks_mount_identity_before_connecting(self):
+        native = acquisition._ControlNative()
+        with TemporaryDirectory(prefix=".issuer-path-") as fixture, socket.socket(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK,
+        ) as listener:
+            runtime = os.path.join(fixture, "run")
+            issuer_directory = os.path.join(runtime, "oc-sandbox")
+            os.makedirs(issuer_directory, mode=0o700)
+            path = os.path.join(issuer_directory, "issuer.sock")
+            listener.bind(path)
+            os.chmod(path, 0o600)
+            listener.listen(1)
+            directories = tuple(self._filesystem_pin(native, item) for item in (fixture, runtime, issuer_directory))
+            endpoint = self._filesystem_pin(native, path)
+            policy = acquisition._IssuerPathPolicy(directories, endpoint, frozenset())
+            fixture_identities = {(pin.device, pin.inode) for pin in (*directories, endpoint)}
+            protected_path = acquisition._protected_path
+
+            def allow_fixture_owner(pin, kind, excluded):
+                # Simulate root ownership only for this test's private paths.
+                if (pin.device, pin.inode) in fixture_identities:
+                    pin = replace(pin, uid=0)
+                return protected_path(pin, kind, excluded)
+
+            connect_issuer = acquisition._ControlNative.connect_issuer
+            with patch.object(acquisition, "_ISSUER_DIRECTORIES", (fixture, "run", "oc-sandbox")), patch.object(
+                acquisition, "_ISSUER_ENDPOINT", path,
+            ), patch.object(acquisition, "_protected_path", side_effect=allow_fixture_owner), patch.object(
+                acquisition._ControlNative, "connect_issuer", autospec=True, side_effect=connect_issuer,
+            ) as connect:
+                altered_root = replace(directories[0], mount_id=directories[0].mount_id + 1)
+                for altered_policy in (
+                    replace(policy, endpoint=replace(endpoint, mount_id=endpoint.mount_id + 1)),
+                    replace(policy, directories=(altered_root, *directories[1:])),
+                ):
+                    custody = acquisition._ReceiveCustody()
+                    self.assertIsNone(acquisition._connect_protected_issuer(
+                        native, altered_policy, custody, acquisition._boottime() + 1_000_000_000,
+                    ))
+                    self.assertFalse(custody.quarantined)
+                connect.assert_not_called()
+                with self.assertRaises(BlockingIOError):
+                    listener.accept()
+
+                custody = acquisition._ReceiveCustody()
+                connection = acquisition._connect_protected_issuer(
+                    native, policy, custody, acquisition._boottime() + 1_000_000_000,
+                )
+                self.assertIsNotNone(connection)
+                with connection:
+                    self.assertFalse(connection.getblocking())
+                    self.assertFalse(connection.get_inheritable())
+                    self.assertEqual(connection.getpeername(), path)
+                server, _ = listener.accept()
+                server.close()
+                connect.assert_called_once()
+                self.assertFalse(custody.quarantined)
+
+                def connect_before_fixture_mode_changes(platform, owned_connection, deadline):
+                    connected = connect_issuer(platform, owned_connection, deadline)
+                    os.chmod(path, 0o640)
+                    return connected
+
+                connect.side_effect = connect_before_fixture_mode_changes
+                custody = acquisition._ReceiveCustody()
+                self.assertIsNone(acquisition._connect_protected_issuer(
+                    native, policy, custody, acquisition._boottime() + 1_000_000_000,
+                ))
+                server, _ = listener.accept()
+                with server:
+                    server.settimeout(2)
+                    self.assertEqual(server.recv(1), b"")
+                self.assertEqual(connect.call_count, 2)
+                self.assertFalse(custody.quarantined)
+
+    def test_issuer_path_open_requires_custody_and_settles_definite_failure(self):
+        custody = acquisition._ReceiveCustody()
+        self.assertTrue(custody.arm())
+        owned = []
+        opening = Mock(side_effect=PermissionError)
+        with patch.object(acquisition, "os", SimpleNamespace(open=opening)):
+            self.assertFalse(acquisition._open_owned_path("run", acquisition._DIRECTORY_FLAGS, 41, owned, custody))
+            opening.assert_not_called()
+            custody.settled()
+            self.assertFalse(acquisition._open_owned_path("run", acquisition._DIRECTORY_FLAGS, 41, owned, custody))
+            opening.assert_called_once_with("run", acquisition._DIRECTORY_FLAGS, dir_fd=41)
+        self.assertEqual(owned, [])
+        self.assertFalse(custody.quarantined)
+
+    def test_issuer_ancestry_refuses_unprotected_pins_and_missing_directories(self):
+        directories = tuple(acquisition._FilesystemPin(7, inode, 9, stat.S_IFDIR | 0o700, 0, 0)
+                            for inode in (1, 2, 3))
+        endpoint = acquisition._FilesystemPin(7, 4, 9, stat.S_IFSOCK | 0o600, 0, 0)
+        policy = acquisition._IssuerPathPolicy(directories, endpoint, frozenset())
+        native = Mock(spec=acquisition._ControlNative)
+        owned = []
+        custody = acquisition._ReceiveCustody()
+        opening = Mock(side_effect=FileNotFoundError)
+        with patch.object(acquisition, "os", SimpleNamespace(open=opening)):
+            for unprotected in (
+                replace(policy, directories=(replace(directories[0], uid=99), *directories[1:])),
+                replace(policy, directories=(replace(directories[0], mode=stat.S_IFDIR | 0o720), *directories[1:])),
+                replace(policy, excluded_identities=frozenset({(directories[0].device, directories[0].inode)})),
+            ):
+                self.assertFalse(acquisition._hold_issuer_path(native, unprotected, owned, custody))
+            opening.assert_not_called()
+            self.assertFalse(acquisition._hold_issuer_path(native, policy, owned, custody))
+        opening.assert_called_once_with(acquisition._ISSUER_DIRECTORIES[0], acquisition._DIRECTORY_FLAGS, dir_fd=None)
+        native.mount_id.assert_not_called()
+        self.assertEqual(owned, [])
+        self.assertFalse(custody.quarantined)
+
+    def test_issuer_path_requires_single_link_for_both_socket_observations(self):
+        pins = tuple(acquisition._FilesystemPin(7, inode, 9, stat.S_IFDIR | 0o700, 0, 0)
+                     for inode in (1, 2, 3))
+        endpoint = acquisition._FilesystemPin(7, 4, 9, stat.S_IFSOCK | 0o600, 0, 0)
+        policy = acquisition._IssuerPathPolicy(pins, endpoint, frozenset())
+        names = (*acquisition._ISSUER_DIRECTORIES, acquisition._ISSUER_NAME)
+        owned = [41, 42, 43, 44]
+        for anchored_links, named_links in ((2, 1), (1, 2)):
+            with self.subTest(anchored=anchored_links, named=named_links):
+                native = Mock(spec=acquisition._ControlNative)
+                native.mount_id.return_value = 9
+                def observe(pin, links=1):
+                    return SimpleNamespace(st_dev=pin.device, st_ino=pin.inode, st_mode=pin.mode,
+                                           st_uid=pin.uid, st_gid=pin.gid, st_nlink=links)
+                stat_by_name = {name: observe(pin) for name, pin in zip(names[:-1], pins, strict=True)}
+                stat_by_name[names[-1]] = observe(endpoint, named_links)
+                fstat_by_fd = {fd: observe(pin) for fd, pin in zip(owned[:-1], pins, strict=True)}
+                fstat_by_fd[owned[-1]] = observe(endpoint, anchored_links)
+                os_calls = SimpleNamespace(
+                    fstat=lambda fd: fstat_by_fd[fd],
+                    stat=lambda name, *, dir_fd, follow_symlinks: stat_by_name[name],
+                )
+                with patch.object(acquisition, "os", os_calls):
+                    self.assertFalse(acquisition._issuer_path_current(native, policy, owned))
+
+    def test_socket_creation_never_runs_without_known_custody(self):
+        socket_creation = Mock(side_effect=OSError)
+        custody = acquisition._ReceiveCustody()
+        with patch.object(acquisition.socket, "socket", socket_creation):
+            self.assertTrue(custody.arm())
+            self.assertIsNone(acquisition._open_issuer_socket(custody))
+            socket_creation.assert_not_called()
+            custody.settled()
+            self.assertIsNone(acquisition._open_issuer_socket(custody))
+        socket_creation.assert_called_once_with(socket.AF_UNIX,
+                                               socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)
+        self.assertFalse(custody.quarantined)
+
+    def test_issuer_connect_faults_retire_owned_handles_once(self):
+        handles = [41, 42, 43, 44]
+        for fault in ("unavailable", "io_error", "interrupt_before_socket", "interrupt_after_socket"):
+            with self.subTest(fault=fault):
+                custody = acquisition._ReceiveCustody()
+                native = Mock(spec=acquisition._ControlNative)
+                connection = Mock(spec=socket.socket)
+                connection.fileno.return_value = 71
+                primary = KeyboardInterrupt()
+                def hold_paths(_native, _policy, owned, _custody):
+                    owned.extend(handles)
+                    if fault == "interrupt_before_socket":
+                        raise primary
+                    return True
+
+                supplied = None if fault == "unavailable" else connection
+                native.connect_issuer.side_effect = {
+                    "io_error": OSError(), "interrupt_after_socket": primary,
+                }.get(fault)
+                with patch.object(acquisition, "_hold_issuer_path", side_effect=hold_paths), patch.object(
+                    acquisition, "_open_issuer_socket", return_value=supplied,
+                ) as opening, patch.object(acquisition, "_close_raw") as close, patch.object(
+                    acquisition, "_close_adopted",
+                ) as retire:
+                    if fault.startswith("interrupt"):
+                        with self.assertRaises(KeyboardInterrupt) as stopped:
+                            acquisition._connect_protected_issuer(native, object(), custody, 1000)
+                        self.assertIs(stopped.exception, primary)
+                        self.assertTrue(stopped.exception.__suppress_context__)
+                        self.assertTrue(custody.quarantined)
+                    else:
+                        self.assertIsNone(acquisition._connect_protected_issuer(native, object(), custody, 1000))
+                        self.assertFalse(custody.quarantined)
+                self.assertEqual([arguments.args for arguments in close.call_args_list],
+                                 [(fd, custody) for fd in reversed(handles)])
+                if fault in ("io_error", "interrupt_after_socket"):
+                    native.connect_issuer.assert_called_once_with(connection, 1000)
+                    retire.assert_called_once_with(connection, 71, custody)
+                else:
+                    native.connect_issuer.assert_not_called()
+                    retire.assert_not_called()
+                self.assertEqual(opening.call_count, int(fault != "interrupt_before_socket"))
+
+    def test_issuer_connect_cleanup_keeps_the_original_wrapper_number(self):
+        for failure in (None, KeyboardInterrupt("fixture connect interruption")):
+            with self.subTest(interrupted=failure is not None):
+                connection = Mock(spec=socket.socket)
+                connection.fileno.return_value = 71
+                custody = acquisition._ReceiveCustody()
+                native = Mock(spec=acquisition._ControlNative)
+                def lose_wrapper_identity(*_args):
+                    connection.fileno.return_value = 72
+                    if failure is not None:
+                        raise failure
+                    return False
+
+                native.connect_issuer.side_effect = lose_wrapper_identity
+                with patch.object(acquisition, "_hold_issuer_path", return_value=True), patch.object(
+                    acquisition, "_open_issuer_socket", return_value=connection,
+                ):
+                    if failure is None:
+                        self.assertIsNone(acquisition._connect_protected_issuer(native, object(), custody, 1000))
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as raised:
+                            acquisition._connect_protected_issuer(native, object(), custody, 1000)
+                        self.assertIs(raised.exception, failure)
+                native.connect_issuer.assert_called_once_with(connection, 1000)
+                self.assertTrue(custody.quarantined)
+                connection.close.assert_not_called()
+
+    def send_bootstrap_grant(self, issuer, offered, policy, deadline, *, crossed):
+        raw = issuer.recv(1025)
+        request = acquisition._decode_wire(acquisition._BOOTSTRAP_REQUEST, raw)
+        self.assertIsNotNone(request)
+        self.assertEqual(request["intent_record"], self.intent_bytes.decode("ascii"))
+        data_pin = acquisition._DescriptorPin.capture(offered.fileno())
+        approval = replace(self.approval, deadline_boottime_ns=deadline, device=data_pin.device, inode=data_pin.inode)
+        scope = installed_client._InstalledEntryScope(
+            offered, approval, approval.attempt_id, Event(), "workspace-fixture", "seat-fixture",
+            "foreground-fixture", "boot-fixture", "resume-fixture", "0" * 64,
+        )
+        fields = {
+            **self.grant_fields,
+            "request_nonce": request["request_nonce"], "request_sha256": request["request_sha256"],
+            "issuer_identity_sha256": policy.issuer_identity_sha256,
+            "deadline_boottime_ns": deadline, "lease_deadline_boottime_ns": deadline,
+            "data_socket_device": data_pin.device, "data_socket_inode": data_pin.inode,
+            "invocation_sha256": installed_client._invocation_digest(scope, self.intent_bytes),
+        }
+        if crossed:
+            fields["request_sha256"] = "44" * 32
+        grant = self.packet(acquisition._BOOTSTRAP_GRANT, fields)
+        issuer.sendmsg([grant], [
+            (socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [offered.fileno()])),
+        ])
+        return json.loads(grant)
+
+    def synthetic_bootstrap_peer(self):
+        peer = acquisition._VerifiedIssuerPeer(
+            acquisition._DescriptorPin(71, 7, 11, stat.S_IFSOCK),
+            acquisition._DescriptorPin(72, 7, 12, stat.S_IFREG), (123, 0, 0),
+            self.grant["issuer_identity_sha256"], "77" * 32,
+        )
+        expectation = SimpleNamespace(
+            policy_sha256=peer.policy_sha256, issuer_identity_sha256=peer.issuer_identity_sha256,
+        )
+        return peer, expectation
+
+    def test_bootstrap_request_refuses_a_short_nonce_before_encoding(self):
+        with patch.object(acquisition, "os", SimpleNamespace(getrandom=Mock(return_value=bytes(31)))) as system, \
+                patch.object(acquisition, "_encode_wire") as encode:
+            self.assertIsNone(acquisition._bootstrap_request(()))
+        system.getrandom.assert_called_once_with(32, 0)
+        encode.assert_not_called()
+
+    def test_bound_peer_rejects_mismatched_policy_and_preserves_inspection_quarantine(self):
+        peer, expectation = self.synthetic_bootstrap_peer()
+        native = Mock(spec=acquisition._ControlNative)
+        connection = Mock(spec=socket.socket)
+        custody = acquisition._ReceiveCustody()
+
+        def unconfirmed_inspection(*args):
+            inspection = args[-1]
+            self.assertIsNot(inspection, custody)
+            inspection.quarantine()
+            return False
+
+        with patch.object(acquisition, "_verify_bound_peer", side_effect=unconfirmed_inspection) as inspect:
+            for foreign in (
+                replace(peer, issuer_identity_sha256="88" * 32),
+                replace(peer, policy_sha256="88" * 32),
+            ):
+                self.assertFalse(acquisition._current_bound_peer(native, connection, foreign, expectation, custody))
+            inspect.assert_not_called()
+            self.assertFalse(acquisition._current_bound_peer(native, connection, peer, expectation, custody))
+            self.assertTrue(custody.failed)
+            self.assertFalse(acquisition._current_bound_peer(native, connection, peer, expectation, custody))
+        inspect.assert_called_once()
+
+    def test_grant_request_stops_at_the_first_unconfirmed_phase(self):
+        peer, expectation = self.synthetic_bootstrap_peer()
+        connection = Mock(spec=socket.socket)
+        modes = (
+            ("unparseable request", b"{}", True, (), True, (select.POLLIN, 0), (0, 0, 0)),
+            ("stale peer", self.request, False, (), True, (select.POLLIN, 0), (0, 0, 0)),
+            ("expired before sending", self.request, True, (1000,), True, (select.POLLIN, 0), (0, 0, 0)),
+            ("send refused", self.request, True, (200,), False, (select.POLLIN, 0), (1, 0, 0)),
+            ("expired before polling", self.request, True, (200, 1000), True, (select.POLLIN, 0), (1, 0, 0)),
+            ("peer no longer live", self.request, True, (200, 201), True, (select.POLLIN, select.POLLIN), (1, 1, 0)),
+            ("no grant received", self.request, True, (200, 201), True, (select.POLLIN, 0), (1, 1, 1)),
+        )
+        watched = ((71, select.POLLIN), (72, select.POLLIN))
+        for case, request, current, ticks, sent, events, counts in modes:
+            with self.subTest(case=case):
+                custody = acquisition._ReceiveCustody()
+                native = Mock(spec=acquisition._ControlNative)
+                native.send_record.return_value = sent
+                native.poll_once.return_value = events
+                native.receive_record.return_value = None
+                with patch.object(acquisition, "_current_bound_peer", return_value=current), patch.object(
+                    acquisition, "_boottime", side_effect=ticks,
+                ), patch.object(acquisition, "_validate_bootstrap_grant") as validate:
+                    self.assertIsNone(acquisition._request_issuer_grant(
+                        native, connection, peer, expectation, request, custody, 1000,
+                    ))
+                self.assertEqual((native.send_record.call_count, native.poll_once.call_count,
+                                  native.receive_record.call_count), counts)
+                if counts[0]:
+                    native.send_record.assert_called_once_with(71, request)
+                if counts[1]:
+                    native.poll_once.assert_called_once_with(watched, 1)
+                if counts[2]:
+                    native.receive_record.assert_called_once_with(71, custody, frozenset({72}), grant=True)
+                validate.assert_not_called()
+
+    def test_interrupted_grant_verification_retires_the_unclaimed_record_once(self):
+        peer, expectation = self.synthetic_bootstrap_peer()
+        native = Mock(spec=acquisition._ControlNative)
+        connection = Mock(spec=socket.socket)
+        custody = acquisition._ReceiveCustody()
+        request = acquisition._decode_wire(acquisition._BOOTSTRAP_REQUEST, self.request)
+        observed = Mock(spec=acquisition._ReceivedRecord)
+        observed.payload = self.grant_wire
+        observed.close_unclaimed.side_effect = RuntimeError("fixture cleanup error")
+        primary = KeyboardInterrupt()
+        with patch.object(acquisition, "_current_bound_peer", side_effect=primary):
+            with self.assertRaises(KeyboardInterrupt) as stopped:
+                acquisition._validate_bootstrap_grant(
+                    native, connection, peer, expectation, request, observed, custody, (), 1000,
+                )
+        self.assertIs(stopped.exception, primary)
+        self.assertTrue(stopped.exception.__suppress_context__)
+        observed.close_unclaimed.assert_called_once_with()
+        native.poll_once.assert_not_called()
+
+    def test_grant_readback_rejects_stale_scope_and_retires_only_the_record(self):
+        peer, expectation = self.synthetic_bootstrap_peer()
+        native = Mock(spec=acquisition._ControlNative)
+        native.poll_once.return_value = (0, 0)
+        connection = Mock(spec=socket.socket)
+        custody = acquisition._ReceiveCustody()
+        request = acquisition._decode_wire(acquisition._BOOTSTRAP_REQUEST, self.request)
+        watched = ((71, select.POLLIN), (72, select.POLLIN))
+        stale = (
+            {"request_nonce": "88" * 32}, {"request_sha256": "88" * 32},
+            {"issuer_identity_sha256": "88" * 32}, {"lease_deadline_boottime_ns": 200},
+            {"state_sequence": acquisition._U64_MAX - 1},
+        )
+        for differing in stale:
+            with self.subTest(fields=tuple(differing)):
+                observed = Mock(spec=acquisition._ReceivedRecord)
+                observed.payload = self.packet(acquisition._BOOTSTRAP_GRANT, self.grant_fields | differing)
+                with patch.object(acquisition, "_current_bound_peer", return_value=True), patch.object(
+                    acquisition, "_boottime", return_value=200,
+                ):
+                    self.assertIsNone(acquisition._validate_bootstrap_grant(
+                        native, connection, peer, expectation, request, observed, custody, watched, 1000,
+                    ))
+                observed.close_unclaimed.assert_called_once_with()
+        self.assertEqual(native.poll_once.call_count, len(stale))
+        self.assertFalse(custody.quarantined)
+
+    def test_bootstrap_grant_must_match_authenticated_request_and_data_scope(self):
+        for crossed in (False, True):
+            with self.subTest(crossed=crossed):
+                client, issuer = OrdinaryEntryClientTests.pair(self)
+                offered, _ = OrdinaryEntryClientTests.pair(self)
+                issuer.settimeout(2)
+                native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+                policy = self._self_issuer_policy(native)
+                pidfd = os.pidfd_open(os.getpid())
+                receipt = acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, pidfd, 4)
+                peer = acquisition._authenticate_issuer_peer(native, client, Mock(return_value=receipt), policy, frozenset(), custody)
+                self.assertIsNotNone(peer)
+                try:
+                    deadline = acquisition._boottime() + 2_000_000_000
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        sender = pool.submit(self.send_bootstrap_grant, issuer, offered, policy, deadline, crossed=crossed)
+                        request = acquisition._bootstrap_request(())
+                        result = acquisition._request_issuer_grant(native, client, peer, policy, request, custody, deadline)
+                        sender.result(timeout=3)
+                    if crossed:
+                        self.assertIsNone(result)
+                    else:
+                        grant, record = result
+                        adopted = record.adopt()
+                        self.addCleanup(adopted.close)
+                        pinned = acquisition._DescriptorPin.capture(adopted.fileno())
+                        scope = acquisition._data_scope(grant, adopted, pinned, Event())
+                        self.assertIs(scope.connection, adopted)
+                        self.assertEqual(scope.approval.intent, parse_ordinary_launch_args(()))
+                        self.assertIsNone(acquisition._data_scope({**grant, "invocation_sha256": "00" * 32}, adopted, pinned, Event()))
+                        self.assertIsNone(acquisition._data_scope({**grant, "data_socket_inode": pinned.inode + 1}, adopted, pinned, Event()))
+                    self.assertIsNone(custody.record)
+                    self.assertFalse(custody.quarantined)
+                finally:
+                    acquisition._close_raw(pidfd, custody)
+
+    def test_acquisition_handoff_uses_one_bootstrap_and_one_parent_record(self):
+        client, issuer = OrdinaryEntryClientTests.pair(self)
+        offered, data_peer = OrdinaryEntryClientTests.pair(self)
+        issuer.settimeout(2)
+        data_peer.settimeout(2)
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        receipt = Mock(side_effect=lambda _: acquisition._NativePeerPidfdReceipt(
+            acquisition._PidfdState.INSTALLED, os.pidfd_open(os.getpid()), 4,
+        ))
+        bootstrap = acquisition._InstalledAcquisition(policy, receipt)
+
+        def issue():
+            deadline = acquisition._boottime() + 2_000_000_000
+            grant = self.send_bootstrap_grant(issuer, offered, policy, deadline, crossed=False)
+            offered.close()
+            self.issuer_exchange(issuer, data_peer, grant, stop_after_transfer=False)
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=client,
+        ) as connect, ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(issue)
+            handoff = bootstrap.acquire(())
+            scope = handoff.entry_scope()
+            self.assertIs(scope.stop, handoff.currentness.stop)
+            self.assertEqual(repr(bootstrap), "_InstalledAcquisition(<redacted>)")
+            self.assertEqual(repr(handoff), "_BootstrapHandoff(<redacted>)")
+            self.assertEqual(repr(handoff.currentness), "_RemoteEntryCurrentness(<redacted>)")
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                replace(handoff, stop=Event()).entry_scope()
+            owner = SimpleNamespace(
+                require_current=handoff.currentness.require_current, confirm_transfer=handoff.currentness.confirm_transfer,
+                observe_terminal=Mock(side_effect=lambda *args, **kwargs: self.observe_live_terminal(scope, *args, **kwargs)),
+                confirm_terminal=Mock(return_value=None),
+            )
+            try:
+                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                pending.result(timeout=3)
+                self.assertEqual(data_peer.recv(129), b"")
+                owner.observe_terminal.assert_called_once()
+                owner.confirm_terminal.assert_called_once()
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    bootstrap.acquire(())
+                connect.assert_called_once()
+                self.assertEqual(receipt.call_count, 2)
+            finally:
+                scope.connection.close()
+                self.assertTrue(handoff.currentness.close())
+        self.assertTrue(all(acquisition._closed_fd(fd) for fd in handoff.currentness._resources.numbers()))
+
+    def test_acquisition_refuses_a_crossed_grant_and_retires_both_connections(self):
+        client, issuer = OrdinaryEntryClientTests.pair(self)
+        offered, data_peer = OrdinaryEntryClientTests.pair(self)
+        issuer.settimeout(2)
+        data_peer.settimeout(2)
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        pidfd = os.pidfd_open(os.getpid())
+        process_pin = acquisition._DescriptorPin.capture(pidfd)
+        self.addCleanup(lambda: os.close(pidfd) if process_pin.live() else None)
+        receipt = Mock(return_value=acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, pidfd, 4))
+        bootstrap = acquisition._InstalledAcquisition(policy, receipt)
+
+        def issue():
+            deadline = acquisition._boottime() + 2_000_000_000
+            self.send_bootstrap_grant(issuer, offered, policy, deadline, crossed=True)
+            offered.close()
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=client,
+        ) as connect, ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(issue)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            pending.result(timeout=3)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            connect.assert_called_once()
+            self.assertEqual(receipt.call_count, 1)
+
+        self.assertEqual(client.fileno(), -1)
+        self.assertTrue(acquisition._closed_fd(pidfd))
+        self.assertEqual(issuer.recv(1), b"")
+        self.assertEqual(data_peer.recv(1), b"")
+
+    def test_acquisition_foreign_thread_cannot_claim_the_creator_attempt(self):
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        native_receipt = Mock()
+        bootstrap = acquisition._InstalledAcquisition(policy, native_receipt)
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=None,
+        ) as connect, ThreadPoolExecutor(max_workers=1) as pool:
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                pool.submit(bootstrap.acquire, ()).result(timeout=2)
+            connect.assert_not_called()
+            self.assertFalse(acquisition._PROCESS_USED)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            connect.assert_called_once()
+            native_receipt.assert_not_called()
+
+    def test_acquisition_interrupted_peer_acquisition_closes_control_without_retry(self):
+        client, issuer = OrdinaryEntryClientTests.pair(self)
+        issuer.settimeout(2)
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        original_interrupt = KeyboardInterrupt()
+        native_receipt = Mock(side_effect=original_interrupt)
+        bootstrap = acquisition._InstalledAcquisition(policy, native_receipt)
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=client,
+        ) as connect:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                bootstrap.acquire(())
+            self.assertIs(caught.exception, original_interrupt)
+            self.assertTrue(caught.exception.__suppress_context__)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            connect.assert_called_once()
+            native_receipt.assert_called_once()
+        self.assertEqual(client.fileno(), -1)
+        self.assertEqual(issuer.recv(1), b"")
+
+    def test_reentrant_acquisition_poison_prevents_outer_request(self):
+        client, issuer = OrdinaryEntryClientTests.pair(self)
+        issuer.settimeout(2)
+        policy = self._self_issuer_policy(acquisition._ControlNative())
+        native_receipt = Mock()
+        bootstrap = acquisition._InstalledAcquisition(policy, native_receipt)
+
+        def connect_and_reenter(*_):
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            return client
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", side_effect=connect_and_reenter,
+        ) as connect:
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            connect.assert_called_once()
+            native_receipt.assert_not_called()
+        self.assertTrue(bootstrap._custody.quarantined)
+        self.assertEqual(client.fileno(), -1)
+        self.assertEqual(issuer.recv(1), b"")
+
+    def test_acquisition_refuses_an_unavailable_initial_clock_before_native_open(self):
+        expectation = self._self_issuer_policy(acquisition._ControlNative())
+        bootstrap = acquisition._InstalledAcquisition(expectation, Mock())
+        for sample in (0, acquisition._U64_MAX):
+            with self.subTest(sample=sample), patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+                acquisition, "_boottime", return_value=sample,
+            ), patch.object(acquisition, "_ControlNative") as native:
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    bootstrap.acquire(())
+                native.assert_not_called()
+
+    def test_acquisition_constructor_and_intent_require_exact_inputs(self):
+        expectation = self._self_issuer_policy(acquisition._ControlNative())
+        for policy, native_pidfd in ((object(), Mock()), (expectation, None)):
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                acquisition._InstalledAcquisition(policy, native_pidfd)
+        for argv, entropy in (((), b"short"), (("--fixture-unsupported",), b"x" * 32)):
+            with self.subTest(argv=argv):
+                bootstrap = acquisition._InstalledAcquisition(expectation, Mock())
+                with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+                    acquisition.os, "getrandom", return_value=entropy,
+                ), patch.object(acquisition, "_ControlNative") as native:
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        bootstrap.acquire(argv)
+                    native.assert_not_called()
+
+    def test_acquisition_refuses_unadoptable_grant_before_second_peer(self):
+        bridge, _, grant, resources, issuer, _ = self.make_bridge()
+        bootstrap = acquisition._InstalledAcquisition(resources.expectation, Mock())
+        record = SimpleNamespace(adopt=Mock(return_value=None), _raw_fd=resources.data_pin.number)
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition, "_connect_protected_issuer", return_value=resources.control,
+        ), patch.object(type(bootstrap), "_authenticate", return_value=resources.control_identity) as authenticate, patch.object(
+            acquisition, "_request_issuer_grant", return_value=(grant, record),
+        ) as request:
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            record.adopt.assert_called_once_with()
+            authenticate.assert_called_once()
+            request.assert_called_once()
+        self.assertEqual(issuer.recv(1), b"")
+        self.assertTrue(acquisition._closed_fd(resources.control_peer.number))
+        self.assertTrue(resources.data_pin.live())
+        self.assertTrue(bridge._resources.data_peer.live())
+
+    def test_acquisition_never_accepts_handoff_after_foreign_return(self):
+        expectation = self._self_issuer_policy(acquisition._ControlNative())
+        bootstrap = acquisition._InstalledAcquisition(expectation, Mock())
+        supposed_handoff = Mock()
+        creator_pid = os.getpid()
+
+        def enter_foreign_process(_bootstrap, _argv, _owned):
+            pid.return_value = creator_pid + 1
+            return supposed_handoff
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition.os, "getpid", return_value=creator_pid,
+        ) as pid, patch.object(type(bootstrap), "_assemble", autospec=True,
+                               side_effect=enter_foreign_process) as assemble, patch.object(
+            acquisition._BootstrapOwned, "retire",
+        ) as retire:
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            self.assertTrue(bootstrap._active)
+            retire.assert_not_called()
+            pid.return_value = creator_pid
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                bootstrap.acquire(())
+            assemble.assert_called_once()
+            self.assertTrue(bootstrap._custody.quarantined)
+
+    def test_acquisition_foreign_unwind_cannot_retire_creator_resources(self):
+        expectation = self._self_issuer_policy(acquisition._ControlNative())
+        bootstrap = acquisition._InstalledAcquisition(expectation, Mock())
+        interruption = KeyboardInterrupt()
+        creator_pid = os.getpid()
+
+        def interrupt_off_creator(_bootstrap, _argv, _owned):
+            pid.return_value = creator_pid + 1
+            raise interruption
+
+        with patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+            acquisition.os, "getpid", return_value=creator_pid,
+        ) as pid, patch.object(type(bootstrap), "_assemble", autospec=True,
+                               side_effect=interrupt_off_creator), patch.object(acquisition._BootstrapOwned, "retire") as retire:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                bootstrap.acquire(())
+            self.assertIs(caught.exception, interruption)
+            self.assertTrue(interruption.__suppress_context__)
+            self.assertTrue(bootstrap._active)
+            self.assertFalse(bootstrap._custody.quarantined)
+            retire.assert_not_called()
+
+    def make_bridge(self):
+        client, issuer = OrdinaryEntryClientTests.pair(self)
+        data, data_peer = OrdinaryEntryClientTests.pair(self)
+        issuer.settimeout(2)
+        data_peer.settimeout(2)
+        native, custody = acquisition._ControlNative(), acquisition._ReceiveCustody()
+        expectation = self._self_issuer_policy(native)
+        def receipt(_connection):
+            return acquisition._NativePeerPidfdReceipt(acquisition._PidfdState.INSTALLED, os.pidfd_open(os.getpid()), 4)
+
+        control_identity = acquisition._authenticate_issuer_peer(native, client, receipt, expectation, frozenset(), custody)
+        self.assertIsNotNone(control_identity)
+        protected = frozenset({control_identity.socket_pin.number, control_identity.process_pin.number})
+        data_identity = acquisition._authenticate_issuer_peer(native, data, receipt, expectation, protected, custody)
+        self.assertIsNotNone(data_identity)
+        wake = acquisition._DescriptorPin.capture(native.open_wake())
+        pins = (control_identity.process_pin, data_identity.process_pin, wake)
+        for pin in pins:
+            self.addCleanup(lambda owned=pin: os.close(owned.number) if owned.live() else None)
+        resources = acquisition._ControlResources(
+            client, data, control_identity, data_identity, expectation, wake,
+        )
+        now = acquisition._boottime()
+        data_pin = resources.data_pin
+        approval = replace(self.approval, deadline_boottime_ns=now + 2_000_000_000,
+                           device=data_pin.device, inode=data_pin.inode)
+        scope = installed_client._InstalledEntryScope(
+            data, approval, approval.attempt_id, Event(), "workspace-fixture", "seat-fixture",
+            "foreground-fixture", "boot-fixture", "resume-fixture", "0" * 64,
+        )
+        scope = replace(scope, invocation_sha256=installed_client._invocation_digest(scope, self.intent_bytes))
+        grant_fields = {
+            **self.grant_fields, "invocation_sha256": scope.invocation_sha256,
+            "deadline_boottime_ns": approval.deadline_boottime_ns, "data_socket_device": data_pin.device,
+            "data_socket_inode": data_pin.inode, "lease_deadline_boottime_ns": approval.deadline_boottime_ns,
+        }
+        grant = json.loads(self.packet(acquisition._BOOTSTRAP_GRANT, grant_fields))
+        state = acquisition._CurrentnessState(approval, grant, approval.deadline_boottime_ns, now)
+        bridge = acquisition._RemoteEntryCurrentness(native, resources, custody, state)
+        return bridge, replace(scope, stop=bridge.stop), grant, resources, issuer, data_peer
+
+    def test_handoff_preconditions_retire_owned_endpoints_before_start(self):
+        for failure in ("data-peer", "not-quiet", "scope", "wake", "monitor"):
+            with self.subTest(failure=failure):
+                bridge, scope, grant, resources, issuer, data_peer = self.make_bridge()
+                bootstrap = acquisition._InstalledAcquisition(resources.expectation, Mock())
+                owned = acquisition._BootstrapOwned(
+                    control=resources.control, control_peer=resources.control_identity, data=resources.data,
+                    control_fd=resources.control_pin.number, data_fd=resources.data_pin.number,
+                )
+                if failure == "not-quiet":
+                    data_peer.sendall(b"fixture input")
+                if failure == "scope":
+                    grant = {**grant, "invocation_sha256": "f" * 64}
+                pidfd = resources.data_identity if failure != "data-peer" else None
+                native = bridge._native
+                open_wake = native.open_wake
+                with patch.object(type(bootstrap), "_authenticate", return_value=pidfd) as authenticate, patch.object(
+                    acquisition._ControlNative, "open_wake", side_effect=None if failure == "wake" else open_wake,
+                    return_value=None,
+                ) as wake, patch.object(type(bridge), "start", return_value=False) as start:
+                    self.assertIsNone(bootstrap._prepare_handoff(native, owned, grant, scope.approval.deadline_boottime_ns))
+                expected = frozenset({resources.control_pin.number, resources.control_peer.number})
+                authenticate.assert_called_once_with(native, resources.data, expected)
+                self.assertEqual(wake.call_count, int(failure in ("wake", "monitor")))
+                self.assertEqual(start.call_count, int(failure == "monitor"))
+                owned.retire(bootstrap._custody)
+                self.assertEqual(resources.data.fileno(), -1)
+                self.assertEqual(resources.control.fileno(), -1)
+                self.assertTrue(acquisition._closed_fd(resources.control_peer.number))
+                if failure != "data-peer":
+                    self.assertTrue(acquisition._closed_fd(resources.data_peer.number))
+                if owned.wake is not None:
+                    self.assertTrue(acquisition._closed_fd(owned.wake.number))
+                self.assertEqual(issuer.recv(1), b"")
+                self.assertFalse(bootstrap._custody.quarantined)
+
+    def test_handoff_retirement_does_not_guess_lost_descriptor_ownership(self):
+        custody = acquisition._ReceiveCustody()
+        record = Mock()
+        custody.record = record
+        bridge = Mock()
+        bridge.close.return_value = False
+        wake = Mock()
+        wake.live.return_value = False
+        with patch.object(acquisition, "_close_raw") as close:
+            acquisition._BootstrapOwned(bridge=bridge).retire(custody)
+            record.close_unclaimed.assert_called_once_with()
+            bridge.close.assert_called_once_with()
+            self.assertTrue(custody.quarantined)
+            uncorroborated = acquisition._ReceiveCustody()
+            acquisition._BootstrapOwned(wake=wake).retire(uncorroborated)
+            self.assertTrue(uncorroborated.quarantined)
+            close.assert_not_called()
+
+    def test_bootstrap_retirement_does_not_close_a_wrapper_with_a_lost_authentication_pin(self):
+        bridge, _, _, resources, _, _ = self.make_bridge()
+        owned = acquisition._BootstrapOwned(
+            control=resources.control, data=resources.data,
+            control_peer=resources.control_identity, data_peer=resources.data_identity,
+            control_fd=resources.control_pin.number, data_fd=resources.data_pin.number,
+        )
+        original_pinned_socket = acquisition._pinned_socket
+        def check_pin(connection, pin):
+            return connection is not resources.data and original_pinned_socket(connection, pin)
+
+        try:
+            with patch.object(acquisition, "_pinned_socket", side_effect=check_pin):
+                owned.retire(bridge._custody)
+            self.assertTrue(bridge._custody.quarantined)
+            self.assertEqual(resources.data.fileno(), resources.data_pin.number)
+            self.assertTrue(resources.data_pin.live())
+            self.assertEqual(resources.control.fileno(), -1)
+        finally:
+            resources.data.close()
+
+    def issuer_exchange(self, issuer, data_peer, grant, *, stop_after_transfer):
+        pre = acquisition._decode_wire(acquisition._PRE_CHALLENGE, issuer.recv(2049))
+        self.assertIsNotNone(pre)
+        lineage = {key: grant[key] for key in acquisition._LINEAGE}
+        evaluated = acquisition._boottime()
+        current = {
+            "version": 1, "kind": "current", "phase": "pre_transfer", **lineage,
+            "challenge_nonce": pre["challenge_nonce"], "state_sequence": 5, "evaluated_boottime_ns": evaluated,
+            "lease_deadline_boottime_ns": grant["lease_deadline_boottime_ns"], "send_fence_id": "fence-fixture",
+        }
+        current["send_fence_sha256"] = acquisition._expected_fence(grant, current)
+        issuer.sendall(self.packet(acquisition._CURRENT, current))
+        accepted = data_peer.recv(129)
+        consumed_at = acquisition._boottime()
+        self.assertEqual(accepted, self.intent_bytes)
+        post = acquisition._decode_wire(acquisition._POST_CHALLENGE, issuer.recv(2049))
+        self.assertIsNotNone(post)
+        self.assertEqual(post["consumed_send_fence_sha256"], current["send_fence_sha256"])
+        self.assertEqual(post["transfer_receipt_sha256"], acquisition._transfer_commitment(grant, current, self.receipt))
+        if stop_after_transfer:
+            issuer.sendall(self.packet(acquisition._STOP, {
+                "version": 1, "kind": "stop", "phase": "async_stop", **lineage,
+                "state_sequence": 6, "stopped_boottime_ns": acquisition._boottime(),
+                "reason_code": "approval_revoked", "retired_send_fence_sha256": "0" * 64,
+            }))
+            return
+        info = os.fstat(data_peer.fileno())
+        issuer.sendall(self.packet(acquisition._CONSUMED, {
+            "version": 1, "kind": "consumed", "phase": "post_transfer", **lineage,
+            "challenge_nonce": post["challenge_nonce"], "state_sequence": 6,
+            "evaluated_boottime_ns": acquisition._boottime(), "lease_deadline_boottime_ns": current["lease_deadline_boottime_ns"],
+            "consumed_send_fence_sha256": current["send_fence_sha256"], "consumed_at_boottime_ns": consumed_at,
+            "client_endpoint_device": grant["data_socket_device"], "client_endpoint_inode": grant["data_socket_inode"],
+            "issuer_data_peer_device": info.st_dev, "issuer_data_peer_inode": info.st_ino,
+            "accepted_request_sha256": sha256(accepted).hexdigest(), "transfer_receipt_sha256": post["transfer_receipt_sha256"],
+        }))
+
+    def observe_live_terminal(self, scope, receipt, *, invocation_sha256):
+        self.assertEqual(receipt.attempt_id, scope.expected_attempt_id)
+        self.assertEqual(invocation_sha256, scope.invocation_sha256)
+        completion = installed_client._TerminalCompletion(
+            receipt.attempt_id, receipt.approval_sha256, invocation_sha256, scope.workspace_id, scope.seat_id,
+            scope.foreground_generation, scope.boot_id, scope.resume_epoch, "completed-fixture", "completed",
+            acquisition._boottime(), "0" * 64,
+        )
+        return replace(completion, terminal_commitment=installed_client._terminal_digest(completion))
+
+    def test_monitor_and_installed_client_share_one_parent_transfer(self):
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                bridge, scope, grant, resources, issuer, data_peer = self.make_bridge()
+                owner = SimpleNamespace(
+                    require_current=bridge.require_current, confirm_transfer=bridge.confirm_transfer,
+                    observe_terminal=Mock(side_effect=lambda *args, **kw: self.observe_live_terminal(scope, *args, **kw)),
+                    confirm_terminal=Mock(return_value=None),
+                )
+                try:
+                    self.assertTrue(bridge.start())
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        reply = pool.submit(self.issuer_exchange, issuer, data_peer, grant, stop_after_transfer=stopped)
+                        driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                        if stopped:
+                            with self.assertRaises(installed_client.OrdinaryInstalledClientTransferUncertain):
+                                driver.run(())
+                            owner.observe_terminal.assert_not_called()
+                            owner.confirm_terminal.assert_not_called()
+                        else:
+                            self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                            owner.observe_terminal.assert_called_once()
+                            owner.confirm_terminal.assert_called_once()
+                        reply.result(timeout=3)
+                    self.assertEqual(data_peer.recv(129), b"")
+                    self.assertEqual(resources.data.fileno(), -1)
+                finally:
+                    resources.data.close()
+                    self.assertTrue(bridge.close())
+                self.assertFalse(bridge._monitor.is_alive())
+                self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
+
+    def test_foreign_monitor_close_and_currentness_do_not_touch_owner(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge()
+        try:
+            self.assertTrue(bridge.start())
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for operation, args in ((bridge.close, ()), (bridge.require_current, (scope.approval,))):
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        pool.submit(operation, *args).result(timeout=1)
+            self.assertFalse(scope.stop.is_set())
+            self.assertTrue(bridge._monitor.is_alive())
+        finally:
+            resources.data.close()
+            self.assertTrue(bridge.close())
+
+    def test_monitor_refuses_restart_and_receipt_from_the_wrong_type(self):
+        bridge, scope, _, resources, issuer, _ = self.make_bridge()
+        try:
+            self.assertTrue(bridge.start())
+            self.assertFalse(bridge.start())
+            with patch.object(bridge._native, "_send", wraps=bridge._native._send) as send:
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    bridge.confirm_transfer(scope.approval, object())
+                self.assertTrue(scope.stop.is_set())
+                send.assert_not_called()
+        finally:
+            resources.data.close()
+            self.assertTrue(bridge.close())
+        self.assertTrue(bridge.close())
+        self.assertEqual(issuer.recv(1), b"")
+        self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
+
+    def test_monitor_checks_current_peer_and_deadline_on_both_sides_of_poll(self):
+        for pins, remaining, observed, poll_count in (
+            ((False,), 10, (0, 0, 0), 0),
+            ((True,), None, (0, 0, 0), 0),
+            ((True,), 10, None, 1),
+            ((True, False), 10, (select.POLLIN, 0, 0), 1),
+        ):
+            with self.subTest(pins=pins, remaining=remaining, observed=observed):
+                bridge, _, _, resources, _, _ = self.make_bridge()
+                try:
+                    with patch.object(type(bridge), "_monitor_pins_live", side_effect=pins), patch.object(
+                        acquisition, "_remaining_poll_ms", return_value=remaining,
+                    ), patch.object(acquisition._ControlNative, "poll_once", return_value=observed) as poll, patch.object(
+                        type(bridge), "_handle_ready",
+                    ) as handle:
+                        self.assertFalse(bridge._monitor_step())
+                    self.assertEqual(poll.call_count, poll_count)
+                    handle.assert_not_called()
+                finally:
+                    resources.data.close()
+                    self.assertTrue(bridge.close())
+
+    def test_control_resources_require_distinct_pins_and_same_issuer(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge()
+        try:
+            for candidate in (
+                resources.control_identity,
+                replace(resources.data_identity, credentials=tuple(value + 1 for value in resources.data_identity.credentials)),
+                replace(resources.data_identity, issuer_identity_sha256="0" * 64),
+                replace(resources.data_identity, policy_sha256="0" * 64),
+            ):
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    replace(resources, data_identity=candidate)
+            with patch.object(type(resources.wake), "live", return_value=False):
+                self.assertIsNone(bridge._endpoint())
+            with patch.object(type(bridge), "_control_current", return_value=False):
+                self.assertIsNone(bridge._endpoint())
+            with patch.object(acquisition, "_socket_endpoint", side_effect=OSError):
+                self.assertFalse(acquisition._pinned_socket(resources.control, resources.control_pin))
+            finished = Mock(return_value=True)
+            with patch.object(acquisition, "_boottime", return_value=scope.approval.deadline_boottime_ns):
+                self.assertFalse(bridge._await(finished, scope.approval.deadline_boottime_ns))
+            finished.assert_not_called()
+        finally:
+            resources.data.close()
+            self.assertTrue(bridge.close())
+
+    def test_monitor_challenge_and_close_have_their_own_deadlines(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge()
+        try:
+            self.assertFalse(bridge._monitor_pins_live())
+            stamp = acquisition._boottime()
+            self.assertEqual(bridge._monitor_deadline(), scope.approval.deadline_boottime_ns)
+            self.assertIsNotNone(bridge._state.begin_pre(scope.approval, "37" * 32, stamp))
+            self.assertLess(bridge._monitor_deadline(), scope.approval.deadline_boottime_ns)
+            self.assertEqual(bridge._monitor_deadline(), bridge._state._cutoff)
+            with patch.object(acquisition._ControlNative, "receive_record", return_value=None) as receive:
+                self.assertFalse(bridge._monitor_record())
+                receive.assert_called_once()
+            bridge._close_deadline = stamp + 1
+            bridge._closing = True
+            self.assertEqual(bridge._monitor_deadline(), stamp + 1)
+            bridge._closing = False
+        finally:
+            resources.data.close()
+            self.assertTrue(bridge.close())
+
+    def test_monitor_owner_checks_precede_startup_and_failure_mutation(self):
+        for owner, live, error in (
+            ((False,), True, None),
+            ((True, True), False, None),
+            ((True, True, True), True, RuntimeError()),
+            ((True, False, False), True, RuntimeError()),
+            ((True, False, False), True, KeyboardInterrupt()),
+        ):
+            with self.subTest(owner=owner, live=live, error=type(error)):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                try:
+                    with patch.object(type(bridge), "_is_monitor", side_effect=owner), patch.object(
+                        type(bridge), "_monitor_pins_live", return_value=live,
+                    ) as pins, patch.object(type(bridge), "_monitor_step", side_effect=error) as step:
+                        bridge._monitor_main()
+                    self.assertEqual(pins.call_count, int(owner[0]))
+                    self.assertEqual(step.call_count, int(owner[0] and live))
+                    self.assertIs(scope.stop.is_set(), owner[-1])
+                    self.assertIs(bridge._custody.quarantined, bool(error is not None and owner[-1]))
+                finally:
+                    resources.data.close()
+                    self.assertIs(bridge.close(), not bridge._custody.quarantined)
+
+    def test_monitor_events_only_allow_control_read_from_current_peer(self):
+        bridge, _, _, resources, _, _ = self.make_bridge()
+        try:
+            with patch.object(type(bridge), "_monitor_record", return_value=True) as receive, patch.object(
+                acquisition._ControlNative, "drain_wake", return_value=False,
+            ) as drain:
+                self.assertFalse(bridge._handle_ready((select.POLLIN, select.POLLIN, 0)))
+                self.assertFalse(bridge._handle_ready((select.POLLHUP, 0, 0)))
+                receive.assert_not_called()
+                drain.assert_not_called()
+                self.assertFalse(bridge._handle_ready((0, 0, select.POLLIN)))
+                drain.assert_called_once_with(resources.wake.number)
+                self.assertTrue(bridge._custody.quarantined)
+                bridge._closing = True
+                try:
+                    self.assertTrue(bridge._handle_ready((select.POLLIN, 0, 0)))
+                    receive.assert_not_called()
+                finally:
+                    bridge._closing = False
+        finally:
+            resources.data.close()
+            self.assertFalse(bridge.close())
+
+    def test_monitor_does_not_arm_before_quiet_control_recheck(self):
+        for readiness, closing in ((None, False), ((select.POLLIN, 0, 0), False), ((0, 0, 0), True)):
+            with self.subTest(readiness=readiness, closing=closing):
+                bridge, scope, grant, resources, _, _ = self.make_bridge()
+                try:
+                    checked_at = acquisition._boottime()
+                    armed_nonce = "37" * 32
+                    self.assertIsNotNone(bridge._state.begin_pre(scope.approval, armed_nonce, checked_at))
+                    fields = {
+                        "version": 1, "kind": "current", "phase": "pre_transfer",
+                        **{key: grant[key] for key in acquisition._LINEAGE},
+                        "challenge_nonce": armed_nonce, "state_sequence": 5, "evaluated_boottime_ns": checked_at,
+                        "lease_deadline_boottime_ns": grant["lease_deadline_boottime_ns"], "send_fence_id": "fence-fixture",
+                    }
+                    fields["send_fence_sha256"] = acquisition._expected_fence(grant, fields)
+                    current = SimpleNamespace(payload=self.packet(acquisition._CURRENT, fields))
+                    bridge._closing = closing
+                    try:
+                        with patch.object(type(bridge), "_monitor_pins_live", return_value=True), patch.object(
+                            acquisition._ControlNative, "receive_record", return_value=current,
+                        ), patch.object(acquisition._ControlNative, "poll_once", return_value=readiness) as quiet, patch.object(
+                            type(bridge), "_handle_ready", return_value=False,
+                        ) as handle:
+                            self.assertIs(bridge._monitor_record(), closing)
+                        quiet.assert_called_once_with(bridge._watch(), 0)
+                        self.assertEqual(handle.call_count, int(bool(readiness and any(readiness))))
+                        self.assertIs(bridge._state.phase, acquisition._ControlPhase.PRE_CHALLENGING)
+                    finally:
+                        bridge._closing = False
+                finally:
+                    resources.data.close()
+                    self.assertTrue(bridge.close())
+
+    def test_creator_challenge_refuses_missing_nonce_and_uncertain_pinned_send(self):
+        bridge, scope, _, resources, issuer, _ = self.make_bridge()
+        try:
+            with patch.object(bridge._native, "_send", return_value=-1) as send:
+                with patch.object(acquisition.os, "getrandom", return_value=b"short"):
+                    self.assertFalse(bridge._exchange(scope.approval, None))
+                send.assert_not_called()
+
+                self.assertFalse(bridge._exchange(scope.approval, None))
+                send.assert_called_once()
+                request = acquisition._decode_wire(acquisition._PRE_CHALLENGE, send.call_args.args[1])
+                self.assertEqual(request["attempt_id"], scope.expected_attempt_id)
+                self.assertFalse(bridge._exchange(scope.approval, None))
+                send.assert_called_once()
+        finally:
+            resources.data.close()
+            self.assertTrue(bridge.close())
+        self.assertEqual(issuer.recv(1), b"")
+
+    def test_creator_refuses_when_peer_or_control_queue_changes_after_confirmation(self):
+        for endpoint_current in (False, True):
+            with self.subTest(endpoint_current=endpoint_current):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                try:
+                    endpoint = (resources.data_pin.device, resources.data_pin.inode) if endpoint_current else None
+                    with patch.object(type(bridge), "_begin_challenge", return_value=b"fixture"), patch.object(
+                        bridge._native, "_send", return_value=len(b"fixture"),
+                    ) as send, patch.object(type(bridge), "_await", return_value=True), patch.object(
+                        type(bridge), "_endpoint", return_value=endpoint,
+                    ), patch.object(acquisition._ControlNative, "poll_once", return_value=(select.POLLIN, 0, 0)) as poll:
+                        self.assertFalse(bridge._exchange(scope.approval, None))
+                        send.assert_called_once()
+                        self.assertEqual(poll.call_count, int(endpoint_current))
+                finally:
+                    resources.data.close()
+                    self.assertTrue(bridge.close())
+
+    def test_creator_interrupted_challenge_preserves_signal_and_stops(self):
+        for error in (RuntimeError("fixture"), KeyboardInterrupt("fixture")):
+            with self.subTest(error_type=type(error)):
+                bridge, scope, _, resources, issuer, _ = self.make_bridge()
+                try:
+                    self.assertTrue(bridge.start())
+                    with patch.object(type(bridge), "_exchange", side_effect=error) as exchange:
+                        if isinstance(error, KeyboardInterrupt):
+                            with self.assertRaises(KeyboardInterrupt) as caught:
+                                bridge.require_current(scope.approval)
+                            self.assertIs(caught.exception, error)
+                            self.assertTrue(error.__suppress_context__)
+                        else:
+                            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                                bridge.require_current(scope.approval)
+                        self.assertTrue(scope.stop.is_set())
+                        with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                            bridge.require_current(scope.approval)
+                        exchange.assert_called_once_with(scope.approval, None)
+                finally:
+                    resources.data.close()
+                    self.assertTrue(bridge.close())
+                self.assertEqual(issuer.recv(1), b"")
+
+    def test_creator_challenge_cannot_clear_active_state_after_foreign_return(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge()
+        creator_pid = os.getpid()
+
+        def complete_off_creator(_bridge, _approval, _receipt):
+            pid.return_value = creator_pid + 1
+            return True
+
+        try:
+            bridge._started = True
+            with patch.object(acquisition.os, "getpid", return_value=creator_pid) as pid, patch.object(
+                type(bridge), "_exchange", autospec=True, side_effect=complete_off_creator,
+            ) as exchange:
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    bridge.require_current(scope.approval)
+                self.assertTrue(bridge._active)
+                self.assertFalse(scope.stop.is_set())
+                exchange.assert_called_once_with(bridge, scope.approval, None)
+        finally:
+            bridge._active = False
+            resources.data.close()
+            self.assertTrue(bridge.close())
+
+    def test_monitor_start_uncertainty_quarantines_without_closing_known_descriptors(self):
+        for error in (RuntimeError(), KeyboardInterrupt()):
+            with self.subTest(error_type=type(error)):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                with patch.object(bridge._monitor, "start", side_effect=error) as start:
+                    if isinstance(error, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            bridge.start()
+                        self.assertIs(caught.exception, error)
+                        self.assertTrue(caught.exception.__suppress_context__)
+                    else:
+                        self.assertFalse(bridge.start())
+                    self.assertFalse(bridge.start())
+                    start.assert_called_once()
+                self.assertFalse(bridge.close())
+                self.assertTrue(scope.stop.is_set())
+                self.assertTrue(bridge._custody.quarantined)
+                self.assertFalse(bridge.close())
+                self.assertTrue(all(not acquisition._closed_fd(fd) for fd in resources.numbers()))
+
+    def test_monitor_quarantines_unretired_data_endpoint_after_control_close(self):
+        bridge, scope, _, resources, issuer, _ = self.make_bridge()
+        self.assertTrue(bridge.start())
+        self.assertFalse(bridge.close())
+        self.assertTrue(scope.stop.is_set())
+        self.assertTrue(bridge._custody.quarantined)
+        self.assertEqual(issuer.recv(1), b"")
+        self.assertTrue(acquisition._closed_fd(resources.control_pin.number))
+        self.assertTrue(acquisition._closed_fd(resources.control_peer.number))
+        self.assertTrue(acquisition._closed_fd(resources.wake.number))
+        self.assertTrue(resources.data_pin.live())
+        self.assertTrue(resources.data_peer.live())
+        resources.data.close()
+        self.assertFalse(bridge.close())
+        self.assertTrue(resources.data_peer.live())
+
+    def test_monitor_close_refuses_active_callback_without_retiring_resources(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge()
+        try:
+            bridge._active = True
+            self.assertFalse(bridge.close())
+            self.assertTrue(scope.stop.is_set())
+            self.assertFalse(bridge._closing)
+            self.assertTrue(all(not acquisition._closed_fd(fd) for fd in resources.numbers()))
+        finally:
+            bridge._active = False
+            resources.data.close()
+            self.assertTrue(bridge.close())
+        self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
+
+    def test_monitor_close_quarantines_lost_control_socket_or_wake_pin(self):
+        for lost in ("control", "wake"):
+            with self.subTest(lost=lost):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                resources.data.close()
+                if lost == "control":
+                    resources.control.close()
+                else:
+                    os.close(resources.wake.number)
+                with patch.object(acquisition, "_close_raw", wraps=acquisition._close_raw) as close_raw:
+                    self.assertFalse(bridge.close())
+                    self.assertTrue(bridge._custody.quarantined)
+                    self.assertTrue(scope.stop.is_set())
+                    expected = {resources.control_peer.number, resources.data_peer.number}
+                    if lost == "control":
+                        expected.add(resources.wake.number)
+                    self.assertEqual({call.args[0] for call in close_raw.call_args_list}, expected)
+                    self.assertEqual(close_raw.call_count, len(expected))
+                    self.assertFalse(bridge.close())
+                    self.assertEqual(close_raw.call_count, len(expected))
+
+    def test_monitor_retains_custody_when_wake_confirmation_fails(self):
+        for interruption in (None, KeyboardInterrupt("fixture wake interruption")):
+            with self.subTest(interrupted=interruption is not None):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                self.assertTrue(bridge.start())
+                resources.data.close()
+                wake_once = bridge._native.wake_once
+
+                def wake_then_lose_confirmation(_native, fd):
+                    self.assertTrue(wake_once(fd))
+                    if interruption is not None:
+                        raise interruption
+                    return False
+
+                with patch.object(acquisition._ControlNative, "wake_once", autospec=True,
+                                  side_effect=wake_then_lose_confirmation) as wake_observation:
+                    if interruption is None:
+                        self.assertFalse(bridge.close())
+                        self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
+                    else:
+                        with self.assertRaises(KeyboardInterrupt) as caught:
+                            bridge.close()
+                        self.assertIs(caught.exception, interruption)
+                        self.assertTrue(interruption.__suppress_context__)
+                        self.assertTrue(resources.control_pin.live())
+                        self.assertTrue(resources.wake.live())
+                    self.assertFalse(bridge.close())
+                    wake_observation.assert_called_once_with(bridge._native, resources.wake.number)
+                self.assertTrue(scope.stop.is_set())
+                self.assertTrue(bridge._custody.quarantined)
+                self.assertFalse(bridge._monitor.is_alive())
+
+    def test_monitor_never_retires_without_verified_join(self):
+        bridge, _, _, resources, _, _ = self.make_bridge()
+        self.assertTrue(bridge.start())
+        resources.data.close()
+        with patch.object(bridge._monitor, "is_alive", return_value=True), patch.object(
+            type(bridge), "_retire_control",
+        ) as retire:
+            self.assertFalse(bridge.close())
+            self.assertTrue(bridge._custody.quarantined)
+            self.assertTrue(resources.control_pin.live())
+            self.assertTrue(resources.wake.live())
+            retire.assert_not_called()
+        self.assertFalse(bridge._monitor.is_alive())
+
+    def test_monitor_foreign_close_unwind_preserves_signal_without_changing_custody(self):
+        bridge, _, _, resources, _, _ = self.make_bridge()
+        resources.data.close()
+        creator_pid = os.getpid()
+        interruption = KeyboardInterrupt()
+
+        def interrupt_off_creator(_bridge):
+            pid.return_value = creator_pid + 1
+            raise interruption
+
+        with patch.object(acquisition.os, "getpid", return_value=creator_pid) as pid, patch.object(
+            type(bridge), "_retire_control", autospec=True, side_effect=interrupt_off_creator,
+        ) as retire:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                bridge.close()
+            self.assertIs(caught.exception, interruption)
+            self.assertTrue(interruption.__suppress_context__)
+            self.assertFalse(bridge._custody.quarantined)
+            self.assertTrue(resources.control_pin.live())
+            retire.assert_called_once_with(bridge)
+
+    def test_monitor_body_hands_off_exact_interrupt_before_reraising(self):
+        for interruption in (KeyboardInterrupt("fixture interrupt"), SystemExit("fixture exit")):
+            with self.subTest(signal=type(interruption)):
+                bridge, scope, _, resources, _, _ = self.make_bridge()
+                try:
+                    with patch.object(type(bridge), "_is_monitor", return_value=True), patch.object(
+                        type(bridge), "_monitor_pins_live", return_value=True,
+                    ), patch.object(type(bridge), "_monitor_step", side_effect=interruption):
+                        with self.assertRaises(type(interruption)) as raised:
+                            bridge._monitor_body()
+                    self.assertIs(raised.exception, interruption)
+                    self.assertTrue(scope.stop.is_set())
+                    self.assertTrue(bridge._custody.quarantined)
+                    with self.assertRaises(type(interruption)) as creator:
+                        bridge.require_current(scope.approval)
+                    self.assertIs(creator.exception, interruption)
+                    with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                        bridge.require_current(scope.approval)
+                finally:
+                    resources.data.close()
+                    self.assertFalse(bridge.close())
+
+    def test_monitor_interruption_reaches_creator_once_and_quarantines(self):
+        bridge, scope, _, resources, issuer, _ = self.make_bridge()
+        interruption = KeyboardInterrupt("private monitor interruption")
+        try:
+            with patch.object(bridge._native, "_recvmsg", side_effect=interruption) as receive, patch(
+                "threading.excepthook",
+            ) as unhandled:
+                self.assertTrue(bridge.start())
+                issuer.sendall(self.stop_packet(5, "0" * 64))
+                self.assertTrue(scope.stop.wait(1))
+                with self.assertRaises(KeyboardInterrupt) as raised:
+                    bridge.require_current(scope.approval)
+                self.assertIs(raised.exception, interruption)
+                self.assertTrue(interruption.__suppress_context__)
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                    bridge.require_current(scope.approval)
+                receive.assert_called_once()
+        finally:
+            resources.data.close()
+            self.assertFalse(bridge.close())
+        self.assertFalse(bridge._monitor.is_alive())
+        unhandled.assert_not_called()
+        self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
+
+
+class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
+    deadline = 200
+    attempt_id = "installed-attempt"
+
+    def setUp(self):
+        clock = patch.object(transport.time, "clock_gettime_ns", return_value=100)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def make_driver(self, argv=(), *, status="completed"):
+        connection, peer = OrdinaryEntryClientTests.pair(self)
+        intent = parse_ordinary_launch_args(argv)
+        info = os.fstat(connection.fileno())
+        approval = parent_entry._EntryApproval(
+            intent, self.attempt_id, sha256(b"installed approval").hexdigest(),
+            self.deadline, info.st_dev, info.st_ino,
+        )
+        scope = installed_client._InstalledEntryScope(
+            connection, approval, self.attempt_id, Event(), "workspace-a", "seat-a",
+            "generation-a", "boot-a", "resume-a", "0" * 64,
+        )
+        encoded = encode_ordinary_launch_intent(intent)
+        scope = replace(scope, invocation_sha256=installed_client._invocation_digest(scope, encoded))
+        completion = installed_client._TerminalCompletion(
+            self.attempt_id, approval.approval_sha256, scope.invocation_sha256,
+            scope.workspace_id, scope.seat_id, scope.foreground_generation,
+            scope.boot_id, scope.resume_epoch, "completion-a", status, 110, "0" * 64,
+        )
+        completion = replace(
+            completion, terminal_commitment=installed_client._terminal_digest(completion),
+        )
+        owner = SimpleNamespace(
+            require_current=Mock(return_value=None),
+            confirm_transfer=Mock(return_value=None),
+            observe_terminal=Mock(return_value=completion),
+            confirm_terminal=Mock(return_value=None),
+        )
+        return installed_client._InstalledOrdinaryClient(scope, owner), owner, scope, completion, peer
+
+    def run_driver(self, driver, argv=()):
+        with patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+            return driver.run(argv)
+
+    def assert_installed_error(self, error_class, operation, *args):
+        with self.assertRaises(error_class) as raised:
+            operation(*args)
+        self.assertIs(type(raised.exception), error_class)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertTrue(raised.exception.__suppress_context__)
+        self.assertNotIn("private", str(raised.exception))
+        return raised.exception
+
+    def test_real_parent_transfer_observes_terminal_and_retires_once(self):
+        for argv in ((), ("--mini",), ("--provider=claude/work",)):
+            with self.subTest(argv=argv):
+                driver, owner, scope, completion, peer = self.make_driver(argv)
+                outcome = self.run_driver(driver, argv)
+                self.assertIs(outcome, installed_client._InstalledOutcome.COMPLETED)
+                self.assertEqual(installed_client._terminal_exit_status(outcome), 0)
+                owner.require_current.assert_called_once_with(scope.approval)
+                receipt = owner.observe_terminal.call_args.args[0]
+                self.assertEqual(receipt.attempt_id, self.attempt_id)
+                owner.observe_terminal.assert_called_once_with(
+                    receipt, invocation_sha256=scope.invocation_sha256,
+                )
+                owner.confirm_terminal.assert_called_once_with(completion)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(repr(driver), "_InstalledOrdinaryClient(<redacted>)")
+                self.assertEqual(repr(scope), "_InstalledEntryScope(<redacted>)")
+                self.assertEqual(repr(completion), "_TerminalCompletion(<redacted>)")
+
+    def test_confirmation_uses_the_yielded_receipt_in_the_open_parent_context(self):
+        driver, owner, scope, completion, peer = self.make_driver()
+        actual = parent_entry._ProtectedParentEntryAttempt.transfer
+        events = []
+        yielded = []
+
+        @contextmanager
+        def record_parent(attempt, argv):
+            with actual(attempt, argv) as receipt:
+                events.append("yielded")
+                yielded.append(receipt)
+                yield receipt
+            events.append("closed")
+
+        def confirm(approval, receipt):
+            self.assertIs(approval, scope.approval)
+            self.assertIs(receipt, yielded[0])
+            self.assertGreaterEqual(scope.connection.fileno(), 0)
+            events.append("transfer_confirmed")
+
+        def observe(receipt, *, invocation_sha256):
+            self.assertIs(receipt, yielded[0])
+            self.assertEqual(invocation_sha256, scope.invocation_sha256)
+            self.assertGreaterEqual(scope.connection.fileno(), 0)
+            events.append("terminal_observed")
+            return completion
+
+        owner.confirm_transfer.side_effect = confirm
+        owner.observe_terminal.side_effect = observe
+        owner.confirm_terminal.side_effect = lambda _: events.append("terminal_confirmed")
+        with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", record_parent):
+            self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+        self.assertEqual(
+            events, ["yielded", "transfer_confirmed", "terminal_observed", "terminal_confirmed", "closed"],
+        )
+        owner.require_current.assert_called_once_with(scope.approval)
+        owner.confirm_transfer.assert_called_once_with(scope.approval, yielded[0])
+        owner.confirm_terminal.assert_called_once_with(completion)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+    def test_confirmation_refusal_after_send_is_transfer_uncertain(self):
+        driver, owner, scope, _, peer = self.make_driver()
+        owner.confirm_transfer.side_effect = parent_entry.OrdinaryParentEntryRefused()
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientTransferUncertain, self.run_driver, driver,
+        )
+        owner.require_current.assert_called_once_with(scope.approval)
+        owner.confirm_transfer.assert_called_once()
+        owner.observe_terminal.assert_not_called()
+        owner.confirm_terminal.assert_not_called()
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, driver.run, ())
+        owner.confirm_transfer.assert_called_once()
+
+    def test_confirmation_cannot_reenter_pretransfer_currentness(self):
+        driver, owner, scope, _, peer = self.make_driver()
+
+        def reenter(approval, _receipt):
+            return driver._guarded_require_current(approval)
+
+        owner.confirm_transfer.side_effect = reenter
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientTransferUncertain, self.run_driver, driver,
+        )
+        owner.require_current.assert_called_once_with(scope.approval)
+        owner.confirm_transfer.assert_called_once()
+        owner.observe_terminal.assert_not_called()
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+        self.assertEqual(scope.connection.fileno(), -1)
+
+    def test_stopped_or_crossed_yield_refuses_before_confirmation(self):
+        actual = parent_entry._ProtectedParentEntryAttempt.transfer
+        for stop_after_yield in (True, False):
+            with self.subTest(stop_after_yield=stop_after_yield):
+                driver, owner, scope, _, peer = self.make_driver()
+
+                @contextmanager
+                def yield_changed(attempt, argv):
+                    with actual(attempt, argv) as receipt:
+                        if stop_after_yield:
+                            scope.stop.set()
+                            yield receipt
+                        else:
+                            yield replace(receipt, approval_sha256="1" * 64)
+
+                with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", yield_changed):
+                    self.assert_installed_error(
+                        installed_client.OrdinaryInstalledClientTransferUncertain, self.run_driver, driver,
+                    )
+                owner.require_current.assert_called_once_with(scope.approval)
+                owner.confirm_transfer.assert_not_called()
+                owner.observe_terminal.assert_not_called()
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+                self.assertEqual(scope.connection.fileno(), -1)
+
+    def test_refused_terminal_maps_to_generic_status_without_reopening(self):
+        driver, _, _, _, peer = self.make_driver(status="refused")
+        outcome = self.run_driver(driver)
+        self.assertIs(outcome, installed_client._InstalledOutcome.REFUSED)
+        self.assertEqual(installed_client._terminal_exit_status(outcome), 64)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(parse_ordinary_launch_args(())))
+        self.assertEqual(peer.recv(128), b"")
+        self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, driver.run, ())
+
+    def test_callback_return_must_be_exact_none_before_send(self):
+        driver, owner, scope, _, peer = self.make_driver()
+        owner.require_current.return_value = False
+        error = self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused, self.run_driver, driver,
+        )
+        self.assertEqual(str(error), "ordinary_installed_client_refused")
+        self.assertEqual(peer.recv(128), b"")
+        self.assertEqual(scope.connection.fileno(), -1)
+        owner.observe_terminal.assert_not_called()
+
+    def test_reentrant_run_or_close_poison_before_send_and_parent_closes(self):
+        for operation in ("run", "close"):
+            with self.subTest(operation=operation):
+                driver, owner, scope, _, peer = self.make_driver()
+
+                def reenter(_approval):
+                    target = (lambda: driver.run(())) if operation == "run" else driver.close
+                    return self._swallow(target)
+                owner.require_current.side_effect = reenter
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused, self.run_driver, driver,
+                )
+                self.assertEqual(peer.recv(128), b"")
+                self.assertEqual(scope.connection.fileno(), -1)
+
+    @staticmethod
+    def _swallow(operation):
+        try:
+            operation()
+        except installed_client.OrdinaryInstalledClientRefused:
+            pass
+        return None
+
+    @unittest.skipUnless(hasattr(os, "fork"), "fork is required for copied-process coverage")
+    def test_forked_child_cannot_mutate_or_close_parent_operation(self):
+        driver, owner, scope, _, peer = self.make_driver()
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+
+        def forked_close(_approval):
+            child = os.fork()
+            if child == 0:
+                try:
+                    os.close(read_fd)
+                    try:
+                        driver.close()
+                    except installed_client.OrdinaryInstalledClientRefused:
+                        os.write(write_fd, b"refused")
+                    os.close(write_fd)
+                except BaseException:
+                    os._exit(91)
+                os._exit(0)
+            parent_write = write_fd
+            try:
+                os.close(parent_write)
+                parent_write = None
+                _, status = os.waitpid(child, 0)
+                child = None
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                self.assertEqual(os.read(read_fd, 16), b"refused")
+            finally:
+                if parent_write is not None:
+                    os.close(parent_write)
+                if child is not None:
+                    os.waitpid(child, 0)
+            return None
+
+        owner.require_current.side_effect = forked_close
+        self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+    def test_non_exception_control_signal_preserves_exact_identity(self):
+        class ControlSignal(BaseException):
+            pass
+
+        driver, owner, scope, _, peer = self.make_driver()
+        signal = ControlSignal("private control detail")
+        owner.observe_terminal.side_effect = signal
+        with patch.object(installed_client, "_sample", side_effect=(90,)):
+            with self.assertRaises(ControlSignal) as raised:
+                driver.run(())
+        self.assertIs(raised.exception, signal)
+        self.assertTrue(signal.__suppress_context__)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+    def test_terminal_callbacks_and_commitments_fail_closed_after_transfer(self):
+        variants = (
+            ("observe", ValueError("private owner detail")),
+            ("observe", object()),
+            ("confirm", False),
+        )
+        for callback, returned in variants:
+            with self.subTest(callback=callback, returned=type(returned).__name__):
+                driver, owner, scope, _, peer = self.make_driver()
+                target = getattr(owner, f"{callback}_terminal")
+                if isinstance(returned, BaseException):
+                    target.side_effect = returned
+                else:
+                    target.return_value = returned
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientTerminalUncertain,
+                    self.run_driver, driver,
+                )
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+
+    def test_close_uncertainty_and_public_fileno_failure_never_look_clean(self):
+        driver, _, scope, _, _ = self.make_driver()
+        scope.connection.close()
+        driver._phase = installed_client._Phase.TRANSFERRING
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain,
+            driver._ordinary_failure, parent_entry.OrdinaryParentEntryCloseUncertain(),
+        )
+        self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain, driver.run, (),
+        )
+
+        for primary in (KeyboardInterrupt("private control"), ValueError("private ordinary")):
+            with self.subTest(primary=type(primary).__name__):
+                driver, owner, scope, _, peer = self.make_driver()
+                fileno_patch = patch.object(
+                    socket.socket, "fileno", autospec=True,
+                    side_effect=OSError("private fileno detail"),
+                )
+
+                def fail_after_export(*_args, **_kwargs):
+                    fileno_patch.start()
+                    raise primary
+
+                owner.observe_terminal.side_effect = fail_after_export
+                try:
+                    with patch.object(installed_client, "_sample", side_effect=(90,)):
+                        if isinstance(primary, Exception):
+                            self.assert_installed_error(
+                                installed_client.OrdinaryInstalledClientCloseUncertain,
+                                driver.run, (),
+                            )
+                        else:
+                            with self.assertRaises(type(primary)) as raised:
+                                driver.run(())
+                            self.assertIs(raised.exception, primary)
+                            self.assertTrue(primary.__suppress_context__)
+                finally:
+                    fileno_patch.stop()
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                self.assertGreaterEqual(scope.connection.fileno(), 0)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+
+    def test_final_closure_readback_preserves_control_signal_identity(self):
+        for primary in (KeyboardInterrupt("private final readback"), SystemExit(23)):
+            with self.subTest(primary=type(primary).__name__):
+                driver, _, scope, _, peer = self.make_driver()
+                original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+                fileno_patch = patch.object(
+                    socket.socket, "fileno", autospec=True, side_effect=(primary, -1),
+                )
+                fileno_call = None
+
+                @contextmanager
+                def interrupt_after_close(attempt, argv):
+                    with original_transfer(attempt, argv) as receipt:
+                        yield receipt
+                    nonlocal fileno_call
+                    fileno_call = fileno_patch.start()
+
+                try:
+                    with patch.object(
+                        parent_entry._ProtectedParentEntryAttempt, "transfer", interrupt_after_close,
+                    ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                        with self.assertRaises(type(primary)) as raised:
+                            driver.run(())
+                    self.assertIs(raised.exception, primary)
+                    self.assertTrue(primary.__suppress_context__)
+                    self.assertEqual(fileno_call.call_count, 1)
+                finally:
+                    fileno_patch.stop()
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                self.assertIs(driver._scope, scope)
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+
+        driver, _, scope, _, peer = self.make_driver()
+        original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+        fileno_patch = patch.object(
+            socket.socket, "fileno", autospec=True,
+            side_effect=(OSError("private one-shot final detail"), -1),
+        )
+        fileno_call = None
+
+        @contextmanager
+        def fail_once_after_close(attempt, argv):
+            nonlocal fileno_call
+            with original_transfer(attempt, argv) as receipt:
+                yield receipt
+            fileno_call = fileno_patch.start()
+
+        try:
+            with patch.object(
+                parent_entry._ProtectedParentEntryAttempt, "transfer", fail_once_after_close,
+            ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientCloseUncertain,
+                    driver.run, (),
+                )
+            self.assertEqual(fileno_call.call_count, 1)
+        finally:
+            fileno_patch.stop()
+        self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+        self.assertIs(driver._scope, scope)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+        driver, _, _, _, _ = self.make_driver()
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain,
+            driver._require_final_closed,
+        )
+        driver, _, _, _, _ = self.make_driver()
+        with patch.object(
+            socket.socket, "fileno", autospec=True, side_effect=OSError("private final detail"),
+        ):
+            self.assert_installed_error(
+                installed_client.OrdinaryInstalledClientCloseUncertain,
+                driver._require_final_closed,
+            )
+
+    def test_cleanup_readback_preserves_the_active_control_signal(self):
+        for primary in (ValueError("ordinary failure"), KeyboardInterrupt("first interruption")):
+            with self.subTest(primary=type(primary).__name__):
+                driver, _, scope, _, peer = self.make_driver()
+                secondary = SystemExit(23)
+                original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+                fileno_patch = patch.object(socket.socket, "fileno", autospec=True, side_effect=secondary)
+
+                @contextmanager
+                def fail_after_close(attempt, argv):
+                    with original_transfer(attempt, argv) as receipt:
+                        yield receipt
+                    fileno_patch.start()
+                    raise primary
+
+                expected = secondary if isinstance(primary, Exception) else primary
+                try:
+                    with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", fail_after_close):
+                        with self.assertRaises(type(expected)) as raised:
+                            self.run_driver(driver)
+                    self.assertIs(raised.exception, expected)
+                    self.assertTrue(expected.__suppress_context__)
+                finally:
+                    fileno_patch.stop()
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                self.assertIs(driver._scope, scope)
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+
+    def test_interrupted_foreign_readback_cannot_quarantine_the_owner(self):
+        driver, _, scope, _, _ = self.make_driver()
+        interruption = KeyboardInterrupt("interrupted closure readback")
+        creator = os.getpid()
+        with patch.object(installed_client, "getpid", side_effect=(creator, creator + 1)), patch.object(
+            socket.socket, "fileno", autospec=True, side_effect=interruption,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                driver._known_closed()
+        self.assertIs(raised.exception, interruption)
+        self.assertTrue(interruption.__suppress_context__)
+        self.assertIs(driver._phase, installed_client._Phase.FRESH)
+        self.assertIs(driver._scope, scope)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+
+    def test_final_closure_foreign_callers_never_mutate_creator_state(self):
+        driver, _, scope, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.RETIRING
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(driver._require_final_closed)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                future.result()
+        self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+
+        own_pid = os.getpid()
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def drift_after_readback(*_args):
+                pid.return_value = own_pid + 1
+                return -1
+
+            with patch.object(socket.socket, "fileno", autospec=True, side_effect=drift_after_readback):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    driver._require_final_closed,
+                )
+        self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+        self.assertIs(driver._scope, scope)
+
+        for primary in (OSError("private foreign readback"), KeyboardInterrupt("foreign stop")):
+            with self.subTest(primary=type(primary).__name__):
+                driver, _, scope, _, _ = self.make_driver()
+                driver._phase = installed_client._Phase.RETIRING
+                with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+                    def foreign_failure(*_args):
+                        pid.return_value = own_pid + 1
+                        raise primary
+
+                    with patch.object(
+                        socket.socket, "fileno", autospec=True, side_effect=foreign_failure,
+                    ):
+                        if isinstance(primary, Exception):
+                            self.assert_installed_error(
+                                installed_client.OrdinaryInstalledClientRefused,
+                                driver._require_final_closed,
+                            )
+                        else:
+                            with self.assertRaises(KeyboardInterrupt) as raised:
+                                driver._require_final_closed()
+                            self.assertIs(raised.exception, primary)
+                            self.assertTrue(primary.__suppress_context__)
+                self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+                self.assertIs(driver._scope, scope)
+
+    def test_final_closure_readback_reentry_cannot_publish_success(self):
+        driver, _, scope, _, peer = self.make_driver()
+        original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+        fileno_patch = None
+
+        def reenter_on_readback(*_args):
+            self._swallow(driver.close)
+            return -1
+
+        @contextmanager
+        def reentrant_after_close(attempt, argv):
+            nonlocal fileno_patch
+            with original_transfer(attempt, argv) as receipt:
+                yield receipt
+            fileno_patch = patch.object(
+                socket.socket, "fileno", autospec=True, side_effect=reenter_on_readback,
+            )
+            fileno_patch.start()
+
+        try:
+            with patch.object(
+                parent_entry._ProtectedParentEntryAttempt, "transfer", reentrant_after_close,
+            ), patch.object(installed_client, "_sample", side_effect=(90, 120, 130)):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientTerminalUncertain,
+                    driver.run, (),
+                )
+        finally:
+            if fileno_patch is not None:
+                fileno_patch.stop()
+        self.assertTrue(driver._poisoned)
+        self.assertIs(driver._phase, installed_client._Phase.CLOSED)
+        self.assertIsNone(driver._scope)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "fork is required for confirmation-copy coverage")
+    def test_fork_during_confirmation_sample_cannot_advance_copied_driver(self):
+        driver, _, scope, _, peer = self.make_driver()
+        owner_pid = os.getpid()
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+        samples = iter((90, 120))
+
+        def fork_on_confirm(_deadline):
+            nonlocal child_pid
+            try:
+                return next(samples)
+            except StopIteration:
+                child_pid = os.fork()
+                return 130
+
+        try:
+            try:
+                with patch.object(installed_client, "_sample", side_effect=fork_on_confirm):
+                    outcome = driver.run(())
+            except BaseException as error:
+                if os.getpid() != owner_pid:
+                    try:
+                        valid = (type(error) is installed_client.OrdinaryInstalledClientRefused
+                                 and driver._phase is installed_client._Phase.CONFIRMING
+                                 and driver._active and scope.connection.fileno() >= 0)
+                        os.close(read_fd)
+                        os.write(write_fd, b"valid" if valid else b"invalid")
+                    except BaseException:
+                        os._exit(91)
+                    os._exit(0 if valid else 91)
+                raise
+            if os.getpid() != owner_pid:
+                os._exit(92)
+            self.assertIs(outcome, installed_client._InstalledOutcome.COMPLETED)
+            os.close(write_fd)
+            write_fd = None
+            _, status = os.waitpid(child_pid, 0)
+            child_pid = None
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertEqual(os.read(read_fd, 16), b"valid")
+            self.assertEqual(scope.connection.fileno(), -1)
+            self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+            self.assertEqual(peer.recv(128), b"")
+        finally:
+            if write_fd is not None:
+                os.close(write_fd)
+            if child_pid not in (None, 0):
+                os.waitpid(child_pid, 0)
+            os.close(read_fd)
+
+    def test_pre_parent_interrupt_and_terminal_paths_clear_private_references(self):
+        driver, _, scope, _, peer = self.make_driver()
+        primary = SystemExit(17)
+        with patch.object(installed_client, "_sample", side_effect=primary):
+            with self.assertRaises(SystemExit) as raised:
+                driver.run(())
+        self.assertIs(raised.exception, primary)
+        self.assertIs(driver._phase, installed_client._Phase.CLOSED)
+        self.assertIsNone(driver._scope)
+        self.assertIsNone(driver._owner)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        with self.assertRaises(BlockingIOError):
+            peer.recv(128)
+
+        driver, _, scope, _, _ = self.make_driver()
+        self.assertIsNone(driver.close())
+        self.assertIsNone(driver._scope)
+        self.assertIsNone(driver._owner)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused, driver.run, (),
+        )
+
+        driver, _, _, _, _ = self.make_driver()
+        self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+        self.assertIsNone(driver._scope)
+        self.assertIsNone(driver._owner)
+
+    def test_post_context_reentry_poison_cannot_publish_success(self):
+        driver, _, scope, _, peer = self.make_driver()
+        original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+
+        @contextmanager
+        def poisoned_exit(attempt, argv):
+            with original_transfer(attempt, argv) as receipt:
+                yield receipt
+                self._swallow(driver.close)
+
+        with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", poisoned_exit):
+            self.assert_installed_error(
+                installed_client.OrdinaryInstalledClientTerminalUncertain,
+                self.run_driver, driver,
+            )
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+        self.assertEqual(peer.recv(128), b"")
+
+    def test_pid_drift_during_prepare_cannot_commit_or_close_caller_socket(self):
+        driver, _, scope, _, peer = self.make_driver()
+        own_pid = os.getpid()
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def drift(_deadline):
+                pid.return_value = own_pid + 1
+                return 90
+
+            with patch.object(installed_client, "_sample", side_effect=drift):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused, driver.run, (),
+                )
+            self.assertIs(driver._phase, installed_client._Phase.FRESH)
+            self.assertTrue(driver._active)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        with self.assertRaises(BlockingIOError):
+            peer.recv(128)
+
+    def test_constructor_scope_shape_and_clock_identity_are_exact(self):
+        driver, owner, scope, completion, _ = self.make_driver()
+        invalid_scopes = (
+            replace(scope, stop=object()),
+            replace(scope, workspace_id="bad id"),
+            replace(scope, invocation_sha256="bad"),
+            replace(scope, approval=replace(scope.approval, deadline_boottime_ns=1 << 64)),
+        )
+        for invalid in invalid_scopes:
+            with self.subTest(invalid=repr(invalid)):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    installed_client._InstalledOrdinaryClient, invalid, owner,
+                )
+
+        primary = KeyboardInterrupt("private constructor stop")
+
+        class InterruptedOwner:
+            def __getattribute__(self, _name):
+                raise primary
+
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            installed_client._InstalledOrdinaryClient(scope, InterruptedOwner())
+        self.assertIs(raised.exception, primary)
+        self.assertTrue(primary.__suppress_context__)
+        driver.close()
+
+        for before, observed in ((True, 120), (90, True), (90, 89), (90, self.deadline)):
+            with self.subTest(before=before, observed=observed):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    installed_client._validate_completion,
+                    completion, scope, before, observed,
+                )
+
+    def test_crossed_completion_and_guard_inputs_refuse_before_later_callbacks(self):
+        fields = {
+            "workspace_id": "workspace-b", "seat_id": "seat-b",
+            "foreground_generation": "generation-b", "boot_id": "boot-b",
+            "resume_epoch": "resume-b", "approval_sha256": "a" * 64,
+            "invocation_sha256": "b" * 64, "terminal_commitment": "c" * 64,
+            "status": "unknown",
+        }
+        for field, value in fields.items():
+            with self.subTest(field=field):
+                driver, _, scope, completion, _ = self.make_driver()
+                crossed = replace(completion, **{field: value})
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused,
+                    installed_client._validate_completion, crossed, scope, 90, 120,
+                )
+                driver.close()
+
+        driver, owner, scope, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.TRANSFERRING
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            driver._guarded_require_current, replace(scope.approval),
+        )
+        owner.require_current.assert_not_called()
+        scope.stop.set()
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            driver._guarded_require_current, scope.approval,
+        )
+        owner.require_current.assert_not_called()
+
+        driver, owner, scope, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.TRANSFERRING
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(driver._guarded_require_current, scope.approval)
+            with self.assertRaises(installed_client.OrdinaryInstalledClientRefused):
+                future.result()
+        owner.require_current.assert_not_called()
+
+    def test_invalid_preconstruction_inputs_never_send_or_close_caller_socket(self):
+        driver, owner, scope, _, peer = self.make_driver()
+        with patch.object(parent_entry, "transfer_ordinary_client_request") as transfer:
+            self.assert_installed_error(
+                installed_client.OrdinaryInstalledClientRefused, driver.run, ("--unsupported",),
+            )
+        transfer.assert_not_called()
+        owner.require_current.assert_not_called()
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+        with self.assertRaises(BlockingIOError):
+            peer.recv(128)
+
+    def test_explicit_close_is_idempotent_and_rejects_foreign_or_quarantined(self):
+        driver, _, _, _, _ = self.make_driver()
+        self.assertIsNone(driver.close())
+        self.assertIsNone(driver.close())
+
+        driver, _, _, _, _ = self.make_driver()
+        with patch.object(installed_client, "getpid", return_value=os.getpid() + 1):
+            self.assert_installed_error(
+                installed_client.OrdinaryInstalledClientRefused, driver.close,
+            )
+        driver._phase = installed_client._Phase.QUARANTINED
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain, driver.close,
+        )
+
+    def test_public_helpers_reject_untyped_or_crossed_values(self):
+        driver, _, scope, completion, _ = self.make_driver()
+        for operation, args in (
+            (installed_client._terminal_exit_status, (object(),)),
+            (installed_client._frame, (b"not text",)),
+            (installed_client._raw_digest, ("bad",)),
+            (installed_client._validate_completion, (
+                replace(completion, attempt_id="crossed"), scope, 90, 120,
+            )),
+        ):
+            with self.subTest(operation=operation.__name__):
+                self.assert_installed_error(
+                    installed_client.OrdinaryInstalledClientRefused, operation, *args,
+                )
+        driver.close()
+
+    def test_internal_failure_mapping_covers_closed_and_uncorroborated_states(self):
+        variants = (
+            (installed_client._Phase.TRANSFERRING,
+             parent_entry.OrdinaryParentEntryTransferUncertain(),
+             installed_client.OrdinaryInstalledClientTransferUncertain),
+            (installed_client._Phase.CONFIRMING,
+             parent_entry.OrdinaryParentEntryCloseUncertain(),
+             installed_client.OrdinaryInstalledClientCloseUncertain),
+        )
+        for phase, source, expected in variants:
+            with self.subTest(phase=phase, source=type(source).__name__):
+                driver, _, scope, _, _ = self.make_driver()
+                scope.connection.close()
+                driver._phase = phase
+                self.assert_installed_error(expected, driver._ordinary_failure, source)
+
+        driver, _, _, _, _ = self.make_driver()
+        driver._phase = installed_client._Phase.OBSERVING
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain,
+            driver._ordinary_failure, ValueError("private detail"),
+        )
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientCloseUncertain, driver.close,
+        )
+        self.assertEqual(
+            str(installed_client.OrdinaryInstalledClientTransferUncertain()),
+            "ordinary_installed_client_transfer_uncertain",
+        )
+
+    def test_callback_reentry_and_pid_drift_never_clear_foreign_state(self):
+        driver, _, _, _, _ = self.make_driver()
+        driver._callback = "outer"
+        self.assert_installed_error(
+            installed_client.OrdinaryInstalledClientRefused,
+            driver._call, "require_current", driver._scope.approval,
+        )
+
+        driver, owner, scope, _, peer = self.make_driver()
+        own_pid = os.getpid()
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def drift(_approval):
+                pid.return_value = own_pid + 1
+                raise ValueError("private copied-process detail")
+
+            owner.require_current.side_effect = drift
+            with patch.object(installed_client, "_sample", side_effect=(90,)):
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
+                    driver.run(())
+            self.assertTrue(raised.exception.__suppress_context__)
+            self.assertEqual(driver._callback, "require_current")
+            self.assertTrue(driver._active)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), b"")
+
+        class ForeignSignal(BaseException):
+            pass
+
+        driver, owner, scope, _, peer = self.make_driver()
+        signal = ForeignSignal("private copied control")
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def foreign_signal(_approval):
+                pid.return_value = own_pid + 1
+                raise signal
+
+            owner.require_current.side_effect = foreign_signal
+            with patch.object(installed_client, "_sample", side_effect=(90,)):
+                with self.assertRaises(ForeignSignal) as raised:
+                    driver.run(())
+            self.assertIs(raised.exception, signal)
+            self.assertTrue(signal.__suppress_context__)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), b"")
+
+        driver, owner, scope, _, peer = self.make_driver()
+        with patch.object(installed_client, "getpid", return_value=own_pid) as pid:
+            def drift_after_return(_approval):
+                pid.return_value = own_pid + 1
+                return None
+
+            owner.require_current.side_effect = drift_after_return
+            with patch.object(installed_client, "_sample", side_effect=(90,)):
+                with self.assertRaises(installed_client.OrdinaryInstalledClientRefused) as raised:
+                    driver.run(())
+            self.assertTrue(raised.exception.__suppress_context__)
+        self.assertEqual(scope.connection.fileno(), -1)
+        self.assertEqual(peer.recv(128), b"")
+
+
 class WorkerHandoffTests(_HandoffFixture, unittest.TestCase):
     def test_transferred_descriptor_is_the_original_worker_stream(self):
         request = b"synthetic request bytes"
@@ -4964,6 +9221,580 @@ class OrdinaryGenerationSwitchTests(_OrdinarySelectionFixture, unittest.TestCase
         self.assertIsNone(case.ledger.issue(release, replace(case.successor.generation)))
         self.assertEqual(case.ledger.retired, [case.successor.generation])
         self.assertFalse(case.ledger.grants)
+
+
+class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
+    def make_successor(self, kind="claude"):
+        collected, held, selection, approval = self.make_case(kind)
+        replacement = _SwitchCase(collected, held, selection, approval)
+        replacement.begin()
+        release = replacement.finish()
+        submission = replacement.consumed.submission
+        pins = first_dispatch._FirstWritePins(
+            "successor-owner", replacement.pins.workspace, selection, submission.pins,
+            replace(submission.submitted_at, nanoseconds=100),
+        )
+        replacement_pins = first_dispatch._ReplacementPins(
+            "successor-handoff", release.transaction, replacement.pins.foreground,
+            replacement.pins.workspace, replacement.pins.attempt, replacement.pins,
+        )
+        claimed = first_dispatch._ClaimedReplacement(
+            replacement_pins.handoff_id, pins.owner_instance, replacement_pins.foreground,
+            replacement_pins.workspace, replacement_pins.attempt, replacement.consumed,
+            release, replace(submission.submitted_at, nanoseconds=20),
+            replace(submission.submitted_at, nanoseconds=30),
+        )
+        samples = iter((40, 70, 80, 90, 95))
+        current = Mock(side_effect=lambda evidence, phase, prepared: first_dispatch._ReplacementReadback(
+            evidence, phase, prepared, replace(submission.submitted_at, nanoseconds=next(samples)),
+            True, True, False, True,
+        ))
+        claim = Mock(return_value=claimed)
+        dispatch = first_dispatch._FirstDispatch(require_current=Mock(side_effect=AssertionError("initial observer")))
+        prepared = first_dispatch._PreparedObservation(
+            approval.request_id, approval.event_id, selection.context.placement_digest,
+            release.switcher.release_id, release.switcher.receipt_digest,
+            approval.prepared_placement_digest, approval.binding.worker_incarnation, "f" * 64,
+            release.switcher.custody_released, replace(submission.submitted_at, nanoseconds=60),
+        )
+        grant_current = Mock(return_value=approval.binding)
+        grant = PreparedRouteGrant(
+            approval.binding, fence=Lock(), pending_stop=Event(), current_binding=grant_current,
+            deadline=time.monotonic() + 30,
+        )
+        grant.retire = Mock(wraps=grant.retire)
+        raw = self.wire(self.request_body("private prompt"))
+        target = self.make_worker_target()
+        observed = ObservedFirstWorkerRequest(
+            approval.request_id, approval.event_id, approval.binding, "transfer-a", sha256(raw).hexdigest(),
+        )
+        return SimpleNamespace(
+            collected=collected, held=held, selection=selection, approval=approval,
+            replacement=replacement, release=release, submission=submission, pins=pins,
+            replacement_pins=replacement_pins, claimed=claimed, claim=claim, current=current,
+            dispatch=dispatch, prepared=prepared, grant=grant, target=target, raw=raw, observed=observed,
+        )
+
+    def start(self, case, **changes):
+        arguments = dict(
+            pins=case.pins, replacement=case.replacement_pins, collected=case.collected,
+            held=case.held, claim_replacement=case.claim,
+            require_replacement_current=case.current,
+        )
+        arguments.update(changes)
+        return case.dispatch.start_replacement(**arguments)
+
+    def ready(self, case, **changes):
+        arguments = dict(
+            approval=case.approval, prepared=case.prepared, target=case.target,
+            transfer_id=case.observed.transfer_id, grant=case.grant, ref=case.grant.reference,
+        )
+        arguments.update(changes)
+        return case.dispatch.ready(**arguments)
+
+    def assert_refused(self, call, *args, **kwargs):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+            call(*args, **kwargs)
+
+    def assert_fixed_refusal(self, call, *args, **kwargs):
+        try:
+            call(*args, **kwargs)
+        except ProviderIntegrityError as raised:
+            self.assertEqual(str(raised), "ordinary_first_dispatch_refused")
+            self.assertIsNone(raised.__cause__)
+            self.assertTrue(raised.__suppress_context__)
+            return raised
+        self.fail("fixed refusal was not raised")
+
+    @staticmethod
+    def replacement_readback(evidence, phase, prepared, *, sample=40, **changes):
+        values = dict(
+            evidence=evidence, phase=phase, prepared=prepared,
+            moment=replace(evidence.switch_started_at, nanoseconds=sample),
+            foreground_current=True, continuous=True, stopped=False,
+            successor_eligible=True,
+        )
+        values.update(changes)
+        return first_dispatch._ReplacementReadback(**values)
+
+    def test_google_and_claude_replacements_seal_without_initial_take_or_write(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self.make_successor(kind)
+                with patch.object(composer._Composer, "take_submission", side_effect=AssertionError), \
+                        patch.object(PreparedRouteGrant, "dispatch_once", side_effect=AssertionError):
+                    self.assertIsNone(self.start(case))
+                    self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+                    self.assertIsNone(self.ready(case))
+                    self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementReady)
+                    self.assertIsNone(case.dispatch.capture(case.raw, observed=case.observed))
+                sealed = case.dispatch._state
+                self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
+                self.assertEqual(sealed.sample, 95)
+                self.assertNotIsInstance(sealed, first_dispatch._Sealed)
+                self.assertNotIn(case.submission.draft.prompt.decode(), repr(sealed))
+                self.assertEqual([call.args[1] for call in case.current.call_args_list], [
+                    "replacement_start", "replacement_ready", "replacement_ready",
+                    "replacement_capture", "replacement_capture",
+                ])
+                case.dispatch.close()
+                case.grant.retire.assert_called_once_with()
+
+    def test_preclaim_crossed_pins_refuse_without_spending_handoff(self):
+        for change in (
+            {"replacement": replace(self.make_successor().replacement_pins, attempt="other-attempt")},
+            {"replacement": replace(self.make_successor().replacement_pins, workspace="other-workspace")},
+            {"pins": replace(self.make_successor().pins, owner_instance="bad/owner")},
+        ):
+            case = self.make_successor()
+            self.assert_refused(self.start, case, **change)
+            case.claim.assert_not_called()
+            case.grant.retire.assert_not_called()
+
+    def test_preclaim_cutoff_identity_and_order_refuse_without_spending_handoff(self):
+        for replacement in (
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   boot_id="other-boot")),
+            ),
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   resume_epoch="other-resume")),
+            ),
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   domain="other-domain")),
+            ),
+            lambda case: replace(
+                case.replacement_pins,
+                switch_pins=replace(case.replacement_pins.switch_pins,
+                                    cutoff=replace(case.replacement_pins.switch_pins.cutoff,
+                                                   nanoseconds=case.pins.cutoff.nanoseconds - 1)),
+            ),
+        ):
+            case = self.make_successor()
+            self.assert_refused(self.start, case, replacement=replacement(case))
+            case.claim.assert_not_called()
+
+    def test_claim_is_one_shot_and_crossed_return_is_terminal(self):
+        case = self.make_successor()
+        case.claim.return_value = replace(case.claimed, handoff_id="other-handoff")
+        self.assert_refused(self.start, case)
+        case.claim.assert_called_once()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        self.assert_refused(self.start, case)
+        case.claim.assert_called_once()
+
+    def test_initial_currentness_cannot_qualify_replacement(self):
+        case = self.make_successor()
+        self.assert_refused(
+            self.start, case, require_replacement_current=case.dispatch._require_current,
+        )
+        case.claim.assert_not_called()
+        case = self.make_successor()
+        case.current.side_effect = lambda *args: replace(case.submission.submitted_at, nanoseconds=40)
+        self.assert_refused(self.start, case)
+
+    def test_replacement_readback_requires_exact_identity_flags_and_floor(self):
+        variants = (
+            lambda evidence, phase, prepared: {"evidence": replace(evidence, attempt="other-attempt")},
+            lambda evidence, phase, prepared: {"phase": "replacement_capture"},
+            lambda evidence, phase, prepared: {
+                "prepared": first_dispatch._PreparedObservation(
+                    "request-a", "event-a", "a" * 64, "retirement-a", "b" * 64,
+                    "c" * 64, "worker-a", "d" * 64,
+                    replace(evidence.switch_started_at, nanoseconds=35),
+                    replace(evidence.switch_started_at, nanoseconds=36),
+                ),
+            },
+            lambda evidence, phase, prepared: {"foreground_current": False},
+            lambda evidence, phase, prepared: {"foreground_current": 1},
+            lambda evidence, phase, prepared: {"continuous": False},
+            lambda evidence, phase, prepared: {"stopped": True},
+            lambda evidence, phase, prepared: {"successor_eligible": False},
+            lambda evidence, phase, prepared: {
+                "moment": replace(evidence.switch_started_at, nanoseconds=29),
+            },
+        )
+        for mutate in variants:
+            case = self.make_successor()
+
+            def invalid(evidence, phase, prepared, mutate=mutate):
+                return self.replacement_readback(
+                    evidence, phase, prepared, **mutate(evidence, phase, prepared),
+                )
+
+            case.current.side_effect = invalid
+            self.assert_refused(self.start, case)
+            self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_duplicate_retirement_identity_and_receipt_refuse(self):
+        for field in ("release_id", "receipt_digest"):
+            case = self.make_successor()
+            switcher = replace(
+                case.release.switcher,
+                **{field: getattr(case.release.parked, field)},
+            )
+            release = replace(case.release, switcher=switcher)
+            case.claim.return_value = replace(case.claimed, release=release)
+            self.assert_refused(self.start, case)
+            case.current.assert_not_called()
+
+    def test_ready_requires_exact_successor_binding_and_monotone_readbacks(self):
+        case = self.make_successor()
+        self.start(case)
+        crossed = replace(
+            case.approval,
+            binding=replace(case.approval.binding, worker_incarnation="other-worker"),
+        )
+        self.assert_refused(self.ready, case, approval=crossed)
+        case.grant.retire.assert_not_called()
+
+        case = self.make_successor()
+        self.start(case)
+        samples = iter((70, 69))
+        case.current.side_effect = lambda evidence, phase, prepared: self.replacement_readback(
+            evidence, phase, prepared, sample=next(samples),
+        )
+        self.assert_refused(self.ready, case)
+        case.grant.retire.assert_not_called()
+
+    def test_replacement_prepared_retirement_and_binding_are_exact(self):
+        for field, value in (
+            ("discovery_retirement_id", "crossed-retirement"),
+            ("retirement_receipt_sha256", "0" * 64),
+            ("retired_at", composer._BootMoment(25, "other-boot", "resume-a")),
+        ):
+            with self.subTest(field=field):
+                case = self.make_successor()
+                self.start(case)
+                self.assert_refused(self.ready, case, prepared=replace(case.prepared, **{field: value}))
+                case.grant.retire.assert_not_called()
+
+    def test_foreign_pid_is_inert_before_claim_currentness_or_retirement(self):
+        case = self.make_successor()
+        with patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1):
+            self.assert_refused(self.start, case)
+        case.claim.assert_not_called()
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.start(case)
+        with patch.object(first_dispatch, "getpid", return_value=os.getpid() + 1):
+            self.assert_refused(case.dispatch.close)
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+        case.grant.retire.assert_not_called()
+
+    def test_foreign_thread_is_inert_in_each_replacement_state(self):
+        case = self.make_successor()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_fixed_refusal, self.start, case).result()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        case.claim.assert_not_called()
+
+        self.start(case)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_fixed_refusal, self.ready, case).result()
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+
+        self.ready(case)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(
+                self.assert_fixed_refusal, case.dispatch.capture, case.raw,
+                observed=case.observed,
+            ).result()
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementReady)
+        case.grant.retire.assert_not_called()
+
+        case.dispatch.capture(case.raw, observed=case.observed)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(self.assert_fixed_refusal, case.dispatch.close).result()
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementSealed)
+        case.grant.retire.assert_not_called()
+
+    def test_pid_drift_after_claim_cannot_publish_or_unwind(self):
+        case = self.make_successor()
+        parent = os.getpid()
+        with patch.object(first_dispatch, "getpid", side_effect=(parent, parent + 1, parent + 1, parent + 1)):
+            self.assert_fixed_refusal(self.start, case)
+        case.claim.assert_called_once()
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.assertTrue(case.dispatch._active)
+
+    def test_pid_drift_after_successful_start_cannot_clear_active_owner(self):
+        case = self.make_successor()
+        parent = os.getpid()
+        # Keep ownership through the claim and currentness checks and drift only at cleanup.
+        with patch.object(first_dispatch, "getpid", side_effect=(parent, parent, parent, parent + 1)):
+            self.start(case)
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+        self.assertTrue(case.dispatch._active)
+        case.claim.assert_called_once()
+        case.current.assert_called_once()
+        case.grant.retire.assert_not_called()
+
+    def test_pid_drift_during_control_interrupt_skips_unwind_and_preserves_identity(self):
+        class StopNow(BaseException):
+            pass
+
+        case = self.make_successor()
+        primary = StopNow("foreign-control")
+        case.claim.side_effect = primary
+        parent = os.getpid()
+        with patch.object(first_dispatch, "getpid", side_effect=(parent, parent + 1, parent + 1)):
+            with self.assertRaises(StopNow) as caught:
+                self.start(case)
+        self.assertIs(caught.exception, primary)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
+        self.assertTrue(case.dispatch._active)
+        case.grant.retire.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_returning_from_claim_cannot_advance_or_unwind(self):
+        case = self.make_successor()
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+        child_branch = False
+        child_status = None
+
+        def fork_claim(_pins, _replacement):
+            nonlocal child_pid, child_branch
+            child_pid = os.fork()
+            if child_pid == 0:
+                child_branch = True
+                return case.claimed
+            return case.claimed
+
+        case.claim.side_effect = fork_claim
+        try:
+            try:
+                self.start(case)
+            except BaseException as raised:
+                if child_branch:
+                    try:
+                        payload = (
+                            f"{type(raised).__name__}:{raised}:"
+                            f"{case.dispatch._state is first_dispatch._Status.FRESH}:"
+                            f"{case.grant.retire.call_count}"
+                        ).encode("ascii")
+                        os.write(write_fd, payload)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(3)
+                raise
+            if child_branch:
+                os._exit(2)
+            self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+            os.close(write_fd)
+            payload = os.read(read_fd, 512).decode("ascii")
+            self.assertEqual(payload, "ProviderIntegrityError:ordinary_first_dispatch_refused:True:0")
+        finally:
+            if child_branch:
+                os._exit(4)
+            if child_pid not in (None, 0):
+                waited, child_status = os.waitpid(child_pid, 0)
+                self.assertEqual(waited, child_pid)
+            for descriptor in (read_fd, write_fd):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        self.assertTrue(os.WIFEXITED(child_status) and os.WEXITSTATUS(child_status) == 0)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fork_interrupt_from_claim_preserves_identity_without_unwind(self):
+        class ChildStop(BaseException):
+            pass
+
+        case = self.make_successor()
+        primary = ChildStop("child-stop")
+        read_fd, write_fd = os.pipe()
+        child_pid = None
+        child_branch = False
+        child_status = None
+
+        def fork_claim(_pins, _replacement):
+            nonlocal child_pid, child_branch
+            child_pid = os.fork()
+            if child_pid == 0:
+                child_branch = True
+                raise primary
+            return case.claimed
+
+        case.claim.side_effect = fork_claim
+        try:
+            try:
+                self.start(case)
+            except BaseException as raised:
+                if child_branch:
+                    try:
+                        payload = (
+                            f"{raised is primary}:"
+                            f"{case.dispatch._state is first_dispatch._Status.FRESH}:"
+                            f"{case.dispatch._active}:"
+                            f"{case.grant.retire.call_count}"
+                        ).encode("ascii")
+                        os.write(write_fd, payload)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(3)
+                raise
+            if child_branch:
+                os._exit(2)
+            self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+            os.close(write_fd)
+            payload = os.read(read_fd, 512).decode("ascii")
+            self.assertEqual(payload, "True:True:True:0")
+        finally:
+            if child_branch:
+                os._exit(4)
+            if child_pid not in (None, 0):
+                waited, child_status = os.waitpid(child_pid, 0)
+                self.assertEqual(waited, child_pid)
+            for descriptor in (read_fd, write_fd):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        self.assertTrue(os.WIFEXITED(child_status) and os.WEXITSTATUS(child_status) == 0)
+
+    def test_swallowed_reentry_during_claim_is_terminal_before_currentness(self):
+        case = self.make_successor()
+
+        def reenter(_pins, _replacement):
+            self.assert_refused(case.dispatch.close)
+            return case.claimed
+
+        case.claim.side_effect = reenter
+        self.assert_refused(self.start, case)
+        case.claim.assert_called_once()
+        case.current.assert_not_called()
+        case.grant.retire.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_fixed_refusal_suppresses_callback_context(self):
+        case = self.make_successor()
+        case.claim.side_effect = ValueError("private callback detail")
+        raised = self.assert_fixed_refusal(self.start, case)
+        self.assertNotIn("private callback detail", "".join(format_exception(raised)))
+
+    def test_control_interrupt_identity_survives_each_external_boundary(self):
+        class StopNow(BaseException):
+            pass
+
+        for boundary in ("claim", "current", "grant", "close"):
+            with self.subTest(boundary=boundary):
+                case = self.make_successor()
+                primary = StopNow(boundary)
+                if boundary == "claim":
+                    case.claim.side_effect = primary
+                    call = lambda: self.start(case)
+                elif boundary == "current":
+                    case.current.side_effect = primary
+                    call = lambda: self.start(case)
+                else:
+                    self.start(case)
+                    if boundary == "grant":
+                        case.grant.require_prepared = Mock(side_effect=primary)
+                        call = lambda: self.ready(case)
+                    else:
+                        self.ready(case)
+                        case.grant.retire.side_effect = primary
+                        call = case.dispatch.close
+                with self.assertRaises(StopNow) as caught:
+                    call()
+                self.assertIs(caught.exception, primary)
+                self.assertIsNone(caught.exception.__cause__)
+
+    def test_capture_mismatch_and_late_grant_failure_retire_once_without_seal(self):
+        case = self.make_successor()
+        self.start(case)
+        self.ready(case)
+        crossed = replace(case.observed, transfer_id="other-transfer")
+        self.assert_fixed_refusal(case.dispatch.capture, case.raw, observed=crossed)
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        case.grant.retire.assert_called_once_with()
+
+        case = self.make_successor()
+        self.start(case)
+        self.ready(case)
+        case.grant.require_prepared = Mock(side_effect=ValueError("late grant"))
+        self.assert_fixed_refusal(case.dispatch.capture, case.raw, observed=case.observed)
+        case.grant.retire.assert_called_once_with()
+
+    def test_close_owns_only_adopted_grants_and_is_idempotent(self):
+        fresh = self.make_successor()
+        fresh.dispatch.close()
+        fresh.grant.retire.assert_not_called()
+        fresh.dispatch.close()
+
+        started = self.make_successor()
+        self.start(started)
+        started.dispatch.close()
+        started.grant.retire.assert_not_called()
+
+        candidate = self.make_successor()
+        self.start(candidate)
+        candidate.grant.require_prepared = Mock(side_effect=ValueError("unadopted"))
+        self.assert_fixed_refusal(self.ready, candidate)
+        candidate.grant.retire.assert_not_called()
+
+        ready = self.make_successor()
+        self.start(ready)
+        self.ready(ready)
+        ready.dispatch.close()
+        ready.dispatch.close()
+        ready.grant.retire.assert_called_once_with()
+
+        sealed = self.make_successor()
+        self.start(sealed)
+        self.ready(sealed)
+        sealed.dispatch.capture(sealed.raw, observed=sealed.observed)
+        sealed.dispatch.close()
+        sealed.dispatch.close()
+        sealed.grant.retire.assert_called_once_with()
+
+    def test_replacement_seal_is_not_an_initial_seal_or_writer_input(self):
+        case = self.make_successor()
+        self.start(case)
+        self.ready(case)
+        case.dispatch.capture(case.raw, observed=case.observed)
+        sealed = case.dispatch._state
+        self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
+        self.assertFalse(isinstance(sealed, first_dispatch._Sealed))
+        self.assertEqual(set(sealed.__slots__), {
+            "pins", "prepared", "provenance", "verified", "sample", "grant", "ref",
+        })
+        self.assertFalse(hasattr(sealed, "submission"))
+        self.assertFalse(hasattr(sealed, "current"))
+
+    def test_replacement_records_redact_their_representations(self):
+        case = self.make_successor()
+        self.assertEqual(repr(case.replacement_pins), "_ReplacementPins(<redacted>)")
+        self.assertEqual(repr(case.claimed), "_ClaimedReplacement(<redacted>)")
+        self.start(case)
+        started = case.dispatch._state
+        self.assertEqual(repr(started.provenance), "_ReplacementProvenance(<redacted>)")
+        self.assertEqual(repr(started), "_ReplacementStarted(<redacted>)")
+        self.assertEqual(
+            repr(first_dispatch._ReplacementReadback(
+                started.provenance, "replacement_start", None,
+                replace(case.submission.submitted_at, nanoseconds=45),
+                True, True, False, True,
+            )),
+            "_ReplacementReadback(<redacted>)",
+        )
+        self.ready(case)
+        self.assertEqual(repr(case.dispatch._state), "_ReplacementReady(<redacted>)")
+
 
 
 if __name__ == "__main__":
