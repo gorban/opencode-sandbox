@@ -191,15 +191,11 @@ class ReservationOrdinaryAdmissionOwner:
                 raise _ordinary_owner_refusal()
             try:
                 result = action(invocation)
-            except Exception:
-                if not self._same_owner():
+            except BaseException as error:
+                if self._same_owner():
+                    reservation._finish()
+                elif isinstance(error, Exception):
                     raise _ordinary_owner_refusal() from None
-                reservation._finish()
-                raise
-            except BaseException:
-                if not self._same_owner():
-                    raise
-                reservation._finish()
                 raise
             self._require_owner()
             return result

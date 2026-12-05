@@ -4334,6 +4334,51 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
         self.assertEqual(peer.recv(128), b"")
 
+    def test_cleanup_readback_preserves_the_active_control_signal(self):
+        for primary in (ValueError("ordinary failure"), KeyboardInterrupt("first interruption")):
+            with self.subTest(primary=type(primary).__name__):
+                driver, _, scope, _, peer = self.make_driver()
+                secondary = SystemExit(23)
+                original_transfer = parent_entry._ProtectedParentEntryAttempt.transfer
+                fileno_patch = patch.object(socket.socket, "fileno", autospec=True, side_effect=secondary)
+
+                @contextmanager
+                def fail_after_close(attempt, argv):
+                    with original_transfer(attempt, argv) as receipt:
+                        yield receipt
+                    fileno_patch.start()
+                    raise primary
+
+                expected = secondary if isinstance(primary, Exception) else primary
+                try:
+                    with patch.object(parent_entry._ProtectedParentEntryAttempt, "transfer", fail_after_close):
+                        with self.assertRaises(type(expected)) as raised:
+                            self.run_driver(driver)
+                    self.assertIs(raised.exception, expected)
+                    self.assertTrue(expected.__suppress_context__)
+                finally:
+                    fileno_patch.stop()
+                self.assertIs(driver._phase, installed_client._Phase.QUARANTINED)
+                self.assertIs(driver._scope, scope)
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+
+    def test_interrupted_foreign_readback_cannot_quarantine_the_owner(self):
+        driver, _, scope, _, _ = self.make_driver()
+        interruption = KeyboardInterrupt("interrupted closure readback")
+        creator = os.getpid()
+        with patch.object(installed_client, "getpid", side_effect=(creator, creator + 1)), patch.object(
+            socket.socket, "fileno", autospec=True, side_effect=interruption,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                driver._known_closed()
+        self.assertIs(raised.exception, interruption)
+        self.assertTrue(interruption.__suppress_context__)
+        self.assertIs(driver._phase, installed_client._Phase.FRESH)
+        self.assertIs(driver._scope, scope)
+        self.assertGreaterEqual(scope.connection.fileno(), 0)
+
         driver, _, _, _, _ = self.make_driver()
         self.assert_installed_error(
             installed_client.OrdinaryInstalledClientCloseUncertain,

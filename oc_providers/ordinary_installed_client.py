@@ -1,5 +1,6 @@
 """Drive one protected ordinary-entry transfer under an in-process host owner."""
 
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from hashlib import sha256
@@ -320,8 +321,13 @@ class _InstalledOrdinaryClient:
         try:
             return (self._same_owner() and self._scope is not None
                     and self._scope.connection.fileno() == -1)
-        except BaseException:
+        except Exception:
             return False
+        except BaseException as interruption:
+            if self._same_owner():
+                self._phase = _Phase.QUARANTINED
+            interruption.__suppress_context__ = True
+            raise
 
     def _commit_closed(self) -> None:
         self._phase = _Phase.CLOSED
@@ -361,26 +367,27 @@ class _InstalledOrdinaryClient:
             raise OrdinaryInstalledClientTransferUncertain() from None
         raise OrdinaryInstalledClientTerminalUncertain() from None
 
-    def _fail(self, error: BaseException, parent_constructed: bool) -> None:
+    def _fail_ordinary(self, error: Exception, parent_constructed: bool) -> None:
         if not self._same_owner():
-            if isinstance(error, Exception):
-                raise OrdinaryInstalledClientRefused() from None
-            error.__suppress_context__ = True
-            raise error
-        if not isinstance(error, Exception):
-            if not parent_constructed:
-                self._commit_closed()
-            else:
-                if self._phase is not _Phase.QUARANTINED:
-                    self._phase = _Phase.QUARANTINED
-                    if self._known_closed():
-                        self._commit_closed()
-            error.__suppress_context__ = True
-            raise error
+            raise OrdinaryInstalledClientRefused() from None
         if not parent_constructed:
             self._commit_closed()
             raise OrdinaryInstalledClientRefused() from None
         self._ordinary_failure(error)
+
+    def _settle_interruption(self, parent_constructed: bool) -> None:
+        if not self._same_owner():
+            return
+        if not parent_constructed:
+            self._commit_closed()
+        elif self._phase is not _Phase.QUARANTINED:
+            self._phase = _Phase.QUARANTINED
+            closed = False
+            # A second interruption during corroboration must preserve the one being unwound.
+            with suppress(BaseException):
+                closed = self._known_closed()
+            if closed:
+                self._commit_closed()
 
     def run(self, argv: tuple[str, ...], /) -> _InstalledOutcome:
         self._begin()
@@ -405,8 +412,12 @@ class _InstalledOrdinaryClient:
                        else _InstalledOutcome.REFUSED)
             self._commit_closed()
             return outcome
-        except BaseException as error:
-            self._fail(error, parent_constructed)
+        except Exception as error:
+            self._fail_ordinary(error, parent_constructed)
+        except BaseException as interruption:
+            self._settle_interruption(parent_constructed)
+            interruption.__suppress_context__ = True
+            raise
         finally:
             self._leave()
 
