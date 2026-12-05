@@ -26,7 +26,6 @@ import stat
 import subprocess
 import sys
 import time
-from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -34,6 +33,7 @@ import core_coverage as wheel  # noqa: E402
 import sonar_checkout as checkout  # noqa: E402
 import sonar_cloud as cloud  # noqa: E402
 import sonar_coverage as coverage  # noqa: E402
+from sonar_coverage import new_coverable  # noqa: E402
 from sonar_exec import PublishError  # noqa: E402
 import sonar_sandbox as sandbox  # noqa: E402
 
@@ -60,7 +60,6 @@ BASELINE = 'baseline.json'
 PROPERTIES = 'sonar-project.properties'
 SETTINGS = Path(__file__).resolve().with_name(PROPERTIES)
 SHA = re.compile(r'[0-9a-f]{40}')
-HUNK = re.compile(rb'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
 
 
 class Skip(Exception):
@@ -101,9 +100,12 @@ def read_bytes(path, limit):
     return data
 
 
-def read_json(path, limit, keys):
+def read_json(path, limit, keys, *, digest=None):
+    data = read_bytes(path, limit)
+    if digest is not None and sha256(data).hexdigest() != digest:
+        fail(f'{path.name} changed after preparation')
     try:
-        value = json.loads(read_bytes(path, limit).decode('utf-8'), object_pairs_hook=no_duplicates,
+        value = json.loads(data.decode('utf-8'), object_pairs_hook=no_duplicates,
                            parse_constant=reject_constant)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PublishError(f'{path.name} is not valid JSON') from error
@@ -122,7 +124,11 @@ def exact_files(directory, names):
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
+    path.write_bytes(json_bytes(value))
+
+
+def json_bytes(value):
+    return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
 
 
 def output(name, value):
@@ -192,27 +198,6 @@ def revision_for(run, base, number):
     return revision
 
 
-def new_coverable(repo, env, merge_base, revision, report_xml, generic_xml=None):
-    """Lines the PR adds or changes in measured files that the report marks as coverable."""
-    if revision.number is None:
-        return None
-    coverable = {}
-    for entry in ElementTree.fromstring(report_xml).iter('class'):
-        coverable[entry.get('filename')] = {int(line.get('number')) for line in entry.iter('line')}
-    if generic_xml is not None:
-        for entry in ElementTree.fromstring(generic_xml).iter('file'):
-            coverable[entry.get('path')] = {int(line.get('lineNumber')) for line in entry.iter('lineToCover')}
-    total = 0
-    for name, lines in sorted(coverable.items()):
-        # Sonar's changed-line diff ignores whitespace when deciding whether a line is new.
-        diff = checkout.git(repo, env, 'diff', '-U0', '-w', '--no-ext-diff', '--no-textconv', '--no-renames',
-                            '--no-color', merge_base, revision.head, '--', name, limit=4_000_000)
-        for match in HUNK.finditer(diff):
-            start, count = int(match[1]), int(match[2] or 1)
-            total += len(lines.intersection(range(start, start + count)))
-    return total
-
-
 def scratch(name):
     path = Path(os.environ['RUNNER_TEMP']) / name
     path.mkdir(mode=0o700)
@@ -227,7 +212,7 @@ def measured_files(tree):
         fail(f'Could not list the measured files: {error}')
 
 
-def measure(repo):
+def measure(repo, *, assets=None):
     """Coverage of the PR tree, measured by this trusted checkout's pinned harness.
 
     The PR supplies its code and suites only. The harness (`core_coverage.COVERAGE_ENTRY`, the
@@ -236,12 +221,9 @@ def measure(repo):
     is never read.
     """
     measured = measured_files(repo)
-    tooling = scratch('sonar-measure')
-    sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
-    with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-measure-store') as store:
-        raw = sandbox.measure(store, repo, tooling, wheel)
-        report = coverage.canonical_report(raw, repo, measured, wheel.CORES)
-        return coverage.with_generic(report, repo, store)
+    temporary = Path(os.environ['RUNNER_TEMP'])
+    return sandbox.measure_checkout(repo, temporary / 'sonar-measure', temporary / 'sonar-measure-store', measured,
+                                    assets=assets)
 
 
 def validate(opts):
@@ -255,14 +237,15 @@ def validate(opts):
     repo, env, merge_base = checkout.checkout(scratch('sonar-validate'), revision, base_moved_ok=True)
     if (repo / PROPERTIES).exists():
         fail('The analyzed tree has its own sonar-project.properties')
-    report = measure(repo)
+    assets = coverage.checkout_generic_assets(opts.trusted) if coverage.GENERIC_COHORTS else None
+    report = measure(repo, assets=assets)
     opts.output.mkdir(mode=0o700)
     (opts.output / REPORT).write_bytes(report.xml)
     generic_digest = None
     if report.generic_xml is not None:
         (opts.output / coverage.GENERIC_REPORT).write_bytes(report.generic_xml)
         generic_digest = sha256(report.generic_xml).hexdigest()
-    write_json(opts.output / RECEIPT, {
+    receipt = {
         'schema': 1, 'run_id': run['id'], 'event': run['event'], 'head': revision.head,
         'base': revision.base, 'pr': revision.number, 'branch': revision.branch,
         'repository': revision.repository, 'merge_base': merge_base,
@@ -270,10 +253,21 @@ def validate(opts):
         'counts': report.metrics,
         'required': sorted(checkout.changed_cores(repo, env, merge_base, revision, report.metrics)),
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml, report.generic_xml),
-    })
+    }
+    if assets is not None:
+        receipt['coverage_inputs'] = {'assets': dict(assets.digests), 'settings': sha256(SETTINGS.read_bytes()).hexdigest()}
+    write_json(opts.output / RECEIPT, receipt)
     output('target', revision.number or 'main')
     output('head', revision.head)
     print(f'Measured the {run["event"]} revision {revision.head} against main {base}.')
+
+
+def receipt_metadata(directory, run, *, digest=None):
+    keys = RECEIPT_KEYS | {'coverage_inputs'} if coverage.GENERIC_COHORTS else RECEIPT_KEYS
+    receipt = read_json(directory / RECEIPT, RECEIPT_LIMIT, keys, digest=digest)
+    if receipt['run_id'] != run['id']:
+        fail('The validated report does not match its receipt')
+    return receipt
 
 
 def load_receipt(directory, run):
@@ -281,9 +275,10 @@ def load_receipt(directory, run):
     if coverage.GENERIC_COHORTS:
         names += (coverage.GENERIC_REPORT,)
     exact_files(directory, names)
-    receipt = read_json(directory / RECEIPT, RECEIPT_LIMIT, RECEIPT_KEYS)
-    if receipt['run_id'] != run['id']:
-        fail('The validated report does not match its receipt')
+    receipt = receipt_metadata(directory, run)
+    if coverage.GENERIC_COHORTS and receipt['coverage_inputs'] != {
+            'assets': coverage.generic_asset_digests(), 'settings': sha256(SETTINGS.read_bytes()).hexdigest()}:
+        fail('The validated reports used different assets or scanner settings')
     checked_reports(directory, receipt)
     return receipt
 
@@ -320,12 +315,33 @@ def receipt_revision(receipt, base=None):
 
 
 def identity(base):
-    bound = {'trusted': base, 'scanner': sandbox.SCANNER, 'python': sandbox.PYTHON, 'python_own': sandbox.PYTHON_OWN,
-             'wheel': wheel.WHEEL_HASH, 'properties': sha256(SETTINGS.read_bytes()).hexdigest(),
-             'cores': sorted(wheel.INCLUDE)}
-    if coverage.GENERIC_COHORTS:
-        bound['generic'] = [{'paths': sorted(paths), 'pins': list(pins)} for paths, pins, _ in coverage.GENERIC_COHORTS]
-    return bound
+    return sandbox.coverage_identity('trusted', base, SETTINGS.read_bytes())
+
+
+def state_keys():
+    return STATE_KEYS | {'staged_scanner'} if coverage.GENERIC_COHORTS else STATE_KEYS
+
+
+def active_scanner_hashes(receipt):
+    return {'coverage.xml': receipt['report_sha256'], coverage.GENERIC_REPORT: receipt['generic_report_sha256'],
+            PROPERTIES: receipt['coverage_inputs']['settings']}
+
+
+def stage_active_scanner(work, artifacts, receipt):
+    inputs = work / 'inputs'
+    inputs.mkdir(mode=0o700)
+    checked_reports(artifacts, receipt, inputs)
+    with (inputs / PROPERTIES).open('xb') as stream:
+        stream.write(SETTINGS.read_bytes())
+    return {'receipt': sha256(json_bytes(receipt)).hexdigest(),
+            'inputs': sandbox.scanner_inputs(inputs, active_scanner_hashes(receipt))}
+
+
+def prepared_scanner(state):
+    staged = state['staged_scanner']
+    if not isinstance(staged, dict) or set(staged) != {'receipt', 'inputs'} or not isinstance(staged['receipt'], str):
+        fail('This run has no prepared scanner input receipt')
+    return staged
 
 
 def current_policy():
@@ -400,6 +416,8 @@ def prepare(opts):
     state = {'schema': 1, 'run_id': run['id'], 'base': base, 'identity': identity(base),
              'policy': current_policy(), 'baseline_run': find_baseline(base) if revision.number else None,
              'baseline': None}
+    if coverage.GENERIC_COHORTS:
+        state['staged_scanner'] = stage_active_scanner(opts.work, opts.input, receipt)
     write_json(opts.work / STATE, state)
     output('main', base)
     output('baseline-run', state['baseline_run'] or '')
@@ -409,7 +427,7 @@ def baseline(opts):
     """Accept a PR's main only if it is the analysis the K1-A main run published and recorded."""
     run = workflow_run()
     receipt = load_receipt(opts.input, run)
-    state = read_json(opts.work / STATE, RECEIPT_LIMIT, STATE_KEYS)
+    state = read_json(opts.work / STATE, RECEIPT_LIMIT, state_keys())
     if state['run_id'] != run['id'] or receipt['pr'] is None or state['baseline_run'] is None:
         fail('No pull request baseline is expected for this run')
     exact_files(opts.baseline, (BASELINE,))
@@ -440,23 +458,15 @@ def baseline_measures(trusted, same_tree, measures):
     main may add or remove measured files, so then every file must be within the include list,
     which the harness identity has already proved is this one. Every core is checked earlier.
     """
-    names = set(measures)
-    generic = coverage.generic_paths()
-    if same_tree:
-        expected = names == measured_files(trusted)[0] | generic
-    else:
-        expected = generic <= names and all(wheel.within(name) for name in names - generic)
-    if not expected:
+    exact_python = measured_files(trusted)[0] if same_tree else None
+    if not coverage.baseline_scope(measures, exact_python):
         fail('The main baseline did not measure the files this harness measures')
 
 
 def scanner_properties(revision):
     from sonar_publish import scanner_properties as properties
 
-    options = properties(revision, cloud)
-    if coverage.GENERIC_COHORTS:
-        options.append(f'sonar.coverageReportPaths=/inputs/{coverage.GENERIC_REPORT}')
-    return options
+    return properties(revision, cloud, generic=bool(coverage.GENERIC_COHORTS))
 
 
 def published_is_bound(base, analysis):
@@ -515,19 +525,27 @@ def scan(opts):
         if not token:
             fail('SONAR_TOKEN is empty')
         run = workflow_run()
-        receipt = load_receipt(opts.input, run)
-        state = read_json(opts.work / STATE, RECEIPT_LIMIT, STATE_KEYS)
+        generic = bool(coverage.GENERIC_COHORTS)
+        receipt = None if generic else load_receipt(opts.input, run)
+        state = read_json(opts.work / STATE, RECEIPT_LIMIT, state_keys())
+        if generic:
+            staged = prepared_scanner(state)
+            receipt = receipt_metadata(opts.input, run, digest=staged['receipt'])
+            inputs = opts.work / 'inputs'
         revision = receipt_revision(receipt, state['base'])
         if state['run_id'] != run['id'] or (revision.number and not state['baseline']):
             fail('This run has no verified main baseline')
-        inputs = scratch('sonar-inputs')
-        checked_reports(opts.input, receipt, inputs)
-        (inputs / PROPERTIES).write_bytes(SETTINGS.read_bytes())
+        if not generic:
+            inputs = scratch('sonar-inputs')
+            checked_reports(opts.input, receipt, inputs)
+            (inputs / PROPERTIES).write_bytes(SETTINGS.read_bytes())
         with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-store') as store:
             store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
             admitted(run, receipt, state, revision)
             previous = cloud.native_check_id(revision) if revision.number else None
             since = cloud.now()
+            if generic and sandbox.scanner_inputs(inputs, active_scanner_hashes(receipt)) != staged['inputs']:
+                fail('The prepared scanner input identities changed')
             result = sandbox.scanner(store, opts.work / 'source', inputs, scanner_properties(revision), token)
     finally:
         del token

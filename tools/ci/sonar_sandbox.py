@@ -10,6 +10,9 @@ import stat
 import sys
 import tempfile
 
+import core_coverage as coverage_wheel
+import sonar_cloud as cloud
+import sonar_coverage as coverage
 from sonar_coverage import REPORT_LIMIT, merge_reports
 from sonar_exec import PublishError, capture
 from sonar_state import owner_directory
@@ -189,7 +192,7 @@ class Store:
 
 
 @contextmanager
-def private_store(root):
+def private_store(root, *, generic_measurement=False):
     root.mkdir(mode=0o700)
     runtime = store = None
     try:
@@ -198,6 +201,8 @@ def private_store(root):
         # pasta must open its namespace under the host session runtime directory.
         runtime = Path(tempfile.mkdtemp(prefix='oc-sonar-runtime-', dir=session))
         store = Store(root, runtime)
+        if generic_measurement:
+            measurement_mounts(store)
         store.verify()
     except BaseException as failure:
         # No containers or images have been created. Never ask an unverified engine to clean up.
@@ -220,9 +225,42 @@ def private_store(root):
         store.cleanup()
 
 
+def measurement_mounts(store):
+    """Disable implicit rootless secret mounts in a fresh generic measurement store."""
+    config_roots = (Path(store.env['HOME']) / '.config', Path(store.env['XDG_CONFIG_HOME']))
+    for config in dict.fromkeys(config_roots):
+        config.mkdir(mode=0o700, exist_ok=True)
+        owner_directory(config, private=True)
+        directory = config / 'containers'
+        directory.mkdir(mode=0o700)
+        owner_directory(directory, private=True)
+        parent = os.open(directory, PIN_FLAGS)
+        try:
+            descriptor = os.open('mounts.conf', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=parent)
+            os.close(descriptor)
+        finally:
+            os.close(parent)
+
+
 def mounts(source, inputs, scratch, tmpdir=None):
     return ['-v', f'{source}:/work:ro,Z', '-v', f'{inputs}:/inputs:ro,Z', '-w', '/work',
             f'--env=HOME={scratch}/home', f'--env=TMPDIR={tmpdir or scratch}']
+
+
+def measure_checkout(source, tooling, store_path, measured, *, assets=None):
+    """Measure and canonicalize one checkout using the common token-free harness."""
+    generic = bool(coverage.GENERIC_COHORTS)
+    if generic and coverage.generic_paths() & (measured[0] | measured[1]):
+        raise PublishError('Generic coverage overlaps Python coverage')
+    tooling.mkdir(mode=0o700)
+    wheel_data = cloud.download(coverage_wheel.WHEEL, 300_000, mode='wheel')
+    measurement_inputs(tooling, coverage_wheel, wheel_data)
+    measurement_store = private_store(store_path, generic_measurement=True) if generic else private_store(store_path)
+    with measurement_store as store:
+        raw = measure(store, source, tooling, coverage_wheel)
+        report = coverage.canonical_report(raw, source, measured, coverage_wheel.CORES)
+        return coverage.with_generic(report, source, store, assets=assets)
 
 
 def measure(store, source, tooling, wheel):
@@ -312,6 +350,74 @@ def scanner(store, source, inputs, properties, token):
                     23: 'Scanner did not confirm its task quality gate'}
         raise PublishError(messages.get(status, f'Scanner container failed (exit {status})'))
     return output.decode('ascii').splitlines()
+
+
+def scanner_properties(revision, service, *, generic=False):
+    args = [f'sonar.host.url={service.SONAR}', f'sonar.organization={service.ORGANIZATION}',
+            f'sonar.projectKey={service.PROJECT}', 'project.settings=/inputs/sonar-project.properties',
+            f'sonar.scm.revision={revision.head}', 'sonar.scm.provider=git',
+            'sonar.python.coverage.reportPaths=/inputs/coverage.xml',
+            'sonar.working.directory=/scan/scanner', 'sonar.qualitygate.wait=true',
+            'sonar.qualitygate.timeout=120', 'sonar.scanner.skipJreProvisioning=true']
+    if revision.number is not None:
+        args += [f'sonar.pullrequest.key={revision.number}', f'sonar.pullrequest.branch={revision.branch}',
+                 'sonar.pullrequest.base=main']
+    if generic:
+        args.append(f'sonar.coverageReportPaths=/inputs/{coverage.GENERIC_REPORT}')
+    return args
+
+
+def coverage_identity(key, revision, config):
+    """Bind both publishers to the same tools and settings, keeping their revision keys distinct."""
+    result = {key: revision, 'scanner': SCANNER, 'python': PYTHON, 'python_own': PYTHON_OWN,
+              'wheel': coverage_wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
+              'cores': sorted(coverage_wheel.INCLUDE)}
+    if coverage.GENERIC_COHORTS:
+        result['generic'] = [{'paths': sorted(cohort.paths), 'pins': list(cohort.pins),
+                              'assets': dict(cohort.assets)} for cohort in coverage.GENERIC_COHORTS]
+    return result
+
+
+def scanner_inputs(directory, expected_hashes):
+    """Attest exact staged scanner inputs without reading any report syntax."""
+    try:
+        handle = os.open(directory, PIN_FLAGS)
+        try:
+            first = os.fstat(handle)
+            if not os.path.samestat(first, owner_directory(directory, private=True)):
+                raise PublishError('The scanner input directory changed')
+            if set(os.listdir(handle)) != expected_hashes.keys():
+                raise PublishError('The scanner has unexpected or missing input files')
+            files = {name: scanner_input(handle, name, digest) for name, digest in expected_hashes.items()}
+            if (input_stamp(first) != input_stamp(os.fstat(handle))
+                    or input_stamp(first) != input_stamp(directory.lstat())
+                    or set(os.listdir(handle)) != expected_hashes.keys()):
+                raise PublishError('The scanner input directory changed')
+        finally:
+            os.close(handle)
+    except OSError as error:
+        raise PublishError('Could not verify the scanner inputs') from error
+    return {'directory': input_stamp(first), 'files': files}
+
+
+def scanner_input(parent, name, digest):
+    limit = 65_536 if name == 'sonar-project.properties' else REPORT_LIMIT
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as stream:
+        first = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(first.st_mode) or first.st_uid != os.getuid() or first.st_mode & 0o022
+                or first.st_nlink != 1 or not 0 < first.st_size <= limit):
+            raise PublishError('The scanner input is not a bounded single-link regular file')
+        data = stream.read(limit + 1)
+        if (len(data) != first.st_size or sha256(data).hexdigest() != digest
+                or input_stamp(first) != input_stamp(os.fstat(stream.fileno()))
+                or input_stamp(first) != input_stamp(os.stat(name, dir_fd=parent, follow_symlinks=False))):
+            raise PublishError('A staged scanner input changed or does not match its digest')
+    return input_stamp(first)
+
+
+def input_stamp(info):
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns]
 
 
 def measurement_inputs(tooling, wheel_module, wheel_data):

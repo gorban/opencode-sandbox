@@ -4,6 +4,7 @@ from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO, StringIO
+import json
 import shutil
 import os
 from pathlib import Path
@@ -410,7 +411,8 @@ class CoverageTest(unittest.TestCase):
             ).encode()
 
             @contextmanager
-            def store(_root):
+            def store(_root, *, generic_measurement=False):
+                self.assertFalse(generic_measurement)
                 yield Mock()
 
             opts = SimpleNamespace(head=HEAD, base=BASE, pr=None, publisher=HEAD, prepare_only=True)
@@ -441,10 +443,111 @@ class CoverageTest(unittest.TestCase):
                     self.assertRaisesRegex(PublishError, 'analyzed tree has its own'):
                 publish.publish(opts, root, (None, None), b'config')
 
-    def test_attended_publisher_stops_until_generic_cohorts_are_qualified(self):
-        with patch.object(coverage, 'GENERIC_COHORTS', ((('app.ts',), (), None),)), \
-                self.assertRaisesRegex(PublishError, 'attended publisher has not qualified'):
+    def test_attended_publisher_refuses_cohorts_without_a_reviewed_asset_inventory(self):
+        cohort = coverage.GenericCohort(('app.ts',), (), None, (('tests/proof.py', 'a' * 64),))
+        with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)), \
+                self.assertRaisesRegex(PublishError, 'no reviewed asset inventory'):
             publish.publish(None, None, None, None)
+
+    @contextmanager
+    def active_attended(self, *, prepare_only):
+        asset = 'tests/proof.py'
+        raw = b'trusted proof fixture'
+        cohort = coverage.GenericCohort(('app.ts',), ('pin',), None, ((asset, sha256(raw).hexdigest()),))
+        report = coverage.Coverage(b'python report', {'app.ts': COUNTS}, b'distinct generic report')
+        config = b'trusted shared settings'
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source'
+            source.mkdir()
+            opts = SimpleNamespace(checkout=root, publisher=HEAD, head=HEAD, base=BASE, pr=36,
+                                   prepare_only=prepare_only)
+            with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)), \
+                    patch.object(publish, 'PUBLISHER_ASSETS', (asset,)), \
+                    patch.object(publish, 'bounded_publisher_blob', side_effect=[raw, config]) as read, \
+                    patch.object(checkout, 'resolve', return_value=REVISION), \
+                    patch.object(checkout, 'checkout', return_value=(source, {}, BASE)), \
+                    patch.object(checkout, 'changed_cores', return_value={'app.ts'}), \
+                    patch.object(wheel, 'measured_files', return_value=(set(), set())), \
+                    patch.object(sandbox, 'measure_checkout', return_value=report) as measure, \
+                    patch.object(coverage, 'new_coverable', return_value=1), redirect_stdout(StringIO()) as logged:
+                yield opts, root, read, measure, logged
+
+    def test_active_attended_prepare_captures_only_reviewed_git_input_without_a_token(self):
+        with self.active_attended(prepare_only=True) as (opts, root, read, measure, logged), \
+                patch.object(publish, 'token_from_terminal', side_effect=AssertionError('prompted')), \
+                patch.object(sandbox, 'private_store', side_effect=AssertionError('scanner opened')):
+            self.assertEqual(publish.publish(opts, root, (None, None), b'unused legacy properties'), 0)
+            self.assertEqual([call.args[2] for call in read.call_args_list], ['tests/proof.py', 'tools/ci/sonar-project.properties'])
+            receipt = json.loads(logged.getvalue().splitlines()[-1])
+            self.assertEqual(receipt['phase'], 'prepared')
+            self.assertEqual(receipt['new_coverable'], 1)
+            self.assertNotEqual(receipt['generic_report_sha256'], receipt['report_sha256'])
+            self.assertEqual(receipt['identity']['generic'][0]['assets'], dict(measure.call_args.kwargs['assets'].digests))
+
+    def test_active_attended_rechecks_report_identity_after_the_prompt(self):
+        @contextmanager
+        def store(_path):
+            yield Mock()
+
+        with self.active_attended(prepare_only=False) as (opts, root, _read, _measure, _logged):
+            def tamper():
+                inputs = root / 'scan'
+                old = inputs / coverage.GENERIC_REPORT
+                incoming = root / 'incoming'
+                incoming.write_bytes(old.read_bytes())
+                incoming.replace(old)
+                return b'synthetic-token'
+
+            with patch.object(publish, 'verify_admission', return_value={'gate': 1}), \
+                    patch.object(publish, 'token_from_terminal', side_effect=tamper), \
+                    patch.object(sandbox, 'private_store', store), \
+                    patch.object(sandbox, 'scanner', side_effect=AssertionError('scanned')), \
+                    patch.object(cloud, 'native_check_id', return_value=1), \
+                    patch.object(coverage.XML, 'fromstring', side_effect=AssertionError('parsed')), \
+                    self.assertRaisesRegex(PublishError, 'identities changed'):
+                publish.publish(opts, root, (None, None), b'unused legacy properties')
+
+    def test_active_attended_requires_a_distinct_generic_report(self):
+        for generic in (None, b'python'):
+            report = coverage.Coverage(b'python', {}, generic)
+            with self.subTest(generic=generic), self.assertRaisesRegex(PublishError, 'missing or matches'):
+                publish.active_report_fields(None, {}, BASE, REVISION, report, sha256(report.xml).hexdigest())
+
+    def test_attended_passes_the_strict_count_only_for_active_coverage(self):
+        @contextmanager
+        def store(_path):
+            yield Mock()
+
+        for active in (False, True):
+            with self.subTest(active=active), self.active_attended(prepare_only=False) as (
+                    opts, root, _read, _measure, logged):
+                registry = coverage.GENERIC_COHORTS if active else ()
+                with patch.object(coverage, 'GENERIC_COHORTS', registry), \
+                        patch.object(publish, 'verify_admission', return_value={'gate': 1}) as admit, \
+                        patch.object(publish, 'token_from_terminal', return_value=b'synthetic-token'), \
+                        patch.object(sandbox, 'private_store', store), \
+                        patch.object(sandbox, 'scanner', return_value=['OK', TASK]) as scanner, \
+                        patch.object(cloud, 'native_check_id', return_value=1), \
+                        patch.object(cloud, 'confirm', return_value={'gate': 'OK'}) as confirm:
+                    self.assertEqual(publish.publish(opts, root, (None, None), b'legacy properties'), 0)
+                self.assertEqual(confirm.call_args.args[-1], 1 if active else None)
+                self.assertEqual(admit.call_count, 4)
+                options = scanner.call_args.args[3]
+                self.assertEqual('sonar.coverageReportPaths=/inputs/generic-coverage.xml' in options, active)
+                result = json.loads(logged.getvalue().splitlines()[-1])
+                self.assertEqual('generic_report_sha256' in result, active)
+
+    def test_active_admission_checks_the_owned_baseline_against_an_exact_scope(self):
+        opts = SimpleNamespace(head=HEAD, base=BASE, pr=36)
+        remote = Mock()
+        remote.mode_policy.return_value = (False, {'gate': 1})
+        scope = {'oc-bridge.py'}
+        with patch.object(checkout, 'resolve', return_value=REVISION), \
+                patch.object(publish, 'verify_baseline') as verify:
+            self.assertEqual(publish.verify_admission(opts, REVISION, checkout, remote, (None, None), {},
+                                                     exact_scope=scope), {'gate': 1})
+        self.assertEqual(verify.call_args.kwargs['exact_scope'], scope)
 
 
 class CloudTest(unittest.TestCase):
@@ -584,6 +687,65 @@ class BootstrapTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     publish.publisher_blob(root, HEAD, path)
                 run.assert_called_once()
+
+    def test_active_asset_blob_is_size_admitted_before_git_read(self):
+        path = publish.PUBLISHER_SETTINGS
+        exact = f'100644 blob {BASE}      5\t{path}\0'.encode('ascii')
+        with patch('sonar_exec.capture', side_effect=[(0, exact, b''), (0, b'input', b'')]) as run:
+            self.assertEqual(publish.bounded_publisher_blob(Path.cwd(), HEAD, path, 6), b'input')
+            self.assertEqual(run.call_args_list[-1].kwargs['limit'], 5)
+        for rejected in (exact.replace(b'      5\t', b'      7\t'), exact.replace(b'100644', b'120000'), exact * 2):
+            with self.subTest(rejected=rejected), patch('sonar_exec.capture', return_value=(0, rejected, b'')) as run:
+                with self.assertRaisesRegex(PublishError, 'bounded mode-100644'):
+                    publish.bounded_publisher_blob(Path.cwd(), HEAD, path, 6)
+                run.assert_called_once()
+        with patch('sonar_exec.capture') as run, self.assertRaisesRegex(PublishError, 'outside the reviewed'):
+            publish.bounded_publisher_blob(Path.cwd(), HEAD, 'unexpected.py', 6)
+        run.assert_not_called()
+        with patch('sonar_exec.capture', side_effect=[(0, exact, b''), (0, b'four', b'')]), \
+                self.assertRaisesRegex(PublishError, 'admitted Git blob size'):
+            publish.bounded_publisher_blob(Path.cwd(), HEAD, path, 6)
+
+    def test_active_bootstrap_stages_reviewed_modules_without_reading_legacy_settings(self):
+        opts = SimpleNamespace(checkout=Path.cwd(), publisher=HEAD)
+        cohort = coverage.GenericCohort(('app.ts',), (), None)
+        for registry in ((), (cohort,)):
+            with self.subTest(active=bool(registry)), TemporaryDirectory() as directory, \
+                    patch.object(coverage, 'GENERIC_COHORTS', registry), patch.object(sys, 'path', list(sys.path)), \
+                    patch.object(publish, 'publisher_blob', return_value=b'reviewed') as fetch:
+                code = Path(directory)
+                settings = publish.stage_modules(code, opts)
+                self.assertEqual({file.name for file in code.iterdir()}, {name + '.py' for name in publish.MODULES})
+                expected = len(publish.MODULES) + (not registry)
+                self.assertEqual(fetch.call_count, expected)
+                if registry:
+                    self.assertIsNone(settings)
+                else:
+                    self.assertEqual(fetch.call_args.args[-1], '.sonarcloud.properties')
+
+    def test_legacy_bootstrap_imports_coverage_from_the_reviewed_staged_modules(self):
+        checkout_root = Path(__file__).resolve().parents[1]
+        code = '''
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+checkout, staging = map(Path, sys.argv[1:])
+sys.path.insert(0, str(checkout / 'tools' / 'ci'))
+import sonar_publish
+
+assert 'sonar_coverage' not in sys.modules
+sonar_publish.publisher_blob = lambda repo, _, path: (repo / path).read_bytes()
+config = sonar_publish.stage_modules(staging, SimpleNamespace(checkout=checkout, publisher='a' * 40))
+assert Path(sys.modules['sonar_coverage'].__file__).parent == staging
+assert config == (checkout / '.sonarcloud.properties').read_bytes() + (
+    b'\\nsonar.sca.enabled=false\\nsonar.scm.exclusions.disabled=true\\n'
+)
+'''
+        with TemporaryDirectory(prefix='publisher-bootstrap-') as directory:
+            status, _out, errors = capture([sys.executable, '-IB', '-c', code, str(checkout_root), directory],
+                                           cwd=checkout_root, env={}, limit=4096)
+            self.assertEqual(status, 0, errors.decode('utf-8', 'replace'))
 
     def test_caller_environment_is_cleared_before_network_boundary(self):
         options = SimpleNamespace(checkout=Path.cwd(), publisher=HEAD)
@@ -959,6 +1121,121 @@ class SandboxTest(unittest.TestCase):
     def test_measurement_image_is_a_pinned_debian_python(self):
         self.assertRegex(sandbox.PYTHON,
                          r'^docker\.io/library/python:3\.12-bookworm@sha256:[0-9a-f]{64}$')
+
+    def test_generic_measurement_stages_empty_private_rootless_mounts_overrides(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / 'home'
+            home.mkdir(mode=0o700)
+            store = SimpleNamespace(env={'HOME': str(home), 'XDG_CONFIG_HOME': str(home)})
+            sandbox.measurement_mounts(store)
+            for relative in ('.config/containers/mounts.conf', 'containers/mounts.conf'):
+                path = home / relative
+                self.assertEqual(path.read_bytes(), b'')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(set(root.iterdir()), {home})
+
+    def test_generic_measurement_writes_one_override_for_a_shared_config_path(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory) / 'home'
+            home.mkdir(mode=0o700)
+            shared = home / '.config'
+            store = SimpleNamespace(env={'HOME': str(home), 'XDG_CONFIG_HOME': str(shared)})
+            sandbox.measurement_mounts(store)
+            self.assertEqual(list(home.rglob('mounts.conf')), [shared / 'containers' / 'mounts.conf'])
+
+    def test_non_scanner_store_calls_have_no_ambient_credentials_or_candidate_arguments(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {'SONAR_TOKEN': 'synthetic-token'}):
+            parent = Path(directory)
+            root, runtime = parent / 'private', parent / 'runtime'
+            root.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            store = sandbox.Store(root, runtime)
+            commands = []
+
+            def capture_store(command, *, env, cwd, **limits):
+                self.assertEqual(cwd, root)
+                self.assertNotIn('SONAR_TOKEN', env)
+                self.assertNotIn('payload', limits)
+                self.assertEqual(Path(env['REGISTRY_AUTH_FILE']).read_bytes(), b'{"auths":{}}\n')
+                args = command[len(store.flags):]
+                commands.append(args)
+                output = f'{root}/graph|{runtime}/run|vfs|true\n'.encode() if args[0] == 'info' else b''
+                return 0, output, b''
+
+            try:
+                with patch.object(sandbox, 'capture', side_effect=capture_store):
+                    store.verify()
+                    store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
+                    store.cleanup()
+            finally:
+                store.release()
+            self.assertEqual([args[0] for args in commands], ['info', 'pull', 'rm', 'ps', 'rmi', 'images', 'unshare'])
+            self.assertEqual(commands[1], ['pull', '--quiet', sandbox.SCANNER])
+
+    def test_only_active_measurement_configures_mounts_before_store_verification(self):
+        for active in (False, True):
+            with self.subTest(active=active), TemporaryDirectory() as directory:
+                root = Path(directory)
+                runtime = root / 'runtime'
+                runtime.mkdir(mode=0o700)
+                operations = []
+                inner = Mock(verify=Mock(side_effect=lambda: operations.append('verify')))
+                with patch.object(sandbox, 'owner_directory'), \
+                        patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(runtime)), \
+                        patch.object(sandbox, 'Store', return_value=inner), \
+                        patch.object(sandbox, 'measurement_mounts', side_effect=lambda store: operations.append('mounts')):
+                    with sandbox.private_store(root / 'owned', generic_measurement=active) as store:
+                        self.assertIs(store, inner)
+                self.assertEqual(operations, ['mounts', 'verify'] if active else ['verify'])
+                inner.cleanup.assert_called_once_with()
+
+    def test_generic_measurement_refuses_to_take_a_statement_free_python_name(self):
+        cohort = coverage.GenericCohort(('empty.py',), (), None)
+        with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)), \
+                patch.object(cloud, 'download', side_effect=AssertionError('downloaded')):
+            with self.assertRaisesRegex(PublishError, 'overlaps Python coverage'):
+                sandbox.measure_checkout(None, None, None, (set(), {'empty.py'}))
+
+    def test_scanner_rejects_unexpected_unsafe_or_changed_inputs(self):
+        for variant in ('extra', 'symlink', 'hard link', 'digest', 'directory before', 'directory during'):
+            with self.subTest(variant=variant), TemporaryDirectory() as directory:
+                root = Path(directory)
+                inputs = root / 'inputs'
+                inputs.mkdir(mode=0o700)
+                report = inputs / 'coverage.xml'
+                report.write_bytes(b'canonical fixture')
+                hashes = {'coverage.xml': sha256(report.read_bytes()).hexdigest()}
+                if variant == 'extra':
+                    (inputs / 'unexpected').touch()
+                if variant == 'symlink':
+                    target = root / 'other'
+                    report.replace(target)
+                    report.symlink_to(target)
+                if variant == 'hard link':
+                    os.link(report, root / 'link')
+                if variant == 'digest':
+                    report.write_bytes(b'changed')
+                initial = sandbox.scanner_input
+
+                def check_then_change(*args):
+                    result = initial(*args)
+                    (inputs / 'changed-during-check').touch()
+                    return result
+
+                owner = sandbox.owner_directory
+                with patch.object(sandbox, 'owner_directory', side_effect=(lambda *_args, **_kwargs: root.stat())
+                                  if variant == 'directory before' else owner), \
+                        patch.object(sandbox, 'scanner_input', side_effect=check_then_change
+                                     if variant == 'directory during' else initial):
+                    with self.assertRaises(PublishError):
+                        sandbox.scanner_inputs(inputs, hashes)
+
+    def test_main_scanner_properties_omit_pull_request_arguments(self):
+        props = sandbox.scanner_properties(checkout.Revision(HEAD, HEAD), cloud)
+        self.assertFalse(any(option.startswith('sonar.pullrequest.') for option in props))
+        self.assertIn('sonar.python.coverage.reportPaths=/inputs/coverage.xml', props)
 
     def test_scanner_token_goes_only_to_stdin(self):
         store = Mock()

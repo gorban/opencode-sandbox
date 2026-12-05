@@ -813,8 +813,8 @@ class CoverageTests(unittest.TestCase):
             pass
 
         @contextmanager
-        def private_store(root):
-            calls['store'] = root
+        def private_store(root, *, generic_measurement=False):
+            calls['store'] = (root, generic_measurement)
             yield Store()
 
         def measure(store, root, tooling, wheel):
@@ -822,16 +822,16 @@ class CoverageTests(unittest.TestCase):
             return b'raw'
 
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(check.cloud, 'download', return_value=b'wheel') as download, \
+                patch.object(check.sandbox.cloud, 'download', return_value=b'wheel') as download, \
                 patch.object(check.sandbox, 'measurement_inputs') as inputs, \
                 patch.object(check.sandbox, 'private_store', private_store), \
                 patch.object(check.sandbox, 'measure', side_effect=measure), \
-                patch.object(check.coverage, 'canonical_report', return_value='report') as canonical:
+                patch.object(check.sandbox.coverage, 'canonical_report', return_value='report') as canonical:
             scratch = Path(directory)
             self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
         download.assert_called_once_with(check.wheel.WHEEL, 300_000, mode='wheel')
         self.assertEqual(inputs.call_args.args[:2], (scratch / 'tooling', check.wheel))
-        self.assertEqual(calls['store'], scratch / 'store')
+        self.assertEqual(calls['store'], (scratch / 'store', False))
         self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
         self.assertEqual(canonical.call_args.args,
                          (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
