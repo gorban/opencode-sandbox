@@ -45,6 +45,7 @@ from oc_workflow.ports import (
     ClockPort,
     EffectiveTargetScope,
     Principal,
+    ReservationFence,
     Role,
     RunRoutePickAuthorizerPort,
     SystemClock,
@@ -213,21 +214,23 @@ def _sum_active_reserved_for_route_in_tx(
     conn: sqlite3.Connection,
     route_id: str,
     *,
-    exclude_idem_key: str | None = None,
+    exclude_idem_keys: frozenset[str] = frozenset(),
 ) -> int:
-    if exclude_idem_key is not None:
+    if exclude_idem_keys:
+        keys = sorted(exclude_idem_keys)
+        placeholders = ",".join("?" for _ in keys)
         row = conn.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(reserved_microusd), 0) AS total
               FROM workflow_route_reservations
              WHERE route_id = ?
-               AND quota_idem_key != ?
+               AND quota_idem_key NOT IN ({placeholders})
                AND status IN (
                    'pending_reserve', 'reserved_unstarted', 'dispatched_inflight',
                    'pending_settle', 'pending_release', 'retained_uncertain'
                )
             """,
-            (route_id, exclude_idem_key),
+            (route_id, *keys),
         ).fetchone()
     else:
         row = conn.execute(
@@ -249,21 +252,23 @@ def _sum_active_reserved_for_run_in_tx(
     conn: sqlite3.Connection,
     run_id: str,
     *,
-    exclude_idem_key: str | None = None,
+    exclude_idem_keys: frozenset[str] = frozenset(),
 ) -> int:
-    if exclude_idem_key is not None:
+    if exclude_idem_keys:
+        keys = sorted(exclude_idem_keys)
+        placeholders = ",".join("?" for _ in keys)
         row = conn.execute(
-            """
+            f"""
             SELECT COALESCE(SUM(reserved_microusd), 0) AS total
               FROM workflow_route_reservations
              WHERE run_id = ?
-               AND quota_idem_key != ?
+               AND quota_idem_key NOT IN ({placeholders})
                AND status IN (
                    'pending_reserve', 'reserved_unstarted', 'dispatched_inflight',
                    'pending_settle', 'pending_release', 'retained_uncertain'
                )
             """,
-            (run_id, exclude_idem_key),
+            (run_id, *keys),
         ).fetchone()
     else:
         row = conn.execute(
@@ -325,6 +330,39 @@ def _extract_run_cap_from_lease_caps(lease_caps_json: str) -> int | None:
     return raw
 
 
+def _extract_nested_spend_cap(lease_caps: Mapping[str, Any], key: str) -> int:
+    section = lease_caps.get(key)
+    if not isinstance(section, Mapping) or "max_spend_microusd" not in section:
+        return 0
+    return require_strict_int(
+        section["max_spend_microusd"], label=f"{key}.max_spend_microusd", min_value=0
+    )
+
+
+def resolve_admitted_max_route_spend_microusd(
+    *,
+    explicit_cap: int | None,
+    lease_caps: Mapping[str, Any],
+) -> int:
+    """Resolve and validate the immutable max_route_spend_microusd persisted at run admission."""
+    if explicit_cap is not None:
+        require_strict_int(explicit_cap, label="max_route_spend_microusd", min_value=0)
+    existing = lease_caps.get("max_route_spend_microusd")
+    if existing is not None:
+        require_strict_int(existing, label="lease_caps.max_route_spend_microusd", min_value=0)
+        if explicit_cap is not None and existing != explicit_cap:
+            raise WorkflowPolicyError(
+                "RUN_SPEND_CAP_MISMATCH",
+                "explicit max_route_spend_microusd disagrees with lease_caps",
+            )
+        return int(existing)
+    if explicit_cap is not None:
+        return explicit_cap
+    return _extract_nested_spend_cap(lease_caps, "decisions_caps") + _extract_nested_spend_cap(
+        lease_caps, "blind_check_caps"
+    )
+
+
 def _resolve_immutable_run_cap(run_row: Mapping[str, Any]) -> int:
     col_cap = run_row["max_route_spend_microusd"]
     if col_cap is not None and (type(col_cap) is not int or col_cap < 0):
@@ -350,6 +388,93 @@ def _resolve_immutable_run_cap(run_row: Mapping[str, Any]) -> int:
     )
 
 
+def _check_single_route_headroom_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    route_id: str,
+    needed_microusd: int,
+    exclude_idem_keys: frozenset[str] = frozenset(),
+) -> bool:
+    route_row = conn.execute(
+        _SQL_SELECT_BUDGET_BY_SCOPE, (_route_budget_scope(route_id),)
+    ).fetchone()
+    if route_row is None:
+        raise WorkflowPolicyError(
+            "MISSING_ROUTE_BUDGET",
+            f"Route {route_id!r} has no approved budget row in workflow_quota_budgets",
+        )
+    route_settled = max(
+        int(route_row["settled_microusd"]), _sum_settled_for_route_in_tx(conn, route_id)
+    )
+    route_used = route_settled + _sum_active_reserved_for_route_in_tx(
+        conn, route_id, exclude_idem_keys=exclude_idem_keys
+    )
+    return route_used + needed_microusd <= int(route_row["limit_microusd"])
+
+
+def _check_single_run_headroom_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_row: Mapping[str, Any],
+    needed_microusd: int,
+    exclude_idem_keys: frozenset[str] = frozenset(),
+) -> bool:
+    run_id = str(run_row["run_id"])
+    approved_run_cap = _resolve_immutable_run_cap(run_row)
+    run_budget_row = conn.execute(
+        _SQL_SELECT_BUDGET_BY_SCOPE, (_run_budget_scope(run_id),)
+    ).fetchone()
+    durable_run_settled = _sum_settled_for_run_in_tx(conn, run_id)
+    if run_budget_row is not None:
+        run_limit = min(int(run_budget_row["limit_microusd"]), approved_run_cap)
+        run_settled = max(int(run_budget_row["settled_microusd"]), durable_run_settled)
+    else:
+        run_limit = approved_run_cap
+        run_settled = durable_run_settled
+    run_used = run_settled + _sum_active_reserved_for_run_in_tx(
+        conn, run_id, exclude_idem_keys=exclude_idem_keys
+    )
+    return run_used + needed_microusd <= run_limit
+
+
+def _check_batch_ceilings_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_rows_by_id: Mapping[str, Mapping[str, Any]],
+    route_deltas: Mapping[str, int],
+    run_deltas: Mapping[str, int],
+    exclude_idem_keys: frozenset[str] = frozenset(),
+) -> str | None:
+    for route_id, needed in route_deltas.items():
+        if not _check_single_route_headroom_in_tx(
+            conn,
+            route_id=route_id,
+            needed_microusd=needed,
+            exclude_idem_keys=exclude_idem_keys,
+        ):
+            return _REASON_ROUTE_BUDGET_EXHAUSTED
+    for run_id, needed in run_deltas.items():
+        if not _check_single_run_headroom_in_tx(
+            conn,
+            run_row=run_rows_by_id[run_id],
+            needed_microusd=needed,
+            exclude_idem_keys=exclude_idem_keys,
+        ):
+            return _REASON_RUN_BUDGET_EXHAUSTED
+    return None
+
+
+def _validate_reservation_fence(fence: Any) -> ReservationFence:
+    if not isinstance(fence, ReservationFence):
+        raise WorkflowSchemaError("INVALID_RESERVATION_FENCE", "fence must be a ReservationFence")
+    require_strict_int(fence.supervisor_epoch, label="supervisor_epoch", min_value=1)
+    validate_opaque_id(fence.step_id, label="step_id")
+    require_strict_int(fence.attempt_no, label="attempt_no", min_value=1)
+    require_strict_int(fence.lease_epoch, label="lease_epoch", min_value=0)
+    validate_opaque_id(fence.lane_key, label="lane_key")
+    return fence
+
+
 def _verify_active_run_lease_fence_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -357,10 +482,9 @@ def _verify_active_run_lease_fence_in_tx(
     wall_now_us: int,
     boot_now_us: int | None,
     boot_id: str | None,
-    expected_supervisor_epoch: int | None = None,
-    step_id: str | None = None,
-    lane_key: str | None = None,
+    fence: ReservationFence,
 ) -> sqlite3.Row:
+    checked = _validate_reservation_fence(fence)
     run_row = conn.execute("SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)).fetchone()
     if run_row is None:
         raise WorkflowPolicyError("UNKNOWN_WORKFLOW_RUN", f"Run {run_id!r} not found")
@@ -380,28 +504,37 @@ def _verify_active_run_lease_fence_in_tx(
     ).fetchone()
     if revoked is not None:
         raise WorkflowLeaseError("LEASE_REVOKED", "Run lease has been revoked")
-    if expected_supervisor_epoch is not None:
-        require_strict_int(expected_supervisor_epoch, label="expected_supervisor_epoch", min_value=1)
-        meta = conn.execute("SELECT current_epoch FROM supervisor_meta WHERE id = 1").fetchone()
-        if meta is None or int(meta["current_epoch"]) != expected_supervisor_epoch:
-            raise WorkflowStaleError(
-                ERR_STALE_SUPERVISOR_EPOCH,
-                "Reservation rejected due to stale supervisor_epoch",
-            )
-    if step_id is not None:
-        step_row = conn.execute(
-            "SELECT lane_key, status FROM workflow_steps WHERE run_id = ? AND step_id = ?",
-            (run_id, step_id),
-        ).fetchone()
-        if (
-            step_row is None
-            or str(step_row["status"]) not in ("pending", "leased")
-            or (lane_key is not None and str(step_row["lane_key"]) != lane_key)
-        ):
-            raise WorkflowPolicyError(
-                "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
-                f"Step {step_id!r} on run {run_id!r} is not in an eligible pending/leased state",
-            )
+    meta = conn.execute("SELECT current_epoch FROM supervisor_meta WHERE id = 1").fetchone()
+    if meta is None or int(meta["current_epoch"]) != checked.supervisor_epoch:
+        raise WorkflowStaleError(
+            ERR_STALE_SUPERVISOR_EPOCH,
+            "Reservation rejected due to stale supervisor_epoch",
+        )
+    step_row = conn.execute(
+        "SELECT lane_key, status, attempt_no, lease_epoch FROM workflow_steps "
+        "WHERE run_id = ? AND step_id = ?",
+        (run_id, checked.step_id),
+    ).fetchone()
+    if step_row is None or str(step_row["status"]) not in ("pending", "leased"):
+        raise WorkflowPolicyError(
+            "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
+            f"Step {checked.step_id!r} on run {run_id!r} is not in an eligible pending/leased state",
+        )
+    step_status = str(step_row["status"])
+    expected_attempt = (
+        int(step_row["attempt_no"]) + 1
+        if step_status == "pending"
+        else int(step_row["attempt_no"])
+    )
+    if (
+        str(step_row["lane_key"]) != checked.lane_key
+        or checked.attempt_no != expected_attempt
+        or int(step_row["lease_epoch"]) != checked.lease_epoch
+    ):
+        raise WorkflowPolicyError(
+            "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
+            f"Step {checked.step_id!r} on run {run_id!r} failed active step/attempt/lease_epoch fence",
+        )
     return run_row
 
 
@@ -588,50 +721,6 @@ class SqliteQuotaLedger:
             f"Cannot replay quota_idem_key {idempotency_key!r} from status {st!r}",
         )
 
-    def _check_route_and_run_ceilings_in_tx(
-        self,
-        conn: sqlite3.Connection,
-        *,
-        run_row: Mapping[str, Any],
-        route_id: str,
-        max_cost_microusd: int,
-        exclude_idem_key: str | None = None,
-    ) -> str | None:
-        run_id = str(run_row["run_id"])
-        route_row = conn.execute(
-            _SQL_SELECT_BUDGET_BY_SCOPE, (_route_budget_scope(route_id),)
-        ).fetchone()
-        if route_row is None:
-            raise WorkflowPolicyError(
-                "MISSING_ROUTE_BUDGET",
-                f"Route {route_id!r} has no approved budget row in workflow_quota_budgets",
-            )
-        route_settled = max(
-            int(route_row["settled_microusd"]), _sum_settled_for_route_in_tx(conn, route_id)
-        )
-        route_used = route_settled + _sum_active_reserved_for_route_in_tx(
-            conn, route_id, exclude_idem_key=exclude_idem_key
-        )
-        if route_used + max_cost_microusd > int(route_row["limit_microusd"]):
-            return _REASON_ROUTE_BUDGET_EXHAUSTED
-        approved_run_cap = _resolve_immutable_run_cap(run_row)
-        run_budget_row = conn.execute(
-            _SQL_SELECT_BUDGET_BY_SCOPE, (_run_budget_scope(run_id),)
-        ).fetchone()
-        durable_run_settled = _sum_settled_for_run_in_tx(conn, run_id)
-        if run_budget_row is not None:
-            run_limit = min(int(run_budget_row["limit_microusd"]), approved_run_cap)
-            run_settled = max(int(run_budget_row["settled_microusd"]), durable_run_settled)
-        else:
-            run_limit = approved_run_cap
-            run_settled = durable_run_settled
-        run_used = run_settled + _sum_active_reserved_for_run_in_tx(
-            conn, run_id, exclude_idem_key=exclude_idem_key
-        )
-        if run_used + max_cost_microusd > run_limit:
-            return _REASON_RUN_BUDGET_EXHAUSTED
-        return None
-
     def reserve_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -640,10 +729,9 @@ class SqliteQuotaLedger:
         route_id: str,
         max_cost_microusd: int,
         idempotency_key: str,
-        expected_supervisor_epoch: int | None = None,
-        step_id: str | None = None,
+        fence: ReservationFence,
     ) -> QuotaReservation:
-        """Atomically verify run/lease fence + route/run ceilings and mint a reservation_id."""
+        """Atomically verify mandatory run/lease/step fence + route/run ceilings and mint reservation_id."""
         if not self._boot_reconciled:
             raise WorkflowPolicyError(
                 ERR_QUOTA_LEDGER_NOT_RECONCILED,
@@ -660,8 +748,7 @@ class SqliteQuotaLedger:
             wall_now_us=wall_now,
             boot_now_us=boot_now,
             boot_id=boot_id,
-            expected_supervisor_epoch=expected_supervisor_epoch,
-            step_id=step_id,
+            fence=fence,
         )
         replay, has_pending = self._check_existing_idempotent_reserve(
             conn,
@@ -672,12 +759,13 @@ class SqliteQuotaLedger:
         )
         if replay is not None:
             return replay
-        exhausted_reason = self._check_route_and_run_ceilings_in_tx(
+        exclude = frozenset({idempotency_key}) if has_pending else frozenset()
+        exhausted_reason = _check_batch_ceilings_in_tx(
             conn,
-            run_row=run_row,
-            route_id=route_id,
-            max_cost_microusd=max_cost_microusd,
-            exclude_idem_key=idempotency_key if has_pending else None,
+            run_rows_by_id={run_id: run_row},
+            route_deltas={route_id: max_cost_microusd},
+            run_deltas={run_id: max_cost_microusd},
+            exclude_idem_keys=exclude,
         )
         if exhausted_reason is not None:
             return QuotaReservation(admitted=False, reason=exhausted_reason)
@@ -2108,26 +2196,96 @@ def _verify_intents_run_lease_fence_in_tx(
     intents: Sequence[RouteReservationSpec],
     *,
     wall_now_us: int,
-    boot_now_us: int | None,
-    boot_id: str | None,
-    expected_supervisor_epoch: int | None,
-) -> None:
-    seen: set[tuple[str, str, str]] = set()
+    boot_now_us: int,
+    boot_id: str,
+    expected_supervisor_epoch: int,
+    expected_lease_epoch: int,
+) -> dict[str, sqlite3.Row]:
+    seen: set[tuple[str, str, str, int]] = set()
+    run_rows_by_id: dict[str, sqlite3.Row] = {}
     for spec in intents:
-        triple = (spec.run_id, spec.step_id, spec.lane_key)
-        if triple in seen:
+        key = (spec.run_id, spec.step_id, spec.lane_key, spec.attempt_no)
+        if key in seen:
             continue
-        seen.add(triple)
-        _verify_active_run_lease_fence_in_tx(
+        seen.add(key)
+        run_rows_by_id[spec.run_id] = _verify_active_run_lease_fence_in_tx(
             conn,
             run_id=spec.run_id,
             wall_now_us=wall_now_us,
             boot_now_us=boot_now_us,
             boot_id=boot_id,
-            expected_supervisor_epoch=expected_supervisor_epoch,
-            step_id=spec.step_id,
-            lane_key=spec.lane_key,
+            fence=ReservationFence(
+                supervisor_epoch=expected_supervisor_epoch,
+                step_id=spec.step_id,
+                attempt_no=spec.attempt_no,
+                lease_epoch=expected_lease_epoch,
+                lane_key=spec.lane_key,
+            ),
         )
+    return run_rows_by_id
+
+
+def _verify_tx1_external_ceilings_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    branch_candidate_intents: Sequence[Sequence[RouteReservationSpec]],
+    run_rows_by_id: Mapping[str, sqlite3.Row],
+) -> tuple[tuple[RouteReservationSpec, ...], ...]:
+    run_min_deltas: dict[str, int] = {}
+    single_route_deltas: dict[str, int] = {}
+    eligible_groups: list[tuple[RouteReservationSpec, ...]] = []
+    for group in branch_candidate_intents:
+        eligible = tuple(
+            cand
+            for cand in group
+            if _check_single_route_headroom_in_tx(
+                conn, route_id=cand.route_id, needed_microusd=cand.reserved_microusd
+            )
+        )
+        if not eligible:
+            raise WorkflowPolicyError(ERR_ROUTE_QUOTA_EXHAUSTED, _REASON_ROUTE_BUDGET_EXHAUSTED)
+        eligible_groups.append(eligible)
+        if len({c.route_id for c in eligible}) == 1:
+            rid = eligible[0].route_id
+            single_route_deltas[rid] = single_route_deltas.get(rid, 0) + min(
+                c.reserved_microusd for c in eligible
+            )
+        run_id = eligible[0].run_id
+        run_min_deltas[run_id] = run_min_deltas.get(run_id, 0) + min(
+            c.reserved_microusd for c in eligible
+        )
+    reason = _check_batch_ceilings_in_tx(
+        conn,
+        run_rows_by_id=run_rows_by_id,
+        route_deltas=single_route_deltas,
+        run_deltas=run_min_deltas,
+    )
+    if reason is not None:
+        raise WorkflowPolicyError(ERR_ROUTE_QUOTA_EXHAUSTED, reason)
+    return tuple(eligible_groups)
+
+
+def _verify_tx2_external_ceilings_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    external_acquired: Sequence[ExternalReservationRecord],
+    all_intent_keys: frozenset[str],
+    run_rows_by_id: Mapping[str, sqlite3.Row],
+) -> None:
+    route_deltas: dict[str, int] = {}
+    run_deltas: dict[str, int] = {}
+    for rec in external_acquired:
+        route_deltas[rec.route_id] = route_deltas.get(rec.route_id, 0) + rec.reserved_microusd
+        run_deltas[rec.run_id] = run_deltas.get(rec.run_id, 0) + rec.reserved_microusd
+    reason = _check_batch_ceilings_in_tx(
+        conn,
+        run_rows_by_id=run_rows_by_id,
+        route_deltas=route_deltas,
+        run_deltas=run_deltas,
+        exclude_idem_keys=all_intent_keys,
+    )
+    if reason is not None:
+        raise WorkflowPolicyError(ERR_ROUTE_QUOTA_EXHAUSTED, reason)
 
 
 def execute_external_three_step_reserve(
@@ -2136,12 +2294,13 @@ def execute_external_three_step_reserve(
     *,
     branch_candidate_intents: Sequence[Sequence[RouteReservationSpec]],
     finalize_in_tx: Callable[[sqlite3.Connection, tuple[ExternalReservationRecord, ...]], Any],
-    now_us: int,
-    clock: ClockPort | None = None,
-    expected_supervisor_epoch: int | None = None,
+    clock: ClockPort,
+    expected_supervisor_epoch: int,
+    expected_lease_epoch: int,
 ) -> Any:
-    """Execute strict 3-step external QuotaLedgerPort reservation with mandatory Tx 1 & Tx 2 fences."""
-    require_strict_int(now_us, label="now_us", min_value=0)
+    """Execute strict 3-step external QuotaLedgerPort reservation with mandatory Tx 1 & Tx 2 fences and ceilings."""
+    if not isinstance(clock, ClockPort):
+        raise WorkflowSchemaError("INVALID_CLOCK_PORT", "clock must implement ClockPort")
     if not branch_candidate_intents or any(not group for group in branch_candidate_intents):
         raise WorkflowSchemaError(
             "EMPTY_RESERVATION_INTENTS",
@@ -2154,50 +2313,59 @@ def execute_external_three_step_reserve(
                 "INVALID_INITIAL_RESERVATION_INTENT",
                 "External 3-step intents must start in pending_reserve with reservation_id=None",
             )
-    if clock is not None:
-        _, wall_tx1, boot_tx1, boot_id_tx1 = read_clock_bracket(clock)
-    else:
-        wall_tx1, boot_tx1, boot_id_tx1 = now_us, None, None
+    _, wall_tx1, boot_tx1, boot_id_tx1 = read_clock_bracket(clock)
     with store.write_tx() as conn:
-        _verify_intents_run_lease_fence_in_tx(
+        run_rows_tx1 = _verify_intents_run_lease_fence_in_tx(
             conn,
             all_intents,
             wall_now_us=wall_tx1,
             boot_now_us=boot_tx1,
             boot_id=boot_id_tx1,
             expected_supervisor_epoch=expected_supervisor_epoch,
+            expected_lease_epoch=expected_lease_epoch,
         )
-        for spec in all_intents:
-            insert_route_reservation_in_tx(conn, spec, now_us=now_us)
+        eligible_groups = _verify_tx1_external_ceilings_in_tx(
+            conn,
+            branch_candidate_intents=branch_candidate_intents,
+            run_rows_by_id=run_rows_tx1,
+        )
+        eligible_intents = tuple(cand for group in eligible_groups for cand in group)
+        for spec in eligible_intents:
+            insert_route_reservation_in_tx(conn, spec, now_us=wall_tx1)
 
     external_acquired: list[ExternalReservationRecord] = []
     in_flight_intent: list[RouteReservationSpec] = []
     try:
-        for group in branch_candidate_intents:
+        for group in eligible_groups:
             _reserve_branch_candidates_external(
                 store,
                 quota_ledger,
                 group,
                 external_acquired=external_acquired,
                 in_flight_intent=in_flight_intent,
-                now_us=now_us,
+                now_us=wall_tx1,
             )
         acquired_keys = {rec.quota_idem_key for rec in external_acquired}
+        all_intent_keys = frozenset(spec.quota_idem_key for spec in eligible_intents)
         unused_keys = [
-            spec.quota_idem_key for spec in all_intents if spec.quota_idem_key not in acquired_keys
+            spec.quota_idem_key for spec in eligible_intents if spec.quota_idem_key not in acquired_keys
         ]
-        if clock is not None:
-            _, wall_tx2, boot_tx2, boot_id_tx2 = read_clock_bracket(clock)
-        else:
-            wall_tx2, boot_tx2, boot_id_tx2 = now_us, None, None
+        _, wall_tx2, boot_tx2, boot_id_tx2 = read_clock_bracket(clock)
         with store.write_tx() as conn:
-            _verify_intents_run_lease_fence_in_tx(
+            run_rows_tx2 = _verify_intents_run_lease_fence_in_tx(
                 conn,
-                all_intents,
+                eligible_intents,
                 wall_now_us=wall_tx2,
                 boot_now_us=boot_tx2,
                 boot_id=boot_id_tx2,
                 expected_supervisor_epoch=expected_supervisor_epoch,
+                expected_lease_epoch=expected_lease_epoch,
+            )
+            _verify_tx2_external_ceilings_in_tx(
+                conn,
+                external_acquired=external_acquired,
+                all_intent_keys=all_intent_keys,
+                run_rows_by_id=run_rows_tx2,
             )
             for key in unused_keys:
                 conn.execute(
@@ -2209,16 +2377,17 @@ def execute_external_three_step_reserve(
                        AND status = 'pending_reserve'
                        AND reservation_id IS NULL
                     """,
-                    (now_us, key),
+                    (wall_tx2, key),
                 )
             return finalize_in_tx(conn, tuple(external_acquired))
     except BaseException:
+        _, wall_comp, _, _ = read_clock_bracket(clock)
         compensate_external_reservations_non_lossy(
             store,
             quota_ledger,
             external_acquired=external_acquired,
-            pending_intents=all_intents,
+            pending_intents=eligible_intents,
             in_flight_intent=in_flight_intent,
-            now_us=now_us,
+            now_us=wall_comp,
         )
         raise

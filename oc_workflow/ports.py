@@ -480,6 +480,7 @@ _BOOT_ID_PROC_PATH = Path("/proc/sys/kernel/random/boot_id")
 _DEFAULT_FAKE_BOOT_ID = "00000000-0000-4000-8000-000000000001"
 
 
+@runtime_checkable
 class ClockPort(Protocol):
     def wall_us(self) -> int:
         """Return trusted UTC wall-clock microseconds."""
@@ -1238,6 +1239,17 @@ class BootQuotaReconcileReport:
     barrier_lifted: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class ReservationFence:
+    """Mandatory host-verified epoch/step/attempt/lease fence for quota reservations."""
+
+    supervisor_epoch: int
+    step_id: str
+    attempt_no: int
+    lease_epoch: int
+    lane_key: str
+
+
 @runtime_checkable
 class TransactionalQuotaLedgerPort(Protocol):
     """Durable SQLite-backed quota ledger sharing WorkflowStore BEGIN IMMEDIATE txs."""
@@ -1265,6 +1277,7 @@ class TransactionalQuotaLedgerPort(Protocol):
         route_id: str,
         max_cost_microusd: int,
         idempotency_key: str,
+        fence: ReservationFence,
     ) -> Any: ...
 
     def settle_in_tx(

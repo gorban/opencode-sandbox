@@ -148,6 +148,7 @@ from oc_workflow.ports import (
     OperatorSession,
     Principal,
     PrincipalChannel,
+    ReservationFence,
     ResumedGrantSpec,
     Role,
     RunRoutePickAuthorizerPort,
@@ -214,6 +215,7 @@ from oc_workflow.quota_ledger import (
     execute_external_three_step_reserve,
     insert_route_reservation_in_tx,
     mark_reservation_dispatched_in_tx,
+    resolve_admitted_max_route_spend_microusd,
     submit_orchestrator_route_pick,
 )
 from oc_workflow.restart import (
@@ -939,6 +941,7 @@ __all__ += [
     "ExternalReservationRecord",
     "OrchestratorRoutePick",
     "ReservationDispositionSummary",
+    "ReservationFence",
     "RoutePickPolicyEnvelope",
     "RoutePickTarget",
     "RouteReservationSpec",
@@ -953,5 +956,6 @@ __all__ += [
     "execute_external_three_step_reserve",
     "insert_route_reservation_in_tx",
     "mark_reservation_dispatched_in_tx",
+    "resolve_admitted_max_route_spend_microusd",
     "submit_orchestrator_route_pick",
 ]

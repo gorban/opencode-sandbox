@@ -34,10 +34,14 @@ from oc_workflow.ports import (
     EffectiveTargetScope,
     FakeClock,
     InMemoryWorkflowLeasePort,
+    LaneCaps,
+    OperatorDisplayConfirmation,
     Principal,
+    ReservationFence,
     Role,
     RunRoutePickAuthorizerPort,
     TransactionalQuotaLedgerPort,
+    WorkflowRunLeaseRequest,
 )
 from oc_workflow.queue import (
     WorkflowBlocker,
@@ -70,6 +74,7 @@ from oc_workflow.quota_ledger import (
     execute_external_three_step_reserve,
     insert_route_reservation_in_tx,
     mark_reservation_dispatched_in_tx,
+    resolve_admitted_max_route_spend_microusd,
     submit_orchestrator_route_pick,
     validate_route_slot_id,
 )
@@ -93,6 +98,13 @@ _SHA_POOLS = "d" * 64
 _ROUTE_A = "openai:gpt-5.4"
 _ROUTE_B = "anthropic:claude-opus-4-6"
 _DAEMON_INC = "e" * 64
+_FENCE = ReservationFence(
+    supervisor_epoch=1,
+    step_id="step-1",
+    attempt_no=1,
+    lease_epoch=0,
+    lane_key="lane-1",
+)
 
 
 def _seed_run(
@@ -358,6 +370,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=100,
                     idempotency_key="idem-barrier-1",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx.exception.code, ERR_QUOTA_LEDGER_NOT_RECONCILED)
         with self.assertRaises(WorkflowPolicyError) as ctx2:
@@ -380,6 +393,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=100,
                     idempotency_key="idem-no-route-budget",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_mrb.exception.code, "MISSING_ROUTE_BUDGET")
             for bad_scope in ("invalid:scope", "route:", "run:"):
@@ -417,6 +431,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=100,
                     idempotency_key="idem-missing",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_unk.exception.code, "UNKNOWN_WORKFLOW_RUN")
 
@@ -426,6 +441,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=700,
                 idempotency_key=idem1,
+                fence=_FENCE,
             )
             self.assertTrue(r1.admitted)
             assert r1.reservation_id is not None
@@ -453,6 +469,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=700,
                 idempotency_key=idem1,
+                fence=_FENCE,
             )
             self.assertEqual(r1_dup.reservation_id, r1.reservation_id)
             # Mismatched route_id on existing idempotency key fails closed
@@ -463,6 +480,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_B,
                     max_cost_microusd=100,
                     idempotency_key=idem1,
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_mm.exception.code, "QUOTA_IDEM_KEY_MISMATCH")
 
@@ -473,6 +491,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=400,
                 idempotency_key="idem-route-over",
+                fence=_FENCE,
             )
             self.assertFalse(r_route_over.admitted)
             self.assertEqual(r_route_over.reason, "route_budget_exhausted")
@@ -484,6 +503,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_B,
                 max_cost_microusd=600,
                 idempotency_key="idem-run-over",
+                fence=_FENCE,
             )
             self.assertFalse(r_run_over.admitted)
             self.assertEqual(r_run_over.reason, "run_budget_exhausted")
@@ -500,42 +520,49 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 lease_caps_json=json.dumps({"max_route_spend_microusd": 500}),
                 max_route_spend_microusd=500,
             )
+            _seed_step(conn, run_id="run-caps")
             _seed_run(
                 conn,
                 run_id="run-corrupt-caps",
                 lease_caps_json="{not-json",
                 max_route_spend_microusd=None,
             )
+            _seed_step(conn, run_id="run-corrupt-caps")
             _seed_run(
                 conn,
                 run_id="run-list-caps",
                 lease_caps_json="[]",
                 max_route_spend_microusd=None,
             )
+            _seed_step(conn, run_id="run-list-caps")
             _seed_run(
                 conn,
                 run_id="run-bad-caps",
                 lease_caps_json='{"max_route_spend_microusd": true}',
                 max_route_spend_microusd=None,
             )
+            _seed_step(conn, run_id="run-bad-caps")
             _seed_run(
                 conn,
                 run_id="run-no-cap",
                 lease_caps_json="{}",
                 max_route_spend_microusd=None,
             )
+            _seed_step(conn, run_id="run-no-cap")
             _seed_run(
                 conn,
                 run_id="run-mismatch-cap",
                 lease_caps_json=json.dumps({"max_route_spend_microusd": 400}),
                 max_route_spend_microusd=500,
             )
+            _seed_step(conn, run_id="run-mismatch-cap")
             r_over = self.ledger.reserve_in_tx(
                 conn,
                 run_id="run-caps",
                 route_id=_ROUTE_A,
                 max_cost_microusd=600,
                 idempotency_key="idem-caps-over",
+                fence=_FENCE,
             )
             self.assertFalse(r_over.admitted)
             self.assertEqual(r_over.reason, "run_budget_exhausted")
@@ -549,6 +576,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=501,
                 idempotency_key="idem-caps-min",
+                fence=_FENCE,
             )
             self.assertFalse(r_still_over.admitted)
             self.assertEqual(r_still_over.reason, "run_budget_exhausted")
@@ -567,6 +595,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                         route_id=_ROUTE_A,
                         max_cost_microusd=10,
                         idempotency_key=f"idem-{bad_run_id}",
+                        fence=_FENCE,
                     )
                 self.assertEqual(ctx_bad.exception.code, expected_code)
             # Also verify _resolve_immutable_run_cap rejects non-int column value if bypassed
@@ -590,10 +619,12 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 conn, budget_scope="run:run-1", limit_microusd=1000, now_us=_NOW_US
             )
             r1 = self.ledger.reserve_in_tx(
-                conn, run_id="run-1", route_id=_ROUTE_A, max_cost_microusd=400, idempotency_key="k1"
+                conn, run_id="run-1", route_id=_ROUTE_A, max_cost_microusd=400, idempotency_key="k1",
+                fence=_FENCE,
             )
             r2 = self.ledger.reserve_in_tx(
-                conn, run_id="run-1", route_id=_ROUTE_A, max_cost_microusd=300, idempotency_key="k2"
+                conn, run_id="run-1", route_id=_ROUTE_A, max_cost_microusd=300, idempotency_key="k2",
+                fence=_FENCE,
             )
             assert r1.reservation_id is not None and r2.reservation_id is not None
             for k, rid, amt in (("k1", r1.reservation_id, 400), ("k2", r2.reservation_id, 300)):
@@ -652,7 +683,8 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
         # and refuses unpersisted calls (S-P2-2)
         with self.store.write_tx() as conn:
             r3 = self.ledger.reserve_in_tx(
-                conn, run_id="run-1", route_id=_ROUTE_A, max_cost_microusd=100, idempotency_key="k3"
+                conn, run_id="run-1", route_id=_ROUTE_A, max_cost_microusd=100, idempotency_key="k3",
+                fence=_FENCE,
             )
             assert r3.reservation_id is not None
             insert_route_reservation_in_tx(
@@ -712,6 +744,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=60,
                 idempotency_key="p1-1-k1",
+                fence=_FENCE,
             )
             self.assertTrue(r_first.admitted)
             assert r_first.reservation_id is not None
@@ -743,6 +776,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=50,
                 idempotency_key="p1-1-k2",
+                fence=_FENCE,
             )
             self.assertFalse(r_second.admitted)
             self.assertEqual(r_second.reason, "run_budget_exhausted")
@@ -782,6 +816,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=40,
                 idempotency_key="p1-2-pending",
+                fence=_FENCE,
             )
             self.assertTrue(r_pend.admitted)
             with self.assertRaises(WorkflowPolicyError) as ctx_pmm:
@@ -791,6 +826,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=41,
                     idempotency_key="p1-2-pending",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_pmm.exception.code, "QUOTA_IDEM_KEY_MISMATCH")
 
@@ -861,6 +897,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                         route_id=_ROUTE_A,
                         max_cost_microusd=5,
                         idempotency_key=key,
+                        fence=_FENCE,
                     )
                 self.assertEqual(ctx_st.exception.code, "QUOTA_IDEM_KEY_TERMINAL_OR_ACTIVE")
             # S-P3-1: settle_in_tx rejects pending_release
@@ -923,19 +960,25 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
             # Local reserve_in_tx fails closed on paused, expired, revoked, stale epoch, ineligible step
             with self.assertRaises(WorkflowPolicyError) as ctx_p:
                 self.ledger.reserve_in_tx(
-                    conn, run_id="run-paused-f", route_id=_ROUTE_A, max_cost_microusd=10, idempotency_key="f-p"
+                    conn, run_id="run-paused-f", route_id=_ROUTE_A, max_cost_microusd=10, idempotency_key="f-p",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_p.exception.code, "RUN_NOT_RUNNING")
             with self.assertRaises(WorkflowLeaseError) as ctx_e:
                 self.ledger.reserve_in_tx(
-                    conn, run_id="run-exp-f", route_id=_ROUTE_A, max_cost_microusd=10, idempotency_key="f-e"
+                    conn, run_id="run-exp-f", route_id=_ROUTE_A, max_cost_microusd=10, idempotency_key="f-e",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_e.exception.code, "LEASE_EXPIRED")
             with self.assertRaises(WorkflowLeaseError) as ctx_r:
                 self.ledger.reserve_in_tx(
-                    conn, run_id="run-rev-f", route_id=_ROUTE_A, max_cost_microusd=10, idempotency_key="f-r"
+                    conn, run_id="run-rev-f", route_id=_ROUTE_A, max_cost_microusd=10, idempotency_key="f-r",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_r.exception.code, "LEASE_REVOKED")
+            stale_ep_fence = ReservationFence(
+                supervisor_epoch=4, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"
+            )
             with self.assertRaises(WorkflowStaleError):
                 self.ledger.reserve_in_tx(
                     conn,
@@ -943,8 +986,11 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=10,
                     idempotency_key="f-ep",
-                    expected_supervisor_epoch=4,
+                    fence=stale_ep_fence,
                 )
+            done_step_fence = ReservationFence(
+                supervisor_epoch=5, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"
+            )
             with self.assertRaises(WorkflowPolicyError) as ctx_st:
                 self.ledger.reserve_in_tx(
                     conn,
@@ -952,7 +998,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=10,
                     idempotency_key="f-st",
-                    step_id="step-1",
+                    fence=done_step_fence,
                 )
             self.assertEqual(ctx_st.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
             # Default clock=None uses SystemClock() and rejects expired lease_expires_at_us=100
@@ -967,6 +1013,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     route_id=_ROUTE_A,
                     max_cost_microusd=10,
                     idempotency_key="f-def-clock-exp",
+                    fence=_FENCE,
                 )
             self.assertEqual(ctx_def_exp.exception.code, "LEASE_EXPIRED")
             # Happy path with valid clock, epoch, and step succeeds
@@ -976,8 +1023,7 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=10,
                 idempotency_key="f-ok-clock",
-                expected_supervisor_epoch=5,
-                step_id="step-1",
+                fence=ReservationFence(supervisor_epoch=5, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"),
             )
             self.assertTrue(r_ok.admitted)
 
@@ -1000,9 +1046,9 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 ext,
                 branch_candidate_intents=((tx1_wrong_lane,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
                 clock=self.clock,
                 expected_supervisor_epoch=5,
+                expected_lease_epoch=0,
             )
         self.assertEqual(ctx_wl.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
         self.assertEqual(ext.reserve_calls, [])
@@ -1023,9 +1069,9 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 ext,
                 branch_candidate_intents=((tx1_paused,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
                 clock=self.clock,
                 expected_supervisor_epoch=5,
+                expected_lease_epoch=0,
             )
         self.assertEqual(ctx_t1.exception.code, "RUN_NOT_RUNNING")
         self.assertEqual(ext.reserve_calls, [])
@@ -1068,9 +1114,9 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 rev_ext,
                 branch_candidate_intents=((tx2_spec,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
                 clock=self.clock,
                 expected_supervisor_epoch=5,
+                expected_lease_epoch=0,
             )
         self.assertEqual(ctx_t2.exception.code, "LEASE_REVOKED")
         self.assertEqual(rev_ext.release_calls, ["ext_ext-tx2-revo"])
@@ -1792,6 +1838,8 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
         with self.store.write_tx() as conn:
             _seed_run(conn, run_id="run-disp")
             _seed_step(conn, run_id="run-disp")
+            self.ledger.set_budget_limit_in_tx(conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=10_000, now_us=_NOW_US)
+            self.ledger.set_budget_limit_in_tx(conn, budget_scope=f"route:{_ROUTE_B}", limit_microusd=10_000, now_us=_NOW_US)
 
     def tearDown(self) -> None:
         self.store.close()
@@ -1998,7 +2046,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
             ext,
             branch_candidate_intents=((c1, c2, c3),),
             finalize_in_tx=lambda conn, recs: recs,
-            now_us=_NOW_US,
+            clock=self.clock,
+            expected_supervisor_epoch=1,
+            expected_lease_epoch=0,
         )
         self.assertTrue(ext.saw_unlocked_db_during_remote)
         self.assertEqual(len(finalized), 1)
@@ -2060,7 +2110,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 ext,
                 branch_candidate_intents=((b1,), (b2,), (b3,)),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
         self.assertEqual(ctx_exh.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
         with self.store.read_conn() as conn:
@@ -2210,7 +2262,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 ext,
                 branch_candidate_intents=(),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
         bad_init_spec = RouteReservationSpec(
             quota_idem_key="p2-bad-init",
@@ -2231,7 +2285,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 ext,
                 branch_candidate_intents=((bad_init_spec,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
 
         # P1-4(b): malformed (admitted=True, reservation_id=None) fences to retained_uncertain
@@ -2255,7 +2311,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 ext,
                 branch_candidate_intents=((malformed_spec,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
         with self.store.read_conn() as conn:
             row_mal = conn.execute(
@@ -2382,7 +2440,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 set_ext,
                 branch_candidate_intents=((jfail_spec,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US + 2,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
         self.assertEqual(ctx_jm.exception.code, "RESERVATION_JOURNAL_MISMATCH")
         self.assertEqual(set_ext.release_calls, [])
@@ -2415,7 +2475,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 rel_ext,
                 branch_candidate_intents=((fin_fail_spec,),),
                 finalize_in_tx=_boom,
-                now_us=_NOW_US + 3,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
         # S-P3-2: duplicate external reservation_id fenced to retained_uncertain in 3-step,
         # in-flight recovery, and compensation without aborting
@@ -2495,7 +2557,9 @@ class ReservationLifecycleAndExternalThreeStepTests(unittest.TestCase):
                 dup_ext,
                 branch_candidate_intents=((dup_3step_spec,),),
                 finalize_in_tx=lambda conn, recs: recs,
-                now_us=_NOW_US + 5,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
             )
         self.assertEqual(ctx_dup3.exception.code, "DUPLICATE_EXTERNAL_RESERVATION_ID")
         dup_inf_spec = RouteReservationSpec(
@@ -3075,6 +3139,552 @@ class BootReconciliationAndStagingRequeueTests(unittest.TestCase):
             ).fetchone()
             self.assertEqual(q_row["status"], "queued")
             self.assertIsNone(q_row["dispatched_run_id"])
+
+
+class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_dir = Path(self._tmp.name) / "state"
+        self.state_dir.mkdir(mode=0o700)
+        self.clock = FakeClock(start_us=_NOW_US)
+        self.store = open_workflow_store(self.state_dir, now_us=_NOW_US)
+        self.addCleanup(self.store.close)
+        self.ledger = SqliteQuotaLedger(self.store, clock=self.clock)
+        self.ledger.mark_boot_reconciled(True)
+        with self.store.write_tx() as conn:
+            _seed_run(conn, run_id="run-r3", max_route_spend_microusd=200)
+            _seed_step(conn, run_id="run-r3", attempt_no=0)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_p2_1_external_tx1_and_tx2_ceilings_and_p2_2_mandatory_fences_and_clock(self) -> None:
+        ext = _FakeExternalQuotaLedger(self.store)
+        spec_a = RouteReservationSpec(
+            quota_idem_key="r3-a1",
+            run_id="run-r3",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=120,
+        )
+        # P2-2: invalid clock & invalid ReservationFence fail closed
+        bad_clock: object = None
+        with self.assertRaises(WorkflowSchemaError) as ctx_clk:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((spec_a,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=bad_clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_clk.exception.code, "INVALID_CLOCK_PORT")
+
+        with self.store.write_tx() as conn:
+            bad_fence: object = "not-a-fence"
+            with self.assertRaises(WorkflowSchemaError) as ctx_bf:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r3",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r3-bf",
+                    fence=bad_fence,
+                )
+            self.assertEqual(ctx_bf.exception.code, "INVALID_RESERVATION_FENCE")
+            # Wrong attempt_no & wrong lease_epoch fail closed locally
+            wrong_attempt = ReservationFence(
+                supervisor_epoch=1, step_id="step-1", attempt_no=2, lease_epoch=0, lane_key="lane-1"
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_wa:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r3",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r3-wa",
+                    fence=wrong_attempt,
+                )
+            self.assertEqual(ctx_wa.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
+            wrong_le = ReservationFence(
+                supervisor_epoch=1, step_id="step-1", attempt_no=1, lease_epoch=9, lane_key="lane-1"
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_wle:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r3",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r3-wle",
+                    fence=wrong_le,
+                )
+            self.assertEqual(ctx_wle.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
+
+        # P2-2: wrong lease_epoch in external Tx 1 fails closed with 0 external calls
+        with self.assertRaises(WorkflowPolicyError) as ctx_ext_le:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((spec_a,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=7,
+            )
+        self.assertEqual(ctx_ext_le.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
+        self.assertEqual(ext.reserve_calls, [])
+
+        # P2-1: missing route budget fails closed in Tx 1 with 0 external calls
+        with self.assertRaises(WorkflowPolicyError) as ctx_mrb:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((spec_a,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_mrb.exception.code, "MISSING_ROUTE_BUDGET")
+        self.assertEqual(ext.reserve_calls, [])
+
+        # Seed route budgets: _ROUTE_A limit 100 (too small for 120), _ROUTE_B limit 1000
+        with self.store.write_tx() as conn:
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=100, now_us=_NOW_US
+            )
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_B}", limit_microusd=1000, now_us=_NOW_US
+            )
+
+        # P2-1: route ceiling exceeded across all candidates fails closed in Tx 1 (0 external calls)
+        with self.assertRaises(WorkflowPolicyError) as ctx_rexh:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((spec_a,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_rexh.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
+        self.assertEqual(ext.reserve_calls, [])
+
+        # P2-1: locally-exhausted primary candidate (routeA cap=100 < 120) is filtered in Tx 1,
+        # so external reserve() is NEVER called on routeA and fallback to routeB succeeds cleanly!
+        spec_b_fb = RouteReservationSpec(
+            quota_idem_key="r3-fb-b",
+            run_id="run-r3",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=50,
+        )
+        fb_res = execute_external_three_step_reserve(
+            self.store,
+            ext,
+            branch_candidate_intents=((spec_a, spec_b_fb),),
+            finalize_in_tx=lambda conn, recs: recs,
+            clock=self.clock,
+            expected_supervisor_epoch=1,
+            expected_lease_epoch=0,
+        )
+        self.assertEqual(len(fb_res), 1)
+        self.assertEqual(fb_res[0].route_id, _ROUTE_B)
+        self.assertEqual(ext.reserve_calls, [("r3-fb-b", _ROUTE_B, 50)])
+        with self.store.write_tx() as conn:
+            conn.execute("DELETE FROM workflow_route_reservations WHERE quota_idem_key = 'r3-fb-b'")
+        ext.reserve_calls.clear()
+
+        # P2-2: leased step (attempt_no=1) accepts fence.attempt_no=1 and rejects fence.attempt_no=2
+        with self.store.write_tx() as conn:
+            _seed_run(conn, run_id="run-r3-leased", max_route_spend_microusd=500)
+            _seed_step(conn, run_id="run-r3-leased", status="leased", attempt_no=1)
+            leased_ok = self.ledger.reserve_in_tx(
+                conn,
+                run_id="run-r3-leased",
+                route_id=_ROUTE_B,
+                max_cost_microusd=10,
+                idempotency_key="r3-leased-ok",
+                fence=ReservationFence(
+                    supervisor_epoch=1, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"
+                ),
+            )
+            self.assertTrue(leased_ok.admitted)
+            bad_leased_fence = ReservationFence(
+                supervisor_epoch=1, step_id="step-1", attempt_no=2, lease_epoch=0, lane_key="lane-1"
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_wl_att:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r3-leased",
+                    route_id=_ROUTE_B,
+                    max_cost_microusd=10,
+                    idempotency_key="r3-leased-bad",
+                    fence=bad_leased_fence,
+                )
+            self.assertEqual(ctx_wl_att.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
+
+        # P2-1: multi-branch run cap exceeded (120 + 120 > 200) fails closed in Tx 1 (0 external calls)
+        spec_b1 = RouteReservationSpec(
+            quota_idem_key="r3-b1",
+            run_id="run-r3",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="branch:implement:b1",
+            branch_id="b1",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=120,
+        )
+        spec_b2 = RouteReservationSpec(
+            quota_idem_key="r3-b2",
+            run_id="run-r3",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="branch:implement:b2",
+            branch_id="b2",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=120,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_run_exh:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((spec_b1,), (spec_b2,)),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_run_exh.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
+        self.assertEqual(ext.reserve_calls, [])
+
+        # P2-1: concurrent spend between Tx 1 and Tx 2 triggers Tx 2 exhaustion + non-lossy compensation
+        class _ConcurrentSpendLedger(_FakeExternalQuotaLedger):
+            def reserve(
+                self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
+            ) -> QuotaReservation:
+                res = super().reserve(
+                    idempotency_key=idempotency_key,
+                    route_id=route_id,
+                    max_cost_microusd=max_cost_microusd,
+                )
+                assert self.store is not None
+                with self.store.write_tx() as c:
+                    insert_route_reservation_in_tx(
+                        c,
+                        RouteReservationSpec(
+                            quota_idem_key="r3-concurrent-spend",
+                            reservation_id="res-r3-concurrent",
+                            run_id="run-r3",
+                            lane_key="lane-1",
+                            step_id="step-1",
+                            attempt_no=1,
+                            slot_id="stage:implement",
+                            route_id=_ROUTE_B,
+                            reasoning_effort="low",
+                            reserved_microusd=150,
+                            status=STATUS_RESERVED_UNSTARTED,
+                        ),
+                        now_us=_NOW_US + 1,
+                    )
+                return res
+
+        conc_ext = _ConcurrentSpendLedger(self.store)
+        spec_tx2 = RouteReservationSpec(
+            quota_idem_key="r3-tx2-exh",
+            run_id="run-r3",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=120,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_tx2:
+            execute_external_three_step_reserve(
+                self.store,
+                conc_ext,
+                branch_candidate_intents=((spec_tx2,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_tx2.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
+        self.assertEqual(conc_ext.release_calls, ["ext_r3-tx2-exh"])
+
+    def test_p2_3_production_admission_paths_persist_max_route_spend_microusd(self) -> None:
+        from oc_workflow.builtin_pipeline import (
+            BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_MD,
+            compile_builtin_prd_delivery_pipeline,
+        )
+        from oc_workflow.builtin_supervisor import compile_builtin_firstmate_supervisor
+        from oc_workflow.controller_adapter import make_wave2_statechart_admit_fn
+        from oc_workflow.engine import WorkflowEngine
+        from oc_workflow.queue import WorkflowQueueService
+        from oc_workflow.statechart_v2 import compile_wave2_statechart_plan
+        from oc_workflow.supervisor import admit_supervision_run
+
+        # Unit coverage of resolve_admitted_max_route_spend_microusd (existing, mismatch, explicit, default)
+        self.assertEqual(
+            resolve_admitted_max_route_spend_microusd(
+                explicit_cap=None, lease_caps={"max_route_spend_microusd": 420}
+            ),
+            420,
+        )
+        self.assertEqual(
+            resolve_admitted_max_route_spend_microusd(
+                explicit_cap=420, lease_caps={"max_route_spend_microusd": 420}
+            ),
+            420,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_mm:
+            resolve_admitted_max_route_spend_microusd(
+                explicit_cap=500, lease_caps={"max_route_spend_microusd": 420}
+            )
+        self.assertEqual(ctx_mm.exception.code, "RUN_SPEND_CAP_MISMATCH")
+        with self.assertRaises(WorkflowSchemaError):
+            resolve_admitted_max_route_spend_microusd(
+                explicit_cap=None, lease_caps={"decisions_caps": {"max_spend_microusd": True}}
+            )
+        self.assertEqual(
+            resolve_admitted_max_route_spend_microusd(explicit_cap=None, lease_caps={}),
+            0,
+        )
+
+        op = Principal(role=Role.OPERATOR, identifier="op-alice", channel="local_cli_attended")
+        lease_port = InMemoryWorkflowLeasePort(_DAEMON_INC)
+        staging = WorkflowStagingManager(self.state_dir)
+        with self.store.write_tx() as conn:
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=10_000, now_us=_NOW_US
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO workflow_daemon_sessions "
+                "(daemon_incarnation, status, started_at_us) VALUES (?, 'active', ?)",
+                (_DAEMON_INC, _NOW_US),
+            )
+
+        # 1. WorkflowEngine.admit_run_operator_cli -> persists 500 in both column & lease_caps_json
+        wf_plan = compile_builtin_prd_delivery_pipeline()
+        engine = WorkflowEngine(
+            store=self.store,
+            staging=staging,
+            lease_port=lease_port,
+            clock=self.clock,
+            daemon_incarnation=_DAEMON_INC,
+            boot_barrier_completed=True,
+        )
+        import hashlib
+        from oc_workflow.canonical import canonical_json_str, compute_run_parameters_digest
+
+        eng_params = {
+            "base_commit_sha": "1" * 40,
+            "instance_name": "inst-eng-r3",
+            "repo_id": "repo-1",
+            "task_brief_md": "brief",
+            "task_title": "title",
+        }
+        limits_digest = hashlib.sha256(
+            canonical_json_str(wf_plan.limits_snapshot).encode("utf-8")
+        ).hexdigest()
+        disp = OperatorDisplayConfirmation(
+            workflow_plan_digest=wf_plan.workflow_plan_digest,
+            spec_digest=wf_plan.spec_digest,
+            reachable_effects=wf_plan.reachable_effects,
+            route_kind=wf_plan.route_kind,
+            run_parameters_digest=compute_run_parameters_digest(eng_params),
+            limits_digest=limits_digest,
+            confirmed_by=op.identifier,
+            confirmed_at_us=_NOW_US,
+        )
+        eng_run_id = engine.admit_run_operator_cli(
+            op,
+            plan=wf_plan,
+            skill_bytes=BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_MD.encode("utf-8"),
+            run_parameters=eng_params,
+            requested_ttl_us=60_000_000,
+            display_confirmation=disp,
+            autonomy=wf_plan.spec.autonomy,
+            max_route_spend_microusd=500,
+        )
+        with self.store.write_tx() as conn:
+            row_eng = conn.execute(
+                "SELECT max_route_spend_microusd, lease_caps_json FROM workflow_runs WHERE run_id = ?",
+                (eng_run_id,),
+            ).fetchone()
+            self.assertEqual(int(row_eng["max_route_spend_microusd"]), 500)
+            self.assertEqual(json.loads(str(row_eng["lease_caps_json"]))["max_route_spend_microusd"], 500)
+            # Reserve 400 succeeds on fresh pending step (attempt_no=0 -> fence.attempt_no=1), 501 refused
+            step_eng = conn.execute(
+                "SELECT step_id, lane_key, attempt_no, lease_epoch FROM workflow_steps WHERE run_id = ? LIMIT 1",
+                (eng_run_id,),
+            ).fetchone()
+            self.assertEqual(int(step_eng["attempt_no"]), 0)
+            fence_eng = ReservationFence(
+                supervisor_epoch=1,
+                step_id=str(step_eng["step_id"]),
+                attempt_no=1,
+                lease_epoch=int(step_eng["lease_epoch"]),
+                lane_key=str(step_eng["lane_key"]),
+            )
+            r_eng_ok = self.ledger.reserve_in_tx(
+                conn,
+                run_id=eng_run_id,
+                route_id=_ROUTE_A,
+                max_cost_microusd=400,
+                idempotency_key="eng-ok",
+                fence=fence_eng,
+            )
+            self.assertTrue(r_eng_ok.admitted)
+            r_eng_over = self.ledger.reserve_in_tx(
+                conn,
+                run_id=eng_run_id,
+                route_id=_ROUTE_A,
+                max_cost_microusd=501,
+                idempotency_key="eng-over",
+                fence=fence_eng,
+            )
+            self.assertFalse(r_eng_over.admitted)
+            self.assertEqual(r_eng_over.reason, "run_budget_exhausted")
+
+        # 2. controller_adapter.make_wave2_statechart_admit_fn -> persists 300 in both column & lease_caps_json
+        from oc_workflow.builtin_pipeline import compile_builtin_prd_delivery_pipeline_v2
+
+        qsvc = WorkflowQueueService(self.store, clock=lambda: _NOW_US)
+        qsvc.set_worker_concurrency_limit(
+            op, worker_target="workstation", max_concurrent_runs=4, max_concurrent_lanes=8
+        )
+        w2_plan = compile_builtin_prd_delivery_pipeline_v2()
+        ca_params = {
+            "base_commit_sha": "2" * 40,
+            "instance_name": "inst-ca-r3",
+            "repo_id": "repo-1",
+            "task_brief_md": "brief",
+            "task_title": "title",
+        }
+        admit_fn = make_wave2_statechart_admit_fn(
+            self.store,
+            actor=op,
+            plan=w2_plan,
+            inputs=ca_params,
+            autonomy=w2_plan.autonomy,
+            task_inputs_provenance="operator_input",
+            daemon_incarnation=_DAEMON_INC,
+            max_route_spend_microusd=300,
+        )
+        ca_req = w2_plan.build_lease_request(
+            run_id="run-ca-r3",
+            instance_name="inst-ca-r3",
+            owner_principal=op.identifier,
+            owner_role="operator",
+            inputs=ca_params,
+            run_parameters_digest=compute_run_parameters_digest(ca_params),
+            task_inputs_provenance="operator_input",
+        )
+        ca_grant = admit_fn(
+            request_id="lr-ca-r3",
+            req=ca_req,
+            issued_at_us=_NOW_US,
+            grant_expires_at_us=_NOW_US + 60_000_000,
+            grant_boottime_expires_at_us=1_060_000_000,
+            boot_id=self.clock.boot_id(),
+        )
+        with self.store.write_tx() as conn:
+            row_ca = conn.execute(
+                "SELECT max_route_spend_microusd, lease_caps_json FROM workflow_runs WHERE run_id = ?",
+                (ca_grant.run_id,),
+            ).fetchone()
+            self.assertEqual(int(row_ca["max_route_spend_microusd"]), 300)
+            self.assertEqual(json.loads(str(row_ca["lease_caps_json"]))["max_route_spend_microusd"], 300)
+            # Mark run running and verify execute_external_three_step_reserve enforces the persisted 300 cap
+            conn.execute("UPDATE workflow_runs SET status = 'running' WHERE run_id = ?", (ca_grant.run_id,))
+            _seed_step(conn, run_id=ca_grant.run_id, attempt_no=0)
+        ext_ca = _FakeExternalQuotaLedger(self.store)
+        ca_ok = RouteReservationSpec(
+            quota_idem_key="ca-ext-ok",
+            run_id=ca_grant.run_id,
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=200,
+        )
+        res_ca = execute_external_three_step_reserve(
+            self.store,
+            ext_ca,
+            branch_candidate_intents=((ca_ok,),),
+            finalize_in_tx=lambda conn, recs: recs,
+            clock=self.clock,
+            expected_supervisor_epoch=1,
+            expected_lease_epoch=0,
+        )
+        self.assertEqual(len(res_ca), 1)
+        ca_over = RouteReservationSpec(
+            quota_idem_key="ca-ext-over",
+            run_id=ca_grant.run_id,
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=150,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_ca_over:
+            execute_external_three_step_reserve(
+                self.store,
+                ext_ca,
+                branch_candidate_intents=((ca_over,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_ca_over.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
+
+        # 3. supervisor.admit_supervision_run -> persists max_route_spend_microusd in both column & lease_caps_json
+        sup_plan = compile_builtin_firstmate_supervisor()
+        sup_res = admit_supervision_run(
+            store=self.store,
+            lease_port=lease_port,
+            clock=self.clock,
+            plan=sup_plan,
+            run_id="run-sup-r3",
+            instance_name="inst-sup-r3",
+            owner_principal=op.identifier,
+            owner_role="operator",
+            requested_ttl_us=60_000_000,
+        )
+        with self.store.read_conn() as conn:
+            row_sup = conn.execute(
+                "SELECT max_route_spend_microusd, lease_caps_json FROM workflow_runs WHERE run_id = ?",
+                (sup_res.run_id,),
+            ).fetchone()
+            self.assertIsNotNone(row_sup["max_route_spend_microusd"])
+            self.assertEqual(
+                int(row_sup["max_route_spend_microusd"]),
+                json.loads(str(row_sup["lease_caps_json"]))["max_route_spend_microusd"],
+            )
 
 
 if __name__ == "__main__":

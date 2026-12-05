@@ -391,16 +391,23 @@ def _insert_admitted_run_in_tx(
     autonomy: AutonomyMode,
     survives_restart: bool,
     now_us: int,
+    max_route_spend_microusd: int | None = None,
 ) -> None:
+    from oc_workflow.quota_ledger import resolve_admitted_max_route_spend_microusd
+
     is_exclusive = 0 if autonomy == "observe_only" else 1
-    lease_caps_json = canonical_json_str(
-        {
-            "blind_check_caps": json.loads(grant.blind_check_caps_json),
-            "decisions_caps": json.loads(grant.decisions_caps_json),
-            "lane_caps": grant.lane_caps.to_canonical_dict(),
-            "nudge_caps": json.loads(grant.nudge_caps_json),
-        }
+    lease_caps_dict: dict[str, Any] = {
+        "blind_check_caps": json.loads(grant.blind_check_caps_json),
+        "decisions_caps": json.loads(grant.decisions_caps_json),
+        "lane_caps": grant.lane_caps.to_canonical_dict(),
+        "nudge_caps": json.loads(grant.nudge_caps_json),
+    }
+    resolved_route_spend = resolve_admitted_max_route_spend_microusd(
+        explicit_cap=max_route_spend_microusd,
+        lease_caps=lease_caps_dict,
     )
+    lease_caps_dict["max_route_spend_microusd"] = resolved_route_spend
+    lease_caps_json = canonical_json_str(lease_caps_dict)
     started_by_role = "operator" if actor.role == Role.OPERATOR else "orchestrator"
     try:
         conn.execute(
@@ -412,7 +419,8 @@ def _insert_admitted_run_in_tx(
                 run_parameters_json, run_parameters_digest, lease_request_id,
                 grant_generation, lease_expires_at_us, lease_boot_id,
                 lease_boottime_expires_at_us, effective_target_scope_json,
-                lease_caps_json, cumulative_usage_json, owner_principal, owner_role,
+                lease_caps_json, max_route_spend_microusd, cumulative_usage_json,
+                owner_principal, owner_role,
                 started_by, started_by_role, survives_restart, last_event_seq,
                 last_tick_at_us, paused_at_us, created_at_us, updated_at_us
             ) VALUES (
@@ -422,7 +430,8 @@ def _insert_admitted_run_in_tx(
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?,
-                ?, '{}', ?, ?,
+                ?, ?, '{}',
+                ?, ?,
                 ?, ?, ?, 0,
                 NULL, NULL, ?, ?
             )
@@ -447,6 +456,7 @@ def _insert_admitted_run_in_tx(
                 grant.boottime_expires_at_us,
                 canonical_json_str(grant.effective_target_scope.to_canonical_dict()),
                 lease_caps_json,
+                resolved_route_spend,
                 grant.owner_principal,
                 grant.owner_role,
                 actor.identifier,
@@ -1015,6 +1025,7 @@ class WorkflowEngine:
         lock_json_str: str,
         autonomy: AutonomyMode,
         survives_restart: bool,
+        max_route_spend_microusd: int | None = None,
     ) -> WorkflowRunLeaseGrant:
         with self.store.write_tx() as conn:
             self.assert_store_not_degraded()
@@ -1060,6 +1071,7 @@ class WorkflowEngine:
                     autonomy=autonomy,
                     survives_restart=survives_restart,
                     now_us=decision_now_us,
+                    max_route_spend_microusd=max_route_spend_microusd,
                 )
                 append_workflow_event_in_tx(
                     conn,
@@ -1286,6 +1298,7 @@ class WorkflowEngine:
         display_confirmation: OperatorDisplayConfirmation,
         autonomy: AutonomyMode = "nudge_bounded",
         survives_restart: bool = True,
+        max_route_spend_microusd: int | None = None,
     ) -> str:
         """Flow A 3-phase non-dispatchable admission (admitted_staging -> staging -> running)."""
         self.assert_store_not_degraded()
@@ -1309,6 +1322,7 @@ class WorkflowEngine:
             lock_json_str=lock_json_str,
             autonomy=autonomy,
             survives_restart=survives_restart,
+            max_route_spend_microusd=max_route_spend_microusd,
         )
 
         with self._get_digest_lock(plan.workflow_plan_digest):

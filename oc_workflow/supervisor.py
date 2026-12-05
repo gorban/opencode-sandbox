@@ -208,7 +208,16 @@ def _persist_supervision_run_in_tx(
     started_by: str,
     started_by_role: OwnerRoleLiteral,
     now_wall_us: int,
+    max_route_spend_microusd: int | None = None,
 ) -> None:
+    from oc_workflow.quota_ledger import resolve_admitted_max_route_spend_microusd
+
+    persisted_caps = dict(lease_caps)
+    resolved_route_spend = resolve_admitted_max_route_spend_microusd(
+        explicit_cap=max_route_spend_microusd,
+        lease_caps=persisted_caps,
+    )
+    persisted_caps["max_route_spend_microusd"] = resolved_route_spend
     lock_json = canonical_json_str(plan.to_lock_dict())
     provenance = "built-in" if plan.workflow_id.startswith("builtin/") else "operator-authored"
     conn.execute(
@@ -237,7 +246,8 @@ def _persist_supervision_run_in_tx(
             autonomy, is_exclusive, state_version, state_json, run_parameters_json,
             run_parameters_digest, lease_request_id, grant_generation,
             lease_expires_at_us, lease_boot_id, lease_boottime_expires_at_us,
-            effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+            effective_target_scope_json, lease_caps_json, max_route_spend_microusd,
+            cumulative_usage_json,
             owner_principal, owner_role, started_by, started_by_role,
             survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
             created_at_us, updated_at_us
@@ -247,7 +257,8 @@ def _persist_supervision_run_in_tx(
             ?, ?, 1, '{}', '{}',
             ?, ?, ?,
             ?, ?, ?,
-            ?, ?, '{}',
+            ?, ?, ?,
+            '{}',
             ?, ?, ?, ?,
             1, 0, NULL, NULL,
             ?, ?
@@ -270,7 +281,8 @@ def _persist_supervision_run_in_tx(
             grant.boot_id,
             grant.boottime_expires_at_us,
             canonical_json_str(scope.to_canonical_dict()),
-            canonical_json_str(lease_caps),
+            canonical_json_str(persisted_caps),
+            resolved_route_spend,
             grant.owner_principal,
             grant.owner_role,
             started_by,

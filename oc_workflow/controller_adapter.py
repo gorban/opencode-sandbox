@@ -1918,6 +1918,7 @@ def make_wave2_statechart_admit_fn(
     target_scope: EffectiveTargetScope | None = None,
     survives_restart: bool | None = None,
     daemon_incarnation: str,
+    max_route_spend_microusd: int | None = None,
 ) -> Callable[..., WorkflowRunLeaseGrant]:
     """Create the single-tx Flow A SQLite admission callback for wave2-statechart-v1 runs."""
     from oc_workflow.queue import reserve_worker_capacity_in_tx
@@ -2034,14 +2035,20 @@ def make_wave2_statechart_admit_fn(
                     "worker_target": worker_target,
                 }
             )
-            lease_caps_json = canonical_json_str(
-                {
-                    "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
-                    "decisions_caps": {"max_spend_microusd": req.max_decisions_spend_microusd},
-                    "lane_caps": req.lane_caps.to_canonical_dict(),
-                    "nudge_caps": nudge_caps,
-                }
+            from oc_workflow.quota_ledger import resolve_admitted_max_route_spend_microusd
+
+            lease_caps_dict: dict[str, Any] = {
+                "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
+                "decisions_caps": {"max_spend_microusd": req.max_decisions_spend_microusd},
+                "lane_caps": req.lane_caps.to_canonical_dict(),
+                "nudge_caps": nudge_caps,
+            }
+            resolved_route_spend = resolve_admitted_max_route_spend_microusd(
+                explicit_cap=max_route_spend_microusd,
+                lease_caps=lease_caps_dict,
             )
+            lease_caps_dict["max_route_spend_microusd"] = resolved_route_spend
+            lease_caps_json = canonical_json_str(lease_caps_dict)
             conn.execute(
                 """
                 INSERT INTO workflow_runs (
@@ -2051,12 +2058,13 @@ def make_wave2_statechart_admit_fn(
                     state_version, state_json, run_parameters_json, run_parameters_digest,
                     lease_request_id, grant_generation, lease_expires_at_us,
                     lease_boot_id, lease_boottime_expires_at_us,
-                    effective_target_scope_json, lease_caps_json, cumulative_usage_json,
+                    effective_target_scope_json, lease_caps_json, max_route_spend_microusd,
+                    cumulative_usage_json,
                     owner_principal, owner_role, started_by, started_by_role,
                     survives_restart, last_event_seq, last_tick_at_us, paused_at_us,
                     created_at_us, updated_at_us
                 ) VALUES (?, ?, ?, ?, ?, 'statechart', ?, ?, 'admitted_staging', '[]',
-                          ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}',
+                          ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}',
                           ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)
                 """,
                 (
@@ -2079,6 +2087,7 @@ def make_wave2_statechart_admit_fn(
                     grant.boottime_expires_at_us,
                     canonical_json_str(effective_scope.to_canonical_dict()),
                     lease_caps_json,
+                    resolved_route_spend,
                     grant.owner_principal,
                     grant.owner_role,
                     actor.identifier,
