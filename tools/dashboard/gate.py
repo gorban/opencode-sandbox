@@ -5455,7 +5455,7 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
     'tools/ci/sonar_http.py': (('18b04a1f68fba0f9e8923b6240c33b9aaeb923457242c904cfd4660a62bbce49', '100644'), None),
     'tools/ci/sonar_publish.py': (('c7478e86e469aafed7a6c7865ebda46d34b6220ef7e03d1cb825af3874e64924', '100644'),
-                                   ('a08dc6c11bc5e9713bde8c5aff304fdad68aa9f2031b65f73911bc0fe39ed6c6', '100644')),
+                                   ('6db32e81dd4426bd308cfe05edfc5eb0ced5457900859b8e839611ee133ad733', '100644')),
     'tools/ci/sonar_sandbox.py': (('97c9835e7b1cc047df436b3136beb4a148b38c38d826706af60234d0795e7e3d', '100644'),
                                    ('f280b70c673a9173bc1c41e79208ee92dd8ec1a93cf1a8865fc27f163441aced', '100644')),
     'tools/ci/sonar_state.py': (('33f8758f5de81dad12e96b6886c79e15d905d5b779c4680e18dc7095a3e6e418', '100644'), None),
