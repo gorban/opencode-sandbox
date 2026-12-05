@@ -3804,6 +3804,43 @@ class OrdinaryEntryTransportTests(unittest.TestCase):
                         ))
                     close.assert_called_once_with(endpoint)
 
+    def test_guarded_send_refuses_cleanup_failure_without_raw_fallback(self):
+        for cleanup_error in (None, ValueError("private cleanup detail")):
+            with self.subTest(cleanup_error=type(cleanup_error)):
+                sender, _ = self.pair()
+                retire = Mock(return_value=False, side_effect=cleanup_error)
+                native = Mock(side_effect=OSError("send failed"))
+                with patch.object(transport, "_native_calls", return_value=(native, None)), \
+                        patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                        patch.object(transport, "_retire") as raw_close:
+                    with self.assertRaisesRegex(transport.OrdinaryEntryTransportCloseUncertain,
+                                                "^ordinary_entry_transport_close_uncertain$"):
+                        transport.send_ordinary_request(
+                            sender, self.intent, deadline_boottime_ns=200, retire_on_failure=retire,
+                        )
+                native.assert_called_once()
+                retire.assert_called_once_with(sender)
+                raw_close.assert_not_called()
+                self.assertGreaterEqual(sender.fileno(), 0)
+
+    def test_guarded_send_preserves_first_interrupt_without_raw_fallback(self):
+        sender, _ = self.pair()
+        original = KeyboardInterrupt()
+        native = Mock(side_effect=original)
+        retire = Mock(side_effect=SystemExit(9))
+        with patch.object(transport, "_native_calls", return_value=(native, None)), \
+                patch.object(transport.time, "clock_gettime_ns", return_value=100), \
+                patch.object(transport, "_retire") as raw_close:
+            with self.assertRaises(KeyboardInterrupt) as result:
+                transport.send_ordinary_request(
+                    sender, self.intent, deadline_boottime_ns=200, retire_on_failure=retire,
+                )
+        self.assertIs(result.exception, original)
+        native.assert_called_once()
+        retire.assert_called_once_with(sender)
+        raw_close.assert_not_called()
+        self.assertGreaterEqual(sender.fileno(), 0)
+
     def test_native_attempt_is_not_retried_on_eintr_or_short_send(self):
         for operation, result in ((self.send, -1), (self.receive, -1), (self.send, 2), (self.send, True)):
             with self.subTest(operation=operation.__name__, result=result):
@@ -4039,6 +4076,22 @@ class OrdinaryEntryClientTests(unittest.TestCase):
         send.assert_not_called()
         self.assertGreaterEqual(foreign.fileno(), 0)
 
+    def test_missing_or_noncallable_retirement_guard_refuses_before_transfer(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                sender, _ = self.pair()
+                claim = replace(self.claim(sender), retire_on_failure=object())
+                if missing:
+                    object.__delattr__(claim, "retire_on_failure")
+                with patch.object(entry_client, "_validate_claim") as validate, \
+                        patch.object(entry_client, "send_ordinary_request") as send, \
+                        patch.object(transport, "_retire") as raw_close:
+                    self.assert_refused(entry_client.OrdinaryEntryClientCloseUncertain, self.owner(claim))
+                validate.assert_not_called()
+                send.assert_not_called()
+                raw_close.assert_not_called()
+                self.assertGreaterEqual(sender.fileno(), 0)
+
     def test_crossed_id_or_invalid_owned_claim_closes_once_before_transport(self):
         real_close = socket.socket.close
         variants = (
@@ -4226,6 +4279,18 @@ class OrdinaryProtectedParentEntryTests(unittest.TestCase):
         self.assert_transfer_refused(case, attempt, uncertain)
         self.assert_parent_error(uncertain, attempt.retire)
         self.assert_parent_error(uncertain, attempt.claim_entry_attempt, case.approval.intent)
+
+    def test_foreign_thread_cannot_corroborate_exported_close(self):
+        case = self.make_case()
+        attempt = case.construct()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            foreign = worker.submit(attempt._corroborate_exported_close)
+            self.assert_parent_error(parent_entry.OrdinaryParentEntryCloseUncertain, foreign.result, timeout=2)
+        self.assert_owns_live_socket(case)
+        case.current.assert_not_called()
+        self.consume(attempt, case.argv)
+        self.assertEqual(case.peer.recv(128), encode_ordinary_launch_intent(case.approval.intent))
+        self.assert_no_packet_then_closed(case)
 
     def test_original_pair_sends_one_canonical_record_then_eof(self):
         for argv in ((), ("--no-mini",), ("--mini",), ("--provider", "claude/work")):
@@ -5002,6 +5067,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
     receipt_digest = "63fe37a2a3c7d4ed7d23c2bbf2706ccb2dbf095b68a3f981ae58f4bef20d4462"
 
     def setUp(self):
+        self.enterContext(patch.object(acquisition, "_PROCESS_OWNED", None))
         intent = parse_ordinary_launch_args(())
         self.intent_bytes = encode_ordinary_launch_intent(intent)
         self.approval = parent_entry._EntryApproval(intent, "attempt-fixture", "22" * 32, 1000, *self.endpoint)
@@ -6533,6 +6599,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             handoff = bootstrap.acquire(())
             scope = handoff.entry_scope()
             self.assertIs(scope.stop, handoff.currentness.stop)
+            self.assertIs(scope.data_retirement, handoff.currentness)
+            self.assertIs(acquisition._PROCESS_OWNED.bridge, handoff.currentness)
             self.assertEqual(repr(bootstrap), "_InstalledAcquisition(<redacted>)")
             self.assertEqual(repr(handoff), "_BootstrapHandoff(<redacted>)")
             self.assertEqual(repr(handoff.currentness), "_RemoteEntryCurrentness(<redacted>)")
@@ -6555,8 +6623,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                 connect.assert_called_once()
                 self.assertEqual(receipt.call_count, 2)
             finally:
-                scope.connection.close()
                 self.assertTrue(handoff.currentness.close())
+            self.assertIsNone(acquisition._PROCESS_OWNED)
         self.assertTrue(all(acquisition._closed_fd(fd) for fd in handoff.currentness._resources.numbers()))
 
     def test_acquisition_refuses_a_crossed_grant_and_retires_both_connections(self):
@@ -6748,7 +6816,7 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             self.assertFalse(bootstrap._custody.quarantined)
             retire.assert_not_called()
 
-    def make_bridge(self):
+    def make_bridge(self, *, guarded_data=False):
         client, issuer = OrdinaryEntryClientTests.pair(self)
         data, data_peer = OrdinaryEntryClientTests.pair(self)
         issuer.settimeout(2)
@@ -6786,8 +6854,9 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         }
         grant = json.loads(self.packet(acquisition._BOOTSTRAP_GRANT, grant_fields))
         state = acquisition._CurrentnessState(approval, grant, approval.deadline_boottime_ns, now)
-        bridge = acquisition._RemoteEntryCurrentness(native, resources, custody, state)
-        return bridge, replace(scope, stop=bridge.stop), grant, resources, issuer, data_peer
+        bridge = acquisition._RemoteEntryCurrentness(native, resources, custody, state, guarded_data=guarded_data)
+        return (bridge, replace(scope, stop=bridge.stop, data_retirement=bridge if guarded_data else None),
+                grant, resources, issuer, data_peer)
 
     def test_handoff_preconditions_retire_owned_endpoints_before_start(self):
         for failure in ("data-peer", "not-quiet", "scope", "wake", "monitor"):
@@ -6835,8 +6904,8 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
         wake.live.return_value = False
         with patch.object(acquisition, "_close_raw") as close:
             acquisition._BootstrapOwned(bridge=bridge).retire(custody)
-            record.close_unclaimed.assert_called_once_with()
-            bridge.close.assert_called_once_with()
+            record.close_unclaimed.assert_not_called()
+            bridge.close.assert_called_once_with(bootstrap_failed=True)
             self.assertTrue(custody.quarantined)
             uncorroborated = acquisition._ReceiveCustody()
             acquisition._BootstrapOwned(wake=wake).retire(uncorroborated)
@@ -6863,6 +6932,375 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             self.assertEqual(resources.control.fileno(), -1)
         finally:
             resources.data.close()
+
+    def test_guarded_bootstrap_failure_joins_reader_before_closing_data(self):
+        bridge, _, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.start())
+        original_close = acquisition._close_adopted
+
+        def close(connection, fd, custody, **options):
+            self.assertFalse(bridge._monitor.is_alive())
+            original_close(connection, fd, custody, **options)
+
+        with patch.object(acquisition, "_close_adopted", side_effect=close) as closing:
+            acquisition._BootstrapOwned(bridge=bridge).retire(bridge._custody)
+        self.assertEqual([call.args[0] for call in closing.call_args_list], [resources.data, resources.control])
+        self.assertIs(bridge._data_disposition, acquisition._DataDisposition.VOID)
+        self.assertFalse(bridge._normal_retirement)
+
+    def test_guarded_bootstrap_failure_excludes_data_before_verified_join(self):
+        bridge, _, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        with patch.object(bridge._monitor, "start", side_effect=RuntimeError()):
+            self.assertFalse(bridge.start())
+        with patch.object(acquisition, "_close_adopted") as close, patch.object(acquisition, "_closed_fd") as probe:
+            acquisition._BootstrapOwned(bridge=bridge).retire(bridge._custody)
+            close.assert_not_called()
+            probe.assert_not_called()
+        self.assertTrue(resources.data_pin.live())
+        self.assertTrue(resources.data_peer.live())
+
+    def test_guarded_sender_failure_drops_retired_socket_before_next_receive(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.check_connection(scope.connection, scope.approval))
+        self.assertFalse(bridge.close_sender(resources.data))
+        self.assertTrue(resources.data_pin.live())
+        self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+        self.assertFalse(bridge.change_sender(resources.data, scope.approval, exported=True))
+        self.assertFalse(bridge.close_parent(resources.data, scope.approval, None, False))
+        self.assertTrue(bridge.close_sender(resources.data))
+        self.assertFalse(bridge.close_sender(resources.data))
+        self.assertTrue(bridge.socket_closed(resources.data))
+        self.assertFalse(bridge.normally_retired(resources.data))
+        self.assertIsNone(bridge._endpoint())
+        expected = resources.numbers() - {resources.data_pin.number}
+        with patch.object(acquisition._ControlNative, "receive_record", return_value=None) as receive:
+            self.assertFalse(bridge._monitor_record())
+            receive.assert_not_called()
+            with patch.object(type(bridge), "_is_monitor", side_effect=(True, False)):
+                self.assertFalse(bridge._monitor_record())
+            receive.assert_not_called()
+            with patch.object(type(bridge), "_is_monitor", return_value=True):
+                self.assertFalse(bridge._monitor_record())
+        receive.assert_called_once_with(resources.control_pin.number, bridge._custody, expected, grant=False)
+        with patch.object(acquisition, "_closed_fd", wraps=acquisition._closed_fd) as probe:
+            self.assertTrue(bridge.close())
+        self.assertNotIn(resources.data_pin.number, [call.args[0] for call in probe.call_args_list])
+        self.assertEqual(bridge._protected_numbers(), expected - {resources.data_peer.number})
+
+    def test_guard_timeout_preserves_data_custody_and_refuses_fallback(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+        with bridge._inspection, patch.object(acquisition, "_CALLBACK_NS", 0), patch.object(
+            acquisition, "_close_adopted",
+        ) as close:
+            self.assertFalse(bridge.close_sender(resources.data))
+            close.assert_not_called()
+        self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+        self.assertTrue(bridge.stop.is_set())
+        with patch.object(acquisition._ControlNative, "receive_record") as receive, patch.object(
+            type(bridge), "_is_monitor", return_value=True,
+        ):
+            self.assertFalse(bridge._monitor_record())
+            receive.assert_not_called()
+        with patch.object(acquisition, "_closed_fd", wraps=acquisition._closed_fd) as probe:
+            self.assertFalse(bridge.close())
+        self.assertTrue(resources.data_pin.live())
+        self.assertTrue(resources.data_peer.live())
+        self.assertTrue({resources.data_pin.number, resources.data_peer.number}.isdisjoint(
+            call.args[0] for call in probe.call_args_list))
+
+    def test_creator_cannot_close_during_monitor_receive(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+        entered, release = Event(), Event()
+        observed = []
+
+        def receive(_fd, _custody, protected_numbers, *, grant):
+            observed.append((protected_numbers, grant))
+            entered.set()
+            release.wait(2)
+            return None
+
+        with patch.object(acquisition._ControlNative, "receive_record", side_effect=receive):
+            monitor = Thread(target=bridge._monitor_record)
+            bridge._monitor = monitor
+            monitor.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                with patch.object(acquisition, "_CALLBACK_NS", 0), patch.object(acquisition, "_close_adopted") as close:
+                    self.assertFalse(bridge.close_sender(resources.data))
+                    close.assert_not_called()
+                self.assertTrue(resources.data_pin.live())
+                self.assertTrue(bridge.stop.is_set())
+            finally:
+                release.set()
+                monitor.join(2)
+        self.assertFalse(monitor.is_alive())
+        self.assertEqual(observed, [(resources.numbers(), False)])
+        self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+
+    def test_guard_rechecks_owner_identity_and_expiry_after_inspection(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        with patch.object(acquisition, "_close_adopted") as close:
+            self.assertFalse(bridge.close_parent(resources.data, replace(scope.approval), None, False))
+            self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+            with patch.object(type(bridge), "_is_creator", side_effect=(True, False, False)):
+                self.assertFalse(bridge.close_sender(resources.data))
+            self.assertFalse(bridge._custody.quarantined)
+            # The mocked foreign return takes place in the same process as this test.
+            bridge._retiring_data = False
+            with patch.object(acquisition, "_boottime", side_effect=(100, 100 + acquisition._CALLBACK_NS)):
+                self.assertFalse(bridge.close_sender(resources.data))
+            close.assert_not_called()
+        self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+
+    def test_guard_quarantines_failed_socket_or_peer_retirement(self):
+        for failure in ("pin", "socket", "peer", "existing"):
+            with self.subTest(failure=failure):
+                bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+                receipt = acquisition._EntryTransferReceipt(scope.expected_attempt_id, scope.approval.approval_sha256)
+                bridge._state._receipt = receipt
+                bridge._state.phase = acquisition._ControlPhase.CONFIRMED
+                bridge._state._confirmed_reported = True
+                close_socket = acquisition._close_adopted
+                close_peer = acquisition._close_raw
+                if failure == "existing":
+                    bridge._custody.quarantine()
+                with (
+                    patch.object(acquisition, "_pinned_socket", side_effect=None if failure == "pin" else acquisition._pinned_socket,
+                                 return_value=False),
+                    patch.object(acquisition, "_close_adopted", side_effect=(
+                        (lambda *_, **__: bridge._custody.quarantine()) if failure == "socket" else close_socket)),
+                    patch.object(acquisition, "_close_raw", side_effect=(
+                        (lambda *_, **__: bridge._custody.quarantine()) if failure == "peer" else close_peer)),
+                ):
+                    self.assertFalse(bridge.close_parent(resources.data, scope.approval, receipt, True))
+                self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+                self.assertFalse(bridge.normally_retired(resources.data))
+
+    def test_guard_preserves_close_interrupt_and_does_not_try_again(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+        interruption = KeyboardInterrupt("fixture close interruption")
+        with patch.object(acquisition, "_close_adopted", side_effect=interruption) as close:
+            with self.assertRaises(KeyboardInterrupt) as result:
+                bridge.close_sender(resources.data)
+            self.assertIs(result.exception, interruption)
+            self.assertFalse(bridge.close_sender(resources.data))
+            close.assert_called_once()
+        self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+
+    def test_guard_preserves_first_interrupt_when_refusal_is_interrupted(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+        primary = KeyboardInterrupt("fixture retirement interrupt")
+        secondary = SystemExit("fixture notification interrupt")
+        with (
+            patch.object(acquisition, "_close_adopted", side_effect=primary) as close,
+            patch.object(type(bridge), "_refuse", side_effect=secondary) as refuse,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                bridge.close_sender(resources.data)
+            self.assertIs(caught.exception, primary)
+            self.assertFalse(bridge.close_sender(resources.data))
+            close.assert_called_once()
+            refuse.assert_called_once()
+        self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+        self.assertTrue(bridge._custody.quarantined)
+        self.assertFalse(bridge.close())
+
+    def test_guard_corroborates_local_close_independently_of_lease_expiry(self):
+        for expire_before_peer in (False, True):
+            with self.subTest(expire_before_peer=expire_before_peer):
+                bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+                receipt = acquisition._EntryTransferReceipt(scope.expected_attempt_id, scope.approval.approval_sha256)
+                bridge._state._receipt = receipt
+                bridge._state.phase = acquisition._ControlPhase.CONFIRMED
+                bridge._state._confirmed_reported = True
+                cutoff = bridge._state._lease_deadline()
+                try:
+                    sampled = cutoff if expire_before_peer else cutoff - 1
+                    with patch.object(acquisition, "_boottime", return_value=sampled):
+                        self.assertTrue(bridge.close_parent(resources.data, scope.approval, receipt, True))
+                        self.assertTrue(bridge.socket_closed(resources.data))
+                        self.assertIs(bridge.normally_retired(resources.data), not expire_before_peer)
+                    self.assertIs(resources.data_peer.live(), expire_before_peer)
+                    with patch.object(acquisition, "_boottime", return_value=cutoff):
+                        self.assertTrue(bridge.socket_closed(resources.data))
+                        self.assertFalse(bridge.normally_retired(resources.data))
+                finally:
+                    self.assertTrue(bridge.close())
+
+    def test_close_actor_drift_cannot_publish_data_retirement(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        self.assertTrue(bridge.change_sender(resources.data, scope.approval, exported=True))
+        creator = os.getpid()
+        interruption = KeyboardInterrupt("fixture foreign close interruption")
+
+        def interrupt(*_args, **_options):
+            process.return_value = creator + 1
+            raise interruption
+
+        with patch.object(acquisition.os, "getpid", return_value=creator) as process, patch.object(
+            acquisition, "_close_adopted", side_effect=interrupt,
+        ):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                bridge.close_sender(resources.data)
+            self.assertIs(caught.exception, interruption)
+            self.assertIs(bridge._data_disposition, acquisition._DataDisposition.LIVE)
+            self.assertFalse(bridge._custody.quarantined)
+
+    def test_guarded_control_close_never_guesses_live_data(self):
+        for pre_handoff in (True, False):
+            with self.subTest(pre_handoff=pre_handoff):
+                bridge, _, _, resources, _, _ = self.make_bridge(guarded_data=True)
+                real_pin = acquisition._pinned_socket
+
+                def only_control(connection, pin):
+                    return connection is not resources.data and real_pin(connection, pin)
+
+                with patch.object(acquisition, "_pinned_socket", side_effect=only_control):
+                    self.assertFalse(bridge.close(bootstrap_failed=pre_handoff))
+                self.assertIs(bridge._data_disposition, acquisition._DataDisposition.UNKNOWN)
+                self.assertTrue(resources.data_pin.live())
+                self.assertTrue(resources.data_peer.live())
+
+    def test_process_keeper_never_clears_in_foreign_process(self):
+        owned = acquisition._BootstrapOwned()
+        with patch.object(acquisition, "_PROCESS_OWNED", owned), patch.object(
+            acquisition.os, "getpid", return_value=acquisition._PROCESS_PID + 1,
+        ):
+            acquisition._release_process_owner(owned)
+            self.assertIs(acquisition._PROCESS_OWNED, owned)
+
+    def test_process_keeper_retains_wrapper_on_uncorroborated_connect_or_adoption(self):
+        for boundary in ("connect", "adopt"):
+            with self.subTest(boundary=boundary), patch.object(acquisition, "_PROCESS_USED", False), patch.object(
+                acquisition, "_PROCESS_OWNED", None,
+            ):
+                socket_wrapper, _ = OrdinaryEntryClientTests.pair(self)
+                native = acquisition._ControlNative()
+                policy = self._self_issuer_policy(native)
+                bootstrap = acquisition._InstalledAcquisition(policy, Mock())
+                owned = bootstrap._claim()
+                custody = bootstrap._custody
+
+                def fail_close(connection, _fd, observed_custody):
+                    self.assertIs(connection, socket_wrapper)
+                    observed_custody.quarantine()
+
+                with patch.object(acquisition.socket, "socket", return_value=socket_wrapper), patch.object(
+                    acquisition, "_close_adopted", side_effect=fail_close,
+                ):
+                    if boundary == "connect":
+                        with patch.object(acquisition, "_hold_issuer_path", return_value=True), patch.object(
+                            acquisition._ControlNative, "connect_issuer", return_value=False,
+                        ):
+                            self.assertIsNone(acquisition._connect_protected_issuer(native, policy.path, custody, 1000))
+                    else:
+                        record = acquisition._ReceivedRecord(b"fixture", socket_wrapper.fileno(), custody)
+                        custody.record = record
+                        with patch.object(acquisition, "_socket_endpoint", return_value=False):
+                            self.assertIsNone(record.adopt())
+                owned.retire(custody)
+                self.assertIs(acquisition._PROCESS_OWNED, owned)
+                self.assertIs(owned.custody.pending_connection, socket_wrapper)
+                self.assertTrue(custody.quarantined)
+
+    def test_installed_driver_does_not_accept_unproven_data_disposition(self):
+        bridge, scope, _, _, _, _ = self.make_bridge(guarded_data=True)
+        driver = installed_client._InstalledOrdinaryClient(scope, Mock())
+        self.assertFalse(driver._known_closed())
+        driver._commit_closed()
+        self.assertFalse(driver._known_closed())
+        self.assertFalse(bridge.close())
+
+    def test_joined_transport_failure_uses_one_guarded_temporary_close(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        owner = SimpleNamespace(require_current=Mock(return_value=None), confirm_transfer=Mock(),
+                                observe_terminal=Mock(), confirm_terminal=Mock())
+        self.assertTrue(bridge.start())
+        driver = installed_client._InstalledOrdinaryClient(scope, owner)
+        send = Mock(return_value=-1)
+        original_close = acquisition._close_adopted
+
+        def close(connection, fd, custody, **options):
+            self.assertTrue(bridge._inspection.locked())
+            original_close(connection, fd, custody, **options)
+
+        try:
+            with patch.object(transport, "_native_calls", return_value=(send, Mock())), patch.object(
+                acquisition, "_close_adopted", side_effect=close,
+            ) as close_spy:
+                with self.assertRaises(installed_client.OrdinaryInstalledClientTransferUncertain):
+                    driver.run(())
+                close_spy.assert_called_once_with(resources.data, resources.data_pin.number, bridge._custody,
+                                                  verify_owner=bridge._require_creator)
+            self.assertTrue(bridge.socket_closed(resources.data))
+            self.assertFalse(bridge.normally_retired(resources.data))
+            self.assertTrue(resources.data_peer.live())
+            owner.confirm_transfer.assert_not_called()
+            owner.observe_terminal.assert_not_called()
+        finally:
+            self.assertTrue(bridge.close())
+
+    def test_joined_adopts_returned_socket_after_issuer_liveness_ends(self):
+        bridge, scope, _, resources, _, _ = self.make_bridge(guarded_data=True)
+        owner = SimpleNamespace(require_current=Mock(return_value=None), confirm_transfer=bridge.confirm_transfer,
+                                observe_terminal=Mock(), confirm_terminal=Mock())
+        send = Mock(return_value=len(self.intent_bytes))
+        original_endpoint = type(bridge)._endpoint
+
+        def endpoint(current):
+            if current is bridge and send.called:
+                return None
+            return original_endpoint(current)
+
+        self.assertTrue(bridge.start())
+        try:
+            with (
+                patch.object(transport, "_native_calls", return_value=(send, Mock())),
+                patch.object(type(bridge), "_endpoint", endpoint),
+                patch.object(acquisition._ControlNative, "send_record") as control_send,
+            ):
+                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                with self.assertRaises(installed_client.OrdinaryInstalledClientTransferUncertain):
+                    driver.run(())
+                send.assert_called_once()
+                control_send.assert_not_called()
+            self.assertTrue(bridge.socket_closed(resources.data))
+            self.assertTrue(resources.data_peer.live())
+            self.assertFalse(bridge.normally_retired(resources.data))
+            owner.observe_terminal.assert_not_called()
+            owner.confirm_terminal.assert_not_called()
+        finally:
+            closed = bridge.close()
+        self.assertTrue(closed)
+        self.assertFalse(resources.data_peer.live())
+
+    def test_joined_post_confirmation_interruption_only_retires_data_socket(self):
+        bridge, scope, grant, resources, issuer, data_peer = self.make_bridge(guarded_data=True)
+        interruption = KeyboardInterrupt("fixture terminal interruption")
+        owner = SimpleNamespace(
+            require_current=bridge.require_current, confirm_transfer=bridge.confirm_transfer,
+            observe_terminal=Mock(side_effect=lambda *args, **kw: self.observe_live_terminal(scope, *args, **kw)),
+            confirm_terminal=Mock(side_effect=interruption),
+        )
+        self.assertTrue(bridge.start())
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                exchange = pool.submit(self.issuer_exchange, issuer, data_peer, grant, stop_after_transfer=False)
+                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    driver.run(())
+                self.assertIs(caught.exception, interruption)
+                exchange.result(timeout=3)
+            self.assertTrue(bridge._state._confirmed_reported)
+            self.assertTrue(bridge.socket_closed(resources.data))
+            self.assertFalse(bridge.normally_retired(resources.data))
+            self.assertTrue(resources.data_peer.live())
+        finally:
+            self.assertTrue(bridge.close())
 
     def issuer_exchange(self, issuer, data_peer, grant, *, stop_after_transfer):
         pre = acquisition._decode_wire(acquisition._PRE_CHALLENGE, issuer.recv(2049))
@@ -6942,6 +7380,49 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                     self.assertTrue(bridge.close())
                 self.assertFalse(bridge._monitor.is_alive())
                 self.assertTrue(all(acquisition._closed_fd(fd) for fd in resources.numbers()))
+
+    def test_monitor_accepts_stop_after_normal_guarded_retirement(self):
+        bridge, scope, grant, resources, issuer, data_peer = self.make_bridge(guarded_data=True)
+        owner = SimpleNamespace(
+            require_current=bridge.require_current, confirm_transfer=bridge.confirm_transfer,
+            observe_terminal=Mock(side_effect=lambda *args, **kw: self.observe_live_terminal(scope, *args, **kw)),
+            confirm_terminal=Mock(return_value=None),
+        )
+        self.assertTrue(bridge.start())
+        retired = {resources.data_pin.number, resources.data_peer.number}
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                reply = pool.submit(self.issuer_exchange, issuer, data_peer, grant, stop_after_transfer=False)
+                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+                self.assertIs(driver.run(()), installed_client._InstalledOutcome.COMPLETED)
+                reply.result(timeout=3)
+            self.assertIs(bridge._data_disposition, acquisition._DataDisposition.VOID)
+            self.assertTrue(bridge.normally_retired(resources.data))
+            stop = self.packet(acquisition._STOP, {
+                "version": 1, "kind": "stop", "phase": "async_stop",
+                **{key: grant[key] for key in acquisition._LINEAGE},
+                "state_sequence": 7, "stopped_boottime_ns": acquisition._boottime(),
+                "reason_code": "approval_revoked",
+                "retired_send_fence_sha256": acquisition._NO_FENCE,
+            })
+            receive_record = acquisition._ControlNative.receive_record
+            with patch.object(acquisition._ControlNative, "receive_record", autospec=True,
+                              side_effect=receive_record) as receive:
+                issuer.sendall(stop)
+                self.assertTrue(scope.stop.wait(1))
+                self.assertIs(bridge._state.phase, acquisition._ControlPhase.STOPPED)
+                self.assertFalse(bridge.normally_retired(resources.data))
+                bridge._monitor.join(timeout=1)
+                self.assertFalse(bridge._monitor.is_alive())
+            with patch.object(acquisition, "_closed_fd", wraps=acquisition._closed_fd) as probe:
+                self.assertTrue(bridge.close())
+            receive.assert_called_once_with(
+                bridge._native, resources.control_pin.number, bridge._custody, resources.numbers() - retired,
+                grant=False,
+            )
+            self.assertTrue(retired.isdisjoint(call.args[0] for call in probe.call_args_list))
+        finally:
+            self.assertTrue(bridge.close())
 
     def test_foreign_monitor_close_and_currentness_do_not_touch_owner(self):
         bridge, scope, _, resources, _, _ = self.make_bridge()
@@ -7030,7 +7511,9 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
             self.assertIsNotNone(bridge._state.begin_pre(scope.approval, "37" * 32, stamp))
             self.assertLess(bridge._monitor_deadline(), scope.approval.deadline_boottime_ns)
             self.assertEqual(bridge._monitor_deadline(), bridge._state._cutoff)
-            with patch.object(acquisition._ControlNative, "receive_record", return_value=None) as receive:
+            with patch.object(type(bridge), "_is_monitor", return_value=True), patch.object(
+                acquisition._ControlNative, "receive_record", return_value=None,
+            ) as receive:
                 self.assertFalse(bridge._monitor_record())
                 receive.assert_called_once()
             bridge._close_deadline = stamp + 1
@@ -7105,7 +7588,9 @@ class OrdinaryInstalledAcquisitionControlTests(unittest.TestCase):
                     current = SimpleNamespace(payload=self.packet(acquisition._CURRENT, fields))
                     bridge._closing = closing
                     try:
-                        with patch.object(type(bridge), "_monitor_pins_live", return_value=True), patch.object(
+                        with patch.object(type(bridge), "_is_monitor", return_value=True), patch.object(
+                            type(bridge), "_monitor_pins_live", return_value=True,
+                        ), patch.object(
                             acquisition._ControlNative, "receive_record", return_value=current,
                         ), patch.object(acquisition._ControlNative, "poll_once", return_value=readiness) as quiet, patch.object(
                             type(bridge), "_handle_ready", return_value=False,
@@ -7571,6 +8056,67 @@ class OrdinaryInstalledClientLifecycleTests(unittest.TestCase):
         self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(parse_ordinary_launch_args(())))
         self.assertEqual(peer.recv(128), b"")
         self.assert_installed_error(installed_client.OrdinaryInstalledClientRefused, driver.run, ())
+
+    def test_guarded_final_close_separates_terminal_refusal_from_lost_custody(self):
+        for disposition in ("normal", "stop", "expired", "stop_during_readback", "unknown"):
+            with self.subTest(disposition=disposition):
+                self.clock.return_value = 100
+                _, owner, scope, completion, peer = self.make_driver()
+                retirement = SimpleNamespace(
+                    check_connection=Mock(return_value=True),
+                    change_sender=Mock(return_value=True),
+                    close_sender=Mock(),
+                    close_parent=Mock(),
+                    socket_closed=Mock(return_value=disposition != "unknown"),
+                    normally_retired=Mock(),
+                )
+                scope = replace(scope, data_retirement=retirement)
+                driver = installed_client._InstalledOrdinaryClient(scope, owner)
+
+                def close_parent(connection, approval, receipt, exited_normally):
+                    owner.confirm_terminal.assert_called_once_with(completion)
+                    self.assertIs(driver._phase, installed_client._Phase.RETIRING)
+                    self.assertIs(connection, scope.connection)
+                    self.assertIs(approval, scope.approval)
+                    self.assertIs(receipt, owner.observe_terminal.call_args.args[0])
+                    self.assertIs(exited_normally, True)
+                    if disposition == "stop":
+                        scope.stop.set()
+                    elif disposition == "expired":
+                        self.clock.return_value = self.deadline
+                    connection.close()
+                    return True
+
+                def normally_retired(_connection):
+                    if disposition == "stop_during_readback":
+                        scope.stop.set()
+                        return True
+                    return not scope.stop.is_set() and self.clock.return_value < self.deadline
+
+                retirement.close_parent.side_effect = close_parent
+                retirement.normally_retired.side_effect = normally_retired
+                if disposition == "normal":
+                    self.assertIs(self.run_driver(driver), installed_client._InstalledOutcome.COMPLETED)
+                elif disposition == "unknown":
+                    self.assert_installed_error(
+                        installed_client.OrdinaryInstalledClientCloseUncertain, self.run_driver, driver,
+                    )
+                    retirement.normally_retired.assert_not_called()
+                else:
+                    self.assert_installed_error(
+                        installed_client.OrdinaryInstalledClientTerminalUncertain, self.run_driver, driver,
+                    )
+
+                retirement.close_parent.assert_called_once()
+                retirement.close_sender.assert_not_called()
+                self.assertEqual(scope.connection.fileno(), -1)
+                self.assertEqual(peer.recv(128), encode_ordinary_launch_intent(scope.approval.intent))
+                self.assertEqual(peer.recv(128), b"")
+                self.assertIs(
+                    driver._phase,
+                    installed_client._Phase.QUARANTINED if disposition == "unknown" else installed_client._Phase.CLOSED,
+                )
+                self.assertIs(driver._scope, scope if disposition == "unknown" else None)
 
     def test_callback_return_must_be_exact_none_before_send(self):
         driver, owner, scope, _, peer = self.make_driver()

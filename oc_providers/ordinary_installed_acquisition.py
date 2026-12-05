@@ -1,5 +1,6 @@
 """Acquire an ordinary launch from the authenticated installed issuer."""
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 import ctypes
@@ -491,12 +492,13 @@ class _UnixAddress(ctypes.Structure):
 class _ReceiveCustody:
     """A sticky state owned by the short-lived installed acquisition."""
 
-    __slots__ = ("_pending", "_quarantined", "record")
+    __slots__ = ("_pending", "_quarantined", "record", "pending_connection")
 
     def __init__(self):
         self._pending = False
         self._quarantined = False
         self.record: _ReceivedRecord | None = None
+        self.pending_connection: socket.socket | None = None
 
     @property
     def quarantined(self) -> bool:
@@ -544,8 +546,12 @@ def _collect_rights(control: bytes, exposed: list[int]) -> bool | None:
     return supported and rights_count <= 1
 
 
-def _close_raw(fd: int, custody: _ReceiveCustody) -> None:
+def _close_raw(fd: int, custody: _ReceiveCustody, *, verify_owner: Callable[[], None] | None = None) -> None:
+    if verify_owner is not None:
+        verify_owner()
     if _close_once(fd, custody):
+        if verify_owner is not None:
+            verify_owner()
         _verify_closed_fd(fd, custody)
 
 
@@ -622,6 +628,7 @@ class _ReceivedRecord:
             return None
         try:
             connection = socket.socket(fileno=fd)
+            self._custody.pending_connection = connection
             self._raw_fd = None
             self._custody.record = None
             self._custody.settled()
@@ -667,11 +674,14 @@ def _socket_endpoint(connection: socket.socket) -> bool:
     return True
 
 
-def _close_adopted(connection: socket.socket, fd: int | None, custody: _ReceiveCustody) -> None:
+def _close_adopted(connection: socket.socket, fd: int | None, custody: _ReceiveCustody,
+                   *, verify_owner: Callable[[], None] | None = None) -> None:
     try:
         if not _native_fd(fd) or connection.fileno() != fd:
             custody.quarantine()
             return
+        if verify_owner is not None:
+            verify_owner()
         connection.close()
     except OSError:
         custody.quarantine()
@@ -679,6 +689,8 @@ def _close_adopted(connection: socket.socket, fd: int | None, custody: _ReceiveC
     except BaseException:
         custody.quarantine()
         raise
+    if verify_owner is not None:
+        verify_owner()
     if connection.fileno() == -1:
         _verify_closed_fd(fd, custody)
     else:
@@ -958,6 +970,7 @@ def _open_issuer_socket(custody: _ReceiveCustody) -> socket.socket | None:
     except OSError:
         custody.settled()
         return None
+    custody.pending_connection = connection
     custody.settled()
     return connection
 
@@ -1383,21 +1396,32 @@ def _pinned_socket(connection: socket.socket, pin: _DescriptorPin) -> bool:
         return False
 
 
+class _DataDisposition(Enum):
+    LIVE = auto()
+    SOCKET_CLOSED = auto()
+    VOID = auto()
+    UNKNOWN = auto()
+
+
 class _RemoteEntryCurrentness:
     """Only the monitor reads control; only the creator sends challenges or retires custody."""
 
     __slots__ = (
         "_native", "_resources", "_custody", "_state", "_condition", "_pid", "_creator",
         "_monitor", "_started", "_active", "_closing", "_close_deadline", "_closed",
-        "_start_uncertain", "_interruption", "_inspection",
+        "_start_uncertain", "_interruption", "_inspection", "_guarded_data", "_data_disposition",
+        "_retiring_data", "_normal_retirement", "_data_exported",
     )
 
     def __init__(self, native: _ControlNative, resources: _ControlResources,
-                 custody: _ReceiveCustody, state: _CurrentnessState):
+                 custody: _ReceiveCustody, state: _CurrentnessState, *, guarded_data: bool = False):
         self._native, self._resources, self._custody, self._state = native, resources, custody, state
         self._condition = Condition()
         # Competing procfs opens must not reuse a descriptor before close readback.
         self._inspection = Lock()
+        self._guarded_data = guarded_data
+        self._data_disposition = _DataDisposition.LIVE
+        self._retiring_data = self._normal_retirement = self._data_exported = False
         self._pid, self._creator = os.getpid(), current_thread()
         self._started = self._active = self._closing = self._closed = False
         self._start_uncertain = False
@@ -1423,7 +1447,7 @@ class _RemoteEntryCurrentness:
     def _endpoint(self) -> tuple[int, int] | None:
         self._require_creator()
         resources = self._resources
-        if not resources.wake.live():
+        if self._data_disposition is not _DataDisposition.LIVE or not resources.wake.live():
             return None
         with self._inspection:
             if not self._control_current() or not _current_bound_peer(
@@ -1431,6 +1455,130 @@ class _RemoteEntryCurrentness:
             ):
                 return None
         return resources.data_pin.device, resources.data_pin.inode
+
+    def _owns_data(self, connection: socket.socket) -> bool:
+        return self._is_creator() and self._guarded_data and connection is self._resources.data
+
+    def check_connection(self, connection: socket.socket, approval: _EntryApproval, /) -> bool:
+        # Local custody can return from the sender even after the issuer has stopped.
+        return (
+            self._owns_data(connection) and approval is self._state._approval and not self._closing
+            and not self._retiring_data and self._data_disposition is _DataDisposition.LIVE
+            and _pinned_socket(connection, self._resources.data_pin)
+        )
+
+    def socket_closed(self, connection: socket.socket, /) -> bool:
+        return (
+            self._owns_data(connection)
+            and self._data_disposition in (_DataDisposition.SOCKET_CLOSED, _DataDisposition.VOID)
+            and connection.fileno() == -1
+        )
+
+    def normally_retired(self, connection: socket.socket, /) -> bool:
+        if not self.socket_closed(connection) or self._data_disposition is not _DataDisposition.VOID:
+            return False
+        with self._condition:
+            return (
+                self._normal_retirement and not self._state.stop.is_set()
+                and self._state._observed_at <= _boottime() < self._state._lease_deadline()
+            )
+
+    def change_sender(self, connection: socket.socket, approval: _EntryApproval, /, *, exported: bool) -> bool:
+        if self._data_exported is exported or not self.check_connection(connection, approval):
+            return False
+        self._require_creator()
+        self._data_exported = exported
+        return True
+
+    def close_sender(self, connection: socket.socket, /) -> bool:
+        return self._owns_data(connection) and self._data_exported and self._close_data(None)
+
+    def close_parent(self, connection: socket.socket, approval: _EntryApproval,
+                     receipt: _EntryTransferReceipt | None, exited_normally: bool, /) -> bool:
+        if not self._owns_data(connection) or approval is not self._state._approval or self._data_exported:
+            return False
+        return self._close_data(receipt if exited_normally else None)
+
+    def _lose_data_custody(self) -> bool:
+        self._data_disposition = _DataDisposition.UNKNOWN
+        self._custody.quarantine()
+        with self._condition:
+            self._refuse()
+        return False
+
+    def _close_data(self, normal_receipt: _EntryTransferReceipt | None) -> bool:
+        if self._retiring_data or self._closing or self._data_disposition is not _DataDisposition.LIVE:
+            return False
+        self._retiring_data = True
+        try:
+            deadline = _boottime() + _CALLBACK_NS
+            if not self._inspection.acquire(timeout=_CALLBACK_NS / 1_000_000_000):
+                return self._lose_data_custody()
+            try:
+                if not self._is_creator():
+                    return False
+                if _remaining_poll_ms(_boottime(), deadline) is None:
+                    return self._lose_data_custody()
+                return self._finish_data_close(normal_receipt)
+            finally:
+                self._inspection.release()
+        except BaseException as interruption:
+            with suppress(BaseException):
+                if self._is_creator():
+                    self._lose_data_custody()
+            interruption.__suppress_context__ = True
+            raise
+        finally:
+            if self._is_creator():
+                self._retiring_data = False
+
+    def _normal_close_current(self, receipt: _EntryTransferReceipt) -> bool:
+        with self._condition:
+            return (
+                self._state.phase is _ControlPhase.CONFIRMED and self._state._confirmed_reported
+                and receipt is self._state._receipt and self._state._live(_boottime())
+            )
+
+    def _close_data_socket(self) -> bool:
+        resources = self._resources
+        if not _pinned_socket(resources.data, resources.data_pin):
+            return self._lose_data_custody()
+        self._require_creator()
+        _close_adopted(resources.data, resources.data_pin.number, self._custody, verify_owner=self._require_creator)
+        self._require_creator()
+        if self._custody.quarantined:
+            return self._lose_data_custody()
+        self._data_disposition = _DataDisposition.SOCKET_CLOSED
+        return True
+
+    def _close_data_peer(self) -> bool:
+        self._retire_pin(self._resources.data_peer)
+        self._require_creator()
+        if self._custody.quarantined:
+            return self._lose_data_custody()
+        self._data_disposition = _DataDisposition.VOID
+        return True
+
+    def _finish_data_close(self, normal_receipt: _EntryTransferReceipt | None) -> bool:
+        if self._custody.quarantined:
+            return self._lose_data_custody()
+        if not self._close_data_socket():
+            return False
+        if normal_receipt is None or not self._normal_close_current(normal_receipt):
+            return True
+        if not self._close_data_peer():
+            return False
+        self._normal_retirement = self._normal_close_current(normal_receipt)
+        return True
+
+    def _protected_numbers(self) -> frozenset[int]:
+        resources = self._resources
+        live = {resources.control_pin.number, resources.control_peer.number, resources.wake.number}
+        if self._data_disposition is _DataDisposition.LIVE:
+            live.add(resources.data_pin.number)
+        if self._data_disposition in (_DataDisposition.LIVE, _DataDisposition.SOCKET_CLOSED):
+            live.add(resources.data_peer.number)
+        return frozenset(live)
 
     def _control_current(self) -> bool:
         resources = self._resources
@@ -1521,9 +1669,14 @@ class _RemoteEntryCurrentness:
         return self._monitor_record()
 
     def _monitor_record(self) -> bool:
-        packet = self._native.receive_record(
-            self._resources.control_pin.number, self._custody, self._resources.numbers(), grant=False,
-        )
+        if not self._is_monitor():
+            return False
+        with self._inspection:
+            if not self._is_monitor() or self._data_disposition is _DataDisposition.UNKNOWN:
+                return False
+            packet = self._native.receive_record(
+                self._resources.control_pin.number, self._custody, self._protected_numbers(), grant=False,
+            )
         if packet is None or not self._monitor_pins_live():
             return False
         with self._condition:
@@ -1654,11 +1807,15 @@ class _RemoteEntryCurrentness:
     def _retire_control(self) -> None:
         resources = self._resources
         if _pinned_socket(resources.control, resources.control_pin):
-            _close_adopted(resources.control, resources.control_pin.number, self._custody)
+            self._require_creator()
+            _close_adopted(resources.control, resources.control_pin.number, self._custody,
+                           verify_owner=self._require_creator)
         else:
             self._custody.quarantine()
         for pin in (resources.control_peer, resources.wake):
             self._retire_pin(pin)
+        if self._guarded_data:
+            return
         if resources.data.fileno() != -1 or not _closed_fd(resources.data_pin.number):
             self._custody.quarantine()
             return
@@ -1666,14 +1823,38 @@ class _RemoteEntryCurrentness:
 
     def _retire_pin(self, pin: _DescriptorPin) -> None:
         if pin.live():
-            _close_raw(pin.number, self._custody)
+            _close_raw(pin.number, self._custody, verify_owner=self._require_creator)
         else:
             self._custody.quarantine()
 
-    def close(self) -> bool:
+    def _quiesce_reader(self) -> bool:
+        if self._start_uncertain:
+            return False
+        if self._monitor.ident is not None:
+            self._wake_and_join()
+        self._require_creator()
+        if self._monitor.is_alive():
+            self._custody.quarantine()
+            return False
+        return True
+
+    def _finish_guarded_data(self, bootstrap_failed: bool) -> None:
+        if self._custody.quarantined or self._data_disposition is _DataDisposition.UNKNOWN:
+            self._lose_data_custody()
+            return
+        if self._data_disposition is _DataDisposition.LIVE:
+            if not bootstrap_failed or self._data_exported:
+                self._lose_data_custody()
+                return
+            if not self._close_data_socket():
+                return
+        if self._data_disposition is _DataDisposition.SOCKET_CLOSED:
+            self._close_data_peer()
+
+    def close(self, *, bootstrap_failed: bool = False) -> bool:
         self._require_creator()
         with self._condition:
-            if self._active:
+            if self._active or self._retiring_data:
                 self._refuse()
                 return False
             if self._closing:
@@ -1683,15 +1864,12 @@ class _RemoteEntryCurrentness:
             self._state.stop.set()
             self._condition.notify_all()
         try:
-            if self._monitor.ident is not None:
-                self._wake_and_join()
-            elif self._start_uncertain:
+            if not self._quiesce_reader():
                 return False
-            self._require_creator()
-            if self._monitor.is_alive():
-                self._custody.quarantine()
-                return False
+            if self._guarded_data:
+                self._finish_guarded_data(bootstrap_failed)
             self._retire_control()
+            self._require_creator()
             self._closed = True
         except BaseException as interruption:
             if self._is_creator():
@@ -1700,6 +1878,8 @@ class _RemoteEntryCurrentness:
             raise
         with self._condition:
             self._raise_monitor_interruption()
+        if not self._custody.quarantined:
+            _release_process_owner(self)
         return not self._custody.quarantined
 
     def _wake_and_join(self) -> None:
@@ -1741,6 +1921,7 @@ class _BootstrapHandoff:
         return _InstalledEntryScope(
             self.connection, self.approval, self.expected_attempt_id, self.stop, self.workspace_id,
             self.seat_id, self.foreground_generation, self.boot_id, self.resume_epoch, self.invocation_sha256,
+            data_retirement=self.currentness,
         )
 
 
@@ -1754,16 +1935,17 @@ class _BootstrapOwned:
     bridge: _RemoteEntryCurrentness | None = None
     control_fd: int | None = None
     data_fd: int | None = None
+    custody: _ReceiveCustody | None = None
 
     def retire(self, custody: _ReceiveCustody) -> None:
+        if self.bridge is not None:
+            if not self.bridge.close(bootstrap_failed=True):
+                custody.quarantine()
+            return
         if custody.record is not None:
             custody.record.close_unclaimed()
         if self.data is not None:
             _retire_bootstrap_socket(self.data, self.data_fd, self.data_peer, custody)
-        if self.bridge is not None:
-            if not self.bridge.close():
-                custody.quarantine()
-            return
         if self.control is not None:
             _retire_bootstrap_socket(self.control, self.control_fd, self.control_peer, custody)
         for peer in (self.control_peer, self.data_peer):
@@ -1771,6 +1953,8 @@ class _BootstrapOwned:
                 _retire_bootstrap_pin(peer.process_pin, custody)
         if self.wake is not None:
             _retire_bootstrap_pin(self.wake, custody)
+        if not custody.quarantined:
+            _release_process_owner(self)
 
 
 def _retire_bootstrap_socket(
@@ -1820,6 +2004,17 @@ def _bootstrap_wake(native: _ControlNative, protected: frozenset[int], custody: 
 _PROCESS_PID = os.getpid()
 _PROCESS_LOCK = Lock()
 _PROCESS_USED = False
+_PROCESS_OWNED: _BootstrapOwned | None = None
+
+
+def _release_process_owner(owner: _BootstrapOwned | _RemoteEntryCurrentness) -> None:
+    global _PROCESS_OWNED
+    if os.getpid() != _PROCESS_PID:
+        return
+    with _PROCESS_LOCK:
+        retained = _PROCESS_OWNED
+        if retained is not None and (owner is retained or owner is retained.bridge):
+            _PROCESS_OWNED = None
 
 
 class _InstalledAcquisition:
@@ -1841,22 +2036,23 @@ class _InstalledAcquisition:
     def _is_creator(self) -> bool:
         return os.getpid() == self._pid == _PROCESS_PID and current_thread() is self._creator
 
-    def _claim(self) -> None:
-        global _PROCESS_USED
+    def _claim(self) -> _BootstrapOwned:
+        global _PROCESS_USED, _PROCESS_OWNED
         if not self._is_creator():
             raise OrdinaryInstalledClientRefused() from None
         if self._active:
             self._custody.quarantine()
             raise OrdinaryInstalledClientRefused() from None
         with _PROCESS_LOCK:
-            if _PROCESS_USED or self._custody.quarantined:
+            if _PROCESS_USED or _PROCESS_OWNED is not None or self._custody.quarantined:
                 raise OrdinaryInstalledClientRefused() from None
             _PROCESS_USED = True
+            _PROCESS_OWNED = owned = _BootstrapOwned(custody=self._custody)
             self._active = True
+            return owned
 
     def acquire(self, argv: tuple[str, ...], /) -> _BootstrapHandoff:
-        self._claim()
-        owned = _BootstrapOwned()
+        owned = self._claim()
         try:
             handoff = self._assemble(argv, owned)
         except Exception:
@@ -1889,6 +2085,7 @@ class _InstalledAcquisition:
         owned.control = _connect_protected_issuer(native, self._expectation.path, self._custody, deadline)
         if owned.control is None:
             return None
+        self._custody.pending_connection = None
         owned.control_fd = owned.control.fileno()
         owned.control_peer = self._authenticate(native, owned.control, frozenset())
         if owned.control_peer is None:
@@ -1903,6 +2100,7 @@ class _InstalledAcquisition:
         owned.data = record.adopt()
         if owned.data is None:
             return None
+        self._custody.pending_connection = None
         return self._prepare_handoff(native, owned, grant, deadline)
 
     def _authenticate(self, native: _ControlNative, connection: socket.socket, protected: frozenset[int]):
@@ -1932,7 +2130,7 @@ class _InstalledAcquisition:
             owned.control, owned.data, control_peer, owned.data_peer, self._expectation, owned.wake,
         )
         state = _CurrentnessState(scope.approval, grant, deadline, _boottime())
-        owned.bridge = _RemoteEntryCurrentness(native, resources, self._custody, state)
+        owned.bridge = _RemoteEntryCurrentness(native, resources, self._custody, state, guarded_data=True)
         if not owned.bridge.start():
             return None
         return _BootstrapHandoff(
