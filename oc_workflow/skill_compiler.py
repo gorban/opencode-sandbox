@@ -41,6 +41,8 @@ MAX_COMPILED_SKILL_LINES = 1_200
 MAX_PLAN_DATA_BYTES = 32_768
 WORKFLOW_SKILL_DIR_PREFIX = "wf-"
 
+_PROVENANCE_BUILT_IN = "built-in"
+
 SkillSourceProvenance = Literal[
     "built-in",
     "operator-authored",
@@ -48,12 +50,14 @@ SkillSourceProvenance = Literal[
     "proposed-by-o",
 ]
 ALLOWED_SKILL_SOURCE_PROVENANCES: frozenset[str] = frozenset(
-    {"built-in", "operator-authored", "operator-edited", "proposed-by-o"}
+    {_PROVENANCE_BUILT_IN, "operator-authored", "operator-edited", "proposed-by-o"}
 )
 
 _UTF8 = "utf-8"
 _NONE_TOKEN = "none"
 _WAVE1_NA_TOKEN = "n/a (wave1)"
+_WAVE1_SEMANTICS = "wave1-statechart-v1"
+_WAVE2_SEMANTICS = "wave2-statechart-v1"
 _FRONTMATTER_DELIM = "---"
 _MERMAID_OPEN = "```mermaid"
 _MERMAID_CLOSE = "```"
@@ -63,13 +67,15 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _K_WORKFLOW_ID = "workflow_id"
 _K_WORKFLOW_REV = "workflow_rev"
 _K_SEMANTICS_VERSION = "semantics_version"
+_K_ROUTE_KIND = "route_kind"
 _K_SOURCE_PROVENANCE = "source_provenance"
 _K_WORKFLOW_PLAN_DIGEST = "workflow_plan_digest"
+_K_STAGE_CONTRACTS_DIGEST = "stage_contracts_digest"
+_K_ROUTE_POOLS_DIGEST = "route_pools_digest"
 _K_WORKFLOW_DESCRIPTION = "workflow_description"
 _K_PLAN_DATA_SHA256 = "plan_data_sha256"
 _K_PLAN_DIGEST = "plan_digest"
 _K_SKILL_SHA256 = "skill_sha256"
-_PROVENANCE_BUILT_IN = "built-in"
 _BOOL_TRUE = "true"
 _BOOL_FALSE = "false"
 
@@ -176,15 +182,15 @@ _SEC1_FIELD_PATTERNS: dict[str, re.Pattern[str]] = {
     _K_WORKFLOW_ID: _WORKFLOW_ID_SPLIT_RE,
     _K_WORKFLOW_REV: re.compile(r"^[1-9][0-9]*$", re.ASCII),
     _K_SEMANTICS_VERSION: re.compile(r"^(?:wave1-statechart-v1|wave2-statechart-v1)$", re.ASCII),
-    "route_kind": re.compile(r"^(?:synthetic|live)$", re.ASCII),
+    _K_ROUTE_KIND: re.compile(r"^(?:synthetic|live)$", re.ASCII),
     "autonomy": re.compile(r"^(?:observe_only|nudge_bounded|orchestrator_signal)$", re.ASCII),
     _K_SOURCE_PROVENANCE: re.compile(
         r"^(?:built-in|operator-authored|operator-edited|proposed-by-o)$", re.ASCII
     ),
     _K_WORKFLOW_PLAN_DIGEST: _HEX64_RE,
     "spec_digest": _HEX64_RE,
-    "stage_contracts_digest": re.compile(r"^(?:[0-9a-f]{64}|n/a \(wave1\))$", re.ASCII),
-    "route_pools_digest": re.compile(r"^(?:[0-9a-f]{64}|n/a \(wave1\))$", re.ASCII),
+    _K_STAGE_CONTRACTS_DIGEST: re.compile(r"^(?:[0-9a-f]{64}|n/a \(wave1\))$", re.ASCII),
+    _K_ROUTE_POOLS_DIGEST: re.compile(r"^(?:[0-9a-f]{64}|n/a \(wave1\))$", re.ASCII),
     _K_PLAN_DATA_SHA256: _HEX64_RE,
     "survives_restart": re.compile(r"^(?:true|false)$", re.ASCII),
 }
@@ -478,13 +484,13 @@ def _render_section1(
         (_K_WORKFLOW_ID, plan.workflow_id),
         (_K_WORKFLOW_REV, str(plan.workflow_rev)),
         (_K_SEMANTICS_VERSION, plan.semantics_version),
-        ("route_kind", plan.route_kind),
+        (_K_ROUTE_KIND, plan.route_kind),
         ("autonomy", autonomy),
         (_K_SOURCE_PROVENANCE, source_provenance),
         (_K_WORKFLOW_PLAN_DIGEST, plan.workflow_plan_digest),
         ("spec_digest", plan.spec_digest),
-        ("stage_contracts_digest", contracts_digest),
-        ("route_pools_digest", pools_digest),
+        (_K_STAGE_CONTRACTS_DIGEST, contracts_digest),
+        (_K_ROUTE_POOLS_DIGEST, pools_digest),
         (_K_PLAN_DATA_SHA256, plan_data_sha256),
         ("survives_restart", survives),
     )
@@ -673,12 +679,79 @@ def _validate_frontmatter_and_banner(
         )
 
 
+def _check_sec1_expected_pins(
+    values: dict[str, str],
+    *,
+    expected_semantics_version: str | None,
+    expected_source_provenance: str | None,
+    expected_plan_data_sha256: str | None,
+) -> None:
+    for field, expected in (
+        (_K_SEMANTICS_VERSION, expected_semantics_version),
+        (_K_SOURCE_PROVENANCE, expected_source_provenance),
+        (_K_PLAN_DATA_SHA256, expected_plan_data_sha256),
+    ):
+        if expected is not None and not hmac.compare_digest(values[field], expected):
+            raise WorkflowPolicyError(
+                ERR_SKILL_GRAMMAR_VIOLATION,
+                f"Section 1 {field} disagrees with expected_{field}",
+            )
+
+
+def _validate_sec1_cross_fields(
+    values: dict[str, str],
+    *,
+    expected_workflow_id: str,
+    expected_plan_digest: str,
+    expected_semantics_version: str | None,
+    expected_source_provenance: str | None,
+    expected_plan_data_sha256: str | None,
+) -> str:
+    if values[_K_WORKFLOW_ID] != expected_workflow_id or not hmac.compare_digest(
+        values[_K_WORKFLOW_PLAN_DIGEST], expected_plan_digest
+    ):
+        raise WorkflowPolicyError(
+            ERR_SKILL_GRAMMAR_VIOLATION,
+            "Section 1 identity fields disagree with expected workflow_id or plan_digest",
+        )
+    validate_skill_source_provenance(expected_workflow_id, values[_K_SOURCE_PROVENANCE])
+    sem = values[_K_SEMANTICS_VERSION]
+    if sem == _WAVE1_SEMANTICS:
+        if (
+            values[_K_ROUTE_KIND] != "synthetic"
+            or values[_K_STAGE_CONTRACTS_DIGEST] != _WAVE1_NA_TOKEN
+            or values[_K_ROUTE_POOLS_DIGEST] != _WAVE1_NA_TOKEN
+        ):
+            raise WorkflowPolicyError(
+                ERR_SKILL_GRAMMAR_VIOLATION,
+                "Section 1 Wave 1 fields must use synthetic route_kind and n/a (wave1) digests",
+            )
+    elif (
+        _HEX64_RE.fullmatch(values[_K_STAGE_CONTRACTS_DIGEST]) is None
+        or _HEX64_RE.fullmatch(values[_K_ROUTE_POOLS_DIGEST]) is None
+    ):
+        raise WorkflowPolicyError(
+            ERR_SKILL_GRAMMAR_VIOLATION,
+            "Section 1 Wave 2 fields require 64-hex stage_contracts_digest and route_pools_digest",
+        )
+    _check_sec1_expected_pins(
+        values,
+        expected_semantics_version=expected_semantics_version,
+        expected_source_provenance=expected_source_provenance,
+        expected_plan_data_sha256=expected_plan_data_sha256,
+    )
+    return sem
+
+
 def _validate_sec1_block(
     body_lines: list[str],
     *,
     expected_workflow_id: str,
     expected_plan_digest: str,
-) -> None:
+    expected_semantics_version: str | None = None,
+    expected_source_provenance: str | None = None,
+    expected_plan_data_sha256: str | None = None,
+) -> str:
     if len(body_lines) < 3 or body_lines[0] != _SEC1_HEADER or body_lines[1] != _SEC1_SEP:
         raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 1 missing table header/separator")
     values: dict[str, str] = {}
@@ -697,45 +770,65 @@ def _validate_sec1_block(
         raise WorkflowPolicyError(
             ERR_SKILL_GRAMMAR_VIOLATION, "Section 1 missing required trust-pin fields"
         )
-    if values[_K_WORKFLOW_ID] != expected_workflow_id or not hmac.compare_digest(
-        values[_K_WORKFLOW_PLAN_DIGEST], expected_plan_digest
+    return _validate_sec1_cross_fields(
+        values,
+        expected_workflow_id=expected_workflow_id,
+        expected_plan_digest=expected_plan_digest,
+        expected_semantics_version=expected_semantics_version,
+        expected_source_provenance=expected_source_provenance,
+        expected_plan_data_sha256=expected_plan_data_sha256,
+    )
+
+
+def _validate_sec2_block(body_lines: list[str], *, semantics_version: str) -> None:
+    if semantics_version == _WAVE1_SEMANTICS:
+        if (
+            len(body_lines) != 2
+            or _SEC2_V1_CAPS_RE.fullmatch(body_lines[0]) is None
+            or _SEC2_V1_SHIP_RE.fullmatch(body_lines[1]) is None
+        ):
+            raise WorkflowPolicyError(
+                ERR_SKILL_GRAMMAR_VIOLATION, "Section 2 violates Wave 1 closed structure"
+            )
+        return
+    if (
+        len(body_lines) < 3
+        or _SEC2_V2_CAPS_RE.fullmatch(body_lines[0]) is None
+        or _SEC2_V2_SCOUT_RE.fullmatch(body_lines[1]) is None
+        or _SEC2_V2_PARALLEL_RE.fullmatch(body_lines[2]) is None
     ):
         raise WorkflowPolicyError(
-            ERR_SKILL_GRAMMAR_VIOLATION,
-            "Section 1 identity fields disagree with expected workflow_id or plan_digest",
+            ERR_SKILL_GRAMMAR_VIOLATION, "Section 2 violates Wave 2 closed structure"
+        )
+    expected_tail = [] if body_lines[2].endswith("`none`.") else list(_SEC2_PARALLEL_SUBBULLETS)
+    if body_lines[3:] != expected_tail:
+        raise WorkflowPolicyError(
+            ERR_SKILL_GRAMMAR_VIOLATION, "Section 2 parallel sub-bullets disagree with parallel_lanes"
         )
 
 
-def _validate_sec2_block(body_lines: list[str]) -> None:
-    if not body_lines:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 2 must not be empty")
-    for ln in body_lines:
-        if not (
-            _SEC2_V2_CAPS_RE.fullmatch(ln) is not None
-            or _SEC2_V2_SCOUT_RE.fullmatch(ln) is not None
-            or _SEC2_V2_PARALLEL_RE.fullmatch(ln) is not None
-            or ln in _SEC2_PARALLEL_SUBBULLETS
-            or _SEC2_V1_CAPS_RE.fullmatch(ln) is not None
-            or _SEC2_V1_SHIP_RE.fullmatch(ln) is not None
-        ):
-            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 2 line: {ln!r}")
-
-
-def _validate_sec3_block(body_lines: list[str]) -> None:
-    if len(body_lines) < 3 or body_lines[1] != _SEC3_SEP:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing table header/separator")
-    if body_lines[0] == _SEC3_HEADER_V2:
+def _extract_sec3_rows(body_lines: list[str], *, semantics_version: str) -> tuple[list[str], re.Pattern[str]]:
+    if semantics_version == _WAVE2_SEMANTICS:
+        if body_lines[0] != _SEC3_HEADER_V2:
+            raise WorkflowPolicyError(
+                ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Wave 2 Section 3 header: {body_lines[0]!r}"
+            )
         if len(body_lines) < 4 or body_lines[-2:] != list(_SEC3_POLICY_V2_BULLETS):
             raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing Wave 2 policy bullets")
-        rows = body_lines[2:-2]
-        row_re = _SEC3_V2_ROW_RE
-    elif body_lines[0] == _SEC3_HEADER_V1:
-        if body_lines[-1] != _SEC3_POLICY_V1_BULLET:
-            raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing Wave 1 policy bullet")
-        rows = body_lines[2:-1]
-        row_re = _SEC3_V1_ROW_RE
-    else:
-        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 3 header: {body_lines[0]!r}")
+        return body_lines[2:-2], _SEC3_V2_ROW_RE
+    if body_lines[0] != _SEC3_HEADER_V1:
+        raise WorkflowPolicyError(
+            ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Wave 1 Section 3 header: {body_lines[0]!r}"
+        )
+    if body_lines[-1] != _SEC3_POLICY_V1_BULLET:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing Wave 1 policy bullet")
+    return body_lines[2:-1], _SEC3_V1_ROW_RE
+
+
+def _validate_sec3_block(body_lines: list[str], *, semantics_version: str) -> None:
+    if len(body_lines) < 3 or body_lines[1] != _SEC3_SEP:
+        raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, "Section 3 missing table header/separator")
+    rows, row_re = _extract_sec3_rows(body_lines, semantics_version=semantics_version)
     for ln in rows:
         if row_re.fullmatch(ln) is None:
             raise WorkflowPolicyError(ERR_SKILL_GRAMMAR_VIOLATION, f"Invalid Section 3 row: {ln!r}")
@@ -800,8 +893,6 @@ def _validate_sec6_block(body_lines: list[str]) -> None:
 
 
 _SECTION_BLOCK_VALIDATORS: dict[str, Any] = {
-    _SEC2_HEADING: _validate_sec2_block,
-    _SEC3_HEADING: _validate_sec3_block,
     _SEC4_HEADING: _validate_sec4_block,
     _SEC5_HEADING: _validate_sec5_block,
     _SEC5_1_HEADING: _validate_sec5_1_block,
@@ -868,30 +959,40 @@ def _walk_and_validate_body(
     *,
     expected_workflow_id: str,
     expected_plan_digest: str,
-    expect_route_pool_guidance: bool,
-    expect_inbox_separation_guidance: bool,
+    expected_semantics_version: str | None,
+    expected_source_provenance: str | None,
+    expected_plan_data_sha256: str | None,
     expect_mermaid_fence: bool,
-    expect_oc_ui_guidance: bool,
+    options: SkillRenderOptions | None,
 ) -> None:
     sections = _split_body_sections(lines)
     expected = _expected_section_headings(
-        expect_route_pool_guidance=expect_route_pool_guidance,
-        expect_inbox_separation_guidance=expect_inbox_separation_guidance,
+        expect_route_pool_guidance=True if options is None else options.include_route_pool_guidance,
+        expect_inbox_separation_guidance=(
+            True if options is None else options.include_inbox_separation_guidance
+        ),
         expect_mermaid_fence=expect_mermaid_fence,
-        expect_oc_ui_guidance=expect_oc_ui_guidance,
+        expect_oc_ui_guidance=True if options is None else options.include_oc_ui_guidance,
     )
     if [heading for heading, _ in sections] != expected:
         raise WorkflowPolicyError(
             ERR_SKILL_GRAMMAR_VIOLATION,
             "Compiled SKILL.md section headings are missing, duplicated, or out of order",
         )
-    for heading, body_lines in sections:
-        if heading == _SEC1_HEADING:
-            _validate_sec1_block(
-                body_lines,
-                expected_workflow_id=expected_workflow_id,
-                expected_plan_digest=expected_plan_digest,
-            )
+    _, sec1_lines = sections[0]
+    semantics_version = _validate_sec1_block(
+        sec1_lines,
+        expected_workflow_id=expected_workflow_id,
+        expected_plan_digest=expected_plan_digest,
+        expected_semantics_version=expected_semantics_version,
+        expected_source_provenance=expected_source_provenance,
+        expected_plan_data_sha256=expected_plan_data_sha256,
+    )
+    for heading, body_lines in sections[1:]:
+        if heading == _SEC2_HEADING:
+            _validate_sec2_block(body_lines, semantics_version=semantics_version)
+        elif heading == _SEC3_HEADING:
+            _validate_sec3_block(body_lines, semantics_version=semantics_version)
         else:
             _SECTION_BLOCK_VALIDATORS[heading](body_lines)
 
@@ -902,10 +1003,11 @@ def verify_compiled_skill_invariants(
     expected_workflow_id: str,
     expected_plan_digest: str,
     expect_mermaid_fence: bool = True,
-    expect_route_pool_guidance: bool = True,
-    expect_inbox_separation_guidance: bool = True,
-    expect_oc_ui_guidance: bool = True,
     expected_canonical_bytes: bytes | None = None,
+    expected_semantics_version: str | None = None,
+    expected_source_provenance: str | None = None,
+    expected_plan_data_sha256: str | None = None,
+    options: SkillRenderOptions | None = None,
     max_bytes: int = MAX_COMPILED_SKILL_BYTES,
     max_lines: int = MAX_COMPILED_SKILL_LINES,
 ) -> None:
@@ -940,7 +1042,7 @@ def verify_compiled_skill_invariants(
         raise WorkflowPolicyError(
             ERR_SKILL_INVARIANT_VIOLATION, "Compiled SKILL.md contains forbidden fence, HTML, or URI"
         )
-    if "authored_inert" in text:
+    if "authored_inert:" in text:
         raise WorkflowPolicyError(
             ERR_SKILL_INVARIANT_VIOLATION, "Compiled SKILL.md must not contain authored_inert prose"
         )
@@ -953,10 +1055,11 @@ def verify_compiled_skill_invariants(
         lines,
         expected_workflow_id=expected_workflow_id,
         expected_plan_digest=expected_plan_digest,
-        expect_route_pool_guidance=expect_route_pool_guidance,
-        expect_inbox_separation_guidance=expect_inbox_separation_guidance,
+        expected_semantics_version=expected_semantics_version,
+        expected_source_provenance=expected_source_provenance,
+        expected_plan_data_sha256=expected_plan_data_sha256,
         expect_mermaid_fence=expect_mermaid_fence,
-        expect_oc_ui_guidance=expect_oc_ui_guidance,
+        options=options,
     )
 
     if expected_canonical_bytes is not None:
@@ -1021,10 +1124,11 @@ def compile_workflow_skill(
         expected_workflow_id=plan.workflow_id,
         expected_plan_digest=plan.workflow_plan_digest,
         expect_mermaid_fence=active_opts.include_mermaid_diagram,
-        expect_route_pool_guidance=active_opts.include_route_pool_guidance,
-        expect_inbox_separation_guidance=active_opts.include_inbox_separation_guidance,
-        expect_oc_ui_guidance=active_opts.include_oc_ui_guidance,
         expected_canonical_bytes=skill_bytes,
+        expected_semantics_version=plan.semantics_version,
+        expected_source_provenance=provenance,
+        expected_plan_data_sha256=plan_data_sha256,
+        options=active_opts,
         max_bytes=active_opts.max_bytes,
         max_lines=active_opts.max_lines,
     )

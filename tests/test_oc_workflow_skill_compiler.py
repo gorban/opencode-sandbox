@@ -285,7 +285,7 @@ class TestSkillCompilerCore(unittest.TestCase):
             ((base_text + "~~~\n").encode("utf-8"), ERR_SKILL_INVARIANT_VIOLATION, {}),
             ((base_text + "<script>x</script>\n").encode("utf-8"), ERR_SKILL_INVARIANT_VIOLATION, {}),
             ((base_text + "javascript:alert(1)\n").encode("utf-8"), ERR_SKILL_INVARIANT_VIOLATION, {}),
-            ((base_text + "authored_inert\n").encode("utf-8"), ERR_SKILL_INVARIANT_VIOLATION, {}),
+            ((base_text + "authored_inert: injected\n").encode("utf-8"), ERR_SKILL_INVARIANT_VIOLATION, {}),
             (base_text.encode("utf-8"), ERR_SKILL_GRAMMAR_VIOLATION, {"expect_mermaid_fence": False}),
             (b"---\nshort\n", ERR_SKILL_GRAMMAR_VIOLATION, {"expect_mermaid_fence": False}),
             (
@@ -382,13 +382,12 @@ class TestStatechartV2LockAndControllerIntegration(unittest.TestCase):
             BUILTIN_PRD_DELIVERY_PIPELINE_V2_SKILL_ID,
         )
         for bad_val in ('"user/external"', "123"):
+            bad_toml = _MINIMAL_USER_V2_TOML.replace(
+                "survives_restart = false\n",
+                f"survives_restart = false\norchestrator_skill = {bad_val}\n",
+            )
             with self.assertRaises(WorkflowSchemaError) as ctx:
-                compile_wave2_statechart_plan(
-                    _MINIMAL_USER_V2_TOML.replace(
-                        "survives_restart = false\n",
-                        f"survives_restart = false\norchestrator_skill = {bad_val}\n",
-                    )
-                )
+                compile_wave2_statechart_plan(bad_toml)
             self.assertEqual(ctx.exception.code, ERR_UNSUPPORTED_ORCHESTRATOR_SKILL)
 
         skill = compile_workflow_skill(base_plan, source_provenance="built-in")
@@ -629,14 +628,13 @@ class TestStatechartV2LockAndControllerIntegration(unittest.TestCase):
         }
         _validate_statechart_display_summary(body)
         bad_summary = req.display_summary.replace(skill.approval_binding_digest, "0" * 64)
+        bad_body = {
+            **body,
+            "display_summary": bad_summary,
+            "display_summary_sha256": hashlib.sha256(bad_summary.encode("utf-8")).hexdigest(),
+        }
         with self.assertRaises(InvalidRequest):
-            _validate_statechart_display_summary(
-                {
-                    **body,
-                    "display_summary": bad_summary,
-                    "display_summary_sha256": hashlib.sha256(bad_summary.encode("utf-8")).hexdigest(),
-                }
-            )
+            _validate_statechart_display_summary(bad_body)
 
         # Error branches in _format_skill_approval_line
         with self.assertRaises(WorkflowSchemaError):
@@ -823,6 +821,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
             # Wave 1 rejects plan_data_bytes
             w1 = compile_builtin_prd_delivery_pipeline()
             w1_lock = canonical_json_bytes(w1.to_lock_dict())
+            empty_pd_sha = hashlib.sha256(b"{}").hexdigest()
             with self.assertRaises(WorkflowStoreError) as ctx_w1_pd:
                 mgr.materialize_and_verify(
                     w1.workflow_plan_digest,
@@ -830,7 +829,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     expected_skill_sha256=w1.skill_sha256,
                     lock_json_bytes=w1_lock,
                     plan_data_bytes=b"{}",
-                    expected_plan_data_sha256=hashlib.sha256(b"{}").hexdigest(),
+                    expected_plan_data_sha256=empty_pd_sha,
                 )
             self.assertEqual(ctx_w1_pd.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
 
@@ -893,9 +892,10 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
         base_text = skill.skill_bytes.decode("utf-8")
 
         def _assert_grammar_fail(mutated: str, **kwargs: Any) -> None:
+            mutated_bytes = mutated.encode("utf-8")
             with self.assertRaises(WorkflowPolicyError) as ctx:
                 verify_compiled_skill_invariants(
-                    mutated.encode("utf-8"),
+                    mutated_bytes,
                     expected_workflow_id=plan.workflow_id,
                     expected_plan_digest=plan.workflow_plan_digest,
                     **kwargs,
@@ -974,9 +974,12 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
         w1 = compile_builtin_prd_delivery_pipeline()
         w1_skill = compile_workflow_skill(w1, source_provenance="built-in")
         w1_text = w1_skill.skill_bytes.decode("utf-8")
+        w1_bad_pol = w1_text.replace(
+            "- **Wave 1 synthetic containment:**", "- **Tampered:**", 1
+        ).encode("utf-8")
         with self.assertRaises(WorkflowPolicyError) as ctx_w1_pol:
             verify_compiled_skill_invariants(
-                w1_text.replace("- **Wave 1 synthetic containment:**", "- **Tampered:**", 1).encode("utf-8"),
+                w1_bad_pol,
                 expected_workflow_id=w1.workflow_id,
                 expected_plan_digest=w1.workflow_plan_digest,
             )
@@ -1116,6 +1119,192 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
         text = compiled.skill_bytes.decode("utf-8")
         self.assertIn("parallel_build:implement:subagent:Code-Search", text)
         self.assertIn("Impl-Summary", text)
+
+    def test_r3_regression_sec1_to_3_cross_field_and_lock_envelope_parity(self) -> None:
+        plan, skill = compile_builtin_prd_delivery_pipeline_v2_with_skill()
+        base_text = skill.skill_bytes.decode("utf-8")
+        w1 = compile_builtin_prd_delivery_pipeline()
+        w1_skill = compile_workflow_skill(w1, source_provenance="built-in")
+        w1_text = w1_skill.skill_bytes.decode("utf-8")
+
+        # 1. Spoofed source_provenance in Section 1 for builtin/* workflow fails closed
+        spoofed_prov = base_text.replace(
+            "| `source_provenance` | `built-in` |",
+            "| `source_provenance` | `operator-authored` |",
+            1,
+        ).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_prov:
+            verify_compiled_skill_invariants(
+                spoofed_prov,
+                expected_workflow_id=plan.workflow_id,
+                expected_plan_digest=plan.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_prov.exception.code, ERR_PROVENANCE_NAMESPACE_MISMATCH)
+
+        # 2. Wave 1/Wave 2 cross-field mismatches in Section 1
+        w1_live = w1_text.replace("| `route_kind` | `synthetic` |", "| `route_kind` | `live` |", 1).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_w1_live:
+            verify_compiled_skill_invariants(
+                w1_live,
+                expected_workflow_id=w1.workflow_id,
+                expected_plan_digest=w1.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_w1_live.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        w2_na = base_text.replace(
+            f"| `stage_contracts_digest` | `{plan.stage_contracts_digest}` |",
+            "| `stage_contracts_digest` | `n/a (wave1)` |",
+            1,
+        ).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_w2_na:
+            verify_compiled_skill_invariants(
+                w2_na,
+                expected_workflow_id=plan.workflow_id,
+                expected_plan_digest=plan.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_w2_na.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # 3. Optional constant-time pin checks (semantics_version, source_provenance, plan_data_sha256)
+        for bad_kw in (
+            {"expected_semantics_version": "wave1-statechart-v1"},
+            {"expected_source_provenance": "operator-authored"},
+            {"expected_plan_data_sha256": "0" * 64},
+        ):
+            with self.assertRaises(WorkflowPolicyError) as ctx_pin:
+                verify_compiled_skill_invariants(
+                    skill.skill_bytes,
+                    expected_workflow_id=plan.workflow_id,
+                    expected_plan_digest=plan.workflow_plan_digest,
+                    **bad_kw,
+                )
+            self.assertEqual(ctx_pin.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # 4. Section 2 Wave 1/Wave 2 strict structure & parallel sub-bullet binding
+        w1_bad_sec2 = w1_text.replace(
+            "- **Wave 1 `ship_lane` stages:**", "- **Wave 1 lane caps:**", 1
+        ).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_s2_w1:
+            verify_compiled_skill_invariants(
+                w1_bad_sec2,
+                expected_workflow_id=w1.workflow_id,
+                expected_plan_digest=w1.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_s2_w1.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # Wave 2 omitting parallel sub-bullets when parallel_lanes is non-none
+        sec2_no_sub = base_text.replace(
+            "  - Each branch executes in its own isolated git worktree checked out from `base_commit_sha` "
+            "with its own exclusive `workflow_lane_leases` row.\n",
+            "",
+            1,
+        ).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_s2_sub:
+            verify_compiled_skill_invariants(
+                sec2_no_sub,
+                expected_workflow_id=plan.workflow_id,
+                expected_plan_digest=plan.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_s2_sub.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # Wave 2 with parallel_lanes = none having stray parallel sub-bullet
+        min_plan = compile_wave2_statechart_plan(_MINIMAL_USER_V2_TOML)
+        min_skill = compile_workflow_skill(min_plan, source_provenance="operator-authored")
+        min_text = min_skill.skill_bytes.decode("utf-8")
+        stray_sub = min_text.replace(
+            "- **Isolated `parallel_lanes` stages:** `none`.\n",
+            "- **Isolated `parallel_lanes` stages:** `none`.\n"
+            "  - Each branch executes in its own isolated git worktree checked out from `base_commit_sha` "
+            "with its own exclusive `workflow_lane_leases` row.\n",
+            1,
+        ).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_s2_stray:
+            verify_compiled_skill_invariants(
+                stray_sub,
+                expected_workflow_id=min_plan.workflow_id,
+                expected_plan_digest=min_plan.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_s2_stray.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # 5. Mixed Wave 1 / Wave 2 Section 3 header rejected
+        w1_bad_s3 = w1_text.replace(
+            "| Route ID | State | Role | Pinned Synthetic Route |",
+            "| Slot ID | Stage | Policy | Approved `(route_id@max_reasoning_effort)` Pool |",
+            1,
+        ).encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_s3_mix:
+            verify_compiled_skill_invariants(
+                w1_bad_s3,
+                expected_workflow_id=w1.workflow_id,
+                expected_plan_digest=w1.workflow_plan_digest,
+            )
+        self.assertEqual(ctx_s3_mix.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+        # 6. Lock-vs-SKILL.md source_provenance mismatch fails closed in WorkflowStagingManager
+        min_skill_edited = compile_workflow_skill(min_plan, source_provenance="operator-edited")
+        lock_authored = canonical_json_bytes(
+            {
+                **min_plan.to_lock_dict(skill=min_skill),
+                "skill_sha256": min_skill_edited.skill_sha256,
+                "skill_domain_digest": domain_sha256(
+                    "oc-workflow:compiled-skill:v2:",
+                    {
+                        "canonical_options": True,
+                        "compiler_version": SKILL_COMPILER_VERSION,
+                        "plan_data_sha256": min_skill.plan_data_sha256,
+                        "plan_digest": min_plan.workflow_plan_digest,
+                        "skill_sha256": min_skill_edited.skill_sha256,
+                        "source_provenance": "operator-authored",
+                    },
+                ),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(mode=0o700)
+            mgr = WorkflowStagingManager(state_dir)
+            with self.assertRaises(WorkflowPolicyError) as ctx_lock_pin:
+                mgr.materialize_and_verify(
+                    min_plan.workflow_plan_digest,
+                    skill_bytes=min_skill_edited.skill_bytes,
+                    expected_skill_sha256=min_skill_edited.skill_sha256,
+                    lock_json_bytes=lock_authored,
+                    plan_data_bytes=min_skill.plan_data_bytes,
+                    expected_plan_data_sha256=min_skill.plan_data_sha256,
+                )
+            self.assertEqual(ctx_lock_pin.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
+
+            # S-P3-1: Unsupported semantics_version with route_kind == "live" raises ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION
+            live_bad_body = {
+                **dict(plan.plan_body),
+                "semantics_version": "wave99-unknown",
+                "route_kind": "live",
+            }
+            live_bad_digest = domain_sha256(PLAN_DIGEST_DOMAIN, live_bad_body)
+            live_bad_lock = canonical_json_bytes(
+                {
+                    "plan_body": live_bad_body,
+                    "skill_sha256": skill.skill_sha256,
+                    "workflow_plan_digest": live_bad_digest,
+                }
+            )
+            with self.assertRaises(WorkflowStoreError) as ctx_live_sem:
+                mgr.materialize_and_verify(
+                    live_bad_digest,
+                    skill_bytes=skill.skill_bytes,
+                    expected_skill_sha256=skill.skill_sha256,
+                    lock_json_bytes=live_bad_lock,
+                )
+            self.assertEqual(ctx_live_sem.exception.code, ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION)
+
+    def test_r3_regression_legal_identifier_containing_authored_inert_compiles_cleanly(self) -> None:
+        toml_doc = BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+            'workflow_id = "builtin/prd-delivery-pipeline-v2"',
+            'workflow_id = "user/authored-inert-demo"',
+            1,
+        ).replace("impl_summary", "authored_inert_note")
+        plan = compile_wave2_statechart_plan(toml_doc)
+        compiled = compile_workflow_skill(plan, source_provenance="operator-authored")
+        self.assertIn("authored_inert_note", compiled.skill_bytes.decode("utf-8"))
 
 
 if __name__ == "__main__":

@@ -754,7 +754,7 @@ def _verify_lock_json_digest(
     expected_plan_digest: str,
     expected_skill_sha256: str,
     expected_plan_data_sha256: str | None = None,
-) -> tuple[str, str, str, str | None]:
+) -> tuple[str, str, str, str | None, str | None]:
     """Parse lock JSON strictly and enforce version-dispatched snapshot integrity parity."""
     parsed = _parse_strict_lock_json(lock_bytes)
     plan_body = parsed.get("plan_body")
@@ -779,6 +779,12 @@ def _verify_lock_json_digest(
             ERR_PLAN_DIGEST_MISMATCH,
             f"Lock plan_body digest {computed_digest} != {expected_plan_digest}",
         )
+    raw_sem = plan_body.get("semantics_version")
+    if type(raw_sem) is str and raw_sem not in (_WAVE1_SEMANTICS, _WAVE2_SEMANTICS):
+        raise WorkflowStoreError(
+            ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
+            f"Unsupported lock semantics_version: {raw_sem!r}",
+        )
     spec_digest, workflow_id, route_kind, semantics_version, autonomy = _extract_plan_body_pins(
         plan_body
     )
@@ -801,32 +807,32 @@ def _verify_lock_json_digest(
                 _ERR_LOCK_DIGEST_MISMATCH,
                 "Staged lock JSON failed full snapshot integrity verification",
             )
-        return lock_sha, semantics_version, workflow_id, None
+        return lock_sha, semantics_version, workflow_id, None, None
 
-    if semantics_version == _WAVE2_SEMANTICS:
-        from oc_workflow.statechart_v2 import verify_wave2_statechart_snapshot_integrity
+    from oc_workflow.statechart_v2 import verify_wave2_statechart_snapshot_integrity
 
-        if not verify_wave2_statechart_snapshot_integrity(
-            parsed,
-            expected_plan_digest=expected_plan_digest,
-            expected_spec_digest=spec_digest,
-            expected_workflow_id=workflow_id,
-            expected_route_kind=route_kind,
-            expected_semantics_version=semantics_version,
-            expected_autonomy=autonomy,
-            expected_skill_sha256=expected_skill_sha256,
-            expected_plan_data_sha256=expected_plan_data_sha256,
-            require_skill_envelope=True,
-        ):
-            raise WorkflowStoreError(
-                _ERR_LOCK_DIGEST_MISMATCH,
-                "Staged Wave 2 lock JSON failed 18-key skill envelope verification",
-            )
-        return lock_sha, semantics_version, workflow_id, str(parsed["plan_data_sha256"])
-
-    raise WorkflowStoreError(
-        ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
-        f"Unsupported lock semantics_version: {semantics_version!r}",
+    if not verify_wave2_statechart_snapshot_integrity(
+        parsed,
+        expected_plan_digest=expected_plan_digest,
+        expected_spec_digest=spec_digest,
+        expected_workflow_id=workflow_id,
+        expected_route_kind=route_kind,
+        expected_semantics_version=semantics_version,
+        expected_autonomy=autonomy,
+        expected_skill_sha256=expected_skill_sha256,
+        expected_plan_data_sha256=expected_plan_data_sha256,
+        require_skill_envelope=True,
+    ):
+        raise WorkflowStoreError(
+            _ERR_LOCK_DIGEST_MISMATCH,
+            "Staged Wave 2 lock JSON failed 18-key skill envelope verification",
+        )
+    return (
+        lock_sha,
+        semantics_version,
+        workflow_id,
+        str(parsed["plan_data_sha256"]),
+        str(parsed["source_provenance"]),
     )
 
 
@@ -964,7 +970,7 @@ class WorkflowStagingManager:
         lock_raw = _read_regular_dirfd(
             plans_fd, lock_name, max_bytes=self._max_lock_bytes, require_mode=0o400
         )
-        lock_sha, semantics_version, workflow_id, lock_pd_sha = _verify_lock_json_digest(
+        lock_sha, semantics_version, workflow_id, lock_pd_sha, lock_prov = _verify_lock_json_digest(
             lock_raw,
             expected_plan_digest=plan_digest,
             expected_skill_sha256=expected_skill_sha256,
@@ -990,6 +996,9 @@ class WorkflowStagingManager:
                 expected_plan_digest=plan_digest,
                 expect_mermaid_fence=True,
                 expected_canonical_bytes=None,
+                expected_semantics_version=semantics_version,
+                expected_source_provenance=lock_prov,
+                expected_plan_data_sha256=lock_pd_sha,
             )
             pd_raw = _read_regular_dirfd(
                 wf_skill_fd,
@@ -1022,6 +1031,7 @@ class WorkflowStagingManager:
         *,
         plan_digest: str,
         workflow_id: str,
+        source_provenance: str | None,
         skill_bytes: bytes,
         plan_data_bytes: bytes | None,
         expected_plan_data_sha256: str | None,
@@ -1054,6 +1064,9 @@ class WorkflowStagingManager:
             expected_plan_digest=plan_digest,
             expect_mermaid_fence=True,
             expected_canonical_bytes=None,
+            expected_semantics_version=_WAVE2_SEMANTICS,
+            expected_source_provenance=source_provenance,
+            expected_plan_data_sha256=expected_plan_data_sha256,
         )
 
     def _validate_materialization_inputs(
@@ -1089,7 +1102,7 @@ class WorkflowStagingManager:
                 _ERR_SKILL_SHA_MISMATCH,
                 "skill_bytes SHA-256 does not match expected_skill_sha256",
             )
-        lock_sha, semantics_version, workflow_id, _ = _verify_lock_json_digest(
+        lock_sha, semantics_version, workflow_id, _, lock_prov = _verify_lock_json_digest(
             lock_json_bytes,
             expected_plan_digest=plan_digest,
             expected_skill_sha256=expected_skill_sha256,
@@ -1105,6 +1118,7 @@ class WorkflowStagingManager:
             self._validate_wave2_materialization_payload(
                 plan_digest=plan_digest,
                 workflow_id=workflow_id,
+                source_provenance=lock_prov,
                 skill_bytes=skill_bytes,
                 plan_data_bytes=plan_data_bytes,
                 expected_plan_data_sha256=expected_plan_data_sha256,
