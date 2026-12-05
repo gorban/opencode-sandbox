@@ -35,6 +35,13 @@ certificate for any site (your bank, GitHub) and intercept host traffic. Therefo
   dropping `mkcert` (Option A, 2026-12-02, [prd_f](prd_f.md)).
 - Only the instance's **leaf** key and certificate go into its pod, valid solely for
   `feat-a.<suffix>` (DNS-only under selected variant E; see [prd_e2](prd_e2.md)).
+- **Cryptographic alignment (2026-12-04, NSA PP-26-4956 / CNSA 2.0):** CA and leaf certificates use
+  ECDSA P-384 (`secp384r1`) with `ecdsa-with-SHA384` (avoiding P-256, Ed25519, and RSA < 3072),
+  kept behind a single `ALGO_PROFILE` constant in `tools/oc_tls.py` so swapping to `ML-DSA-87`
+  (`id-ml-dsa-87`, OID `2.16.840.1.101.3.4.3.19`) is clean once sandbox client runtimes verify
+  ML-DSA X.509 chains. TLS transport targets TLS 1.3 minimum, `TLS_AES_256_GCM_SHA384`, and hybrid
+  post-quantum key exchange (`SecP384r1MLKEM1024` / `X25519MLKEM768`, with `secp384r1` classical
+  fallback where older runtimes lack ML-KEM).
 
 ## Items
 

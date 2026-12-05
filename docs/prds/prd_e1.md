@@ -378,10 +378,13 @@ for `-install` or leaf issuance).
 ## Items
 
 - [ ] Create the CA once with OpenSSL in `~/.local/share/oc-sandbox/ca/` (host-only, trusted path,
-      key 0600) with the **measured profile** above (`recommended.sh`): EC P-256, critical `basicConstraints
-      CA:TRUE,pathlen:0`, critical `keyUsage keyCertSign,cRLSign`, critical `nameConstraints` listing
-      `.<suffix>` **and** the bare `<suffix>`, and, for variant E, `excluded` all-IPv4 and all-IPv6 subtrees
-      (without an IP constraint any IP SAN is accepted). Variant D only if the decision below picks it.
+      key 0600) with the **measured Option E constraints** above and **NSA PP-26-4956 / CNSA 2.0
+      cryptographic alignment (2026-12-04)**: EC P-384 (`secp384r1`) + `ecdsa-with-SHA384` (upgraded
+      from the historical `spike-e1` P-256 probe, behind a single `ALGO_PROFILE` constant for clean
+      future migration to `ML-DSA-87`), critical `basicConstraints CA:TRUE,pathlen:0`, critical
+      `keyUsage keyCertSign,cRLSign`, critical `nameConstraints` listing `.<suffix>` **and** the
+      bare `<suffix>`, and `excluded` all-IPv4 and all-IPv6 subtrees (without an IP constraint any
+      IP SAN is accepted).
 - [ ] Host trust: determine and implement installation and removal for the system store (`trust anchor`,
       which needs an admin prompt), Firefox profiles, and the applicable Chrome user trust locations.
       [Chromium's Linux documentation](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/cert_management.md)
@@ -423,11 +426,13 @@ for `-install` or leaf issuance).
 
   The choice is fixed when the CA is created; implementation design is in
   [Gate 1 walkthrough](spikes/e/GATE1_WALKTHROUGH.md).
-- [x] **Correction for prd_e2** (applied in `prd-f-reserve`): with E, issue the leaf with SAN
-      `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan as written is accepted only
-      by variant D; under A, B, C, E and F every client rejects the whole certificate). Leaf rules:
-      `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`, 30 days, EC P-256, never `CN=<IP>`
-      (rejected by OpenSSL/curl/Python/Node/libpq).
+- [x] **Correction for prd_e2** (applied in `prd-f-reserve`; crypto updated 2026-12-04): with E,
+      issue the leaf with SAN `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan
+      as written is accepted only by variant D; under A, B, C, E and F every client rejects the whole
+      certificate). Leaf rules: `keyUsage digitalSignature`, `extendedKeyUsage serverAuth`, 30 days,
+      EC P-384 (`secp384r1`) + `ecdsa-with-SHA384` (upgraded from spike P-256 under NSA PP-26-4956 /
+      CNSA 2.0 alignment, behind a single `ALGO_PROFILE` constant for future `ML-DSA-87`), never
+      `CN=<IP>` (rejected by OpenSSL/curl/Python/Node/libpq).
 - [ ] Issue leaves with pinned OpenSSL from the host script using the leaf profile above (Option A in
       [prd_f](prd_f.md); `mkcert` is dropped and is not used for leaf issuance or `-install`).
 - [x] Verify on the real host: Firefox and Chrome in throwaway profiles rejected E's out-of-constraint
