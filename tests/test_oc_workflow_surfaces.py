@@ -1,7 +1,5 @@
 """Unit, contract-parity, TOCTOU, and adversarial security tests for PRD N3 surfaces & target rollups."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 import sqlite3
@@ -9,10 +7,10 @@ import tempfile
 import unittest
 from typing import Any
 
-from oc_workflow.canonical import canonical_json_str, domain_sha256
 from oc_workflow.dashboard_adapter import (
     DashboardWireAdapter,
     DashboardWireError,
+    ERR_FRAME_INVALID,
     ERR_INTERNAL,
     ERR_OP_DISABLED,
     map_error_to_wire_code,
@@ -72,6 +70,7 @@ from oc_workflow.store import (
 from oc_workflow.supervision_policy import SimpleOverlapCanaryScanner
 from oc_workflow.surfaces import (
     CURSOR_RE,
+    ERR_CURSOR_INVALID,
     MAX_PROJECT_OVERLAYS_PER_PROJECT,
     MAX_WORKFLOW_DEFAULT_SURFACES_PER_RUN,
     MAX_WORKFLOW_OVERLAYS_PER_RUN,
@@ -86,7 +85,10 @@ from oc_workflow.surfaces import (
     SurfacePolicyConfig,
     SurfaceService,
     WITHHELD_REASONS,
+    _OverlayWriteSpec,
     _decode_surface_cursor,
+    _encode_surface_cursor,
+    _parse_verified_enums,
     _validate_spec_obj,
     compute_surface_uid,
     make_withheld_wire,
@@ -281,6 +283,7 @@ class TestStoreMigrationAndRollups(unittest.TestCase):
 
     def test_fresh_store_creates_n3_tables_with_zero_new_triggers(self) -> None:
         store = open_workflow_store(self.db_dir, now_us=1000)
+        self.addCleanup(store.close)
         with store.read_conn() as conn:
             verify_sqlite_schema_hygiene(conn)
             self.assertEqual(detect_inbox_schema_mode(conn), "wave1c")
@@ -298,7 +301,8 @@ class TestStoreMigrationAndRollups(unittest.TestCase):
                 self.assertNotIn("note", name)
 
     def test_migrated_store_adds_n3_tables_and_seeds_seq(self) -> None:
-        open_workflow_store(self.db_dir, now_us=1000)
+        first = open_workflow_store(self.db_dir, now_us=1000)
+        first.close()
         raw = sqlite3.connect(self.db_dir / "registry.sqlite")
         raw.execute("PRAGMA foreign_keys = OFF")
         for tbl in (
@@ -312,6 +316,7 @@ class TestStoreMigrationAndRollups(unittest.TestCase):
         raw.close()
 
         reopened = open_workflow_store(self.db_dir, now_us=2000)
+        self.addCleanup(reopened.close)
         with reopened.read_conn() as conn:
             verify_sqlite_schema_hygiene(conn)
             self.assertEqual(detect_inbox_schema_mode(conn), "wave1c")
@@ -320,6 +325,7 @@ class TestStoreMigrationAndRollups(unittest.TestCase):
 
     def test_metrics_rollups_by_target_isolates_mid_bucket_rotation_and_prunes(self) -> None:
         store = open_workflow_store(self.db_dir, now_us=1000)
+        self.addCleanup(store.close)
         _seed_workflow_run(store, run_id="run_1")
         clock = SupervisionFakeClock(start_us=1_760_000_000_000_000)
         agg = HostMetricsAggregator(store=store, clock=clock, run_id="run_1")
@@ -374,6 +380,7 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.db_dir = Path(self._tmp.name)
         self.store = open_workflow_store(self.db_dir, now_us=1000)
+        self.addCleanup(self.store.close)
         _seed_workflow_run(self.store, run_id="run_1")
         self.clock = FakeClock(start_us=1_760_000_000_000_000)
         self.resolver = _StubTargetResolver(
@@ -800,6 +807,7 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             "<object data=x>",
             "&#60;img&#62;",
             "javascript:alert(1)",
+            "javascript :alert(1)",
             "https://evil.invalid/track.png",
             "blob:null/123",
             "//evil.invalid/x",
@@ -844,13 +852,12 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
                 owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
             )
         self.assertEqual(ctx_n.exception.code, ERR_SURFACE_PAYLOAD_TOO_COMPLEX)
+        validate_surface_state(
+            "timeline_log",
+            {"events": [{"at": i, "text": "a" * 300} for i in range(64)]},
+            owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+        )
         with self.assertRaises(WorkflowSchemaError) as ctx_big:
-            validate_surface_state(
-                "timeline_log",
-                {"events": [{"at": i, "text": "a" * 300} for i in range(64)]},
-                owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
-            )
-            # 64 * 300 = ~20 KiB fits; test >32 KiB with 4-byte UTF-8 chars (300 cp * 4 B = 1200 B * 64 = 76 KiB)
             validate_surface_state(
                 "timeline_log",
                 {"events": [{"at": i, "text": "\U0001f600" * 300} for i in range(64)]},
@@ -1450,6 +1457,206 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
         with self.assertRaises(DashboardWireError) as ctx_e2:
             configured.project_surfaces_page(self.caller.principal, project_id="proj-1")
         self.assertEqual(ctx_e2.exception.code, ERR_UNAUTHORIZED)
+
+    def test_security_regressions_p1_s1_through_p2_g1(self) -> None:
+        # P1-S1: tampered state_json MUST fail closed with ERR_SURFACE_INTEGRITY_FAILED on patch (never re-signed)
+        ov = self.service.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="ov-tamper",
+            component_kind="status_card",
+            title="Clean",
+            priority=10,
+            state={"status": "Ok", "detail": "Clean"},
+        )
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE dashboard_surfaces SET state_json = ? WHERE surface_uid = ?",
+                ('{"status":"Ok","detail":"<script>x</script>"}', ov.surface_uid),
+            )
+        with self.assertRaises(WorkflowPolicyError) as ctx_s1:
+            self.service.patch_orchestrator_overlay(
+                self.caller,
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                workflow_run_id="run_1",
+                project_id=None,
+                surface_id="ov-tamper",
+                expected_revision=1,
+                expected_content_digest=ov.content_digest,
+                title="Re-sign attempt",
+            )
+        self.assertEqual(ctx_s1.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+        bad_enum_row: Any = {
+            "scope_kind": "bad",
+            "owner_kind": OWNER_WORKFLOW_DEFAULT,
+            "source_label": SOURCE_BUILTIN,
+        }
+        with self.assertRaises(WorkflowPolicyError) as ctx_enum:
+            _parse_verified_enums(bad_enum_row)
+        self.assertEqual(ctx_enum.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+
+        # P1-S2: unauthorized caller gets ERR_UNAUTHORIZED / ERR_MCP_PROJECT_FORBIDDEN BEFORE canary or target oracle
+        with self.assertRaises(WorkflowAuthError) as ctx_s2a:
+            self.service.upsert_orchestrator_overlay(
+                _make_caller(role=Role.JOB),
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                workflow_run_id="run_1",
+                project_id=None,
+                surface_id="ov-oracle",
+                component_kind="action_chips",
+                title="CANARY_SECRET_TOKEN",
+                priority=10,
+                state={"chips": [{"chip_kind": "open_thread", "target_id": "nonexistent-thread"}]},
+            )
+        self.assertEqual(ctx_s2a.exception.code, ERR_UNAUTHORIZED)
+        with self.assertRaises(WorkflowAuthError) as ctx_s2b:
+            self.service.upsert_orchestrator_overlay(
+                self.caller,
+                scope_kind=SCOPE_PROJECT,
+                workflow_run_id=None,
+                project_id="proj-unauth",
+                surface_id="ov-oracle2",
+                component_kind="lane_health_matrix",
+                title="CANARY_SECRET_TOKEN",
+                priority=10,
+                state={"lanes": [{"lane_ref": "nonexistent-lane", "state": "Ok"}]},
+            )
+        self.assertEqual(ctx_s2b.exception.code, ERR_MCP_PROJECT_FORBIDDEN)
+
+        # P1-S3: non-owner probing an expired-lease run gets uniform ERR_MCP_RECORD_FORBIDDEN (no lease oracle)
+        _seed_workflow_run(
+            self.store,
+            run_id="run_other_exp",
+            instance_name="inst-other-exp",
+            owner_role="operator",
+            owner_principal="op-1",
+        )
+        self.lease_port.active = False
+        with self.assertRaises(WorkflowAuthError) as ctx_s3:
+            self.service.upsert_orchestrator_overlay(
+                self.caller,
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                workflow_run_id="run_other_exp",
+                project_id=None,
+                surface_id="ov-probe",
+                component_kind="status_card",
+                title="Probe",
+                priority=10,
+                state={"status": "Ok", "detail": "Probe"},
+            )
+        self.assertEqual(ctx_s3.exception.code, ERR_MCP_RECORD_FORBIDDEN)
+        self.lease_port.active = True
+
+        # P1-S4: wrong operator channel refused; non-canonical cursor rejected with CURSOR_INVALID
+        bad_op = Principal(role=Role.OPERATOR, identifier="op-1", channel="orchestrator_mcp")
+        with self.assertRaises(WorkflowAuthError) as ctx_s4a:
+            self.service.page_run_surfaces_for_wire(bad_op, run_id="run_1")
+        self.assertEqual(ctx_s4a.exception.code, ERR_UNAUTHORIZED)
+        with self.assertRaises(WorkflowAuthError) as ctx_s4b:
+            self.service.page_project_surfaces_for_wire(bad_op, project_id="proj-1")
+        self.assertEqual(ctx_s4b.exception.code, ERR_UNAUTHORIZED)
+        with self.assertRaises(WorkflowAuthError) as ctx_s4c:
+            self.service.cleanup_stopped_project_overlays("proj-1", actor=bad_op)
+        self.assertEqual(ctx_s4c.exception.code, ERR_UNAUTHORIZED)
+
+        valid_cur = _encode_surface_cursor(0, 100, "surf-1")
+        with self.assertRaises(WorkflowSchemaError) as ctx_cur:
+            _decode_surface_cursor(f".{valid_cur}")
+        self.assertEqual(ctx_cur.exception.code, ERR_CURSOR_INVALID)
+
+        # P2-S5: canary hit on patch + upsert + read projection emits durable audit_log entries;
+        #        concurrent-create IntegrityError maps to ERR_SURFACE_CAS_CONFLICT
+        ov2 = self.service.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="ov-canary-patch",
+            component_kind="status_card",
+            title="Clean",
+            priority=10,
+            state={"status": "Ok", "detail": "Clean"},
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_cp:
+            self.service.patch_orchestrator_overlay(
+                self.caller,
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                workflow_run_id="run_1",
+                project_id=None,
+                surface_id="ov-canary-patch",
+                expected_revision=1,
+                expected_content_digest=ov2.content_digest,
+                title="Leaked CANARY_SECRET_TOKEN",
+            )
+        self.assertEqual(ctx_cp.exception.code, ERR_MCP_CANARY_BLOCKED)
+        with self.store.read_conn() as conn:
+            audits = conn.execute(
+                "SELECT action, outcome FROM audit_log WHERE action = 'surface_canary_blocked'"
+            ).fetchall()
+            self.assertGreaterEqual(len(audits), 1)
+            self.assertEqual(audits[-1]["outcome"], "blocked")
+
+        # Concurrent-create IntegrityError -> ERR_SURFACE_CAS_CONFLICT
+        dup_spec = _OverlayWriteSpec(
+            uid=ov2.surface_uid,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            scope_id="run_1",
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="ov-canary-patch",
+            component_kind="status_card",
+            title="Dup",
+            priority=10,
+            spec={"schema_version": "oc-ui@1"},
+            state={"status": "Ok", "detail": "Dup"},
+            digest=ov2.content_digest,
+            now_us=2000,
+        )
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowStaleError) as ctx_dup:
+                self.service._insert_overlay_in_tx(conn, self.caller, dup_spec, exp_rev=None)
+            self.assertEqual(ctx_dup.exception.code, ERR_SURFACE_CAS_CONFLICT)
+
+        # P2-G1: envelope.schema.json#/$defs/error_code wire parity for malformed cursor & invalid IDs
+        envelope_schema = json.loads((_CONTRACT_SCHEMA_DIR / "envelope.schema.json").read_text("utf-8"))
+        valid_wire_errors = set(envelope_schema["$defs"]["error_code"]["enum"])
+        dummy: Any = object()
+        adapter = DashboardWireAdapter(store=self.store, engine=dummy, inbox=dummy, surfaces=self.service)
+        with self.assertRaises(DashboardWireError) as ctx_g1a:
+            adapter.run_surfaces_page(self.operator, run_id="run_1", cursor="bad!cur")
+        self.assertEqual(ctx_g1a.exception.code, ERR_CURSOR_INVALID)
+        self.assertIn(ctx_g1a.exception.code, valid_wire_errors)
+        with self.assertRaises(DashboardWireError) as ctx_g1b:
+            adapter.run_surfaces_page(self.operator, run_id="bad id!")
+        self.assertEqual(ctx_g1b.exception.code, ERR_FRAME_INVALID)
+        self.assertIn(ctx_g1b.exception.code, valid_wire_errors)
+        with self.assertRaises(DashboardWireError) as ctx_g1c:
+            adapter.project_surfaces_page(self.operator, project_id="bad id!")
+        self.assertEqual(ctx_g1c.exception.code, ERR_FRAME_INVALID)
+        self.assertIn(ctx_g1c.exception.code, valid_wire_errors)
+
+        # SurfaceService without canary_scanner configured still upserts cleanly
+        no_scanner_svc = SurfaceService(
+            self.store,
+            clock=self.clock,
+            target_resolver=self.resolver,
+            lease_port=self.lease_port,
+            policy=SurfacePolicyConfig(orchestrator_overlays_enabled=True),
+        )
+        rec_no_scan = no_scanner_svc.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="ov-no-scan",
+            component_kind="status_card",
+            title="Plain",
+            priority=10,
+            state={"status": "Ok", "detail": "Plain"},
+        )
+        self.assertEqual(rec_no_scan.surface_revision, 1)
 
 
 if __name__ == "__main__":

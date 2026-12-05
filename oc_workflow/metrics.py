@@ -736,13 +736,20 @@ class HostMetricsAggregator:
             self._flush_target_rollups_in_tx(conn, target_batch, now_wall)
             cutoff_1m = now_wall - _RETENTION_1M_US
             cutoff_long = now_wall - _RETENTION_LONG_US
-            for table in ("metrics_rollups", "metrics_rollups_by_target"):
-                conn.execute(
-                    f"DELETE FROM {table} WHERE run_id = ? AND resolution_s = 60 AND bucket_start_us < ?",
-                    (self._run_id, cutoff_1m),
-                )
-                conn.execute(
-                    f"DELETE FROM {table} WHERE run_id = ? AND resolution_s IN (300, 3600) AND bucket_start_us < ?",
-                    (self._run_id, cutoff_long),
-                )
+            conn.execute(
+                "DELETE FROM metrics_rollups WHERE run_id = ? AND resolution_s = 60 AND bucket_start_us < ?",
+                (self._run_id, cutoff_1m),
+            )
+            conn.execute(
+                "DELETE FROM metrics_rollups WHERE run_id = ? AND resolution_s IN (300, 3600) AND bucket_start_us < ?",
+                (self._run_id, cutoff_long),
+            )
+            conn.execute(
+                "DELETE FROM metrics_rollups_by_target WHERE run_id = ? AND resolution_s = 60 AND bucket_start_us < ?",
+                (self._run_id, cutoff_1m),
+            )
+            conn.execute(
+                "DELETE FROM metrics_rollups_by_target WHERE run_id = ? AND resolution_s IN (300, 3600) AND bucket_start_us < ?",
+                (self._run_id, cutoff_long),
+            )
         return written

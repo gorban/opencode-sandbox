@@ -1,7 +1,5 @@
 """Declarative oc-ui@1 dashboard surfaces store, validator, dual-CAS TOCTOU, and DP-05 wire projection."""
 
-from __future__ import annotations
-
 import base64
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -56,11 +54,11 @@ from oc_workflow.errors import (
     WorkflowSchemaError,
     WorkflowStaleError,
 )
+from oc_workflow.inbox import principal_holds_audience
 from oc_workflow.ports import (
     ALLOWED_WAVE1_COLUMNS,
     ALLOWED_WAVE1_METRICS,
     ClockPort,
-    OrchestratorTarget,
     Principal,
     Role,
     WorkflowLeasePort,
@@ -82,19 +80,29 @@ SOURCE_BUILTIN: Literal["builtin"] = "builtin"
 SOURCE_OPERATOR: Literal["operator"] = "operator"
 SOURCE_ORCHESTRATOR: Literal["orchestrator"] = "orchestrator"
 
+_KIND_STATUS_CARD = "status_card"
+_KIND_METRIC_KPI = "metric_kpi"
+_KIND_KV_TABLE = "kv_table"
+_KIND_LANE_HEALTH_MATRIX = "lane_health_matrix"
+_KIND_TIMELINE_LOG = "timeline_log"
+_KIND_CHECKLIST_PROGRESS = "checklist_progress"
+_KIND_SPARKLINE_SERIES = "sparkline_series"
+_KIND_ACTION_CHIPS = "action_chips"
+
 VALID_SCOPE_KINDS: frozenset[str] = frozenset({SCOPE_WORKFLOW_RUN, SCOPE_PROJECT})
 VALID_OWNER_KINDS: frozenset[str] = frozenset({OWNER_WORKFLOW_DEFAULT, OWNER_ORCHESTRATOR_OVERLAY})
 VALID_DEFAULT_SOURCES: frozenset[str] = frozenset({SOURCE_BUILTIN, SOURCE_OPERATOR})
+VALID_ALL_SOURCES: frozenset[str] = VALID_DEFAULT_SOURCES | frozenset({SOURCE_ORCHESTRATOR})
 VALID_COMPONENT_KINDS: frozenset[str] = frozenset(
     {
-        "status_card",
-        "metric_kpi",
-        "kv_table",
-        "lane_health_matrix",
-        "timeline_log",
-        "checklist_progress",
-        "sparkline_series",
-        "action_chips",
+        _KIND_STATUS_CARD,
+        _KIND_METRIC_KPI,
+        _KIND_KV_TABLE,
+        _KIND_LANE_HEALTH_MATRIX,
+        _KIND_TIMELINE_LOG,
+        _KIND_CHECKLIST_PROGRESS,
+        _KIND_SPARKLINE_SERIES,
+        _KIND_ACTION_CHIPS,
     }
 )
 OVERLAY_CHIP_KINDS: frozenset[str] = frozenset(
@@ -146,22 +154,68 @@ _FORBIDDEN_CONTENT_RE = re.compile(
     r"<[/?!a-zA-Z]"
     r"|&#(?:x[0-9a-fA-F]+|\d+);"
     r"|[A-Za-z][A-Za-z0-9+.-]*://"
-    r"|(?:javascript|vbscript|data|blob|file):"
+    r"|(?:javascript|vbscript|data|blob|file)\s*:"
     r"|//"
     r"|!?\[[^\]]*\]\([^)]*\)"
     r"|</?oc-",
     re.IGNORECASE,
 )
 
+ERR_CURSOR_INVALID = "CURSOR_INVALID"
+_ERR_INVALID_SPEC = "INVALID_SPEC"
+_ERR_INVALID_SCOPE = "INVALID_SCOPE"
 _ERR_MSG_TARGET_FORBIDDEN = "Target not authorized for surface scope"
 _ERR_MSG_CANARY_BLOCKED = "Surface text blocked by security canary scanner"
+_ERR_MSG_RUN_NOT_AUTHORIZED = "Workflow run not authorized"
+_ERR_MSG_OPERATOR_REQUIRED = "Operator on allowed channel required"
+
 _FIELD_SCHEMA_VERSION = "schema_version"
 _FIELD_SURFACE_ID = "surface_id"
 _FIELD_OWNER_KIND = "owner_kind"
 _FIELD_PRIORITY = "priority"
 _FIELD_TITLE = "title"
 _FIELD_KIND = "kind"
+_FIELD_STATUS = "status"
+_FIELD_DETAIL = "detail"
+_FIELD_LABEL = "label"
+_FIELD_VALUE = "value"
+_FIELD_VALUES = "values"
+_FIELD_ROWS = "rows"
+_FIELD_LANES = "lanes"
+_FIELD_LANE_REF = "lane_ref"
+_FIELD_STATE = "state"
+_FIELD_EVENTS = "events"
+_FIELD_ITEMS = "items"
+_FIELD_TEXT = "text"
+_FIELD_CHIPS = "chips"
+_FIELD_CHIP_KIND = "chip_kind"
+_FIELD_TARGET_ID = "target_id"
+_FIELD_CONTENT_DIGEST = "content_digest"
+_FIELD_SURFACE_UID = "surface_uid"
+_FIELD_WORKFLOW_RUN_ID = "workflow_run_id"
+_FIELD_PROJECT_ID = "project_id"
+_FIELD_METRIC_IDS = "metric_ids"
+_FIELD_COLUMNS = "columns"
+_AUDIENCE_OPERATOR_ONLY = "operator_only"
+_SYSTEM_WORKFLOW_ENGINE = "system:workflow_engine"
+_WITHHELD_SELF_CHECK = "self_check_failed"
+
 _SQL_BUMP_SURFACE_SEQ = "UPDATE dashboard_surface_seq SET last_seq = last_seq + 1 WHERE id = 1"
+_SQL_SELECT_SURFACE_BY_UID = "SELECT * FROM dashboard_surfaces WHERE surface_uid = ?"
+_SQL_SELECT_RUN_SURFACES = """
+    SELECT * FROM dashboard_surfaces
+     WHERE scope_kind = 'workflow_run' AND workflow_run_id = ?
+     ORDER BY CASE WHEN owner_kind = 'workflow_default' THEN 0 ELSE 1 END ASC,
+              priority DESC,
+              surface_id ASC
+"""
+_SQL_SELECT_PROJECT_SURFACES = """
+    SELECT * FROM dashboard_surfaces
+     WHERE scope_kind = 'project' AND project_id = ?
+     ORDER BY CASE WHEN owner_kind = 'workflow_default' THEN 0 ELSE 1 END ASC,
+              priority DESC,
+              surface_id ASC
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +299,23 @@ class SurfaceWirePage:
     surfaces_unprojectable: int
 
 
+@dataclass(frozen=True, slots=True)
+class _OverlayWriteSpec:
+    uid: str
+    scope_kind: Literal["workflow_run", "project"]
+    scope_id: str
+    workflow_run_id: str | None
+    project_id: str | None
+    surface_id: str
+    component_kind: str
+    title: str
+    priority: int
+    spec: Mapping[str, Any]
+    state: Mapping[str, Any]
+    digest: str
+    now_us: int
+
+
 def compute_surface_uid(
     *,
     scope_kind: Literal["workflow_run", "project"],
@@ -256,10 +327,10 @@ def compute_surface_uid(
     digest = domain_sha256(
         SURFACE_UID_DOMAIN,
         {
-            "owner_kind": owner_kind,
+            _FIELD_OWNER_KIND: owner_kind,
             "scope_id": scope_id,
             "scope_kind": scope_kind,
-            "surface_id": surface_id,
+            _FIELD_SURFACE_ID: surface_id,
         },
     )
     return f"surf_{digest[:32]}"
@@ -284,16 +355,16 @@ def compute_surface_content_digest(
         SURFACE_CONTENT_DIGEST_DOMAIN,
         {
             "component_kind": component_kind,
-            "owner_kind": owner_kind,
-            "priority": priority,
-            "project_id": project_id,
+            _FIELD_OWNER_KIND: owner_kind,
+            _FIELD_PRIORITY: priority,
+            _FIELD_PROJECT_ID: project_id,
             "scope_kind": scope_kind,
             "source_label": source_label,
             "spec": spec_obj,
-            "state": state_obj,
-            "surface_id": surface_id,
-            "title": title,
-            "workflow_run_id": workflow_run_id,
+            _FIELD_STATE: state_obj,
+            _FIELD_SURFACE_ID: surface_id,
+            _FIELD_TITLE: title,
+            _FIELD_WORKFLOW_RUN_ID: workflow_run_id,
         },
     )
 
@@ -329,7 +400,7 @@ def make_authored_wire(
     source: Literal["builtin", "operator", "orchestrator"],
 ) -> dict[str, Any]:
     """Wrap validated plain text in common.schema.json#/$defs/Authored (truncated always False)."""
-    return {"text": text, "source": source, "truncated": False}
+    return {_FIELD_TEXT: text, "source": source, "truncated": False}
 
 
 def make_withheld_wire(reason_code: str) -> dict[str, str]:
@@ -357,16 +428,24 @@ def _validate_plain_text(
     label: str,
     max_cp: int,
     max_bytes: int,
-    allow_blank: bool = False,
 ) -> str:
     text = check_no_control_or_bidi(value, label=label, allow_newlines=False)
-    if not allow_blank and is_contract_blank(text):
+    if is_contract_blank(text):
         raise WorkflowSchemaError("BLANK_TEXT", f"{label} cannot be blank")
     if len(text) > max_cp or len(text.encode("utf-8")) > max_bytes:
         raise WorkflowSchemaError(ERR_SURFACE_PAYLOAD_TOO_LARGE, f"{label} exceeds length cap")
     if _FORBIDDEN_CONTENT_RE.search(text) is not None:
         raise WorkflowSchemaError(ERR_SURFACE_FORBIDDEN_CONTENT, f"{label} contains forbidden markup or URI")
     return text
+
+
+def _check_mapping_structure(mapping: Mapping[Any, Any], depth: int, nodes: list[int]) -> None:
+    for key, val in mapping.items():
+        if type(key) is not str:
+            raise WorkflowSchemaError(ERR_SURFACE_UNKNOWN_KEY, "Surface JSON keys must be strings")
+        if key in FORBIDDEN_PROTO_KEYS:
+            raise WorkflowSchemaError(ERR_SURFACE_FORBIDDEN_KEY, f"Forbidden key: {key}")
+        _check_json_structure(val, depth=depth + 1, counter=nodes)
 
 
 def _check_json_structure(obj: object, *, depth: int = 0, counter: list[int] | None = None) -> None:
@@ -377,12 +456,7 @@ def _check_json_structure(obj: object, *, depth: int = 0, counter: list[int] | N
     if nodes[0] > MAX_SURFACE_JSON_NODES:
         raise WorkflowSchemaError(ERR_SURFACE_PAYLOAD_TOO_COMPLEX, "Surface JSON exceeds node cap")
     if isinstance(obj, Mapping):
-        for key, val in obj.items():
-            if type(key) is not str:
-                raise WorkflowSchemaError(ERR_SURFACE_UNKNOWN_KEY, "Surface JSON keys must be strings")
-            if key in FORBIDDEN_PROTO_KEYS:
-                raise WorkflowSchemaError(ERR_SURFACE_FORBIDDEN_KEY, f"Forbidden key: {key}")
-            _check_json_structure(val, depth=depth + 1, counter=nodes)
+        _check_mapping_structure(obj, depth, nodes)
     elif isinstance(obj, list):
         for item in obj:
             _check_json_structure(item, depth=depth + 1, counter=nodes)
@@ -391,8 +465,7 @@ def _check_json_structure(obj: object, *, depth: int = 0, counter: list[int] | N
 def _require_exact_keys(mapping: object, expected: frozenset[str], *, label: str) -> Mapping[str, Any]:
     if not isinstance(mapping, Mapping):
         raise WorkflowSchemaError("INVALID_OBJECT", f"{label} must be an object")
-    keys = set(mapping.keys())
-    if keys != expected:
+    if set(mapping.keys()) != expected:
         raise WorkflowSchemaError(ERR_SURFACE_UNKNOWN_KEY, f"{label} keys must match {sorted(expected)}")
     return mapping
 
@@ -406,21 +479,25 @@ def _validate_spec_obj(
     if owner_kind == OWNER_ORCHESTRATOR_OVERLAY:
         spec = _require_exact_keys(spec_obj, frozenset({_FIELD_SCHEMA_VERSION}), label="spec")
         if spec[_FIELD_SCHEMA_VERSION] != OC_UI_SCHEMA_VERSION:
-            raise WorkflowSchemaError("INVALID_SPEC", "Overlay spec schema_version must be oc-ui@1")
+            raise WorkflowSchemaError(_ERR_INVALID_SPEC, "Overlay spec schema_version must be oc-ui@1")
         return {_FIELD_SCHEMA_VERSION: OC_UI_SCHEMA_VERSION}
     spec = _require_exact_keys(
         spec_obj,
-        frozenset({_FIELD_SCHEMA_VERSION, "metric_ids", "columns"}),
+        frozenset({_FIELD_SCHEMA_VERSION, _FIELD_METRIC_IDS, _FIELD_COLUMNS}),
         label="spec",
     )
     if spec[_FIELD_SCHEMA_VERSION] != OC_UI_SCHEMA_VERSION:
-        raise WorkflowSchemaError("INVALID_SPEC", "Default spec schema_version must be oc-ui@1")
-    metric_ids = _validate_allowlisted_str_list(spec["metric_ids"], ALLOWED_SURFACE_METRICS, label="metric_ids")
-    columns = _validate_allowlisted_str_list(spec["columns"], ALLOWED_WAVE1_COLUMNS, label="columns")
+        raise WorkflowSchemaError(_ERR_INVALID_SPEC, "Default spec schema_version must be oc-ui@1")
+    metric_ids = _validate_allowlisted_str_list(
+        spec[_FIELD_METRIC_IDS], ALLOWED_SURFACE_METRICS, label=_FIELD_METRIC_IDS
+    )
+    columns = _validate_allowlisted_str_list(
+        spec[_FIELD_COLUMNS], ALLOWED_WAVE1_COLUMNS, label=_FIELD_COLUMNS
+    )
     return {
         _FIELD_SCHEMA_VERSION: OC_UI_SCHEMA_VERSION,
-        "metric_ids": metric_ids,
-        "columns": columns,
+        _FIELD_METRIC_IDS: metric_ids,
+        _FIELD_COLUMNS: columns,
     }
 
 
@@ -428,152 +505,164 @@ def _validate_allowlisted_str_list(
     raw: object, allowlist: frozenset[str], *, label: str
 ) -> list[str]:
     if not isinstance(raw, list):
-        raise WorkflowSchemaError("INVALID_SPEC", f"{label} must be a list")
+        raise WorkflowSchemaError(_ERR_INVALID_SPEC, f"{label} must be a list")
     out: list[str] = []
     for entry in raw:
         if type(entry) is not str or entry not in allowlist:
-            raise WorkflowSchemaError("INVALID_SPEC", f"Unsupported {label} entry")
+            raise WorkflowSchemaError(_ERR_INVALID_SPEC, f"Unsupported {label} entry")
         out.append(entry)
     return sorted(set(out))
 
 
-def _validate_status_card(
-    state: Mapping[str, Any], *, owner_kind: str
-) -> dict[str, Any]:
-    obj = _require_exact_keys(state, frozenset({"status", "detail"}), label="status_card")
+def _validate_status_card(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
+    obj = _require_exact_keys(state, frozenset({_FIELD_STATUS, _FIELD_DETAIL}), label=_KIND_STATUS_CARD)
     if owner_kind == OWNER_WORKFLOW_DEFAULT:
-        status = obj["status"]
+        status = obj[_FIELD_STATUS]
         if type(status) is not str or status not in WIRE_RUN_STATUSES:
             raise WorkflowSchemaError("INVALID_RUN_STATUS", "Invalid workflow_default status_card status")
     else:
-        status = _validate_plain_text(obj["status"], label="status", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES)
-    detail = _validate_plain_text(obj["detail"], label="detail", max_cp=MAX_DETAIL_CP, max_bytes=MAX_DETAIL_BYTES)
-    return {"status": status, "detail": detail}
+        status = _validate_plain_text(
+            obj[_FIELD_STATUS], label=_FIELD_STATUS, max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+        )
+    detail = _validate_plain_text(
+        obj[_FIELD_DETAIL], label=_FIELD_DETAIL, max_cp=MAX_DETAIL_CP, max_bytes=MAX_DETAIL_BYTES
+    )
+    return {_FIELD_STATUS: status, _FIELD_DETAIL: detail}
 
 
 def _validate_metric_kpi(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
     del owner_kind
-    obj = _require_exact_keys(state, frozenset({"label", "value", "of"}), label="metric_kpi")
-    label = _validate_plain_text(obj["label"], label="label", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES)
-    val = require_strict_int(obj["value"], label="value", min_value=0, max_value=MAX_SAFE_JS_INT)
+    obj = _require_exact_keys(state, frozenset({_FIELD_LABEL, _FIELD_VALUE, "of"}), label=_KIND_METRIC_KPI)
+    label = _validate_plain_text(
+        obj[_FIELD_LABEL], label=_FIELD_LABEL, max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+    )
+    val = require_strict_int(obj[_FIELD_VALUE], label=_FIELD_VALUE, min_value=0, max_value=MAX_SAFE_JS_INT)
     of_val = require_strict_int(obj["of"], label="of", min_value=0, max_value=MAX_SAFE_JS_INT)
-    return {"label": label, "value": val, "of": of_val}
+    return {_FIELD_LABEL: label, _FIELD_VALUE: val, "of": of_val}
 
 
 def _validate_kv_table(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
     del owner_kind
-    obj = _require_exact_keys(state, frozenset({"rows"}), label="kv_table")
-    raw_rows = obj["rows"]
+    obj = _require_exact_keys(state, frozenset({_FIELD_ROWS}), label=_KIND_KV_TABLE)
+    raw_rows = obj[_FIELD_ROWS]
     if not isinstance(raw_rows, list) or len(raw_rows) > 32:
         raise WorkflowSchemaError("INVALID_ROWS", "kv_table rows must be a list of <= 32 items")
     rows: list[dict[str, str]] = []
     for raw_row in raw_rows:
-        row = _require_exact_keys(raw_row, frozenset({"key", "value"}), label="kv_table.row")
+        row = _require_exact_keys(raw_row, frozenset({"key", _FIELD_VALUE}), label="kv_table.row")
         rows.append(
             {
-                "key": _validate_plain_text(row["key"], label="row.key", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES),
-                "value": _validate_plain_text(
-                    row["value"], label="row.value", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+                "key": _validate_plain_text(
+                    row["key"], label="row.key", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+                ),
+                _FIELD_VALUE: _validate_plain_text(
+                    row[_FIELD_VALUE], label="row.value", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
                 ),
             }
         )
-    return {"rows": rows}
+    return {_FIELD_ROWS: rows}
 
 
 def _validate_lane_health_matrix(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
-    obj = _require_exact_keys(state, frozenset({"lanes"}), label="lane_health_matrix")
-    raw_lanes = obj["lanes"]
+    obj = _require_exact_keys(state, frozenset({_FIELD_LANES}), label=_KIND_LANE_HEALTH_MATRIX)
+    raw_lanes = obj[_FIELD_LANES]
     if not isinstance(raw_lanes, list) or len(raw_lanes) > 16:
         raise WorkflowSchemaError("INVALID_LANES", "lane_health_matrix lanes must be <= 16 items")
     lanes: list[dict[str, str]] = []
     for raw_lane in raw_lanes:
-        lane = _require_exact_keys(raw_lane, frozenset({"lane_ref", "state"}), label="lane")
-        lane_ref = _validate_host_id(lane["lane_ref"], label="lane_ref")
+        lane = _require_exact_keys(raw_lane, frozenset({_FIELD_LANE_REF, _FIELD_STATE}), label="lane")
+        lane_ref = _validate_host_id(lane[_FIELD_LANE_REF], label=_FIELD_LANE_REF)
         if owner_kind == OWNER_WORKFLOW_DEFAULT:
-            lane_state = lane["state"]
+            lane_state = lane[_FIELD_STATE]
             if type(lane_state) is not str or lane_state not in WIRE_LANE_STATES:
                 raise WorkflowSchemaError("INVALID_LANE_STATE", "Invalid workflow_default lane state")
         else:
             lane_state = _validate_plain_text(
-                lane["state"], label="lane.state", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+                lane[_FIELD_STATE], label="lane.state", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
             )
-        lanes.append({"lane_ref": lane_ref, "state": lane_state})
-    return {"lanes": lanes}
+        lanes.append({_FIELD_LANE_REF: lane_ref, _FIELD_STATE: lane_state})
+    return {_FIELD_LANES: lanes}
 
 
 def _validate_timeline_log(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
     del owner_kind
-    obj = _require_exact_keys(state, frozenset({"events"}), label="timeline_log")
-    raw_events = obj["events"]
+    obj = _require_exact_keys(state, frozenset({_FIELD_EVENTS}), label=_KIND_TIMELINE_LOG)
+    raw_events = obj[_FIELD_EVENTS]
     if not isinstance(raw_events, list) or len(raw_events) > 64:
         raise WorkflowSchemaError("INVALID_EVENTS", "timeline_log events must be <= 64 items")
     events: list[dict[str, Any]] = []
     for raw_event in raw_events:
-        ev = _require_exact_keys(raw_event, frozenset({"at", "text"}), label="timeline_log.event")
+        ev = _require_exact_keys(raw_event, frozenset({"at", _FIELD_TEXT}), label="timeline_log.event")
         at_ms = require_strict_int(ev["at"], label="event.at", min_value=0, max_value=MAX_SAFE_JS_INT)
-        text = _validate_plain_text(ev["text"], label="event.text", max_cp=MAX_DETAIL_CP, max_bytes=MAX_DETAIL_BYTES)
-        events.append({"at": at_ms, "text": text})
-    return {"events": events}
+        text = _validate_plain_text(
+            ev[_FIELD_TEXT], label="event.text", max_cp=MAX_DETAIL_CP, max_bytes=MAX_DETAIL_BYTES
+        )
+        events.append({"at": at_ms, _FIELD_TEXT: text})
+    return {_FIELD_EVENTS: events}
 
 
 def _validate_checklist_progress(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
     del owner_kind
-    obj = _require_exact_keys(state, frozenset({"items"}), label="checklist_progress")
-    raw_items = obj["items"]
+    obj = _require_exact_keys(state, frozenset({_FIELD_ITEMS}), label=_KIND_CHECKLIST_PROGRESS)
+    raw_items = obj[_FIELD_ITEMS]
     if not isinstance(raw_items, list) or len(raw_items) > 32:
         raise WorkflowSchemaError("INVALID_ITEMS", "checklist_progress items must be <= 32 items")
     items: list[dict[str, Any]] = []
     for raw_item in raw_items:
-        item = _require_exact_keys(raw_item, frozenset({"text", "done"}), label="checklist_progress.item")
-        text = _validate_plain_text(item["text"], label="item.text", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES)
+        item = _require_exact_keys(raw_item, frozenset({_FIELD_TEXT, "done"}), label="checklist_progress.item")
+        text = _validate_plain_text(
+            item[_FIELD_TEXT], label="item.text", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+        )
         done = require_strict_bool(item["done"], label="item.done")
-        items.append({"text": text, "done": done})
-    return {"items": items}
+        items.append({_FIELD_TEXT: text, "done": done})
+    return {_FIELD_ITEMS: items}
 
 
 def _validate_sparkline_series(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
     del owner_kind
-    obj = _require_exact_keys(state, frozenset({"label", "values"}), label="sparkline_series")
-    label = _validate_plain_text(obj["label"], label="label", max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES)
-    raw_values = obj["values"]
+    obj = _require_exact_keys(state, frozenset({_FIELD_LABEL, _FIELD_VALUES}), label=_KIND_SPARKLINE_SERIES)
+    label = _validate_plain_text(
+        obj[_FIELD_LABEL], label=_FIELD_LABEL, max_cp=MAX_NAME_CP, max_bytes=MAX_NAME_BYTES
+    )
+    raw_values = obj[_FIELD_VALUES]
     if not isinstance(raw_values, list) or len(raw_values) > 120:
         raise WorkflowSchemaError("INVALID_VALUES", "sparkline_series values must be <= 120 items")
     values = [
         require_strict_int(v, label="sparkline.value", min_value=0, max_value=MAX_SAFE_JS_INT)
         for v in raw_values
     ]
-    return {"label": label, "values": values}
+    return {_FIELD_LABEL: label, _FIELD_VALUES: values}
 
 
 def _validate_action_chips(state: Mapping[str, Any], *, owner_kind: str) -> dict[str, Any]:
-    obj = _require_exact_keys(state, frozenset({"chips"}), label="action_chips")
-    raw_chips = obj["chips"]
+    obj = _require_exact_keys(state, frozenset({_FIELD_CHIPS}), label=_KIND_ACTION_CHIPS)
+    raw_chips = obj[_FIELD_CHIPS]
     if not isinstance(raw_chips, list) or len(raw_chips) > 8:
         raise WorkflowSchemaError("INVALID_CHIPS", "action_chips chips must be <= 8 items")
     allowed = DEFAULT_CHIP_KINDS if owner_kind == OWNER_WORKFLOW_DEFAULT else OVERLAY_CHIP_KINDS
     chips: list[dict[str, str]] = []
     for raw_chip in raw_chips:
-        chip = _require_exact_keys(raw_chip, frozenset({"chip_kind", "target_id"}), label="chip")
-        chip_kind = chip["chip_kind"]
+        chip = _require_exact_keys(raw_chip, frozenset({_FIELD_CHIP_KIND, _FIELD_TARGET_ID}), label="chip")
+        chip_kind = chip[_FIELD_CHIP_KIND]
         if type(chip_kind) is not str or chip_kind not in allowed:
             raise WorkflowSchemaError(
                 ERR_SURFACE_FORBIDDEN_CHIP_KIND,
                 f"Disallowed chip_kind for {owner_kind}: {chip_kind!r}",
             )
-        target_id = _validate_host_id(chip["target_id"], label="target_id")
-        chips.append({"chip_kind": chip_kind, "target_id": target_id})
-    return {"chips": chips}
+        target_id = _validate_host_id(chip[_FIELD_TARGET_ID], label=_FIELD_TARGET_ID)
+        chips.append({_FIELD_CHIP_KIND: chip_kind, _FIELD_TARGET_ID: target_id})
+    return {_FIELD_CHIPS: chips}
 
 
 _COMPONENT_VALIDATORS: Mapping[str, Callable[..., dict[str, Any]]] = {
-    "status_card": _validate_status_card,
-    "metric_kpi": _validate_metric_kpi,
-    "kv_table": _validate_kv_table,
-    "lane_health_matrix": _validate_lane_health_matrix,
-    "timeline_log": _validate_timeline_log,
-    "checklist_progress": _validate_checklist_progress,
-    "sparkline_series": _validate_sparkline_series,
-    "action_chips": _validate_action_chips,
+    _KIND_STATUS_CARD: _validate_status_card,
+    _KIND_METRIC_KPI: _validate_metric_kpi,
+    _KIND_KV_TABLE: _validate_kv_table,
+    _KIND_LANE_HEALTH_MATRIX: _validate_lane_health_matrix,
+    _KIND_TIMELINE_LOG: _validate_timeline_log,
+    _KIND_CHECKLIST_PROGRESS: _validate_checklist_progress,
+    _KIND_SPARKLINE_SERIES: _validate_sparkline_series,
+    _KIND_ACTION_CHIPS: _validate_action_chips,
 }
 
 
@@ -597,33 +686,23 @@ def validate_surface_state(
 
 def _extract_surface_text_strings(title: str, component_kind: str, state: Mapping[str, Any]) -> list[str]:
     texts = [title]
-    if component_kind == "status_card":
-        texts.extend([str(state["status"]), str(state["detail"])])
-    elif component_kind in ("metric_kpi", "sparkline_series"):
-        texts.append(str(state["label"]))
-    elif component_kind == "kv_table":
-        for row in state["rows"]:
-            texts.extend([str(row["key"]), str(row["value"])])
-    elif component_kind == "lane_health_matrix":
-        for lane in state["lanes"]:
-            texts.append(str(lane["state"]))
-    elif component_kind == "timeline_log":
-        for ev in state["events"]:
-            texts.append(str(ev["text"]))
-    elif component_kind == "checklist_progress":
-        for item in state["items"]:
-            texts.append(str(item["text"]))
+    if component_kind == _KIND_STATUS_CARD:
+        texts.extend([str(state[_FIELD_STATUS]), str(state[_FIELD_DETAIL])])
+    elif component_kind in (_KIND_METRIC_KPI, _KIND_SPARKLINE_SERIES):
+        texts.append(str(state[_FIELD_LABEL]))
+    elif component_kind == _KIND_KV_TABLE:
+        for row in state[_FIELD_ROWS]:
+            texts.extend([str(row["key"]), str(row[_FIELD_VALUE])])
+    elif component_kind == _KIND_LANE_HEALTH_MATRIX:
+        for lane in state[_FIELD_LANES]:
+            texts.append(str(lane[_FIELD_STATE]))
+    elif component_kind == _KIND_TIMELINE_LOG:
+        for ev in state[_FIELD_EVENTS]:
+            texts.append(str(ev[_FIELD_TEXT]))
+    elif component_kind == _KIND_CHECKLIST_PROGRESS:
+        for item in state[_FIELD_ITEMS]:
+            texts.append(str(item[_FIELD_TEXT]))
     return texts
-
-
-def _scan_text_or_withhold(
-    text: str,
-    source: Literal["builtin", "operator", "orchestrator"],
-    canary_scanner: OverlapCanaryScannerPort | None,
-) -> dict[str, Any]:
-    if canary_scanner is not None and canary_scanner.scan_bytes(text.encode("utf-8")).blocked:
-        return make_withheld_wire("self_check_failed")
-    return make_authored_wire(text, source)
 
 
 def _encode_surface_cursor(owner_rank: int, priority: int, surface_id: str) -> str:
@@ -633,17 +712,20 @@ def _encode_surface_cursor(owner_rank: int, priority: int, surface_id: str) -> s
 
 def _decode_surface_cursor(cursor: str) -> tuple[int, int, str]:
     if type(cursor) is not str or CURSOR_RE.fullmatch(cursor) is None:
-        raise WorkflowSchemaError("INVALID_CURSOR", "Invalid surface cursor format")
+        raise WorkflowSchemaError(ERR_CURSOR_INVALID, "Invalid surface cursor format")
     pad = "=" * (-len(cursor) % 4)
     try:
         raw = json.loads(base64.urlsafe_b64decode(cursor + pad).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise WorkflowSchemaError("INVALID_CURSOR", "Malformed surface cursor") from exc
-    if not isinstance(raw, dict) or set(raw.keys()) != {"o", "p", "s"}:
-        raise WorkflowSchemaError("INVALID_CURSOR", "Malformed surface cursor payload")
-    owner_rank = require_strict_int(raw["o"], label="cursor.o", min_value=0, max_value=1)
-    priority = require_strict_int(raw["p"], label="cursor.p", min_value=0, max_value=MAX_SURFACE_PRIORITY)
-    surface_id = _validate_surface_id(raw["s"])
+        if not isinstance(raw, dict) or set(raw.keys()) != {"o", "p", "s"}:
+            raise WorkflowSchemaError(ERR_CURSOR_INVALID, "Malformed surface cursor payload")
+        owner_rank = require_strict_int(raw["o"], label="cursor.o", min_value=0, max_value=1)
+        priority = require_strict_int(raw["p"], label="cursor.p", min_value=0, max_value=MAX_SURFACE_PRIORITY)
+        surface_id = _validate_surface_id(raw["s"])
+    except (ValueError, UnicodeDecodeError, WorkflowSchemaError) as exc:
+        raise WorkflowSchemaError(ERR_CURSOR_INVALID, "Malformed surface cursor") from exc
+    canonical = _encode_surface_cursor(owner_rank, priority, surface_id)
+    if not hmac.compare_digest(canonical, cursor):
+        raise WorkflowSchemaError(ERR_CURSOR_INVALID, "Non-canonical surface cursor")
     return owner_rank, priority, surface_id
 
 
@@ -677,37 +759,55 @@ def _validate_scope_args(
 ) -> tuple[Literal["workflow_run", "project"], str]:
     if scope_kind == SCOPE_WORKFLOW_RUN:
         if workflow_run_id is None or project_id is not None:
-            raise WorkflowSchemaError("INVALID_SCOPE", "workflow_run scope requires workflow_run_id only")
-        return SCOPE_WORKFLOW_RUN, validate_opaque_id(workflow_run_id, label="workflow_run_id")
+            raise WorkflowSchemaError(_ERR_INVALID_SCOPE, "workflow_run scope requires workflow_run_id only")
+        return SCOPE_WORKFLOW_RUN, validate_opaque_id(workflow_run_id, label=_FIELD_WORKFLOW_RUN_ID)
     if scope_kind == SCOPE_PROJECT:
         if project_id is None or workflow_run_id is not None:
-            raise WorkflowSchemaError("INVALID_SCOPE", "project scope requires project_id only")
-        return SCOPE_PROJECT, validate_opaque_id(project_id, label="project_id")
-    raise WorkflowSchemaError("INVALID_SCOPE", f"Unknown scope_kind: {scope_kind!r}")
+            raise WorkflowSchemaError(_ERR_INVALID_SCOPE, "project scope requires project_id only")
+        return SCOPE_PROJECT, validate_opaque_id(project_id, label=_FIELD_PROJECT_ID)
+    raise WorkflowSchemaError(_ERR_INVALID_SCOPE, f"Unknown scope_kind: {scope_kind!r}")
 
 
-def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
+def _parse_verified_enums(
+    row: sqlite3.Row,
+) -> tuple[
+    Literal["workflow_run", "project"],
+    Literal["workflow_default", "orchestrator_overlay"],
+    Literal["builtin", "operator", "orchestrator"],
+]:
+    raw_scope = str(row["scope_kind"])
+    raw_owner = str(row[_FIELD_OWNER_KIND])
+    raw_source = str(row["source_label"])
+    if raw_scope not in VALID_SCOPE_KINDS or raw_owner not in VALID_OWNER_KINDS or raw_source not in VALID_ALL_SOURCES:
+        raise WorkflowPolicyError(ERR_SURFACE_INTEGRITY_FAILED, "Stored surface has invalid enum metadata")
     scope_kind: Literal["workflow_run", "project"] = (
-        SCOPE_WORKFLOW_RUN if str(row["scope_kind"]) == SCOPE_WORKFLOW_RUN else SCOPE_PROJECT
+        SCOPE_WORKFLOW_RUN if raw_scope == SCOPE_WORKFLOW_RUN else SCOPE_PROJECT
     )
     owner_kind: Literal["workflow_default", "orchestrator_overlay"] = (
-        OWNER_WORKFLOW_DEFAULT
-        if str(row["owner_kind"]) == OWNER_WORKFLOW_DEFAULT
-        else OWNER_ORCHESTRATOR_OVERLAY
+        OWNER_WORKFLOW_DEFAULT if raw_owner == OWNER_WORKFLOW_DEFAULT else OWNER_ORCHESTRATOR_OVERLAY
     )
-    raw_source = str(row["source_label"])
     source_label: Literal["builtin", "operator", "orchestrator"] = (
         SOURCE_BUILTIN
         if raw_source == SOURCE_BUILTIN
         else (SOURCE_OPERATOR if raw_source == SOURCE_OPERATOR else SOURCE_ORCHESTRATOR)
     )
-    wf_run_id = str(row["workflow_run_id"]) if row["workflow_run_id"] is not None else None
-    proj_id = str(row["project_id"]) if row["project_id"] is not None else None
-    surface_id = _validate_surface_id(str(row["surface_id"]))
-    component_kind = str(row["component_kind"])
-    title = _validate_plain_text(str(row["title"]), label=_FIELD_TITLE, max_cp=MAX_TITLE_CP, max_bytes=MAX_TITLE_BYTES)
-    priority = require_strict_int(int(row["priority"]), label=_FIELD_PRIORITY, min_value=0, max_value=MAX_SURFACE_PRIORITY)
+    return scope_kind, owner_kind, source_label
+
+
+def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
+    scope_kind, owner_kind, source_label = _parse_verified_enums(row)
+    wf_run_id = str(row[_FIELD_WORKFLOW_RUN_ID]) if row[_FIELD_WORKFLOW_RUN_ID] is not None else None
+    proj_id = str(row[_FIELD_PROJECT_ID]) if row[_FIELD_PROJECT_ID] is not None else None
+    max_prio = MAX_OVERLAY_PRIORITY if owner_kind == OWNER_ORCHESTRATOR_OVERLAY else MAX_SURFACE_PRIORITY
     try:
+        surface_id = _validate_surface_id(str(row[_FIELD_SURFACE_ID]))
+        component_kind = str(row["component_kind"])
+        title = _validate_plain_text(
+            str(row[_FIELD_TITLE]), label=_FIELD_TITLE, max_cp=MAX_TITLE_CP, max_bytes=MAX_TITLE_BYTES
+        )
+        priority = require_strict_int(
+            int(row[_FIELD_PRIORITY]), label=_FIELD_PRIORITY, min_value=0, max_value=max_prio
+        )
         spec_obj = _validate_spec_obj(json.loads(str(row["spec_json"])), owner_kind=owner_kind)
         state_obj = validate_surface_state(component_kind, json.loads(str(row["state_json"])), owner_kind=owner_kind)
     except (ValueError, WorkflowSchemaError) as exc:
@@ -725,11 +825,11 @@ def _row_to_verified_record(row: sqlite3.Row) -> SurfaceRecord:
         spec_obj=spec_obj,
         state_obj=state_obj,
     )
-    stored_digest = str(row["content_digest"])
+    stored_digest = str(row[_FIELD_CONTENT_DIGEST])
     if not hmac.compare_digest(expected_digest, stored_digest):
         raise WorkflowPolicyError(ERR_SURFACE_INTEGRITY_FAILED, "Stored surface content_digest mismatch")
     return SurfaceRecord(
-        surface_uid=str(row["surface_uid"]),
+        surface_uid=str(row[_FIELD_SURFACE_UID]),
         scope_kind=scope_kind,
         workflow_run_id=wf_run_id,
         project_id=proj_id,
@@ -776,14 +876,41 @@ class SurfaceService:
         if self._degraded_checker is not None and self._degraded_checker():
             raise WorkflowDegradedError(ERR_STORE_DEGRADED_HALT, "Store is in degraded halt")
 
-    def _scan_overlay_texts_on_write(
-        self, title: str, component_kind: str, state: Mapping[str, Any]
-    ) -> None:
+    def _record_canary_audit(self, *, actor_id: str, target: str, phase: str) -> None:
+        with self._store.write_tx() as conn:
+            append_audit_log_in_tx(
+                conn,
+                actor=actor_id,
+                action="surface_canary_blocked",
+                target=target,
+                outcome="blocked",
+                detail={"phase": phase, "severity": "high"},
+                now_us=self._clock.wall_us(),
+            )
+
+    def _has_canary_hit(self, title: str, component_kind: str, state: Mapping[str, Any]) -> bool:
         if self._canary_scanner is None:
-            return
-        for text in _extract_surface_text_strings(title, component_kind, state):
-            if self._canary_scanner.scan_bytes(text.encode("utf-8")).blocked:
-                raise WorkflowPolicyError(ERR_MCP_CANARY_BLOCKED, _ERR_MSG_CANARY_BLOCKED)
+            return False
+        return any(
+            self._canary_scanner.scan_bytes(text.encode("utf-8")).blocked
+            for text in _extract_surface_text_strings(title, component_kind, state)
+        )
+
+    def _scan_text_or_withhold(
+        self,
+        text: str,
+        source: Literal["builtin", "operator", "orchestrator"],
+        *,
+        surface_uid: str,
+    ) -> dict[str, Any]:
+        if self._canary_scanner is not None and self._canary_scanner.scan_bytes(text.encode("utf-8")).blocked:
+            self._record_canary_audit(
+                actor_id=_SYSTEM_WORKFLOW_ENGINE,
+                target=surface_uid,
+                phase="read_projection",
+            )
+            return make_withheld_wire(_WITHHELD_SELF_CHECK)
+        return make_authored_wire(text, source)
 
     def _verify_overlay_targets(
         self,
@@ -794,22 +921,22 @@ class SurfaceService:
         component_kind: str,
         state: Mapping[str, Any],
     ) -> None:
-        if component_kind == "lane_health_matrix":
-            for lane in state["lanes"]:
+        if component_kind == _KIND_LANE_HEALTH_MATRIX:
+            for lane in state[_FIELD_LANES]:
                 if not self._target_resolver.is_lane_authorized_for_scope(
                     scope_kind=scope_kind,
                     scope_id=scope_id,
-                    lane_ref=str(lane["lane_ref"]),
+                    lane_ref=str(lane[_FIELD_LANE_REF]),
                     live_subtree_targets=caller.live_subtree_targets,
                 ):
                     raise WorkflowAuthError(ERR_SURFACE_TARGET_FORBIDDEN, _ERR_MSG_TARGET_FORBIDDEN)
-        elif component_kind == "action_chips":
-            for chip in state["chips"]:
+        elif component_kind == _KIND_ACTION_CHIPS:
+            for chip in state[_FIELD_CHIPS]:
                 if not self._target_resolver.is_chip_target_authorized_for_scope(
                     scope_kind=scope_kind,
                     scope_id=scope_id,
-                    chip_kind=chip["chip_kind"],
-                    target_id=str(chip["target_id"]),
+                    chip_kind=chip[_FIELD_CHIP_KIND],
+                    target_id=str(chip[_FIELD_TARGET_ID]),
                     live_subtree_targets=caller.live_subtree_targets,
                 ):
                     raise WorkflowAuthError(ERR_SURFACE_TARGET_FORBIDDEN, _ERR_MSG_TARGET_FORBIDDEN)
@@ -825,7 +952,7 @@ class SurfaceService:
         if (
             caller.principal.role is not Role.ORCHESTRATOR
             or caller.principal.channel != "orchestrator_mcp"
-            or caller.coord_role != "orchestrator"
+            or caller.coord_role != SOURCE_ORCHESTRATOR
         ):
             raise WorkflowAuthError(ERR_UNAUTHORIZED, "Orchestrator MCP caller required")
         if not self._policy.orchestrator_overlays_enabled:
@@ -861,20 +988,25 @@ class SurfaceService:
             (run_id,),
         ).fetchone()
         if row is None:
-            raise WorkflowAuthError(ERR_MCP_RECORD_FORBIDDEN, "Workflow run not authorized")
-        is_owner = str(row["owner_role"]) == "orchestrator" and hmac.compare_digest(
+            raise WorkflowAuthError(ERR_MCP_RECORD_FORBIDDEN, _ERR_MSG_RUN_NOT_AUTHORIZED)
+        is_owner = str(row["owner_role"]) == SOURCE_ORCHESTRATOR and hmac.compare_digest(
             str(row["owner_principal"]), caller.principal.identifier
         )
-        grant = self._verify_live_lease_in_tx(conn, row)
+        try:
+            grant = self._verify_live_lease_in_tx(conn, row)
+        except WorkflowPolicyError:
+            if not is_owner:
+                raise WorkflowAuthError(ERR_MCP_RECORD_FORBIDDEN, _ERR_MSG_RUN_NOT_AUTHORIZED) from None
+            raise
         if not is_owner:
             target = grant.orchestrator_target
-            expected = OrchestratorTarget(
-                orchestrator_addr=caller.orchestrator_addr,
-                orchestrator_incarnation_id=caller.orchestrator_incarnation_id,
-            )
-            if target != expected:
-                raise WorkflowAuthError(ERR_MCP_RECORD_FORBIDDEN, "Workflow run not authorized")
-        if str(row["status"]) != "running":
+            if (
+                target is None
+                or target.orchestrator_addr != caller.orchestrator_addr
+                or not hmac.compare_digest(target.orchestrator_incarnation_id, caller.orchestrator_incarnation_id)
+            ):
+                raise WorkflowAuthError(ERR_MCP_RECORD_FORBIDDEN, _ERR_MSG_RUN_NOT_AUTHORIZED)
+        if str(row[_FIELD_STATUS]) != "running":
             raise WorkflowPolicyError(
                 ERR_WORKFLOW_RUN_NOT_ACTIVE,
                 "Overlay writes require an active running workflow",
@@ -930,7 +1062,7 @@ class SurfaceService:
         now_us: int,
     ) -> SurfaceRecord:
         """Host-internal write for immutable [Deterministic Workflow] health surfaces."""
-        run_id = validate_opaque_id(workflow_run_id, label="workflow_run_id")
+        run_id = validate_opaque_id(workflow_run_id, label=_FIELD_WORKFLOW_RUN_ID)
         sid = _validate_surface_id(surface_id)
         if source_label not in VALID_DEFAULT_SOURCES:
             raise WorkflowSchemaError("INVALID_SOURCE_LABEL", "workflow_default requires builtin or operator")
@@ -957,11 +1089,12 @@ class SurfaceService:
             owner_kind=OWNER_WORKFLOW_DEFAULT,
             surface_id=sid,
         )
-        existing = conn.execute("SELECT * FROM dashboard_surfaces WHERE surface_uid = ?", (uid,)).fetchone()
+        existing = conn.execute(_SQL_SELECT_SURFACE_BY_UID, (uid,)).fetchone()
         if existing is not None:
-            if hmac.compare_digest(str(existing["content_digest"]), digest):
-                return _row_to_verified_record(existing)
-            new_rev = int(existing["surface_revision"]) + 1
+            verified = _row_to_verified_record(existing)
+            if hmac.compare_digest(verified.content_digest, digest):
+                return verified
+            new_rev = verified.surface_revision + 1
             new_seq = self._next_surface_seq_in_tx(conn)
             conn.execute(
                 """
@@ -984,7 +1117,7 @@ class SurfaceService:
                     uid,
                 ),
             )
-            created_at = int(existing["created_at_us"])
+            created_at = verified.created_at_us
         else:
             cnt = conn.execute(
                 """
@@ -1009,13 +1142,14 @@ class SurfaceService:
                     owner_kind, owner_principal, source_label, component_kind, title,
                     priority, surface_revision, content_digest, spec_json, state_json,
                     surface_seq, created_at_us, updated_at_us
-                ) VALUES (?, 'workflow_run', ?, NULL, ?, 'workflow_default', 'system:workflow_engine',
+                ) VALUES (?, 'workflow_run', ?, NULL, ?, 'workflow_default', ?,
                           ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     uid,
                     run_id,
                     sid,
+                    _SYSTEM_WORKFLOW_ENGINE,
                     source_label,
                     component_kind,
                     clean_title,
@@ -1035,7 +1169,7 @@ class SurfaceService:
             project_id=None,
             surface_id=sid,
             owner_kind=OWNER_WORKFLOW_DEFAULT,
-            owner_principal="system:workflow_engine",
+            owner_principal=_SYSTEM_WORKFLOW_ENGINE,
             source_label=source_label,
             component_kind=component_kind,
             title=clean_title,
@@ -1073,14 +1207,6 @@ class SurfaceService:
         prio = require_strict_int(priority, label=_FIELD_PRIORITY, min_value=0, max_value=MAX_OVERLAY_PRIORITY)
         clean_spec = {_FIELD_SCHEMA_VERSION: OC_UI_SCHEMA_VERSION}
         clean_state = validate_surface_state(component_kind, state, owner_kind=OWNER_ORCHESTRATOR_OVERLAY)
-        self._scan_overlay_texts_on_write(clean_title, component_kind, clean_state)
-        self._verify_overlay_targets(
-            caller,
-            scope_kind=norm_scope,
-            scope_id=scope_id,
-            component_kind=component_kind,
-            state=clean_state,
-        )
         uid = compute_surface_uid(
             scope_kind=norm_scope,
             scope_id=scope_id,
@@ -1102,79 +1228,71 @@ class SurfaceService:
             spec_obj=clean_spec,
             state_obj=clean_state,
         )
-        now_us = self._clock.wall_us()
+        write_spec = _OverlayWriteSpec(
+            uid=uid,
+            scope_kind=norm_scope,
+            scope_id=scope_id,
+            workflow_run_id=wf_id,
+            project_id=proj_id,
+            surface_id=sid,
+            component_kind=component_kind,
+            title=clean_title,
+            priority=prio,
+            spec=clean_spec,
+            state=clean_state,
+            digest=digest,
+            now_us=self._clock.wall_us(),
+        )
+        canary_blocked = False
         with self._store.write_tx() as conn:
             self._assert_not_degraded()
             self._authorize_overlay_caller_in_tx(conn, caller, scope_kind=norm_scope, scope_id=scope_id)
-            existing = conn.execute("SELECT * FROM dashboard_surfaces WHERE surface_uid = ?", (uid,)).fetchone()
-            if existing is None:
-                return self._insert_overlay_in_tx(
-                    conn,
-                    caller=caller,
-                    uid=uid,
+            if self._has_canary_hit(clean_title, component_kind, clean_state):
+                canary_blocked = True
+            else:
+                self._verify_overlay_targets(
+                    caller,
                     scope_kind=norm_scope,
                     scope_id=scope_id,
-                    wf_id=wf_id,
-                    proj_id=proj_id,
-                    sid=sid,
                     component_kind=component_kind,
-                    title=clean_title,
-                    priority=prio,
-                    spec=clean_spec,
                     state=clean_state,
-                    digest=digest,
-                    exp_rev=exp_rev,
-                    now_us=now_us,
                 )
-            return self._update_existing_overlay_in_tx(
-                conn,
-                caller=caller,
-                existing=existing,
-                component_kind=component_kind,
-                title=clean_title,
-                priority=prio,
-                spec=clean_spec,
-                state=clean_state,
-                digest=digest,
-                exp_rev=exp_rev,
-                exp_digest=exp_digest,
-                now_us=now_us,
-                audit_action="dashboard_surface_updated",
-            )
+                existing = conn.execute(_SQL_SELECT_SURFACE_BY_UID, (uid,)).fetchone()
+                if existing is None:
+                    return self._insert_overlay_in_tx(conn, caller, write_spec, exp_rev=exp_rev)
+                return self._update_existing_overlay_in_tx(
+                    conn,
+                    caller,
+                    existing,
+                    write_spec,
+                    exp_rev=exp_rev,
+                    exp_digest=exp_digest,
+                    audit_action="dashboard_surface_updated",
+                )
+        self._record_canary_audit(actor_id=caller.principal.identifier, target=uid, phase="upsert")
+        raise WorkflowPolicyError(ERR_MCP_CANARY_BLOCKED, _ERR_MSG_CANARY_BLOCKED)
 
     def _insert_overlay_in_tx(
         self,
         conn: sqlite3.Connection,
-        *,
         caller: McpCallerContext,
-        uid: str,
-        scope_kind: Literal["workflow_run", "project"],
-        scope_id: str,
-        wf_id: str | None,
-        proj_id: str | None,
-        sid: str,
-        component_kind: str,
-        title: str,
-        priority: int,
-        spec: Mapping[str, Any],
-        state: Mapping[str, Any],
-        digest: str,
+        spec: _OverlayWriteSpec,
+        *,
         exp_rev: int | None,
-        now_us: int,
     ) -> SurfaceRecord:
         if exp_rev is not None:
             raise WorkflowStaleError(
                 ERR_SURFACE_CAS_CONFLICT,
                 "Create requires expected_revision=None and expected_content_digest=None",
             )
-        if scope_kind == SCOPE_WORKFLOW_RUN:
+        if spec.scope_kind == SCOPE_WORKFLOW_RUN:
             cnt = conn.execute(
                 """
                 SELECT COUNT(*) AS c FROM dashboard_surfaces
                  WHERE scope_kind = 'workflow_run' AND workflow_run_id = ?
                    AND owner_kind = 'orchestrator_overlay'
                 """,
-                (scope_id,),
+                (spec.scope_id,),
             ).fetchone()
             cap = MAX_WORKFLOW_OVERLAYS_PER_RUN
         else:
@@ -1184,68 +1302,76 @@ class SurfaceService:
                  WHERE scope_kind = 'project' AND project_id = ?
                    AND owner_kind = 'orchestrator_overlay'
                 """,
-                (scope_id,),
+                (spec.scope_id,),
             ).fetchone()
             cap = MAX_PROJECT_OVERLAYS_PER_PROJECT
         if int(cnt["c"]) >= cap:
             raise WorkflowPolicyError(ERR_SURFACE_CAPACITY_EXCEEDED, "Overlay surface cap reached")
         new_seq = self._next_surface_seq_in_tx(conn)
-        conn.execute(
-            """
-            INSERT INTO dashboard_surfaces (
-                surface_uid, scope_kind, workflow_run_id, project_id, surface_id,
-                owner_kind, owner_principal, source_label, component_kind, title,
-                priority, surface_revision, content_digest, spec_json, state_json,
-                surface_seq, created_at_us, updated_at_us
-            ) VALUES (?, ?, ?, ?, ?, 'orchestrator_overlay', ?, 'orchestrator',
-                      ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                uid,
-                scope_kind,
-                wf_id,
-                proj_id,
-                sid,
-                caller.principal.identifier,
-                component_kind,
-                title,
-                priority,
-                digest,
-                canonical_json_str(spec),
-                canonical_json_str(state),
-                new_seq,
-                now_us,
-                now_us,
-            ),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO dashboard_surfaces (
+                    surface_uid, scope_kind, workflow_run_id, project_id, surface_id,
+                    owner_kind, owner_principal, source_label, component_kind, title,
+                    priority, surface_revision, content_digest, spec_json, state_json,
+                    surface_seq, created_at_us, updated_at_us
+                ) VALUES (?, ?, ?, ?, ?, 'orchestrator_overlay', ?, 'orchestrator',
+                          ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    spec.uid,
+                    spec.scope_kind,
+                    spec.workflow_run_id,
+                    spec.project_id,
+                    spec.surface_id,
+                    caller.principal.identifier,
+                    spec.component_kind,
+                    spec.title,
+                    spec.priority,
+                    spec.digest,
+                    canonical_json_str(spec.spec),
+                    canonical_json_str(spec.state),
+                    new_seq,
+                    spec.now_us,
+                    spec.now_us,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise WorkflowStaleError(ERR_SURFACE_CAS_CONFLICT, "Concurrent surface creation conflict") from exc
         append_audit_log_in_tx(
             conn,
             actor=caller.principal.identifier,
             action="dashboard_surface_created",
-            target=uid,
+            target=spec.uid,
             outcome="ok",
-            detail={"scope_kind": scope_kind, "scope_id": scope_id, "surface_id": sid, "revision": 1},
-            now_us=now_us,
+            detail={
+                "scope_kind": spec.scope_kind,
+                "scope_id": spec.scope_id,
+                _FIELD_SURFACE_ID: spec.surface_id,
+                "revision": 1,
+            },
+            now_us=spec.now_us,
         )
         return SurfaceRecord(
-            surface_uid=uid,
-            scope_kind=scope_kind,
-            workflow_run_id=wf_id,
-            project_id=proj_id,
-            surface_id=sid,
+            surface_uid=spec.uid,
+            scope_kind=spec.scope_kind,
+            workflow_run_id=spec.workflow_run_id,
+            project_id=spec.project_id,
+            surface_id=spec.surface_id,
             owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
             owner_principal=caller.principal.identifier,
             source_label=SOURCE_ORCHESTRATOR,
-            component_kind=component_kind,
-            title=title,
-            priority=priority,
+            component_kind=spec.component_kind,
+            title=spec.title,
+            priority=spec.priority,
             surface_revision=1,
-            content_digest=digest,
-            spec=spec,
-            state=state,
+            content_digest=spec.digest,
+            spec=spec.spec,
+            state=spec.state,
             surface_seq=new_seq,
-            created_at_us=now_us,
-            updated_at_us=now_us,
+            created_at_us=spec.now_us,
+            updated_at_us=spec.now_us,
         )
 
     def _assert_existing_overlay_cas(
@@ -1255,44 +1381,39 @@ class SurfaceService:
         *,
         exp_rev: int | None,
         exp_digest: str | None,
-    ) -> None:
+    ) -> SurfaceRecord:
         if exp_rev is None or exp_digest is None:
             raise WorkflowStaleError(
                 ERR_SURFACE_CAS_CONFLICT,
                 "Existing overlay mutation requires expected_revision and expected_content_digest",
             )
-        if str(existing["owner_kind"]) != OWNER_ORCHESTRATOR_OVERLAY:
+        if str(existing[_FIELD_OWNER_KIND]) != OWNER_ORCHESTRATOR_OVERLAY:
             raise WorkflowPolicyError(ERR_SURFACE_IMMUTABLE_OWNER, "Cannot mutate workflow_default surface")
         if not hmac.compare_digest(str(existing["owner_principal"]), caller.principal.identifier):
             raise WorkflowAuthError(ERR_SURFACE_NOT_OWNER, "Caller does not own target overlay surface")
-        if int(existing["surface_revision"]) != exp_rev:
+        verified = _row_to_verified_record(existing)
+        if verified.surface_revision != exp_rev:
             raise WorkflowStaleError(ERR_SURFACE_REVISION_CONFLICT, "Stale surface_revision")
-        if not hmac.compare_digest(str(existing["content_digest"]), exp_digest):
+        if not hmac.compare_digest(verified.content_digest, exp_digest):
             raise WorkflowStaleError(ERR_SURFACE_DIGEST_MISMATCH, "Stale surface content_digest")
+        return verified
 
     def _update_existing_overlay_in_tx(
         self,
         conn: sqlite3.Connection,
-        *,
         caller: McpCallerContext,
         existing: sqlite3.Row,
-        component_kind: str,
-        title: str,
-        priority: int,
-        spec: Mapping[str, Any],
-        state: Mapping[str, Any],
-        digest: str,
+        spec: _OverlayWriteSpec,
+        *,
         exp_rev: int | None,
         exp_digest: str | None,
-        now_us: int,
         audit_action: str,
     ) -> SurfaceRecord:
-        self._assert_existing_overlay_cas(existing, caller, exp_rev=exp_rev, exp_digest=exp_digest)
-        if hmac.compare_digest(str(existing["content_digest"]), digest):
-            return _row_to_verified_record(existing)
-        new_rev = int(existing["surface_revision"]) + 1
+        verified = self._assert_existing_overlay_cas(existing, caller, exp_rev=exp_rev, exp_digest=exp_digest)
+        if hmac.compare_digest(verified.content_digest, spec.digest):
+            return verified
+        new_rev = verified.surface_revision + 1
         new_seq = self._next_surface_seq_in_tx(conn)
-        uid = str(existing["surface_uid"])
         conn.execute(
             """
             UPDATE dashboard_surfaces
@@ -1302,28 +1423,28 @@ class SurfaceService:
              WHERE surface_uid = ?
             """,
             (
-                component_kind,
-                title,
-                priority,
+                spec.component_kind,
+                spec.title,
+                spec.priority,
                 new_rev,
-                digest,
-                canonical_json_str(spec),
-                canonical_json_str(state),
+                spec.digest,
+                canonical_json_str(spec.spec),
+                canonical_json_str(spec.state),
                 new_seq,
-                now_us,
-                uid,
+                spec.now_us,
+                spec.uid,
             ),
         )
         append_audit_log_in_tx(
             conn,
             actor=caller.principal.identifier,
             action=audit_action,
-            target=uid,
+            target=spec.uid,
             outcome="ok",
-            detail={"surface_id": str(existing["surface_id"]), "revision": new_rev},
-            now_us=now_us,
+            detail={_FIELD_SURFACE_ID: spec.surface_id, "revision": new_rev},
+            now_us=spec.now_us,
         )
-        updated = conn.execute("SELECT * FROM dashboard_surfaces WHERE surface_uid = ?", (uid,)).fetchone()
+        updated = conn.execute(_SQL_SELECT_SURFACE_BY_UID, (spec.uid,)).fetchone()
         return _row_to_verified_record(updated)
 
     def patch_orchestrator_overlay(
@@ -1355,65 +1476,75 @@ class SurfaceService:
         with self._store.write_tx() as conn:
             self._assert_not_degraded()
             self._authorize_overlay_caller_in_tx(conn, caller, scope_kind=norm_scope, scope_id=scope_id)
-            existing = conn.execute("SELECT * FROM dashboard_surfaces WHERE surface_uid = ?", (uid,)).fetchone()
+            existing = conn.execute(_SQL_SELECT_SURFACE_BY_UID, (uid,)).fetchone()
             if existing is None:
                 raise WorkflowPolicyError(ERR_SURFACE_NOT_FOUND, "Overlay surface not found")
-            self._assert_existing_overlay_cas(existing, caller, exp_rev=exp_rev, exp_digest=exp_digest)
-            comp_kind = str(existing["component_kind"])
+            verified = self._assert_existing_overlay_cas(existing, caller, exp_rev=exp_rev, exp_digest=exp_digest)
             merged_title = (
                 _validate_plain_text(title, label=_FIELD_TITLE, max_cp=MAX_TITLE_CP, max_bytes=MAX_TITLE_BYTES)
                 if title is not None
-                else str(existing["title"])
+                else verified.title
             )
             merged_prio = (
                 require_strict_int(priority, label=_FIELD_PRIORITY, min_value=0, max_value=MAX_OVERLAY_PRIORITY)
                 if priority is not None
-                else int(existing["priority"])
+                else verified.priority
             )
             merged_state = (
-                validate_surface_state(comp_kind, state, owner_kind=OWNER_ORCHESTRATOR_OVERLAY)
+                validate_surface_state(verified.component_kind, state, owner_kind=OWNER_ORCHESTRATOR_OVERLAY)
                 if state is not None
-                else json.loads(str(existing["state_json"]))
+                else verified.state
             )
-            self._scan_overlay_texts_on_write(merged_title, comp_kind, merged_state)
-            self._verify_overlay_targets(
-                caller,
-                scope_kind=norm_scope,
-                scope_id=scope_id,
-                component_kind=comp_kind,
-                state=merged_state,
-            )
-            clean_spec = {_FIELD_SCHEMA_VERSION: OC_UI_SCHEMA_VERSION}
-            wf_id = scope_id if norm_scope == SCOPE_WORKFLOW_RUN else None
-            proj_id = scope_id if norm_scope == SCOPE_PROJECT else None
-            digest = compute_surface_content_digest(
-                scope_kind=norm_scope,
-                workflow_run_id=wf_id,
-                project_id=proj_id,
-                surface_id=sid,
-                owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
-                source_label=SOURCE_ORCHESTRATOR,
-                component_kind=comp_kind,
-                title=merged_title,
-                priority=merged_prio,
-                spec_obj=clean_spec,
-                state_obj=merged_state,
-            )
-            return self._update_existing_overlay_in_tx(
-                conn,
-                caller=caller,
-                existing=existing,
-                component_kind=comp_kind,
-                title=merged_title,
-                priority=merged_prio,
-                spec=clean_spec,
-                state=merged_state,
-                digest=digest,
-                exp_rev=exp_rev,
-                exp_digest=exp_digest,
-                now_us=now_us,
-                audit_action="dashboard_surface_patched",
-            )
+            if not self._has_canary_hit(merged_title, verified.component_kind, merged_state):
+                self._verify_overlay_targets(
+                    caller,
+                    scope_kind=norm_scope,
+                    scope_id=scope_id,
+                    component_kind=verified.component_kind,
+                    state=merged_state,
+                )
+                clean_spec = {_FIELD_SCHEMA_VERSION: OC_UI_SCHEMA_VERSION}
+                wf_id = scope_id if norm_scope == SCOPE_WORKFLOW_RUN else None
+                proj_id = scope_id if norm_scope == SCOPE_PROJECT else None
+                digest = compute_surface_content_digest(
+                    scope_kind=norm_scope,
+                    workflow_run_id=wf_id,
+                    project_id=proj_id,
+                    surface_id=sid,
+                    owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+                    source_label=SOURCE_ORCHESTRATOR,
+                    component_kind=verified.component_kind,
+                    title=merged_title,
+                    priority=merged_prio,
+                    spec_obj=clean_spec,
+                    state_obj=merged_state,
+                )
+                write_spec = _OverlayWriteSpec(
+                    uid=uid,
+                    scope_kind=norm_scope,
+                    scope_id=scope_id,
+                    workflow_run_id=wf_id,
+                    project_id=proj_id,
+                    surface_id=sid,
+                    component_kind=verified.component_kind,
+                    title=merged_title,
+                    priority=merged_prio,
+                    spec=clean_spec,
+                    state=merged_state,
+                    digest=digest,
+                    now_us=now_us,
+                )
+                return self._update_existing_overlay_in_tx(
+                    conn,
+                    caller,
+                    existing,
+                    write_spec,
+                    exp_rev=exp_rev,
+                    exp_digest=exp_digest,
+                    audit_action="dashboard_surface_patched",
+                )
+        self._record_canary_audit(actor_id=caller.principal.identifier, target=uid, phase="patch")
+        raise WorkflowPolicyError(ERR_MCP_CANARY_BLOCKED, _ERR_MSG_CANARY_BLOCKED)
 
     def delete_orchestrator_overlay(
         self,
@@ -1441,7 +1572,7 @@ class SurfaceService:
         with self._store.write_tx() as conn:
             self._assert_not_degraded()
             self._authorize_overlay_caller_in_tx(conn, caller, scope_kind=norm_scope, scope_id=scope_id)
-            existing = conn.execute("SELECT * FROM dashboard_surfaces WHERE surface_uid = ?", (uid,)).fetchone()
+            existing = conn.execute(_SQL_SELECT_SURFACE_BY_UID, (uid,)).fetchone()
             if existing is None:
                 raise WorkflowPolicyError(ERR_SURFACE_NOT_FOUND, "Overlay surface not found")
             self._assert_existing_overlay_cas(existing, caller, exp_rev=exp_rev, exp_digest=exp_digest)
@@ -1453,17 +1584,17 @@ class SurfaceService:
                 action="dashboard_surface_deleted",
                 target=uid,
                 outcome="ok",
-                detail={"scope_kind": norm_scope, "scope_id": scope_id, "surface_id": sid},
+                detail={"scope_kind": norm_scope, "scope_id": scope_id, _FIELD_SURFACE_ID: sid},
                 now_us=now_us,
             )
-        return {"deleted": True, "surface_uid": uid, "surface_seq": new_seq}
+        return {"deleted": True, _FIELD_SURFACE_UID: uid, "surface_seq": new_seq}
 
     def cleanup_stopped_project_overlays(self, project_id: str, *, actor: Principal) -> int:
         """Operator-only cleanup of project-scoped orchestrator overlays when sandboxes stop."""
         self._assert_not_degraded()
-        if actor.role is not Role.OPERATOR:
-            raise WorkflowAuthError(ERR_UNAUTHORIZED, "Operator role required for project overlay cleanup")
-        pid = validate_opaque_id(project_id, label="project_id")
+        if not principal_holds_audience(actor, _AUDIENCE_OPERATOR_ONLY):
+            raise WorkflowAuthError(ERR_UNAUTHORIZED, _ERR_MSG_OPERATOR_REQUIRED)
+        pid = validate_opaque_id(project_id, label=_FIELD_PROJECT_ID)
         now_us = self._clock.wall_us()
         with self._store.write_tx() as conn:
             self._assert_not_degraded()
@@ -1501,11 +1632,10 @@ class SurfaceService:
             _FIELD_SURFACE_ID: record.surface_id,
             _FIELD_OWNER_KIND: record.owner_kind,
             _FIELD_PRIORITY: record.priority,
-            _FIELD_TITLE: _scan_text_or_withhold(record.title, src, self._canary_scanner),
+            _FIELD_TITLE: self._scan_text_or_withhold(record.title, src, surface_uid=record.surface_uid),
             _FIELD_KIND: record.component_kind,
         }
-        body = self._project_component_body(record, live_subtree_targets=live_subtree_targets)
-        base.update(body)
+        base.update(self._project_component_body(record, live_subtree_targets=live_subtree_targets))
         return base
 
     def _project_component_body(
@@ -1517,60 +1647,61 @@ class SurfaceService:
         kind = record.component_kind
         src = record.source_label
         st = record.state
-        if kind == "status_card":
+        uid = record.surface_uid
+        if kind == _KIND_STATUS_CARD:
             status_val: Any = (
-                str(st["status"])
+                str(st[_FIELD_STATUS])
                 if record.owner_kind == OWNER_WORKFLOW_DEFAULT
-                else _scan_text_or_withhold(str(st["status"]), src, self._canary_scanner)
+                else self._scan_text_or_withhold(str(st[_FIELD_STATUS]), src, surface_uid=uid)
             )
             return {
-                "status": status_val,
-                "detail": _scan_text_or_withhold(str(st["detail"]), src, self._canary_scanner),
+                _FIELD_STATUS: status_val,
+                _FIELD_DETAIL: self._scan_text_or_withhold(str(st[_FIELD_DETAIL]), src, surface_uid=uid),
             }
-        if kind == "metric_kpi":
+        if kind == _KIND_METRIC_KPI:
             return {
-                "label": _scan_text_or_withhold(str(st["label"]), src, self._canary_scanner),
-                "value": int(st["value"]),
+                _FIELD_LABEL: self._scan_text_or_withhold(str(st[_FIELD_LABEL]), src, surface_uid=uid),
+                _FIELD_VALUE: int(st[_FIELD_VALUE]),
                 "of": int(st["of"]),
             }
-        if kind == "kv_table":
+        if kind == _KIND_KV_TABLE:
             return {
-                "rows": [
+                _FIELD_ROWS: [
                     {
-                        "key": _scan_text_or_withhold(str(r["key"]), src, self._canary_scanner),
-                        "value": _scan_text_or_withhold(str(r["value"]), src, self._canary_scanner),
+                        "key": self._scan_text_or_withhold(str(r["key"]), src, surface_uid=uid),
+                        _FIELD_VALUE: self._scan_text_or_withhold(str(r[_FIELD_VALUE]), src, surface_uid=uid),
                     }
-                    for r in st["rows"]
+                    for r in st[_FIELD_ROWS]
                 ]
             }
-        if kind == "lane_health_matrix":
-            return {"lanes": self._project_lanes(record, live_subtree_targets=live_subtree_targets)}
-        if kind == "timeline_log":
+        if kind == _KIND_LANE_HEALTH_MATRIX:
+            return {_FIELD_LANES: self._project_lanes(record, live_subtree_targets=live_subtree_targets)}
+        if kind == _KIND_TIMELINE_LOG:
             return {
-                "events": [
+                _FIELD_EVENTS: [
                     {
                         "at": int(ev["at"]),
-                        "text": _scan_text_or_withhold(str(ev["text"]), src, self._canary_scanner),
+                        _FIELD_TEXT: self._scan_text_or_withhold(str(ev[_FIELD_TEXT]), src, surface_uid=uid),
                     }
-                    for ev in st["events"]
+                    for ev in st[_FIELD_EVENTS]
                 ]
             }
-        if kind == "checklist_progress":
+        if kind == _KIND_CHECKLIST_PROGRESS:
             return {
-                "items": [
+                _FIELD_ITEMS: [
                     {
-                        "text": _scan_text_or_withhold(str(it["text"]), src, self._canary_scanner),
+                        _FIELD_TEXT: self._scan_text_or_withhold(str(it[_FIELD_TEXT]), src, surface_uid=uid),
                         "done": bool(it["done"]),
                     }
-                    for it in st["items"]
+                    for it in st[_FIELD_ITEMS]
                 ]
             }
-        if kind == "sparkline_series":
+        if kind == _KIND_SPARKLINE_SERIES:
             return {
-                "label": _scan_text_or_withhold(str(st["label"]), src, self._canary_scanner),
-                "values": [int(v) for v in st["values"]],
+                _FIELD_LABEL: self._scan_text_or_withhold(str(st[_FIELD_LABEL]), src, surface_uid=uid),
+                _FIELD_VALUES: [int(v) for v in st[_FIELD_VALUES]],
             }
-        return {"chips": self._project_chips(record, live_subtree_targets=live_subtree_targets)}
+        return {_FIELD_CHIPS: self._project_chips(record, live_subtree_targets=live_subtree_targets)}
 
     def _project_lanes(
         self,
@@ -1580,8 +1711,8 @@ class SurfaceService:
     ) -> list[dict[str, Any]]:
         scope_id = record.workflow_run_id if record.scope_kind == SCOPE_WORKFLOW_RUN else record.project_id
         out: list[dict[str, Any]] = []
-        for lane in record.state["lanes"]:
-            lane_ref = str(lane["lane_ref"])
+        for lane in record.state[_FIELD_LANES]:
+            lane_ref = str(lane[_FIELD_LANE_REF])
             if (
                 record.owner_kind == OWNER_ORCHESTRATOR_OVERLAY
                 and live_subtree_targets is not None
@@ -1595,11 +1726,13 @@ class SurfaceService:
             ):
                 continue
             state_val: Any = (
-                str(lane["state"])
+                str(lane[_FIELD_STATE])
                 if record.owner_kind == OWNER_WORKFLOW_DEFAULT
-                else _scan_text_or_withhold(str(lane["state"]), record.source_label, self._canary_scanner)
+                else self._scan_text_or_withhold(
+                    str(lane[_FIELD_STATE]), record.source_label, surface_uid=record.surface_uid
+                )
             )
-            out.append({"lane_ref": lane_ref, "state": state_val})
+            out.append({_FIELD_LANE_REF: lane_ref, _FIELD_STATE: state_val})
         return out
 
     def _project_chips(
@@ -1610,9 +1743,9 @@ class SurfaceService:
     ) -> list[dict[str, str]]:
         scope_id = record.workflow_run_id if record.scope_kind == SCOPE_WORKFLOW_RUN else record.project_id
         out: list[dict[str, str]] = []
-        for chip in record.state["chips"]:
-            chip_kind = chip["chip_kind"]
-            target_id = str(chip["target_id"])
+        for chip in record.state[_FIELD_CHIPS]:
+            chip_kind = chip[_FIELD_CHIP_KIND]
+            target_id = str(chip[_FIELD_TARGET_ID])
             if (
                 record.owner_kind == OWNER_ORCHESTRATOR_OVERLAY
                 and live_subtree_targets is not None
@@ -1626,7 +1759,7 @@ class SurfaceService:
                 )
             ):
                 continue
-            out.append({"chip_kind": str(chip_kind), "target_id": target_id})
+            out.append({_FIELD_CHIP_KIND: str(chip_kind), _FIELD_TARGET_ID: target_id})
         return out
 
     def _page_scope_surfaces(
@@ -1638,20 +1771,11 @@ class SurfaceService:
         live_subtree_targets: frozenset[tuple[str, str]] | None = None,
     ) -> SurfaceWirePage:
         decoded_cursor = _decode_surface_cursor(cursor) if cursor is not None else None
-        col = "workflow_run_id" if scope_kind == SCOPE_WORKFLOW_RUN else "project_id"
+        select_sql = _SQL_SELECT_RUN_SURFACES if scope_kind == SCOPE_WORKFLOW_RUN else _SQL_SELECT_PROJECT_SURFACES
         with self._store.read_conn() as conn:
             seq_row = conn.execute("SELECT last_seq FROM dashboard_surface_seq WHERE id = 1").fetchone()
             snapshot_seq = int(seq_row["last_seq"]) if seq_row is not None else 0
-            rows = conn.execute(
-                f"""
-                SELECT * FROM dashboard_surfaces
-                 WHERE scope_kind = ? AND {col} = ?
-                 ORDER BY CASE WHEN owner_kind = 'workflow_default' THEN 0 ELSE 1 END ASC,
-                          priority DESC,
-                          surface_id ASC
-                """,
-                (scope_kind, scope_id),
-            ).fetchall()
+            rows = conn.execute(select_sql, (scope_id,)).fetchall()
         verified: list[SurfaceRecord] = []
         unprojectable = 0
         for row in rows:
@@ -1711,8 +1835,8 @@ class SurfaceService:
         live_subtree_targets: frozenset[tuple[str, str]] | None = None,
     ) -> SurfaceWirePage:
         """Serve DP-05 1-surface-per-page projection for a workflow run."""
-        if actor.role is not Role.OPERATOR:
-            raise WorkflowAuthError(ERR_UNAUTHORIZED, "Operator role required")
+        if not principal_holds_audience(actor, _AUDIENCE_OPERATOR_ONLY):
+            raise WorkflowAuthError(ERR_UNAUTHORIZED, _ERR_MSG_OPERATOR_REQUIRED)
         rid = validate_opaque_id(run_id, label="run_id")
         return self._page_scope_surfaces(
             scope_kind=SCOPE_WORKFLOW_RUN,
@@ -1730,9 +1854,9 @@ class SurfaceService:
         live_subtree_targets: frozenset[tuple[str, str]] | None = None,
     ) -> SurfaceWirePage:
         """Serve 1-surface-per-page projection for project-scoped overlays (empty when disabled)."""
-        if actor.role is not Role.OPERATOR:
-            raise WorkflowAuthError(ERR_UNAUTHORIZED, "Operator role required")
-        pid = validate_opaque_id(project_id, label="project_id")
+        if not principal_holds_audience(actor, _AUDIENCE_OPERATOR_ONLY):
+            raise WorkflowAuthError(ERR_UNAUTHORIZED, _ERR_MSG_OPERATOR_REQUIRED)
+        pid = validate_opaque_id(project_id, label=_FIELD_PROJECT_ID)
         if not (
             self._policy.orchestrator_overlays_enabled
             and self._policy.orchestrator_project_overlays_enabled
