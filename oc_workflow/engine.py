@@ -393,7 +393,10 @@ def _insert_admitted_run_in_tx(
     now_us: int,
     max_route_spend_microusd: int | None = None,
 ) -> None:
-    from oc_workflow.quota_ledger import resolve_admitted_max_route_spend_microusd
+    from oc_workflow.quota_ledger import (
+        compute_signed_lease_spend_ceiling,
+        resolve_admitted_max_route_spend_microusd,
+    )
 
     is_exclusive = 0 if autonomy == "observe_only" else 1
     lease_caps_dict: dict[str, Any] = {
@@ -402,9 +405,15 @@ def _insert_admitted_run_in_tx(
         "lane_caps": grant.lane_caps.to_canonical_dict(),
         "nudge_caps": json.loads(grant.nudge_caps_json),
     }
+    approved_ceiling = compute_signed_lease_spend_ceiling(
+        route_kind=grant.route_kind,
+        autonomy=grant.autonomy,
+        lease_caps=lease_caps_dict,
+    )
     resolved_route_spend = resolve_admitted_max_route_spend_microusd(
         explicit_cap=max_route_spend_microusd,
         lease_caps=lease_caps_dict,
+        approved_ceiling=approved_ceiling,
     )
     lease_caps_dict["max_route_spend_microusd"] = resolved_route_spend
     lease_caps_json = canonical_json_str(lease_caps_dict)

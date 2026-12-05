@@ -330,6 +330,9 @@ def _extract_run_cap_from_lease_caps(lease_caps_json: str) -> int | None:
     return raw
 
 
+_ERR_RUN_SPEND_CAP_EXCEEDS_LEASE = "RUN_SPEND_CAP_EXCEEDS_LEASE"
+
+
 def _extract_nested_spend_cap(lease_caps: Mapping[str, Any], key: str) -> int:
     section = lease_caps.get(key)
     if not isinstance(section, Mapping) or "max_spend_microusd" not in section:
@@ -339,17 +342,55 @@ def _extract_nested_spend_cap(lease_caps: Mapping[str, Any], key: str) -> int:
     )
 
 
+def compute_signed_lease_spend_ceiling(
+    *,
+    route_kind: str,
+    autonomy: str,
+    lease_caps: Mapping[str, Any],
+    plan_worst_case_spend_microusd: int | None = None,
+) -> int:
+    """Compute the authoritative operator-approved spend ceiling from a signed lease and plan."""
+    lease_nested = _extract_nested_spend_cap(
+        lease_caps, "decisions_caps"
+    ) + _extract_nested_spend_cap(lease_caps, "blind_check_caps")
+    if route_kind == "synthetic" or (autonomy == "observe_only" and lease_nested == 0):
+        return 0
+    if plan_worst_case_spend_microusd is not None:
+        require_strict_int(
+            plan_worst_case_spend_microusd,
+            label="plan_worst_case_spend_microusd",
+            min_value=0,
+        )
+        return plan_worst_case_spend_microusd
+    return lease_nested
+
+
 def resolve_admitted_max_route_spend_microusd(
     *,
     explicit_cap: int | None,
     lease_caps: Mapping[str, Any],
+    approved_ceiling: int,
 ) -> int:
-    """Resolve and validate the immutable max_route_spend_microusd persisted at run admission."""
+    """Resolve and validate the immutable max_route_spend_microusd persisted at run admission.
+
+    explicit_cap may only tighten (never exceed) the operator-approved signed lease/plan ceiling.
+    """
+    require_strict_int(approved_ceiling, label="approved_ceiling", min_value=0)
     if explicit_cap is not None:
         require_strict_int(explicit_cap, label="max_route_spend_microusd", min_value=0)
+        if explicit_cap > approved_ceiling:
+            raise WorkflowPolicyError(
+                _ERR_RUN_SPEND_CAP_EXCEEDS_LEASE,
+                "max_route_spend_microusd exceeds operator-approved lease/plan spend ceiling",
+            )
     existing = lease_caps.get("max_route_spend_microusd")
     if existing is not None:
         require_strict_int(existing, label="lease_caps.max_route_spend_microusd", min_value=0)
+        if existing > approved_ceiling:
+            raise WorkflowPolicyError(
+                _ERR_RUN_SPEND_CAP_EXCEEDS_LEASE,
+                "lease_caps.max_route_spend_microusd exceeds operator-approved lease/plan spend ceiling",
+            )
         if explicit_cap is not None and existing != explicit_cap:
             raise WorkflowPolicyError(
                 "RUN_SPEND_CAP_MISMATCH",
@@ -358,9 +399,7 @@ def resolve_admitted_max_route_spend_microusd(
         return int(existing)
     if explicit_cap is not None:
         return explicit_cap
-    return _extract_nested_spend_cap(lease_caps, "decisions_caps") + _extract_nested_spend_cap(
-        lease_caps, "blind_check_caps"
-    )
+    return approved_ceiling
 
 
 def _resolve_immutable_run_cap(run_row: Mapping[str, Any]) -> int:
@@ -464,6 +503,194 @@ def _check_batch_ceilings_in_tx(
     return None
 
 
+_ERR_MISSING_RUN_PLAN_SNAPSHOT = "MISSING_RUN_PLAN_SNAPSHOT"
+
+
+def _load_run_plan_snapshot_in_tx(
+    conn: sqlite3.Connection, workflow_plan_digest: str
+) -> dict[str, Any]:
+    snap = conn.execute(
+        "SELECT plan_json FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
+        (workflow_plan_digest,),
+    ).fetchone()
+    if snap is None or type(snap["plan_json"]) is not str:
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            f"Run plan snapshot {workflow_plan_digest!r} is missing",
+        )
+    try:
+        plan_obj = json.loads(snap["plan_json"])
+    except (ValueError, TypeError) as exc:
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            "Persisted run plan_json is corrupt",
+        ) from exc
+    if not isinstance(plan_obj, dict):
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            "Persisted run plan_json must be a JSON object",
+        )
+    return plan_obj
+
+
+def _find_approved_route_pool(
+    route_pools: Mapping[str, Any], *, slot_id: str, stage_id: str
+) -> Mapping[str, Any]:
+    parts = slot_id.split(":")
+    kind = parts[0]
+    pool = route_pools.get(slot_id)
+    if pool is None:
+        if kind == "stage":
+            pool = route_pools.get(stage_id)
+        elif kind == "branch":
+            pool = route_pools.get(f"{stage_id}:{parts[2]}")
+        else:
+            pool = next(
+                (
+                    p
+                    for p in route_pools.values()
+                    if isinstance(p, Mapping)
+                    and p.get("stage_id") == stage_id
+                    and p.get("subagent_id") == parts[2]
+                ),
+                None,
+            )
+    if (
+        not isinstance(pool, Mapping)
+        or pool.get("stage_id") != stage_id
+        or (kind == "branch" and pool.get("branch_id") != parts[2])
+        or (kind == "subagent" and pool.get("subagent_id") != parts[2])
+    ):
+        raise WorkflowPolicyError(
+            ERR_ROUTE_SLOT_MISMATCH,
+            f"slot_id {slot_id!r} is not bound to an approved pool for stage {stage_id!r}",
+        )
+    return pool
+
+
+def _verify_route_in_wave2_pool(
+    route_pools: Any,
+    *,
+    slot_id: str,
+    stage_id: str,
+    route_id: str,
+    reasoning_effort: str,
+) -> None:
+    if not isinstance(route_pools, Mapping):
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            "Persisted route_pools must be a JSON object",
+        )
+    pool = _find_approved_route_pool(route_pools, slot_id=slot_id, stage_id=stage_id)
+    entries = pool.get("entries")
+    if not isinstance(entries, list):
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            f"Approved pool for {slot_id!r} has invalid entries",
+        )
+    matched = next(
+        (e for e in entries if isinstance(e, Mapping) and e.get("route_id") == route_id),
+        None,
+    )
+    if matched is None:
+        raise WorkflowPolicyError(
+            ERR_ROUTE_NOT_IN_POOL,
+            f"Route {route_id!r} is not in approved pool for slot {slot_id!r}",
+        )
+    max_eff = matched.get("max_reasoning_effort")
+    if (
+        type(max_eff) is not str
+        or max_eff not in _REASONING_INDEX
+        or _REASONING_INDEX[reasoning_effort] > _REASONING_INDEX[max_eff]
+    ):
+        raise WorkflowPolicyError(
+            ERR_REASONING_EFFORT_EXCEEDS_CAP,
+            f"Reasoning effort {reasoning_effort!r} exceeds pool cap {max_eff!r} for {route_id!r}",
+        )
+
+
+def _verify_route_in_wave1_routes(
+    resolved_routes: Any,
+    *,
+    slot_id: str,
+    stage_id: str,
+    route_id: str,
+) -> None:
+    if not isinstance(resolved_routes, Mapping):
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            "Persisted resolved_routes must be a JSON object",
+        )
+    parts = slot_id.split(":")
+    role_filter = parts[2] if parts[0] == "branch" else None
+    found = any(
+        isinstance(entry, Mapping)
+        and entry.get("state_name") == stage_id
+        and entry.get("route") == route_id
+        and (role_filter is None or entry.get("role") == role_filter)
+        for entry in resolved_routes.values()
+    )
+    if not found:
+        raise WorkflowPolicyError(
+            ERR_ROUTE_NOT_IN_POOL,
+            f"Route {route_id!r} is not in approved resolved_routes for slot {slot_id!r}",
+        )
+
+
+def _verify_candidate_approved_for_run_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    workflow_plan_digest: str,
+    step_id: str,
+    attempt_no: int,
+    stage_id: str,
+    slot_id: str,
+    route_id: str,
+    reasoning_effort: str,
+) -> None:
+    validate_route_slot_id(slot_id, expected_stage_id=stage_id)
+    plan_obj = _load_run_plan_snapshot_in_tx(conn, workflow_plan_digest)
+    if "route_pools" in plan_obj:
+        _verify_route_in_wave2_pool(
+            plan_obj["route_pools"],
+            slot_id=slot_id,
+            stage_id=stage_id,
+            route_id=route_id,
+            reasoning_effort=reasoning_effort,
+        )
+    elif "resolved_routes" in plan_obj:
+        _verify_route_in_wave1_routes(
+            plan_obj["resolved_routes"],
+            slot_id=slot_id,
+            stage_id=stage_id,
+            route_id=route_id,
+        )
+    else:
+        raise WorkflowPolicyError(
+            _ERR_MISSING_RUN_PLAN_SNAPSHOT,
+            "Persisted run plan snapshot lacks approved route_pools/resolved_routes",
+        )
+    pick_rows = conn.execute(
+        "SELECT candidate_route_id, candidate_reasoning_effort FROM workflow_route_picks "
+        "WHERE run_id = ? AND step_id = ? AND attempt_no = ? AND slot_id = ? "
+        "AND invalidated_at_us IS NULL",
+        (run_id, step_id, attempt_no, slot_id),
+    ).fetchall()
+    if pick_rows and not any(
+        str(r["candidate_route_id"]) == route_id
+        and (
+            r["candidate_reasoning_effort"] is None
+            or str(r["candidate_reasoning_effort"]) == reasoning_effort
+        )
+        for r in pick_rows
+    ):
+        raise WorkflowPolicyError(
+            ERR_ROUTE_NOT_IN_POOL,
+            f"Candidate ({route_id!r}, {reasoning_effort!r}) does not match recorded route pick for {slot_id!r}",
+        )
+
+
 def _validate_reservation_fence(fence: Any) -> ReservationFence:
     if not isinstance(fence, ReservationFence):
         raise WorkflowSchemaError("INVALID_RESERVATION_FENCE", "fence must be a ReservationFence")
@@ -472,13 +699,56 @@ def _validate_reservation_fence(fence: Any) -> ReservationFence:
     require_strict_int(fence.attempt_no, label="attempt_no", min_value=1)
     require_strict_int(fence.lease_epoch, label="lease_epoch", min_value=0)
     validate_opaque_id(fence.lane_key, label="lane_key")
+    validate_route_slot_id(fence.slot_id)
+    if type(fence.reasoning_effort) is not str or fence.reasoning_effort not in _REASONING_INDEX:
+        raise WorkflowSchemaError(
+            "INVALID_REASONING_EFFORT",
+            f"Invalid reasoning_effort: {fence.reasoning_effort!r}",
+        )
     return fence
+
+
+def _verify_step_reservation_fence_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    checked: ReservationFence,
+) -> str:
+    step_row = conn.execute(
+        "SELECT lane_key, state_name, status, attempt_no, max_attempts, lease_epoch "
+        "FROM workflow_steps WHERE run_id = ? AND step_id = ?",
+        (run_id, checked.step_id),
+    ).fetchone()
+    if step_row is None or str(step_row["status"]) not in ("pending", "leased"):
+        raise WorkflowPolicyError(
+            "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
+            f"Step {checked.step_id!r} on run {run_id!r} is not in an eligible pending/leased state",
+        )
+    step_status = str(step_row["status"])
+    expected_attempt = (
+        int(step_row["attempt_no"]) + 1
+        if step_status == "pending"
+        else int(step_row["attempt_no"])
+    )
+    if (
+        str(step_row["lane_key"]) != checked.lane_key
+        or checked.attempt_no != expected_attempt
+        or int(step_row["lease_epoch"]) != checked.lease_epoch
+        or (step_status == "pending" and checked.attempt_no > int(step_row["max_attempts"]))
+        or (step_status == "leased" and checked.lease_epoch != checked.supervisor_epoch)
+    ):
+        raise WorkflowPolicyError(
+            "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
+            f"Step {checked.step_id!r} on run {run_id!r} failed active step/attempt/lease_epoch fence",
+        )
+    return str(step_row["state_name"])
 
 
 def _verify_active_run_lease_fence_in_tx(
     conn: sqlite3.Connection,
     *,
     run_id: str,
+    route_id: str,
     wall_now_us: int,
     boot_now_us: int | None,
     boot_id: str | None,
@@ -510,31 +780,18 @@ def _verify_active_run_lease_fence_in_tx(
             ERR_STALE_SUPERVISOR_EPOCH,
             "Reservation rejected due to stale supervisor_epoch",
         )
-    step_row = conn.execute(
-        "SELECT lane_key, status, attempt_no, lease_epoch FROM workflow_steps "
-        "WHERE run_id = ? AND step_id = ?",
-        (run_id, checked.step_id),
-    ).fetchone()
-    if step_row is None or str(step_row["status"]) not in ("pending", "leased"):
-        raise WorkflowPolicyError(
-            "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
-            f"Step {checked.step_id!r} on run {run_id!r} is not in an eligible pending/leased state",
-        )
-    step_status = str(step_row["status"])
-    expected_attempt = (
-        int(step_row["attempt_no"]) + 1
-        if step_status == "pending"
-        else int(step_row["attempt_no"])
+    stage_id = _verify_step_reservation_fence_in_tx(conn, run_id=run_id, checked=checked)
+    _verify_candidate_approved_for_run_in_tx(
+        conn,
+        run_id=run_id,
+        workflow_plan_digest=str(run_row["workflow_plan_digest"]),
+        step_id=checked.step_id,
+        attempt_no=checked.attempt_no,
+        stage_id=stage_id,
+        slot_id=checked.slot_id,
+        route_id=route_id,
+        reasoning_effort=checked.reasoning_effort,
     )
-    if (
-        str(step_row["lane_key"]) != checked.lane_key
-        or checked.attempt_no != expected_attempt
-        or int(step_row["lease_epoch"]) != checked.lease_epoch
-    ):
-        raise WorkflowPolicyError(
-            "STEP_NOT_ELIGIBLE_FOR_RESERVATION",
-            f"Step {checked.step_id!r} on run {run_id!r} failed active step/attempt/lease_epoch fence",
-        )
     return run_row
 
 
@@ -745,6 +1002,7 @@ class SqliteQuotaLedger:
         run_row = _verify_active_run_lease_fence_in_tx(
             conn,
             run_id=run_id,
+            route_id=route_id,
             wall_now_us=wall_now,
             boot_now_us=boot_now,
             boot_id=boot_id,
@@ -2201,16 +2459,12 @@ def _verify_intents_run_lease_fence_in_tx(
     expected_supervisor_epoch: int,
     expected_lease_epoch: int,
 ) -> dict[str, sqlite3.Row]:
-    seen: set[tuple[str, str, str, int]] = set()
     run_rows_by_id: dict[str, sqlite3.Row] = {}
     for spec in intents:
-        key = (spec.run_id, spec.step_id, spec.lane_key, spec.attempt_no)
-        if key in seen:
-            continue
-        seen.add(key)
         run_rows_by_id[spec.run_id] = _verify_active_run_lease_fence_in_tx(
             conn,
             run_id=spec.run_id,
+            route_id=spec.route_id,
             wall_now_us=wall_now_us,
             boot_now_us=boot_now_us,
             boot_id=boot_id,
@@ -2220,6 +2474,8 @@ def _verify_intents_run_lease_fence_in_tx(
                 attempt_no=spec.attempt_no,
                 lease_epoch=expected_lease_epoch,
                 lane_key=spec.lane_key,
+                slot_id=spec.slot_id,
+                reasoning_effort=spec.reasoning_effort,
             ),
         )
     return run_rows_by_id
@@ -2235,11 +2491,21 @@ def _verify_tx1_external_ceilings_in_tx(
     single_route_deltas: dict[str, int] = {}
     eligible_groups: list[tuple[RouteReservationSpec, ...]] = []
     for group in branch_candidate_intents:
+        if len({c.run_id for c in group}) != 1:
+            raise WorkflowPolicyError(
+                "MIXED_RUN_CANDIDATE_GROUP",
+                "All candidates in a branch candidate group must share a single run_id",
+            )
+        run_id = group[0].run_id
+        run_row = run_rows_by_id[run_id]
         eligible = tuple(
             cand
             for cand in group
             if _check_single_route_headroom_in_tx(
                 conn, route_id=cand.route_id, needed_microusd=cand.reserved_microusd
+            )
+            and _check_single_run_headroom_in_tx(
+                conn, run_row=run_row, needed_microusd=cand.reserved_microusd
             )
         )
         if not eligible:
@@ -2250,7 +2516,6 @@ def _verify_tx1_external_ceilings_in_tx(
             single_route_deltas[rid] = single_route_deltas.get(rid, 0) + min(
                 c.reserved_microusd for c in eligible
             )
-        run_id = eligible[0].run_id
         run_min_deltas[run_id] = run_min_deltas.get(run_id, 0) + min(
             c.reserved_microusd for c in eligible
         )
@@ -2263,6 +2528,14 @@ def _verify_tx1_external_ceilings_in_tx(
     if reason is not None:
         raise WorkflowPolicyError(ERR_ROUTE_QUOTA_EXHAUSTED, reason)
     return tuple(eligible_groups)
+
+
+def _read_compensation_wall_us(clock: ClockPort, *, fallback_wall_us: int) -> int:
+    try:
+        _, wall_comp, _, _ = read_clock_bracket(clock)
+    except Exception:
+        return fallback_wall_us
+    return wall_comp
 
 
 def _verify_tx2_external_ceilings_in_tx(
@@ -2350,11 +2623,14 @@ def execute_external_three_step_reserve(
         unused_keys = [
             spec.quota_idem_key for spec in eligible_intents if spec.quota_idem_key not in acquired_keys
         ]
+        acquired_specs = tuple(
+            spec for spec in eligible_intents if spec.quota_idem_key in acquired_keys
+        )
         _, wall_tx2, boot_tx2, boot_id_tx2 = read_clock_bracket(clock)
         with store.write_tx() as conn:
             run_rows_tx2 = _verify_intents_run_lease_fence_in_tx(
                 conn,
-                eligible_intents,
+                acquired_specs,
                 wall_now_us=wall_tx2,
                 boot_now_us=boot_tx2,
                 boot_id=boot_id_tx2,
@@ -2381,7 +2657,7 @@ def execute_external_three_step_reserve(
                 )
             return finalize_in_tx(conn, tuple(external_acquired))
     except BaseException:
-        _, wall_comp, _, _ = read_clock_bracket(clock)
+        wall_comp = _read_compensation_wall_us(clock, fallback_wall_us=wall_tx1)
         compensate_external_reservations_non_lossy(
             store,
             quota_ledger,

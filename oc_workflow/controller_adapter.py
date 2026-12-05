@@ -1928,9 +1928,29 @@ def make_wave2_statechart_admit_fn(
     effective_scope = target_scope or plan.scope
     effective_survives = plan.survives_restart if survives_restart is None else bool(survives_restart)
     reserved_lanes = 0 if autonomy == "observe_only" else max(1, plan.parallel_max_branches)
+    serialized_route_pools = {
+        pool_key: {
+            "branch_id": pool.branch_id,
+            "entries": [
+                {
+                    "max_reasoning_effort": entry.max_reasoning_effort,
+                    "priority": entry.priority,
+                    "reasoning_effort": entry.reasoning_effort,
+                    "route_id": entry.route_id,
+                }
+                for entry in pool.entries
+            ],
+            "selection_policy": pool.selection_policy,
+            "slot_id": pool.slot_id,
+            "stage_id": pool.stage_id,
+            "subagent_id": pool.subagent_id,
+        }
+        for pool_key, pool in sorted(plan.route_pools.items())
+    }
     lock_json_str = canonical_json_str(
         {
             "plan_body": dict(plan.plan_body),
+            "route_pools": serialized_route_pools,
             "route_pools_digest": plan.route_pools_digest,
             "semantics_version": plan.semantics_version,
             "spec_digest": plan.spec_digest,
@@ -2035,7 +2055,10 @@ def make_wave2_statechart_admit_fn(
                     "worker_target": worker_target,
                 }
             )
-            from oc_workflow.quota_ledger import resolve_admitted_max_route_spend_microusd
+            from oc_workflow.quota_ledger import (
+                compute_signed_lease_spend_ceiling,
+                resolve_admitted_max_route_spend_microusd,
+            )
 
             lease_caps_dict: dict[str, Any] = {
                 "blind_check_caps": {"max_spend_microusd": req.max_blind_check_spend_microusd},
@@ -2043,9 +2066,16 @@ def make_wave2_statechart_admit_fn(
                 "lane_caps": req.lane_caps.to_canonical_dict(),
                 "nudge_caps": nudge_caps,
             }
+            approved_ceiling = compute_signed_lease_spend_ceiling(
+                route_kind=grant.route_kind,
+                autonomy=grant.autonomy,
+                lease_caps=lease_caps_dict,
+                plan_worst_case_spend_microusd=plan.worst_case_spend_microusd,
+            )
             resolved_route_spend = resolve_admitted_max_route_spend_microusd(
                 explicit_cap=max_route_spend_microusd,
                 lease_caps=lease_caps_dict,
+                approved_ceiling=approved_ceiling,
             )
             lease_caps_dict["max_route_spend_microusd"] = resolved_route_spend
             lease_caps_json = canonical_json_str(lease_caps_dict)

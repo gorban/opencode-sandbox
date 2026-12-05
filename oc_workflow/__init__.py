@@ -215,6 +215,7 @@ from oc_workflow.quota_ledger import (
     execute_external_three_step_reserve,
     insert_route_reservation_in_tx,
     mark_reservation_dispatched_in_tx,
+    compute_signed_lease_spend_ceiling,
     resolve_admitted_max_route_spend_microusd,
     submit_orchestrator_route_pick,
 )
@@ -956,6 +957,7 @@ __all__ += [
     "execute_external_three_step_reserve",
     "insert_route_reservation_in_tx",
     "mark_reservation_dispatched_in_tx",
+    "compute_signed_lease_spend_ceiling",
     "resolve_admitted_max_route_spend_microusd",
     "submit_orchestrator_route_pick",
 ]

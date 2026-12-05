@@ -210,12 +210,25 @@ def _persist_supervision_run_in_tx(
     now_wall_us: int,
     max_route_spend_microusd: int | None = None,
 ) -> None:
-    from oc_workflow.quota_ledger import resolve_admitted_max_route_spend_microusd
+    from oc_workflow.quota_ledger import (
+        compute_signed_lease_spend_ceiling,
+        resolve_admitted_max_route_spend_microusd,
+    )
 
     persisted_caps = dict(lease_caps)
+    signed_grant_caps = {
+        "blind_check_caps": json.loads(grant.blind_check_caps_json),
+        "decisions_caps": json.loads(grant.decisions_caps_json),
+    }
+    approved_ceiling = compute_signed_lease_spend_ceiling(
+        route_kind=grant.route_kind,
+        autonomy=grant.autonomy,
+        lease_caps=signed_grant_caps,
+    )
     resolved_route_spend = resolve_admitted_max_route_spend_microusd(
         explicit_cap=max_route_spend_microusd,
         lease_caps=persisted_caps,
+        approved_ceiling=approved_ceiling,
     )
     persisted_caps["max_route_spend_microusd"] = resolved_route_spend
     lock_json = canonical_json_str(plan.to_lock_dict())

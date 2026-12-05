@@ -1241,13 +1241,15 @@ class BootQuotaReconcileReport:
 
 @dataclass(frozen=True, slots=True)
 class ReservationFence:
-    """Mandatory host-verified epoch/step/attempt/lease fence for quota reservations."""
+    """Mandatory host-verified epoch/step/attempt/lease/slot fence for quota reservations."""
 
     supervisor_epoch: int
     step_id: str
     attempt_no: int
     lease_epoch: int
     lane_key: str
+    slot_id: str
+    reasoning_effort: str
 
 
 @runtime_checkable

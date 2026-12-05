@@ -69,6 +69,7 @@ from oc_workflow.quota_ledger import (
     SqliteQuotaLedger,
     compensate_external_reservations_non_lossy,
     compute_quota_idem_key,
+    compute_signed_lease_spend_ceiling,
     dispose_fail_fast_sibling_reservations_in_tx,
     dispose_run_reservations_on_terminal_in_tx,
     execute_external_three_step_reserve,
@@ -104,7 +105,73 @@ _FENCE = ReservationFence(
     attempt_no=1,
     lease_epoch=0,
     lane_key="lane-1",
+    slot_id="stage:implement",
+    reasoning_effort="low",
 )
+
+
+def _default_test_plan_json() -> str:
+    entries = [
+        {
+            "max_reasoning_effort": "high",
+            "priority": 0,
+            "reasoning_effort": "low",
+            "route_id": _ROUTE_A,
+        },
+        {
+            "max_reasoning_effort": "high",
+            "priority": 1,
+            "reasoning_effort": "low",
+            "route_id": _ROUTE_B,
+        },
+    ]
+    return json.dumps(
+        {
+            "route_pools": {
+                "implement": {
+                    "branch_id": None,
+                    "entries": entries,
+                    "selection_policy": "host_auto_fallback",
+                    "slot_id": "implement",
+                    "stage_id": "implement",
+                    "subagent_id": None,
+                },
+                "implement:b1": {
+                    "branch_id": "b1",
+                    "entries": entries,
+                    "selection_policy": "host_auto_fallback",
+                    "slot_id": "implement:b1",
+                    "stage_id": "implement",
+                    "subagent_id": None,
+                },
+                "implement:b2": {
+                    "branch_id": "b2",
+                    "entries": entries,
+                    "selection_policy": "host_auto_fallback",
+                    "slot_id": "implement:b2",
+                    "stage_id": "implement",
+                    "subagent_id": None,
+                },
+                "implement:b3": {
+                    "branch_id": "b3",
+                    "entries": entries,
+                    "selection_policy": "host_auto_fallback",
+                    "slot_id": "implement:b3",
+                    "stage_id": "implement",
+                    "subagent_id": None,
+                },
+                "implement:subagent:search": {
+                    "branch_id": None,
+                    "entries": entries,
+                    "selection_policy": "host_auto_fallback",
+                    "slot_id": "implement:subagent:search",
+                    "stage_id": "implement",
+                    "subagent_id": "search",
+                },
+            },
+            "route_pools_digest": _SHA_POOLS,
+        }
+    )
 
 
 def _seed_run(
@@ -134,7 +201,7 @@ def _seed_run(
             semantics_version, route_kind, source_provenance, plan_json, created_at_us
         ) VALUES (?, ?, 'wf-test', 1, 'wave2-statechart-v2', 'synthetic', 'built-in', ?, ?)
         """,
-        (_SHA_PLAN, _SHA_SPEC, json.dumps({"route_pools_digest": _SHA_POOLS}), now_us),
+        (_SHA_PLAN, _SHA_SPEC, _default_test_plan_json(), now_us),
     )
     pause_json = '["restart_recovery"]' if status == "paused" else "[]"
     conn.execute(
@@ -192,6 +259,7 @@ def _seed_step(
     state_name: str = "implement",
     status: str = "pending",
     attempt_no: int = 0,
+    lease_epoch: int = 0,
     now_us: int = _NOW_US,
 ) -> None:
     conn.execute(
@@ -207,10 +275,10 @@ def _seed_step(
         """
         INSERT INTO workflow_steps (
             run_id, step_id, lane_key, step_order, state_name, step_kind,
-            effects_json, side_effecting, status, attempt_no, updated_at_us
-        ) VALUES (?, ?, ?, 1, ?, 'execute', '[]', 0, ?, ?, ?)
+            effects_json, side_effecting, status, attempt_no, lease_epoch, updated_at_us
+        ) VALUES (?, ?, ?, 1, ?, 'execute', '[]', 0, ?, ?, ?, ?)
         """,
-        (run_id, step_id, lane_key, state_name, status, attempt_no, now_us),
+        (run_id, step_id, lane_key, state_name, status, attempt_no, lease_epoch, now_us),
     )
 
 
@@ -977,7 +1045,13 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_r.exception.code, "LEASE_REVOKED")
             stale_ep_fence = ReservationFence(
-                supervisor_epoch=4, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"
+                supervisor_epoch=4,
+                step_id="step-1",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
             )
             with self.assertRaises(WorkflowStaleError):
                 self.ledger.reserve_in_tx(
@@ -989,7 +1063,13 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                     fence=stale_ep_fence,
                 )
             done_step_fence = ReservationFence(
-                supervisor_epoch=5, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"
+                supervisor_epoch=5,
+                step_id="step-1",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_st:
                 self.ledger.reserve_in_tx(
@@ -1023,7 +1103,15 @@ class SqliteQuotaLedgerTests(unittest.TestCase):
                 route_id=_ROUTE_A,
                 max_cost_microusd=10,
                 idempotency_key="f-ok-clock",
-                fence=ReservationFence(supervisor_epoch=5, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"),
+                fence=ReservationFence(
+                    supervisor_epoch=5,
+                    step_id="step-1",
+                    attempt_no=1,
+                    lease_epoch=0,
+                    lane_key="lane-1",
+                    slot_id="stage:implement",
+                    reasoning_effort="low",
+                ),
             )
             self.assertTrue(r_ok.admitted)
 
@@ -3201,7 +3289,13 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             self.assertEqual(ctx_bf.exception.code, "INVALID_RESERVATION_FENCE")
             # Wrong attempt_no & wrong lease_epoch fail closed locally
             wrong_attempt = ReservationFence(
-                supervisor_epoch=1, step_id="step-1", attempt_no=2, lease_epoch=0, lane_key="lane-1"
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=2,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_wa:
                 self.ledger.reserve_in_tx(
@@ -3214,7 +3308,13 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 )
             self.assertEqual(ctx_wa.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
             wrong_le = ReservationFence(
-                supervisor_epoch=1, step_id="step-1", attempt_no=1, lease_epoch=9, lane_key="lane-1"
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=1,
+                lease_epoch=9,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_wle:
                 self.ledger.reserve_in_tx(
@@ -3307,10 +3407,10 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             conn.execute("DELETE FROM workflow_route_reservations WHERE quota_idem_key = 'r3-fb-b'")
         ext.reserve_calls.clear()
 
-        # P2-2: leased step (attempt_no=1) accepts fence.attempt_no=1 and rejects fence.attempt_no=2
+        # P2-2: leased step (attempt_no=1, lease_epoch=1) accepts fence.attempt_no=1 and rejects fence.attempt_no=2
         with self.store.write_tx() as conn:
             _seed_run(conn, run_id="run-r3-leased", max_route_spend_microusd=500)
-            _seed_step(conn, run_id="run-r3-leased", status="leased", attempt_no=1)
+            _seed_step(conn, run_id="run-r3-leased", status="leased", attempt_no=1, lease_epoch=1)
             leased_ok = self.ledger.reserve_in_tx(
                 conn,
                 run_id="run-r3-leased",
@@ -3318,12 +3418,24 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
                 max_cost_microusd=10,
                 idempotency_key="r3-leased-ok",
                 fence=ReservationFence(
-                    supervisor_epoch=1, step_id="step-1", attempt_no=1, lease_epoch=0, lane_key="lane-1"
+                    supervisor_epoch=1,
+                    step_id="step-1",
+                    attempt_no=1,
+                    lease_epoch=1,
+                    lane_key="lane-1",
+                    slot_id="stage:implement",
+                    reasoning_effort="low",
                 ),
             )
             self.assertTrue(leased_ok.admitted)
             bad_leased_fence = ReservationFence(
-                supervisor_epoch=1, step_id="step-1", attempt_no=2, lease_epoch=0, lane_key="lane-1"
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=2,
+                lease_epoch=1,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
             )
             with self.assertRaises(WorkflowPolicyError) as ctx_wl_att:
                 self.ledger.reserve_in_tx(
@@ -3433,39 +3545,106 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
     def test_p2_3_production_admission_paths_persist_max_route_spend_microusd(self) -> None:
         from oc_workflow.builtin_pipeline import (
             BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_MD,
+            BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML,
             compile_builtin_prd_delivery_pipeline,
+            compile_builtin_prd_delivery_pipeline_v2,
         )
         from oc_workflow.builtin_supervisor import compile_builtin_firstmate_supervisor
         from oc_workflow.controller_adapter import make_wave2_statechart_admit_fn
-        from oc_workflow.engine import WorkflowEngine
+        from oc_workflow.engine import WorkflowEngine, _insert_admitted_run_in_tx
+        from oc_workflow.ports import LaneCaps, WorkflowRunLeaseGrant
         from oc_workflow.queue import WorkflowQueueService
-        from oc_workflow.statechart_v2 import compile_wave2_statechart_plan
-        from oc_workflow.supervisor import admit_supervision_run
+        from oc_workflow.statechart_v2 import (
+            InMemoryStageRouteCatalog,
+            StageRouteCatalogEntry,
+            build_wave2c_offline_catalog,
+            compile_wave2_statechart_plan,
+        )
+        from oc_workflow.supervisor import _persist_supervision_run_in_tx, admit_supervision_run
 
-        # Unit coverage of resolve_admitted_max_route_spend_microusd (existing, mismatch, explicit, default)
+        # Unit coverage of compute_signed_lease_spend_ceiling & resolve_admitted_max_route_spend_microusd
+        self.assertEqual(
+            compute_signed_lease_spend_ceiling(
+                route_kind="synthetic",
+                autonomy="nudge_bounded",
+                lease_caps={"decisions_caps": {"max_spend_microusd": 500}},
+                plan_worst_case_spend_microusd=900,
+            ),
+            0,
+        )
+        self.assertEqual(
+            compute_signed_lease_spend_ceiling(
+                route_kind="live",
+                autonomy="observe_only",
+                lease_caps={},
+                plan_worst_case_spend_microusd=900,
+            ),
+            0,
+        )
+        self.assertEqual(
+            compute_signed_lease_spend_ceiling(
+                route_kind="live",
+                autonomy="nudge_bounded",
+                lease_caps={"decisions_caps": {"max_spend_microusd": 250}},
+                plan_worst_case_spend_microusd=900,
+            ),
+            900,
+        )
+        self.assertEqual(
+            compute_signed_lease_spend_ceiling(
+                route_kind="live",
+                autonomy="nudge_bounded",
+                lease_caps={"decisions_caps": {"max_spend_microusd": 250}},
+            ),
+            250,
+        )
+        with self.assertRaises(WorkflowSchemaError):
+            compute_signed_lease_spend_ceiling(
+                route_kind="live",
+                autonomy="nudge_bounded",
+                lease_caps={"decisions_caps": {"max_spend_microusd": True}},
+            )
         self.assertEqual(
             resolve_admitted_max_route_spend_microusd(
-                explicit_cap=None, lease_caps={"max_route_spend_microusd": 420}
+                explicit_cap=None,
+                lease_caps={"max_route_spend_microusd": 420},
+                approved_ceiling=500,
             ),
             420,
         )
         self.assertEqual(
             resolve_admitted_max_route_spend_microusd(
-                explicit_cap=420, lease_caps={"max_route_spend_microusd": 420}
+                explicit_cap=420,
+                lease_caps={"max_route_spend_microusd": 420},
+                approved_ceiling=500,
             ),
             420,
         )
         with self.assertRaises(WorkflowPolicyError) as ctx_mm:
             resolve_admitted_max_route_spend_microusd(
-                explicit_cap=500, lease_caps={"max_route_spend_microusd": 420}
+                explicit_cap=450,
+                lease_caps={"max_route_spend_microusd": 420},
+                approved_ceiling=500,
             )
         self.assertEqual(ctx_mm.exception.code, "RUN_SPEND_CAP_MISMATCH")
-        with self.assertRaises(WorkflowSchemaError):
+        with self.assertRaises(WorkflowPolicyError) as ctx_over_exp:
             resolve_admitted_max_route_spend_microusd(
-                explicit_cap=None, lease_caps={"decisions_caps": {"max_spend_microusd": True}}
+                explicit_cap=501,
+                lease_caps={},
+                approved_ceiling=500,
             )
+        self.assertEqual(ctx_over_exp.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
+        with self.assertRaises(WorkflowPolicyError) as ctx_over_ex:
+            resolve_admitted_max_route_spend_microusd(
+                explicit_cap=None,
+                lease_caps={"max_route_spend_microusd": 501},
+                approved_ceiling=500,
+            )
+        self.assertEqual(ctx_over_ex.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
         self.assertEqual(
-            resolve_admitted_max_route_spend_microusd(explicit_cap=None, lease_caps={}),
+            resolve_admitted_max_route_spend_microusd(
+                explicit_cap=None, lease_caps={}, approved_ceiling=0
+            ),
             0,
         )
 
@@ -3476,13 +3655,16 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             self.ledger.set_budget_limit_in_tx(
                 conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=10_000, now_us=_NOW_US
             )
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope="route:synthetic:local-crew-v1", limit_microusd=10_000, now_us=_NOW_US
+            )
             conn.execute(
                 "INSERT OR IGNORE INTO workflow_daemon_sessions "
                 "(daemon_incarnation, status, started_at_us) VALUES (?, 'active', ?)",
                 (_DAEMON_INC, _NOW_US),
             )
 
-        # 1. WorkflowEngine.admit_run_operator_cli -> persists 500 in both column & lease_caps_json
+        # 1. WorkflowEngine.admit_run_operator_cli -> synthetic $0 plan rejects non-zero explicit_cap
         wf_plan = compile_builtin_prd_delivery_pipeline()
         engine = WorkflowEngine(
             store=self.store,
@@ -3515,7 +3697,21 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             confirmed_by=op.identifier,
             confirmed_at_us=_NOW_US,
         )
-        eng_run_id = engine.admit_run_operator_cli(
+        skill_bytes = BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_MD.encode("utf-8")
+        with self.assertRaises(WorkflowPolicyError) as ctx_syn_eng:
+            engine.admit_run_operator_cli(
+                op,
+                plan=wf_plan,
+                skill_bytes=skill_bytes,
+                run_parameters=eng_params,
+                requested_ttl_us=60_000_000,
+                display_confirmation=disp,
+                autonomy=wf_plan.spec.autonomy,
+                max_route_spend_microusd=500,
+            )
+        self.assertEqual(ctx_syn_eng.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
+
+        eng_syn_run_id = engine.admit_run_operator_cli(
             op,
             plan=wf_plan,
             skill_bytes=BUILTIN_PRD_DELIVERY_PIPELINE_GUIDE_MD.encode("utf-8"),
@@ -3523,32 +3719,98 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             requested_ttl_us=60_000_000,
             display_confirmation=disp,
             autonomy=wf_plan.spec.autonomy,
-            max_route_spend_microusd=500,
+        )
+        with self.store.read_conn() as conn:
+            row_syn = conn.execute(
+                "SELECT max_route_spend_microusd, lease_caps_json FROM workflow_runs WHERE run_id = ?",
+                (eng_syn_run_id,),
+            ).fetchone()
+            self.assertEqual(int(row_syn["max_route_spend_microusd"]), 0)
+            self.assertEqual(json.loads(str(row_syn["lease_caps_json"]))["max_route_spend_microusd"], 0)
+
+        # Metered live Wave 1 grant (decisions=600): rejects 601, tightens to 500 and enforces it
+        live_params = {**eng_params, "instance_name": "inst-eng-live-r4"}
+        live_grant = WorkflowRunLeaseGrant(
+            run_id="run-eng-live-r4",
+            workflow_id=wf_plan.workflow_id,
+            spec_digest=wf_plan.spec_digest,
+            workflow_plan_digest=wf_plan.workflow_plan_digest,
+            route_kind="live",
+            semantics_version=wf_plan.semantics_version,
+            instance_name="inst-eng-live-r4",
+            run_parameters_digest=compute_run_parameters_digest(live_params),
+            lease_request_id="lr-eng-live-r4",
+            grant_generation=99,
+            daemon_incarnation=_DAEMON_INC,
+            issued_at_us=_NOW_US,
+            expires_at_us=_NOW_US + 60_000_000,
+            owner_principal=op.identifier,
+            owner_role="operator",
+            autonomy="nudge_bounded",
+            effective_target_scope=wf_plan.effective_scope,
+            allowed_orchestrator_signals=frozenset(),
+            lane_caps=LaneCaps(max_turns=10, max_review_rounds=2, max_spawns=1),
+            nudge_caps_json="{}",
+            decisions_caps_json=json.dumps({"max_spend_microusd": 600}),
+            blind_check_caps_json=json.dumps({"max_spend_microusd": 0}),
+            revoked=False,
+            boottime_expires_at_us=1_060_000_000,
+            boot_id=self.clock.boot_id(),
         )
         with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowPolicyError) as ctx_live_over:
+                _insert_admitted_run_in_tx(
+                    conn,
+                    plan=wf_plan,
+                    grant=live_grant,
+                    actor=op,
+                    params=live_params,
+                    params_digest=live_grant.run_parameters_digest,
+                    autonomy="nudge_bounded",
+                    survives_restart=True,
+                    now_us=_NOW_US,
+                    max_route_spend_microusd=601,
+                )
+            self.assertEqual(ctx_live_over.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
+            _insert_admitted_run_in_tx(
+                conn,
+                plan=wf_plan,
+                grant=live_grant,
+                actor=op,
+                params=live_params,
+                params_digest=live_grant.run_parameters_digest,
+                autonomy="nudge_bounded",
+                survives_restart=True,
+                now_us=_NOW_US,
+                max_route_spend_microusd=500,
+            )
+            conn.execute(
+                "UPDATE workflow_runs SET status = 'running' WHERE run_id = ?",
+                (live_grant.run_id,),
+            )
+            _seed_step(
+                conn, run_id=live_grant.run_id, state_name="implement_and_review", attempt_no=0
+            )
             row_eng = conn.execute(
                 "SELECT max_route_spend_microusd, lease_caps_json FROM workflow_runs WHERE run_id = ?",
-                (eng_run_id,),
+                (live_grant.run_id,),
             ).fetchone()
             self.assertEqual(int(row_eng["max_route_spend_microusd"]), 500)
             self.assertEqual(json.loads(str(row_eng["lease_caps_json"]))["max_route_spend_microusd"], 500)
             # Reserve 400 succeeds on fresh pending step (attempt_no=0 -> fence.attempt_no=1), 501 refused
-            step_eng = conn.execute(
-                "SELECT step_id, lane_key, attempt_no, lease_epoch FROM workflow_steps WHERE run_id = ? LIMIT 1",
-                (eng_run_id,),
-            ).fetchone()
-            self.assertEqual(int(step_eng["attempt_no"]), 0)
             fence_eng = ReservationFence(
                 supervisor_epoch=1,
-                step_id=str(step_eng["step_id"]),
+                step_id="step-1",
                 attempt_no=1,
-                lease_epoch=int(step_eng["lease_epoch"]),
-                lane_key=str(step_eng["lane_key"]),
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement_and_review",
+                reasoning_effort="low",
             )
             r_eng_ok = self.ledger.reserve_in_tx(
                 conn,
-                run_id=eng_run_id,
-                route_id=_ROUTE_A,
+                run_id=live_grant.run_id,
+                route_id="synthetic:local-crew-v1",
                 max_cost_microusd=400,
                 idempotency_key="eng-ok",
                 fence=fence_eng,
@@ -3556,8 +3818,8 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             self.assertTrue(r_eng_ok.admitted)
             r_eng_over = self.ledger.reserve_in_tx(
                 conn,
-                run_id=eng_run_id,
-                route_id=_ROUTE_A,
+                run_id=live_grant.run_id,
+                route_id="synthetic:local-crew-v1",
                 max_cost_microusd=501,
                 idempotency_key="eng-over",
                 fence=fence_eng,
@@ -3565,14 +3827,12 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             self.assertFalse(r_eng_over.admitted)
             self.assertEqual(r_eng_over.reason, "run_budget_exhausted")
 
-        # 2. controller_adapter.make_wave2_statechart_admit_fn -> persists 300 in both column & lease_caps_json
-        from oc_workflow.builtin_pipeline import compile_builtin_prd_delivery_pipeline_v2
-
+        # 2. controller_adapter.make_wave2_statechart_admit_fn -> synthetic rejects non-zero; live tightens to 300
         qsvc = WorkflowQueueService(self.store, clock=lambda: _NOW_US)
         qsvc.set_worker_concurrency_limit(
             op, worker_target="workstation", max_concurrent_runs=4, max_concurrent_lanes=8
         )
-        w2_plan = compile_builtin_prd_delivery_pipeline_v2()
+        w2_syn_plan = compile_builtin_prd_delivery_pipeline_v2()
         ca_params = {
             "base_commit_sha": "2" * 40,
             "instance_name": "inst-ca-r3",
@@ -3580,17 +3840,62 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             "task_brief_md": "brief",
             "task_title": "title",
         }
-        admit_fn = make_wave2_statechart_admit_fn(
+        syn_admit_fn = make_wave2_statechart_admit_fn(
             self.store,
             actor=op,
-            plan=w2_plan,
+            plan=w2_syn_plan,
             inputs=ca_params,
-            autonomy=w2_plan.autonomy,
+            autonomy=w2_syn_plan.autonomy,
             task_inputs_provenance="operator_input",
             daemon_incarnation=_DAEMON_INC,
             max_route_spend_microusd=300,
         )
-        ca_req = w2_plan.build_lease_request(
+        ca_syn_req = w2_syn_plan.build_lease_request(
+            run_id="run-ca-syn-r4",
+            instance_name="inst-ca-r3",
+            owner_principal=op.identifier,
+            owner_role="operator",
+            inputs=ca_params,
+            run_parameters_digest=compute_run_parameters_digest(ca_params),
+            task_inputs_provenance="operator_input",
+        )
+        boot_id = self.clock.boot_id()
+        with self.assertRaises(WorkflowPolicyError) as ctx_ca_syn:
+            syn_admit_fn(
+                request_id="lr-ca-syn-r4",
+                req=ca_syn_req,
+                issued_at_us=_NOW_US,
+                grant_expires_at_us=_NOW_US + 60_000_000,
+                grant_boottime_expires_at_us=1_060_000_000,
+                boot_id=boot_id,
+            )
+        self.assertEqual(ctx_ca_syn.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
+
+        base_cat = build_wave2c_offline_catalog()
+        scout_base = base_cat.get_route("synthetic:scout-v2")
+        assert scout_base is not None
+        live_cat = InMemoryStageRouteCatalog(
+            list(base_cat._entries.values())
+            + [
+                StageRouteCatalogEntry(
+                    route_id=_ROUTE_A,
+                    capability=scout_base.capability,
+                    egress_kind="live_upstream",
+                    provider_egress_tier="external",
+                    supported_reasoning_efforts=scout_base.supported_reasoning_efforts,
+                    estimated_unit_cost_microusd=100,
+                )
+            ]
+        )
+        w2_live_plan = compile_wave2_statechart_plan(
+            BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+                'route_id = "synthetic:scout-v2"', f'route_id = "{_ROUTE_A}"'
+            ),
+            catalog=live_cat,
+        )
+        self.assertEqual(w2_live_plan.route_kind, "live")
+        self.assertGreater(w2_live_plan.worst_case_spend_microusd, 300)
+        ca_live_req = w2_live_plan.build_lease_request(
             run_id="run-ca-r3",
             instance_name="inst-ca-r3",
             owner_principal=op.identifier,
@@ -3599,9 +3904,40 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             run_parameters_digest=compute_run_parameters_digest(ca_params),
             task_inputs_provenance="operator_input",
         )
+        over_admit_fn = make_wave2_statechart_admit_fn(
+            self.store,
+            actor=op,
+            plan=w2_live_plan,
+            inputs=ca_params,
+            autonomy=w2_live_plan.autonomy,
+            task_inputs_provenance="operator_input",
+            daemon_incarnation=_DAEMON_INC,
+            max_route_spend_microusd=w2_live_plan.worst_case_spend_microusd + 1,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_ca_over_ceil:
+            over_admit_fn(
+                request_id="lr-ca-over-r4",
+                req=ca_live_req,
+                issued_at_us=_NOW_US,
+                grant_expires_at_us=_NOW_US + 60_000_000,
+                grant_boottime_expires_at_us=1_060_000_000,
+                boot_id=boot_id,
+            )
+        self.assertEqual(ctx_ca_over_ceil.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
+
+        admit_fn = make_wave2_statechart_admit_fn(
+            self.store,
+            actor=op,
+            plan=w2_live_plan,
+            inputs=ca_params,
+            autonomy=w2_live_plan.autonomy,
+            task_inputs_provenance="operator_input",
+            daemon_incarnation=_DAEMON_INC,
+            max_route_spend_microusd=300,
+        )
         ca_grant = admit_fn(
             request_id="lr-ca-r3",
-            req=ca_req,
+            req=ca_live_req,
             issued_at_us=_NOW_US,
             grant_expires_at_us=_NOW_US + 60_000_000,
             grant_boottime_expires_at_us=1_060_000_000,
@@ -3616,7 +3952,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             self.assertEqual(json.loads(str(row_ca["lease_caps_json"]))["max_route_spend_microusd"], 300)
             # Mark run running and verify execute_external_three_step_reserve enforces the persisted 300 cap
             conn.execute("UPDATE workflow_runs SET status = 'running' WHERE run_id = ?", (ca_grant.run_id,))
-            _seed_step(conn, run_id=ca_grant.run_id, attempt_no=0)
+            _seed_step(conn, run_id=ca_grant.run_id, state_name="scout", attempt_no=0)
         ext_ca = _FakeExternalQuotaLedger(self.store)
         ca_ok = RouteReservationSpec(
             quota_idem_key="ca-ext-ok",
@@ -3624,7 +3960,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             step_id="step-1",
             attempt_no=1,
-            slot_id="stage:implement",
+            slot_id="stage:scout",
             route_id=_ROUTE_A,
             reasoning_effort="low",
             reserved_microusd=200,
@@ -3645,7 +3981,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             lane_key="lane-1",
             step_id="step-1",
             attempt_no=1,
-            slot_id="stage:implement",
+            slot_id="stage:scout",
             route_id=_ROUTE_A,
             reasoning_effort="low",
             reserved_microusd=150,
@@ -3662,7 +3998,7 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             )
         self.assertEqual(ctx_ca_over.exception.code, ERR_ROUTE_QUOTA_EXHAUSTED)
 
-        # 3. supervisor.admit_supervision_run -> persists max_route_spend_microusd in both column & lease_caps_json
+        # 3. supervisor.admit_supervision_run -> persists 0 in both column & lease_caps_json; >0 rejected
         sup_plan = compile_builtin_firstmate_supervisor()
         sup_res = admit_supervision_run(
             store=self.store,
@@ -3675,16 +4011,609 @@ class Wave2DR3ExternalCeilingsFencesAndProductionAdmissionTests(unittest.TestCas
             owner_role="operator",
             requested_ttl_us=60_000_000,
         )
-        with self.store.read_conn() as conn:
+        with self.store.write_tx() as conn:
             row_sup = conn.execute(
                 "SELECT max_route_spend_microusd, lease_caps_json FROM workflow_runs WHERE run_id = ?",
                 (sup_res.run_id,),
             ).fetchone()
-            self.assertIsNotNone(row_sup["max_route_spend_microusd"])
-            self.assertEqual(
-                int(row_sup["max_route_spend_microusd"]),
-                json.loads(str(row_sup["lease_caps_json"]))["max_route_spend_microusd"],
+            self.assertEqual(int(row_sup["max_route_spend_microusd"]), 0)
+            self.assertEqual(json.loads(str(row_sup["lease_caps_json"]))["max_route_spend_microusd"], 0)
+            with self.assertRaises(WorkflowPolicyError) as ctx_sup_over:
+                _persist_supervision_run_in_tx(
+                    conn,
+                    plan=sup_plan,
+                    grant=sup_res.grant,
+                    lease_caps={},
+                    scope=sup_res.grant.effective_target_scope,
+                    started_by=op.identifier,
+                    started_by_role="operator",
+                    now_wall_us=_NOW_US,
+                    max_route_spend_microusd=1,
+                )
+            self.assertEqual(ctx_sup_over.exception.code, "RUN_SPEND_CAP_EXCEEDS_LEASE")
+
+    def test_r4_tx1_run_cap_filtering_mixed_run_clock_comp_and_step_fence(self) -> None:
+        from oc_workflow.errors import LeaseCheckUnavailableError
+
+        with self.store.write_tx() as conn:
+            _seed_run(conn, run_id="run-r4-a", max_route_spend_microusd=100)
+            _seed_step(conn, run_id="run-r4-a", step_id="step-1", attempt_no=0, lease_epoch=0)
+            _seed_run(conn, run_id="run-r4-b", max_route_spend_microusd=500)
+            _seed_step(conn, run_id="run-r4-b", step_id="step-1", attempt_no=0, lease_epoch=0)
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_A}", limit_microusd=10_000, now_us=_NOW_US
             )
+            self.ledger.set_budget_limit_in_tx(
+                conn, budget_scope=f"route:{_ROUTE_B}", limit_microusd=10_000, now_us=_NOW_US
+            )
+
+        # S-P2-2(a): multi-run_id candidate group refused in Tx 1 with 0 external calls
+        ext = _FakeExternalQuotaLedger(self.store)
+        mix_a = RouteReservationSpec(
+            quota_idem_key="r4-mix-a",
+            run_id="run-r4-a",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=50,
+        )
+        mix_b = RouteReservationSpec(
+            quota_idem_key="r4-mix-b",
+            run_id="run-r4-b",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=50,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_mix:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((mix_a, mix_b),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_mix.exception.code, "MIXED_RUN_CANDIDATE_GROUP")
+        self.assertEqual(ext.reserve_calls, [])
+
+        # S-P2-2(b): run-cap unaffordable primary (200 > 100) skipped in Tx 1; affordable secondary (50) succeeds
+        unaffordable_a = RouteReservationSpec(
+            quota_idem_key="r4-runfb-a",
+            run_id="run-r4-a",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=200,
+        )
+        affordable_b = RouteReservationSpec(
+            quota_idem_key="r4-runfb-b",
+            run_id="run-r4-a",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_B,
+            reasoning_effort="low",
+            reserved_microusd=50,
+        )
+        fb_res = execute_external_three_step_reserve(
+            self.store,
+            ext,
+            branch_candidate_intents=((unaffordable_a, affordable_b),),
+            finalize_in_tx=lambda conn, recs: recs,
+            clock=self.clock,
+            expected_supervisor_epoch=1,
+            expected_lease_epoch=0,
+        )
+        self.assertEqual(len(fb_res), 1)
+        self.assertEqual(fb_res[0].route_id, _ROUTE_B)
+        self.assertEqual(ext.reserve_calls, [("r4-runfb-b", _ROUTE_B, 50)])
+
+        # S-P2-2(c): LeaseCheckUnavailableError at Tx 2 still runs compensation using wall_tx1
+        class _FailAfterTx1Clock(FakeClock):
+            def __init__(self, inner: FakeClock) -> None:
+                super().__init__(start_us=inner.wall_us(), boot_id=inner.boot_id())
+                self._bracket_calls = 0
+
+            def read_bracket_us(self) -> tuple[int, int, int]:
+                self._bracket_calls += 1
+                if self._bracket_calls > 1:
+                    raise LeaseCheckUnavailableError("CLOCK_UNAVAILABLE", "simulated clock fault")
+                return super().read_bracket_us()
+
+        ext_comp = _FakeExternalQuotaLedger(self.store)
+        comp_spec = RouteReservationSpec(
+            quota_idem_key="r4-comp-clk",
+            run_id="run-r4-b",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=60,
+        )
+        failing_clock = _FailAfterTx1Clock(self.clock)
+        with self.assertRaises(LeaseCheckUnavailableError):
+            execute_external_three_step_reserve(
+                self.store,
+                ext_comp,
+                branch_candidate_intents=((comp_spec,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=failing_clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(len(ext_comp.release_calls), 1)
+        with self.store.read_conn() as conn:
+            row_comp = conn.execute(
+                "SELECT status, settled_at_us FROM workflow_route_reservations WHERE quota_idem_key = ?",
+                ("r4-comp-clk",),
+            ).fetchone()
+            self.assertEqual(str(row_comp["status"]), STATUS_RELEASED)
+            self.assertEqual(int(row_comp["settled_at_us"]), _NOW_US)
+
+        # S-P3-1: leased step with lease_epoch != supervisor_epoch rejected; pending attempt > max_attempts rejected
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'leased', attempt_no = 1, lease_epoch = 0 "
+                "WHERE run_id = 'run-r4-b' AND step_id = 'step-1'"
+            )
+            leased_ep_fence = ReservationFence(
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_leased_ep:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r4-b",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r4-leased-ep-mismatch",
+                    fence=leased_ep_fence,
+                )
+            self.assertEqual(ctx_leased_ep.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
+
+            conn.execute(
+                "UPDATE workflow_steps SET status = 'pending', attempt_no = 3, max_attempts = 3, lease_epoch = 0 "
+                "WHERE run_id = 'run-r4-b' AND step_id = 'step-1'"
+            )
+            max_att_fence = ReservationFence(
+                supervisor_epoch=1,
+                step_id="step-1",
+                attempt_no=4,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:implement",
+                reasoning_effort="low",
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_max_att:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-r4-b",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="r4-pending-max-attempts",
+                    fence=max_att_fence,
+                )
+            self.assertEqual(ctx_max_att.exception.code, "STEP_NOT_ELIGIBLE_FOR_RESERVATION")
+
+    def test_r4_route_reservation_bound_to_persisted_plan_pool_and_picks(self) -> None:
+        unapproved_route = "openai:gpt-5.4-unapproved"
+        with self.store.write_tx() as conn:
+            _seed_run(conn, run_id="run-pool-bind", max_route_spend_microusd=10_000)
+            _seed_step(conn, run_id="run-pool-bind", step_id="step-1", attempt_no=0, lease_epoch=0)
+            for rid in (_ROUTE_A, _ROUTE_B, unapproved_route):
+                self.ledger.set_budget_limit_in_tx(
+                    conn, budget_scope=f"route:{rid}", limit_microusd=10_000, now_us=_NOW_US
+                )
+            # Restrict implement pool to _ROUTE_A with max_reasoning_effort='low' and add subagent + canonical slot
+            restricted_plan = {
+                "route_pools": {
+                    "implement": {
+                        "branch_id": None,
+                        "entries": [
+                            {
+                                "max_reasoning_effort": "low",
+                                "priority": 0,
+                                "reasoning_effort": "low",
+                                "route_id": _ROUTE_A,
+                            }
+                        ],
+                        "selection_policy": "host_auto_fallback",
+                        "slot_id": "implement",
+                        "stage_id": "implement",
+                        "subagent_id": None,
+                    },
+                    "implement:b1": {
+                        "branch_id": "b1",
+                        "entries": [
+                            {
+                                "max_reasoning_effort": "medium",
+                                "priority": 0,
+                                "reasoning_effort": "low",
+                                "route_id": _ROUTE_A,
+                            }
+                        ],
+                        "selection_policy": "host_auto_fallback",
+                        "slot_id": "implement:b1",
+                        "stage_id": "implement",
+                        "subagent_id": None,
+                    },
+                    "implement:subagent:search": {
+                        "branch_id": None,
+                        "entries": [
+                            {
+                                "max_reasoning_effort": "low",
+                                "priority": 0,
+                                "reasoning_effort": "low",
+                                "route_id": _ROUTE_A,
+                            }
+                        ],
+                        "selection_policy": "host_auto_fallback",
+                        "slot_id": "implement:subagent:search",
+                        "stage_id": "implement",
+                        "subagent_id": "search",
+                    },
+                    "stage:canonical": {
+                        "branch_id": None,
+                        "entries": [
+                            {
+                                "max_reasoning_effort": "low",
+                                "priority": 0,
+                                "reasoning_effort": "low",
+                                "route_id": _ROUTE_A,
+                            }
+                        ],
+                        "selection_policy": "host_auto_fallback",
+                        "slot_id": "stage:canonical",
+                        "stage_id": "canonical",
+                        "subagent_id": None,
+                    },
+                },
+                "route_pools_digest": _SHA_POOLS,
+            }
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                (json.dumps(restricted_plan), _SHA_PLAN),
+            )
+
+        # 1. Local reserve_in_tx: invalid reasoning_effort, unapproved route, over-cap effort, wrong slot
+        bad_eff_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="stage:implement",
+            reasoning_effort="ultra",
+        )
+        high_eff_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="stage:implement",
+            reasoning_effort="high",
+        )
+        wrong_stage_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="stage:other",
+            reasoning_effort="low",
+        )
+        missing_branch_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="branch:implement:missing",
+            reasoning_effort="low",
+        )
+        subagent_ok_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="subagent:implement:search",
+            reasoning_effort="low",
+        )
+        branch_ok_fence = ReservationFence(
+            supervisor_epoch=1,
+            step_id="step-1",
+            attempt_no=1,
+            lease_epoch=0,
+            lane_key="lane-1",
+            slot_id="branch:implement:b1",
+            reasoning_effort="medium",
+        )
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowSchemaError):
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-bad-eff",
+                    fence=bad_eff_fence,
+                )
+            with self.assertRaises(WorkflowPolicyError) as ctx_unapp:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=unapproved_route,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-unapp",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_unapp.exception.code, ERR_ROUTE_NOT_IN_POOL)
+            with self.assertRaises(WorkflowPolicyError) as ctx_over_eff:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-over-eff",
+                    fence=high_eff_fence,
+                )
+            self.assertEqual(ctx_over_eff.exception.code, ERR_REASONING_EFFORT_EXCEEDS_CAP)
+            with self.assertRaises(WorkflowPolicyError) as ctx_wstage:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-wstage",
+                    fence=wrong_stage_fence,
+                )
+            self.assertEqual(ctx_wstage.exception.code, ERR_ROUTE_SLOT_MISMATCH)
+            with self.assertRaises(WorkflowPolicyError) as ctx_mbranch:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-mbranch",
+                    fence=missing_branch_fence,
+                )
+            self.assertEqual(ctx_mbranch.exception.code, ERR_ROUTE_SLOT_MISMATCH)
+            # Valid branch & subagent pool reservations succeed
+            self.assertTrue(
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-branch-ok",
+                    fence=branch_ok_fence,
+                ).admitted
+            )
+            self.assertTrue(
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-sub-ok",
+                    fence=subagent_ok_fence,
+                ).admitted
+            )
+            # Exact canonical key in route_pools works too
+            _seed_step(
+                conn,
+                run_id="run-pool-bind",
+                step_id="step-canon",
+                state_name="canonical",
+                attempt_no=0,
+            )
+            canon_fence = ReservationFence(
+                supervisor_epoch=1,
+                step_id="step-canon",
+                attempt_no=1,
+                lease_epoch=0,
+                lane_key="lane-1",
+                slot_id="stage:canonical",
+                reasoning_effort="low",
+            )
+            self.assertTrue(
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-canon-ok",
+                    fence=canon_fence,
+                ).admitted
+            )
+
+        # 2. External Tx 1 rejects unapproved route / over-cap effort with 0 external calls
+        ext = _FakeExternalQuotaLedger(self.store)
+        ext_unapp = RouteReservationSpec(
+            quota_idem_key="ext-pb-unapp",
+            run_id="run-pool-bind",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=unapproved_route,
+            reasoning_effort="low",
+            reserved_microusd=10,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_ext_unapp:
+            execute_external_three_step_reserve(
+                self.store,
+                ext,
+                branch_candidate_intents=((ext_unapp,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_ext_unapp.exception.code, ERR_ROUTE_NOT_IN_POOL)
+        self.assertEqual(ext.reserve_calls, [])
+
+        # 3. Active workflow_route_picks mismatch rejects; matching pick succeeds
+        with self.store.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_route_picks (
+                    run_id, lane_key, step_id, attempt_no, slot_id, spawn_seq, stage_id,
+                    daemon_incarnation, grant_generation, workflow_plan_digest, route_pools_digest,
+                    candidate_route_id, candidate_reasoning_effort, picked_by, picked_at_us
+                ) VALUES (?, 'lane-1', 'step-1', 1, 'stage:implement', 0, 'implement',
+                          ?, 1, ?, ?, ?, 'low', 'orch-alpha', ?)
+                """,
+                ("run-pool-bind", _DAEMON_INC, _SHA_PLAN, _SHA_POOLS, _ROUTE_A, _NOW_US),
+            )
+            # Active pick for _ROUTE_A@low matches _FENCE
+            self.assertTrue(
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-pick-match",
+                    fence=_FENCE,
+                ).admitted
+            )
+            # Update pick to require _ROUTE_B so reserving _ROUTE_A fails closed
+            conn.execute(
+                "UPDATE workflow_route_picks SET candidate_route_id = ? WHERE run_id = 'run-pool-bind'",
+                (_ROUTE_B,),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_pick_mm:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-pick-mm",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_pick_mm.exception.code, ERR_ROUTE_NOT_IN_POOL)
+            conn.execute("DELETE FROM workflow_route_picks WHERE run_id = 'run-pool-bind'")
+
+        # 4. External Tx 2 re-verifies plan pool and compensates when snapshot is tampered after Tx 1
+        class _TamperOnReserveLedger(_FakeExternalQuotaLedger):
+            def reserve(
+                self, *, idempotency_key: str, route_id: str, max_cost_microusd: int
+            ) -> QuotaReservation:
+                res = super().reserve(
+                    idempotency_key=idempotency_key,
+                    route_id=route_id,
+                    max_cost_microusd=max_cost_microusd,
+                )
+                assert self.store is not None
+                with self.store.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE workflow_spec_snapshots SET plan_json = '{}' WHERE workflow_plan_digest = ?",
+                        (_SHA_PLAN,),
+                    )
+                return res
+
+        ext_tamper = _TamperOnReserveLedger(self.store)
+        ext_ok_spec = RouteReservationSpec(
+            quota_idem_key="ext-pb-tx2-tamper",
+            run_id="run-pool-bind",
+            lane_key="lane-1",
+            step_id="step-1",
+            attempt_no=1,
+            slot_id="stage:implement",
+            route_id=_ROUTE_A,
+            reasoning_effort="low",
+            reserved_microusd=10,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_tx2_tamp:
+            execute_external_three_step_reserve(
+                self.store,
+                ext_tamper,
+                branch_candidate_intents=((ext_ok_spec,),),
+                finalize_in_tx=lambda conn, recs: recs,
+                clock=self.clock,
+                expected_supervisor_epoch=1,
+                expected_lease_epoch=0,
+            )
+        self.assertEqual(ctx_tx2_tamp.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+        self.assertEqual(len(ext_tamper.release_calls), 1)
+
+        # 5. Corrupt/missing/malformed snapshot & Wave 1 resolved_routes edge cases
+        with self.store.write_tx() as conn:
+            for bad_json in ("not-json", "[]", json.dumps({"route_pools": "bad"}), json.dumps({"route_pools": {"implement": {"stage_id": "implement", "entries": "bad"}}}), json.dumps({"resolved_routes": "bad"})):
+                conn.execute(
+                    "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                    (bad_json, _SHA_PLAN),
+                )
+                with self.assertRaises(WorkflowPolicyError) as ctx_bad_snap:
+                    self.ledger.reserve_in_tx(
+                        conn,
+                        run_id="run-pool-bind",
+                        route_id=_ROUTE_A,
+                        max_cost_microusd=10,
+                        idempotency_key="pb-bad-snap",
+                        fence=_FENCE,
+                    )
+                self.assertEqual(ctx_bad_snap.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
+            # Wave 1 resolved_routes mismatch rejected
+            w1_snap = json.dumps(
+                {"resolved_routes": {"implement:implementor": {"state_name": "implement", "role": "implementor", "route": _ROUTE_B}}}
+            )
+            conn.execute(
+                "UPDATE workflow_spec_snapshots SET plan_json = ? WHERE workflow_plan_digest = ?",
+                (w1_snap, _SHA_PLAN),
+            )
+            with self.assertRaises(WorkflowPolicyError) as ctx_w1_mm:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-w1-mm",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_w1_mm.exception.code, ERR_ROUTE_NOT_IN_POOL)
+        # Missing snapshot row (detached FK check outside tx)
+        raw_conn = sqlite3.connect(str(self.store.db_path), isolation_level=None)
+        try:
+            raw_conn.execute("PRAGMA foreign_keys = OFF")
+            raw_conn.execute(
+                "DELETE FROM workflow_spec_snapshots WHERE workflow_plan_digest = ?",
+                (_SHA_PLAN,),
+            )
+        finally:
+            raw_conn.close()
+        with self.store.write_tx() as conn:
+            with self.assertRaises(WorkflowPolicyError) as ctx_no_snap:
+                self.ledger.reserve_in_tx(
+                    conn,
+                    run_id="run-pool-bind",
+                    route_id=_ROUTE_A,
+                    max_cost_microusd=10,
+                    idempotency_key="pb-no-snap",
+                    fence=_FENCE,
+                )
+            self.assertEqual(ctx_no_snap.exception.code, "MISSING_RUN_PLAN_SNAPSHOT")
 
 
 if __name__ == "__main__":
