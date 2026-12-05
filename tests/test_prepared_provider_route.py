@@ -1891,7 +1891,7 @@ class _FirstWriteWitness:
 
 
 class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
-    def make_write(self, kind="google", *, witness=True):
+    def make_write(self, kind="google", *, witness=True, captured_transfer_commitment=None):
         mode = DiscoveryUiMode.FULL if kind == "google" else DiscoveryUiMode.MINI
         composed, approval, submitted = self.make_composed(kind, mode)
         case = _FirstDispatchCase(
@@ -1917,8 +1917,10 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         boundary = case.raw.index(b"\r\n\r\n") + 4
         body = case.raw[boundary:]
         transfer_commitment = sha256(b"original transfer-a").hexdigest()
+        if captured_transfer_commitment is None:
+            captured_transfer_commitment = transfer_commitment
         body_readback = first_dispatch._OriginalWorkerBodyReadback(
-            "body-observation", "body-observer", transfer_commitment,
+            "body-observation", "body-observer", captured_transfer_commitment,
             approval.request_id, approval.event_id, case.observed.transfer_id,
             approval.binding, sha256(case.raw).hexdigest(), boundary, len(case.raw), sha256(body).hexdigest(),
         )
@@ -2100,6 +2102,28 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertIs(case.dispatch._state, sealed)
                 self.assertEqual((effects, releases, phases), ([], [], []))
                 self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+
+    def test_crossed_captured_transfer_commitment_refuses_before_grant(self):
+        donor_commitment = sha256(b"independently observed different transfer").hexdigest()
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write(
+                    kind, captured_transfer_commitment=donor_commitment,
+                )
+                sealed = case.dispatch._state
+                self.assertIs(held.body_readback, sealed.body_readback)
+                self.assertEqual(held.body_readback.transfer_id, held.transfer_id)
+                self.assertEqual(held.body_readback.frame_sha256, sealed.verified.request_sha256)
+                self.assertNotEqual(held.body_readback.worker_transfer_commitment, held.transfer_commitment)
+                self.assertEqual(held.transfer_commitment, held.intent.worker_transfer_commitment)
+                self.assertEqual(held.transfer_commitment, observed.transfer_commitment)
+                with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, sealed)
+                self.assertFalse(case.grant._spent)
+                self.assertEqual((effects, releases, phases), ([], [], []))
+                self.assertEqual(archive.witness_file.read_bytes(), archive.base)
+                case.dispatch.close()
 
     def test_canonical_loan_cutoff_matches_before_dispatch_and_after_acquisition(self):
         for phase in ("before_dispatch", "known_loan"):
