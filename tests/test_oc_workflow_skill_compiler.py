@@ -1603,6 +1603,11 @@ max_bytes = 256
             compile_workflow_skill(nan_body_plan, source_provenance="built-in")
         self.assertEqual(ctx_nan.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
+        drifted_desc_plan = replace(base_plan, description="drifted description")
+        with self.assertRaises(WorkflowPolicyError) as ctx_desc:
+            compile_workflow_skill(drifted_desc_plan, source_provenance="built-in")
+        self.assertEqual(ctx_desc.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
         # 6. Custom route catalog: fails closed with catalog=None or missing route, succeeds with matching catalog
         from oc_workflow.statechart_v2 import RoutePoolEntry
 
@@ -1825,6 +1830,97 @@ entries = [{ route_id = "synthetic:subagent-v2", reasoning_effort = "low", max_r
                     lease_ttl_s=600,
                 )
             self.assertEqual(ctx_s3.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 4. Coordinated source+derived mutation keeping approved stage_contracts_digest/workflow_plan_digest
+        #    must fail closed at BOTH record_stage_output_in_tx AND render_statechart_display_summary
+        new_field = StageFieldSpec(name="scout_notes", value_type="str", max_bytes=999_999)
+        coord_stages = dict(base_plan.stages)
+        coord_stages["scout"] = replace(
+            coord_stages["scout"],
+            outputs={**dict(coord_stages["scout"].outputs), "scout_notes": new_field},
+        )
+        coord_output_fields = {**dict(base_plan.output_fields), "stages.scout.scout_notes": new_field}
+        coord_output_plan = replace(
+            base_plan,
+            stages=coord_stages,
+            output_fields=coord_output_fields,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_coord_w:
+            record_stage_output_in_tx(
+                conn,
+                plan=coord_output_plan,
+                run_id="run-1",
+                lane_key="lane-1",
+                stage_id="scout",
+                output_key="scout_notes",
+                attempt_epoch=1,
+                value="ok",
+                recorded_at_us=1,
+            )
+        self.assertEqual(ctx_coord_w.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # Coordinated resolved_bindings + worker_derived_prompt_bindings mutation keeping approved digests
+        coord_bindings = dict(base_plan.resolved_bindings)
+        coord_bindings["scout"] = tuple(
+            replace(b, nonce_framed=False) for b in coord_bindings["scout"]
+        )
+        coord_prompt_bindings = tuple(
+            p for p in base_plan.worker_derived_prompt_bindings if not p.startswith("scout.")
+        )
+        coord_summary_plan = replace(
+            base_plan,
+            resolved_bindings=coord_bindings,
+            worker_derived_prompt_bindings=coord_prompt_bindings,
+        )
+        with self.assertRaises(WorkflowPolicyError) as ctx_coord_s:
+            render_statechart_display_summary(
+                coord_summary_plan,
+                worker_target="workstation",
+                task_inputs_provenance="worker_derived",
+                target_scope=base_plan.scope,
+                lease_ttl_s=600,
+            )
+        self.assertEqual(ctx_coord_s.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 5. Non-str / non-ASCII stage_contracts_digest and tampered plan_body/workflow_plan_digest at both boundaries
+        bad_body_digest_plan = replace(
+            base_plan,
+            plan_body={**dict(base_plan.plan_body), "stage_contracts_digest": "0" * 64},
+        )
+        non_canon_body_plan = replace(
+            base_plan,
+            plan_body={**dict(base_plan.plan_body), "bad_float": float("nan")},
+        )
+        bad_wpd_plan = replace(base_plan, workflow_plan_digest="0" * 64)
+        for bad_rt_plan in (
+            replace(base_plan, stage_contracts_digest=123),
+            replace(base_plan, stage_contracts_digest="é" * 64),
+            bad_body_digest_plan,
+            non_canon_body_plan,
+            bad_wpd_plan,
+        ):
+            with self.assertRaises(WorkflowPolicyError) as ctx_rt_w:
+                record_stage_output_in_tx(
+                    conn,
+                    plan=bad_rt_plan,
+                    run_id="run-1",
+                    lane_key="lane-1",
+                    stage_id="scout",
+                    output_key="scout_notes",
+                    attempt_epoch=1,
+                    value="ok",
+                    recorded_at_us=1,
+                )
+            self.assertEqual(ctx_rt_w.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+            with self.assertRaises(WorkflowPolicyError) as ctx_rt_s:
+                render_statechart_display_summary(
+                    bad_rt_plan,
+                    worker_target="workstation",
+                    task_inputs_provenance="worker_derived",
+                    target_scope=base_plan.scope,
+                    lease_ttl_s=600,
+                )
+            self.assertEqual(ctx_rt_s.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
 
 if __name__ == "__main__":

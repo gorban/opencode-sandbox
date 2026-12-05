@@ -1887,8 +1887,36 @@ def compute_wave2_stage_contracts_digest(
     return domain_sha256(STAGE_CONTRACTS_DIGEST_DOMAIN, contracts_canonical)
 
 
+def _ct_utf8_eq(actual: object, expected: str) -> bool:
+    return type(actual) is str and hmac.compare_digest(
+        actual.encode("utf-8"), expected.encode("utf-8")
+    )
+
+
 def verify_wave2_derived_plan_fields(plan: CompiledWave2StatechartPlan) -> None:
-    """Verify output_fields, output_provenances, and worker_derived_prompt_bindings match stages & bindings."""
+    """Verify stages/bindings match plan digests and derived output/prompt fields match stages & bindings."""
+    expected_stage_digest = compute_wave2_stage_contracts_digest(plan.stages, plan.resolved_bindings)
+    if not _ct_utf8_eq(plan.stage_contracts_digest, expected_stage_digest):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan stages/bindings disagree with stage_contracts_digest",
+        )
+    if not isinstance(plan.plan_body, Mapping) or not _ct_utf8_eq(
+        plan.plan_body.get("stage_contracts_digest"), expected_stage_digest
+    ):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan_body disagrees with stage_contracts_digest",
+        )
+    try:
+        recomputed_plan_digest = domain_sha256(PLAN_DIGEST_DOMAIN, dict(plan.plan_body))
+    except (TypeError, ValueError) as exc:
+        raise WorkflowPolicyError(ERR_PLAN_DIGEST_MISMATCH, f"Non-canonical plan_body: {exc}") from exc
+    if not _ct_utf8_eq(plan.workflow_plan_digest, recomputed_plan_digest):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan_body disagrees with workflow_plan_digest",
+        )
     output_registry = _assign_stage_output_provenances(plan.stages)
     expected_output_provs = {k: v[1] for k, v in sorted(output_registry.items())}
     expected_output_fields = {k: v[0] for k, v in sorted(output_registry.items())}

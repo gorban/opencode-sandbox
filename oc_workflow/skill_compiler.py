@@ -9,7 +9,6 @@ import re
 from typing import Any, Literal, cast
 
 from oc_workflow.canonical import (
-    PLAN_DIGEST_DOMAIN,
     canonical_json_bytes,
     check_no_control_or_bidi,
     domain_sha256,
@@ -478,7 +477,6 @@ def _assert_wave2_plan_integrity(
             ERR_PLAN_DIGEST_MISMATCH,
             "Compiled Wave 2 plan stages/bindings disagree with stage_contracts_digest",
         )
-    verify_wave2_derived_plan_fields(plan)
     expected_pools, expected_parallel_max, expected_sub_total = _collect_wave2_stage_pools_and_caps(plan)
     if (
         dict(plan.route_pools) != expected_pools
@@ -490,6 +488,7 @@ def _assert_wave2_plan_integrity(
             "Compiled Wave 2 plan route_pools or cap fields disagree with stages",
         )
     _verify_wave2_route_pools_digest(plan, catalog=catalog)
+    verify_wave2_derived_plan_fields(plan)
     expected_body: dict[str, Any] = {
         _K_AUTONOMY: plan.autonomy,
         "description": plan.description,
@@ -510,15 +509,10 @@ def _assert_wave2_plan_integrity(
     }
     if _K_ORCHESTRATOR_SKILL in plan.plan_body:
         expected_body[_K_ORCHESTRATOR_SKILL] = plan.plan_body[_K_ORCHESTRATOR_SKILL]
-    try:
-        body_matches = canonical_json_bytes(dict(plan.plan_body)) == canonical_json_bytes(expected_body)
-        recomputed_digest = domain_sha256(PLAN_DIGEST_DOMAIN, expected_body)
-    except (TypeError, ValueError) as exc:
-        raise WorkflowPolicyError(ERR_PLAN_DIGEST_MISMATCH, f"Non-canonical plan_body: {exc}") from exc
-    if not body_matches or not _const_eq_str(plan.workflow_plan_digest, recomputed_digest):
+    if canonical_json_bytes(dict(plan.plan_body)) != canonical_json_bytes(expected_body):
         raise WorkflowPolicyError(
             ERR_PLAN_DIGEST_MISMATCH,
-            "Compiled Wave 2 plan fields or plan_body disagree with workflow_plan_digest",
+            "Compiled Wave 2 plan fields disagree with plan_body",
         )
 
 
