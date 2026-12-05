@@ -24,6 +24,7 @@ SHA = re.compile(r'[0-9a-f]{40}')
 PUBLISHER_FILES = ('.sonarcloud.properties', *(f'tools/ci/{module}.py' for module in MODULES))
 PUBLISHER_SETTINGS = 'tools/ci/sonar-project.properties'
 PUBLISHER_ASSETS = ()
+SCANNER_SETTINGS_NAME = 'sonar-project.properties'
 GIT = ('/usr/bin/git', '--no-pager', '--literal-pathspecs', '-c', 'core.hooksPath=/dev/null',
        '-c', 'core.fsmonitor=false')
 GIT_ENV = {'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
@@ -232,12 +233,12 @@ def stage_reports(scan, report, config, receipt):
 
     scan.mkdir(mode=0o700)
     (scan / 'coverage.xml').write_bytes(report.xml)
-    (scan / 'sonar-project.properties').write_bytes(config)
+    (scan / SCANNER_SETTINGS_NAME).write_bytes(config)
     if 'generic_report_sha256' not in receipt:
         return None, None
     (scan / coverage.GENERIC_REPORT).write_bytes(report.generic_xml)
     hashes = {'coverage.xml': receipt['report_sha256'], coverage.GENERIC_REPORT: receipt['generic_report_sha256'],
-              'sonar-project.properties': receipt['identity']['properties']}
+              SCANNER_SETTINGS_NAME: receipt['identity']['properties']}
     return hashes, sandbox.scanner_inputs(scan, hashes)
 
 
@@ -260,7 +261,7 @@ def publish(opts, root, state, config):
     if not opts.prepare_only:
         policy = verify_admission(opts, revision, checkout, cloud, state, identity, exact_scope=exact_scope)
     source, git_env, merge_base = checkout.checkout(root, revision)
-    if (source / 'sonar-project.properties').exists():
+    if (source / SCANNER_SETTINGS_NAME).exists():
         raise PublishError('The analyzed tree has its own sonar-project.properties')
     try:
         measured = wheel.measured_files(source)
