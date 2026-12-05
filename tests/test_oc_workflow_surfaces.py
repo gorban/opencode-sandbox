@@ -89,7 +89,9 @@ from oc_workflow.surfaces import (
     _decode_surface_cursor,
     _encode_surface_cursor,
     _parse_verified_enums,
+    _row_to_verified_record,
     _validate_spec_obj,
+    _verify_row_pairing_invariants,
     compute_surface_uid,
     make_withheld_wire,
     map_lane_state_for_wire,
@@ -1657,6 +1659,253 @@ class TestSurfaceServiceAndContractParity(unittest.TestCase):
             state={"status": "Ok", "detail": "Plain"},
         )
         self.assertEqual(rec_no_scan.surface_revision, 1)
+
+    def test_external_r2_regressions_s_p2_1_g_p2_1_s_p3_1(self) -> None:
+        # S-P2-1 (a): run_surfaces_page(..., live_subtree_targets=None) without live_targets_provider
+        # MUST fail closed by omitting overlay lane_health_matrix & action_chips entries,
+        # while workflow_default projections remain intact.
+        with self.store.write_tx() as conn:
+            self.service.upsert_workflow_default_in_tx(
+                conn,
+                workflow_run_id="run_1",
+                surface_id="def-lanes",
+                source_label=SOURCE_BUILTIN,
+                component_kind="lane_health_matrix",
+                title="Default Lanes",
+                priority=900,
+                spec={"schema_version": "oc-ui@1", "metric_ids": [], "columns": []},
+                state={"lanes": [{"lane_ref": "lane-1", "state": "ok"}]},
+                now_us=1000,
+            )
+            self.service.upsert_workflow_default_in_tx(
+                conn,
+                workflow_run_id="run_1",
+                surface_id="def-chips",
+                source_label=SOURCE_BUILTIN,
+                component_kind="action_chips",
+                title="Default Chips",
+                priority=890,
+                spec={"schema_version": "oc-ui@1", "metric_ids": [], "columns": []},
+                state={"chips": [{"chip_kind": "workflow_signal", "target_id": "run_1"}]},
+                now_us=1000,
+            )
+        self.service.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="ov-lanes-fc",
+            component_kind="lane_health_matrix",
+            title="Overlay Lanes",
+            priority=200,
+            state={"lanes": [{"lane_ref": "lane-1", "state": "Building"}]},
+        )
+        self.service.upsert_orchestrator_overlay(
+            self.caller,
+            scope_kind=SCOPE_WORKFLOW_RUN,
+            workflow_run_id="run_1",
+            project_id=None,
+            surface_id="ov-chips-fc",
+            component_kind="action_chips",
+            title="Overlay Chips",
+            priority=190,
+            state={"chips": [{"chip_kind": "open_thread", "target_id": "thread-1"}]},
+        )
+        dummy: Any = object()
+        adapter_no_prov = DashboardWireAdapter(store=self.store, engine=dummy, inbox=dummy, surfaces=self.service)
+        by_id_fc: dict[str, dict[str, Any]] = {}
+        cur: str | None = None
+        while True:
+            pg = adapter_no_prov.run_surfaces_page(self.operator, run_id="run_1", cursor=cur)
+            by_id_fc[pg["surface"]["surface_id"]] = pg["surface"]
+            cur = pg.get("next_cursor")
+            if cur is None:
+                break
+        self.assertEqual(len(by_id_fc["def-lanes"]["lanes"]), 1)
+        self.assertEqual(len(by_id_fc["def-chips"]["chips"]), 1)
+        self.assertEqual(by_id_fc["ov-lanes-fc"]["lanes"], [])
+        self.assertEqual(by_id_fc["ov-chips-fc"]["chips"], [])
+
+        # S-P2-1 (b): live_targets_provider returning authorized targets projects authorized overlay entries
+        provider_svc = SurfaceService(
+            self.store,
+            clock=self.clock,
+            target_resolver=self.resolver,
+            lease_port=self.lease_port,
+            policy=SurfacePolicyConfig(orchestrator_overlays_enabled=True),
+            live_targets_provider=lambda _sk, _sid: frozenset({("sb-1", "inc-1")}),
+        )
+        adapter_prov = DashboardWireAdapter(store=self.store, engine=dummy, inbox=dummy, surfaces=provider_svc)
+        by_id_prov: dict[str, dict[str, Any]] = {}
+        cur = None
+        while True:
+            pg = adapter_prov.run_surfaces_page(self.operator, run_id="run_1", cursor=cur)
+            by_id_prov[pg["surface"]["surface_id"]] = pg["surface"]
+            cur = pg.get("next_cursor")
+            if cur is None:
+                break
+        self.assertEqual(len(by_id_prov["ov-lanes-fc"]["lanes"]), 1)
+        self.assertEqual(len(by_id_prov["ov-chips-fc"]["chips"]), 1)
+
+        # S-P2-1 (c): explicit live_subtree_targets overrides provider and filters revoked targets
+        by_id_override: dict[str, dict[str, Any]] = {}
+        cur = None
+        while True:
+            pg = adapter_prov.run_surfaces_page(
+                self.operator, run_id="run_1", cursor=cur, live_subtree_targets=frozenset()
+            )
+            by_id_override[pg["surface"]["surface_id"]] = pg["surface"]
+            cur = pg.get("next_cursor")
+            if cur is None:
+                break
+        self.assertEqual(by_id_override["ov-lanes-fc"]["lanes"], [])
+        self.assertEqual(by_id_override["ov-chips-fc"]["chips"], [])
+
+        # G-P2-1: source_label persisted on workflow_default UPDATE (SOURCE_BUILTIN -> SOURCE_OPERATOR)
+        # + subsequent read & update succeed; invalid now_us rejected
+        with self.store.write_tx() as conn:
+            self.service.upsert_workflow_default_in_tx(
+                conn,
+                workflow_run_id="run_1",
+                surface_id="def-src-flip",
+                source_label=SOURCE_BUILTIN,
+                component_kind="status_card",
+                title="Built-in card",
+                priority=500,
+                spec={"schema_version": "oc-ui@1", "metric_ids": [], "columns": []},
+                state={"status": "running", "detail": "Initial"},
+                now_us=1000,
+            )
+            flipped = self.service.upsert_workflow_default_in_tx(
+                conn,
+                workflow_run_id="run_1",
+                surface_id="def-src-flip",
+                source_label=SOURCE_OPERATOR,
+                component_kind="status_card",
+                title="Operator card",
+                priority=500,
+                spec={"schema_version": "oc-ui@1", "metric_ids": [], "columns": []},
+                state={"status": "running", "detail": "Updated"},
+                now_us=2000,
+            )
+            self.assertEqual(flipped.source_label, SOURCE_OPERATOR)
+            self.assertEqual(flipped.surface_revision, 2)
+            # Subsequent update verifies stored row via _row_to_verified_record cleanly
+            flipped2 = self.service.upsert_workflow_default_in_tx(
+                conn,
+                workflow_run_id="run_1",
+                surface_id="def-src-flip",
+                source_label=SOURCE_OPERATOR,
+                component_kind="status_card",
+                title="Operator card 2",
+                priority=500,
+                spec={"schema_version": "oc-ui@1", "metric_ids": [], "columns": []},
+                state={"status": "running", "detail": "Updated 2"},
+                now_us=3000,
+            )
+            self.assertEqual(flipped2.surface_revision, 3)
+            with self.assertRaises(WorkflowSchemaError):
+                self.service.upsert_workflow_default_in_tx(
+                    conn,
+                    workflow_run_id="run_1",
+                    surface_id="def-src-flip",
+                    source_label=SOURCE_OPERATOR,
+                    component_kind="status_card",
+                    title="Bad ts",
+                    priority=500,
+                    spec={"schema_version": "oc-ui@1", "metric_ids": [], "columns": []},
+                    state={"status": "running", "detail": "Bad"},
+                    now_us=-1,
+                )
+
+        # S-P3-1: defense-in-depth pairing, uid mismatch, pre-json.loads byte cap, spec byte cap, missing seq row
+        with self.assertRaises(WorkflowPolicyError) as ctx_p1:
+            _verify_row_pairing_invariants(
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                owner_kind=OWNER_WORKFLOW_DEFAULT,
+                source_label=SOURCE_BUILTIN,
+                wf_run_id=None,
+                proj_id="p1",
+            )
+        self.assertEqual(ctx_p1.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+        with self.assertRaises(WorkflowPolicyError) as ctx_p2:
+            _verify_row_pairing_invariants(
+                scope_kind=SCOPE_PROJECT,
+                owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+                source_label=SOURCE_ORCHESTRATOR,
+                wf_run_id="r1",
+                proj_id=None,
+            )
+        self.assertEqual(ctx_p2.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+        with self.assertRaises(WorkflowPolicyError) as ctx_p3:
+            _verify_row_pairing_invariants(
+                scope_kind=SCOPE_PROJECT,
+                owner_kind=OWNER_WORKFLOW_DEFAULT,
+                source_label=SOURCE_BUILTIN,
+                wf_run_id=None,
+                proj_id="p1",
+            )
+        self.assertEqual(ctx_p3.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+        with self.assertRaises(WorkflowPolicyError) as ctx_p4:
+            _verify_row_pairing_invariants(
+                scope_kind=SCOPE_WORKFLOW_RUN,
+                owner_kind=OWNER_ORCHESTRATOR_OVERLAY,
+                source_label=SOURCE_BUILTIN,
+                wf_run_id="r1",
+                proj_id=None,
+            )
+        self.assertEqual(ctx_p4.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+
+        # Oversized spec_obj in _validate_spec_obj
+        with self.assertRaises(WorkflowSchemaError) as ctx_spec_big:
+            _validate_spec_obj({"schema_version": "oc-ui@1", "pad": "x" * 9000}, owner_kind=OWNER_ORCHESTRATOR_OVERLAY)
+        self.assertEqual(ctx_spec_big.exception.code, ERR_SURFACE_PAYLOAD_TOO_LARGE)
+
+        # Pre-json.loads byte cap & surface_uid mismatch in _row_to_verified_record
+        bad_bytes_row: Any = {
+            "scope_kind": SCOPE_WORKFLOW_RUN,
+            "owner_kind": OWNER_WORKFLOW_DEFAULT,
+            "source_label": SOURCE_BUILTIN,
+            "workflow_run_id": "run_1",
+            "project_id": None,
+            "surface_uid": "surf_bad",
+            "surface_id": "s1",
+            "component_kind": "status_card",
+            "title": "T",
+            "priority": 10,
+            "spec_json": "x" * 9000,
+            "state_json": "{}",
+            "content_digest": "0" * 64,
+        }
+        with self.assertRaises(WorkflowPolicyError) as ctx_bb:
+            _row_to_verified_record(bad_bytes_row)
+        self.assertEqual(ctx_bb.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+
+        bad_uid_row: Any = {
+            "scope_kind": SCOPE_WORKFLOW_RUN,
+            "owner_kind": OWNER_WORKFLOW_DEFAULT,
+            "source_label": SOURCE_BUILTIN,
+            "workflow_run_id": "run_1",
+            "project_id": None,
+            "surface_uid": "surf_wrong_uid",
+            "surface_id": "s1",
+            "component_kind": "status_card",
+            "title": "T",
+            "priority": 10,
+            "spec_json": '{"schema_version":"oc-ui@1","metric_ids":[],"columns":[]}',
+            "state_json": '{"status":"running","detail":"D"}',
+            "content_digest": "0" * 64,
+        }
+        with self.assertRaises(WorkflowPolicyError) as ctx_uid:
+            _row_to_verified_record(bad_uid_row)
+        self.assertEqual(ctx_uid.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
+
+        # Missing dashboard_surface_seq row 1 fails closed with ERR_SURFACE_INTEGRITY_FAILED
+        with self.store.write_tx() as conn:
+            conn.execute("DELETE FROM dashboard_surface_seq WHERE id = 1")
+            with self.assertRaises(WorkflowPolicyError) as ctx_seq:
+                self.service._next_surface_seq_in_tx(conn)
+            self.assertEqual(ctx_seq.exception.code, ERR_SURFACE_INTEGRITY_FAILED)
 
 
 if __name__ == "__main__":
