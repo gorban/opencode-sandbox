@@ -6049,6 +6049,18 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         self.assertIs(case.dispatch._state, first_dispatch._Status.FRESH)
         self.assertTrue(case.dispatch._active)
 
+    def test_pid_drift_after_successful_start_cannot_clear_active_owner(self):
+        case = self.make_successor()
+        parent = os.getpid()
+        # Keep ownership through the claim and currentness checks and drift only at cleanup.
+        with patch.object(first_dispatch, "getpid", side_effect=(parent, parent, parent, parent + 1)):
+            self.start(case)
+        self.assertIs(type(case.dispatch._state), first_dispatch._ReplacementStarted)
+        self.assertTrue(case.dispatch._active)
+        case.claim.assert_called_once()
+        case.current.assert_called_once()
+        case.grant.retire.assert_not_called()
+
     def test_pid_drift_during_control_interrupt_skips_unwind_and_preserves_identity(self):
         class StopNow(BaseException):
             pass
