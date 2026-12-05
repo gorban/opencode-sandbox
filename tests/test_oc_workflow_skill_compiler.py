@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -688,6 +689,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 skill_mode=0o444,
                 plan_data_bytes=skill.plan_data_bytes,
                 expected_plan_data_sha256=skill.plan_data_sha256,
+                expected_canonical_bytes=skill.skill_bytes,
             )
             self.assertEqual(art.skill_dir.name, f"wf-{plan.workflow_plan_digest}-{skill.skill_sha256[:16]}")
             self.assertEqual(art.lock_path.name, f"{plan.workflow_plan_digest}.{skill.skill_sha256[:16]}.lock.json")
@@ -704,6 +706,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 skill_mode=0o444,
                 plan_data_bytes=skill.plan_data_bytes,
                 expected_plan_data_sha256=skill.plan_data_sha256,
+                expected_canonical_bytes=skill.skill_bytes,
             )
             self.assertEqual(art2.skill_sha256, skill.skill_sha256)
 
@@ -717,6 +720,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     skill_mode=0o400,
                     plan_data_bytes=skill.plan_data_bytes,
                     expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=skill.skill_bytes,
                 )
             self.assertEqual(ctx_mode_conf.exception.code, ERR_STAGED_SKILL_CONFLICT)
 
@@ -726,6 +730,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                 expected_skill_sha256=skill.skill_sha256,
                 expected_skill_mode=0o444,
                 semantics_version="wave2-statechart-v1",
+                expected_canonical_bytes=skill.skill_bytes,
             )
             self.assertEqual(verified.plan_data_sha256, skill.plan_data_sha256)
 
@@ -739,6 +744,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     expected_skill_sha256=skill.skill_sha256,
                     expected_skill_mode=0o444,
                     semantics_version="wave2-statechart-v1",
+                    expected_canonical_bytes=skill.skill_bytes,
                 )
             # Restore plan-data.json and drop stray .plan-data.json.tmp.<16-hex> + lock tmp
             os.chmod(art.plan_data_path, 0o600)
@@ -798,6 +804,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     lock_json_bytes=lock_bytes,
                     plan_data_bytes="not-bytes",
                     expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=skill.skill_bytes,
                 )
             with self.assertRaises(WorkflowStoreError):
                 mgr.materialize_and_verify(
@@ -807,6 +814,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     lock_json_bytes=lock_bytes,
                     plan_data_bytes=b"x" * (MAX_PLAN_DATA_BYTES + 1),
                     expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=skill.skill_bytes,
                 )
             with self.assertRaises(WorkflowStoreError):
                 mgr.materialize_and_verify(
@@ -816,6 +824,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     lock_json_bytes=lock_bytes,
                     plan_data_bytes=b"{}",
                     expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=skill.skill_bytes,
                 )
 
             # Wave 1 rejects plan_data_bytes
@@ -884,6 +893,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     lock_json_bytes=lock_bytes,
                     plan_data_bytes=skill.plan_data_bytes,
                     expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=skill.skill_bytes,
                 )
             self.assertEqual(ctx_sym.exception.code, "NON_REGULAR_TARGET")
 
@@ -1045,6 +1055,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     expected_skill_sha256=w1.skill_sha256,
                     expected_plan_data_sha256="not-hex",
                     semantics_version="wave2-statechart-v1",
+                    expected_canonical_bytes=w1.skill_bytes,
                 )
 
             # Finding 2b: Placing Wave 1 lock + SKILL.md at Wave 2 path fails closed when verified as Wave 2
@@ -1064,6 +1075,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     w1.workflow_plan_digest,
                     expected_skill_sha256=w1.skill_sha256,
                     semantics_version="wave2-statechart-v1",
+                    expected_canonical_bytes=w1.skill_bytes,
                 )
             self.assertEqual(ctx_down.exception.code, "LOCK_DIGEST_MISMATCH")
 
@@ -1270,6 +1282,7 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
                     lock_json_bytes=lock_authored,
                     plan_data_bytes=min_skill.plan_data_bytes,
                     expected_plan_data_sha256=min_skill.plan_data_sha256,
+                    expected_canonical_bytes=min_skill_edited.skill_bytes,
                 )
             self.assertEqual(ctx_lock_pin.exception.code, ERR_SKILL_GRAMMAR_VIOLATION)
 
@@ -1305,6 +1318,164 @@ class TestWave2ContentAddressedStagingAndL3Collision(unittest.TestCase):
         plan = compile_wave2_statechart_plan(toml_doc)
         compiled = compile_workflow_skill(plan, source_provenance="operator-authored")
         self.assertIn("authored_inert_note", compiled.skill_bytes.decode("utf-8"))
+
+    def test_r4_regression_canonical_bytes_binding_and_typed_authored_inert_provenance(self) -> None:
+        plan, skill = compile_builtin_prd_delivery_pipeline_v2_with_skill()
+        lock_bytes = canonical_json_bytes(plan.to_lock_dict(skill=skill))
+        w1 = compile_builtin_prd_delivery_pipeline()
+        w1_lock = canonical_json_bytes(w1.to_lock_dict())
+
+        # Construct a forged-but-grammar-valid SKILL.md (valid grammar, different cap numbers)
+        forged_skill_bytes = skill.skill_bytes.replace(
+            b"`max_turns_per_run = 32`", b"`max_turns_per_run = 999`", 1
+        )
+        forged_sha = hashlib.sha256(forged_skill_bytes).hexdigest()
+        forged_lock_bytes = canonical_json_bytes(
+            {
+                **plan.to_lock_dict(skill=skill),
+                "skill_sha256": forged_sha,
+                "skill_domain_digest": domain_sha256(
+                    "oc-workflow:compiled-skill:v2:",
+                    {
+                        "canonical_options": True,
+                        "compiler_version": SKILL_COMPILER_VERSION,
+                        "plan_data_sha256": skill.plan_data_sha256,
+                        "plan_digest": plan.workflow_plan_digest,
+                        "skill_sha256": forged_sha,
+                        "source_provenance": "built-in",
+                    },
+                ),
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(mode=0o700)
+            mgr = WorkflowStagingManager(state_dir)
+
+            # 1. Forged-but-grammar-valid SKILL.md rejected on materialize_and_verify
+            with self.assertRaises(WorkflowPolicyError) as ctx_mat_forged:
+                mgr.materialize_and_verify(
+                    plan.workflow_plan_digest,
+                    skill_bytes=forged_skill_bytes,
+                    expected_skill_sha256=forged_sha,
+                    lock_json_bytes=forged_lock_bytes,
+                    plan_data_bytes=skill.plan_data_bytes,
+                    expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=skill.skill_bytes,
+                )
+            self.assertEqual(ctx_mat_forged.exception.code, ERR_SKILL_CANONICAL_MISMATCH)
+
+            # 2. Forged-but-grammar-valid SKILL.md placed on disk rejected on verify_staged_artifacts
+            fdir = mgr.skills_root / f"wf-{plan.workflow_plan_digest}-{forged_sha[:16]}"
+            fdir.mkdir(parents=True, mode=0o700)
+            mgr.plans_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for d in (mgr.staging_root, mgr.skills_root, mgr.plans_root, fdir):
+                os.chmod(d, 0o700)
+            (fdir / "SKILL.md").write_bytes(forged_skill_bytes)
+            os.chmod(fdir / "SKILL.md", 0o400)
+            (fdir / "plan-data.json").write_bytes(skill.plan_data_bytes)
+            os.chmod(fdir / "plan-data.json", 0o400)
+            flock = mgr.plans_root / f"{plan.workflow_plan_digest}.{forged_sha[:16]}.lock.json"
+            flock.write_bytes(forged_lock_bytes)
+            os.chmod(flock, 0o400)
+            with self.assertRaises(WorkflowPolicyError) as ctx_ver_forged:
+                mgr.verify_staged_artifacts(
+                    plan.workflow_plan_digest,
+                    expected_skill_sha256=forged_sha,
+                    semantics_version="wave2-statechart-v1",
+                    expected_canonical_bytes=skill.skill_bytes,
+                )
+            self.assertEqual(ctx_ver_forged.exception.code, ERR_SKILL_CANONICAL_MISMATCH)
+
+            # 3. Omitting expected_canonical_bytes on Wave 2 fails closed on BOTH APIs
+            with self.assertRaises(WorkflowStoreError) as ctx_mat_none:
+                mgr.materialize_and_verify(
+                    plan.workflow_plan_digest,
+                    skill_bytes=skill.skill_bytes,
+                    expected_skill_sha256=skill.skill_sha256,
+                    lock_json_bytes=lock_bytes,
+                    plan_data_bytes=skill.plan_data_bytes,
+                    expected_plan_data_sha256=skill.plan_data_sha256,
+                    expected_canonical_bytes=None,
+                )
+            self.assertEqual(ctx_mat_none.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
+
+            with self.assertRaises(WorkflowStoreError) as ctx_ver_none:
+                mgr.verify_staged_artifacts(
+                    plan.workflow_plan_digest,
+                    expected_skill_sha256=skill.skill_sha256,
+                    semantics_version="wave2-statechart-v1",
+                    expected_canonical_bytes=None,
+                )
+            self.assertEqual(ctx_ver_none.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
+
+            with self.assertRaises(WorkflowStoreError) as ctx_ver_type:
+                mgr.verify_staged_artifacts(
+                    plan.workflow_plan_digest,
+                    expected_skill_sha256=skill.skill_sha256,
+                    semantics_version="wave2-statechart-v1",
+                    expected_canonical_bytes="not-bytes",
+                )
+            self.assertEqual(ctx_ver_type.exception.code, "INVALID_PAYLOAD_TYPE")
+
+            # 4. Supplying expected_canonical_bytes on Wave 1 fails closed on BOTH APIs
+            with self.assertRaises(WorkflowStoreError) as ctx_w1_mat:
+                mgr.materialize_and_verify(
+                    w1.workflow_plan_digest,
+                    skill_bytes=w1.skill_bytes,
+                    expected_skill_sha256=w1.skill_sha256,
+                    lock_json_bytes=w1_lock,
+                    expected_canonical_bytes=w1.skill_bytes,
+                )
+            self.assertEqual(ctx_w1_mat.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
+
+            with self.assertRaises(WorkflowStoreError) as ctx_w1_ver:
+                mgr.verify_staged_artifacts(
+                    w1.workflow_plan_digest,
+                    expected_skill_sha256=w1.skill_sha256,
+                    semantics_version="wave1-statechart-v1",
+                    expected_canonical_bytes=w1.skill_bytes,
+                )
+            self.assertEqual(ctx_w1_ver.exception.code, ERR_INVALID_PLAN_DATA_ARGS)
+
+            # 5. Real valid Wave 2 plan emitting typed `authored_inert` provenance in Section 5.2
+            base_user_toml = BUILTIN_PRD_DELIVERY_PIPELINE_V2_TOML.replace(
+                'workflow_id = "builtin/prd-delivery-pipeline-v2"',
+                'workflow_id = "user/typed-authored-inert-prov"',
+                1,
+            )
+            base_user_plan = compile_wave2_statechart_plan(base_user_toml)
+            updated_bindings = dict(base_user_plan.resolved_bindings)
+            updated_bindings["review_gate"] = tuple(
+                replace(b, provenance="authored_inert") if b.input_key == "impl_summary" else b
+                for b in updated_bindings["review_gate"]
+            )
+            inert_plan = replace(base_user_plan, resolved_bindings=updated_bindings)
+            inert_skill = compile_workflow_skill(inert_plan, source_provenance="operator-authored")
+            inert_text = inert_skill.skill_bytes.decode("utf-8")
+            self.assertIn(
+                "| `review_gate` | `impl_summary` | `parallel.parallel_build.implement.impl_summary` | `str` | `authored_inert` | `1024` | `false` |",
+                inert_text,
+            )
+            inert_lock = canonical_json_bytes(inert_plan.to_lock_dict(skill=inert_skill))
+            inert_art = mgr.materialize_and_verify(
+                inert_plan.workflow_plan_digest,
+                skill_bytes=inert_skill.skill_bytes,
+                expected_skill_sha256=inert_skill.skill_sha256,
+                lock_json_bytes=inert_lock,
+                plan_data_bytes=inert_skill.plan_data_bytes,
+                expected_plan_data_sha256=inert_skill.plan_data_sha256,
+                expected_canonical_bytes=inert_skill.skill_bytes,
+            )
+            self.assertEqual(inert_art.skill_sha256, inert_skill.skill_sha256)
+            inert_verified = mgr.verify_staged_artifacts(
+                inert_plan.workflow_plan_digest,
+                expected_skill_sha256=inert_skill.skill_sha256,
+                semantics_version="wave2-statechart-v1",
+                expected_canonical_bytes=inert_skill.skill_bytes,
+            )
+            self.assertEqual(inert_verified.plan_data_sha256, inert_skill.plan_data_sha256)
 
 
 if __name__ == "__main__":

@@ -953,6 +953,7 @@ class WorkflowStagingManager:
         expected_skill_mode: int,
         expected_plan_data_sha256: str | None,
         expected_semantics_version: str,
+        expected_canonical_bytes: bytes | None,
     ) -> StagedPlanArtifacts:
         """Re-read staged files via open dir_fds and verify mode, hashes, invariants, and parity."""
         skill_raw = _read_regular_dirfd(
@@ -995,7 +996,7 @@ class WorkflowStagingManager:
                 expected_workflow_id=workflow_id,
                 expected_plan_digest=plan_digest,
                 expect_mermaid_fence=True,
-                expected_canonical_bytes=None,
+                expected_canonical_bytes=expected_canonical_bytes,
                 expected_semantics_version=semantics_version,
                 expected_source_provenance=lock_prov,
                 expected_plan_data_sha256=lock_pd_sha,
@@ -1035,16 +1036,21 @@ class WorkflowStagingManager:
         skill_bytes: bytes,
         plan_data_bytes: bytes | None,
         expected_plan_data_sha256: str | None,
+        expected_canonical_bytes: bytes | None,
     ) -> None:
         from oc_workflow.skill_compiler import (
             MAX_PLAN_DATA_BYTES,
             verify_compiled_skill_invariants,
         )
 
-        if plan_data_bytes is None or expected_plan_data_sha256 is None:
+        if (
+            plan_data_bytes is None
+            or expected_plan_data_sha256 is None
+            or expected_canonical_bytes is None
+        ):
             raise WorkflowStoreError(
                 ERR_INVALID_PLAN_DATA_ARGS,
-                "plan_data_bytes and expected_plan_data_sha256 are required for wave2-statechart-v1",
+                "plan_data_bytes, expected_plan_data_sha256, and expected_canonical_bytes are required for wave2-statechart-v1",
             )
         if type(plan_data_bytes) is not bytes:
             raise WorkflowStoreError("INVALID_PAYLOAD_TYPE", "plan_data_bytes must be bytes")
@@ -1063,7 +1069,7 @@ class WorkflowStagingManager:
             expected_workflow_id=workflow_id,
             expected_plan_digest=plan_digest,
             expect_mermaid_fence=True,
-            expected_canonical_bytes=None,
+            expected_canonical_bytes=expected_canonical_bytes,
             expected_semantics_version=_WAVE2_SEMANTICS,
             expected_source_provenance=source_provenance,
             expected_plan_data_sha256=expected_plan_data_sha256,
@@ -1079,6 +1085,7 @@ class WorkflowStagingManager:
         skill_mode: int,
         plan_data_bytes: bytes | None,
         expected_plan_data_sha256: str | None,
+        expected_canonical_bytes: bytes | None,
     ) -> tuple[str, str, str]:
         """Fail closed before writing to disk; returns (expected_lock_sha, semantics_version, workflow_id)."""
         validate_hex_sha256(plan_digest, label="plan_digest")
@@ -1109,10 +1116,10 @@ class WorkflowStagingManager:
             expected_plan_data_sha256=expected_plan_data_sha256,
         )
         if semantics_version == _WAVE1_SEMANTICS:
-            if plan_data_bytes is not None:
+            if plan_data_bytes is not None or expected_canonical_bytes is not None:
                 raise WorkflowStoreError(
                     ERR_INVALID_PLAN_DATA_ARGS,
-                    "plan_data_bytes is forbidden for wave1-statechart-v1",
+                    "plan_data_bytes and expected_canonical_bytes are forbidden for wave1-statechart-v1",
                 )
         else:
             self._validate_wave2_materialization_payload(
@@ -1122,6 +1129,7 @@ class WorkflowStagingManager:
                 skill_bytes=skill_bytes,
                 plan_data_bytes=plan_data_bytes,
                 expected_plan_data_sha256=expected_plan_data_sha256,
+                expected_canonical_bytes=expected_canonical_bytes,
             )
         return lock_sha, semantics_version, workflow_id
 
@@ -1135,6 +1143,7 @@ class WorkflowStagingManager:
         skill_mode: int = 0o400,
         plan_data_bytes: bytes | None = None,
         expected_plan_data_sha256: str | None = None,
+        expected_canonical_bytes: bytes | None = None,
     ) -> StagedPlanArtifacts:
         """Atomically write SKILL.md, optional plan-data.json, and lock via anchored dir_fds and verify."""
         expected_lock_sha, semantics_version, _ = self._validate_materialization_inputs(
@@ -1145,6 +1154,7 @@ class WorkflowStagingManager:
             skill_mode=skill_mode,
             plan_data_bytes=plan_data_bytes,
             expected_plan_data_sha256=expected_plan_data_sha256,
+            expected_canonical_bytes=expected_canonical_bytes,
         )
         is_wave2 = semantics_version == _WAVE2_SEMANTICS
         mutex_key, skill_dirname, lock_name, _ = _bundle_names(
@@ -1204,6 +1214,7 @@ class WorkflowStagingManager:
                     expected_skill_mode=skill_mode,
                     expected_plan_data_sha256=expected_plan_data_sha256,
                     expected_semantics_version=semantics_version,
+                    expected_canonical_bytes=expected_canonical_bytes,
                 )
                 if not hmac.compare_digest(artifacts.lock_sha256, expected_lock_sha):
                     raise WorkflowStoreError(
@@ -1219,6 +1230,35 @@ class WorkflowStagingManager:
                     if fd >= 0:
                         os.close(fd)
 
+    @staticmethod
+    def _validate_verify_args(
+        *,
+        semantics_version: str,
+        expected_plan_data_sha256: str | None,
+        expected_canonical_bytes: bytes | None,
+    ) -> None:
+        if semantics_version not in (_WAVE1_SEMANTICS, _WAVE2_SEMANTICS):
+            raise WorkflowStoreError(
+                ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
+                f"Unsupported semantics_version: {semantics_version!r}",
+            )
+        if semantics_version == _WAVE1_SEMANTICS:
+            if expected_plan_data_sha256 is not None or expected_canonical_bytes is not None:
+                raise WorkflowStoreError(
+                    ERR_INVALID_PLAN_DATA_ARGS,
+                    "expected_plan_data_sha256 and expected_canonical_bytes are forbidden for wave1-statechart-v1",
+                )
+            return
+        if expected_canonical_bytes is None:
+            raise WorkflowStoreError(
+                ERR_INVALID_PLAN_DATA_ARGS,
+                "expected_canonical_bytes is required for wave2-statechart-v1",
+            )
+        if type(expected_canonical_bytes) is not bytes:
+            raise WorkflowStoreError("INVALID_PAYLOAD_TYPE", "expected_canonical_bytes must be bytes")
+        if expected_plan_data_sha256 is not None:
+            validate_hex_sha256(expected_plan_data_sha256, label="expected_plan_data_sha256")
+
     def verify_staged_artifacts(
         self,
         plan_digest: str,
@@ -1227,24 +1267,17 @@ class WorkflowStagingManager:
         expected_skill_mode: int = 0o400,
         expected_plan_data_sha256: str | None = None,
         semantics_version: str = _WAVE1_SEMANTICS,
+        expected_canonical_bytes: bytes | None = None,
     ) -> StagedPlanArtifacts:
         """Verify staged SKILL.md, lock, and (for Wave 2) plan-data.json via anchored dir_fds."""
         validate_hex_sha256(plan_digest, label="plan_digest")
         validate_hex_sha256(expected_skill_sha256, label="expected_skill_sha256")
         _validate_staged_skill_mode(expected_skill_mode)
-        if semantics_version not in (_WAVE1_SEMANTICS, _WAVE2_SEMANTICS):
-            raise WorkflowStoreError(
-                ERR_UNSUPPORTED_LOCK_SEMANTICS_VERSION,
-                f"Unsupported semantics_version: {semantics_version!r}",
-            )
-        if semantics_version == _WAVE1_SEMANTICS:
-            if expected_plan_data_sha256 is not None:
-                raise WorkflowStoreError(
-                    ERR_INVALID_PLAN_DATA_ARGS,
-                    "expected_plan_data_sha256 is forbidden for wave1-statechart-v1",
-                )
-        elif expected_plan_data_sha256 is not None:
-            validate_hex_sha256(expected_plan_data_sha256, label="expected_plan_data_sha256")
+        self._validate_verify_args(
+            semantics_version=semantics_version,
+            expected_plan_data_sha256=expected_plan_data_sha256,
+            expected_canonical_bytes=expected_canonical_bytes,
+        )
         is_wave2 = semantics_version == _WAVE2_SEMANTICS
         mutex_key, skill_dirname, lock_name, _ = _bundle_names(
             plan_digest, skill_sha256=expected_skill_sha256 if is_wave2 else None
@@ -1269,6 +1302,7 @@ class WorkflowStagingManager:
                     expected_skill_mode=expected_skill_mode,
                     expected_plan_data_sha256=expected_plan_data_sha256,
                     expected_semantics_version=semantics_version,
+                    expected_canonical_bytes=expected_canonical_bytes,
                 )
             finally:
                 for fd in (plans_fd, wf_skill_fd, skills_fd, staging_fd, state_fd):
