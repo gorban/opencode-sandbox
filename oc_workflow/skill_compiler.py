@@ -38,6 +38,7 @@ from oc_workflow.statechart_v2 import (
     StageRouteCatalogPort,
     build_wave2c_offline_catalog,
     compute_wave2_stage_contracts_digest,
+    verify_wave2_derived_plan_fields,
 )
 
 SKILL_COMPILER_VERSION = "wf-skill-v2"
@@ -477,6 +478,7 @@ def _assert_wave2_plan_integrity(
             ERR_PLAN_DIGEST_MISMATCH,
             "Compiled Wave 2 plan stages/bindings disagree with stage_contracts_digest",
         )
+    verify_wave2_derived_plan_fields(plan)
     expected_pools, expected_parallel_max, expected_sub_total = _collect_wave2_stage_pools_and_caps(plan)
     if (
         dict(plan.route_pools) != expected_pools

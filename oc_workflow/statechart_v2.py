@@ -39,6 +39,7 @@ from oc_workflow.canonical import (
 )
 from oc_workflow.errors import (
     ERR_NON_CANONICAL_SKILL_OPTIONS,
+    ERR_PLAN_DIGEST_MISMATCH,
     ERR_UNSUPPORTED_ORCHESTRATOR_SKILL,
     WorkflowPolicyError,
     WorkflowSchemaError,
@@ -1886,6 +1887,34 @@ def compute_wave2_stage_contracts_digest(
     return domain_sha256(STAGE_CONTRACTS_DIGEST_DOMAIN, contracts_canonical)
 
 
+def verify_wave2_derived_plan_fields(plan: CompiledWave2StatechartPlan) -> None:
+    """Verify output_fields, output_provenances, and worker_derived_prompt_bindings match stages & bindings."""
+    output_registry = _assign_stage_output_provenances(plan.stages)
+    expected_output_provs = {k: v[1] for k, v in sorted(output_registry.items())}
+    expected_output_fields = {k: v[0] for k, v in sorted(output_registry.items())}
+    expected_prompt_bindings = tuple(
+        sorted(
+            f"{owner_key}.{b.input_key}<-{b.source_ref}"
+            for owner_key, blist in plan.resolved_bindings.items()
+            for b in blist
+            if b.nonce_framed
+        )
+    )
+    if (
+        not isinstance(plan.output_fields, Mapping)
+        or dict(plan.output_fields) != expected_output_fields
+        or not isinstance(plan.output_provenances, Mapping)
+        or dict(plan.output_provenances) != expected_output_provs
+        or type(plan.worker_derived_prompt_bindings) is not tuple
+        or plan.worker_derived_prompt_bindings != expected_prompt_bindings
+    ):
+        raise WorkflowPolicyError(
+            ERR_PLAN_DIGEST_MISMATCH,
+            "Compiled Wave 2 plan derived fields (output_fields, output_provenances, "
+            "or worker_derived_prompt_bindings) disagree with stages or resolved_bindings",
+        )
+
+
 def compile_wave2_statechart_plan(
     toml_text: str,
     *,
@@ -2198,6 +2227,7 @@ def render_statechart_display_summary(
     if task_inputs_provenance not in ("operator_input", "worker_derived"):
         raise WorkflowSchemaError(_ERR_INVALID_SCHEMA, "Invalid task_inputs_provenance")
     require_strict_int(lease_ttl_s, label="lease_ttl_s", min_value=1)
+    verify_wave2_derived_plan_fields(plan)
     slot_tokens = [
         f"{slot_id}({','.join(f'{e.route_id}@{e.max_reasoning_effort}' for e in pool.entries)})"
         for slot_id, pool in sorted(plan.route_pools.items())
@@ -2440,6 +2470,7 @@ def record_stage_output_in_tx(
     validate_opaque_id(output_key, label="output_key")
     require_strict_int(attempt_epoch, label="attempt_epoch", min_value=1)
     require_strict_int(recorded_at_us, label="recorded_at_us", min_value=0)
+    verify_wave2_derived_plan_fields(plan)
     registry_key = (
         f"parallel.{stage_id}.{output_key}" if "." in stage_id else f"stages.{stage_id}.{output_key}"
     )

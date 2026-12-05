@@ -1752,6 +1752,80 @@ entries = [{ route_id = "synthetic:subagent-v2", reasoning_effort = "low", max_r
                 compile_workflow_skill(bad_wp, source_provenance="built-in")
             self.assertEqual(ctx_wp.exception.code, ERR_PLAN_DIGEST_MISMATCH)
 
+    def test_r7_regression_derived_plan_fields_verified_across_compiler_output_writer_and_summary(self) -> None:
+        import sqlite3
+        from oc_workflow.errors import ERR_PLAN_DIGEST_MISMATCH
+        from oc_workflow.statechart_v2 import (
+            StageFieldSpec,
+            record_stage_output_in_tx,
+            render_statechart_display_summary,
+        )
+
+        base_plan = compile_builtin_prd_delivery_pipeline_v2()
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+
+        # 1. Drifted output_fields (mutated spec & non-mapping) fails closed before render AND in record_stage_output_in_tx
+        bad_fields = dict(base_plan.output_fields)
+        bad_fields["stages.scout.scout_notes"] = StageFieldSpec(
+            name="scout_notes", value_type="str", max_bytes=999_999
+        )
+        for bad_of in (bad_fields, "not-a-mapping"):
+            drifted_of = replace(base_plan, output_fields=bad_of)
+            with self.assertRaises(WorkflowPolicyError) as ctx_c:
+                compile_workflow_skill(drifted_of, source_provenance="built-in")
+            self.assertEqual(ctx_c.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+            with self.assertRaises(WorkflowPolicyError) as ctx_w:
+                record_stage_output_in_tx(
+                    conn,
+                    plan=drifted_of,
+                    run_id="run-1",
+                    lane_key="lane-1",
+                    stage_id="scout",
+                    output_key="scout_notes",
+                    attempt_epoch=1,
+                    value="ok",
+                    recorded_at_us=1,
+                )
+            self.assertEqual(ctx_w.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 2. Drifted output_provenances (spoofed host_verified & non-mapping) fails closed before render AND in record_stage_output_in_tx
+        bad_provs = {**dict(base_plan.output_provenances), "stages.scout.scout_notes": "host_verified"}
+        for bad_op in (bad_provs, "not-a-mapping"):
+            drifted_op = replace(base_plan, output_provenances=bad_op)
+            with self.assertRaises(WorkflowPolicyError) as ctx_c2:
+                compile_workflow_skill(drifted_op, source_provenance="built-in")
+            self.assertEqual(ctx_c2.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+            with self.assertRaises(WorkflowPolicyError) as ctx_w2:
+                record_stage_output_in_tx(
+                    conn,
+                    plan=drifted_op,
+                    run_id="run-1",
+                    lane_key="lane-1",
+                    stage_id="scout",
+                    output_key="scout_notes",
+                    attempt_epoch=1,
+                    value="ok",
+                    recorded_at_us=1,
+                )
+            self.assertEqual(ctx_w2.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
+        # 3. Drifted worker_derived_prompt_bindings (dropped entry & list instead of tuple) fails closed before render AND in summary
+        for bad_pb in ((), list(base_plan.worker_derived_prompt_bindings)):
+            drifted_pb = replace(base_plan, worker_derived_prompt_bindings=bad_pb)
+            with self.assertRaises(WorkflowPolicyError) as ctx_c3:
+                compile_workflow_skill(drifted_pb, source_provenance="built-in")
+            self.assertEqual(ctx_c3.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+            with self.assertRaises(WorkflowPolicyError) as ctx_s3:
+                render_statechart_display_summary(
+                    drifted_pb,
+                    worker_target="workstation",
+                    task_inputs_provenance="worker_derived",
+                    target_scope=base_plan.scope,
+                    lease_ttl_s=600,
+                )
+            self.assertEqual(ctx_s3.exception.code, ERR_PLAN_DIGEST_MISMATCH)
+
 
 if __name__ == "__main__":
     unittest.main()
