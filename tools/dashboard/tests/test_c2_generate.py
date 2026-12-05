@@ -5,6 +5,7 @@ import io
 import os
 import pathlib
 import shutil
+import stat
 import sys
 import types
 import unittest
@@ -28,6 +29,10 @@ def scratch(testcase):
     work = pathlib.Path(path) / 'w'
     work.mkdir()
     return work
+
+
+def inode(info):
+    return info.st_dev, info.st_ino
 
 
 class CannedHttps(urllib.request.BaseHandler):
@@ -341,7 +346,8 @@ class TheCommandLine(Env):
 
     def test_a_broken_rule_of_the_generator_is_printed_on_one_line_and_exits_one(self):
         (self.repo / 'apps' / 'dashboard').mkdir(parents=True)
-        status, out = self.run_main('run', '--repo', str(self.repo), context=self.ctx(FakeBox()))
+        with mock.patch.object(gen, 'REPO_ROOT', self.repo):
+            status, out = self.run_main('run', '--repo', str(self.repo), context=self.ctx(FakeBox()))
         self.assertEqual(status, 1)
         self.assertTrue(out.startswith('FAIL apps/dashboard exists and has no GENERATOR.manifest'), out)
         self.assertEqual(out.count('\n'), 1)
@@ -389,6 +395,10 @@ class PreSeedOverlay(Env):
         self.addCleanup(shutil.rmtree, repo, True)
         box.run_git_writer(repo, ['init', '-q', '-b', 'main'])
         app, items = self.seed_preseed(repo)
+        reused = (app.parent, app, app / 'src' / 'lib')
+        for directory in reused:
+            directory.chmod(0o750)
+        before = [directory.stat() for directory in reused]
         os.chmod(app / 'src' / 'lib' / 'contract', 0o700)
         box_runner = FakeBox()
         out = io.StringIO()
@@ -398,8 +408,15 @@ class PreSeedOverlay(Env):
         self.assertEqual(len(box_runner.specs), 2)
         # All 38 generated files + records written; pre-seeded files untouched and absent from GENERATOR.manifest
         for rel, data in items.items():
-            self.assertEqual((app / rel).read_bytes(), data)
-        self.assertEqual(os.stat(app / 'src' / 'lib' / 'contract').st_mode & 0o777, 0o700)
+            seeded = app / rel
+            self.assertEqual(seeded.read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(seeded.stat().st_mode), 0o644, seeded)
+        for directory, original in zip(reused, before):
+            current = directory.stat()
+            self.assertTrue(os.path.samestat(original, current), directory)
+            self.assertEqual(stat.S_IMODE(current.st_mode), 0o750, directory)
+        for directory in (app / 'src/lib/contract', app / 'src/lib/assets', app / 'src/routes'):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
         headers, entries = gen.parse_manifest((app / 'GENERATOR.manifest').read_text())
         self.assertEqual(sorted(entries), list(gen.EXPECTED_PATHS))
         self.assertEqual(headers, gen.header_lines('26.13.1'))
@@ -844,14 +861,15 @@ class PreSeedOverlay(Env):
         # Root preparation failures (chmod or lstat on fresh dest) roll back newly created dest + parent and allow retry
         root_repo = scratch(self) / 'root-chmod-repo'
         root_repo.mkdir()
-        real_chmod = os.chmod
+        root_dest = root_repo / 'apps' / 'dashboard'
+        real_fchmod = os.fchmod
 
-        def fail_dest_chmod(path, mode, *args, **kwargs):
-            if str(path).endswith('/apps/dashboard'):
+        def fail_dest_chmod(fd, mode):
+            if root_dest.exists() and inode(os.fstat(fd)) == inode(os.lstat(root_dest)):
                 raise OSError('dest chmod failed')
-            return real_chmod(path, mode, *args, **kwargs)
+            return real_fchmod(fd, mode)
 
-        with mock.patch.object(os, 'chmod', side_effect=fail_dest_chmod):
+        with mock.patch.object(os, 'fchmod', side_effect=fail_dest_chmod):
             repo_path = str(root_repo)
             context = self.ctx(FakeBox())
             out = io.StringIO()
@@ -867,7 +885,7 @@ class PreSeedOverlay(Env):
         lstat_seen = []
 
         def fail_dest_lstat(path, *args, **kwargs):
-            if str(path) == str(lstat_dest) and lstat_dest.exists() and not lstat_seen:
+            if path == lstat_dest.name and 'dir_fd' in kwargs and not lstat_seen:
                 lstat_seen.append(path)
                 raise OSError('dest lstat failed')
             return real_lstat(path, *args, **kwargs)
@@ -892,12 +910,21 @@ class PreSeedOverlay(Env):
             ('a.txt', gen.sha256_hex(b'a'), 1, '644'),
             ('sub/b.txt', '0' * 64, 1, '644'),
         ]
-        target = top / 'fresh' / 'apps' / 'dashboard'
+        preserved_ancestor = top / 'preserved'
+        preserved_ancestor.mkdir()
+        preserved_ancestor.chmod(0o711)
+        preserved_stat = preserved_ancestor.stat()
+        target = preserved_ancestor / 'early' / 'fresh' / 'apps' / 'dashboard'
         source_path = str(top / 'src')
         target_path = str(target)
         with self.assertRaisesRegex(gen.GenError, 'changed while it was copied'):
             gen.copy_generated(source_path, bad_entries, target_path)
         self.assertFalse(target.exists())
+        self.assertFalse(target.parent.exists())
+        for ancestor in (target.parent.parent, target.parent.parent.parent):
+            self.assertEqual(gen.stat.S_IMODE(ancestor.stat().st_mode), 0o700)
+        self.assertEqual(inode(preserved_ancestor.stat()), inode(preserved_stat))
+        self.assertEqual(gen.stat.S_IMODE(preserved_ancestor.stat().st_mode), 0o711)
 
         # Direct rollback checks: preserves inode-mismatched file, tolerates missing parent/file and non-empty root
         rb = scratch(self) / 'rb'
@@ -913,7 +940,11 @@ class PreSeedOverlay(Env):
         st_rb = os.lstat(rb)
         gen._rollback_created(str(rb), [], [], [(str(rb), st_rb.st_dev, st_rb.st_ino)])
         self.assertTrue(rb.exists())
-        gen._cleanup_new_entry(str(rb / 'nonexistent'), True)
+        fd = os.open(rb, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            gen._cleanup_new_entry('nonexistent', True, dir_fd=fd)
+        finally:
+            os.close(fd)
 
     def test_new_directory_stat_failure_removes_untracked_entry_and_preserves_seed(self):
         top = scratch(self)
@@ -949,7 +980,7 @@ class PreSeedOverlay(Env):
         self.assertTrue(new_dir.is_dir())
         self.assertEqual(seed.read_bytes(), b'original seed')
 
-    def test_new_parent_stat_failure_removes_untracked_entry_and_preserves_seed(self):
+    def test_new_parent_stat_failure_rolls_back_recorded_identity_and_preserves_seed(self):
         top = scratch(self)
         seed = top / 'seed.txt'
         seed.write_bytes(b'original seed')
@@ -958,28 +989,321 @@ class PreSeedOverlay(Env):
         real_lstat = os.lstat
         fault = OSError('new parent lstat failed')
         seen = []
-        created_roots = []
 
         def fail_new_parent_lstat(path, *args, **kwargs):
-            if str(path) == str(parent):
+            if path == parent.name and 'dir_fd' in kwargs and not seen:
                 seen.append(path)
                 raise fault
             return real_lstat(path, *args, **kwargs)
 
         with mock.patch.object(os, 'lstat', side_effect=fail_new_parent_lstat):
             dest_path = str(dest)
-            parent_path = str(parent)
+            source_path = str(top)
             with self.assertRaises(OSError) as caught:
-                gen._create_fresh_dest(dest_path, parent_path, created_roots)
+                gen.copy_generated(source_path, (), dest_path)
         self.assertIs(caught.exception, fault)
         self.assertEqual(len(seen), 1)
-        self.assertEqual(created_roots, [])
         self.assertFalse(parent.exists())
         self.assertFalse(dest.exists())
         self.assertEqual(seed.read_bytes(), b'original seed')
-        gen._create_fresh_dest(str(dest), str(parent), created_roots)
+        gen.copy_generated(str(top), (), str(dest))
         self.assertTrue(dest.is_dir())
         self.assertEqual(seed.read_bytes(), b'original seed')
+
+    def test_existing_parent_from_exclusive_mkdir_is_never_claimed_or_chmodded(self):
+        top = scratch(self)
+        parent = top / 'apps'
+        dest = parent / 'dashboard'
+        real_mkdir = os.mkdir
+        prior = []
+
+        def parent_already_created(path, mode=0o777, *, dir_fd=None):
+            if path in (str(parent), parent.name) and not prior:
+                real_mkdir(path, 0o700, dir_fd=dir_fd)
+                parent.chmod(0o711)
+                prior.append(parent.stat())
+            return real_mkdir(path, mode, dir_fd=dir_fd)
+
+        source_path = str(top)
+        dest_path = str(dest)
+        wrong_digest = [('seed.txt', '0' * 64, 4, '644')]
+        (top / 'seed.txt').write_bytes(b'seed')
+        with mock.patch.object(os, 'mkdir', side_effect=parent_already_created):
+            with self.assertRaisesRegex(gen.GenError, 'changed while it was copied'):
+                gen.copy_generated(source_path, wrong_digest, dest_path)
+        self.assertEqual(len(prior), 1)
+        self.assertFalse(dest.exists())
+        self.assertTrue(parent.is_dir())
+        self.assertEqual(inode(parent.stat()), inode(prior[0]))
+        self.assertEqual(gen.stat.S_IMODE(parent.stat().st_mode), 0o711)
+
+    def test_deep_markerless_creation_refuses_a_linked_existing_ancestor(self):
+        top = scratch(self)
+        existing = top / 'existing'
+        existing.mkdir()
+        alias = top / 'alias'
+        alias.symlink_to(existing, target_is_directory=True)
+        dest = alias / 'early' / 'fresh' / 'apps' / 'dashboard'
+        source_path, dest_path = str(top), str(dest)
+        with self.assertRaises(OSError):
+            gen.copy_generated(source_path, (), dest_path)
+        self.assertEqual(list(existing.iterdir()), [])
+
+    def test_deep_markerless_creation_rejects_missing_dot_dot_ancestor(self):
+        top = scratch(self)
+        dest = top / 'missing' / '..' / 'deeper' / 'apps' / 'dashboard'
+        source_path, dest_path = str(top), str(dest)
+        with self.assertRaisesRegex(gen.GenError, 'invalid fresh destination ancestor'):
+            gen.copy_generated(source_path, (), dest_path)
+        self.assertEqual(list(top.iterdir()), [])
+
+    def test_fresh_copy_normalizes_terminal_slash_and_dot_before_mutation(self):
+        for suffix in ('/', '/.'):
+            with self.subTest(suffix=suffix):
+                top = scratch(self)
+                source = top / 'source'
+                source.mkdir()
+                body = b'generated'
+                (source / 'generated.txt').write_bytes(body)
+                dest = top / 'apps' / 'dashboard'
+                source_path, dest_path = str(source), str(dest) + suffix
+                wrong_digest = [('generated.txt', '0' * 64, len(body), '644')]
+                with self.assertRaisesRegex(gen.GenError, 'changed while it was copied'):
+                    gen.copy_generated(source_path, wrong_digest, dest_path)
+                self.assertFalse(dest.parent.exists())
+
+                entries = [('generated.txt', gen.sha256_hex(body), len(body), '644')]
+                gen.copy_generated(source_path, entries, dest_path)
+                self.assertEqual(list(dest.parent.iterdir()), [dest])
+                self.assertEqual(list(dest.iterdir()), [dest / 'generated.txt'])
+                self.assertEqual((dest / 'generated.txt').read_bytes(), body)
+
+    def test_fresh_directory_descriptor_failure_recovers_once_or_retains_marker(self):
+        real_fstat = os.fstat
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                repo = scratch(self)
+                dest = repo / 'apps' / 'dashboard'
+                marker = repo / gen.PUBLICATION_MARKER
+                fault = OSError('fresh directory descriptor read failed')
+                attempts = []
+
+                def fail_fstat(fd):
+                    st = real_fstat(fd)
+                    if dest.exists() and inode(st) == inode(dest.stat()):
+                        attempts.append(fd)
+                        if persistent or len(attempts) == 1:
+                            raise fault
+                    return st
+
+                repo_path = str(repo)
+                context = self.ctx(FakeBox())
+                out = io.StringIO()
+                with mock.patch.object(os, 'fstat', side_effect=fail_fstat):
+                    with self.assertRaises(OSError) as caught:
+                        gen.run_generator(repo_path, context, out)
+                self.assertIs(caught.exception, fault)
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(dest.exists(), persistent)
+                self.assertEqual(marker.exists(), persistent)
+                if persistent:
+                    with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
+                        gen.run_generator(repo_path, context, out)
+                else:
+                    self.assertEqual(gen.run_generator(repo_path, self.ctx(FakeBox()), io.StringIO()), 0)
+
+    def test_fresh_directory_named_identity_mismatch_stops_before_chmod(self):
+        top = scratch(self)
+        parent = top / 'apps'
+        dest = parent / 'dashboard'
+        parent.mkdir()
+        unrelated = top / 'unrelated'
+        unrelated.mkdir()
+        unrelated_identity = unrelated.stat()
+        real_lstat = os.lstat
+
+        def different_named_identity(path, *args, **kwargs):
+            if path == dest.name and 'dir_fd' in kwargs:
+                return unrelated_identity
+            return real_lstat(path, *args, **kwargs)
+
+        source_path, dest_path = str(top), str(dest)
+        with mock.patch.object(os, 'lstat', side_effect=different_named_identity), \
+                mock.patch.object(os, 'fchmod') as chmod:
+            with self.assertRaisesRegex(gen.GenError, 'fresh directory identity changed'):
+                gen.copy_generated(source_path, (), dest_path)
+        chmod.assert_not_called()
+        self.assertFalse(dest.exists())
+        self.assertEqual(inode(unrelated.stat()), inode(unrelated_identity))
+
+    def test_fresh_root_recovery_checks_parent_identity_and_leaf_owner(self):
+        real_fstat = os.fstat
+        for fault_at in ('parent inode', 'parent uid', 'leaf uid'):
+            with self.subTest(fault_at=fault_at):
+                repo = scratch(self)
+                parent = repo / 'apps'
+                dest = parent / 'dashboard'
+                marker = repo / gen.PUBLICATION_MARKER
+                original = OSError('initial fresh directory stat failed')
+                leaf_stats = []
+
+                def change_identity(fd):
+                    info = real_fstat(fd)
+                    if not dest.exists():
+                        return info
+                    if inode(info) == inode(dest.stat()):
+                        leaf_stats.append(info)
+                        if len(leaf_stats) == 1:
+                            raise original
+                        if fault_at == 'leaf uid':
+                            return types.SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1)
+                    if inode(info) == inode(parent.stat()) and fault_at.startswith('parent'):
+                        return types.SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev,
+                                                     st_ino=info.st_ino + (fault_at == 'parent inode'),
+                                                     st_uid=info.st_uid + (fault_at == 'parent uid'))
+                    return info
+
+                repo_path = str(repo)
+                context = self.ctx(FakeBox())
+                out = io.StringIO()
+                with mock.patch.object(os, 'fstat', side_effect=change_identity):
+                    with self.assertRaises(OSError) as caught:
+                        gen.run_generator(repo_path, context, out)
+                self.assertIs(caught.exception, original)
+                self.assertIn('fresh directory identity recovery raised GenError', original.__notes__)
+                self.assertEqual(len(leaf_stats), 2 if fault_at == 'leaf uid' else 1)
+                self.assertTrue(dest.is_dir())
+                self.assertTrue(marker.is_file())
+
+    def test_fresh_root_reacquisition_control_exit_stops_recovery(self):
+        real_fstat = os.fstat
+        repo = scratch(self)
+        dest = repo / 'apps' / 'dashboard'
+        marker = repo / gen.PUBLICATION_MARKER
+        original = OSError('initial fresh directory stat failed')
+        interruption = KeyboardInterrupt('recovery stat interrupted')
+        attempts = []
+
+        def fail_fstat(fd):
+            info = real_fstat(fd)
+            if dest.exists() and inode(info) == inode(dest.stat()):
+                attempts.append(fd)
+                raise original if len(attempts) == 1 else interruption
+            return info
+
+        repo_path = str(repo)
+        context = self.ctx(FakeBox())
+        out = io.StringIO()
+        with mock.patch.object(os, 'fstat', side_effect=fail_fstat), \
+                mock.patch.object(gen, '_rollback_created') as rollback, \
+                mock.patch.object(gen, '_publication_restored') as restored:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                gen.run_generator(repo_path, context, out)
+        self.assertIs(caught.exception, interruption)
+        self.assertIs(interruption.__context__, original)
+        self.assertEqual(len(attempts), 2)
+        rollback.assert_not_called()
+        restored.assert_not_called()
+        self.assertTrue(marker.is_file())
+
+    def test_fresh_directory_finalization_preserves_fault_or_propagates_fresh_control(self):
+        real_fchmod, real_close, real_fstat = os.fchmod, os.close, os.fstat
+        for exit_type in (OSError, KeyboardInterrupt, SystemExit):
+            with self.subTest(exit_type=exit_type):
+                repo = scratch(self)
+                dest = repo / 'apps' / 'dashboard'
+                marker = repo / gen.PUBLICATION_MARKER
+                original = OSError('fresh directory chmod failed')
+                finalization = exit_type('fresh directory close failed')
+                opened = []
+                closed = []
+
+                def fail_fchmod(fd, mode):
+                    if dest.exists() and inode(real_fstat(fd)) == inode(dest.stat()):
+                        opened.append(fd)
+                        raise original
+                    return real_fchmod(fd, mode)
+
+                def close_then_fault(fd):
+                    real_close(fd)
+                    if opened and len(closed) < 3:
+                        closed.append(fd)
+                        if len(closed) == 1:
+                            raise finalization
+                        if len(closed) == 2:
+                            raise OSError('another fresh directory close failed')
+
+                repo_path = str(repo)
+                context = self.ctx(FakeBox())
+                out = io.StringIO()
+                with mock.patch.object(os, 'fchmod', side_effect=fail_fchmod), \
+                        mock.patch.object(os, 'close', side_effect=close_then_fault), \
+                        mock.patch.object(gen, '_rollback_created', wraps=gen._rollback_created) as rollback, \
+                        mock.patch.object(gen, '_publication_restored', wraps=gen._publication_restored) as restored:
+                    with self.assertRaises(exit_type) as caught:
+                        gen.run_generator(repo_path, context, out)
+                self.assertEqual(closed[:1], opened)
+                self.assertEqual(len(set(closed)), 3)
+                if exit_type is OSError:
+                    self.assertIs(caught.exception, original)
+                    self.assertIn('fresh directory close raised OSError', original.__notes__)
+                    rollback.assert_called_once()
+                    restored.assert_called_once()
+                    self.assertFalse(dest.parent.exists())
+                    self.assertFalse(marker.exists())
+                else:
+                    self.assertIs(caught.exception, finalization)
+                    self.assertIs(finalization.__context__, original)
+                    self.assertIn('fresh directory close raised OSError', finalization.__notes__)
+                    rollback.assert_not_called()
+                    restored.assert_not_called()
+                    self.assertTrue(dest.is_dir())
+                    self.assertTrue(marker.is_file())
+
+    def test_first_close_failure_enters_recovery_before_fresh_control(self):
+        repo = scratch(self)
+        dest = repo / 'apps' / 'dashboard'
+        marker = repo / gen.PUBLICATION_MARKER
+        original = OSError('first close failed after successful preparation')
+        interruption = KeyboardInterrupt('next close interrupted recovery')
+        real_close, real_fstat = os.close, os.fstat
+        real_recover = gen._recover_fresh_roots
+        events = []
+
+        def close_then_fault(fd):
+            if dest.exists():
+                info = real_fstat(fd)
+                for label, path in (('destination', dest), ('parent', dest.parent), ('repo', repo)):
+                    if inode(info) == inode(path.stat()):
+                        events.append(label)
+                        real_close(fd)
+                        if label == 'destination':
+                            raise original
+                        if label == 'parent':
+                            raise interruption
+                        return
+            real_close(fd)
+
+        def record_recovery(fresh, failure):
+            events.append(failure)
+            real_recover(fresh, failure)
+
+        repo_path = str(repo)
+        context = self.ctx(FakeBox())
+        out = io.StringIO()
+        with mock.patch.object(os, 'close', side_effect=close_then_fault), \
+                mock.patch.object(gen, '_recover_fresh_roots', side_effect=record_recovery), \
+                mock.patch.object(gen, '_rollback_created', wraps=gen._rollback_created) as rollback, \
+                mock.patch.object(gen, '_publication_restored', wraps=gen._publication_restored) as restored:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                gen.run_generator(repo_path, context, out)
+        self.assertIs(caught.exception, interruption)
+        self.assertIs(interruption.__context__, original)
+        self.assertEqual(events, ['destination', original, 'parent', 'repo'])
+        rollback.assert_not_called()
+        restored.assert_not_called()
+        self.assertTrue(marker.is_file())
+        self.assertEqual(list(dest.iterdir()), [])
 
     def test_incomplete_rollback_keeps_marker_and_refuses_both_run_paths(self):
         app, seeded = self.seed_preseed()

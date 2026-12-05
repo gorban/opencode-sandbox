@@ -225,7 +225,7 @@ FRESH_CONTAINERS = frozenset({'dict', 'list', 'set'})
 READABLE_ATTRIBUTES = frozenset('''
 AREGTYPE ArgumentParser Assign AsyncFunctionDef Attribute BoxError BytesIO Call CheckError ClassDef Constant Del Dict DictComp ExceptHandler
 FunctionDef Global HTTPRedirectHandler Import ImportFrom LOCK_EX LOCK_NB Lambda List ListComp Load M MatchAs MatchClass MatchMapping MatchStar Module Mount
-NODE_VERSION Name Nonlocal O_CLOEXEC O_CREAT O_DIRECTORY O_EXCL O_NOFOLLOW O_NONBLOCK O_RDONLY O_RDWR O_WRONLY Path ProxyHandler REGTYPE ROOT
+NODE_VERSION Name Nonlocal O_CLOEXEC O_CREAT O_DIRECTORY O_EXCL O_NOFOLLOW O_NONBLOCK O_RDONLY O_RDWR O_WRONLY Path ProxyHandler REGTYPE ROOT R_OK
 Request RunSpec SHELLCHECK_VERSION STEPS SUPPRESS SYSTEM_PATH S_IFDIR S_IFLNK S_IFMT S_IFREG S_IMODE S_ISDIR S_ISLNK S_ISREG S_ISVTX Session
 Set SetComp Store Subscript TOMLDecodeError TOOL_TIMEOUT TarError TemporaryFile X_OK __name__ __notes__ abspath access add
 add_argument add_mutually_exclusive_group add_note add_parser add_subparsers app append arg asname attr avoids_symlink_attacks b64encode

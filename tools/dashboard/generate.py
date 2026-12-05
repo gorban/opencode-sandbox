@@ -918,7 +918,7 @@ def _open_existing_dir_chain_nofollow(dest, rel_parts):
     return cur
 
 
-def _cleanup_new_entry(name, is_dir, dir_fd=None):
+def _cleanup_new_entry(name, is_dir, *, dir_fd):
     """Best-effort removal of a file or directory just created in the current step before tracking."""
     try:
         if is_dir:
@@ -945,7 +945,8 @@ def _marker_parent(repo):
 def _marker_present(repo):
     fd = _marker_parent(repo)
     try:
-        return os.stat(PUBLICATION_MARKER, dir_fd=fd, follow_symlinks=False) is not None
+        os.stat(PUBLICATION_MARKER, dir_fd=fd, follow_symlinks=False)
+        return True
     except FileNotFoundError:
         return False
     finally:
@@ -990,7 +991,7 @@ def _ensure_dir_step(cur, part, prefix, created_dirs):
     """Open or create one directory component below cur without following links, cleaning up on failed reopen."""
     created = False
     try:
-        os.mkdir(part, 0o755, dir_fd=cur)
+        os.mkdir(part, 0o700, dir_fd=cur)
         created = True
     except FileExistsError:
         pass
@@ -1008,7 +1009,7 @@ def _ensure_dir_step(cur, part, prefix, created_dirs):
                 st = os.fstat(nxt)
                 created_dirs.append((tuple(prefix), st.st_dev, st.st_ino))
                 tracked = True
-            os.fchmod(nxt, 0o755)
+            os.fchmod(nxt, 0o700)
         except BaseException:
             os.close(nxt)
             if not tracked:
@@ -1116,29 +1117,119 @@ def _check_overlay_collisions(dest, entries, preseed):
             raise GenError('generated path collides with existing path: ' + ascii(rel))
 
 
-def _create_fresh_dest(dest, parent, created_roots):
-    """Create parent (if absent) and dest with mode 0755, recording every newly created directory for rollback."""
-    parent_existed = os.path.isdir(parent)
-    os.makedirs(parent, mode=0o755, exist_ok=True)
-    if not parent_existed:
+def _open_fresh_dir(name, fds, parent_fd=None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    fds.append(fd)
+    return fd
+
+
+def _close_fresh_dirs(fds, original=None):
+    """Release each fd once and keep a fresh control exit active while remaining fds close."""
+    while fds:
+        fd = fds.pop()
         try:
-            st_parent = os.lstat(parent)
-        except BaseException:
-            _cleanup_new_entry(parent, True)
+            os.close(fd)
+        except BaseException as exc:
+            if original is None:
+                # The publication handler owns any remaining descriptors after the first failure.
+                raise
+            if isinstance(exc, Exception):
+                original.add_note('fresh directory close raised ' + type(exc).__name__)
+                continue
+            _close_fresh_dirs(fds, exc)
             raise
-        created_roots.append((parent, st_parent.st_dev, st_parent.st_ino))
-        os.chmod(parent, 0o755)
-    os.mkdir(dest, 0o755)
+
+
+def _fresh_dir_identity(info):
+    return info.st_dev, info.st_ino, info.st_uid
+
+
+def _owned_fresh_dir(fd, path):
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise GenError('fresh directory has invalid identity: ' + ascii(path))
+    return info
+
+
+def _record_fresh_root(path, name, parent_fd, fresh):
+    fds, created, pending = fresh
+    fd = _open_fresh_dir(name, fds, parent_fd)
+    info = _owned_fresh_dir(fd, path)
+    created.append((path, info.st_dev, info.st_ino))
+    pending.pop()
+    return fd, _fresh_dir_identity(info)
+
+
+def _finish_fresh_root(path, name, parent_fd, parent_identity, fresh):
+    _fds, _created, pending = fresh
+    pending.append((path, name, parent_fd, parent_identity))
+    fd, identity = _record_fresh_root(path, name, parent_fd, fresh)
+    named = os.lstat(name, dir_fd=parent_fd)
+    if not stat.S_ISDIR(named.st_mode) or _fresh_dir_identity(named) != identity:
+        raise GenError('fresh directory identity changed: ' + ascii(path))
+    os.fchmod(fd, 0o700)
+    return fd, identity
+
+
+def _recover_fresh_roots(fresh, original):
+    """Reacquire a pending receipt once under the same parent and release all descriptors."""
+    fds, _created, pending = fresh
     try:
-        st_dest = os.lstat(dest)
-    except BaseException:
-        _cleanup_new_entry(dest, True)
+        if pending:
+            path, name, parent_fd, identity = pending[-1]
+            info = os.fstat(parent_fd)
+            if not stat.S_ISDIR(info.st_mode) or _fresh_dir_identity(info) != identity:
+                raise GenError('fresh directory recovery parent changed: ' + ascii(path))
+            _record_fresh_root(path, name, parent_fd, fresh)
+    except Exception as exc:
+        original.add_note('fresh directory identity recovery raised ' + type(exc).__name__)
+    except BaseException as exc:
+        _close_fresh_dirs(fds, exc)
         raise
-    created_roots.append((dest, st_dest.st_dev, st_dest.st_ino))
-    os.chmod(dest, 0o755)
+    _close_fresh_dirs(fds, original)
 
 
-def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, created_roots):
+def _open_fresh_ancestors(directory, fds):
+    """Create only the absent steps of a trusted markerless helper's ancestor path."""
+    ancestor = pathlib.Path(directory)
+    missing = []
+    while _lstat_or_none(ancestor) is None:
+        if ancestor.name in ('', '.', '..'):
+            raise GenError('invalid fresh destination ancestor: ' + ascii(str(ancestor)))
+        missing.append(ancestor.name)
+        ancestor = ancestor.parent
+    fd = _open_fresh_dir(str(ancestor), fds)
+    for name in reversed(missing):
+        os.mkdir(name, 0o700, dir_fd=fd)
+        fd = _open_fresh_dir(name, fds, fd)
+        _owned_fresh_dir(fd, name)
+        os.fchmod(fd, 0o700)
+    return fd
+
+
+def _create_fresh_dest(dest, parent, fresh, allow_ancestors):
+    """Only directories exclusively created by this call receive a receipt and a mode change."""
+    fds, _created, _pending = fresh
+    parent_name = pathlib.Path(parent).name or '.'
+    grandparent = os.path.dirname(parent) or '.'
+    if allow_ancestors:
+        grandparent_fd = _open_fresh_ancestors(grandparent, fds)
+    else:
+        grandparent_fd = _open_fresh_dir(grandparent, fds)
+    grandparent_identity = _fresh_dir_identity(os.fstat(grandparent_fd))
+    try:
+        os.mkdir(parent_name, 0o700, dir_fd=grandparent_fd)
+    except FileExistsError:
+        parent_fd = _open_fresh_dir(parent_name, fds, grandparent_fd)
+        parent_identity = _fresh_dir_identity(os.fstat(parent_fd))
+    else:
+        parent_fd, parent_identity = _finish_fresh_root(parent, parent_name, grandparent_fd, grandparent_identity, fresh)
+    dest_name = pathlib.Path(dest).name
+    os.mkdir(dest_name, 0o700, dir_fd=parent_fd)
+    _finish_fresh_root(dest, dest_name, parent_fd, parent_identity, fresh)
+
+
+def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, fresh, allow_ancestors):
     """Prepare dest for generated files; returns pre-seed entries when overlaying, or None."""
     parent = os.path.dirname(dest)
     for part in (os.path.dirname(parent), parent):
@@ -1154,12 +1245,13 @@ def _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, created_r
         return preseed
     if os.path.lexists(dest):
         raise GenError('target exists: ' + ascii(dest))
-    _create_fresh_dest(dest, parent, created_roots)
+    _create_fresh_dest(dest, parent, fresh, allow_ancestors)
     return None
 
 
 def copy_generated(src_root, entries, dest, allow_overlay=False, expected_preseed=None, records=(), publication_repo=None):
     """Write generated files; completion records require a marker-bound first publication."""
+    dest = str(pathlib.Path(dest))
     if any(rel in RECORD_FILES for rel, _sha, _size, _mode in entries):
         raise GenError('completion record names cannot be generated entries')
     if records:
@@ -1177,9 +1269,11 @@ def copy_generated(src_root, entries, dest, allow_overlay=False, expected_presee
         marker_identity = _create_marker(publication_repo)
     created_files = []
     created_dirs = []
-    created_roots = []
+    fresh_fds, created_roots, pending_root = [], [], []
+    fresh = fresh_fds, created_roots, pending_root
     try:
-        preseed = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, created_roots)
+        preseed = _prepare_copy_dest(dest, entries, allow_overlay, expected_preseed, fresh, publication_repo is None)
+        _close_fresh_dirs(fresh_fds)
         for rel, sha, _size, mode in entries:
             data = pathlib.Path(src_root, *rel.split('/')).read_bytes()
             if sha256_hex(data) != sha:
@@ -1190,6 +1284,7 @@ def copy_generated(src_root, entries, dest, allow_overlay=False, expected_presee
         if preseed is not None:
             _verify_preseed_entries(dest, preseed)
     except BaseException as original:
+        _recover_fresh_roots(fresh, original)
         _restore_failed_publication(dest, created_files, created_dirs, created_roots, publication_repo,
                                     marker_identity, baseline, original)
         raise
@@ -1226,10 +1321,21 @@ def _verify_committed_records(app, headers, entries, node_version, out):
     return 0
 
 
+def _check_publication_app(app):
+    """Refuse linked or non-directory components before checking anything beneath them."""
+    for component in (app.parent, app):
+        st = _lstat_or_none(component)
+        if st is None:
+            return
+        if not stat.S_ISDIR(st.st_mode):
+            raise GenError('generator publication path is a link or not a directory: ' + ascii(str(component)))
+
+
 def run_generator(repo, ctx, out):
     """The `run` command. Returns the exit status."""
     _require_no_marker(repo)
-    app = pathlib.Path(repo) / 'apps' / 'dashboard'
+    app = pathlib.Path(repo) / TARGET
+    _check_publication_app(app)
     manifest_path = app / GENERATOR_MANIFEST
     app_exists = os.path.lexists(app)
     first = not app_exists
@@ -1312,6 +1418,21 @@ def mode_problem(record, mode, rev):
     return 'mode differs: %s (a record file is 100644, %s %s)' % (record, 'staged' if rev is None else 'committed', mode)
 
 
+def _working_tree_marker_present(repo):
+    """Inspect the marker in an admitted Git subject whose checkout path is stable."""
+    root = pathlib.Path(repo)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise GenError('generator publication root is not owned and private to its writer')
+    if not os.access(root, os.R_OK):
+        raise PermissionError('generator publication root is not readable')
+    try:
+        (root / PUBLICATION_MARKER).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def commit_check(repo, rev=None):
     """Problems (empty = the generator output is committed exactly as its manifest says). Everything is read from git objects: the
     staged blobs of the index (rev None) or the commit rev, never from the working tree; the staged manifest is the one judged and
@@ -1320,7 +1441,7 @@ def commit_check(repo, rev=None):
     problems = []
     tracked, unmerged = read_tracked(repo, rev)
     problems.extend('unmerged index entry: ' + ascii(p) for p in unmerged)
-    if _marker_present(repo):
+    if _working_tree_marker_present(repo):
         problems.append('generator publication is incomplete in the working tree')
     marker_paths = tuple(tracked) + tuple(unmerged)
     if any(p == PUBLICATION_MARKER or p.startswith(PUBLICATION_MARKER + '/') for p in marker_paths):
@@ -1597,7 +1718,8 @@ def build_parser():
     p = argparse.ArgumentParser(prog='generate.py', allow_abbrev=False)
     sub = p.add_subparsers(dest='command', required=True)
     r = sub.add_parser('run')
-    r.add_argument('--repo', default=str(REPO_ROOT))
+    r.add_argument('--repo', default=None,
+                   help="assert this script's checkout (to publish elsewhere, run the reviewed script from that checkout)")
     r.add_argument('--cache', default=None, help='directory holding the two tarballs (still hash-checked)')
     r.add_argument('--image-id', default=None, help='the 64-hex local image ID (default: images.json userspace)')
     c = sub.add_parser('commit-check')
@@ -1630,12 +1752,43 @@ def _run_commit_check(args, out):
     return 1 if problems else 0
 
 
+RUN_REPO_MESSAGE = "--repo must name this script's checkout; to publish elsewhere, run the reviewed script from that checkout"
+
+
+def _check_run_repo(repo):
+    """Validate an optional checkout spelling; production uses REPO_ROOT for publication."""
+    try:
+        selected = pathlib.Path(repo).lstat()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise GenError(RUN_REPO_MESSAGE) from exc
+    expected = REPO_ROOT.lstat()
+    same_directory = (selected.st_dev, selected.st_ino) == (expected.st_dev, expected.st_ino)
+    if not (stat.S_ISDIR(selected.st_mode) and stat.S_ISDIR(expected.st_mode) and same_directory):
+        raise GenError(RUN_REPO_MESSAGE)
+
+
+def _cli_repo(args):
+    repo = args.repo if args.command in ('run', 'commit-check') else None
+    if args.command == 'run' and repo is not None and (not repo or '\0' in repo):
+        raise GenError(RUN_REPO_MESSAGE)
+    return repo
+
+
+def _run_generator_command(args, context, out):
+    if args.repo is not None:
+        _check_run_repo(args.repo)
+    # Check before context setup here, and in run_generator for direct callers.
+    _check_publication_app(REPO_ROOT / TARGET)
+    ctx = context if context is not None else default_context(args)
+    return run_generator(str(REPO_ROOT), ctx, out)
+
+
 def main(argv=None, stdout=None, context=None):
     out = stdout if stdout is not None else sys.stdout
     args = build_parser().parse_args(argv)
     try:
         from tools.dashboard import box
-        repo = args.repo if args.command in ('run', 'commit-check') else None
+        repo = _cli_repo(args)
         cache = args.cache if args.command == 'run' else None
         app = args.app if args.command == 'register' else None
         paths = [REPO_ROOT, __file__, os.getcwd(), repo, cache, app]
@@ -1648,8 +1801,7 @@ def main(argv=None, stdout=None, context=None):
             out.write(register_skeleton(args.app))
             return 0
         if args.command == 'run':
-            ctx = context if context is not None else default_context(args)
-            return run_generator(args.repo, ctx, out)
+            return _run_generator_command(args, context, out)
         if args.command == 'commit-check':
             return _run_commit_check(args, out)
     except GenError as exc:
