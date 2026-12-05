@@ -432,73 +432,8 @@ is not empty and no path matched.
 
 Other items for the merger:
 
-- **Provenance of the green trusted check.** `dashboard-trusted.yml` runs on `pull_request_target`, so its run belongs to the base branch, not to the head of the pull
-  request: GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha` (see the `pull_request_target` entry of GitHub's "Events that trigger
-  workflows", https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target). Run the command below beside the
-  precondition-1 command and paste its output; it checks three things apart, and the last line must start with `PASS` and show `moved=no`: (1) the check run is the trusted
-  workflow's, on the base commit, and that commit is the current tip of `main` (a run on an older tip is red, and the merger starts a new run); (2) the run is this pull request's: it
-  is chosen by the head its job judged, not by the run's `pull_requests` list, which GitHub fills by matching a head or branch and which a run against the base branch probably does not
-  fill; the job prints one line, `judged pr_head=<40 hex> base=<40 hex>`, right after it tests its fetch against the head of the event (`test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"`),
-  and the command reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it; a run that judged another
-  head is another pull request's, or an older head's, and is ignored; (3) the newest run chosen that way judged the current head of the pull request (`judged=` equals `pr_head=`)
-  and merged it into the tip of `main`. Anything else, or no output, is red. Of the runs that judged the current head, the newest decides: if it was cancelled, failed, queued or running, the command is red. A run that stopped before its judged line judged nothing and is not counted, so an older run that judged the same head on the current tip then decides. Also red: a check run that no Actions job stands behind, a
-  same-named commit status, a run of another workflow or event, no run that judged the current head, a run on another base commit than the tip of `main`, or a judged base that is not
-  the tip. The command trusts everyone with write access to the repository (see the "required workflow" item): it does not hold against such a principal. Untested until the Gate 2
-  probes.
-
-```
-bash <<'EOF'
-set -Eeuo pipefail
-trap 'echo "FAIL (line $LINENO)"' ERR
-n=<pr number>; r=<owner>/<repo>
-test "$n" -gt 0
-d=$(mktemp -d); cd "$d"; echo "files in $d"
-sha1=$(gh pr view "$n" --repo "$r" --json headRefOid --jq .headRefOid < /dev/null)
-test "${#sha1}" -eq 40
-printf '%s\n' "$sha1" | grep -Eqx '[0-9a-f]{40}'
-main_sha=$(gh api "repos/$r/branches/main" --jq .commit.sha < /dev/null)
-test "${#main_sha}" -eq 40
-printf '%s\n' "$main_sha" | grep -Eqx '[0-9a-f]{40}'
-gh api --paginate "repos/$r/commits/$main_sha/check-runs?filter=all&per_page=100" --jq '.check_runs[] | select(.name == "oc-sandbox dashboard-trusted / required") | "\(.id) app=\(if .app.slug == "github-actions" then "yes" else "no" end)"' > cr.txt < /dev/null
-test -s cr.txt
-: > runs.txt
-while read -r id app_ok; do
-  gh api "repos/$r/actions/jobs/$id" --jq '"\(.id) \(.check_run_url | split("/") | last) \(.run_id) \(.run_attempt) ok=\(if .status == "completed" and .conclusion == "success" then "yes" else "no" end)"' > job.txt < /dev/null
-  test "$(wc -l < job.txt)" -eq 1
-  grep -Eqx '[0-9]+ [0-9]+ [0-9]+ [0-9]+ ok=(yes|no)' job.txt
-  read -r job_id check_id run_id attempt job_ok < job.txt
-  gh api "repos/$r/actions/runs/$run_id" --jq '"\(.run_number) path=\(.path as $p | if any([".github/workflows/dashboard-trusted.yml", ".github/workflows/dashboard-trusted.yml@main", ".github/workflows/dashboard-trusted.yml@refs/heads/main"][]; . == $p) then "yes" else "no" end) event=\(if .event == "pull_request_target" then "yes" else "no" end) head=\(if .head_sha == "'"$main_sha"'" then "yes" else "no" end)"' > run.txt < /dev/null
-  test "$(wc -l < run.txt)" -eq 1
-  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no)' run.txt
-  read -r run_number path_ok event_ok head_ok < run.txt
-  gh run view "$run_id" --repo "$r" --job "$job_id" --log > jlog.txt < /dev/null
-  awk -F'\t' '$2 == "Test-merge the head into main as objects and judge the merge"' jlog.txt > jstep.txt
-  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' jstep.txt || true)
-  pr_match=match=no
-  test "$(echo "$jline" | cut -d' ' -f2)" = "pr_head=$sha1" && pr_match=match=yes
-  echo "$run_number $attempt $id $job_id $check_id $job_ok $path_ok $event_ok $head_ok $pr_match $app_ok $run_id" >> runs.txt
-done < cr.txt
-test "$(wc -l < runs.txt)" = "$(wc -l < cr.txt)"
-gh api --paginate "repos/$r/commits/$sha1/statuses?per_page=100" --jq '.[] | select(.context == "oc-sandbox dashboard-trusted / required") | .state' > st.txt < /dev/null
-test "$(wc -c < st.txt)" -eq 0
-sort -n -k1,1 -k2,2 -k3,3 runs.txt > sorted.txt
-awk '$10 == "match=yes"' sorted.txt > ours.txt
-test -s ours.txt
-awk '(seen[$1 " " $2]++ == 0 && NF == 12 && ($3 "") == ($4 "") && ($3 "") == ($5 "") && $7 == "path=yes" && $8 == "event=yes" && $9 == "head=yes" && $11 == "app=yes") == 0 {bad=1} {ok=$6} END {exit (bad || NR == 0 || (ok == "ok=yes") == 0)}' ours.txt
-newest=$(tail -n 1 ours.txt); run_id=$(echo "$newest" | cut -d' ' -f12); job_id=$(echo "$newest" | cut -d' ' -f4)
-gh run view "$run_id" --repo "$r" --job "$job_id" --log > log.txt < /dev/null
-checkout=$(grep -m 1 -o 'HEAD is now at [0-9a-f]\{7,40\}' log.txt | cut -d' ' -f5)
-test -n "$checkout"
-case "$main_sha" in "$checkout"*) moved=no ;; *) moved=yes ;; esac
-test "$moved" = no
-awk -F'\t' '$2 == "Test-merge the head into main as objects and judge the merge"' log.txt > step.txt
-line=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' step.txt)
-judged=$(echo "$line" | cut -d' ' -f2 | cut -d= -f2); judged_base=$(echo "$line" | cut -d' ' -f3 | cut -d= -f2)
-test "$judged" = "$sha1"
-test "$judged_base" = "$main_sha"
-echo "PASS pr_head=$sha1 judged=$judged base=$main_sha runs=$(wc -l < runs.txt) newest=$newest checkout=$checkout moved=$moved"
-EOF
-```
+- **Verify the trusted check.** Follow [trusted workflow provenance](#trusted-workflow-provenance)
+  beside the precondition-1 check before merging. Record the exact PR head and base it judged.
 
 - **Start a new trusted run if `main` moved after the last one.** "Require branches to be up to date" is off (an
   operator decision, deferred: see "Operator items" below), so a green `oc-sandbox dashboard-trusted / required` was
@@ -555,6 +490,95 @@ EOF
   that hash, read from the second session's screen, is the `--verdict-sha256` above. CI runs neither the refresh nor
   the re-derivation: its judge is `gate.py svelte-docs --rev`.
 
+### Trusted workflow provenance
+
+The job checks out the base selected by the event. In the hosted probe the Actions API attached
+the job check run to the PR head. Use the API job metadata and raw judge receipt to bind both.
+
+Use this read-only checklist beside the existing Precondition 1 files check before merging a dashboard PR. It verifies the trusted `oc-sandbox dashboard-trusted / required` job; the ordinary dashboard workflow is advisory. Save API responses privately and report only bounded, validated IDs, SHA values, statuses, counts and the decision. This is a manual evidence review, not an automated validator. Ambiguity is **red**.
+
+Replace the angle-bracket placeholders with the verified values before running the examples.
+
+#### 1. Fix the PR, base and workflow
+
+For PR `<N>` in `gorban/opencode-sandbox`, require open, target `main`, positive decimal PR number and full lowercase 40-hex head. Capture current full `main` SHA. Decode and inspect `.github/workflows/dashboard-trusted.yml` **at that base**, never PR head: reviewed `pull_request_target` job, pinned checkout, named object-only judge step, HEAD/FETCH_HEAD tests, fixed receipt `printf`, and seven gates. A material change returns to Gate 1.
+
+```sh
+gh pr view <N> --repo gorban/opencode-sandbox --json state,baseRefName,headRefOid
+gh api repos/gorban/opencode-sandbox/branches/main --jq .commit.sha
+gh api 'repos/gorban/opencode-sandbox/contents/.github/workflows/dashboard-trusted.yml?ref=<MAIN_SHA>' --jq .content | base64 --decode
+```
+
+#### 2. Discover **every** same-head attempt
+
+Page the exact workflow filtered by `pull_request_target` and captured head to completion within 30 pages of 100 records and at most 20 attempts per run; an API error, overflow or incomplete page is red. Fetch each run and attempts `1..run_attempt`. Verify workflow ID, exact path, event, head, run ID/number/attempt consistency; retain each attempt's status, `created_at`, `run_started_at` and available job/check timestamps. `pull_requests` is discovery metadata only, never PR identity or a reason to omit a same-head run.
+
+```sh
+gh api repos/gorban/opencode-sandbox/actions/workflows/dashboard-trusted.yml
+gh api -i 'repos/gorban/opencode-sandbox/actions/workflows/dashboard-trusted.yml/runs?event=pull_request_target&head_sha=<PR_HEAD_SHA>&per_page=100&page=<P>'
+gh api repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>
+gh api repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>/attempts/<ATTEMPT>
+```
+
+For each paginated example, replace `<P>` with 1, 2, ... up to 30, inspect the HTTP `Link: ... rel="next"` header from `-i`, and stop only when no next page remains. If page 30 still has `next`, any page is missing, or more than 3,000 records appear, the decision is red. Apply the same rule to attempt jobs and both spoof sweeps.
+
+#### 3. Classify attempts from the judge group's own environment
+
+For each attempt with jobs, page that attempt's jobs and require one expected `oc-sandbox dashboard-trusted / required` job. Fetch it; verify run ID/attempt, and API steps ordered checkout then `Test-merge the head into main as objects and judge the merge`. Parse `job.check_run_url` **only** if it exactly equals `https://api.github.com/repos/gorban/opencode-sandbox/check-runs/<decimal ID>`; fetch the ID through the fixed namespace, never the returned URL. Require equal job/check ID, name, PR-head SHA, GitHub Actions app ID **15368**, slug `github-actions`, coherent status/conclusion and available timestamps.
+
+```sh
+gh api -i 'repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>/attempts/<ATTEMPT>/jobs?per_page=100&page=<P>'
+gh api repos/gorban/opencode-sandbox/actions/jobs/<JOB_ID>
+gh api repos/gorban/opencode-sandbox/check-runs/<CHECK_ID>
+```
+
+Obtain the raw job log with the installed **GitHub CLI v2.105.0** only. In that pinned version, a successful non-JSON `gh api --allow-escape-sequences` response uses `io.Copy` from the HTTP body to stdout, without full-body buffering ([source](https://github.com/cli/cli/blob/v2.105.0/pkg/cmd/api/api.go#L443-L511)). Its auth transport skips token attachment after a hostname-changing redirect ([source](https://github.com/cli/cli/blob/v2.105.0/api/http_client.go#L211-L238)); Go's HTTP client strips sensitive headers on that redirect. Do not pass custom auth headers, enable HTTP debug/verbose output, print a token or signed URL, or reuse this procedure with a changed client without re-review. A JSON/error response is red; the streaming claim applies to the expected successful non-JSON log response.
+
+Use a private scratch directory and `pipefail`. `head` retains at most **8 MiB + 1 byte**; the extra byte is a rejection sentinel. Require the pipeline to exit successfully, `1 <= size <= 8 MiB`, final LF, the expected complete runner envelope and terminal job evidence. `size >= 8 MiB + 1`, a broken pipe, partial/expired log, or any uncertain completion is red. The `head` bound limits bytes delivered to the file; `gh`/Go may read one bounded copy buffer ahead, so do not claim an exact network-byte cap. Inspect saved bytes only through escaped `sed -n l` or `od`; never display raw log lines or unsafe error text.
+
+Substitute the verified decimal job ID for `JOB_ID` before running this Bash example. The final command displays the historical #341 judge region as escaped text. Locate the judge region independently for each live run.
+
+```bash
+set -euo pipefail
+umask 077
+scratch=$(mktemp -d)
+job_id=JOB_ID
+[[ $job_id =~ ^[1-9][0-9]*$ ]]
+if ! GH_DEBUG= gh api --allow-escape-sequences "repos/gorban/opencode-sandbox/actions/jobs/$job_id/logs" 2> "$scratch/gh.err" | head -c 8388609 > "$scratch/job.log"; then
+  printf 'RED: raw log acquisition failed\n' >&2
+  exit 1
+fi
+bytes=$(wc -c < "$scratch/job.log")
+if [ "$bytes" -lt 1 ] || [ "$bytes" -ge 8388609 ] || [ "$(tail -c 1 "$scratch/job.log" | od -An -tu1 | tr -d ' ')" != 10 ]; then
+  printf 'RED: raw log length or termination invalid\n' >&2
+  exit 1
+fi
+LC_ALL=C sed -n '225,255l' "$scratch/job.log"
+```
+
+Allow **at most one** initial UTF-8 BOM (`EF BB BF`) at byte offset 0 immediately before line 1's timestamp; reject BOM anywhere else. Every LF-terminated line must have exact `YYYY-MM-DDTHH:MM:SS.fffffffZ` (seven fractional digits), one space, then payload. Require one judge group beginning `##[group]Run test "$(git rev-parse HEAD)" = "$MAIN_SHA"`, all 13 reviewed command lines in order with only literal `ESC[36;1m`/`ESC[0m` wrappers, `shell: /usr/bin/bash -e {0}`, then `env:` with exactly these two-space-indented lines in order and exact fixed values: `GIT_CONFIG_NOSYSTEM: 1`, `GIT_CONFIG_GLOBAL: /dev/null`, `GIT_ATTR_NOSYSTEM: 1`, `GIT_NO_REPLACE_OBJECTS: 1`, `GIT_AUTHOR_NAME: dashboard-trusted`, `GIT_AUTHOR_EMAIL: dashboard-trusted@invalid`, `GIT_COMMITTER_NAME: dashboard-trusted`, `GIT_COMMITTER_EMAIL: dashboard-trusted@invalid`, `MAIN_SHA: [0-9a-f]{40}`, `PR_HEAD_SHA: [0-9a-f]{40}`, `PR_NUMBER: [1-9][0-9]*`, then `##[endgroup]`. No duplicates or extras. Bind the group to the named judge API step with ordered steps and raw timestamps; a single whole-second checkout/judge boundary overlap is allowed only when the exact group/env resolves it uniquely. Wider or ambiguous overlap is red. Ignore the earlier checkout env.
+
+A complete bound group classifies an attempt as this PR when its `PR_NUMBER` and `PR_HEAD_SHA` match the capture, even if that **historical** attempt failed, has no receipt or used an old `MAIN_SHA`. A bound different PR number proves another PR. Every same-head attempt **without** a fully verified bound judge group and PR number is `unresolved`, including completed cancelled, timed-out, startup-failed, skipped or action-required attempts, zero-job attempts, checkout failures, queued/running attempts, and missing/expired/capped/malformed logs. Never infer a different PR from `pull_requests`.
+
+#### 4. Choose freshest and require selected PASS
+
+Let H be the highest run number classified as this PR/head and choose its highest attempt. **Any unresolved attempt is red** if its run number exceeds H, it is H's selected attempt, it is non-completed, required timing is missing, or any available attempt/job/check timestamp ties or follows H. The sole exemption is a **completed** unresolved attempt with lower run number and non-null `created_at` from **that exact `/actions/runs/{id}/attempts/{n}` endpoint**, strictly before H's selected attempt-endpoint `created_at`; its attempt-endpoint `run_started_at` if present strictly before H's; every available job/check created/start time strictly before H's corresponding time; and all required H comparators present. Never substitute the original top-level run `created_at` for a rerun's attempt time. This applies to completed failures too; there is no success-based fallthrough. A classified older run also cannot tie/follow H by attempt-specific created/start or bound job/check times. Contradictions, missing comparators and older-number reruns that execute later are red. A later zero-job rerun with no start time is red when its attempt `created_at` ties/follows H. Run number alone never establishes freshness.
+
+Only H's selected attempt must have current-base `MAIN_SHA`, completed-successful run/attempt/job/check and both named API steps, and **one** whole output line `judged pr_head=<40 lowercase hex> base=<40 lowercase hex>` after its bound group and before first gate result. Match receipt to that group's env and captured head/base; duplicate receipt anywhere is red. Later judge output, checkout SHA and a green UI label supply no authority. A rerun on an old base cannot refresh it.
+
+Fully page PR-head commit statuses and check runs to completion, within 30 pages of 100 records each. Reject every same-name commit status. Reject any same-name check run **not** backed by an observed exact `dashboard-trusted.yml` `pull_request_target` job with app ID/slug and matching check ID, even when H is green. Require H's **selected check ID** in the PR-head check-run listing with its validated name, app and conclusion. Record a bounded snapshot of all same-name statuses and check runs. Re-page the workflow/head runs and attempts, repeat freshness comparison, then re-read PR state/head/target and `main` **and repeat both bounded status/check-run sweeps immediately before PASS**. Immediately before existing `--match-head-commit <PR_HEAD_SHA>` merge, repeat the PR/head/base and run-list reads **and both sweeps** again. Missing selected ID, changed same-name results, overflow or read error is red. These repeated reads reduce the observation window; they are not an atomic or linearizable proof of external state. `--match-head-commit` binds only the head. Keep the merged-diff review.
+
+```sh
+gh api -i 'repos/gorban/opencode-sandbox/commits/<PR_HEAD_SHA>/statuses?per_page=100&page=<P>'
+gh api -i 'repos/gorban/opencode-sandbox/commits/<PR_HEAD_SHA>/check-runs?filter=all&per_page=100&page=<P>'
+gh pr view <N> --repo gorban/opencode-sandbox --json state,baseRefName,headRefOid
+gh api repos/gorban/opencode-sandbox/branches/main --jq .commit.sha
+```
+
+#### Red outcomes and recovery
+
+Wait for unsettled attempts. Repair a selected failure and start a fresh trusted run. If same-head identity or timing remains ambiguous, use a changed PR head that separates runs or separately review a stronger event-bound receipt. A later zero-job rerun without `run_started_at` is still compared by its attempt-endpoint `created_at`; a tie or later value is red. A moved `main`, changed head, newly appearing run, missing selected check ID, changed status/check-run sweep, log/API limit, spoofed check or status, or unsafe redirect requires a fresh proof. Merged #341 is a pinned historical parser-positive/live-negative fixture. The operator's required-check ruleset cutover remains a separate decision and verification.
+
 ## The workflows
 
 **The trusted job is the control; `dashboard.yml` is advisory.** On `pull_request` the workflow file comes from the
@@ -597,14 +621,11 @@ Each is a decision or a check of the operator, not something a file can do.
   with the operator alone: add no collaborator, and give no sandbox or tool a token with push access. `gate.py
   workflow-pin` is defence in depth, not a control; the trusted job is the control. Moving the repository to an
   organisation would let a required workflow be pinned to `main`.
-- **Read the newest trusted run before merging.** Open the newest `oc-sandbox dashboard-trusted / required` run in the
-  Actions tab and read its result and the commit named in its checkout step. A cancelled, queued or still running run
-  is red: find out why before merging. If `main` has moved since that commit, push again or close and reopen the pull
-  request.
-- **Gate 2 probes** (hosted, before the check is made required): the list is in the operator's private notes. Record
-  the observed behaviour there. Two questions have to be settled before the trusted check is made required: whether a required-check ruleset sees the trusted check run, which may be
-  attached to the tip of `main` (the run is against the base branch) and not to the head of the pull request; and whether `gh run view --log` maps log lines to step names (the provenance
-  command reads the judged line from the lines of one named step, and is red if it cannot).
+- **Read the newest trusted run before merging.** Follow [trusted workflow provenance](#trusted-workflow-provenance)
+  and refresh the run when `main` advances.
+- **Gate 2 hosted probes.** Record the provenance result on an open PR at the current base. At ruleset cutover,
+  verify that the rule accepts the trusted GitHub Actions job on the PR head and blocks a PR with the check
+  missing. Association with the PR head was observed in the Actions API; ruleset acceptance is a separate check.
 - **Allowed merge methods (ruleset `27794764` and the repository settings).** The repository settings allow merge
   commits only. Optional backstop: set the ruleset's `allowed_merge_methods` to merge only, so that a later change of
   the repository settings cannot turn another method on unseen. Rebase merges must stay off.
@@ -655,6 +676,6 @@ resolve, install and signature audit, in containers that execute no package code
   only paths left out are the outputs of the package-code steps: `.svelte-kit`, `node_modules/.vite`,
   `node_modules/.vite-temp` and `node_modules/.cache`. A tool that writes elsewhere makes the job red until the script
   names that path in a tools change.
-- `required`: the aggregator, `oc-sandbox dashboard / required`. It reads the results of `gate` and `checks` only.
-  It becomes a required status check only through a ruleset change by the operator, after the first hosted run
-  (ruleset `27794764`); never require the other job names.
+- `required`: the advisory aggregator, `oc-sandbox dashboard / required`. It reads the results of `gate` and
+  `checks` only. The job intended for ruleset `27794764` is the separate `oc-sandbox dashboard-trusted / required`
+  check after the hosted probes above.
