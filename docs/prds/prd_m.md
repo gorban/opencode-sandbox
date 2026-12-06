@@ -295,10 +295,10 @@ In parallel with those steps:
       ([prd_i](prd_i.md)), so it is built once for both. It has open decisions and a first spike
       in [prd_l1a](prd_l1a.md#decisions-and-open-items). Contract, fixture and design work can
       proceed independently.
-      - **Generator acquisition (Step 2A prerequisite).** Slice 1B is frozen at `007b902a` and
-        awaits merge. Egress owns the separate post-merge producer and verified cache handover for
-        both pinned tarballs. Wave 0 owns the strict cache-only consumer. Its signal amendment
-        `3ff2b7bd` received both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's
+      - **Generator acquisition (Step 2A prerequisite).** Slice 1B awaits merge. Egress owns the
+        separate post-merge producer and verified cache handover for both pinned tarballs.
+        Wave 0 owns the strict cache-only consumer. Its signal-custody amendment received
+        both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's
         ownership of the narrow signal helper. Implementation and runtime qualification remain
         open. Even scaffolding without an install requires the qualified producer and consumer.
       - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed

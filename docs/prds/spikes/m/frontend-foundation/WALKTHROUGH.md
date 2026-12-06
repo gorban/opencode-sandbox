@@ -101,11 +101,11 @@ and ECH rejected. Run npm and Node against the app only in their qualified boxes
 
 **Stop Step 2A at generator artifact acquisition.** Both pinned tarballs, `sv@1.7.1` and
 `@sveltejs/sv-utils@1.1.4`, must be supplied through the qualified `registries-only` relay under the
-[Wave 0 egress decision](../../../prd_m.md#wave-0-egress-relay). Slice 1B R11 (`007b902a`) has no
+[Wave 0 egress decision](../../../prd_m.md#wave-0-egress-relay). Slice 1B awaits merge and has no
 supported command to acquire those tarballs. Step 2A depends on a separate post-Slice-1B PR owned
 by Common Egress Relay & Credential Broker to add relay-backed acquisition and verified handover
-into the generator cache. Wave 0 owns the strict cache-only consumer. Its signal amendment
-`3ff2b7bd` received both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's ownership
+into the generator cache. Wave 0 owns the strict cache-only consumer. Its signal-custody
+amendment received both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's ownership
 of the narrow signal helper in `box.py`. Implementation and runtime qualification remain open.
 The consumer must prevent host egress and fail if either artifact is missing or invalid. The
 merged generator falls back to direct host HTTPS for a missing or nonregular cache entry before
