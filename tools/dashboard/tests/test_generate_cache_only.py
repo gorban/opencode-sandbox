@@ -172,8 +172,9 @@ class StrictCache(Env):
                 function.side_effect = error
                 try:
                     self.blocked(2, 'cannot admit the fixed generator cache')
+                    repo_path, out = str(self.repo), io.StringIO()
                     with self.assertRaisesRegex(gen.CannotCheck, 'cannot admit the fixed generator cache'):
-                        gen.run_generator(str(self.repo), ctx, io.StringIO(), True)
+                        gen.run_generator(repo_path, ctx, out, True)
                 finally:
                     function.side_effect = None
 
@@ -187,6 +188,39 @@ class StrictCache(Env):
             with self.subTest(validated=validated):
                 self.validated_root.return_value = validated
                 self.blocked(2, 'disagrees with the validated account root')
+
+    def test_equivalent_root_spelling_opens_the_normalized_path(self):
+        self.default_root.return_value = str(self.root) + os.sep
+        with mock.patch.object(os, 'open', wraps=os.open) as open_path:
+            self.assertEqual(gen._verified_fixed_cache(), self.specs)
+        root_path, flags = open_path.call_args_list[0].args
+        self.assertEqual(root_path, str(self.root))
+        self.assertTrue(flags & os.O_NOFOLLOW)
+
+    def test_guard_and_open_preserve_the_validated_walk_through_a_symlink_prefix(self):
+        child = self.tmp / 'physical-home' / 'child'
+        child.mkdir(parents=True)
+        alias = self.tmp / 'alias'
+        alias.symlink_to(child)
+        account_home = alias / '..'
+        validated = account_home / toolchain.PERSISTENT_NAME
+        physical = child.parent / toolchain.PERSISTENT_NAME
+        lexical = self.tmp / toolchain.PERSISTENT_NAME
+        for root in (physical, lexical):
+            root.mkdir(mode=0o700, parents=True)
+            shutil.copytree(self.cache, root / self.cache.name)
+        self.assertEqual(validated.resolve(strict=True), physical)
+        self.assertEqual(os.path.normpath(validated), str(lexical))
+        self.default_root.return_value = str(validated) + os.sep
+        account = SimpleNamespace(pw_dir=str(account_home))
+        with mock.patch.object(toolchain.pwd, 'getpwuid', return_value=account), \
+                mock.patch.object(toolchain, 'ANCESTOR_FLOOR', self.tmp), \
+                mock.patch.object(toolchain, 'persistent_dir', self.real_validated_root), \
+                mock.patch.object(box, 'refuse_in_sandbox', wraps=box.refuse_in_sandbox) as guard, \
+                mock.patch.object(os, 'open', wraps=os.open) as open_path:
+            self.assertEqual(gen._verified_fixed_cache(), self.specs)
+        guard.assert_called_once_with(str(validated / self.cache.name))
+        self.assertEqual(open_path.call_args_list[0].args[0], str(validated))
 
     def test_real_root_functions_agree_for_a_scratch_account_home(self):
         directory = ScratchDir()
@@ -236,8 +270,9 @@ class StrictCache(Env):
         try:
             ctx = self.ctx(FakeBox())
             with mock.patch.object(gen, '_read_fixed_cache', side_effect=AssertionError('opened cache')):
+                repo_path, out = str(self.repo), io.StringIO()
                 with self.assertRaisesRegex(gen.CannotCheck, 'sole native task'):
-                    gen.run_generator(str(self.repo), ctx, io.StringIO(), True)
+                    gen.run_generator(repo_path, ctx, out, True)
         finally:
             stop.set()
             worker.join(timeout=5)
@@ -403,8 +438,9 @@ class StrictCache(Env):
         for selector in (None, 0, 1, 'true', pathlib.Path('cache'), object()):
             with self.subTest(selector=selector), \
                     mock.patch.object(gen, '_require_no_marker', side_effect=AssertionError('opened repository')):
+                repo_path, ctx, out = str(self.repo), self.ctx(FakeBox()), io.StringIO()
                 with self.assertRaisesRegex(gen.GenError, 'mode must be a boolean'):
-                    gen.run_generator(str(self.repo), self.ctx(FakeBox()), io.StringIO(), selector)
+                    gen.run_generator(repo_path, ctx, out, selector)
 
     def test_size_and_both_digest_faults_are_policy_failures(self):
         self.leaves[1].write_bytes(b'x' * (gen.TARBALL_CAP + 1))
@@ -730,8 +766,9 @@ class Options(unittest.TestCase):
         self.assertIn('\n' + COMMAND + '\n', out.getvalue())
         self.assertNotIn(STRICT_COMMAND, out.getvalue())
         with redirect_stdout(io.StringIO()) as help_output:
+            parser = gen.build_parser()
             with self.assertRaises(SystemExit) as caught:
-                gen.build_parser().parse_args(['record', '--help'])
+                parser.parse_args(['record', '--help'])
         self.assertEqual(caught.exception.code, 0)
         self.assertIn('legacy GENERATOR.md preview', help_output.getvalue())
 

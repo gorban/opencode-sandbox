@@ -288,8 +288,10 @@ def _fixed_cache_root():
         raise CannotCheck('invalid account dashboard persistent directory')
     if not isinstance(validated, pathlib.Path) or os.path.normpath(root) != os.path.normpath(str(validated)):
         raise CannotCheck('dashboard persistent directory disagrees with the validated account root')
-    box.refuse_in_sandbox(os.path.join(root, GENERATOR_CACHE))
-    return root
+    # Keep the validator's path components intact when checking and opening the root.
+    validated_root = str(validated)
+    box.refuse_in_sandbox(os.path.join(validated_root, GENERATOR_CACHE))
+    return validated_root
 
 
 def _require_private_cache_dir(fd, name):
