@@ -12,21 +12,26 @@ import os
 import select
 import socket
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread, current_thread
 import time
 from traceback import format_exception
 from types import MethodType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from oc_claude.text_protocol import _WIRE_BYTES, read_native_turn
 from oc_google.text_protocol import MAX_HTTP_BODY, collect_reply
+from oc_google.text_turn import GoogleTextBinding
+from oc_google.tool_continuation import ToolContinuation, TurnBinding
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
 from oc_providers import ordinary_exposure_reservation as reservation
 from oc_providers import ordinary_first_dispatch as first_dispatch
+from oc_providers import ordinary_first_read_capture as first_read
+from oc_providers import ordinary_gemini_tool_ingress as gemini_ingress
 from oc_providers import ordinary_first_request, ordinary_text_result as text_result, prepared_route, worker_handoff
 from oc_providers.catalog import (
     APPROVED_OPENCODE_PACKAGES_BY_KIND,
@@ -44,6 +49,7 @@ from oc_providers.catalog import (
 )
 from oc_providers.contracts import (
     ActiveBinding,
+    ExcludedInstance,
     ExposureHoldSummary,
     InstancePreflight,
     ProviderInstanceSpec,
@@ -4327,6 +4333,640 @@ class OrdinaryPreparedReadProjectionTests(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt) as raised:
             self._project(case)
         self.assertIs(raised.exception, stopped)
+
+
+class OrdinaryFirstReadCaptureTests(_FirstWorkerFixture, unittest.TestCase):
+    read = {"type": "function", "name": "read", "parameters": {"type": "object"}}
+    stock_session = "ses_synthetic"
+
+    def setUp(self):
+        effects = ExitStack()
+        self.addCleanup(effects.close)
+        boundaries = (
+            (socket, "socket"),
+            (socket, "socketpair"),
+            (subprocess, "Popen"),
+            (PreparedRouteGrant, "__init__"),
+            (PreparedRouteGrant, "for_open_slot"),
+            (PreparedRouteGrant, "project_launch"),
+            (PreparedRouteGrant, "dispatch_once"),
+            (first_dispatch._FirstDispatch, "_record_first_write"),
+            (first_dispatch._FirstDispatch, "_release_write_loan"),
+            (reservation, "record_possible_send"),
+            (first_dispatch._FirstDispatch, "_sink_first_write"),
+            (worker_handoff, "send_original_worker"),
+            (ToolContinuation, "_delivery"),
+            (ToolContinuation, "begin"),
+        )
+        for owner, method in boundaries:
+            sentinel = effects.enter_context(patch.object(owner, method, side_effect=AssertionError(method)))
+            self.addCleanup(sentinel.assert_not_called)
+
+    @staticmethod
+    def _sha(data):
+        return sha256(data).hexdigest()
+
+    @staticmethod
+    def _body_bytes(body, kind="google"):
+        return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=kind == "google").encode()
+
+    def _candidate(self, binding, projection, seed, hops, port, token):
+        fixture = OrdinaryPreparedReadProjectionTests()
+        ports, tokens = {binding.scoped_id: port}, {binding.scoped_id: token}
+        baseline = build_prepared_worker_config(
+            projection, {binding.registration.provider: _ReadFixtureConfigAdapter()}, ports, tokens,
+        )
+        baseline_bytes = fixture._bytes(baseline)
+        manifest = [
+            seed.binary_sha256, seed.image_config_sha256, seed.package,
+            [(hop.phase, hop.shape,
+              [(item.name, item.kind, item.schema_sha256) for item in hop.declarations], hop.body_sha256)
+             for hop in hops],
+        ]
+        pins = replace(seed, binding=binding, baseline_commitment=fixture._digest("baseline", baseline),
+                       manifest_commitment=fixture._digest("manifest", manifest))
+        qualification = prepared_route._ReadQualification(replace(pins), hops)
+        candidate = prepared_route._project_prepared_worker_read_config(
+            binding, projection, json.loads(baseline_bytes), ports, tokens, pins, qualification,
+        )
+        return pins, qualification, candidate, baseline_bytes
+
+    def _policy(self, approved):
+        binding = approved.approval.binding
+        projection = project_prepared_route(approved.approval.plan, binding)
+        seed = OrdinaryPreparedReadProjectionTests()._case(binding.registration.provider)["expected"]
+        schema_digest = self._sha(self._body_bytes(self.read["parameters"]))
+        read = prepared_route._ReadDeclaration("read", "function", schema_digest)
+        hops = tuple(prepared_route._ReadHop(phase, "present", (read,), self._sha(calibration)) for phase, calibration in (
+            ("initial", b"independent initial calibration"),
+            ("continuation", b"independent continuation calibration"),
+        ))
+        port, token = approved.target.port, approved.target.worker_token
+        pins, qualification, candidate, baseline = self._candidate(binding, projection, seed, hops, port, token)
+        return first_read._CapturePolicy(
+            pins=pins, qualification=qualification, candidate=candidate, baseline=baseline, projection=projection,
+            port=port, worker_token=token, tool=first_read._ToolSpec(self._body_bytes(self.read), schema_digest),
+        )
+
+    def _gemini(self, intent, policy, observed, declarations):
+        approved = intent.approved
+        binding = approved.approval.binding
+        registration = binding.registration
+        route = GoogleTextBinding(binding.scoped_id, binding.model, binding.worker_incarnation,
+                                  registration.generation, registration.selection_epoch, binding.config_digest)
+        turn = TurnBinding(
+            route, intent.worker, "acp-peer", "mcp-peer", "native-session", intent.stock_session,
+            10.0, approved.target.instructions_digest, approved.target.output_limit,
+            self._sha(self._body_bytes([self.read])), self._sha(b"[]"),
+            "/workspace/marker.txt", "fixture marker", "abc-123", "fc_local_1",
+        )
+        inventory = tuple(gemini_ingress._Declaration(item["name"], item["type"],
+                                                     self._sha(self._body_bytes(item))) for item in declarations)
+        read = gemini_ingress._Declaration("read", "function", self._sha(self._body_bytes(self.read)))
+        initial = gemini_ingress._HopManifest("initial", "present", inventory)
+        successor = gemini_ingress._HopManifest("successor", "present", (read,))
+        manifest = gemini_ingress._Manifest(policy.pins.binary_sha256, binding.config_digest, initial, successor,
+                                           read.digest)
+        key = intent.key
+        scope = gemini_ingress._Scope(
+            binding, key.request_id, key.event_id, approved.prompt_sha256, intent.owner, intent.attempt, intent.worker,
+            policy.pins.binary_sha256, gemini_ingress._manifest_digest(manifest), turn, intent.submission.pins.cutoff,
+        )
+        ids = (key.transfer_id, key.attachment_id, key.frame_id, key.producer_id, key.observation_id)
+        expected = gemini_ingress._ExpectedTransfer("initial", scope, *ids)
+        readback = gemini_ingress._ObservedTransfer(
+            "initial", scope, *ids, observed.frame_sha256, observed.frame_size, observed.body_sha256,
+            observed.body_start, observed.body_size, True, observed.completed,
+        )
+        return first_read._GeminiInputs(scope, manifest, expected, readback)
+
+    def _observe(self, raw, observed):
+        body_start = raw.index(b"\r\n\r\n") + 4
+        body = raw[body_start:]
+        return replace(observed, frame_size=len(raw), frame_sha256=self._sha(raw), body_start=body_start,
+                       body_sha256=self._sha(body), body_size=len(body))
+
+    def _case(self, kind="google"):
+        composed, approval, _ = self.make_composed(kind)
+        submission = composed.session.take_submission(composed.owner)
+        approved = ApprovedFirstWorkerTurn(
+            approval, composed.selection, submission.row, submission.draft.digest, "transfer-a",
+            self.make_worker_target(),
+        )
+        policy = self._policy(approved)
+        key = first_read._TransferKey(
+            approval.request_id, approval.event_id, approved.transfer_id,
+            "attachment-a", "frame-a", "producer-a", "observation-a",
+        )
+        intent = first_read._CaptureIntent(
+            submission, approved, policy.pins.owner, "attempt-a", "original-worker-stream", key, self.stock_session,
+        )
+        started, completed, closed, preparse, prereturn = (
+            replace(submission.submitted_at, nanoseconds=submission.submitted_at.nanoseconds + offset)
+            for offset in range(1, 6)
+        )
+        raw = self.wire(self._body_bytes(self.request_body() | {"tools": [self.read]}, kind))
+        binding = approval.binding
+        observed = self._observe(raw, first_read._FrameReadback(
+            key, binding, intent.owner, intent.attempt, intent.worker, 0, "", 0, 0, "", started, completed, closed,
+            "CLOSED",
+        ))
+        if kind == "google":
+            policy = replace(policy, gemini=self._gemini(intent, policy, observed, (self.read,)))
+        current = first_read._CaptureCurrent(
+            key.request_id, key.event_id, key.transfer_id, binding, intent.owner, intent.attempt, intent.worker,
+            True, False, preparse,
+        )
+        return SimpleNamespace(raw=raw, intent=intent, policy=policy, observed=observed,
+                               before=current, after=replace(current, at=prereturn))
+
+    def _verify(self, case, clock, **changes):
+        raw = changes.pop("raw", case.raw)
+        inputs = dict(intent=case.intent, policy=case.policy, observed=case.observed, clock=clock)
+        with patch.object(composer._Composer, "take_submission",
+                          side_effect=AssertionError("capture attempted another composer take")) as take:
+            try:
+                return first_read.verify_first_read_capture(raw, **(inputs | changes))
+            finally:
+                take.assert_not_called()
+
+    def _refuse(self, case, samples=None, *, calls=0, **changes):
+        clock = Mock(side_effect=(case.before, case.after) if samples is None else samples)
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_read_capture_refused$") as raised:
+            self._verify(case, clock, **changes)
+        self.assertEqual(clock.call_count, calls)
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertIsNone(raised.exception.__context__)
+
+    def _reseal_policy(self, case, *, projection=None, port=None, token=None):
+        held = case.policy
+        projection = held.projection if projection is None else projection
+        port = held.port if port is None else port
+        token = held.worker_token if token is None else token
+        pins, qualification, candidate, baseline = self._candidate(
+            held.pins.binding, projection, held.pins, held.qualification.hops, port, token,
+        )
+        return replace(held, pins=pins, qualification=qualification, candidate=candidate, baseline=baseline,
+                       projection=projection, port=port, worker_token=token)
+
+    def test_verifies_both_closed_captures_with_distinct_commitment_roles(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self._case(kind)
+                clock = Mock(side_effect=(case.before, case.after))
+                receipt = self._verify(case, clock)
+                self.assertEqual(clock.call_args_list, [call(), call()])
+                self.assertEqual((receipt.key, receipt.binding, receipt.owner, receipt.attempt, receipt.worker),
+                                 (case.intent.key, case.observed.binding, case.intent.owner, case.intent.attempt,
+                                  case.intent.worker))
+                self.assertEqual(receipt.phase, "CLOSED")
+                self.assertEqual((receipt.frame_size, receipt.body_start, receipt.body_size, receipt.closed),
+                                 (case.observed.frame_size, case.observed.body_start, case.observed.body_size,
+                                  case.observed.closed))
+                self.assertEqual((receipt.prompt_sha256, receipt.stock_session, receipt.cutoff),
+                                 (case.intent.approved.prompt_sha256, case.intent.stock_session,
+                                  case.intent.submission.pins.cutoff))
+                digests = (
+                    ("calibration-body", case.policy.qualification.hops[0].body_sha256),
+                    ("original-http-frame", self._sha(case.raw)),
+                    ("original-http-body", self._sha(case.raw[case.observed.body_start:])),
+                    ("approved-whole-declaration", self._sha(self._body_bytes(self.read))),
+                    ("read-policy", case.policy.candidate.policy_commitment),
+                    ("worker-config", case.policy.candidate.config_commitment),
+                )
+                if kind == "google":
+                    digests += (("google-projected-body", case.observed.body_sha256),)
+                commitments = tuple(
+                    (role, self._sha(b"oc-sandbox:ordinary-first-read:v1\0" + role.encode() +
+                                     b"\0" + bytes.fromhex(digest))) for role, digest in digests
+                )
+                self.assertEqual(receipt.digests, digests)
+                self.assertEqual(receipt.commitments, commitments)
+                self.assertEqual(len(set(dict(commitments).values())), len(commitments))
+                self.assertEqual(repr(receipt), "_VerifiedReadCapture(<redacted>)")
+
+    def test_reads_final_currentness_after_decoding_projection_and_receipt(self):
+        for kind, stop in (("claude", False), ("google", False), ("google", True)):
+            with self.subTest(kind=kind, stop=stop):
+                self._ordered_capture(kind, stop=stop)
+
+    def _ordered_capture(self, kind, *, stop):
+        case = self._case(kind)
+        snapshot = case.before
+        receipt = first_read._receipt
+
+        def read_current():
+            nonlocal snapshot
+            current, snapshot = snapshot, case.after
+            return current
+
+        def assemble_receipt(*args):
+            nonlocal snapshot
+            result = receipt(*args)
+            if stop:
+                snapshot = replace(case.after, stopped=True)
+            return result
+
+        milestones = Mock()
+        clock = Mock(side_effect=read_current)
+        milestones.attach_mock(clock, "clock")
+        with (
+            patch.object(first_read, "_decode_body", wraps=first_read._decode_body) as decode,
+            patch.object(gemini_ingress, "project_initial", wraps=gemini_ingress.project_initial) as project,
+            patch.object(first_read, "_receipt", side_effect=assemble_receipt) as assemble,
+        ):
+            milestones.attach_mock(decode, "decode")
+            milestones.attach_mock(project, "project")
+            milestones.attach_mock(assemble, "receipt")
+            if stop:
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_read_capture_refused$"):
+                    self._verify(case, clock)
+            else:
+                self.assertEqual(self._verify(case, clock).phase, "CLOSED")
+        projection = ["project"] if kind == "google" else []
+        self.assertEqual([event[0] for event in milestones.mock_calls],
+                         ["clock", "decode", *projection, "receipt", "clock"])
+
+    def test_google_noncanonical_original_has_separate_canonical_projection_digest(self):
+        case = self._case()
+        stock = self.request_body() | {"tools": [self.read]}
+        raw = self.wire(json.dumps(stock, ensure_ascii=False).encode())
+        observed = self._observe(raw, case.observed)
+        inputs = self._gemini(case.intent, case.policy, observed, (self.read,))
+        receipt = self._verify(case, Mock(side_effect=(case.before, case.after)), raw=raw, observed=observed,
+                               policy=replace(case.policy, gemini=inputs))
+        self.assertNotEqual(observed.body_sha256, case.observed.body_sha256)
+        self.assertEqual(dict(receipt.digests)["original-http-body"], observed.body_sha256)
+        self.assertEqual(dict(receipt.digests)["google-projected-body"], case.observed.body_sha256)
+
+    def test_coherent_other_port_token_or_discovery_fail_before_regeneration_and_clocks(self):
+        case = self._case()
+        held = case.policy
+        projection = held.projection
+        first_row, *other_rows = projection.discovery
+        changed_row = replace(first_row, display_model="different display metadata")
+        port = self._reseal_policy(case, port=held.port + 1)
+        token = self._reseal_policy(case, token="other-synthetic-token")
+        empty = self._reseal_policy(case, projection=replace(projection, discovery=()))
+        metadata = self._reseal_policy(case, projection=replace(projection, discovery=(changed_row, *other_rows)))
+        self.assertNotEqual(port.candidate, held.candidate)
+        self.assertNotEqual(token.candidate, held.candidate)
+        self.assertEqual(empty.candidate, held.candidate)
+        self.assertEqual(metadata.candidate, held.candidate)
+        plan = projection.worker_plan
+        active = plan.admitted[0]
+        equality = Mock(side_effect=AssertionError("opaque handle equality"))
+
+        class OtherHandle:
+            def __eq__(self, other):
+                return equality(other)
+
+        variants = (
+            port, token, empty, metadata,
+            replace(held, projection=replace(projection, worker_plan=replace(plan, ui_source="synthetic-other"))),
+            replace(held, projection=replace(projection, worker_plan=replace(
+                plan, admitted=(replace(active, handle=OtherHandle()),),
+            ))),
+        )
+        with patch.object(first_read, "_project_prepared_worker_read_config",
+                          wraps=prepared_route._project_prepared_worker_read_config) as regenerate:
+            for index, policy in enumerate(variants):
+                with self.subTest(index=index):
+                    self._refuse(case, policy=policy)
+            regenerate.assert_not_called()
+        equality.assert_not_called()
+
+    def test_nested_plan_metadata_is_checked_before_projection_or_currentness(self):
+        case = self._case("claude")
+        approved = case.intent.approved
+        approval = approved.approval
+        exclusion = ExcludedInstance("google", "default", "not-ready", "Synthetic exclusion")
+        valid_plan = replace(approval.plan, excluded=(exclusion,))
+        valid_intent = replace(case.intent, approved=replace(approved, approval=replace(approval, plan=valid_plan)))
+        self._verify(case, Mock(side_effect=(case.before, case.after)), intent=valid_intent)
+
+        invalid_plan = replace(valid_plan, excluded=(replace(exclusion, detail=False),))
+        invalid_intent = replace(case.intent, approved=replace(approved, approval=replace(approval, plan=invalid_plan)))
+        first, *remaining = approval.plan.admitted
+        hold = ExposureHoldSummary("synthetic-hold", True, 0, "a" * 64)
+        malformed_hold = replace(approval.plan, admitted=(replace(first, exposure_hold=hold), *remaining))
+        hold_intent = replace(case.intent, approved=replace(approved, approval=replace(approval, plan=malformed_hold)))
+        with patch.object(first_read, "project_prepared_route", wraps=project_prepared_route) as project:
+            for intent in (invalid_intent, hold_intent):
+                self._refuse(case, intent=intent)
+            project.assert_not_called()
+
+    def test_refuses_mismatched_candidate_and_baseline_commitments(self):
+        case = self._case()
+        held = case.policy
+        for key in ("config_commitment", "policy_commitment", "manifest_commitment", "binding_commitment"):
+            with self.subTest(key=key):
+                self._refuse(case, policy=replace(held, candidate=replace(held.candidate, **{key: "0" * 64})))
+        alternative = json.loads(held.candidate.config_bytes)
+        alternative["snapshots"] = True
+        alternative = OrdinaryPreparedReadProjectionTests._bytes(alternative)
+        self._refuse(case, policy=replace(held, candidate=replace(
+            held.candidate, config_bytes=alternative,
+            config_commitment=self._sha(prepared_route._READ_CONFIG_DOMAIN + alternative),
+        )))
+        self._refuse(case, policy=replace(held, baseline=held.baseline + b" "))
+        duplicate = held.baseline.replace(b'"snapshots":false', b'"snapshots":false,"snapshots":false')
+        self.assertNotEqual(duplicate, held.baseline)
+        self._refuse(case, policy=replace(held, baseline=duplicate))
+        initial, continuation = held.qualification.hops
+        swapped = replace(initial, body_sha256=case.observed.body_sha256)
+        self._refuse(case, policy=replace(held, qualification=replace(held.qualification, hops=(swapped, continuation))))
+        self._refuse(case, policy=replace(
+            held, tool=replace(held.tool, parameters_sha256=self._sha(held.tool.declaration)),
+        ))
+        for field in ("workspace_commitment", "effect_policy_commitment", "manifest_commitment"):
+            with self.subTest(field=field):
+                self._refuse(case, policy=replace(held, pins=replace(held.pins, **{field: "0" * 64})))
+        self._refuse(case, policy=self._case("claude").policy)
+
+    def test_refuses_crossed_binding_without_changing_the_displayed_model(self):
+        case = self._case()
+        binding = case.observed.binding
+        registration = binding.registration
+        variants = (
+            replace(binding, registration=replace(registration, registration_id="another-registration")),
+            replace(binding, registration=replace(registration, generation="another-generation")),
+            replace(binding, registration=replace(registration, selection_epoch="another-epoch")),
+            replace(binding, placement_digest=case.intent.approved.selection.context.placement_digest),
+            replace(binding, auth_mode="api_key"),
+        )
+        for other in variants:
+            with self.subTest(binding=other):
+                self.assertEqual((other.scoped_id, other.model), (binding.scoped_id, binding.model))
+                self._refuse(case, observed=replace(case.observed, binding=other))
+        for bad in (None, object.__new__(first_read._FrameReadback)):
+            self._refuse(case, observed=bad)
+        self._refuse(case, observed=replace(case.observed, owner="other-owner"))
+
+    def test_full_wire_checks_observed_bytes_and_independent_target(self):
+        case = self._case("claude")
+        body = case.raw[case.observed.body_start:]
+        for label, wire in (
+            ("Host", self.wire(body, port=case.policy.port + 1)),
+            ("bearer", self.wire(body, token=b"other-synthetic")),
+            ("route", self.wire(body, route=b"POST /v1/chat/completions")),
+            ("length", case.raw + b" "),
+            ("duplicate", self.wire(body, header=b"\r\nContent-Length: 1")),
+            ("oversized", self.wire(body + b" " * 32768)),
+        ):
+            with self.subTest(label=label):
+                observed = self._observe(wire, case.observed)
+                if label == "oversized":
+                    self._refuse(case, raw=wire, observed=observed)
+                else:
+                    clock = Mock(side_effect=(case.before, case.after))
+                    with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_read_capture_refused$"):
+                        self._verify(case, clock, raw=wire, observed=observed)
+                    self.assertLessEqual(clock.call_count, 1)
+        for change in (
+            {"body_start": case.observed.body_start - 1, "body_size": case.observed.body_size + 1,
+             "body_sha256": self._sha(case.raw[case.observed.body_start - 1:])},
+            {"frame_sha256": case.observed.body_sha256},
+            {"body_sha256": case.observed.frame_sha256},
+            {"key": replace(case.intent.key, producer_id="crossed-producer")},
+            {"key": replace(case.intent.key, transfer_id="crossed-transfer")},
+            {"phase": "INCOMPLETE"},
+        ):
+            with self.subTest(fields=tuple(change)):
+                self._refuse(case, observed=replace(case.observed, **change))
+
+    def test_refuses_raw_tool_drift_even_with_truthful_frame_and_body_readback(self):
+        for kind in ("google", "claude"):
+            case = self._case(kind)
+            stock = self.request_body()
+            original = stock | {"tools": [self.read]}
+            variants = (
+                ("schema", stock | {"tools": [self.read | {"parameters": {"type": "string"}}]}),
+                ("description", stock | {"tools": [self.read | {"description": None}]}),
+                ("strict", stock | {"tools": [self.read | {"strict": None}]}),
+                ("missing", stock),
+                ("disabled", original | {"tool_choice": "none"}),
+                ("choice", original | {"tool_choice": None}),
+                ("parallel", original | {"parallel_tool_calls": None}),
+                ("style", original | {"tools": [self.read | {"name": "Read"}]}),
+                ("history", original | {"input": stock["input"] * 2}),
+                ("reasoning", original | {"reasoning": {"effort": "low"}}),
+                ("reference", original | {"previous_response_id": "synthetic-response"}),
+                ("model", original | {"model": "other-model"}),
+                ("instructions", original | {"instructions": "different synthetic instructions"}),
+                ("include", original | {"include": []}),
+                ("store", original | {"store": True}),
+                ("stream", original | {"stream": False}),
+                ("limit", original | {"max_output_tokens": 511}),
+                ("session", original | {"prompt_cache_key": "ses_different"}),
+                ("literal", self.request_body(self.prompt.strip()) | {"tools": [self.read]}),
+                ("float", original | {"max_output_tokens": 512.0}),
+                ("large", original | {"max_output_tokens": 1 << 63}),
+                ("control", original | {"instructions": "synthetic\u0000"}),
+                ("bidi", original | {"instructions": "synthetic\u202e"}),
+            )
+            encoded = self._body_bytes(original, kind)
+            wire_bodies = tuple((label, self._body_bytes(body, kind)) for label, body in variants) + (
+                ("duplicate", encoded.replace(b'"name":"read"', b'"name":"read","name":"read"')),
+                ("surrogate", encoded.replace(b'"name":"read"', b'"name":"\\ud800"')),
+                ("utf8", encoded.replace(b'"name":"read"', b'"name":"\xff"')),
+                ("nonfinite", encoded.replace(b"512", b"NaN")),
+                ("depth", encoded.replace(b'"type":"object"', b'"type":' + b"[" * 17 + b"0" + b"]" * 17)),
+                ("nodes", encoded.replace(b'"type":"object"', b'"type":[' + b"0," * 4096 + b"0]")),
+            )
+            for label, body in wire_bodies:
+                with self.subTest(kind=kind, label=label):
+                    raw = self.wire(body)
+                    observed = self._observe(raw, case.observed)
+                    policy = case.policy
+                    if kind == "google":
+                        policy = replace(policy, gemini=self._gemini(case.intent, policy, observed, (self.read,)))
+                    self._refuse(case, raw=raw, observed=observed, policy=policy, calls=1)
+
+    def test_google_checks_header_and_body_caps_independently(self):
+        case = self._case()
+        body = case.raw[case.observed.body_start:]
+        pad = b"\r\nUser-Agent: "
+        head_size = self._observe(self.wire(body, header=pad), case.observed).body_start - 4
+        frames = (
+            self.wire(body, header=pad + b"x" * (MAX_INTERACTIVE_HEADER - head_size + 1)),
+            self.wire(body.ljust(MAX_HTTP_BODY + 1)),
+        )
+        for raw in frames:
+            with self.subTest(size=len(raw)):
+                self.assertLess(len(raw), MAX_INTERACTIVE_HEADER + MAX_HTTP_BODY + 4)
+                observed = self._observe(raw, case.observed)
+                inputs = self._gemini(case.intent, case.policy, observed, (self.read,))
+                self._refuse(case, raw=raw, observed=observed, policy=replace(case.policy, gemini=inputs))
+
+    def test_rejects_truthfully_manifested_extra_tool_before_google_can_filter_it(self):
+        case = self._case()
+        extra = {"type": "function", "name": "other", "parameters": {"type": "object"}}
+        body = self._body_bytes(self.request_body() | {"tools": [self.read, extra]})
+        raw = self.wire(body)
+        observed = self._observe(raw, case.observed)
+        inputs = self._gemini(case.intent, case.policy, observed, (self.read, extra))
+        filtered = gemini_ingress.project_initial(
+            body, scope=inputs.scope, manifest=inputs.manifest, transfer=inputs.expected, observed=inputs.observed,
+        )
+        self.assertEqual(filtered.projected_body, case.raw[case.observed.body_start:])
+        singleton = self._gemini(case.intent, case.policy, observed, (self.read,))
+        with patch.object(gemini_ingress, "project_initial", wraps=gemini_ingress.project_initial) as project:
+            self._refuse(case, raw=raw, observed=observed, policy=replace(case.policy, gemini=inputs))
+            self._refuse(case, raw=raw, observed=observed, policy=replace(case.policy, gemini=singleton), calls=1)
+            project.assert_not_called()
+
+    def test_rejects_crossed_google_transfer_and_source_observation_time(self):
+        case = self._case()
+        inputs = case.policy.gemini
+        for observed in (
+            replace(inputs.observed, frame_sha256=case.observed.body_sha256),
+            replace(inputs.observed, observation_id="other-observation"),
+            replace(inputs.observed, at=case.after.at),
+        ):
+            with self.subTest(observed=observed):
+                policy = replace(case.policy, gemini=replace(inputs, observed=observed))
+                self._refuse(case, policy=policy)
+        claude = self._case("claude")
+        self._refuse(claude, policy=replace(claude.policy, gemini=inputs))
+
+    def _rebind_gemini(self, inputs, scope, *, manifest=None, **transfer):
+        return replace(inputs, scope=scope, manifest=inputs.manifest if manifest is None else manifest,
+                       expected=replace(inputs.expected, scope=scope, **transfer),
+                       observed=replace(inputs.observed, scope=scope, **transfer))
+
+    def test_refuses_coherent_google_evidence_detached_from_outer_authority(self):
+        case = self._case()
+        inputs = case.policy.gemini
+        build = self._sha(b"different synthetic Gemini binary")
+        manifest = replace(inputs.manifest, build_sha256=build)
+        scope = replace(inputs.scope, build_sha256=build, manifest_sha256=gemini_ingress._manifest_digest(manifest))
+        other_build = self._rebind_gemini(inputs, scope, manifest=manifest)
+        route = inputs.scope.route
+        other_route = replace(route, registration=replace(route.registration, registration_id="other-registration"))
+        other_scope = self._rebind_gemini(inputs, replace(inputs.scope, route=other_route))
+        other_key = self._rebind_gemini(inputs, inputs.scope, attachment_id="other-attachment")
+        session = "ses_detached"
+        scope = replace(inputs.scope, turn_binding=replace(inputs.scope.turn_binding, stock_session=session))
+        body = self._body_bytes(self.request_body() | {"tools": [self.read], "prompt_cache_key": session})
+        raw = self.wire(body)
+        observed = self._observe(raw, case.observed)
+        other_session = self._remap_google_frame(inputs, scope, observed)
+        limit = inputs.scope.turn_binding.output_limit - 1
+        scope = replace(inputs.scope, turn_binding=replace(inputs.scope.turn_binding, output_limit=limit))
+        other_raw = self.wire(self._body_bytes(self.request_body() | {"tools": [self.read], "max_output_tokens": limit}))
+        other_readback = self._observe(other_raw, case.observed)
+        other_limit = self._remap_google_frame(inputs, scope, other_readback)
+        inner = inputs.observed
+        other_range = replace(inputs, observed=replace(inner, frame_length=inner.frame_length + 1,
+                                                       body_start=inner.body_start + 1))
+        for label, candidate, frame, readback in (
+            ("build", other_build, case.raw, case.observed),
+            ("route", other_scope, case.raw, case.observed),
+            ("attachment", other_key, case.raw, case.observed),
+            ("session", other_session, raw, observed),
+            ("limit", other_limit, other_raw, other_readback),
+            ("range", other_range, case.raw, case.observed),
+        ):
+            with self.subTest(label=label):
+                projection = gemini_ingress.project_initial(
+                    frame[readback.body_start:], scope=candidate.scope, manifest=candidate.manifest,
+                    transfer=candidate.expected, observed=candidate.observed,
+                )
+                self.assertEqual(projection.projected_sha256, readback.body_sha256)
+                self._refuse(case, raw=frame, observed=readback, policy=replace(case.policy, gemini=candidate))
+
+    def _remap_google_frame(self, inputs, scope, observed):
+        shifted = self._rebind_gemini(inputs, scope)
+        return replace(shifted, observed=replace(
+            shifted.observed, body_sha256=observed.body_sha256, frame_sha256=observed.frame_sha256,
+            body_length=observed.body_size, frame_length=observed.frame_size,
+        ))
+
+    def test_google_alternative_observation_needs_its_own_retained_ordered_sample(self):
+        case = self._case()
+        inputs = case.policy.gemini
+        for sample, calls in ((case.observed.started, 0), (case.after.at, 1)):
+            with self.subTest(sample=sample):
+                held = replace(inputs, observed=replace(inputs.observed, at=sample), observation_at=sample)
+                self._refuse(case, policy=replace(case.policy, gemini=held), calls=calls)
+        retained = case.observed.closed
+        held = replace(inputs, observed=replace(inputs.observed, at=retained), observation_at=retained)
+        clock = Mock(side_effect=(case.before, case.after))
+        self._verify(case, clock, policy=replace(case.policy, gemini=held))
+        self.assertEqual(clock.call_count, 2)
+
+    def test_orders_captured_phase_and_both_bound_boottime_snapshots(self):
+        case = self._case("claude")
+        observed = case.observed
+        cutoff = case.intent.submission.pins.cutoff
+        before, after = case.before, case.after
+        start = replace(observed.started, nanoseconds=case.intent.submission.submitted_at.nanoseconds - 1)
+        for changed in (
+            replace(observed, started=start),
+            replace(observed, completed=observed.started, started=observed.closed),
+            replace(observed, closed=observed.started),
+            replace(observed, closed=cutoff),
+        ):
+            self._refuse(case, observed=changed)
+        for changed in (
+            replace(before, at=observed.completed),
+            replace(before, at=replace(before.at, domain="CLOCK_MONOTONIC")),
+            replace(before, at=replace(before.at, boot_id="other-boot")),
+            replace(before, at=replace(before.at, resume_epoch="other-resume")),
+            replace(before, at=replace(before.at, nanoseconds=True)),
+            replace(before, at=replace(before.at, nanoseconds=1 << 63)),
+            replace(before, current=False),
+            replace(before, current=1),
+            replace(before, transfer_id="another-transfer"),
+            replace(before, attempt="other-attempt"),
+        ):
+            self._refuse(case, samples=(changed, after), calls=1)
+        crossed = replace(after.binding, registration=replace(after.binding.registration, selection_epoch="other-epoch"))
+        for changed in (
+            replace(after, at=cutoff), replace(after, at=observed.closed), replace(after, stopped=True),
+            replace(after, binding=crossed), replace(after, owner="other-owner"), replace(after, attempt="other-attempt"),
+        ):
+            self._refuse(case, samples=(before, changed), calls=2)
+        exact_edges = Mock(side_effect=(replace(before, at=observed.closed), replace(after, at=observed.closed)))
+        self._verify(case, exact_edges)
+        self.assertEqual(exact_edges.call_count, 2)
+
+    def test_preserves_callback_interrupts_and_redacts_ordinary_exception(self):
+        case = self._case()
+        for error_type in (KeyboardInterrupt, SystemExit):
+            for at_return in (False, True):
+                with self.subTest(error_type=error_type, at_return=at_return):
+                    interruption = error_type("synthetic interruption")
+                    samples = (case.before, interruption) if at_return else (interruption,)
+                    clock = Mock(side_effect=samples)
+                    with self.assertRaises(error_type) as raised:
+                        self._verify(case, clock)
+                    self.assertIs(raised.exception, interruption)
+                    self.assertEqual(clock.call_count, len(samples))
+        failure = ValueError("private currentness adapter detail")
+        self._refuse(case, samples=(failure,), calls=1)
+        self._refuse(case, samples=(case.before, failure), calls=2)
+
+    def test_old_text_only_verifier_still_accepts_plain_turn_and_refuses_declared_read(self):
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case = self._case(kind)
+                intent = case.intent
+                approved = intent.approved
+                observed = ObservedFirstWorkerRequest(
+                    intent.key.request_id, intent.key.event_id, case.observed.binding, intent.key.transfer_id,
+                    case.observed.frame_sha256,
+                )
+                plain = self.wire(self.request_body())
+                result = verify_ordinary_first_request(
+                    plain, submission=intent.submission, approved=approved,
+                    observed=replace(observed, request_sha256=self._sha(plain)),
+                )
+                self.assertEqual(result.prompt_sha256, intent.approved.prompt_sha256)
+                with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_request_refused$"):
+                    verify_ordinary_first_request(case.raw, submission=intent.submission,
+                                                  approved=approved, observed=observed)
 
 
 class _HandoffFixture:
