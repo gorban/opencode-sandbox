@@ -427,41 +427,102 @@ toolchain is pinned under `prd_f` (Choice FF-4). Exercises:
 
 ## 3. Step 4: Finishing the Frontend Foundation (`dashboard-foundation-finish`)
 
-Executed only after Step 3 Shared Frontend Qualification passes:
+Execute only after Step 3 Shared Frontend Qualification passes on variants from the merged Step 2A
+seed. Networked operations, including rollback, wait for the applicable qualified paths under the
+[Wave 0 egress decision](../../../prd_m.md#wave-0-egress-relay).
+
+Before running any promoted-tree checks or installed package code, apply
+[Step 2A §1.1, point 4](#11-normal-flow-step-2a-dashboard-base) to the promoted graph. Resolve and
+review the exact lock under PRD F, seal the review and R evidence, match the committed blobs, and
+pass the protected-base offline lock judge. Use the approved confined frozen install with scripts
+disabled. Verify the installed tree, retain its inventory in private tooling state, and pass the
+confined signature audit bound to that inventory before running installed code. Verify the
+Playwright/browser pairing before browser checks and requalify a changed pairing. Verify the pinned
+Storybook initializer's separate executable graph through the approved reviewer with its own
+package, lock, stamp and policy inputs, or verify identical inputs and the retained Step 3 review
+and install evidence. Run the initializer only from a confined frozen install with a passing
+signature audit bound to its inventory. Its no-install flag covers the generated project.
+
+Run the app and its checks at both checkpoints, including after rollback, only from a verified
+clean disposable checkout or snapshot of the selected committed tree. Isolate its reviewed install
+tree and verified browser inventory from mutable workspace state. The final gate requires those
+same-tree local results as well as the hosted receipt.
 
 ```text
-procedure finish_frontend_foundation(winning_sb_framework, devtools_qualified_in_step3):
-    # 1. Promote winning Storybook framework using the exact pinned command from Step 3
-    run_in_box(policy="registries-only", cmd=pinned_create_storybook(winning_sb_framework, no_install=true))
+procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtools_verdict):
+    # 1. Run the audited initializer at the exact Step 3 pin in the qualified box, with no app install.
+    run_pinned_storybook_initializer(winning_sb_framework, no_install=true)
 
-    # 2. Promote devtools ONLY if all 7 Step 3 checks passed
-    if devtools_qualified_in_step3:
+    # 2. Keep the independent Step 3 verdict. Promote only with recorded evidence for all seven passes.
+    mode = storybook_only
+    if recorded_step3_devtools_verdict.all_seven_pass:
         apply_pinned_devtools_to_vite_config(guard="serve && dev && fixture-only")
+        mode = devtools_promoted
 
-    # 3. Record second manifest for promoted generator files + update DEVIATIONS.md
-    capture_manifest("apps/dashboard/GENERATOR.finish.manifest")
+    # 3. Record generator output in GENERATOR.finish.manifest and project edits in DEVIATIONS.md.
+    record_finish_manifest_and_deviations(mode)
 
-    # 4. Resolve -> Review (prd_f + 7-day cooldown) -> Commit -> Frozen Install
-    #    Replaces base package-lock.json with one production package-lock.json
-    resolve_review_commit_frozen_install("apps/dashboard/")
+    # 4. Apply §1.1 point 4 to the production inputs and verify the browser pairing.
+    prepare_reviewed_audited_install_and_browser_pairing()
 
-    # 5. Mandatory re-qualification on the combined promoted tree
-    run_all_shared_frontend_must_pass_checks("apps/dashboard/")
-    if devtools_qualified_in_step3:
-        if not run_all_7_devtools_checks("apps/dashboard/"):
-            # Roll back devtools cleanly per prd_m3a3#order-of-work
-            remove_devtools_config_and_deps("apps/dashboard/")
-            resolve_review_commit_frozen_install("apps/dashboard/")
-            run_all_shared_frontend_must_pass_checks("apps/dashboard/")
-            record_devtools_dropped_for_operator()
+    # 5. Rerun applicable Shared must-pass checks with reviewed probes on the promoted inputs.
+    promoted = verified_snapshot_of_current_committed_tree()
+    if mode == storybook_only:
+        require_no_devtools_config_imports_or_dependency_residue(promoted)
+    require_promoted_shared_checks(promoted)
+    if mode == devtools_promoted and not run_all_7_devtools_checks(promoted):
+        mode = roll_back_devtools(mode)
+        promoted = verified_snapshot_of_current_committed_tree()
+        require_no_devtools_config_imports_or_dependency_residue(promoted)
+        require_promoted_shared_checks(promoted)
 
-    # 6. Install two-engine harness, lint rules, build-graph checks, and Style Guide
+    # 6. Wire the production two-engine harness, lint, build checks, contract scripts and style guide.
     configure_two_engine_vitest_and_playwright(engines=["chromium", "webkit"], tz="America/Chicago", retries=0)
-    install_local_eslint_plugin("apps/dashboard/eslint-rules/")   # Choice FF-1
-    install_build_graph_and_canary_checks()                      # Rollup moduleParsed + post-build grep + positive control
-    wire_contract_scripts_and_cr_check()                         # contract:generate, contract:check, zero CR bytes
-    promote_style_guide("docs/prds/spikes/m/frontend-foundation/STYLE_GUIDE.md" -> "apps/dashboard/STYLE_GUIDE.md")
+    install_local_eslint_plugin("apps/dashboard/eslint-rules/")
+    install_build_graph_and_canary_checks()
+    wire_contract_scripts_and_cr_check()
+    promote_style_guide()
+
+    # 7. Establish exact final inputs before running the production checks.
+    candidate = commit_and_identify_final_candidate()
+    verify_or_renew_reviewed_audited_install_and_browser_pairing(candidate)
+    if mode == devtools_promoted and not verify_or_rerun_all_7_devtools_checks(candidate):
+        mode = roll_back_devtools(mode)
+        candidate = commit_and_identify_final_candidate()
+        require_current_audited_install_and_browser_pairing(candidate)
+    if mode != devtools_promoted:
+        require_no_devtools_config_imports_or_dependency_residue(candidate)
+    require_shared_checks_and_production_foundation_checks(candidate)
+    require_current_base_trusted_dashboard_receipt(candidate)
+
+procedure roll_back_devtools(mode):
+    require(mode == devtools_promoted)
+    remove_devtools_config_imports_and_dependencies()
+    reconcile_finish_manifest_and_deviations_with_pinned_storybook_only_output()
+    prepare_reviewed_audited_install_and_browser_pairing()
+    return_devtools_add_on_decision_to_operator()
+    return devtools_rolled_back
 ```
+
+The pre-harness checkpoint uses reviewed probes against the promoted inputs. The framework
+comparison and spike cleanup stay in Step 3. The final checkpoint exercises the committed
+harness, lint and RuleTester, contract and CR checks, and release refusal and canary controls
+below. A Shared must-pass failure stops UI work and goes to the operator. A failed promoted
+`devtools` check rolls back once. The Storybook-only candidate then passes Shared and the
+other applicable production checks. Both checkpoints require the Storybook-only tree to be free
+of `devtools` configuration, imports, direct dependencies and residual entries in the production
+lock. Keep the Step 3 verdict and record the rollback as `devtools_rolled_back` for the remainder
+of Step 4. Return the add-on decision to the operator. UI work can proceed when Shared and the
+remaining Step 4 checks pass.
+
+Record the exact candidate commit and tree with the finish manifest, deviation register, package
+inputs, lock and stamp, private inventory digest and browser pairing. Carry forward individual
+results only when their recorded inputs are identical on that candidate. A dependency change repeats
+point 4 before installed code runs. Repeat checks affected by source, config, script or environment
+changes. Before merge, apply the [trusted workflow provenance
+procedure](../../../../../tools/dashboard/README.md#trusted-workflow-provenance) to the required
+`oc-sandbox dashboard-trusted / required` job. Bind its successful receipt to the exact final PR
+head and current protected base. Refresh it when either changes.
 
 ### Exact lint rules and build checks installed in Step 4
 
@@ -481,7 +542,7 @@ with ESLint `RuleTester` in Vitest):
 | `oc/no-persistent-private-storage` | Forbids `localStorage`, `sessionStorage`, `indexedDB`, `document.cookie`, and `navigator.serviceWorker` in `src/` | `SG-03.3` |
 | `oc/no-devtools-auth-bypass` | Static check rejecting disabled `devtools` auth, static tokens, remote docks, or auth-disable env vars in committed files | `SG-11.6` |
 | Rollup `ocFixtureExclusionPlugin` | Fails any release build if `moduleParsed` sees any id under `src/lib/fixtures/` or `transport-fixture`, or if `VITE_OC_TRANSPORT=fixture` or `EXPECTED_HOST !== 'daemon'` in release mode | `SG-01.8`, `SG-11.7` |
-| Post-build check + positive control | Greps `build/` & sourcemaps for fixture marker and `fx6c1d` canary prefix; checks `static/` has no unexpected files; runs positive-control probe build importing 1 fixture frame to prove both build-graph and grep checks fail; diffs E2E vs release build proving only `EXPECTED_HOST` differs and release `EXPECTED_HOST === "daemon"` | `SG-01.8`, `SG-11.7` |
+| Post-build check + positive control | Greps `build/` & sourcemaps for fixture marker and `fx6c1d` canary prefix; checks `static/` has no unexpected files; runs positive-control probe build importing 1 fixture frame to prove both build-graph and grep checks fail; confirms the release uses `EXPECTED_HOST=daemon` | `SG-01.8`, `SG-11.7` |
 
 ---
 
@@ -493,7 +554,9 @@ and any pending contract guard-set PR such as `#264` is aligned before Step 5 me
 implements the exact client contract specified in
 [Shared UI contract §1.7, §1.8, §1.10, §2.5, §3.6, and §5](../ui-contract/WALKTHROUGH.md#17-client-shape-for-the-foundation-lane),
 composing the merged contract parser, type guards, and semantic validator directly with zero
-duplicated parsing or semantic logic.
+duplicated parsing or semantic logic. The fixture E2E and release build differential runs here
+after the fixture harness exists. It allows only the `EXPECTED_HOST` change and requires
+`EXPECTED_HOST=daemon` in the release build.
 
 ### 4.1 Module layout (all `.ts` modules held to 100% line and branch coverage)
 
@@ -534,7 +597,7 @@ import { errorGuard, eventGuards, guardFor, requestGuards, responseGuards } from
 import { validateFrame } from '$lib/contract/semantic';
 import schemaIndex from '$lib/contract/schema/index.json';
 
-function decodeFrame(rawBytes, expectedKind, requestOp, expectedSession, maxBytes):
+function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, maxBytes):
     # 1. Exact single strict parse profile (stage order fixed in parse.ts:
     #    size -> encoding -> depth -> scan -> build; rejects empty, oversize, BOM,
     #    invalid UTF-8, depth > 16, duplicate keys, floats, unsafe ints, lone surrogates)
@@ -543,32 +606,55 @@ function decodeFrame(rawBytes, expectedKind, requestOp, expectedSession, maxByte
         raise ProtocolError(parsedResult.code, parsedResult.reason)
     parsed = parsedResult.value
 
-    # 2. Envelope kind & dispatch ref lookup from schemaIndex.dispatch
-    #    - request:  ref = schemaIndex.dispatch.requests[parsed.op],  guard = guardFor(requestGuards, parsed.op)
-    #    - response (ok === true):  ref = schemaIndex.dispatch.responses[requestOp], guard = guardFor(responseGuards, requestOp)
-    #    - response (ok === false): ref = schemaIndex.dispatch.errors,               guard = errorGuard
-    #    - event:    ref = schemaIndex.dispatch.events[parsed.event], guard = guardFor(eventGuards, parsed.event)
+    # 2. Match the expected envelope kind and resolve the dispatch ref and guard.
+    if parsed.kind != expectedKind:
+        raise ProtocolError("FRAME_INVALID", "kind")
+    requestOp = undefined
+    if expectedKind == "response":
+        if pendingRequest == null:
+            raise ProtocolError("FRAME_INVALID", "unmatched_response")
+        requestOp = pendingRequest.op
+
+    # Dispatch keys must be strings and own keys of the selected index table.
+    # - request:  ref = schemaIndex.dispatch.requests[parsed.op],  guard = guardFor(requestGuards, parsed.op)
+    # - response (ok === true):  ref = schemaIndex.dispatch.responses[requestOp], guard = guardFor(responseGuards, requestOp)
+    # - response (ok === false): ref = schemaIndex.dispatch.errors,               guard = errorGuard
+    # - event:    ref = schemaIndex.dispatch.events[parsed.event], guard = guardFor(eventGuards, parsed.event)
     (ref, guard) = resolve_dispatch_and_guard(parsed, expectedKind, requestOp)
     if ref == null:
         raise ProtocolError("FRAME_INVALID", "dispatch")
 
     # 3. Single schema + full semantic validation via $lib/contract/semantic.ts:validateFrame
-    #    Runs Ajv standalone guard FIRST, then the complete semantic.ts rule table
-    #    (OperatorIdent, HostUrl, x-oc-max-bytes, exact error.field + error.reason iff
-    #    START_INPUTS_INVALID, checkActions, checkStartInputs, unicode-policy.json, etc.)
-    semResult = validateFrame(parsed, ref, requestOp, (_ref, frame) => guard(frame))
+    #    Runs Ajv standalone guard FIRST, then the complete semantic.ts rule table.
+    #    Error reply validation requires the op of the caller's pending request.
+    try:
+        semResult = validateFrame(parsed, ref, requestOp, (_ref, frame) => guard(frame))
+    except:
+        raise ProtocolError("FRAME_INVALID", "validation")
     if !semResult.ok:
         raise ProtocolError(semResult.code, semResult.rule)
 
     # 4. Exact contract & minor pin check (no skew tolerance per DP-02)
     if parsed.contract != schemaIndex.contract or parsed.minor != schemaIndex.minor:
-        raise ProtocolError("FRAME_INVALID", "version")
+        raise ProtocolError("CONTRACT_MISMATCH", "version")
 
-    # 5. Exact session echo verification (stateful; intentionally outside semantic.ts)
+    # 5. Correlate the validated reply and check the session echo.
+    if expectedKind == "response" and parsed.id != pendingRequest.id:
+        raise ResponseIdMismatch()                 # current caller MUST retire() immediately
     if expectedSession != null and !deep_equal(parsed.session, expectedSession):
-        raise SessionEchoMismatch()                # caller MUST retire() immediately
+        raise SessionEchoMismatch()                # current caller MUST retire() immediately
     return parsed
 ```
+
+Check the captured generation before acting when any await settles, including `open()`,
+`signIn()`, a request, or a stream read, whether it yields a frame, a non-frame signal, or a
+failure. For reads also check the captured link and fetch ticket. Recheck after retry or reconnect
+waits before continuing a command attempt or reconnecting the stream. Discard superseded outcomes
+before they can change state, including retirement. A current malformed view-query reply
+(including a missing or invalid ID) follows the invalid-frame rule: reject it whole, show
+"data unavailable", and fail the query as `PROTOCOL_ERROR` without retry. A current valid reply
+with a mismatched ID or session echo retires immediately. The successful `events.subscribe`
+acknowledgement is the `stream.open` event in `schemaIndex.dispatch.events`.
 
 #### B. Shared session handshake, fence, stale-join reads, commands, and event pump (`fence.ts`, `query-cache.ts`, `client.ts`)
 
@@ -576,19 +662,34 @@ The client implements the exact pseudocode of
 [Shared UI contract §1.10](../ui-contract/WALKTHROUGH.md#110-pseudocode) with these non-negotiable
 invariants:
 
-1. **Shared `contract.describe` startup verification & `HOST_REFUSED` latch (all transports):**
-   Immediately after `transport.open()` establishes a session on **either `loopback` or `native`**
-   (and `fixture` in test builds), `client.ts` issues `query.contract.describe` before marking the
-   session `ready` or dispatching any view query, command, or event stream:
-   - Requires exact equality on `contract === schemaIndex.contract` (`"oc.dashboard@1"`),
-     `minor === schemaIndex.minor`, `schema_sha256 === PINNED_SCHEMA_SHA256` (from
-     `$lib/contract/schema/DIGEST`), and `host === EXPECTED_HOST`.
-   - If `host !== EXPECTED_HOST` (or the native Rust bridge returns `HOST_REFUSED`), `client.ts`
-     latches `HOST_REFUSED` for the lifetime of the process, closes/retires the session, refuses
-     all subsequent queries, commands, and stream reconnects (zero retries), and exposes
-     `host_unavailable` / refused state.
-   - If `contract`, `minor`, or `schema_sha256` mismatches, `client.ts` retires the session and
-     enters unrecoverable `CONTRACT_MISMATCH` / `host_unavailable` without retrying.
+1. **Shared `contract.describe` startup verification and native bridge refusal:**
+   Every session returned from `transport.open()` or loopback `transport.signIn()` enters the same
+   `checking` path. An `open()` result of `{needs: "bootstrap_code"}` stays signed out. In
+   `checking`, send `query.contract.describe` as an ordinary request with a fresh `id`, the local
+   contract and minor, the new session echo, and `params: {}`. Decode the reply through A with
+   that pending request and session. A validated current reply with the wrong request ID or session
+   echo retires immediately, before using its payload or error. Only a successful, verified reply
+   to the current startup request sets `ready` and permits view queries, commands, or event streams.
+   - Compare a validated, correlated success reply's `data.contract`, `data.minor`,
+     `data.schema_sha256`, and `data.host` to `schemaIndex.contract` (`"oc.dashboard@1"`),
+     `schemaIndex.minor`, the build-time pin from `$lib/contract/schema/DIGEST`, and
+     `EXPECTED_HOST`, respectively. Any mismatch, including simultaneous version and host
+     mismatches, retires the session and shows "version mismatch" without retry or further reads.
+     A current malformed describe frame, a local `CONTRACT_MISMATCH` from the envelope pin
+     check, or a correlated `CONTRACT_MISMATCH` error reply has the same terminal result
+     ([Shared UI contract §1.5](../ui-contract/WALKTHROUGH.md#15-versioning)).
+   - Latch for the lifetime of the process only on `HOST_REFUSED` from the native Rust bridge.
+     Rust checks the host on a well-formed hello reply before checking the proof. Retire the
+     session, show `fixture_in_release` in release builds or `host_mismatch` otherwise, and
+     refuse all subsequent opens, queries, commands, and stream reconnects without retry.
+     A transient native bridge `HOST_UNAVAILABLE` uses the bridge's existing 250 ms to 8 s
+     backoff without setting `ready`
+     ([Shared UI contract §1.8](../ui-contract/WALKTHROUGH.md#18-sessions-and-transports)).
+   - Map other valid, correlated startup error replies by their existing code and class
+     ([Shared UI contract §1.6](../ui-contract/WALKTHROUGH.md#16-error-codes)).
+     `SESSION_RETIRED` is auth (401) and `UNAUTHORIZED` is denied (403). These errors never
+     set `ready`. After a startup failure, remain in `checking` only while the existing
+     retry path is active.
 2. **Synchronous retirement (`retire()`):** increments `fence.generation` synchronously BEFORE any
    `await`; aborts all `AbortController`s; closes the event stream; cancels every pace/backoff/expiry
    timer; clears all cached query data, drafts, and pending confirmations; rejects in-flight commands
@@ -654,7 +755,7 @@ invariants:
   `\n` discards trailing bytes unparsed and emits `disconnected`.
 - Trusted operator input triggers throttled `POST /api/auth/activity` (at most once per 60 s; never
   from agent continuations).
-- Runs the shared `contract.describe` startup verification and `HOST_REFUSED` latch in `client.ts`
+- Runs the shared `contract.describe` startup version and host checks in `client.ts`
   (§4.2 B.1) before exposing a `ready` session.
 
 #### D. Native Tauri transport (`transport-native.ts`)
@@ -725,7 +826,9 @@ invariants:
 |---|---|---|---|
 | **Gate / Tooling** | `tools/dashboard/gate.py`, `lock_review.py`, `box.py mcp` | 0 findings, exact pins, 7-day cooldown, offline MCP | Disallowed agent file fails; semver range fails; inline Sonar suppression / CR fails; `playground-link` dropped |
 | **ESLint Rules** | Vitest + ESLint `RuleTester` | 100% line & branch on `apps/dashboard/eslint-rules/*.mjs` | Positive & negative cases for every rule (`SG-01`..`SG-11`), including a negative `oc/no-wire-string-length` case inside a `semantic.ts`-scoped fixture (proving non-allowlisted Unicode checks fail lint) and negative `oc/tier-import-order` cases proving runtime imports in `src/app.d.ts` and any static `import`, `export ... from`, dynamic `import()`, `import.meta.glob()`, or `createRequire`/`require()` in `src/lib/index.ts` fail lint |
-| **Unit (`*.spec.ts`)** | Vitest (Node) | **100% line & 100% branch** on `src/lib/client/*.ts`, `scripts/fixture-server.mjs`, and `src/lib/contract/*.ts` | Every `$lib/contract/parse.ts` (`parseFrame`) and `semantic.ts` (`validateFrame`) refusal path wired through `decode.ts`; shared `contract.describe` version/digest/host check + `HOST_REFUSED` latch on both `loopback` and `native`; every fence/stale-join/backoff/retry/idempotency/clock-jump case; V7/V9/V11–V14/V16 conformance over all 3 transports; `auth-file.schema.json` validation |
+| **Unit (`*.spec.ts`)** | Vitest (Node) | **100% line & 100% branch** on `src/lib/client/*.ts`, `scripts/fixture-server.mjs`, and `src/lib/contract/*.ts` | Every `$lib/contract/parse.ts` (`parseFrame`) and `semantic.ts` (`validateFrame`) refusal path wired through `decode.ts`; shared `contract.describe` version/digest/host mismatch checks over loopback, native, and fixture; client handling of native `HOST_REFUSED` (see [Shared UI V14 Rust unit and integration checks](../ui-contract/WALKTHROUGH.md#45-how-tests-verify-each-item) and the [V10 packaged artifact probe](../ui-contract/WALKTHROUGH.md#release-artifact-checks) for the bridge itself); every fence/stale-join/backoff/retry/idempotency/clock-jump case; V7/V9/V11–V14/V16 conformance over all 3 transports; `auth-file.schema.json` validation |
 | **Component (`*.svelte.spec.ts`)** | Storybook + Vitest Browser (**Chromium + WebKit**) | Every state on states sheet + both themes + both densities + hostile fixtures + axe a11y | Async `await` boundary story; early-action test under CPU throttling proving 0 lost clicks; synthetic (`isTrusted=false`) activation rejected; keyboard/AT activation passes |
-| **E2E (`*.e2e.ts`)** | Playwright (**Chromium + WebKit**) against built static SPA + `fixture-server.mjs` | Primary jobs, enforcing CSP (0 violations), `TZ=America/Chicago`, `retries: 0`, zero banned waits | Held reply across logout & fresh login; held reply across reconnect (`bump_link`); mid-frame stream cut; `pagehide` + Back/Forward showing zero private rows; 320 px reflow |
-| **Release & Artifact Checks** | Build pipeline + CI | Fixture exclusion + `EXPECTED_HOST` + `devtools` absence | Positive-control fixture-import build MUST fail; release build with `EXPECTED_HOST=fixture` MUST fail; E2E vs release diff allows ONLY `EXPECTED_HOST` |
+| **Step 4 foundation smoke** | Storybook Vitest Browser and Playwright (**Chromium + WebKit**) against the story and built static SPA served on same-box loopback | Async story and static startup/navigation with enforcing CSP (0 violations), `TZ=America/Chicago`, `retries: 0`, zero banned waits | Exercise the committed harness, lint/RuleTester controls, contract and CR checks, and fixture-exclusion build controls |
+| **Step 5 E2E (`*.e2e.ts`)** | Playwright (**Chromium + WebKit**) against built static SPA + `fixture-server.mjs`, after the qualified Step 4 tree is merged on `main` | Primary jobs, enforcing CSP (0 violations), `TZ=America/Chicago`, `retries: 0`, zero banned waits | Held reply across logout & fresh login; held reply across reconnect (`bump_link`); mid-frame stream cut; `pagehide` + Back/Forward showing zero private rows; 320 px reflow |
+| **Step 4 release and artifact checks** | Build pipeline + CI | Fixture exclusion, `EXPECTED_HOST=daemon` and `devtools` absence from release artifacts | Fixture-import control must fail the module gate and independently fail the canary scan of emitted bytes. Release must refuse `VITE_OC_TRANSPORT=fixture` and `EXPECTED_HOST=fixture` |
+| **Step 5 fixture E2E/release differential** | Build pipeline + CI after the fixture harness exists | Release uses `EXPECTED_HOST=daemon` | The fixture E2E and release build differ only in `EXPECTED_HOST` |
