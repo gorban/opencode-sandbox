@@ -2021,7 +2021,7 @@ class ImagesBuildEgressTests(test_images.Base):
         self.assertEqual(created.cleanup_targets, [built_id])
         self.assertEqual(created.failed_cleanup, [built_id])
 
-        # Plain exception without cleanup_targets still cleans up iidfile and leaves cleanup_targets empty.
+        # Plain exception without cleanup_targets leaves cleanup_targets empty and propagates cleanly.
         class PlainFailHost(test_images.FakeHost):
             def podman(self, args, **kwargs):
                 if args[0] == 'build':
@@ -2075,6 +2075,176 @@ class ImagesBuildEgressTests(test_images.Base):
                 self.assertIn(built_id, rmi_calls)
             else:
                 self.assertEqual(len(rmi_calls), 1)
+
+
+class BuildOneIIDCustodyTests(guard_tests.Base):
+    """End-to-end build_one + real box.HostRunner custody and receipt preservation regressions."""
+
+    def setUp(self):
+        super().setUp()
+        images.SEEN_IMAGE_IDS.clear()
+        self.addCleanup(images.SEEN_IMAGE_IDS.clear)
+        self.persistent = box.default_persistent() + '/build/image-r12'
+        self.context = pathlib.Path(self.persistent + '/context')
+        self.containerfile = pathlib.Path(self.persistent + '.Containerfile')
+        os.makedirs(self.context, mode=0o700, exist_ok=True)
+        self.containerfile.write_text('FROM scratch\n', encoding='ascii')
+        self.lock = images.read_images_lock()
+
+    def test_build_one_preserves_preexisting_iidfile_on_guard_refusal_and_retires_verified_one(self):
+        token = 'aabbccddeeff'
+        preexisting = self.context / f'build-{token}.iid'
+        preexisting.write_text('preexisting-sentinel\n', encoding='ascii')
+        host = box.HostRunner()
+        created = images.Created(host)
+        with mock.patch.object(images.secrets, 'token_hex', return_value=token):
+            with self.assertRaisesRegex(box.PodmanRefused, 'already exists before podman build'):
+                images.build_one('userspace', host, context=self.context, containerfile=self.containerfile,
+                                 lock=self.lock, playwright_lock=None, created=created)
+        self.assertTrue(preexisting.exists())
+        self.assertEqual(preexisting.read_text(encoding='ascii'), 'preexisting-sentinel\n')
+
+        # Normal verified build through build_one + real HostRunner retires its own attempt IID file.
+        good_token = '112233445566'
+        good_id = 'ab' * 32
+        with open(self.iid, 'w', encoding='ascii') as stream:
+            stream.write(good_id + '\n')
+        self.answer(good_id + '\n')
+        with mock.patch.object(images.secrets, 'token_hex', return_value=good_token):
+            ident, _tag = images.build_one('userspace', host, context=self.context, containerfile=self.containerfile,
+                                           lock=self.lock, playwright_lock=None, created=created)
+        self.assertEqual(ident, good_id)
+        self.assertFalse((self.context / f'build-{good_token}.iid').exists())
+
+    def test_build_one_preserves_unproven_hardlinked_iidfile_on_custody_refusal(self):
+        token = '223344556677'
+        hardlinked_id = 'cd' * 32
+        iid_path = self.context / f'build-{token}.iid'
+        with open(self.iid, 'w', encoding='ascii') as stream:
+            stream.write(hardlinked_id + '\n')
+        self.answer('', rc=1)
+        host = box.HostRunner()
+        created = images.Created(host)
+        real_fstat = os.fstat
+
+        def fake_hardlinked_fstat(fd):
+            st = real_fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_size == len(hardlinked_id) + 1:
+                fields = list(st)
+                fields[stat.ST_NLINK] = 2
+                return os.stat_result(fields)
+            return st
+
+        with (
+            mock.patch.object(images.secrets, 'token_hex', return_value=token),
+            mock.patch.object(os, 'fstat', side_effect=fake_hardlinked_fstat),
+        ):
+            with self.assertRaisesRegex(images.CheckError, 'podman build of the userspace image'):
+                images.build_one('userspace', host, context=self.context, containerfile=self.containerfile,
+                                 lock=self.lock, playwright_lock=None, created=created)
+        self.assertTrue(iid_path.exists())
+        self.assertEqual(len(created.cleanup_targets), 1)
+        self.assertNotIn(hardlinked_id, created.cleanup_targets)
+
+    def test_iid_fstat_and_read_errors_preserve_known_tag_and_primary_exception(self):
+        import selectors
+        real_fstat = os.fstat
+        real_read = os.read
+        context_dir = self.context
+
+        # 1. os.fstat(dir_fd) OSError inside _read_iidfile during confirm_plan (nonzero build) still records tag.
+        tag_a = 'localhost/oc-dashboard-userspace:build-aaaaaaaaaaaa'
+        iid_a = str(context_dir / 'build-aaaaaaaaaaaa.iid')
+        cmd_a = box.host_command([
+            box.PODMAN, 'build', '--pull=never', '--network=none',
+            '--tag', tag_a, '--file', str(self.containerfile), '--iidfile', iid_a, str(context_dir),
+        ], wrapper=False)
+        proc_a = box.spawn(cmd_a)
+        proc_a.wait(timeout=10)
+        pathlib.Path(iid_a).write_text(('ef' * 32) + '\n', encoding='ascii')
+        fstat_calls = [0]
+
+        def fail_first_fstat(fd):
+            fstat_calls[0] += 1
+            if fstat_calls[0] == 1:
+                raise OSError('dir fstat failed')
+            return real_fstat(fd)
+
+        with mock.patch.object(os, 'fstat', side_effect=fail_first_fstat):
+            targets_a = box.confirm_plan(proc_a.guard_plan, 1, b'')
+        self.assertEqual(targets_a, (tag_a,))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_a], wrapper=False))
+        self.assertTrue(pathlib.Path(iid_a).exists())
+
+        # 2. os.fstat(fd) OSError inside _read_verified_iid during run_command KeyboardInterrupt unwinding
+        #    preserves KeyboardInterrupt, records known tag, and preserves the unverified IID file.
+        tag_b = 'localhost/oc-dashboard-userspace:build-bbbbbbbbbbbb'
+        iid_b = str(context_dir / 'build-bbbbbbbbbbbb.iid')
+        cmd_b = box.host_command([
+            box.PODMAN, 'build', '--pull=never', '--network=none',
+            '--tag', tag_b, '--file', str(self.containerfile), '--iidfile', iid_b, str(context_dir),
+        ], wrapper=False)
+        real_select = selectors.PollSelector.select
+        interrupted_b = [False]
+
+        def interrupt_select_b(self_sel, timeout=None):
+            if not interrupted_b[0]:
+                interrupted_b[0] = True
+                pathlib.Path(iid_b).write_text(('12' * 32) + '\n', encoding='ascii')
+                raise KeyboardInterrupt('operator cancel')
+            return real_select(self_sel, timeout)
+
+        fstat_calls_b = [0]
+
+        def fail_file_fstat(fd):
+            st = real_fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_size == 65:
+                fstat_calls_b[0] += 1
+                raise OSError('file fstat failed')
+            return st
+
+        with (
+            mock.patch.object(selectors.PollSelector, 'select', new=interrupt_select_b),
+            mock.patch.object(os, 'fstat', side_effect=fail_file_fstat),
+        ):
+            with self.assertRaises(KeyboardInterrupt) as cm_b:
+                box.run_command(cmd_b, timeout=10)
+        self.assertGreaterEqual(fstat_calls_b[0], 1)
+        self.assertEqual(getattr(cm_b.exception, 'cleanup_targets', ()), (tag_b,))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_b], wrapper=False))
+        self.assertTrue(pathlib.Path(iid_b).exists())
+
+        # 3. os.read(fd) OSError after custody verification still preserves KeyboardInterrupt, records tag,
+        #    and retires the positively verified attempt IID file.
+        tag_c = 'localhost/oc-dashboard-userspace:build-cccccccccccc'
+        iid_c = str(context_dir / 'build-cccccccccccc.iid')
+        cmd_c = box.host_command([
+            box.PODMAN, 'build', '--pull=never', '--network=none',
+            '--tag', tag_c, '--file', str(self.containerfile), '--iidfile', iid_c, str(context_dir),
+        ], wrapper=False)
+        interrupted_c = [False]
+
+        def interrupt_select_c(self_sel, timeout=None):
+            if not interrupted_c[0]:
+                interrupted_c[0] = True
+                pathlib.Path(iid_c).write_text(('34' * 32) + '\n', encoding='ascii')
+                raise KeyboardInterrupt('operator cancel c')
+            return real_select(self_sel, timeout)
+
+        def fail_iid_read(fd, n):
+            if n == 200:
+                raise OSError('iid read failed')
+            return real_read(fd, n)
+
+        with (
+            mock.patch.object(selectors.PollSelector, 'select', new=interrupt_select_c),
+            mock.patch.object(os, 'read', side_effect=fail_iid_read),
+        ):
+            with self.assertRaises(KeyboardInterrupt) as cm_c:
+                box.run_command(cmd_c, timeout=10)
+        self.assertEqual(getattr(cm_c.exception, 'cleanup_targets', ()), (tag_c,))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_c], wrapper=False))
+        self.assertFalse(pathlib.Path(iid_c).exists())
 
 
 if __name__ == '__main__':

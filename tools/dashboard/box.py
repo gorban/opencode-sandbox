@@ -3006,10 +3006,16 @@ def _read_verified_iid(dir_fd, name):
     except OSError:
         return ''
     try:
-        st = os.fstat(fd)
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return ''
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
             return ''
-        text = os.read(fd, 200).decode('ascii', 'replace').strip().removeprefix('sha256:')
+        try:
+            text = os.read(fd, 200).decode('ascii', 'replace').strip().removeprefix('sha256:')
+        except OSError:
+            text = ''
     finally:
         os.close(fd)
     with contextlib.suppress(OSError):
@@ -3032,6 +3038,8 @@ def _read_iidfile(plan):
         if (dst.st_dev, dst.st_ino) != expected_dir or dst.st_uid != os.geteuid() or (dst.st_mode & 0o022) != 0:
             return ''
         return _read_verified_iid(dir_fd, name)
+    except OSError:
+        return ''
     finally:
         os.close(dir_fd)
 

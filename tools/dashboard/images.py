@@ -1059,7 +1059,8 @@ def build_one(kind, host, *, context, containerfile, lock, playwright_lock, crea
     token = secrets.token_hex(6)
     tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{token}"
     created.tags.append(tag)
-    # the image ID of this build comes from a fresh per-attempt --iidfile inside the 0o700 build context
+    # the image ID of this build comes from a fresh per-attempt --iidfile inside the 0o700 build context;
+    # the Podman guard owns and retires that attempt's IID file only after proving directory and file custody
     iidfile = context / f'build-{token}.iid'
     try:
         result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
@@ -1071,8 +1072,6 @@ def build_one(kind, host, *, context, containerfile, lock, playwright_lock, crea
         if cleanup_targets:
             created.cleanup_targets.extend(cleanup_targets)
         raise
-    finally:
-        iidfile.unlink(missing_ok=True)
     if result.status != 0:
         created.cleanup_targets.extend(getattr(result, 'cleanup_targets', ()) or (tag,))
     host_ok(result, f'podman build of the {kind} image')
