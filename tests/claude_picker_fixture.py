@@ -30,39 +30,35 @@ default_model = "opal-v2"
 enabled = true
 auth_mode = "subscription"
 
+[providers.claude.work]
+enabled = true
+auth_mode = "subscription"
+
 [providers.openai.personal]
 enabled = true
 auth_mode = "subscription"
 """
 
+CONFIGS = {
+    "claude/personal": CONFIG,
+    "claude/work": CONFIG.replace('default_provider = "claude/personal"', 'default_provider = "claude/work"'),
+}
+CONFIG_DIGESTS = {
+    "claude/personal": "11275694347c10b80419ae84cb14c1bcaa76d718a2c2cd32372c09a6929e204e",
+    "claude/work": "b344ec9e7e1e0384e48328f9bde62ff84a26d9d2331a610bb2827d16109dbcf9",
+}
 
-class DiscoveryAdapter(_SyntheticPodAdapter):
-    """Supply the same model on two independently scoped, permanently closed routes."""
 
-    def __init__(self, kind, audit_path=None):
-        spec = ProviderInstanceSpec(kind, "personal", True, "subscription")
-        preflight = InstancePreflight(
-            spec, ReadinessState.READY, (MODEL,), route_policy="synthetic discovery only",
-        )
-        # Prepared public launch needs the real job to authenticate the relay readiness log.
-        super().__init__(
-            kind, preflights={spec.label: preflight}, approved_scoped_id="", recorder=[], opaque_handle=False,
-        )
-        self.scoped_id = spec.scoped_id
+class SlotAudit:
+    """Journal authenticated local refusals for one exact slot."""
+
+    def __init__(self, scoped_id, audit_path):
+        self.scoped_id = scoped_id
         self.audit_path = audit_path
         self.attempts = []
         self._attempt_count = 0
         self._audit_failed = False
         self._audit_lock = threading.Lock()
-
-    @contextmanager
-    def open_slot(self, preflight, **kwargs):
-        with super().open_slot(preflight, **kwargs) as handle:
-            # Install before the prepared launcher can activate the pending lease.
-            handle.broker._dispatch_turn = self._refuse_turn
-            yield handle
-        if self.audit_path is not None:
-            self._complete_audit(handle.broker)
 
     def _refuse_turn(self, peer, request, _arrival):
         attempt = {"slot": self.scoped_id, "kind": request_kind(request.body)}
@@ -95,6 +91,30 @@ class DiscoveryAdapter(_SyntheticPodAdapter):
             _publish_audit_completion(marker, {
                 "slot": self.scoped_id, "count": self._attempt_count, "audit_failed": self._audit_failed,
             })
+
+
+class DiscoveryAdapter(_SyntheticPodAdapter):
+    """Supply individually audited, permanently closed synthetic routes."""
+
+    def __init__(self, kind, audit_path=None, *, labels=("personal",)):
+        specs = (ProviderInstanceSpec(kind, label, True, "subscription") for label in labels)
+        preflights = {
+            spec.label: InstancePreflight(spec, ReadinessState.READY, (MODEL,), route_policy="synthetic discovery only")
+            for spec in specs
+        }
+        # Prepared public launch needs the real job to authenticate the relay readiness log.
+        super().__init__(kind, preflights=preflights, approved_scoped_id="", recorder=[], opaque_handle=False)
+        self.audits = {item.spec.scoped_id: SlotAudit(item.spec.scoped_id, audit_path) for item in preflights.values()}
+
+    @contextmanager
+    def open_slot(self, preflight, **kwargs):
+        audit = self.audits[preflight.spec.scoped_id]
+        with super().open_slot(preflight, **kwargs) as handle:
+            # Install before the prepared launcher can activate the pending lease.
+            handle.broker._dispatch_turn = audit._refuse_turn
+            yield handle
+        if audit.audit_path is not None:
+            audit._complete_audit(handle.broker)
 
     def provider_config_entry(self, preflight, *, port, worker_token, display_label=None):
         entry = super().provider_config_entry(
@@ -151,17 +171,18 @@ def request_kind(body):
 
 def fixture_adapters(digest):
     """Compose only for the dedicated owner and exact scratch launch configuration."""
-    from oc_providers.config import hash_providers_config_bytes
-
     account = pwd.getpwuid(os.geteuid())
     home = Path(account.pw_dir).resolve(strict=True)
     expected_path = home / ".oc-claude-picker/source/oc_providers/claude_picker_fixture.py"
     if os.geteuid() == 0 or account.pw_name != ACCOUNT or Path(__file__) != expected_path:
         raise ValueError("Claude adapters require the dedicated guest source projection")
-    if digest != hash_providers_config_bytes(CONFIG.encode("ascii")):
+    if digest not in CONFIG_DIGESTS.values():
         raise ValueError("Claude picker admission differs from the reviewed synthetic configuration")
     audit_path = expected_path.parents[2] / AUDIT_NAME
-    return {kind: DiscoveryAdapter(kind, audit_path) for kind in ("claude", "openai")}
+    return {
+        "claude": DiscoveryAdapter("claude", audit_path, labels=("personal", "work")),
+        "openai": DiscoveryAdapter("openai", audit_path),
+    }
 
 
 def disable_tools(payload):
