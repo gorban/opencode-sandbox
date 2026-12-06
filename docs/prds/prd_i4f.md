@@ -385,6 +385,19 @@ routing, exposure or revocation goes through both reviews before use by another 
   live canaries and ordinary text. Repeat the stock picker and fresh-turn acceptance in Mini and
   record each placement, source revision, route attribution, isolation and verified cleanup.
 
+### Google relay peer identity calibration
+
+- [x] Review the
+  [credential-free peer identity fixture](spikes/i4f/google-local-relay/README.md) offline.
+  Both external reviewers cleared the initial source at `b33a630`. The offline checks cover the
+  positive control, Podman startup order, receipt validation and cleanup. The repository security
+  suite passed 528 checks with real Podman. [PR #212](https://github.com/gorban/opencode-sandbox/pull/212)
+  tracks the follow-up and CI results.
+- [ ] Pin and review the image acquisition and guest packages. Run two positive controls in an
+  isolated guest and record receiver-local peer identity observations and verified cleanup.
+- [ ] Run the negative matrix before judging whether either endpoint needs separate custody.
+  Held start and the live provider route retain their own qualification gates.
+
 ## Named Claude picker qualification
 
 - [ ] Review the [Full picker walkthrough for two named Claude instances](spikes/i4f/claude-picker/NAMED_GATE1.md)
