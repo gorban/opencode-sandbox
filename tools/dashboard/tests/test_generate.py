@@ -1,7 +1,7 @@
 """generate.py: pins, the verified fetch, the safe untar, the in-box argv, the output and tree checks, the manifest, the first run
 and the later runs, commit-check against a real git repository, and the register format gate.py reads. The box is a fake that
 writes a canned generated tree; the real-Podman probe is in test_generate_podman.py."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import gzip
 import hashlib
 import io
@@ -376,10 +376,13 @@ class SafeUntar(Env):
         parent = self.tmp / 'existing'
         parent.mkdir(mode=0o700)
         os.chmod(parent, 0o700)
+        before = parent.stat()
         with restrictive_umask():
             gen.copy_generated(str(src), [('file', gen.sha256_hex(b'x'), 1, '644')], str(parent / 'app'))
-        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((parent / 'app').stat().st_mode), 0o755)
+        after = parent.stat()
+        self.assertTrue(os.path.samestat(before, after))
+        self.assertEqual(stat.S_IMODE(after.st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((parent / 'app').stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((parent / 'app' / 'file').stat().st_mode), 0o644)
 
 
@@ -558,10 +561,22 @@ class FirstRun(Env):
                          sorted({r.split('/')[0] for r in gen.EXPECTED_PATHS if '/' not in r} | {'GENERATOR.manifest', 'GENERATOR.md'}))
         self.assertEqual(stat.S_IMODE((app / 'package.json').stat().st_mode), 0o644)
         for directory in (self.repo / 'apps', app, app / 'src', app / 'src' / 'routes'):
-            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
         for record in (app / 'GENERATOR.manifest', app / 'GENERATOR.md'):
             self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o644)
         self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith('oc-dashboard-gen-')], [])     # the scratch is removed
+
+    def test_fresh_publication_directories_are_private_with_standard_umask(self):
+        previous = os.umask(0o022)
+        try:
+            code, out = self.run_gen(FakeBox())
+        finally:
+            os.umask(previous)
+        self.assertEqual(code, 0, out)
+        apps = self.repo / 'apps'
+        app = apps / 'dashboard'
+        for directory in (apps, app, app / 'src', app / 'src' / 'routes'):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, directory)
 
     def test_two_runs_that_differ_write_nothing(self):
         def per_call(n):
@@ -749,7 +764,8 @@ class FirstRun(Env):
         from tools.dashboard import box as box_mod
         ctx = self.ctx(None)
         out = io.StringIO()
-        with mock.patch('tools.dashboard.box.run_box', side_effect=box_mod.BoxError('refused: the box Podman built differs', 1)):
+        with mock.patch.object(gen, 'REPO_ROOT', self.repo), \
+                mock.patch('tools.dashboard.box.run_box', side_effect=box_mod.BoxError('refused: the box Podman built differs', 1)):
             code = gen.main(['run', '--repo', str(self.repo)], stdout=out, context=ctx)
         self.assertEqual(code, 2)
         self.assertIn('CANNOT-CHECK BoxError', out.getvalue())
@@ -759,7 +775,8 @@ class FirstRun(Env):
         out = io.StringIO()
         ctx = self.ctx(None)
         for status in (127, 124):
-            with mock.patch('tools.dashboard.box.run_box', return_value=(status, b'', b'no podman')):
+            with mock.patch.object(gen, 'REPO_ROOT', self.repo), \
+                    mock.patch('tools.dashboard.box.run_box', return_value=(status, b'', b'no podman')):
                 code = gen.main(['run', '--repo', str(self.repo)], stdout=out, context=ctx)
             self.assertEqual(code, 2)
         self.assertIn('CANNOT-CHECK', out.getvalue())
@@ -771,6 +788,123 @@ class FirstRun(Env):
             code = gen.main(['run', '--repo', str(self.repo)], stdout=out, context=self.ctx(FakeBox()))
         self.assertEqual(code, 2)
         self.assertIn('sandbox', out.getvalue())
+
+
+class RunCheckoutAdmission(Env):
+    def test_default_and_equivalent_selectors_publish_at_the_independent_checkout(self):
+        nested = self.tmp / 'nested'
+        nested.mkdir()
+        decoy = self.tmp / 'decoy'
+        decoy.mkdir()
+        parent_alias = decoy / 'parent-alias'
+        parent_alias.symlink_to(self.tmp, target_is_directory=True)
+        nested_alias = decoy / 'nested-alias'
+        nested_alias.symlink_to(nested, target_is_directory=True)
+        spellings = (
+            None,
+            str(self.repo),
+            os.path.relpath(self.repo),
+            str(self.repo) + '/',
+            str(self.repo) + '/.',
+            str(parent_alias / self.repo.name),
+            str(pathlib.Path(os.path.relpath(nested_alias)) / '..' / self.repo.name),
+        )
+        ctx = self.ctx(FakeBox())
+        for spelling in spellings:
+            argv = ['run'] if spelling is None else ['run', '--repo', spelling]
+            with self.subTest(spelling=spelling), mock.patch.object(gen, 'REPO_ROOT', self.repo), \
+                    mock.patch.object(gen, 'default_context', return_value=ctx), \
+                    mock.patch.object(gen, 'run_generator', return_value=0) as run:
+                out = io.StringIO()
+                self.assertEqual(gen.main(argv, stdout=out), 0, out.getvalue())
+                run.assert_called_once_with(str(self.repo), ctx, out)
+
+    def test_alternative_checkout_or_final_link_refuses_even_with_injected_context(self):
+        other = self.tmp / 'other-checkout'
+        other.mkdir()
+        link = self.tmp / 'checkout-link'
+        link.symlink_to(self.repo, target_is_directory=True)
+        ctx = self.ctx(FakeBox())
+        absent = self.tmp / 'missing-checkout'
+        leaf = self.tmp / 'ordinary-file'
+        leaf.touch()
+        for spelling in ('', 'invalid\0path', str(absent), str(leaf / 'absent'), str(other), str(link),
+                         str(link) + '/', str(link) + '/.'):
+            for context in (None, ctx):
+                with self.subTest(spelling=spelling, injected=context is not None), \
+                        mock.patch.object(gen, 'REPO_ROOT', self.repo), \
+                        mock.patch.object(gen, 'default_context') as default_context, \
+                        mock.patch.object(gen, 'run_generator', return_value=0) as run:
+                    out = io.StringIO()
+                    self.assertEqual(gen.main(['run', '--repo', spelling], stdout=out, context=context), 1, out.getvalue())
+                    self.assertIn("run the reviewed script from that checkout", out.getvalue())
+                    default_context.assert_not_called()
+                    run.assert_not_called()
+        self.assertEqual(list(self.repo.iterdir()), [])
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_readback_failure_at_the_independent_root_is_cannot_check(self):
+        parent_alias = self.tmp / 'same-parent'
+        parent_alias.symlink_to(self.tmp, target_is_directory=True)
+        alternate = str(parent_alias / self.repo.name)
+        real_lstat = pathlib.Path.lstat
+
+        def refuse_expected_root(path):
+            if path == self.repo:
+                raise OSError('could not read publication root identity')
+            return real_lstat(path)
+
+        with mock.patch.object(gen, 'REPO_ROOT', self.repo), \
+                mock.patch.object(pathlib.Path, 'lstat', autospec=True, side_effect=refuse_expected_root), \
+                mock.patch.object(gen, 'default_context') as default_context, \
+                mock.patch.object(gen, 'run_generator', return_value=0) as run:
+            out = io.StringIO()
+            self.assertEqual(gen.main(['run', '--repo', alternate], stdout=out), 2, out.getvalue())
+        self.assertIn('CANNOT-CHECK OSError: could not read publication root identity', out.getvalue())
+        default_context.assert_not_called()
+        run.assert_not_called()
+
+    def test_run_help_explains_how_to_select_a_different_checkout(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as stopped:
+            gen.main(['run', '--help'])
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertIn("run the reviewed script from that checkout", ' '.join(out.getvalue().split()))
+
+    def test_unsafe_fixed_components_are_refused_before_context_or_app_classification(self):
+        for component in ('apps', 'dashboard'):
+            for state in ('file', 'linked-preseed', 'linked-records'):
+                with self.subTest(component=component, state=state):
+                    root = self.tmp / (component + '-' + state)
+                    root.mkdir()
+                    app = root / gen.TARGET
+                    if component == 'dashboard':
+                        app.parent.mkdir()
+                    entry = app.parent if component == 'apps' else app
+                    if state == 'file':
+                        entry.touch()
+                    else:
+                        target = self.tmp / (root.name + '-linked')
+                        linked_app = target / 'dashboard' if component == 'apps' else target
+                        linked_app.mkdir(parents=True)
+                        if state == 'linked-records':
+                            (linked_app / gen.GENERATOR_MANIFEST).touch()
+                        entry.symlink_to(target, target_is_directory=True)
+                    with mock.patch.object(gen, 'REPO_ROOT', root), \
+                            mock.patch.object(gen, 'default_context') as default_context, \
+                            mock.patch.object(gen, 'run_generator', return_value=0) as run:
+                        out = io.StringIO()
+                        self.assertEqual(gen.main(['run'], stdout=out), 1, out.getvalue())
+                        self.assertIn(ascii(str(entry)), out.getvalue())
+                        default_context.assert_not_called()
+                        run.assert_not_called()
+                    ctx = self.ctx(FakeBox())
+                    root_path = str(root)
+                    out = io.StringIO()
+                    with mock.patch.object(os.path, 'lexists') as classify:
+                        with self.assertRaisesRegex(gen.GenError, 'publication path is a link or not a directory'):
+                            gen.run_generator(root_path, ctx, out)
+                        classify.assert_not_called()
 
 
 class LaterRuns(Env):
@@ -869,6 +1003,53 @@ class CommitCheck(unittest.TestCase):
         self.assertEqual(self.check(), [])
         self.git('commit', '-q', '-m', 'x')
         self.assertEqual(self.check('HEAD'), [])
+
+    def test_commit_checks_a_dangling_marker_without_opening_the_publication_root(self):
+        self.git('add', '-f', '--', 'apps/dashboard')
+        self.git('commit', '-q', '-m', 'x')
+        marker = self.repo / gen.PUBLICATION_MARKER
+        marker.symlink_to(self.repo / 'absent')
+        self.repo.chmod(0o500)
+        try:
+            with mock.patch.object(gen, '_marker_parent', side_effect=AssertionError('write root opened')):
+                self.assertEqual(self.check('HEAD'), ['generator publication is incomplete in the working tree'])
+        finally:
+            self.repo.chmod(0o700)
+        marker.unlink()
+        with mock.patch.object(gen, '_marker_parent', side_effect=AssertionError('write root opened')):
+            self.assertEqual(self.check('HEAD'), [])
+
+    def test_commit_marker_probe_preserves_root_mode_check_and_lookup_errors(self):
+        self.repo.chmod(0o720)
+        try:
+            with self.assertRaisesRegex(gen.GenError, 'publication root is not owned and private'):
+                self.check()
+        finally:
+            self.repo.chmod(0o700)
+        failure = PermissionError('marker path inaccessible')
+        real_lstat = pathlib.Path.lstat
+
+        def refuse_marker(path):
+            if path.name == gen.PUBLICATION_MARKER:
+                raise failure
+            return real_lstat(path)
+
+        with mock.patch.object(pathlib.Path, 'lstat', autospec=True, side_effect=refuse_marker):
+            with self.assertRaises(PermissionError) as caught:
+                self.check()
+        self.assertIs(caught.exception, failure)
+
+    def test_commit_marker_probe_still_requires_read_access_to_the_root(self):
+        real_access = os.access
+
+        def refuse_read(path, mode, *args, **kwargs):
+            if path == self.repo and mode == os.R_OK:
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with mock.patch.object(os, 'access', side_effect=refuse_read):
+            with self.assertRaises(PermissionError):
+                self.check()
 
     def test_an_untracked_manifest_path_fails(self):
         self.git('add', '-f', '--', 'apps/dashboard')

@@ -203,6 +203,10 @@ reservation explicitly in this index.
   wait for **PRD L1a** Slice 1 `registries-only` proxy rather than take a trusted-fetcher
   exception; coordinated with **Shared UI contract**, which owns `apps/dashboard/src/lib/contract/`
   and `apps/dashboard/src/lib/fixtures/`).
+- [*] Local extension requirements and discovery ([P](prd_p.md)) — **Frontend foundation Wave 0**
+  (`codex/extensions-prd`), documentation only. Extension execution and implementation ownership
+  remain open until the extension-point and trust-boundary design is reviewed. The workflow-screen
+  design supplement stays with **Dashboard design**.
 - [*] Shared UI contract and fixture set
   ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)) — **Shared UI contract**
   (`ui-contract-design`, then `ui-contract`; design
@@ -279,6 +283,7 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) Slice 1 `registries-only` proxy (`2026-12-03` operator decision: wait for Slice 1 rather than take a trusted-fetcher exception; `oc_egress/` Slice 1A merged in `#305`, Slice 1B `box.py` wiring queued behind PR `#235`); Wave 0 Steps 2–5 Gate 1 [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md) staged; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
 | [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Waves 1A (`#118`), 1B (`#126`), 1C (`#215`), 1D (`#242`), 2A (`#251`), 2B (`#263`), 2C (`#269` + hardening `#276`), and 3A (`#274`) merged on `main`; live statechart-v2 dispatch, N3 surfaces, and human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | reserved (`[*]`); empirical CI baseline measured (`9b608f43`), ShellCheck direct download landed ([prd_o1](prd_o1.md)), coverage package policy decided ([prd_o2](prd_o2.md)); open decisions, Gate 1 & human review pending |
+| [prd_p](prd_p.md) | Operator-loaded extensions: local unpacked first, discovery and cards later | requirements draft reserved; oc-sandbox target confirmed; manifest details, isolation and extension points need design and review before implementation; human review open |
 
 The imported findings are evidence, not production implementation:
 

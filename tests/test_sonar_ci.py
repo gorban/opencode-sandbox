@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
@@ -226,6 +227,8 @@ class NewCoverableTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             repo = Path(directory)
             git(repo, 'init', '-q')
+            git(repo, 'config', 'diff.algorithm', 'myers')
+            git(repo, 'config', 'diff.indentHeuristic', 'true')
             (repo / 'core.py').write_text(before)
             git(repo, 'add', 'core.py')
             base = git(repo, 'commit', '-qm', 'base')
@@ -236,6 +239,8 @@ class NewCoverableTest(unittest.TestCase):
                   '</lines></class></classes></package></packages></coverage>'.encode()
             env = checkout.git_env(repo / '.home')
             revision = checkout.Revision(head, base, 7, 'x', FORK)
+            # The required-file inventory remains byte-sensitive, even for the whitespace test.
+            self.assertEqual(checkout.changed_cores(repo, env, base, revision, ['core.py']), {'core.py'})
             return ci.new_coverable(repo, env, base, revision, xml)
 
     def test_counts_only_changed_lines_the_report_marks_coverable(self):
@@ -243,6 +248,29 @@ class NewCoverableTest(unittest.TestCase):
         self.assertEqual(self.count(before, 'a = 1\n# changed\nb = 2\n', [1, 3]), 0)
         self.assertEqual(self.count(before, 'a = 1\n# note\nb = 3\nc = 4\n', [1, 3, 4]), 2)
         self.assertEqual(self.count(before, 'a = 1\nb = 2\n', [1, 2]), 0)
+
+    def test_reindented_existing_lines_are_not_new_coverable_lines(self):
+        before = ('def close():\n'
+                  '    self._active = False\n'
+                  '    self._discard()\n')
+        after = ('def close():\n'
+                 '    if self._same_owner():\n'
+                 '        self._active = False\n'
+                 '        self._discard()\n')
+        edited = after.replace('self._discard()', 'self._discard("changed")')
+        for head, expected in ((after, 1), (edited, 2)):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.count(before, head, [2, 3, 4]), expected)
+
+    def test_whitespace_only_edit_still_requires_its_measured_file(self):
+        self.assertEqual(self.count('value = 1\n', '  value = 1\n', [1]), 0)
+
+    def test_repeated_lines_follow_histogram_attribution(self):
+        before = 'draw()\ndraw()\nshow()\n'
+        after = 'show()\ndraw()\ndraw()\n'
+        for covered, expected in (([1, 2, 3], 2), ([1], 0), ([2], 1), ([3], 1)):
+            with self.subTest(covered=covered):
+                self.assertEqual(self.count(before, after, covered), expected)
 
     def test_pr_branched_from_an_older_main_is_compared_with_the_current_main(self):
         # Main advanced after the PR branched, and touched the measured file. The checkout's merge
@@ -325,18 +353,185 @@ class NewCoverableTest(unittest.TestCase):
 def receipt(**changes):
     value = {'schema': 1, 'run_id': 41, 'event': 'pull_request', 'head': HEAD, 'base': MAIN, 'pr': 7,
              'branch': 'fix/core', 'repository': FORK, 'merge_base': OLD, 'report_sha256': '',
+             'generic_report_sha256': None,
              'counts': {'oc_controller.py': CORE_COUNTS}, 'required': ['oc_controller.py'],
              'new_coverable': 2}
+    if coverage.GENERIC_COHORTS:
+        value['coverage_inputs'] = {'assets': coverage.generic_asset_digests(),
+                                    'settings': sha256(ci.SETTINGS.read_bytes()).hexdigest()}
     value.update(changes)
     return value
 
 
-def validated(root, report=b'<coverage/>', **changes):
+def validated(root, report=b'<coverage/>', *, generic=None, **changes):
     directory = root / 'validated'
     directory.mkdir()
     (directory / 'report.xml').write_bytes(report)
+    if generic is not None:
+        (directory / coverage.GENERIC_REPORT).write_bytes(generic)
+        changes.setdefault('generic_report_sha256', sha256(generic).hexdigest())
     ci.write_json(directory / 'receipt.json', receipt(report_sha256=sha256(report).hexdigest(), **changes))
     return directory
+
+
+class GenericReportTest(unittest.TestCase):
+    NAME = 'app/main.ts'
+
+    def source(self, root):
+        path = root / self.NAME
+        path.parent.mkdir()
+        path.write_text('first\nsecond\nthird\n')
+        return path
+
+    def test_empty_registry_preserves_the_python_report(self):
+        report = coverage.Coverage(b'python', {})
+        self.assertIs(coverage.with_generic(report, None, None), report)
+
+    def test_canonical_rows_keep_uncovered_lines_and_true_branch_counts(self):
+        report = coverage.Coverage(b'python', {'oc_controller.py': CORE_COUNTS})
+        measured = {self.NAME: [(1, True, 2, 1), (2, False, 1, 0), (3, True, 0, 0)]}
+        measure = Mock(return_value=measured)
+        cohort = coverage.GenericCohort((self.NAME,), ('pinned input',), measure)
+        with actions_env() as root, patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            self.source(root)
+            combined = coverage.with_generic(report, root, 'private store')
+        measure.assert_called_once_with('private store', root, unittest.mock.ANY)
+        self.assertEqual(combined.xml, report.xml)
+        self.assertEqual(combined.metrics, report.metrics | {self.NAME: {
+            'lines_to_cover': 3, 'uncovered_lines': 1, 'conditions_to_cover': 3, 'uncovered_conditions': 2,
+        }})
+        root = coverage.XML.fromstring(combined.generic_xml)
+        self.assertEqual(root.attrib, {'version': '1'})
+        self.assertEqual(root.find('file').attrib, {'path': self.NAME})
+        self.assertEqual([node.attrib for node in root.iter('lineToCover')], [
+            {'lineNumber': '1', 'covered': 'true', 'branchesToCover': '2', 'coveredBranches': '1'},
+            {'lineNumber': '2', 'covered': 'false', 'branchesToCover': '1', 'coveredBranches': '0'},
+            {'lineNumber': '3', 'covered': 'true'},
+        ])
+
+    def test_cohort_registry_rejects_overlap_and_keeps_exact_ownership(self):
+        report = coverage.Coverage(b'python', {'oc_controller.py': CORE_COUNTS})
+        cohort = coverage.GenericCohort((self.NAME,), (), lambda _store, _source, _asset: {})
+        for cohorts, error in (
+            ((cohort, cohort), 'cohorts overlap'),
+            ((coverage.GenericCohort(('app/../main.ts',), (), None),), 'invalid source path'),
+            ((coverage.GenericCohort(('/app/main.ts',), (), None),), 'invalid source path'),
+            ((coverage.GenericCohort(('app/main*.ts',), (), None),), 'invalid source path'),
+            ((coverage.GenericCohort(('.git/config',), (), None),), 'invalid source path'),
+            ((coverage.GenericCohort((), (), None),), 'inventory is empty'),
+            ((coverage.GenericCohort(('oc_controller.py',), (), None),), 'overlaps Python coverage'),
+            ((cohort,), 'exactly the files owned'),
+        ):
+            with self.subTest(error=error), patch.object(coverage, 'GENERIC_COHORTS', cohorts), \
+                    self.assertRaisesRegex(PublishError, error):
+                coverage.with_generic(report, None, None)
+
+    def test_empty_cohort_fails_before_any_callback(self):
+        callback = Mock(side_effect=AssertionError('called'))
+        registry = (coverage.GenericCohort((self.NAME,), (), callback), coverage.GenericCohort((), (), callback))
+        with patch.object(coverage, 'GENERIC_COHORTS', registry), \
+                self.assertRaisesRegex(PublishError, 'inventory is empty'):
+            coverage.with_generic(coverage.Coverage(b'python', {}), None, None)
+        callback.assert_not_called()
+
+    def test_canonical_generic_refuses_paths_before_opening_source(self):
+        paths = ('../outside.txt', '/abs/path.ts', '.git/config', 'app/.GiT/config', 'app//main.ts', 5)
+        with patch.object(coverage, 'open_directory', side_effect=AssertionError('read source')):
+            for name in paths:
+                with self.subTest(name=name), self.assertRaisesRegex(PublishError, 'invalid source path'):
+                    coverage.canonical_generic(None, {name: [(1, True, 0, 0)]})
+            with self.assertRaisesRegex(PublishError, 'no source files'):
+                coverage.canonical_generic(None, {})
+
+    def test_generic_rows_must_be_bounded_valid_and_source_relative(self):
+        cases = (
+            ([], 'no coverable lines'),
+            ([(4, True, 0, 0)], 'invalid or duplicate line'),
+            ([(1, 1, 0, 0)], 'invalid or duplicate line'),
+            ([(1, True, 0, 0)] * 2, 'invalid or duplicate line'),
+            ([(1, True, 0, 1)], 'invalid branch data'),
+            ([(1, True, 256, 1)], 'invalid branch data'),
+            ([(1, False, 2, 1)], 'inconsistent branch hits'),
+        )
+        with actions_env() as root:
+            path = self.source(root)
+            for rows, error in cases:
+                with self.subTest(rows=rows), self.assertRaisesRegex(PublishError, error):
+                    coverage.canonical_generic(root, {self.NAME: rows})
+            data = {self.NAME: [(1, True, 0, 0)]}
+            for limit, error in (('GENERIC_LINE_LIMIT', 'line limit'), ('REPORT_LIMIT', 'report limit'),
+                                 ('GENERIC_SOURCE_LIMIT', 'source is invalid')):
+                with self.subTest(limit=limit), patch.object(coverage, limit, 0), \
+                        self.assertRaisesRegex(PublishError, error):
+                    coverage.canonical_generic(root, data)
+            target = root / 'alias'
+            path.rename(target)
+            path.symlink_to(target)
+            with self.assertRaisesRegex(PublishError, 'source is invalid'):
+                coverage.canonical_generic(root, data)
+            path.unlink()
+            parent = path.parent
+            parent.rename(root / 'linked')
+            parent.symlink_to(root / 'linked', target_is_directory=True)
+            with self.assertRaisesRegex(PublishError, 'source is invalid'):
+                coverage.canonical_generic(root, data)
+
+    def test_generic_scope_is_bound_to_main_and_pr_changed_source(self):
+        cohort = coverage.GenericCohort((self.NAME,), ('image', 'suite'), None)
+        with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            self.assertEqual(ci.identity(MAIN)['generic'], [{'paths': [self.NAME], 'pins': ['image', 'suite'], 'assets': {}}])
+            self.assertIn(f'sonar.coverageReportPaths=/inputs/{coverage.GENERIC_REPORT}',
+                          ci.scanner_properties(PR_REVISION))
+            with patch.object(ci, 'measured_files', return_value=({'oc_controller.py'}, set())):
+                ci.baseline_measures(None, True, {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS})
+            ci.baseline_measures(None, False, {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS})
+            with self.assertRaisesRegex(PublishError, 'did not measure the files'):
+                ci.baseline_measures(None, False, {'oc_controller.py': CORE_COUNTS})
+        python = b'<coverage><class filename="oc_controller.py"><line number="2"/></class></coverage>'
+        generic = (b'<coverage version="1"><file path="app/main.ts"><lineToCover lineNumber="1" covered="true"/>'
+                   b'<lineToCover lineNumber="5" covered="false"/></file></coverage>')
+        with patch.object(checkout, 'git', side_effect=[b'@@ -1 +1 @@\n', b'@@ -2 +2 @@\n']) as diff:
+            self.assertEqual(ci.new_coverable(None, None, OLD, PR_REVISION, python, generic), 2)
+        self.assertEqual([call.args[-1] for call in diff.call_args_list], [self.NAME, 'oc_controller.py'])
+        for call in diff.call_args_list:
+            with self.subTest(path=call.args[-1]):
+                for option in ('-w', '--diff-algorithm=histogram', '--no-indent-heuristic'):
+                    self.assertIn(option, call.args)
+
+    def test_live_404_is_relaxed_only_for_unchanged_pr_files(self):
+        expected = {'oc_controller.py': CORE_COUNTS, self.NAME: CORE_COUNTS}
+
+        def missing(*_args, **_kwargs):
+            raise HTTPError('https://sonarcloud.io', 404, 'Fixture path not indexed', None, None)
+
+        with patch.object(checkout, 'git', return_value=b''), patch.object(cloud, 'sonar', side_effect=missing):
+            required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
+            self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, required), {})
+        for changed in expected:
+            good = {'path': changed, 'measures': [{'metric': key, 'value': str(value)}
+                                                  for key, value in CORE_COUNTS.items()]}
+            bad = {'path': changed, 'measures': [{'metric': 'lines_to_cover', 'value': '1'}]}
+            with self.subTest(changed=changed), patch.object(checkout, 'git', return_value=f'{changed}\0'.encode()):
+                pr_required = checkout.changed_cores(None, None, OLD, PR_REVISION, expected)
+                self.assertEqual(pr_required, {changed})
+                main_required = checkout.changed_cores(None, None, MAIN, MAIN_REVISION, expected)
+
+                def measures(_endpoint, *, component, **_scope):
+                    if component.endswith(':' + changed):
+                        return {'component': good}
+                    return missing()
+
+                with patch.object(cloud, 'sonar', side_effect=measures):
+                    self.assertEqual(cloud.verify_metrics(PR_REVISION, expected, pr_required),
+                                     {changed: CORE_COUNTS})
+                    with self.assertRaises(HTTPError):
+                        cloud.verify_metrics(MAIN_REVISION, expected, main_required)
+                for revision, required in ((PR_REVISION, pr_required), (MAIN_REVISION, main_required)):
+                    with patch.object(cloud, 'sonar', side_effect=missing), self.assertRaises(HTTPError):
+                        cloud.verify_metrics(revision, expected, required)
+                    with patch.object(cloud, 'sonar', return_value={'component': bad}), \
+                            self.assertRaisesRegex(PublishError, 'did not import'):
+                        cloud.verify_metrics(revision, {changed: CORE_COUNTS}, required)
 
 
 def production_python_files():
@@ -346,17 +541,192 @@ def production_python_files():
                              for part in path.relative_to(REPO).parts))
 
 
+class GenericAssetsTest(unittest.TestCase):
+    NAME = 'tooling/runner.py'
+    DATA = b'reviewed runner data\n'
+    SOURCE = 'app/main.ts'
+
+    def registry(self, assets, measure=None, source=SOURCE):
+        return (coverage.GenericCohort((source,), (), measure, assets),)
+
+    def assets(self):
+        return ((self.NAME, sha256(self.DATA).hexdigest()),)
+
+    def test_empty_or_assetless_registry_never_calls_loader_or_opens_checkout(self):
+        loader = Mock(side_effect=AssertionError('called'))
+        for registry in ((), self.registry(())):
+            with self.subTest(registry=registry), patch.object(coverage, 'GENERIC_COHORTS', registry), \
+                    patch.object(coverage, 'open_directory', side_effect=AssertionError('opened')):
+                self.assertEqual(coverage.capture_generic_assets(loader).digests, {})
+                self.assertEqual(coverage.checkout_generic_assets(None).digests, {})
+        loader.assert_not_called()
+
+    def test_capture_freezes_reviewed_bytes_before_callbacks_and_closes_ownership(self):
+        second_name = 'tooling/second.py'
+        second_source = 'app/second.ts'
+        second_data = b'other reviewed bytes\n'
+        readback = []
+
+        def measure(store, source, read_asset):
+            self.assertEqual((store, source), ('private', root / 'analyzed'))
+            self.assertIs(type(read_asset(self.NAME)), bytes)
+            for path in (second_name, '../runner.py', ['unhashable']):
+                with self.assertRaisesRegex(PublishError, 'outside the cohort inventory'):
+                    read_asset(path)
+            readback.append(read_asset(self.NAME))
+            return {self.SOURCE: [(1, True, 0, 0)]}
+
+        def measure_second(_store, _source, read_asset):
+            readback.append(read_asset(second_name))
+            with self.assertRaisesRegex(PublishError, 'outside the cohort inventory'):
+                read_asset(self.NAME)
+            return {second_source: [(1, False, 1, 0)]}
+
+        registry = (*self.registry(self.assets(), measure), *self.registry(
+            ((second_name, sha256(second_data).hexdigest()),), measure_second, second_source))
+        with TemporaryDirectory() as tmp, patch.object(coverage, 'GENERIC_COHORTS', registry):
+            root = Path(tmp)
+            trusted, analyzed = root / 'trusted', root / 'analyzed'
+            (trusted / 'tooling').mkdir(parents=True)
+            (analyzed / 'tooling').mkdir(parents=True)
+            (analyzed / 'app').mkdir()
+            (trusted / self.NAME).write_bytes(self.DATA)
+            (trusted / second_name).write_bytes(second_data)
+            (trusted / 'tooling/extra.py').write_bytes(b'undeclared local file')
+            (analyzed / self.NAME).write_bytes(b'analyzed asset must stay unread')
+            (analyzed / self.SOURCE).write_text('one\n')
+            (analyzed / second_source).write_text('one\n')
+            snapshot = coverage.checkout_generic_assets(trusted)
+            self.assertEqual(dict(snapshot.digests), dict((*self.assets(), *registry[1].assets)))
+            with self.assertRaises(TypeError):
+                snapshot.digests[self.NAME] = 'f' * 64
+            (trusted / self.NAME).write_bytes(b'changed after capture')
+            (trusted / second_name).unlink()
+            report = coverage.with_generic(coverage.Coverage(b'python', {}), analyzed, 'private', assets=snapshot)
+        self.assertEqual(readback, [self.DATA, second_data])
+        self.assertEqual(set(report.metrics), {self.SOURCE, second_source})
+        self.assertEqual(report.metrics[second_source]['uncovered_conditions'], 1)
+
+    def test_refuses_invalid_or_ambiguous_declarations_before_the_first_read(self):
+        name, digest = self.assets()[0]
+        good = self.registry(self.assets())
+        for assets, error in (
+            ([(name, digest)], 'declaration is invalid'),
+            (((name,),), 'declaration is invalid'),
+            (((name, None),), 'SHA-256 is invalid'),
+            (((name, 'A' * 64),), 'SHA-256 is invalid'),
+            ((('../runner.py', digest),), 'invalid asset path'),
+            ((('tooling//runner.py', digest),), 'invalid asset path'),
+            ((('/tooling/runner.py', digest),), 'invalid asset path'),
+            ((('tooling/.GiT/runner.py', digest),), 'invalid asset path'),
+            (((name, digest),), 'asset inventories overlap'),
+            (((name.upper(), digest),), 'asset inventories overlap'),
+        ):
+            registry = (*good, *self.registry(assets, source='app/second.ts'))
+            loader = Mock(side_effect=AssertionError('called'))
+            with self.subTest(assets=assets), patch.object(coverage, 'GENERIC_COHORTS', registry), \
+                    self.assertRaisesRegex(PublishError, error):
+                coverage.capture_generic_assets(loader)
+            loader.assert_not_called()
+
+    def test_refuses_mutable_empty_wrong_or_oversized_asset_bytes(self):
+        with patch.object(coverage, 'GENERIC_COHORTS', self.registry(self.assets())):
+            for payload, error in (
+                (b'', 'empty, mutable, or exceeds'),
+                (bytearray(self.DATA), 'empty, mutable, or exceeds'),
+                (b'x' * (2 * 1024**2 + 1), 'empty, mutable, or exceeds'),
+                (b'wrong reviewed bytes', 'SHA-256 differs'),
+            ):
+                read_asset = Mock(return_value=payload)
+                with self.subTest(error=error), self.assertRaisesRegex(PublishError, error):
+                    coverage.capture_generic_assets(read_asset)
+                read_asset.assert_called_once_with(self.NAME, 2 * 1024**2)
+
+    def test_capture_bounds_the_entire_snapshot_before_opening_the_next_asset(self):
+        mib = 1024**2
+        two, one = b'a' * (2 * mib), b'b' * mib
+        data = {'a': two, 'b': one, 'c': one}
+        calls = []
+
+        def loader(path, limit):
+            calls.append((path, limit))
+            return data[path]
+
+        assets = tuple((name, sha256(payload).hexdigest()) for name, payload in reversed(tuple(data.items())))
+        with patch.object(coverage, 'GENERIC_COHORTS', self.registry(assets)):
+            self.assertEqual(dict(coverage.capture_generic_assets(loader).digests), dict(assets))
+        self.assertEqual(calls, [('a', 2 * mib), ('b', 2 * mib), ('c', mib)])
+        calls.clear()
+        with patch.object(coverage, 'GENERIC_COHORTS', self.registry((*assets, ('d', 'f' * 64)))), \
+                self.assertRaisesRegex(PublishError, 'snapshot byte limit'):
+            coverage.capture_generic_assets(loader)
+        self.assertEqual(calls, [('a', 2 * mib), ('b', 2 * mib), ('c', mib)])
+
+    def test_checkout_refuses_missing_nonregular_and_symlinked_paths(self):
+        with TemporaryDirectory() as tmp, patch.object(coverage, 'GENERIC_COHORTS', self.registry(self.assets())):
+            root = Path(tmp)
+            path = root / self.NAME
+            path.parent.mkdir()
+            with self.assertRaisesRegex(PublishError, 'asset is invalid'):
+                coverage.checkout_generic_assets(root)
+            os.mkfifo(path)
+            with self.assertRaisesRegex(PublishError, 'asset is invalid'):
+                coverage.checkout_generic_assets(root)
+            path.unlink()
+            target = root / 'target'
+            target.write_bytes(self.DATA)
+            path.symlink_to(target)
+            with self.assertRaisesRegex(PublishError, 'asset is invalid'):
+                coverage.checkout_generic_assets(root)
+            path.unlink()
+            real = root / 'real'
+            path.parent.rename(real)
+            (real / path.name).write_bytes(self.DATA)
+            path.parent.symlink_to(real, target_is_directory=True)
+            with self.assertRaisesRegex(PublishError, 'asset is invalid'):
+                coverage.checkout_generic_assets(root)
+
+    def test_missing_unverified_or_extra_snapshot_is_rejected_before_any_callback(self):
+        measure = Mock(side_effect=AssertionError('called'))
+        loader = Mock(return_value=self.DATA)
+        report = coverage.Coverage(b'python', {})
+        assets = self.assets()
+        extra = ('extra', assets[0][1])
+        with patch.object(coverage, 'GENERIC_COHORTS', self.registry((*assets, extra))):
+            unexpected = coverage.capture_generic_assets(loader)
+        with patch.object(coverage, 'GENERIC_COHORTS', self.registry(assets, measure)):
+            for snapshot in (None, dict(assets), unexpected):
+                with self.subTest(snapshot=type(snapshot)), \
+                        self.assertRaisesRegex(PublishError, 'asset snapshot does not match'):
+                    coverage.with_generic(report, None, None, assets=snapshot)
+        measure.assert_not_called()
+
+
 class ReceiptTest(unittest.TestCase):
+    def test_writer_keeps_string_contents_in_compact_json(self):
+        value = {'label': 'one field', 'schema': 1}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'receipt.json'
+            ci.write_json(path, value)
+            self.assertEqual(path.read_bytes(), b'{"label":"one field","schema":1}\n')
+            self.assertEqual(ci.read_json(path, ci.RECEIPT_LIMIT, set(value)), value)
+
     def test_the_limit_holds_twice_every_production_file_with_wide_counters(self):
         files = production_python_files()
         self.assertIn('oc_controller.py', files)
         self.assertGreater(len(files), 100)
         files += [f'grown/{name}' for name in files]
+        generic = GenericReportTest.NAME
+        files.append(generic)
         wide = dict.fromkeys(CORE_COUNTS, 99_999)
         counts = dict.fromkeys(files, wide)
         largest = receipt(run_id=10 ** 12, pr=99_999, branch='b' * 255, repository='o' * 39 + '/' + 'r' * 100,
-                          report_sha256='d' * 64, counts=counts, required=files, new_coverable=10 ** 6)
-        record = {'schema': 1, 'main': MAIN, 'identity': ci.identity(MAIN), 'policy': 'p' * 64,
+                          report_sha256='d' * 64, generic_report_sha256='e' * 64,
+                          counts=counts, required=files, new_coverable=10 ** 6)
+        cohort = coverage.GenericCohort((generic,), ('sha256:' + 'f' * 64,), None)
+        with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            identity = ci.identity(MAIN)
+        record = {'schema': 1, 'main': MAIN, 'identity': identity, 'policy': 'p' * 64,
                   'task': 't' * 64, 'analysis': 'a' * 64, 'date': '2026-12-02T00:00:00+00:00', 'measures': counts}
         with TemporaryDirectory() as directory:
             for name, value, keys in (('receipt.json', largest, ci.RECEIPT_KEYS),
@@ -375,6 +745,95 @@ class ReceiptTest(unittest.TestCase):
             run = producer_run()
             with self.assertRaises(PublishError):
                 ci.load_receipt(directory, run)
+
+    def test_generic_report_is_a_distinct_hashed_file_copied_without_xml_parsing(self):
+        name = coverage.GENERIC_REPORT
+        cohort = coverage.GenericCohort((GenericReportTest.NAME,), (), None)
+        with actions_env() as root, patch.object(coverage, 'GENERIC_COHORTS', (cohort,)), \
+                patch.object(coverage.XML, 'fromstring', side_effect=AssertionError('parsed')):
+            directory = validated(root, report=b'python', generic=b'generic')
+            loaded = ci.load_receipt(directory, producer_run())
+            inputs = root / 'inputs'
+            inputs.mkdir()
+            ci.checked_reports(directory, loaded, inputs)
+            self.assertEqual({path.name: path.read_bytes() for path in inputs.iterdir()},
+                             {'coverage.xml': b'python', name: b'generic'})
+            (inputs / 'coverage.xml').unlink()
+            (directory / name).write_bytes(b'changed')
+            with self.assertRaisesRegex(PublishError, 'changed after validation'):
+                ci.checked_reports(directory, loaded, inputs)
+
+    def test_generic_artifact_presence_and_digest_must_match_the_registry(self):
+        name = coverage.GENERIC_REPORT
+        cohort = coverage.GenericCohort((GenericReportTest.NAME,), (), None)
+        for active, payload, changes, message in (
+            (False, b'unexpected', {}, 'Expected exactly'),
+            (False, None, {'generic_report_sha256': 'a' * 64}, 'without a configured cohort'),
+            (True, None, {}, 'Expected exactly'),
+            (True, b'generic', {'generic_report_sha256': None}, 'missing or matches'),
+            (True, b'<coverage/>', {}, 'missing or matches'),
+            (True, b'generic', {'generic_report_sha256': 'a' * 64}, 'does not match its receipt'),
+        ):
+            with self.subTest(active=active, payload=payload, message=message), actions_env() as root, \
+                    patch.object(coverage, 'GENERIC_COHORTS', (cohort,) if active else ()):
+                directory = validated(root, generic=payload, **changes)
+                with self.assertRaisesRegex(PublishError, message):
+                    ci.load_receipt(directory, producer_run())
+        with actions_env() as root, patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            directory = validated(root, generic=b'generic')
+            path = directory / name
+            path.unlink()
+            path.symlink_to(directory / 'report.xml')
+            with self.assertRaisesRegex(PublishError, 'is not a regular file'):
+                ci.load_receipt(directory, producer_run())
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaisesRegex(PublishError, 'is not a regular file'):
+                ci.load_receipt(directory, producer_run())
+
+    def test_scanner_copy_must_match_the_same_digest(self):
+        with actions_env() as root:
+            directory = validated(root)
+            loaded = ci.load_receipt(directory, producer_run())
+            inputs = root / 'inputs'
+            inputs.mkdir()
+            with patch.object(ci, 'read_bytes', side_effect=[b'<coverage/>', b'modified']), \
+                    self.assertRaisesRegex(PublishError, 'scanner report copy'):
+                ci.checked_reports(directory, loaded, inputs)
+
+    def test_active_receipt_refuses_unreviewed_settings_or_assets(self):
+        asset = ('proof/runner.py', 'a' * 64)
+        cohort = coverage.GenericCohort((GenericReportTest.NAME,), (), None, (asset,))
+        with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            for changes in ({'assets': {}}, {'settings': 'b' * 64}):
+                with self.subTest(changes=changes), actions_env() as root:
+                    expected = receipt()['coverage_inputs']
+                    path = validated(root, generic=b'generic', coverage_inputs=expected | changes)
+                    with self.assertRaisesRegex(PublishError, 'different assets or scanner settings'):
+                        ci.load_receipt(path, producer_run())
+
+    def test_active_prepare_records_scanner_input_and_receipt_identities_without_a_token(self):
+        cohort = coverage.GenericCohort((GenericReportTest.NAME,), (), None)
+        run = producer_run(event='push', head_sha=MAIN, head_branch='main',
+                           head_repository={'full_name': checkout.REPOSITORY})
+        with actions_env(run) as root, patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            validated_dir = validated(root, generic=b'generic', event='push', pr=None, head=MAIN,
+                                      branch='main', repository=checkout.REPOSITORY, merge_base=MAIN)
+            opts = SimpleNamespace(input=validated_dir, work=root / 'prepared', trusted=root / 'trusted')
+            with patch.object(ci, 'bind_main', return_value=MAIN), \
+                    patch.object(ci, 'revision_for', return_value=MAIN_REVISION), \
+                    patch.object(ci, 'current_policy', return_value={'gate': 1}), \
+                    patch.object(checkout, 'checkout', return_value=(None, None, MAIN)), \
+                    patch.object(ci.sandbox, 'scanner', side_effect=AssertionError('scanned')):
+                self.assertNotIn('SONAR_TOKEN', os.environ)
+                ci.prepare(opts)
+            state = ci.read_json(opts.work / 'state.json', ci.RECEIPT_LIMIT, ci.state_keys())
+            staged = ci.prepared_scanner(state)
+            self.assertEqual(staged['receipt'], sha256((validated_dir / 'receipt.json').read_bytes()).hexdigest())
+            self.assertEqual(set(staged['inputs']['files']),
+                             {'coverage.xml', 'generic-coverage.xml', 'sonar-project.properties'})
+        with self.assertRaisesRegex(PublishError, 'no prepared scanner input receipt'):
+            ci.prepared_scanner({'staged_scanner': {'inputs': {}, 'receipt': None}})
 
     def test_receipt_from_another_run_is_rejected(self):
         with actions_env() as root:
@@ -815,12 +1274,24 @@ class CoverageRuleTest(unittest.TestCase):
         for name, kwargs in {
             'no value': {'conditions': [self.coverage()], 'sonar_count': 2, 'coverable': 2},
             'no condition': {'conditions': [], 'sonar_count': 2, 'coverable': 2},
-            'counts disagree': {'conditions': [self.coverage('100.0')], 'sonar_count': 3, 'coverable': 2},
             'ignored': {'conditions': [self.coverage('100.0')], 'sonar_count': 2, 'coverable': 2,
                         'ignored': True},
         }.items():
             with self.subTest(name), self.assertRaises(PublishError):
                 self.gate(**kwargs)
+
+    def test_local_and_live_new_coverable_counts_must_agree_exactly(self):
+        for count in (1, 3):
+            with self.subTest(count=count), self.assertRaisesRegex(
+                    PublishError, '^Sonar and the consumer disagree on new lines to cover$'):
+                self.gate([self.coverage('100.0')], sonar_count=count, coverable=2)
+
+    def test_full_coverage_preserves_an_independent_native_error(self):
+        issues = {'metricKey': 'new_violations', 'status': 'ERROR', 'actualValue': '1'}
+        conditions = [self.coverage('100.0'), issues]
+        result = self.gate(conditions, sonar_count=2, coverable=2, status='ERROR')
+        self.assertEqual(result['status'], 'ERROR')
+        self.assertEqual(result['conditions'], conditions)
 
     def test_publisher_path_is_unchanged_without_a_count(self):
         with patch.object(cloud, 'sonar', return_value={'projectStatus': {
@@ -907,7 +1378,8 @@ class TrustedMeasurementTest(unittest.TestCase):
                     + b'</classes></package></packages></coverage>')
 
             @contextmanager
-            def store(*_args):
+            def store(*_args, **kwargs):
+                seen['generic_measurement'] = kwargs.get('generic_measurement')
                 yield Mock()
 
             with patch.object(cloud, 'github', return_value={'object': {'sha': MAIN}}), \
@@ -942,12 +1414,34 @@ class TrustedMeasurementTest(unittest.TestCase):
             # The scan job's concurrency group and the retry job use these, not the artifact.
             self.assertEqual(outputs(opts.output.parent), {'target': 'main', 'head': MAIN})
         self.assertEqual(seen['source'], repo)
+        self.assertIsNone(seen['generic_measurement'])
         self.assertIs(seen['module'], wheel)
         self.assertEqual(seen['entry'], wheel.COVERAGE_ENTRY)
         self.assertNotIn('forged', seen['entry'])
         self.assertEqual(sorted(receipt['counts']), sorted((*wheel.CORES, FORGED_SCRIPT)))
         for counts in receipt['counts'].values():
             self.assertEqual((counts['lines_to_cover'], counts['uncovered_lines']), (1, 1))
+
+    def test_validate_writes_both_reports_with_separate_hashes_and_partial_coverage(self):
+        meta = json.dumps({'schema': 1, 'event': 'push', 'head_sha': MAIN, 'pr': None}).encode()
+        name = GenericReportTest.NAME
+        measure = Mock(return_value={name: [(1, False, 2, 0)]})
+        cohort = coverage.GenericCohort((name,), ('pin',), measure)
+        with self.validating({'meta.json': meta}) as (opts, seen, repo), \
+                patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            path = repo / name
+            path.parent.mkdir()
+            path.write_text('uncovered\n')
+            ci.validate(opts)
+            loaded = ci.load_receipt(opts.output, {'id': 41})
+            self.assertEqual(loaded['counts'][name], {
+                'lines_to_cover': 1, 'uncovered_lines': 1, 'conditions_to_cover': 2, 'uncovered_conditions': 2,
+            })
+            self.assertNotEqual(loaded['report_sha256'], loaded['generic_report_sha256'])
+            self.assertEqual(loaded['generic_report_sha256'],
+                             sha256((opts.output / coverage.GENERIC_REPORT).read_bytes()).hexdigest())
+            measure.assert_called_once_with(unittest.mock.ANY, repo, unittest.mock.ANY)
+        self.assertIs(seen['generic_measurement'], True)
 
     def test_a_core_without_branch_data_is_refused_even_when_a_module_has_some(self):
         # PR #229 review: the per-core branch requirement survives the package rollout.
@@ -1031,19 +1525,28 @@ class TrustedMeasurementTest(unittest.TestCase):
         args = confirm.call_args.args
         self.assertEqual((args[4], args[5], args[6]), ({'oc_controller.py'}, 5, 2))
 
-    def scan_with_gate(self, gate, main):
+    def scan_with_gate(self, gate, main, generic=None):
         with actions_env(producer_run(event='push', head_sha=MAIN, head_branch='main',
                                       head_repository={'full_name': checkout.REPOSITORY})
                          if main else None) as root:
             os.environ['SONAR_TOKEN'] = 'secret-value'
             opts = self.scan_setup(root)
+            counts = {'oc_controller.py': CORE_COUNTS}
+            generic_digest = None
+            if generic is not None:
+                counts[GenericReportTest.NAME] = dict(CORE_COUNTS, uncovered_lines=1)
+                (opts.input / coverage.GENERIC_REPORT).write_bytes(generic)
+                generic_digest = sha256(generic).hexdigest()
             if main:
                 ci.write_json(opts.input / 'receipt.json', receipt(
                     event='push', head=MAIN, pr=None, branch='main', repository=checkout.REPOSITORY,
-                    merge_base=MAIN, new_coverable=None,
+                    merge_base=MAIN, new_coverable=None, counts=counts, required=sorted(counts),
+                    generic_report_sha256=generic_digest,
                     report_sha256=sha256((opts.input / 'report.xml').read_bytes()).hexdigest()))
+            if generic is not None:
+                self.stage_generic_inputs(opts)
             outcome = {'gate': gate, 'task': 'T' * 12, 'analysis': 'A' * 12, 'date': 'now',
-                       'measures': {'oc_controller.py': CORE_COUNTS}}
+                       'measures': counts}
             with patch.object(ci.sandbox, 'private_store', self.store), \
                     patch.object(ci.sandbox, 'scanner', return_value=[gate, 'T' * 12]), \
                     patch.object(ci, 'admitted'), patch.object(ci, 'scanner_properties', return_value=[]), \
@@ -1054,6 +1557,48 @@ class TrustedMeasurementTest(unittest.TestCase):
             kept = opts.output / 'baseline.json'
             return status, outputs(root), json.loads(kept.read_text()) if kept.exists() else None, stdout.getvalue()
 
+    def stage_generic_inputs(self, opts):
+        state_file = opts.work / 'state.json'
+        current = json.loads(state_file.read_bytes())
+        measured = ci.load_receipt(opts.input, producer_run())
+        current['staged_scanner'] = ci.stage_active_scanner(opts.work, opts.input, measured)
+        ci.write_json(state_file, current)
+
+    def test_active_token_phase_reads_only_prepared_reports_and_checks_identity(self):
+        cohort = coverage.GenericCohort((GenericReportTest.NAME,), ('pin',), None)
+        for change in ('none', 'same bytes replaced', 'receipt replaced'):
+            with self.subTest(change=change), actions_env() as root, \
+                    patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+                work = root / 'work'
+                work.mkdir()
+                ci.write_json(work / 'state.json', {'schema': 1, 'run_id': 41, 'base': MAIN, 'identity': {},
+                                                    'policy': {}, 'baseline_run': 9, 'baseline': 'A' * 12})
+                opts = SimpleNamespace(input=validated(root, generic=b'generic'), work=work, output=root / 'out')
+                self.stage_generic_inputs(opts)
+                (opts.input / 'report.xml').unlink()
+                (opts.input / coverage.GENERIC_REPORT).unlink()
+                if change == 'same bytes replaced':
+                    active = work / 'inputs' / coverage.GENERIC_REPORT
+                    alternative = root / 'replacement'
+                    alternative.write_bytes(active.read_bytes())
+                    alternative.replace(active)
+                if change == 'receipt replaced':
+                    shared = opts.input / 'receipt.json'
+                    shared.write_bytes(shared.read_bytes() + b' ')
+                os.environ['SONAR_TOKEN'] = 'secret-value'
+                with patch.object(ci.sandbox, 'private_store', self.store), \
+                        patch.object(ci.sandbox, 'scanner', return_value=['OK', 'T' * 12]) as scanner, \
+                        patch.object(coverage.XML, 'fromstring', side_effect=AssertionError('parsed during scan')), \
+                        patch.object(ci, 'admitted'), patch.object(cloud, 'native_check_id', return_value=5), \
+                        patch.object(cloud, 'confirm', return_value={'gate': 'OK'}):
+                    if change == 'none':
+                        self.assertEqual(ci.scan(opts), 0)
+                        scanner.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(PublishError, 'changed'):
+                            ci.scan(opts)
+                        scanner.assert_not_called()
+
     def test_failing_main_gate_still_keeps_the_baseline(self):
         # PR #217 review: main's gate was ERROR, and a failed scan step skipped the baseline upload,
         # so no PR could ever find a baseline. The run must succeed once the analysis is verified.
@@ -1063,6 +1608,14 @@ class TrustedMeasurementTest(unittest.TestCase):
         self.assertEqual((kept['main'], kept['analysis']), (MAIN, 'A' * 12))
         self.assertIn('::warning::Main quality gate is ERROR', printed)
         self.assertEqual(self.scan_with_gate('OK', main=True)[:2], (0, {'baseline': 'written'}))
+
+    def test_failing_main_gate_keeps_truthful_generic_metrics(self):
+        name = GenericReportTest.NAME
+        cohort = coverage.GenericCohort((name,), ('pin',), None)
+        with patch.object(coverage, 'GENERIC_COHORTS', (cohort,)):
+            status, out, kept, _ = self.scan_with_gate('ERROR', main=True, generic=b'partial report')
+        self.assertEqual((status, out), (0, {'baseline': 'written'}))
+        self.assertEqual(kept['measures'][name]['uncovered_lines'], 1)
 
     def test_failing_pr_gate_still_fails_the_run_and_keeps_no_baseline(self):
         status, out, kept, _ = self.scan_with_gate('ERROR', main=False)
@@ -1206,7 +1759,7 @@ class ConsumerEdgeTests(unittest.TestCase):
             ci.admitted(producer_run(), {'pr': 7}, state, PR_REVISION)
         with actions_env() as root, patch.dict(os.environ, {'SONAR_TOKEN': 'token'}), \
                 patch.object(ci, 'workflow_run', return_value=producer_run()), \
-                patch.object(ci, 'load_receipt', return_value={'report_sha256': '0' * 64, 'pr': None}), \
+                patch.object(ci, 'load_receipt', return_value=receipt(report_sha256='0' * 64, pr=None)), \
                 patch.object(ci, 'read_json', return_value={'run_id': 41, 'base': MAIN}), \
                 patch.object(ci, 'receipt_revision', return_value=MAIN_REVISION), \
                 patch.object(ci, 'read_bytes', return_value=b'<coverage/>'), \

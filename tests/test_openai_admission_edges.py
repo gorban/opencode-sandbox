@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import signal
 import socket
 import sys
 from tempfile import TemporaryDirectory
@@ -23,12 +24,13 @@ import unittest
 import unittest.mock
 from unittest.mock import patch
 
-from oc_openai import proof_gate, session_adapter, session_attach, session_relay
+from oc_openai import proof_gate, session_adapter, session_admission as admission, session_attach, session_relay
 from oc_openai.session_protocol import RequestRefused
-from oc_openai.cli import Reason, RouteUnavailable
+from oc_openai.cli import Reason, RouteUnavailable, StreamTerminal
 from oc_openai.connection import ConnectionError
 from oc_openai.exposure import ExposureError
 from oc_openai.profiles import Profile, ProfileError, RegistryView
+from oc_providers.catalog import LaunchRefusedError
 from oc_providers.contracts import (
     InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError, ReadinessState, SelectionState,
 )
@@ -936,6 +938,561 @@ class ProofGateTests(unittest.TestCase):
                 self.assertTrue(gate.verify_settled_evidence())
         with patch.object(gate, '_usage', (1, -2, 3)):
             self.assertFalse(gate.verify_settled_evidence())
+
+
+class _WatcherStandIn:
+    def __init__(self, *, alive=False, error=None, alive_error=None, on_join=None):
+        self.alive = alive
+        self.error = error
+        self.alive_error = alive_error
+        self.on_join = on_join
+        self.joins = []
+
+    def join(self, timeout=None):
+        self.joins.append(timeout)
+        if self.on_join is not None:
+            self.on_join()
+        if self.error is not None:
+            raise self.error
+
+    def is_alive(self):
+        if self.alive_error is not None:
+            raise self.alive_error
+        return self.alive
+
+
+class AdmissionWatcherSettlementTests(unittest.TestCase):
+    def channel(self, watcher):
+        channel = admission.AdmissionChannel(-1, -1, os.getppid())
+        channel._watcher = watcher
+        channel._retained_watcher = watcher
+        channel._watcher_start_succeeded = True
+        return channel
+
+    def assert_refused(self, action):
+        with self.assertRaises(LaunchRefusedError) as caught:
+            action()
+        self.assertEqual(caught.exception.code, 'launch_watcher_unsettled')
+        self.assertEqual(str(caught.exception), 'Managed launch owner watcher did not settle.')
+
+    def test_a_live_watcher_gets_one_bounded_join_and_stays_owned_on_failure(self):
+        watcher = _WatcherStandIn(alive=True)
+        channel = self.channel(watcher)
+        with patch.object(admission.os, 'close', side_effect=AssertionError('descriptor close')):
+            self.assert_refused(channel.finish)
+            self.assert_refused(channel.finish)
+            self.assert_refused(channel.watch_owner)
+        self.assertEqual(watcher.joins, [1.0])
+        self.assertIs(channel._watcher, watcher)
+        self.assertIs(channel._retained_watcher, watcher)
+        self.assertTrue(channel._watcher_unsettled)
+        self.assertTrue(channel._finished.is_set())
+        self.assertTrue(channel.cancelled.is_set())
+
+    def test_watch_owner_refuses_existing_or_failed_watcher_before_event_mutation(self):
+        channel = self.channel(_WatcherStandIn())
+        channel._finished.set()
+        with patch.object(admission.threading, 'Thread') as construction:
+            self.assert_refused(channel.watch_owner)
+            self.assertTrue(channel._finished.is_set())
+            channel._watcher = None
+            self.assert_refused(channel.watch_owner)
+            self.assertTrue(channel._finished.is_set())
+            channel._retained_watcher = None
+            channel._watcher_unsettled = True
+            self.assert_refused(channel.watch_owner)
+            self.assertTrue(channel._finished.is_set())
+            construction.assert_not_called()
+        self.assertIsNone(channel.finish())  # Existing test fixture cleanup has no watcher.
+
+    def test_losing_the_active_watcher_field_never_claims_settlement(self):
+        watcher = _WatcherStandIn(alive=True)
+        channel = self.channel(watcher)
+        channel._watcher = None
+        self.assert_refused(channel.finish)
+        self.assertTrue(channel._watcher_unsettled)
+        self.assertIs(channel._retained_watcher, watcher)
+        self.assert_refused(channel.watch_owner)
+        self.assertEqual(watcher.joins, [])
+        self.assert_refused(channel.finish)
+        self.assertEqual(watcher.joins, [])
+
+    def test_invalid_join_bounds_refuse_without_join_or_event_mutation(self):
+        for seconds in (None, 0, -1.0, True, float('nan'), float('inf')):
+            with self.subTest(seconds=seconds):
+                watcher = _WatcherStandIn()
+                channel = self.channel(watcher)
+                with patch.object(admission, 'WATCHER_SETTLE_SECONDS', seconds):
+                    self.assert_refused(channel.finish)
+                self.assertEqual(watcher.joins, [])
+                self.assertFalse(channel._finished.is_set())
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertTrue(channel.cancelled.is_set())
+                self.assert_refused(channel.finish)
+
+    def test_join_and_liveness_interruptions_preserve_exact_primary_and_reference(self):
+        class DirectControl(BaseException):
+            pass
+
+        for error in (KeyboardInterrupt(), SystemExit(7), DirectControl(), RuntimeError('cannot join')):
+            for placement in ('join', 'is_alive'):
+                with self.subTest(error=type(error).__name__, placement=placement):
+                    watcher = _WatcherStandIn(error=error if placement == 'join' else None,
+                                              alive_error=error if placement == 'is_alive' else None)
+                    channel = self.channel(watcher)
+                    with self.assertRaises(type(error)) as caught:
+                        channel.finish()
+                    self.assertIs(caught.exception, error)
+                    self.assertIs(channel._watcher, watcher)
+                    self.assertIs(channel._retained_watcher, watcher)
+                    self.assertEqual(watcher.joins, [1.0])
+                    self.assert_refused(channel.finish)
+                    self.assertEqual(watcher.joins, [1.0])
+
+    def test_only_exact_false_liveness_and_same_watcher_may_clear(self):
+        for alive in (True, None, 0):
+            with self.subTest(alive=alive):
+                watcher = _WatcherStandIn(alive=alive)
+                channel = self.channel(watcher)
+                self.assert_refused(channel.finish)
+                self.assertIs(channel._retained_watcher, watcher)
+        channel = self.channel(_WatcherStandIn())
+        original = channel._watcher
+        replacement = _WatcherStandIn()
+        original.on_join = lambda: setattr(channel, '_watcher', replacement)
+        self.assert_refused(channel.finish)
+        self.assertIs(channel._watcher, replacement)
+        self.assertIs(channel._retained_watcher, original)
+        self.assert_refused(channel.finish)
+        self.assertEqual(original.joins, [1.0])
+        self.assertEqual(replacement.joins, [])
+        channel = self.channel(_WatcherStandIn())
+        channel._retained_watcher = replacement
+        self.assert_refused(channel.finish)
+        self.assertEqual(channel._watcher.joins, [])
+
+    def test_start_cannot_replace_the_original_watcher_identity(self):
+        channel = admission.AdmissionChannel(-1, -1, os.getppid())
+        replacement = _WatcherStandIn()
+        original = _WatcherStandIn()
+        original.start = lambda: setattr(channel, '_watcher', replacement)
+        with patch.object(admission.threading, 'Thread', return_value=original):
+            channel.watch_owner()
+        self.assertIs(channel._retained_watcher, original)
+        self.assertIs(channel._watcher, replacement)
+        self.assert_refused(channel.finish)
+        self.assertEqual((original.joins, replacement.joins), ([], []))
+
+    def test_real_watcher_settles_and_legacy_restart_remains_possible(self):
+        request, send = os.pipe()
+        receive, reply = os.pipe()
+        self.addCleanup(os.close, request)
+        self.addCleanup(os.close, send)
+        self.addCleanup(os.close, receive)
+        self.addCleanup(os.close, reply)
+        channel = admission.AdmissionChannel(request, reply, os.getppid())
+        self.assertIsNone(channel.finish())
+        for _ in range(2):
+            channel.watch_owner()
+            watcher = channel._watcher
+            self.assertIs(watcher, channel._retained_watcher)
+            channel.finish()
+            self.assertFalse(watcher.is_alive())
+            self.assertIsNone(channel._watcher)
+            self.assertIsNone(channel._retained_watcher)
+            self.assertFalse(channel._watcher_unsettled)
+
+    def real_pipe_channel(self):
+        request, sender = os.pipe()
+        response, reply = os.pipe()
+        writer = os.fdopen(sender, 'wb', buffering=0)
+        self.addCleanup(writer.close)
+        for fd in (request, response, reply):
+            self.addCleanup(os.close, fd)
+        return admission.AdmissionChannel(request, reply, os.getppid()), writer
+
+    def stopped_faulting_watcher(self, error):
+        channel, _writer = self.real_pipe_channel()
+        unhandled = []
+        with patch.object(admission.select, 'select', side_effect=error), patch.object(
+            admission.threading, 'excepthook', side_effect=unhandled.append,
+        ):
+            channel.watch_owner()
+            watcher = channel._retained_watcher
+            watcher.join(timeout=2.0)
+        self.assertFalse(watcher.is_alive())
+        return channel, watcher, unhandled
+
+    def test_failed_poll_on_valid_pipes_refuses_checkpoint_and_settlement(self):
+        for operation in ('checkpoint', 'finish'):
+            with self.subTest(operation=operation):
+                channel, watcher, unhandled = self.stopped_faulting_watcher(OSError('fixture watcher poll failed'))
+                if operation == 'checkpoint':
+                    with self.assertRaises(LaunchRefusedError) as caught:
+                        channel.checkpoint()
+                    self.assertEqual(caught.exception.code, 'launch_owner_lost')
+                with patch.object(watcher, 'join', wraps=watcher.join) as settle:
+                    self.assert_refused(channel.finish)
+                    self.assert_refused(channel.finish)
+                    settle.assert_called_once_with(timeout=1.0)
+                self.assertTrue(channel.cancelled.is_set())
+                self.assertTrue(channel._watcher_unsettled)
+                self.assertIs(channel._watcher, watcher)
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertEqual(unhandled, [])
+
+    def test_checkpoint_refuses_watcher_failure_published_during_its_own_poll(self):
+        channel, _writer = self.real_pipe_channel()
+        caller = admission.threading.current_thread()
+        caller_polling = admission.threading.Event()
+
+        def competing_polls(*_args):
+            if admission.threading.current_thread() is caller:
+                caller_polling.set()
+                channel._retained_watcher.join(2.0)
+                return [], [], []
+            if not caller_polling.wait(2.0):
+                raise AssertionError('fixture caller did not reach the poll')
+            raise OSError('fixture watcher failure during checkpoint')
+
+        with patch.object(admission.select, 'select', side_effect=competing_polls), patch.object(
+            admission.threading, 'excepthook',
+        ):
+            channel.watch_owner()
+            with self.assertRaises(LaunchRefusedError) as caught:
+                channel.checkpoint()
+        self.assertEqual(caught.exception.code, 'launch_owner_lost')
+        self.assertTrue(channel.cancelled.is_set())
+        self.assert_refused(channel.finish)
+
+    def test_watcher_control_interruption_reaches_first_settlement_by_identity(self):
+        for error in (KeyboardInterrupt(), SystemExit(7), BaseException('fixture worker interruption')):
+            with self.subTest(error=type(error).__name__):
+                channel, watcher, unhandled = self.stopped_faulting_watcher(error)
+                with patch.object(watcher, 'join', wraps=watcher.join) as settle:
+                    with self.assertRaises(type(error)) as caught:
+                        channel.finish()
+                    self.assertIs(caught.exception, error)
+                    self.assert_refused(channel.finish)
+                    settle.assert_called_once_with(timeout=1.0)
+                self.assertTrue(channel.cancelled.is_set())
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertEqual(unhandled, [])
+
+    def test_dead_watcher_with_no_observed_exit_cannot_clear_custody(self):
+        channel, _writer = self.real_pipe_channel()
+        watcher = _WatcherStandIn(alive=False)
+        watcher.start = lambda: None
+        with patch.object(admission.threading, 'Thread', return_value=watcher):
+            channel.watch_owner()
+        self.assert_refused(channel.finish)
+        self.assertIs(channel._retained_watcher, watcher)
+        self.assertTrue(channel._watcher_unsettled)
+        self.assertEqual(watcher.joins, [1.0])
+
+    def test_normally_exited_but_unsettled_watcher_cannot_pass_checkpoint(self):
+        channel, _writer = self.real_pipe_channel()
+        channel.watch_owner()
+        watcher = channel._watcher
+        channel._finished.set()
+        watcher.join(2.0)
+        self.assertFalse(watcher.is_alive())
+        self.assertFalse(channel.cancelled.is_set())
+        with self.assertRaises(LaunchRefusedError) as caught:
+            channel.checkpoint()
+        self.assertEqual(caught.exception.code, 'launch_owner_lost')
+        self.assertTrue(channel.cancelled.is_set())
+        channel.finish()
+        self.assertIsNone(channel._retained_watcher)
+
+    def test_uncertain_finish_rejects_late_worker_control_publication(self):
+        channel, _writer = self.real_pipe_channel()
+        in_poll = admission.threading.Event()
+        resume = admission.threading.Event()
+        interruption = KeyboardInterrupt()
+
+        def wait_and_interrupt(*_):
+            in_poll.set()
+            resume.wait(2.0)
+            raise interruption
+
+        with patch.object(admission.select, 'select', side_effect=wait_and_interrupt), patch.object(
+            admission.threading, 'excepthook',
+        ) as unhandled:
+            channel.watch_owner()
+            watcher = channel._retained_watcher
+            outcome = channel._watcher_outcome
+            try:
+                self.assertTrue(in_poll.wait(2.0))
+                with patch.object(admission, 'WATCHER_SETTLE_SECONDS', 0.0):
+                    self.assert_refused(channel.finish)
+                self.assertTrue(channel.cancelled.is_set())
+            finally:
+                resume.set()
+                watcher.join(2.0)
+            self.assertFalse(watcher.is_alive())
+            self.assertTrue(outcome.failed.is_set())
+            self.assertIsNone(outcome.interruption)
+            self.assert_refused(channel.finish)
+            unhandled.assert_not_called()
+
+    def test_watcher_stores_control_before_publishing_failure_and_cancellation(self):
+        channel, _writer = self.real_pipe_channel()
+        resume = admission.threading.Event()
+        interruption = SystemExit(7)
+        published = []
+
+        def wait_and_interrupt(*_):
+            resume.wait(2.0)
+            raise interruption
+
+        with patch.object(admission.select, 'select', side_effect=wait_and_interrupt):
+            channel.watch_owner()
+            watcher = channel._retained_watcher
+            outcome = channel._retained_outcome
+            original = outcome.failed.set
+
+            def observe_publication():
+                published.append((outcome.interruption, channel.cancelled.is_set()))
+                original()
+
+            with patch.object(outcome.failed, 'set', side_effect=observe_publication):
+                resume.set()
+                watcher.join(2.0)
+        self.assertEqual(published, [(interruption, False)])
+        self.assertTrue(channel.cancelled.is_set())
+        with self.assertRaises(SystemExit) as caught:
+            channel.finish()
+        self.assertIs(caught.exception, interruption)
+        self.assertIsNone(outcome.interruption)
+
+    def test_normal_outcome_from_a_different_watcher_cannot_settle_current_one(self):
+        channel, _writer = self.real_pipe_channel()
+        other, _other_writer = self.real_pipe_channel()
+        other.watch_owner()
+        other_outcome = other._watcher_outcome
+        other.finish()
+        self.assertTrue(other_outcome.completed.is_set())
+
+        channel.watch_owner()
+        current = channel._watcher
+        channel._watcher_outcome = other_outcome
+        try:
+            with self.assertRaises(LaunchRefusedError) as caught:
+                channel.checkpoint()
+            self.assertEqual(caught.exception.code, 'launch_owner_lost')
+        finally:
+            self.assert_refused(channel.finish)
+        self.assertTrue(channel.cancelled.is_set())
+        self.assertIs(channel._retained_watcher, current)
+
+    def test_detected_owner_loss_remains_cancelled_after_normal_watcher_retirement(self):
+        channel, writer = self.real_pipe_channel()
+        channel.watch_owner()
+        watcher = channel._retained_watcher
+        writer.close()
+        self.assertTrue(channel.cancelled.wait(2.0))
+        channel.finish()
+        self.assertFalse(watcher.is_alive())
+        self.assertIsNone(channel._retained_watcher)
+        self.assertTrue(channel.cancelled.is_set())
+        with self.assertRaises(LaunchRefusedError) as caught:
+            channel.checkpoint()
+        self.assertEqual(caught.exception.code, 'launch_owner_lost')
+
+    def test_start_failure_retains_thread_and_unstarted_join_error(self):
+        channel = admission.AdmissionChannel(-1, -1, os.getppid())
+        with patch.object(admission.threading.Thread, 'start', side_effect=RuntimeError('start refused')):
+            with self.assertRaisesRegex(RuntimeError, 'start refused'):
+                channel.watch_owner()
+        self.assertIsNotNone(channel._watcher)
+        self.assertIsNone(channel._retained_watcher)
+        self.assertFalse(channel._watcher_start_succeeded)
+        with self.assertRaisesRegex(RuntimeError, 'cannot join thread before it is started'):
+            channel.finish()
+        self.assertTrue(channel._watcher_unsettled)
+        self.assert_refused(channel.finish)
+
+    def test_uncertain_start_cannot_settle_even_if_join_reports_stopped(self):
+        channel = admission.AdmissionChannel(-1, -1, os.getppid())
+        watcher = _WatcherStandIn()
+
+        def uncertain_start():
+            raise RuntimeError('start uncertain')
+
+        watcher.start = uncertain_start
+        with patch.object(admission.threading, 'Thread', return_value=watcher):
+            with self.assertRaisesRegex(RuntimeError, 'start uncertain'):
+                channel.watch_owner()
+        self.assertIs(channel._watcher, watcher)
+        self.assertIsNone(channel._retained_watcher)
+        self.assert_refused(channel.finish)
+        self.assertEqual(watcher.joins, [1.0])
+        self.assertIs(channel._watcher, watcher)
+        self.assert_refused(channel.finish)
+        self.assertEqual(watcher.joins, [1.0])
+
+    def test_finally_restores_signal_handlers_after_single_finish_control(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        for error in (KeyboardInterrupt(), SystemExit(7), BaseException('control')):
+            with self.subTest(error=type(error).__name__):
+                watcher = _WatcherStandIn(error=error)
+                channel = self.channel(watcher)
+                with patch.object(admission, '_run_admission_session', return_value=0):
+                    with self.assertRaises(type(error)) as caught:
+                        admission.run_admission_session(channel, terminal)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+                self.assertEqual(watcher.joins, [1.0])
+                self.assertIs(channel._retained_watcher, watcher)
+
+    def test_earlier_admission_interruption_survives_refusal_and_restores_handlers(self):
+        class DirectControl(BaseException):
+            pass
+
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        for error in (KeyboardInterrupt(), SystemExit(7), DirectControl('control')):
+            with self.subTest(error=type(error).__name__):
+                watcher = _WatcherStandIn(alive=True)
+                channel = self.channel(watcher)
+                with patch.object(admission, '_run_admission_session', side_effect=error):
+                    with self.assertRaises(type(error)) as caught:
+                        admission.run_admission_session(channel, terminal)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(error.__notes__, ['Managed launch watcher settlement failed.'])
+                self.assertEqual(watcher.joins, [1.0])
+                self.assertIs(channel._retained_watcher, watcher)
+                self.assertTrue(channel._watcher_unsettled)
+                self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+
+    def test_admission_interruption_reports_both_cleanup_failures_without_replacement(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        primary = KeyboardInterrupt()
+        watcher = _WatcherStandIn(error=SystemExit(8))
+        channel = self.channel(watcher)
+        restore = admission._restore_signal_handlers
+
+        def restore_then_report_failure(replaced):
+            restore(replaced)
+            raise OSError('private restoration error')
+
+        with patch.object(admission, '_run_admission_session', side_effect=primary), patch.object(
+            admission, '_restore_signal_handlers', side_effect=restore_then_report_failure,
+        ) as restore_call:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                admission.run_admission_session(channel, terminal)
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(primary.__notes__, [
+            'Managed launch watcher settlement failed.',
+            'Managed launch signal handler restoration failed.',
+        ])
+        self.assertEqual(watcher.joins, [1.0])
+        self.assertIs(channel._retained_watcher, watcher)
+        self.assertTrue(channel._watcher_unsettled)
+        restore_call.assert_called_once()
+        self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+        self.assertEqual(terminal.errors.getvalue(), '')
+
+    def test_first_cleanup_interruption_survives_failed_restore_and_note(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        original_restore = admission._restore_signal_handlers
+
+        def restore_then_report_failure(replaced):
+            original_restore(replaced)
+            raise OSError('private restoration error')
+
+        for unattachable in (False, True):
+            with self.subTest(unattachable=unattachable):
+                primary = SystemExit(9)
+                if unattachable:
+                    primary.__notes__ = ()
+                watcher = _WatcherStandIn(error=primary)
+                channel = self.channel(watcher)
+                with patch.object(admission, '_run_admission_session', return_value=0), patch.object(
+                    admission, '_restore_signal_handlers', side_effect=restore_then_report_failure,
+                ) as restore_call:
+                    with self.assertRaises(SystemExit) as caught:
+                        admission.run_admission_session(channel, terminal)
+                self.assertIs(caught.exception, primary)
+                self.assertEqual(primary.code, 9)
+                self.assertEqual(primary.__notes__, () if unattachable else [
+                    'Managed launch signal handler restoration failed.',
+                ])
+                self.assertEqual(watcher.joins, [1.0])
+                self.assertTrue(channel._watcher_unsettled)
+                restore_call.assert_called_once()
+                self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
+
+    def test_ambient_caller_exception_does_not_mute_cleanup_refusal(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        channel = self.channel(_WatcherStandIn(alive=True))
+        outer = KeyboardInterrupt('ambient caller interruption')
+        try:
+            raise outer
+        except KeyboardInterrupt:
+            with patch.object(admission, '_run_admission_session', return_value=0):
+                with self.assertRaises(LaunchRefusedError) as caught:
+                    admission.run_admission_session(channel, terminal)
+        self.assertEqual(caught.exception.code, 'launch_watcher_unsettled')
+        self.assertFalse(hasattr(outer, '__notes__'))
+        self.assertTrue(channel._watcher_unsettled)
+
+    def test_only_control_interruption_in_error_reporting_owns_the_unwind(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        for error in (SystemExit(7), RuntimeError('ordinary report failure')):
+            with self.subTest(error=type(error).__name__):
+                channel = self.channel(_WatcherStandIn(alive=True))
+                with patch.object(admission, '_run_admission_session', side_effect=ValueError('fixture')), patch.object(
+                    type(terminal), 'error', side_effect=error,
+                ):
+                    if isinstance(error, SystemExit):
+                        with self.assertRaises(SystemExit) as caught:
+                            admission.run_admission_session(channel, terminal)
+                        self.assertIs(caught.exception, error)
+                        self.assertEqual(error.__notes__, ['Managed launch watcher settlement failed.'])
+                    else:
+                        with self.assertRaises(LaunchRefusedError) as caught:
+                            admission.run_admission_session(channel, terminal)
+                        self.assertIs(caught.exception.__context__, error)
+                        self.assertFalse(hasattr(error, '__notes__'))
+                self.assertTrue(channel._watcher_unsettled)
+
+    def test_real_legacy_double_finish_preserves_control_and_restores_handlers(self):
+        terminal = StreamTerminal(io.StringIO(), io.StringIO(), io.StringIO())
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        originals = tuple(signal.getsignal(item) for item in signals)
+        for error in (KeyboardInterrupt(), SystemExit(7), BaseException('control')):
+            with self.subTest(error=type(error).__name__):
+                watcher = _WatcherStandIn(error=error)
+                channel = self.channel(watcher)
+
+                def legacy(*_args, **_kwargs):
+                    return admission._run_legacy_admission({'sandbox': '/sandbox'}, channel, terminal,
+                                                         time.monotonic() + 5, None)
+
+                with (patch.object(admission, '_run_admission_session', side_effect=legacy),
+                      patch.object(admission, '_expected_workspace', return_value='/sandbox/construct'),
+                      patch.object(admission, 'host_operation_budget', return_value=contextlib.nullcontext()),
+                      patch.object(admission.broker, '_qualify_session', return_value=0),
+                      patch.object(channel, 'checkpoint'),
+                      patch.object(admission, '_plan_admitted_launch', return_value=(None,) * 6),
+                      patch.object(admission, '_verify_admission_snapshot'),
+                      patch.object(admission, '_require_open_admission_window')):
+                    with self.assertRaises(type(error)) as caught:
+                        admission.run_admission_session(channel, terminal)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(error.__notes__, ['Managed launch watcher settlement failed.'])
+                self.assertEqual(watcher.joins, [1.0])
+                self.assertTrue(channel._watcher_unsettled)
+                self.assertEqual(tuple(signal.getsignal(item) for item in signals), originals)
 
 
 if __name__ == '__main__':
