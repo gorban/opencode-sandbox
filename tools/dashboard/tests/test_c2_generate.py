@@ -1326,7 +1326,7 @@ class PreSeedOverlay(Env):
         self.assertEqual(later.specs, [])
         out = io.StringIO()
         with self.assertRaisesRegex(gen.GenError, 'publication is incomplete'):
-            gen._verify_committed_records(app, [], [], '26.13.1', out)
+            gen._verify_committed_records(app, [], [], '26.13.1', out, False)
 
     def test_preseed_inventory_rejects_type_or_mode_drift_before_publication(self):
         app, seeded = self.seed_preseed()

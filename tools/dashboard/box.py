@@ -5315,6 +5315,36 @@ class SignalScope:
         return 128 + self.received[0] if self.received else default
 
 
+@contextlib.contextmanager
+def generator_cache_signal_mask():
+    """Defer SIGINT and SIGALRM while the sole native thread owns cache descriptors."""
+    if sys.platform != 'linux' or sys.implementation.name != 'cpython' or not hasattr(signal, 'pthread_sigmask'):
+        raise BoxError('generator cache signal custody requires Linux CPython with pthread_sigmask')
+    pid = os.getpid()
+    try:
+        task = pathlib.Path('/proc/thread-self').resolve(strict=True)
+        tasks = os.listdir('/proc/self/task')
+    except OSError as exc:
+        raise BoxError(f'cannot verify generator cache thread custody: {exc}') from exc
+    if (threading.current_thread() is not threading.main_thread() or threading.get_native_id() != pid
+            or task != pathlib.Path(f'/proc/{pid}/task/{pid}') or tasks != [str(pid)]):
+        raise BoxError('generator cache signal custody requires the main thread to be the sole native task')
+
+    def mask(how, signals):
+        try:
+            return signal.pthread_sigmask(how, signals)
+        except OSError as exc:
+            raise BoxError(f'cannot manage the generator cache signal mask: {exc}') from exc
+
+    previous = mask(signal.SIG_BLOCK, ())
+    try:
+        # CPython checks previously queued Python handlers before pthread_sigmask returns.
+        mask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGALRM))
+        yield
+    finally:
+        mask(signal.SIG_SETMASK, previous)
+
+
 # --------------------------------------------------------------------------- creating, checking and starting a box
 
 PROCESS_LABEL = re.compile(r'[^:]+:[^:]+:container_t:s0:c[0-9]+,c[0-9]+')
