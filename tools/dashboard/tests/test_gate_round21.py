@@ -7,6 +7,7 @@ a file reached from the entry that the table does not pin is `SA-CODE`; a change
 staleness test below recomputes the closure of the real tree and fails when it and the table differ.
 
 `gate.py sonar-pins --dir DIR` prints the table for a tree; `test_gate_sonar_pins_print.py` prints it through the RESUME container."""
+import ast
 import hashlib
 import pathlib
 import sys
@@ -20,6 +21,34 @@ from tools.dashboard import gate  # noqa: E402
 from tools.dashboard.tests.gate_support import neg  # noqa: E402
 
 ENTRY = gate.SONAR_CODE_ENTRY
+ADAPTER_FILES = frozenset({'sonar_c.py', 'sonar_go.py', 'sonar_js.py'})
+ADAPTER_PATHS = frozenset(gate.TOOLS_CI_PREFIX + name for name in ADAPTER_FILES)
+R5_MODULES = ADAPTER_FILES | {'sonar_r5_python_copy.py', 'sonar_r5_roles.py', 'sonar_r5_source.py', 'sonar_r5_stage.py'}
+R5_MODULE_PATHS = frozenset(gate.TOOLS_CI_PREFIX + name for name in R5_MODULES)
+NEXT_TEMPLATE = gate.SONAR_ANALYSIS_TEMPLATE_PATH + '.next'
+JS_SOURCES = frozenset('apps/dashboard/src/lib/fixtures/generate/' + name + '.mjs' for name in (
+    'commands', 'common', 'crew-parts', 'crew-views', 'crew', 'design', 'events', 'gaps', 'host', 'hostile',
+    'lib', 'main', 'mergemap', 'meta', 'mini', 'negative', 'policy',
+))
+GO_SOURCE = 'docs/prds/spikes/e1/clients/go_tls.go'
+C_SOURCE = 'oc_claude/native_namespace.c'
+R5_SOURCES = JS_SOURCES | {GO_SOURCE, C_SOURCE}
+R5_ASSETS = frozenset({
+    'tests/coverage/c_native_namespace.py', 'tests/coverage/native_namespace_model.c',
+    'tests/go-tls-coverage/go_tls_test.go', 'tests/js-generator-coverage/coverage-edges.test.mjs',
+    'tests/js-generator-coverage/fixture-generation.test.mjs', 'tests/js-generator-coverage/pack.mjs',
+    'tests/js-generator-coverage/expected-fixture-paths.txt',
+})
+# These archived files remain excluded while the rest of each reviewed frontier is walked.
+R5_EXCLUDED_REFERENCES = frozenset({
+    'docs/prds/spikes/e1/clients/chromium.sh', 'docs/prds/spikes/e1/clients/curl.sh',
+    'docs/prds/spikes/e1/clients/node_tls.mjs', 'docs/prds/spikes/e1/clients/node_tls_probe.mjs',
+    'docs/prds/spikes/e1/clients/nss_certutil.sh', 'docs/prds/spikes/e1/clients/openssl_verify.sh',
+    'docs/prds/spikes/e1/clients/psql.sh', 'docs/prds/spikes/e1/clients/py_tls.py',
+    'docs/prds/spikes/e1/clients/sclient.sh', 'docs/prds/spikes/e1/clients/servers.sh',
+    'docs/prds/spikes/m/dashboard-design/brief/fixtures/workspace.json',
+    'docs/prds/spikes/m/web-ui/fixtures/workspace.mjs',
+})
 # What the closure of the entry names by a string literal outside tools/ci/, and why none of it is pinned here.
 EXPECTED_OTHER = {
     '.github/workflows/sonar-analysis.yml': 'the consumer workflow itself (a constant naming it): pinned byte for byte by SA-PIN',
@@ -79,33 +108,61 @@ REAL = real_ci()
 SONAR_CI = 'tools/ci/sonar_ci.py'
 
 
+def require_closed_code_pins(test, observed, declared=None, listing=None):
+    pins = gate.SONAR_CODE_PINS if declared is None else declared
+    listing = gate.SONAR_CI_LISTING if listing is None else listing
+    actual = gate.sonar_code_table(observed)
+    transitioning = observed.get(NEXT_TEMPLATE) is not None
+    test.assertLessEqual(actual.keys(), pins.keys(), 'every reachable file needs a declared pin')
+    modules = actual.keys() & R5_MODULE_PATHS
+    if modules:
+        test.assertEqual(modules, R5_MODULE_PATHS)
+    for path, row in sorted(pins.items()):
+        test.assertIs(type(row), tuple, path)
+        test.assertEqual(len(row), 2, path)
+        current, nxt = row
+        test.assertNotEqual(current, nxt, path)
+        if not transitioning:
+            test.assertIsNotNone(current, path)
+            test.assertIsNone(nxt, path)
+        for version in row:
+            if version is not None:
+                test.assertIs(type(version), tuple, path)
+                test.assertEqual(len(version), 2, path)
+                digest, mode = version
+                test.assertIs(type(digest), str, path)
+                test.assertRegex(digest, r'\A[0-9a-f]{64}\Z')
+                test.assertIn(mode, ('100644', '100755'), path)
+        if current is None:
+            test.assertTrue(path.startswith(gate.TOOLS_CI_PREFIX), path)
+            rel = path.removeprefix(gate.TOOLS_CI_PREFIX)
+            test.assertEqual(listing.get(rel), (None, 'file'), path)
+        if path in actual:
+            test.assertIn(actual[path], row, path)
+        else:
+            test.assertIsNone(current, f'missing current pin {path}')
+            test.assertIsNone(observed.get(path), f'present pin absent from closure {path}')
+    return actual
+
+
 class TheRealTree(unittest.TestCase):
     def test_the_table_is_the_closure_of_the_real_tree(self):
-        """The closure and pin table must have the same paths.
+        """The observed closure must exactly match the applicable current and next pins.
 
         Each file must match its current or staged next pin. Promotion retires the old current pin.
         """
-        current = gate.sonar_code_table(gate.DirTree(ROOT))
-        pins = gate.SONAR_CODE_PINS
-        self.assertEqual(current.keys(), pins.keys())
-        for path, version in current.items():
-            with self.subTest(path=path):
-                current_pin, next_pin = pins[path]
-                self.assertIsNotNone(current_pin)
-                self.assertNotEqual(current_pin, next_pin)
-                for accepted_pin in pins[path]:
-                    if accepted_pin is None:
-                        continue
-                    self.assertIsInstance(accepted_pin, tuple)
-                    digest, mode = accepted_pin
-                    self.assertRegex(digest, r'\A[0-9a-f]{64}\Z')
-                    self.assertIn(mode, ('100644', '100755'))
-                self.assertIn(version, pins[path], 'match an exact current or next pin from: gate.py sonar-pins --dir .')
+        require_closed_code_pins(self, gate.DirTree(ROOT))
 
     def test_the_files_named_outside_tools_ci_are_the_ones_decided_here(self):
         paths, other, problems = gate.sonar_code_closure(gate.DirTree(ROOT))
         self.assertEqual(problems, [])
-        self.assertEqual(sorted(other), sorted(EXPECTED_OTHER), 'a new file named by a literal of the closure must be decided in EXPECTED_OTHER')
+        expected = set(EXPECTED_OTHER)
+        if paths & ADAPTER_PATHS:
+            self.assertLessEqual(ADAPTER_PATHS, paths)
+            expected.update((C_SOURCE, GO_SOURCE))  # measured files named by literal paths
+            expected.update(R5_ASSETS)   # reviewed assets, admitted by the separate publisher capability
+            expected.update(R5_EXCLUDED_REFERENCES)
+        self.assertEqual(other, expected, 'decide each additional external literal explicitly')
 
     def test_the_closure_holds_what_the_workflow_reaches(self):
         paths, _other, _problems = gate.sonar_code_closure(gate.DirTree(ROOT))
@@ -154,7 +211,7 @@ class Probes(unittest.TestCase):
         return rep
 
     def test_an_edit_to_each_pinned_file_is_red(self):
-        for path in sorted(gate.SONAR_CODE_PINS):
+        for path in sorted(gate.sonar_code_table(gate.DirTree(ROOT))):
             with self.subTest(path):
                 rep = code(real_ci(**{path: plus(REAL[path], '\n')}))
                 self.assertTrue(any('differs from the versions main accepts' in m for m in messages(rep, path)), rep.findings)
@@ -220,6 +277,58 @@ class Probes(unittest.TestCase):
         rep = code(broken, {SONAR_CI: ((hashlib.sha256(b'import sonar_exec\n').hexdigest(), '100644'), None),
                             'tools/ci/sonar_exec.py': ((hashlib.sha256(b'def (:\n').hexdigest(), '100644'), None)})
         self.assertTrue(any('cannot be analysed' in m for m in messages(rep, SONAR_CI)), rep.findings)
+
+
+class StagedCodePinContract(unittest.TestCase):
+    LEAF = 'tools/ci/sonar_fixture.py'
+    ORIGINAL = b'VALUE = 0\n'
+    REVISED = b'import sonar_fixture\n'
+    CONTENT = b'FIXTURE = None\n'
+
+    def versions(self):
+        return {
+            ENTRY: ((hashlib.sha256(self.ORIGINAL).hexdigest(), '100644'),
+                    (hashlib.sha256(self.REVISED).hexdigest(), '100644')),
+            self.LEAF: (None, (hashlib.sha256(self.CONTENT).hexdigest(), '100644')),
+        }
+
+    def test_staged_missing_or_exactly_present_code_and_required_runtime_findings(self):
+        current = {ENTRY: self.ORIGINAL, NEXT_TEMPLATE: b'inert fixture marker'}
+        active = current | {ENTRY: self.REVISED, self.LEAF: self.CONTENT}
+        pins = self.versions()
+        listing = {'sonar_fixture.py': (None, 'file')}
+        self.assertEqual(set(require_closed_code_pins(self, tree(current), pins, listing)), {ENTRY})
+        self.assertEqual(set(require_closed_code_pins(self, tree(active), pins, listing)), {ENTRY, self.LEAF})
+        self.assertEqual(code(active, pins).findings, [])
+
+        for row in (('100755', self.CONTENT), ('120000', b'target'), ('100644', self.CONTENT + b'\n')):
+            with self.subTest(mode=row[0]):
+                modified = active | {self.LEAF: row}
+                self.assertTrue(messages(code(modified, pins), self.LEAF))
+        deleted = {name: value for name, value in active.items() if name != self.LEAF}
+        report = gate.Report()
+        gate.pinned_code_kept(tree(active), tree(deleted), report, pins)
+        self.assertEqual([(rule, path) for rule, path, _reason in report.findings], [('SA-CODE', self.LEAF)])
+
+    def test_staged_table_assertion_rejects_undeclared_unreachable_malformed_and_absent_current(self):
+        current = {ENTRY: self.ORIGINAL, NEXT_TEMPLATE: b'inert fixture marker'}
+        active = current | {ENTRY: self.REVISED, self.LEAF: self.CONTENT}
+        pins = self.versions()
+        listing = {'sonar_fixture.py': (None, 'file')}
+        for files, declared, listed in (
+            (active, {ENTRY: pins[ENTRY]}, listing),
+            (current | {self.LEAF: self.CONTENT}, pins, listing),
+            (current, pins | {'tools/ci/sonar_absent.py': (pins[ENTRY][0], None)}, listing),
+            (current, pins | {self.LEAF: (None, None)}, listing),
+            (current, pins | {self.LEAF: (None, ('F' * 64, '100644'))}, listing),
+            (current, pins | {self.LEAF: (None, ('a' * 64, '120000'))}, listing),
+            (current, pins | {self.LEAF: (None,)}, listing),
+            (current, pins, {'sonar_fixture.py': (None, 'symlink')}),
+            ({ENTRY: self.ORIGINAL}, pins, listing),
+        ):
+            with self.subTest(files=tuple(files), pin_rows=declared):
+                with self.assertRaises(AssertionError):
+                    require_closed_code_pins(self, tree(files), declared, listed)
 
 
 class TheTableIsTheWayIn(unittest.TestCase):
@@ -311,10 +420,25 @@ class TheAdvisoryNamesThePinnedCode(unittest.TestCase):
         # a file added to the table and one removed from it
         added = text.replace("SONAR_CODE_PINS = {\n", "SONAR_CODE_PINS = {\n    'tools/ci/sonar_new.py': (('%s', '100644'), None),\n" % ('b' * 64), 1)
         self.assertIn('added to the table', advisory(base, dict(REAL, **{'tools/dashboard/gate.py': ('100644', added.encode())}))[0][1])
-        gone = text.replace("    'tools/ci/sonar_state.py': (('%s', '100644'), None),\n" % gate.SONAR_CODE_PINS['tools/ci/sonar_state.py'][0][0], '', 1)
-        self.assertNotEqual(gone, text)
-        found = advisory(base, dict(REAL, **{'tools/dashboard/gate.py': ('100644', gone.encode())}))
-        self.assertIn('removed from the table', found[0][1])
+        path = 'tools/ci/sonar_state.py'
+        table, = [node.value for node in ast.parse(text).body if isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id == 'SONAR_CODE_PINS' for target in node.targets)]
+        self.assertIsInstance(table, ast.Dict)
+        rows = [(key.lineno, value.end_lineno) for key, value in zip(table.keys, table.values, strict=True)
+                if isinstance(key, ast.Constant) and key.value == path]
+        self.assertEqual(len(rows), 1)
+        first, last = rows[0]
+        lines = text.splitlines(keepends=True)
+        del lines[first - 1:last]
+        gone = ''.join(lines).encode()
+        expected = gate.read_pin_table(GATE_SOURCE)
+        self.assertIn(path, expected)
+        del expected[path]
+        self.assertEqual(gate.read_pin_table(gone), expected)
+        found = advisory(base, dict(REAL, **{'tools/dashboard/gate.py': ('100644', gone)}))
+        self.assertEqual(found, [(path, "the pin table: the pinned code file removed from the table: the versions of "
+                                       "this file that main's gate will accept change; read it as a privileged workflow, "
+                                       "not as a toolchain file (advisory: it does not block the required check)")])
 
     def test_a_table_that_cannot_be_read_is_named_and_an_unchanged_gate_is_not(self):
         base = dict(REAL, **{'tools/dashboard/gate.py': ('100644', GATE_SOURCE)})

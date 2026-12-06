@@ -27,7 +27,14 @@ class TheExclusionsLine(unittest.TestCase):
                 self.assertEqual([l for l in text.splitlines() if l.startswith('sonar.exclusions=')], [LINE])
 
     def test_the_trusted_settings_are_pinned_as_regenerated(self):
-        self.assertEqual(gate.sonar_code_table(gate.DirTree(ROOT))['tools/ci/sonar-project.properties'], gate.SONAR_CODE_PINS['tools/ci/sonar-project.properties'][0])
+        path = 'tools/ci/sonar-project.properties'
+        actual = gate.sonar_code_table(gate.DirTree(ROOT))[path]
+        current, nxt = gate.SONAR_CODE_PINS[path]
+        if (ROOT / (gate.SONAR_ANALYSIS_TEMPLATE_PATH + '.next')).exists():
+            self.assertIn(actual, tuple(pin for pin in (current, nxt) if pin is not None))
+        else:
+            self.assertEqual(actual, current)
+            self.assertIsNone(nxt)
 
     def test_the_old_line_is_not_accepted_by_the_agent_config_judge(self):
         old = gate.SONARCLOUD_PROPERTIES.replace(b',apps/dashboard/src/lib/contract/generated/**', b'')

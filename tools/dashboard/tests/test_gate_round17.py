@@ -17,7 +17,9 @@ if str(ROOT) not in sys.path:
 
 from tools.dashboard import gate  # noqa: E402
 from tools.dashboard.tests.gate_support import neg  # noqa: E402
-from tools.dashboard.tests.test_gate_round15 import ANALYSIS, ANALYSIS_PATH, COVERAGE, COVERAGE_PATH, edit, edit_nth, real_files, spoof  # noqa: E402
+from tools.dashboard.tests.test_gate_round15 import (  # noqa: E402
+    ANALYSIS, ANALYSIS_PATH, COVERAGE, COVERAGE_PATH, before_job_timeout, edit, edit_job_timeout, edit_nth, real_files, spoof,
+)
 
 TEMPLATE_PATH = gate.SONAR_ANALYSIS_TEMPLATE_PATH
 NEXT_PATH = TEMPLATE_PATH + '.next'
@@ -37,10 +39,31 @@ def keep(base_files, head_files):
     return rep
 
 
+def assert_template_state(test, tree):
+    workflow = tree.get(ANALYSIS_PATH)
+    current = tree.get(TEMPLATE_PATH)
+    nxt = tree.get(NEXT_PATH)
+    test.assertIsNotNone(workflow, ANALYSIS_PATH)
+    test.assertIsNotNone(current, TEMPLATE_PATH)
+    versions = []
+    for entry in (current, nxt):
+        if entry is None:
+            continue
+        test.assertEqual(entry.mode, '100644', entry.path)
+        data = tree.read(entry)
+        test.assertIsNone(gate.chars_problem(data), entry.path)
+        test.assertEqual(gate.sonar_analysis_problems(gate.parse_yaml(data.decode('ascii'))), [])
+        versions.append(data)
+    test.assertEqual(workflow.mode, '100644', ANALYSIS_PATH)
+    test.assertIn(tree.read(workflow), versions)
+    if nxt is not None:
+        test.assertNotEqual(*versions, 'the next copy must be a distinct version')
+
+
 # the five probes of re-review 13, each built from the real file
 def probes():
     return {
-        'an environment on validate': edit(ANALYSIS, '    timeout-minutes: 75\n', '    timeout-minutes: 75\n    environment: sonar-analysis\n'),
+        'an environment on validate': before_job_timeout(ANALYSIS, 'validate', '    environment: sonar-analysis\n'),
         'the token handed to validate': edit(
             ANALYSIS,
             '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n        run: >-\n          exec python3 -IB trusted/tools/ci/sonar_ci.py validate',
@@ -55,11 +78,25 @@ def probes():
 
 
 class TheRealTree(unittest.TestCase):
-    def test_the_pinned_copy_is_the_file_and_there_is_no_next_copy(self):
-        self.assertEqual(TEMPLATE, ANALYSIS)
-        self.assertEqual((ROOT / TEMPLATE_PATH).read_bytes(), (ROOT / ANALYSIS_PATH).read_bytes())
-        self.assertFalse((ROOT / NEXT_PATH).exists())
+    def test_the_workflow_matches_an_exact_shaped_template(self):
+        assert_template_state(self, gate.DirTree(ROOT))
         self.assertEqual(gate.PINNED_WORKFLOWS, ((ANALYSIS_PATH, TEMPLATE_PATH),))
+
+    def test_retired_template_refuses_the_old_workflow_and_malformed_staging(self):
+        previous = edit_job_timeout(ANALYSIS, 'validate', 75)
+        current = edit_job_timeout(ANALYSIS, 'validate', 115)
+        assert_template_state(self, gate.MemTree({ANALYSIS_PATH: current, TEMPLATE_PATH: current}))
+        for files in (
+            {ANALYSIS_PATH: previous, TEMPLATE_PATH: current},
+            {ANALYSIS_PATH: current, NEXT_PATH: current},
+            {ANALYSIS_PATH: current, TEMPLATE_PATH: current, NEXT_PATH: ('100755', previous)},
+            {ANALYSIS_PATH: current, TEMPLATE_PATH: current, NEXT_PATH: current},
+            {ANALYSIS_PATH: current, TEMPLATE_PATH: current,
+             NEXT_PATH: before_job_timeout(previous, 'validate', '    environment: other\n')},
+        ):
+            with self.subTest(paths=tuple(files)):
+                with self.assertRaises(AssertionError):
+                    assert_template_state(self, gate.MemTree(files))
 
     def test_the_real_tree_passes_by_both_routes_and_plan_keeps_the_file(self):
         for tree in (gate.MemTree(real_files()), gate.DirTree(ROOT)):
@@ -97,7 +134,9 @@ class Probes(unittest.TestCase):
 
     def test_any_change_is_red_whitespace_a_comment_and_one_byte_too(self):
         for label, text in (('a comment', ANALYSIS + '# note\n'), ('a blank line', ANALYSIS + '\n'), ('no final newline', ANALYSIS.rstrip('\n')),
-                            ('a byte', ANALYSIS.replace('timeout-minutes: 75', 'timeout-minutes: 76')), ('crlf', ANALYSIS.replace('\n', '\r\n')),
+                            ('a byte', edit_job_timeout(ANALYSIS, 'validate',
+                                                        gate.parse_yaml(ANALYSIS)['jobs']['validate']['timeout-minutes'] + 1)),
+                            ('crlf', ANALYSIS.replace('\n', '\r\n')),
                             ('empty', '')):
             with self.subTest(label):
                 self.assertTrue(pin_messages(spoof(real_files(**{ANALYSIS_PATH: text}))), label)
@@ -127,9 +166,18 @@ class Probes(unittest.TestCase):
 
 
 class ThePinChangeIsTheWayIn(unittest.TestCase):
-    NEW = edit(ANALYSIS, 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333', 'actions/download-artifact@' + OTHER_SHA)
+    CURRENT = edit_job_timeout(ANALYSIS, 'validate', 75)
+    NEW = edit(CURRENT, 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
+               'actions/download-artifact@' + OTHER_SHA)
 
-    def templates(self, current=TEMPLATE, nxt=None):
+    def files(self, **changes):
+        files = real_files()
+        files.pop(NEXT_PATH, None)
+        files.update({ANALYSIS_PATH: self.CURRENT, TEMPLATE_PATH: self.CURRENT})
+        files.update(changes)
+        return files
+
+    def templates(self, current=CURRENT, nxt=None):
         return gate.Templates(current, nxt, TEMPLATE_PATH, NEXT_PATH)
 
     def spoof_with(self, files, templates):
@@ -138,43 +186,43 @@ class ThePinChangeIsTheWayIn(unittest.TestCase):
         return rep
 
     def test_the_workflow_alone_cannot_take_a_new_version(self):
-        rep = self.spoof_with(real_files(**{ANALYSIS_PATH: self.NEW}), self.templates())
+        rep = self.spoof_with(self.files(**{ANALYSIS_PATH: self.NEW}), self.templates())
         self.assertTrue(pin_messages(rep))
 
     def test_a_tools_change_alone_adds_the_next_copy_and_is_green(self):
-        files = real_files(**{NEXT_PATH: self.NEW})
+        files = self.files(**{NEXT_PATH: self.NEW})
         rep = self.spoof_with(files, self.templates())
         self.assertEqual(rep.findings, [])
 
     def test_with_the_next_copy_on_main_the_new_workflow_and_the_old_one_both_pass(self):
-        templates = self.templates(TEMPLATE, self.NEW)
-        self.assertEqual(self.spoof_with(real_files(**{ANALYSIS_PATH: self.NEW}), templates).findings, [])
-        self.assertEqual(self.spoof_with(real_files(), templates).findings, [])
-        third = edit(ANALYSIS, '# v7.0.1', '# v7.0.9')
-        self.assertTrue(pin_messages(self.spoof_with(real_files(**{ANALYSIS_PATH: third}), templates)))
+        templates = self.templates(self.CURRENT, self.NEW)
+        self.assertEqual(self.spoof_with(self.files(**{ANALYSIS_PATH: self.NEW}), templates).findings, [])
+        self.assertEqual(self.spoof_with(self.files(), templates).findings, [])
+        third = edit(self.CURRENT, '# v7.0.1', '# v7.0.9')
+        self.assertTrue(pin_messages(self.spoof_with(self.files(**{ANALYSIS_PATH: third}), templates)))
 
     def test_after_promotion_the_old_version_is_red(self):
         templates = self.templates(self.NEW, None)
-        self.assertEqual(self.spoof_with(real_files(**{ANALYSIS_PATH: self.NEW}), templates).findings, [])
-        self.assertTrue(pin_messages(self.spoof_with(real_files(), templates)))
+        self.assertEqual(self.spoof_with(self.files(**{ANALYSIS_PATH: self.NEW}), templates).findings, [])
+        self.assertTrue(pin_messages(self.spoof_with(self.files(), templates)))
 
     def test_a_new_copy_outside_the_one_shape_is_red_in_the_tools_change(self):
-        for label, text in (('a job that writes', edit_nth(ANALYSIS, JOB_PERMISSIONS, JOB_PERMISSIONS.replace('contents: read', 'contents: write'), 0)),
-                            ('another trigger', edit(ANALYSIS, '    types: [completed]\n', '    types: [completed, requested]\n')),
-                            ('top-level permissions', edit(ANALYSIS, 'permissions: {}\n\n# Runs for main', 'permissions:\n  contents: read\n\n# Runs for main')),
+        for label, text in (('a job that writes', edit_nth(self.CURRENT, JOB_PERMISSIONS, JOB_PERMISSIONS.replace('contents: read', 'contents: write'), 0)),
+                            ('another trigger', edit(self.CURRENT, '    types: [completed]\n', '    types: [completed, requested]\n')),
+                            ('top-level permissions', edit(self.CURRENT, 'permissions: {}\n\n# Runs for main', 'permissions:\n  contents: read\n\n# Runs for main')),
                             ('not readable', 'a: [\n')):
             for path in (NEXT_PATH, TEMPLATE_PATH):
                 with self.subTest(label=label, path=path):
-                    rep = self.spoof_with(real_files(**{path: text}), self.templates())
+                    rep = self.spoof_with(self.files(**{path: text}), self.templates())
                     self.assertTrue(pin_messages(rep, path), rep.findings)
 
     def test_a_template_copy_that_equals_main_is_not_judged_again(self):
-        self.assertEqual(self.spoof_with(real_files(**{TEMPLATE_PATH: TEMPLATE}), self.templates()).findings, [])
+        self.assertEqual(self.spoof_with(self.files(**{TEMPLATE_PATH: self.CURRENT}), self.templates()).findings, [])
 
     def test_no_pinned_copy_on_main_accepts_nothing(self):
-        rep = self.spoof_with(real_files(), gate.Templates(None, None, TEMPLATE_PATH, NEXT_PATH))
+        rep = self.spoof_with(self.files(), gate.Templates(None, None, TEMPLATE_PATH, NEXT_PATH))
         self.assertTrue(any('holds no pinned copy' in m for m in pin_messages(rep)), rep.findings)
-        gone = {k: v for k, v in real_files().items() if k != ANALYSIS_PATH}
+        gone = {k: v for k, v in self.files().items() if k != ANALYSIS_PATH}
         self.assertEqual(self.spoof_with(gone, gate.Templates(None, None, TEMPLATE_PATH, NEXT_PATH)).findings, [])
 
 

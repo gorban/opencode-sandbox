@@ -16,7 +16,9 @@ if str(ROOT) not in sys.path:
 
 from tools.dashboard import gate  # noqa: E402
 from tools.dashboard.tests.gate_support import neg  # noqa: E402
-from tools.dashboard.tests.test_gate_round21 import GATE_SOURCE, REAL, SONAR_CI, advisory, real_ci, tree  # noqa: E402
+from tools.dashboard.tests.test_gate_round21 import (  # noqa: E402
+    GATE_SOURCE, NEXT_TEMPLATE, R5_MODULES, REAL, SONAR_CI, advisory, real_ci, tree,
+)
 
 PR_YML = {'.github/workflows/pr.yml': 'name: pr\non:\n  push:\n    branches: [main]\npermissions: {}\njobs: {}\n'}
 
@@ -39,13 +41,35 @@ def with_paths(*paths, kind='100644'):
     return real_ci(**{'tools/ci/' + p: (kind, b'x = 1\n') for p in paths})
 
 
+def require_closed_listing(test, observed, declared=None):
+    listing = gate.SONAR_CI_LISTING if declared is None else declared
+    actual = gate.sonar_ci_listing(observed)
+    transitioning = observed.get(NEXT_TEMPLATE) is not None
+    test.assertLessEqual(actual.keys(), listing.keys())
+    for path, row in sorted(listing.items()):
+        test.assertIs(type(row), tuple, path)
+        test.assertEqual(len(row), 2, path)
+        current, nxt = row
+        test.assertNotEqual(current, nxt, path)
+        if not transitioning:
+            test.assertIsNotNone(current, path)
+            test.assertIsNone(nxt, path)
+        for kind in row:
+            if kind is not None:
+                test.assertIn(kind, ('file', 'symlink', 'gitlink'), path)
+        if path in R5_MODULES:
+            test.assertTrue(all(kind in (None, 'file') for kind in row), path)
+        if path in actual:
+            test.assertIn(actual[path], row, path)
+        else:
+            test.assertIsNone(current, f'missing current listing {path}')
+    return actual
+
+
 class TheRealTree(unittest.TestCase):
     def test_the_listing_is_the_recursive_listing_of_the_real_tree(self):
         """Staleness: the listing and tools/ci/ hold the same paths with the same types (a new file fails this until it is listed)."""
-        real = gate.sonar_ci_listing(gate.DirTree(ROOT))
-        listed = {p: v[0] for p, v in gate.SONAR_CI_LISTING.items()}
-        self.assertEqual(real, listed, 'regenerate with: gate.py sonar-pins --dir . (or test_gate_sonar_pins_print)\n' + '\n'.join(gate.format_sonar_listing(real)))
-        self.assertTrue(all(v[1] is None for v in gate.SONAR_CI_LISTING.values()), 'no next entry is pending on main')
+        require_closed_listing(self, gate.DirTree(ROOT))
 
     def test_no_listed_or_real_path_is_named_like_a_module_the_pinned_code_uses(self):
         real = gate.DirTree(ROOT)
@@ -125,7 +149,7 @@ class TheProbes(unittest.TestCase):
 
     def test_a_listed_name_of_that_kind_is_still_red(self):
         """Listing such a path cannot admit it: the name rule is not the table."""
-        listing = {**{p: (v[0], None) for p, v in gate.SONAR_CI_LISTING.items()}, 'json.py': ('file', None), 'sonar_exec.so': ('file', None),
+        listing = {**gate.SONAR_CI_LISTING, 'json.py': ('file', None), 'sonar_exec.so': ('file', None),
                    '__pycache__/x.pyc': ('file', None)}
         files = with_paths('json.py', 'sonar_exec.so', '__pycache__/x.pyc')
         rep = gate.Report()
@@ -136,7 +160,7 @@ class TheProbes(unittest.TestCase):
     def test_the_names_the_code_imports_come_from_the_code_in_head(self):
         extra = real_ci(**{SONAR_CI: ('100644', REAL[SONAR_CI][1] + b'\nimport zzmodule\n')})
         extra['tools/ci/zzmodule.py'] = ('100644', b'x = 1\n')
-        listing = {**{p: (v[0], None) for p, v in gate.SONAR_CI_LISTING.items()}, 'zzmodule.py': ('file', None)}
+        listing = {**gate.SONAR_CI_LISTING, 'zzmodule.py': ('file', None)}
         rep = gate.Report()
         gate.check_ci_listing(tree(extra), rep, listing)                         # listed, but the entry imports it and the table does not pin it
         self.assertEqual([f[1] for f in rep.findings], ['tools/ci/zzmodule.py'])
@@ -146,14 +170,38 @@ class TheProbes(unittest.TestCase):
         self.assertEqual(rep.findings, [])
         rep = gate.Report()
         extra2 = real_ci(**{SONAR_CI: ('100644', REAL[SONAR_CI][1] + b'\nimport zzmodule\n'), 'tools/ci/zzmodule/__init__.py': ('100644', b'')})
-        gate.check_ci_listing(tree(extra2), rep, {**{p: (v[0], None) for p, v in gate.SONAR_CI_LISTING.items()}, 'zzmodule/__init__.py': ('file', None)})
+        gate.check_ci_listing(tree(extra2), rep, {**gate.SONAR_CI_LISTING, 'zzmodule/__init__.py': ('file', None)})
         self.assertEqual(len(rep.findings), 1, rep.findings)                    # a package directory of that name is not
         self.assertIn('the pinned code imports', rep.findings[0][2])
 
 
+class StagedListingContract(unittest.TestCase):
+    def test_staged_absence_and_exact_kind_are_admitted_without_widening(self):
+        current = {SONAR_CI: b'VALUE = 0\n', NEXT_TEMPLATE: b'inert fixture marker'}
+        added = 'tools/ci/sonar_go.py'
+        expected = {'sonar_ci.py': ('file', None), 'sonar_go.py': (None, 'file')}
+        self.assertEqual(require_closed_listing(self, tree(current), expected), {'sonar_ci.py': 'file'})
+        present = current | {added: b'VALUE = 1\n'}
+        self.assertEqual(require_closed_listing(self, tree(present), expected),
+                         {'sonar_ci.py': 'file', 'sonar_go.py': 'file'})
+
+        for files, listing in (
+            (present, {'sonar_ci.py': ('file', None)}),
+            (current, expected | {'absent.py': ('file', None)}),
+            (current, expected | {'sonar_go.py': (None, 'invalid')}),
+            (current, expected | {'sonar_go.py': (None, 'symlink')}),
+            (current, expected | {'sonar_go.py': (None, None)}),
+            (current | {added: ('120000', b'target')}, expected),
+            ({SONAR_CI: b'VALUE = 0\n'}, expected),
+        ):
+            with self.subTest(files=tuple(files), listing=listing):
+                with self.assertRaises(AssertionError):
+                    require_closed_listing(self, tree(files), listing)
+
+
 class TheListingIsTheWayIn(unittest.TestCase):
     def listing(self, **rows):
-        base = {p: (v[0], None) for p, v in gate.SONAR_CI_LISTING.items()}
+        base = dict(gate.SONAR_CI_LISTING)
         base.update(rows)
         return base
 
