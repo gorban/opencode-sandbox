@@ -634,6 +634,7 @@ are implemented, with their tests, on `sonar-ci-coverage`.
   default of 80%. Recommended: 100%
   for the two cores, and review again when `tools/dashboard/` joins. The gate is project-wide, so
   pick the value that suits the strictest code it covers.
+- [Standalone archived E1 Node TLS coverage evidence](spikes/k1/e1-node-tls-coverage/README.md) records the native proof and the qualified offline replay.
 - [ ] Bash coverage of `oc-sandbox` and the other shell scripts: **not recommended now**.
   - Pros: the launcher is the largest trust boundary.
   - Cons: tools such as kcov or bashcov would need another pinned toolchain and Sonar's generic
