@@ -26,7 +26,9 @@ COVERAGE_PATH = '.github/workflows/sonar-coverage.yml'
 ANALYSIS_PATH = gate.SONAR_ANALYSIS_PATH
 COVERAGE = (WORKFLOWS / 'sonar-coverage.yml').read_text()
 ANALYSIS = (WORKFLOWS / 'sonar-analysis.yml').read_text()
-TEMPLATE_COPY = (ROOT / 'tools' / 'dashboard' / 'sonar-analysis.yml.template').read_text()
+TEMPLATE_PATH = gate.SONAR_ANALYSIS_TEMPLATE_PATH
+NEXT_PATH = TEMPLATE_PATH + '.next'
+TEMPLATE_COPY = (ROOT / TEMPLATE_PATH).read_text()
 ON_BLOCK = ANALYSIS[ANALYSIS.index('  workflow_run:'):ANALYSIS.index('\npermissions: {}\n')]        # the whole `on:` body of main's consumer (round 28: workflow_run and workflow_dispatch)
 JOB_PERMISSIONS = '    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n'
 SHAPE = 'the trigger must be exactly workflow_run'
@@ -46,8 +48,39 @@ def edit_nth(text, old, new, n):
     return old.join(parts[:n + 1]) + new + old.join(parts[n + 1:])
 
 
+def timeout_anchor(text, job_id):
+    jobs = re.search(r'^jobs:\n(?P<body>.*?)(?=^[^ \n#]|\Z)', text, re.MULTILINE | re.DOTALL)
+    assert jobs is not None
+    blocks = list(re.finditer(rf'^  {re.escape(job_id)}:\n.*?(?=^  [^ \n#]|\Z)',
+                             jobs['body'], re.MULTILINE | re.DOTALL))
+    assert len(blocks) == 1, (job_id, len(blocks))
+    block = blocks[0]
+    timeout = gate.parse_yaml(text)['jobs'][job_id]['timeout-minutes']
+    anchor = f'    timeout-minutes: {timeout}\n'
+    assert block[0].splitlines(keepends=True).count(anchor) == 1, (job_id, anchor)
+    offset = jobs.start('body') + block.start() + block[0].index('\n' + anchor) + 1
+    return offset, anchor
+
+
+def edit_job_timeout(text, job_id, minutes):
+    offset, anchor = timeout_anchor(text, job_id)
+    return text[:offset] + f'    timeout-minutes: {minutes}\n' + text[offset + len(anchor):]
+
+
+def before_job_timeout(text, job_id, lines):
+    offset, _ = timeout_anchor(text, job_id)
+    return text[:offset] + lines + text[offset:]
+
+
+def with_reusable_caller(text, job_id):
+    return before_job_timeout(text, job_id, '    uses: owner/repo/.github/workflows/x.yml@main\n')
+
+
 def real_files(**changes):
-    files = {COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, 'tools/dashboard/sonar-analysis.yml.template': TEMPLATE_COPY, '.github/workflows/pr.yml': 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n'}
+    files = {COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, TEMPLATE_PATH: TEMPLATE_COPY,
+             '.github/workflows/pr.yml': 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n'}
+    if (ROOT / NEXT_PATH).is_file():
+        files[NEXT_PATH] = (ROOT / NEXT_PATH).read_text()
     files.update(changes)
     return files
 
@@ -66,6 +99,21 @@ def only(rep, path):
 
 
 class TheRealFiles(unittest.TestCase):
+    def test_the_reusable_caller_insertion_targets_only_its_named_job(self):
+        record = COVERAGE.replace('jobs:\n', 'jobs:\n  decoy:\n    timeout-minutes: 5\n', 1)
+        timeout = gate.parse_yaml(ANALYSIS)['jobs']['validate']['timeout-minutes']
+        decoy = f'    env:\n      SAMPLE: |\n        timeout-minutes: {timeout}\n'
+        consumer = before_job_timeout(ANALYSIS, 'validate', decoy)
+        insertion = '    uses: owner/repo/.github/workflows/x.yml@main\n'
+        for job, text in (('record', record), ('validate', consumer)):
+            with self.subTest(job=job):
+                expected = gate.parse_yaml(text)
+                expected['jobs'][job]['uses'] = 'owner/repo/.github/workflows/x.yml@main'
+                mutated = with_reusable_caller(text, job)
+                self.assertEqual(gate.parse_yaml(mutated), expected)
+                self.assertEqual(mutated.count(insertion), 1)
+                self.assertEqual(mutated.replace(insertion, '', 1), text)
+
     def test_the_two_files_are_in_the_closed_list_and_the_constants_are_the_stated_shape(self):
         self.assertIn('sonar-coverage.yml', gate.WORKFLOWS_ALLOWED)
         self.assertIn('sonar-analysis.yml', gate.WORKFLOWS_ALLOWED)
@@ -116,8 +164,7 @@ class TheRealFiles(unittest.TestCase):
                                                    '    name: oc-sandbox dashboard-trusted / required\n'),
                 'a dynamic job name': edit(text, '    name: %s\n' % ('Sonar analysis request' if job_id == 'record' else 'Measure coverage'),
                                            '    name: ${{ github.actor }}\n'),
-                'a reusable-workflow caller': edit(text, '    timeout-minutes: %d\n' % (5 if job_id == 'record' else 75),
-                                                   '    uses: owner/repo/.github/workflows/x.yml@main\n    timeout-minutes: 5\n'),
+                'a reusable-workflow caller': with_reusable_caller(text, job_id),
             }
             for label, changed in bad.items():
                 with self.subTest(path=path, case=label):
@@ -125,6 +172,8 @@ class TheRealFiles(unittest.TestCase):
                     self.assertTrue(rep.findings, label)
                     self.assertEqual({f[1] for f in rep.findings}, {path})
                     self.assertIn('WF-SPOOF', {f[0] for f in rep.findings})
+                    if label == 'a reusable-workflow caller':
+                        self.assertIn(('WF-SPOOF', path, f'job {job_id!r} calls a reusable workflow'), rep.findings)
                     self.assertLessEqual({f[0] for f in rep.findings}, {'WF-SPOOF', 'SA-PIN'})       # the pinned file is also red by the pin
 
 
