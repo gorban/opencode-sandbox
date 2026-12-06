@@ -12,6 +12,32 @@ the keys it detects or start with `oc-sandbox -K` to withhold them. Displayed de
 printable ASCII. See the
 [browser security limits](security.md#security-model) before signing in.
 
+## Per-instance loopback address (`127.0.1.N`)
+
+Each instance automatically receives a stable IPv4 loopback address in `127.0.1.2..254` and an in-pod
+`/etc/hosts` alias (`oc-sandbox.internal` for the default instance, `<instance>.oc-sandbox.internal`
+for named instances). Run `oc-sandbox -l` to see each instance's `ADDRESS` and `NAME`.
+
+- Any TCP server listening inside the pod on `127.0.0.1` or `0.0.0.0` (ports `1024..32767`) is
+  automatically reachable from the host on `http://127.0.1.N:<port>` without `-P` mappings and
+  without LAN exposure.
+- Two parallel instances can run servers on the same internal port (for example `:3000`) and each
+  answers only on its own `127.0.1.N` address.
+- **Excluded from automatic forwarding (enforced in both `pasta` and in-pod `nftables`, verified on
+  every start and `-x` attach):**
+  - Mandatory sensitive ports `5432` (Postgres), `9222` (Chromium DevTools), and `8401..8416`
+    (pod-local provider relays). These cannot be overridden.
+  - Default host-service ports `1716`, `3389`, and `5355` (common wildcard-bound desktop daemons).
+    Override with `OC_HOST_EXCLUDED_PORTS=port1,port2` or clear with `OC_HOST_EXCLUDED_PORTS=none`
+    (mandatory ports remain excluded).
+- **Documented limits:**
+  - Ports `>= 32768` (ephemeral range) and privileged host ports `< 1024` are not auto-forwarded;
+    use `-P` for explicit mappings.
+  - `[::1]`-only listeners are not auto-forwarded (listen on `127.0.0.1` or `0.0.0.0`).
+  - Newly bound pod listeners take ~0.4–1.0 s to become reachable on `127.0.1.N`.
+  - Every forwarded port on `127.0.1.N` is reachable by all local host users, and the app inside
+    the pod sees `127.0.0.1` as the client address.
+
 ## Port mapping (`-P`)
 
 ```bash

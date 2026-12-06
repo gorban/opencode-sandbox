@@ -113,14 +113,53 @@ check "Chromium MCP config present"      agent_shell ptest1 'grep -q chrome-devt
 check "instance name in agent env"       [ "$(agent_shell ptest2 'echo $OC_INSTANCE')" = ptest2 ]
 
 echo "same app, same port, both instances"
+addr1=$(host_podman pod inspect oc-ptest1 --format '{{index .Labels "oc.addr"}}')
+addr2=$(host_podman pod inspect oc-ptest2 --format '{{index .Labels "oc.addr"}}')
+check "ptest1 assigned 127.0.1.N ($addr1)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
+check "ptest2 assigned distinct 127.0.1.N ($addr2)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
 for i in ptest1 ptest2; do agent_shell $i "cd /sandbox/wt/$i && nohup python3 echo.py >/dev/null 2>&1 &"; done; sleep 2
 check "ptest1 agent sees its own app"    [ "$(agent_shell ptest1 'curl -s 127.0.0.1:3000' | sed 's|.*>||')" = ptest1 ]
 check "ptest2 agent sees its own app"    [ "$(agent_shell ptest2 'curl -s 127.0.0.1:3000' | sed 's|.*>||')" = ptest2 ]
+check "ptest1 --add-host works in pod"   [ "$(agent_shell ptest1 'curl -s http://ptest1.oc-sandbox.internal:3000' | sed 's|.*>||')" = ptest1 ]
+check "ptest2 --add-host works in pod"   [ "$(agent_shell ptest2 'curl -s http://ptest2.oc-sandbox.internal:3000' | sed 's|.*>||')" = ptest2 ]
+check "host $addr1:3000 -> ptest1 (no -P)" [ "$("${H[@]}" curl -s -m 3 "http://$addr1:3000" | sed 's|.*>||')" = ptest1 ]
+check "host $addr2:3000 -> ptest2 (no -P)" [ "$("${H[@]}" curl -s -m 3 "http://$addr2:3000" | sed 's|.*>||')" = ptest2 ]
+check "in-pod sibling $addr2:3000 rejected from ptest1 (no self-redirect)" ! agent_shell ptest1 "curl -s -m 2 http://$addr2:3000"
 check "host :18181 -> ptest1"            [ "$("${H[@]}" curl -s -m 3 127.0.0.1:18181 | sed 's|.*>||')" = ptest1 ]
 check "host :18182 -> ptest2"            [ "$("${H[@]}" curl -s -m 3 127.0.0.1:18182 | sed 's|.*>||')" = ptest2 ]
 check "host cannot reach pod port 3000 directly" ! "${H[@]}" curl -s -m 2 127.0.0.1:3000
 lan=$("${H[@]}" sh -c "ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p'")
 check "mapped port not on the LAN ($lan)" ! "${H[@]}" curl -s -m 2 "$lan:18181"
+check "auto-forwarded port not on the LAN ($lan:3000)" ! "${H[@]}" curl -s -m 2 "$lan:3000"
+# Sensitive port exclusion proof on $addr1 (9222 DevTools, 5432 Postgres, 8401 & 8416 relays)
+agent_shell ptest1 'python3 -c "import http.server, socketserver, threading
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b\"relay\")
+    def log_message(self, *a): pass
+for p in (8401, 8416):
+    s = socketserver.TCPServer((\"127.0.0.1\", p), H)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+import time; time.sleep(60)" >/dev/null 2>&1 &'
+sleep 2
+check "in-pod 127.0.0.1:8401 positive control answers" [ "$(agent_shell ptest1 'curl -s -m 2 127.0.0.1:8401')" = relay ]
+check "in-pod 127.0.0.1:8416 positive control answers" [ "$(agent_shell ptest1 'curl -s -m 2 127.0.0.1:8416')" = relay ]
+check "host $addr1:9222 DevTools refused" ! "${H[@]}" curl -s -m 2 "http://$addr1:9222/json/version"
+check "host $addr1:5432 Postgres refused" ! "${H[@]}" bash -c "exec 3<>/dev/tcp/$addr1/5432" 2>/dev/null
+check "host $addr1:8401 relay port refused" ! "${H[@]}" curl -s -m 2 "http://$addr1:8401"
+check "host $addr1:8416 relay port refused" ! "${H[@]}" curl -s -m 2 "http://$addr1:8416"
+check "positive control $addr1:3000 still answers" [ "$("${H[@]}" curl -s -m 3 "http://$addr1:3000" | sed 's|.*>||')" = ptest1 ]
+check "Chromium 9222 and Postgres 5432 listen on 127.0.0.1 only" \
+  agent_shell ptest1 'python3 -c "
+rows = open(\"/proc/net/tcp\").read().splitlines()[1:]
+ports = {}
+for r in rows:
+    cols = r.split()
+    if cols[3] != \"0A\": continue
+    ip, p = cols[1].split(\":\")
+    ports.setdefault(int(p, 16), set()).add(ip)
+assert ports.get(9222) == {\"0100007F\"}, ports.get(9222)
+assert ports.get(5432) == {\"0100007F\"}, ports.get(5432)
+"'
 headless_configuration() {
   host_podman container inspect "$1" | python3 -c '
 import json, sys
@@ -165,13 +204,38 @@ check "ptest2 has no docker"             ! agent_shell ptest2 'docker version'
 echo "management"
 "$OCS" -l > $T/ptest.list 2>&1
 check "-l lists both with ports"         sh -c "grep -q '^ptest1 .*18181->3000' $T/ptest.list && grep -q '^ptest2 .*18182->3000,18192->80' $T/ptest.list"
+check "-l lists both with loopback address and hostname" \
+  sh -c "grep -q '^ptest1 .*$addr1 .*ptest1\.oc-sandbox\.internal' '$T/ptest.list' && grep -q '^ptest2 .*$addr2 .*ptest2\.oc-sandbox\.internal' '$T/ptest.list'"
 "$OCS" -n -K -i ptest1 -P 18183:3000 > $T/ptest.refuse 2>&1; rc=$?
 check "port change refused while agent runs" sh -c "[ $rc -ne 0 ] && grep -q 'OpenCode is running' $T/ptest.refuse"
+OC_HOST_EXCLUDED_PORTS=1716,3389,5355,4444 "$OCS" -n -K -i ptest1 > $T/ptest.excl-refuse 2>&1; rc=$?
+check "excluded-port list change refused while agent runs" sh -c "[ $rc -ne 0 ] && grep -q 'OpenCode is running' $T/ptest.excl-refuse"
 chrome_before=$(host_podman container inspect --format '{{.Id}}' oc-ptest2-chromium)
 "$OCS" -n -K -i ptest2 > $T/ptest.rerun 2>&1; rc=$?
 check "rerun without -P keeps the mapping" sh -c "[ $rc -eq 0 ] && ${H[*]} curl -s -m 3 127.0.0.1:18182 | grep -q ptest2"
 check "rerun keeps the headless Chromium container" bash -c '[[ -n $1 && $1 == "$2" ]]' fixture \
   "$chrome_before" "$(host_podman container inspect --format '{{.Id}}' oc-ptest2-chromium)"
+# Deliberate netfilter mismatch (extra rogue table in pod netns) must be detected & refused by -x
+p2_infra=$(host_podman pod inspect --format '{{.InfraContainerID}}' oc-ptest2)
+p2_pid=$(host_podman container inspect --format '{{.State.Pid}}' "$p2_infra")
+"${H[@]}" podman unshare /usr/bin/nsenter -t "$p2_pid" -n /usr/bin/nft add table ip rogue
+"$OCS" -i ptest2 -x > "$T/ptest2.tamper" 2>&1 </dev/null; tamper_rc=$?
+check "-x attach refuses tampered netfilter ruleset" [ "$tamper_rc" -ne 0 ]
+check "-x attach stops pod on netfilter mismatch" [ "$(host_podman container inspect -f '{{.State.Status}}' oc-ptest2-agent 2>/dev/null || echo stopped)" != running ]
+# Stop + start via -n re-applies and verifies nft + pasta while preserving ptest2's address
+host_podman pod stop -t 2 oc-ptest2 >/dev/null 2>&1 || true
+"$OCS" -n -K -i ptest2 > "$T/ptest2.recover" 2>&1; rec_rc=$?
+check "pod stop + start re-applies and verifies netfilter" [ "$rec_rc" -eq 0 ]
+check "...preserves ptest2 loopback address ($addr2)" [ "$(host_podman pod inspect oc-ptest2 --format '{{index .Labels "oc.addr"}}')" = "$addr2" ]
+host_podman run -d --rm --pod oc-ptest2 --name ptest2-probe --entrypoint python3 oc-agent -c '
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"ptest2-back")
+    def log_message(self, *a): pass
+socketserver.TCPServer(("127.0.0.1", 3000), H).serve_forever()' >/dev/null 2>&1 || true
+sleep 2
+check "...and restores forwarding on $addr2:3000" [ "$("${H[@]}" curl -s -m 3 "http://$addr2:3000")" = "ptest2-back" ]
+host_podman rm -f ptest2-probe >/dev/null 2>&1 || true
 host_podman stop -t 2 oc-ptest1-agent >/dev/null 2>&1
 "$OCS" -n -K -i ptest1 -P 18183:3000 > $T/ptest.change 2>&1; rc=$?
 check "port change after agent exits"    [ $rc -eq 0 ]
@@ -180,6 +244,7 @@ check "...keeps docker-in-docker"        [ "$(host_podman container inspect -f '
 check "...old host port gone"            ! "${H[@]}" curl -s -m 2 127.0.0.1:18181
 "$OCS" -d -i ptest1 > /dev/null 2>&1
 check "-d -i removes only that instance" sh -c "! ${H[*]} podman pod exists oc-ptest1 && ${H[*]} podman pod exists oc-ptest2 && ${H[*]} podman pod exists oc"
+check "...and cleans ptest1 pasta override" [ ! -e "${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox/net/pasta-oc-ptest1.conf" ]
 check "...and keeps its volumes"         host_podman volume exists oc-ptest1-pg
 
 echo; echo "$pass passed, $fail failed"

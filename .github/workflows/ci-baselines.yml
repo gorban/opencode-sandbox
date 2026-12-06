@@ -23,7 +23,7 @@ jobs:
     name: Python coverage baseline
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 115
     permissions:
       contents: read
     steps:

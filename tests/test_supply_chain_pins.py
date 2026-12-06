@@ -325,12 +325,23 @@ if args[:2] == ["volume", "exists"] or args[:2] == ["volume", "create"]:
     sys.exit(0)
 if args[:2] == ["pod", "exists"]:
     sys.exit(1)
+if args[:2] == ["pod", "inspect"]:
+    if "--format" in args and "InfraContainerID" in args[args.index("--format") + 1]:
+        print("1" * 64); sys.exit(0)
+    sys.exit(0)
 if args[:2] == ["container", "exists"]:
     sys.exit(1)
 if args[:2] == ["container", "inspect"]:
-    if "--format" in args and "{{{{.State.Status}}}}" in args:
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "State.Pid" in fmt:
+        print("4242"); sys.exit(0)
+    if "SandboxKey" in fmt:
+        print("/run/user/1000/netns/stub"); sys.exit(0)
+    if "{{{{.State.Status}}}}" in fmt:
+        if args[-1] == "1" * 64:
+            print("running"); sys.exit(0)
         sys.exit(1)
-    if "--format" in args and "oc.chrome.mode" in args[args.index("--format") + 1]:
+    if "oc.chrome.mode" in fmt:
         print("running headless " + hashlib.sha256(b"oc-chromium").hexdigest()); sys.exit(0)
     print(args[-1], "tok"); sys.exit(0)
 if args[0] == "create":
@@ -382,7 +393,28 @@ sys.exit(0)
         copy_dir.mkdir(mode=0o700, exist_ok=True)
         for helper in ("oc-bridge.py", "oc-bridge-unit.py", "oc-launch-recovery.py", "oc-setup-lock.py",
                        "oc-opencode-run.py", "oc-opencode-update.py", "oc-opencode-supervisor.py"):
-            shutil.copy2(ROOT / helper, copy_dir / helper)
+            dst = copy_dir / helper
+            if dst.exists():
+                dst.unlink()
+            shutil.copyfile(ROOT / helper, dst)
+            dst.chmod(0o644)
+        tools_dst = copy_dir / "tools"
+        tools_dst.mkdir(mode=0o700, exist_ok=True)
+        (tools_dst / "oc_net.py").write_text(
+            "import os, pathlib, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'excluded-ports': print('5432,9222')\n"
+            "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+            "elif cmd == 'hold-lock':\n"
+            "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+            "elif cmd == 'write-pasta':\n"
+            "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+            "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+            encoding="utf-8",
+        )
+        (tools_dst / "oc_net.py").chmod(0o644)
         launcher_text = (ROOT / "oc-sandbox").read_text(encoding="utf-8")
         needle = "account_home = pwd.getpwuid(os.geteuid()).pw_dir"
         self.assertIn(needle, launcher_text)
@@ -395,8 +427,9 @@ sys.exit(0)
         full_env = dict(env)
         if extra_env:
             full_env.update(extra_env)
+        target = script or self._prepare_unmanaged_launcher(Path(env["HOME"]).parent)
         return subprocess.run(
-            ["bash", str(script or (ROOT / "oc-sandbox")), *args],
+            ["bash", str(target), *args],
             env=full_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
         )
 

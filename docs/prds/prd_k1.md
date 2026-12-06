@@ -691,6 +691,21 @@ Change this list together with the matching item in
    publisher qualification is not a prerequisite.
 7. A separate PR adds `tools/dashboard/` to the measured scope.
 
+### TypeScript coverage dependency order
+
+- [ ] Use the [Slice 1 `registries-only` relay route](prd_l1a.md#ordering-and-cross-links) when it
+      is qualified for the token-free coverage runner. If qualified before the temporary fetch
+      lands, ship coverage using the relay and skip the fetch exception.
+- [ ] If the relay is still pending, the operator authorized a temporary fetch on 2026-12-03
+      for the existing [UI contract harness lockfile](spikes/m/ui-contract/harness/package-lock.json).
+      The token-free job may fetch only the pinned npm tarballs on `registry.npmjs.org`, verify
+      each SHA-512 integrity digest, and reject off-registry redirects. Installation and tests run
+      offline. [M Wave 0](prd_m.md#wave-0-egress-relay) records the separate scope of this decision.
+- [ ] If the temporary fetch lands first, [the Slice 1 migration](prd_l1a.md#ordering-and-cross-links)
+      owns switching this job to the relay and removing temporary fetch code, cache staging, and
+      the CI exception in that change. Keep the offline test and per-file coverage checks through
+      the migration.
+
 ## 5 · Restrictions on new workflows
 
 Read with GET requests only, on 2026-11-30. Recheck before the implementing PR and again at

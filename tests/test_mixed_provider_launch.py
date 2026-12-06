@@ -961,6 +961,23 @@ class PublicCliConfigEntryTests(unittest.TestCase):
         # Keep the recovery helper confined to this scratch checkout so a test
         # cannot reach host Podman through the production recovery dispatcher.
         recovery = checkout / "oc-launch-recovery.py"
+        (checkout / "tools").mkdir(mode=0o700, exist_ok=True)
+        oc_net_stub = checkout / "tools" / "oc_net.py"
+        oc_net_stub.write_text(
+            "import os, pathlib, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'excluded-ports': print('5432,9222')\n"
+            "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+            "elif cmd == 'hold-lock':\n"
+            "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+            "elif cmd == 'write-pasta':\n"
+            "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+            "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+            encoding="utf-8",
+        )
+        oc_net_stub.chmod(0o644)
         recovery.write_text(
             """import json
 import pathlib
@@ -1065,11 +1082,15 @@ case "$1 $2" in
   "pod exists") exit 1 ;;
   "pod inspect")
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
-    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
+    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v2|addr=127.0.1.2|excl=5432,9222|"; exit 0; fi
+    if [[ "$*" == *"{{.InfraContainerID}}"* ]]; then echo "{'1' * 64}"; exit 0; fi
     if [[ "$*" == *"{{.Id}}"* ]]; then echo "{'f' * 64}"; exit 0; fi
     exit 0 ;;
   "container exists") exit 1 ;;
   "container inspect")
+    if [[ "$*" == *".State.Pid"* ]]; then echo "4242"; exit 0; fi
+    if [[ "$*" == *".NetworkSettings.SandboxKey"* ]]; then echo "/run/user/1000/netns/stub"; exit 0; fi
+    if [[ "$*" == *".State.Status"* && "${{@: -1}}" == "{'1' * 64}" ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *"{{.Pod}}"* ]]; then echo "{'f' * 64}"; exit 0; fi
     exit 1 ;;
   "run "*) exit 0 ;;

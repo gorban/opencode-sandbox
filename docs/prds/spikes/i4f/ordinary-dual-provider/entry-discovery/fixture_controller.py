@@ -65,9 +65,9 @@ def _no_charge_row(kind, label, model, display_scope):
 _UNFILTERED_CATALOG = DiscoveryCatalog(
     (
         _no_charge_row("openai", "personal", "Model-common", "openai/personal"),
+        _no_charge_row("claude", "work", "model-common", "claude/work"),
         _no_charge_row("google", "personal", "model-common", "google/personal"),
         _no_charge_row("openai", "personal", "model-common", "openai/personal"),
-        _no_charge_row("claude", "work", "model-common", "work"),
     ),
     (
         DiscoveryExclusion("openai", "disabled", DiscoveryExclusionReason.DISABLED),

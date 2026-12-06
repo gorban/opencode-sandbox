@@ -41,7 +41,9 @@ from tools.dashboard.toolchain import CheckError  # noqa: E402
 
 KINDS = ('userspace', 'browsers')
 PODMAN = '/usr/bin/podman'
-HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
+NETWORK_NONE = '--network=none'
+BUILD_ARG_FLAG = '--build-arg'
+HostResult = collections.namedtuple('HostResult', 'status stdout stderr cleanup_targets', defaults=((),))
 
 IMAGES_LOCK = 'images.lock'
 PLAYWRIGHT_LOCK = 'playwright-image.lock'
@@ -190,7 +192,7 @@ def build_args(kind, lock=None, playwright_lock=None):
         pairs.append(('PLAYWRIGHT_VERSION', (playwright_lock or read_playwright_lock_file())['playwright_version']))
     words = []
     for key, value in pairs:
-        words += ['--build-arg', f'{key}={value}']
+        words += [BUILD_ARG_FLAG, f'{key}={value}']
     return words
 
 
@@ -776,16 +778,18 @@ def verify(kind, *, host, directory=None, lock=None, playwright_lock=None):
 # ---------------------------------------------------------------------------------------------
 # build
 
-def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, iidfile=None):
-    """The `podman build` arguments (without the podman path). No mount, no repository, no HOME, and no network: `--network=none`, the one network any box of
-    this lane may have until the egress relay lands (docs/prds/prd_l1.md; the relay PR brings the build network it needs)."""
+def build_argv(kind, *, containerfile, context, tag, lock=None, playwright_lock=None, iidfile=None,
+               network=NETWORK_NONE, proxy_args=(), canary_args=()):
+    """The `podman build` arguments (without the podman path). Defaults to `--network=none`; when launched by
+    `box.py image build`, `network` is `--network=ns:<recorded-build-shim>` and `proxy_args` points only at the
+    shim's loopback port inside that `--network=none` namespace."""
     # `--layers=false`: no intermediate image per instruction. Podman's default keeps one, and a build that fails midway (the canary, a lock
     # mismatch) leaves them all with no image to remove them through. The tree and the config the checks compare are those of a layered build; the
     # image ID differs (nothing pins one: images.lock holds none, images.json records the ID of the build it came from).
-    return ['build', '--pull=never', '--no-cache', '--layers=false', '--network=none', '--no-hosts', '--http-proxy=false',
+    return ['build', '--pull=never', '--no-cache', '--layers=false', network, '--no-hosts', '--http-proxy=false',
             *(['--iidfile', str(iidfile)] if iidfile else []),
             '--label', f'oc-dashboard-image={kind}', '--tag', tag, '--file', str(containerfile),
-            *build_args(kind, lock, playwright_lock), str(context)]
+            *build_args(kind, lock, playwright_lock), *proxy_args, *canary_args, str(context)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1023,9 +1027,22 @@ class Created:
     """Images made by this run, removed again unless the run succeeds."""
 
     def __init__(self, host):
-        self.host, self.ids, self.tags = host, [], []
+        self.host, self.ids, self.tags, self.cleanup_targets, self.failed_cleanup = host, [], [], [], []
 
     def remove(self, ids=None):
+        if ids is None:
+            remaining = []
+            for target in self.cleanup_targets:
+                removed = False
+                try:
+                    result = self.host.podman(['rmi', target], timeout=300)
+                    removed = getattr(result, 'status', 1) == 0
+                except Exception:
+                    removed = False
+                if not removed:
+                    remaining.append(target)
+            self.cleanup_targets = remaining
+            self.failed_cleanup = list(remaining)
         for image in list(ids if ids is not None else self.ids):
             try:
                 # never --force: Podman then refuses while another name or a container holds the image, and the host
@@ -1037,15 +1054,28 @@ class Created:
                 self.ids.remove(image)
 
 
-def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created):
-    tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{secrets.token_hex(6)}"
+def build_one(kind, host, *, context, containerfile, lock, playwright_lock, created,
+              build_network=NETWORK_NONE, build_proxy_args=(), canary_args=()):
+    token = secrets.token_hex(6)
+    tag = f"{tag_for(kind).rsplit(':', 1)[0]}:build-{token}"
     created.tags.append(tag)
-    # the image ID of this build comes from --iidfile, a file next to the Containerfile that only this build writes
-    iidfile = containerfile.with_suffix('.iid')
-    result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
-                                    playwright_lock=playwright_lock, iidfile=iidfile), timeout=BUILD_TIMEOUT, cwd=str(context))
-    identifier = inspect_id(host, tag)
+    # the image ID of this build comes from a fresh per-attempt --iidfile inside the 0o700 build context;
+    # the Podman guard owns and retires that attempt's IID file only after proving directory and file custody
+    iidfile = context / f'build-{token}.iid'
+    try:
+        result = host.podman(build_argv(kind, containerfile=containerfile, context=context, tag=tag, lock=lock,
+                                        playwright_lock=playwright_lock, iidfile=iidfile,
+                                        network=build_network, proxy_args=build_proxy_args, canary_args=canary_args),
+                             timeout=BUILD_TIMEOUT, cwd=str(context))
+    except BaseException as exc:
+        cleanup_targets = getattr(exc, 'cleanup_targets', ())
+        if cleanup_targets:
+            created.cleanup_targets.extend(cleanup_targets)
+        raise
+    if result.status != 0:
+        created.cleanup_targets.extend(getattr(result, 'cleanup_targets', ()) or (tag,))
     host_ok(result, f'podman build of the {kind} image')
+    identifier = inspect_id(host, tag)
     if identifier is None:
         raise CheckError('The built image has no ID')
     if identifier in SEEN_IMAGE_IDS:
@@ -1350,11 +1380,42 @@ def _build_record(kind, first, version):
     return record
 
 
-def _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created):
+BuildEgress = collections.namedtuple('BuildEgress', 'network proxy_args canary', defaults=(NETWORK_NONE, (), False))
+
+
+def _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created,
+                       egress=None):
+    egress = egress or BuildEgress()
+    attempts = builds or (2 if kind == 'browsers' else 1)
     results = []
-    for _attempt in range(builds or (2 if kind == 'browsers' else 1)):
+    if egress.canary:
+        limit = attempts * BUILD_TIMEOUT + 600
+        with CanaryListener(host, context, limit=limit) as listener:
+            if any(arg.endswith(f':{listener.port}') for arg in egress.proxy_args):
+                raise CheckError(f'Host canary listener port {listener.port} collided with build egress shim port')
+            canary_args = (BUILD_ARG_FLAG, 'NETWORK_CANARY=required', BUILD_ARG_FLAG, f'CANARY_PORT={listener.port}',
+                           BUILD_ARG_FLAG, f'CANARY_NONCE={listener.nonce}')
+            for _attempt in range(attempts):
+                listener.require_running(BUILD_TIMEOUT)
+                identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
+                                             playwright_lock=arguments, created=created,
+                                             build_network=egress.network, build_proxy_args=egress.proxy_args,
+                                             canary_args=canary_args)
+                outcome = examine(kind, host, identifier, values, playwright_version=version,
+                                  browsers_json=browsers_json, initialize=initialize)
+                outcome['id'] = identifier
+                results.append(outcome)
+            hits = listener.finish()
+            lost = listener.lost()
+            if lost is not None:
+                raise CheckError(lost)
+            if hits:
+                raise CheckError(f'The build box reached the host canary listener ({len(hits)} connection(s))')
+        return results
+    for _attempt in range(attempts):
         identifier, _tag = build_one(kind, host, context=context, containerfile=containerfile, lock=lock,
-                                     playwright_lock=arguments, created=created)
+                                     playwright_lock=arguments, created=created,
+                                     build_network=egress.network, build_proxy_args=egress.proxy_args)
         outcome = examine(kind, host, identifier, values, playwright_version=version,
                           browsers_json=browsers_json, initialize=initialize)
         outcome['id'] = identifier
@@ -1363,13 +1424,9 @@ def _build_and_examine(kind, host, context, containerfile, lock, arguments, valu
 
 
 def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browsers_json=None, modules=None,
-          initialize=False, builds=None, inventory=None):
-    """Build `kind` with no network, check it against its lock, record it in images.json and return the record.
-
-    No networked step runs until the egress relay lands (docs/prds/prd_l1.md), so this module starts nothing networked: the build is `--network=none` (the
-    Containerfiles need packages, so a real build fails at its apt step), the base is never pulled (`--pull=never`: it must be there already), and no canary
-    listener is started (there is no network for it to guard). `box.py image build` refuses before it calls this. The relay PR brings the build network and
-    its check; what is left here is the part that judges an image against its lock, which it will use."""
+          initialize=False, builds=None, inventory=None, egress=None):
+    """Build `kind` (default `--network=none`; or through a recorded confined `oc_egress` build shim netns when
+    launched by `box.py image build`), check it against its lock, record it in images.json and return the record."""
     from tools.dashboard import box
     if kind not in KINDS:
         raise CheckError(f'Unknown image kind {ascii(kind)}')
@@ -1402,7 +1459,8 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         os.chmod(containerfile, 0o600)
         if inputs is not None:
             prepare_browsers_context(context, directory=directory, modules=inputs['modules'], inventory=inputs['inventory'])
-        results = _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created)
+        results = _build_and_examine(kind, host, context, containerfile, lock, arguments, values, version, browsers_json, initialize, builds, created,
+                                     egress=egress)
         first = results[0]
         for other in results[1:]:
             _equal_builds(first, other)
@@ -1422,10 +1480,16 @@ def build(kind, *, host, directory=None, lock=None, playwright_lock=None, browse
         return record
     except BaseException:
         created.remove()
+        if created.failed_cleanup:
+            sys.stderr.write(
+                'images.py: warning: failed to retire build cleanup targets: '
+                + ', '.join(created.failed_cleanup) + '\n'
+            )
         raise
     finally:
         shutil.rmtree(context, ignore_errors=True)
         containerfile.unlink(missing_ok=True)
+        containerfile.with_suffix('.iid').unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------------------------

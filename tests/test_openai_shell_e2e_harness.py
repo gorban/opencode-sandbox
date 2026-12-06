@@ -576,6 +576,22 @@ class TestAmbientFdImmunity(unittest.TestCase):
                 dst = launcher_dir / fname
                 dst.write_bytes((REPO_ROOT / fname).read_bytes())
                 os.chmod(dst, 0o755 if fname == FILE_OC_SANDBOX else 0o644)
+            (launcher_dir / "tools").mkdir(mode=0o700)
+            (launcher_dir / "tools" / "oc_net.py").write_text(
+                "import os, pathlib, sys\n"
+                "cmd = sys.argv[1]\n"
+                "if cmd == 'excluded-ports': print('5432,9222')\n"
+                "elif cmd == 'hostname': print('oc-sandbox.internal' if sys.argv[2] == 'default' else f'{sys.argv[2]}.oc-sandbox.internal')\n"
+                "elif cmd == 'hold-lock':\n"
+                "    print(f'LOCKED {os.getpid()} 1', flush=True)\n"
+                "    sys.stdin.read()\n"
+                "elif cmd == 'allocate-addr': print('127.0.1.2')\n"
+                "elif cmd == 'write-pasta':\n"
+                "    p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True)\n"
+                "    c = p / f'pasta-{sys.argv[3]}.conf'; c.write_text('[network]\\n'); print(c)\n",
+                encoding="utf-8",
+            )
+            os.chmod(launcher_dir / "tools" / "oc_net.py", 0o644)
 
             # Capture both framed launcher requests without using a real supervisor or provider.
             spec_out = td / "emitted_spec.json"
@@ -657,13 +673,17 @@ case "$1 $2" in
       exit 0
     fi
     if [[ "$*" == *"{{{{.Id}}}}"* ]]; then echo "{TEST_HEX_C}"; exit 0; fi
+    if [[ "$*" == *"{{{{.InfraContainerID}}}}"* ]]; then echo "{('1' * 64)}"; exit 0; fi
     if [[ "$*" == *"oc.ports"* ]]; then echo ""; exit 0; fi
     if [[ "$*" == *"PortBindings"* ]]; then echo "{{}}"; exit 0; fi
-    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v1|"; exit 0; fi
+    if [[ "$*" == *"oc.podcfg"* ]]; then echo "v2|addr=127.0.1.2|excl=5432,9222|"; exit 0; fi
     exit 0 ;;
   "container exists") exit 1 ;;
   "container inspect")
     target="${{@: -1}}"
+    if [[ "$*" == *".State.Pid"* ]]; then echo "4242"; exit 0; fi
+    if [[ "$*" == *".NetworkSettings.SandboxKey"* ]]; then echo "/run/user/1000/netns/stub"; exit 0; fi
+    if [[ "$*" == *".State.Status"* && "$target" == "{('1' * 64)}" ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *".State.Status"* && "$target" == *-chromium ]]; then echo "running"; exit 0; fi
     if [[ "$*" == *".Image"* && "$target" == *-chromium ]]; then echo "{TEST_HEX_A}"; exit 0; fi
     if [[ "$*" == *"{{{{.Pod}}}}"* && "$target" == *-chromium ]]; then echo "{TEST_HEX_C}"; exit 0; fi

@@ -32,6 +32,7 @@ import pathlib
 import pwd
 import re
 import secrets
+import select
 import shutil
 import signal
 import stat
@@ -53,6 +54,25 @@ if str(REPO_ROOT) not in sys.path:
 CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
+EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
+RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
+EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
+EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
+RELAY_NAME_PREFIX = 'oc-dashboard-relay-'
+SHIM_NAME_PREFIX = 'oc-dashboard-shim-'
+NETWORK_PREFIX = '--network='
+WORK_MOUNT = '/work'
+NPM_NO_WORKSPACES = '--workspaces=false'
+IGNORE_SCRIPTS_FLAG = '--ignore-scripts'
+STEP_REFRESH_INSTALL = 'refresh-install'
+STEP_CANARY_RELAY = 'canary-relay'
+SCRATCH_EGRESS_KIND = 'scratch-egress'
+SECCOMP_OPT_PREFIX = 'seccomp='
+LABEL_LEVEL_PREFIX = 'label=level:'
+PROC_PREFIX = '/proc/'
+NETNS_SUFFIX = '/ns/net'
+BUILD_PROXY_KEYS = ('http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY')
+BUILD_NOPROXY_KEYS = ('no_proxy', 'NO_PROXY')
 CANARY_LISTENER_SHA256 = 'a0242889c42e849bb712142cae78119b235575322e4ced069467bf51b93f071f'
 TREEHASH_SHA256 = 'aa96563f3b881f3d9ee85aac4ae6d40dbd1eae32a8b70d9143ccb8056322ac60'
 
@@ -102,18 +122,18 @@ TREEHASH_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'treehash.py'
 DOCS_DIR = 'apps/dashboard/svelte-docs'
 APP_REL = ('apps', 'dashboard')
 
-# No box has a network (operator decision, "refuse networked steps for now"). The pasta network had no outbound filter (three independent reviews, and supervised run 6g showed a box reaching the
-# host); a common egress relay, shared with the opencode sandboxes, is planned separately (docs/prds/prd_l1.md) and lands in a later PR. Until it does, no networked step runs: the three steps that
-# had the pasta network (`resolve`, `refresh-install`, `canary-pasta`) are not in the step table and are refused by name here, the guard admits `--network=none` and nothing else (a build included),
-# `box.py image build` and `box.py refresh-docs` refuse before they start, and there is no flag or environment variable that re-enables any of it. Nothing of the pasta machinery (outbound
-# binding, the default-route detection, the canary's pasta box and its wildcard listener) is kept in THIS file: the relay PR will bring the network it needs, and a network of this lane is a thing to be built
-# and reviewed again, not to be found here. images.py (S1) no longer names a build network or pulls a base: its build is `--network=none` and its `CanaryListener` is started by nothing. The refusals here do not
-# depend on that and stay until the relay PR replaces them: the word images.py used to write (`IMAGE_BUILD_NETWORK`) is refused by `refuse_networked_build` and the guard, `pull` is refused by the guard and by
-# `check_host_podman`, and `HostRunner.canary_listener` (the pinned listener images.py's class asks for) runs no code but that one.
+# Direct network access is refused; reviewed egress relay paths are permitted (docs/prds/prd_l1.md).
+# The pasta network had no outbound filter (three independent reviews, and supervised run 6g showed a box reaching
+# the host), so every box runs with `--network=none`. Relayed steps (`resolve`, `refresh-install`, `canary-relay`)
+# reach only their closed per-step allowlists through a confined Placement 4-D `oc_egress` relay over a mounted
+# Unix socket and pinned loopback shim, and `box.py image build` uses a `--network=none` build-shim container whose
+# pinned netns FD (`--network=ns:/proc/self/fd/<fd>`) is the only non-`none` build network the guard admits.
+# Direct pasta, `canary-pasta`, `pull`, `IMAGE_BUILD_NETWORK`, and unrecorded `ns:` networks remain refused with
+# one message; no flag or environment variable re-enables direct box networking.
 NETWORK_NONE = '--network=none'
-NETWORKED_STEPS = ('resolve', 'refresh-install', 'canary-pasta')
-NETWORKED_REFUSAL = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the pasta network has no outbound filter, so a box with a network could reach the host and its '
-                     'services; every box runs with --network=none for now')
+NETWORKED_STEPS = ('canary-pasta',)
+NETWORKED_REFUSAL = ('direct network access is refused; reviewed egress relay paths are permitted (docs/prds/prd_l1.md): '
+                     'the pasta network has no outbound filter, so boxes run with --network=none')
 
 
 def refuse_networked(what=''):
@@ -693,7 +713,21 @@ os.close(top)
 os.rmdir(name, dir_fd=root)
 '''
 REMOVER_CODE_SHA256 = hashlib.sha256(REMOVER_CODE.encode('utf-8')).hexdigest()
-_CODE_HASHES = types.MappingProxyType({'canary': CANARY_LISTENER_SHA256, 'treehash': TREEHASH_SHA256, 'remover': REMOVER_CODE_SHA256})
+EGRESS_HOST_PROBE_CODE = (
+    "import json, os\n"
+    "st = os.stat('/proc/self/ns/net')\n"
+    "with open('/proc/self/uid_map', encoding='ascii') as f:\n"
+    "    parts = f.readline().split()\n"
+    "uid = int(parts[1]) if len(parts) == 3 and parts[0] == '0' and parts[2] == '1' else -1\n"
+    "print(json.dumps({'dev': st.st_dev, 'ino': st.st_ino, 'uid': uid}))"
+)
+EGRESS_HOST_PROBE_SHA256 = hashlib.sha256(EGRESS_HOST_PROBE_CODE.encode('utf-8')).hexdigest()
+_CODE_HASHES = types.MappingProxyType({
+    'canary': CANARY_LISTENER_SHA256,
+    'treehash': TREEHASH_SHA256,
+    'remover': REMOVER_CODE_SHA256,
+    'host_probe': EGRESS_HOST_PROBE_SHA256,
+})
 
 
 class _Registry:
@@ -704,6 +738,8 @@ class _Registry:
     def __init__(self):
         self.lock = threading.RLock()
         self.names, self.containers, self.images, self.tags = set(), set(), set(), set()
+        self.reap_only = set()
+        self.cleanup_images = set()
         self.scratch = {}
         self.fake = None
         self.observers = []
@@ -711,6 +747,11 @@ class _Registry:
         self.node_roots = {}
         self.config_paths = set()
         self.read_dirs = set()
+        self.build_netns = {}
+        self.egress_images = set()
+        self.egress_cids = {}
+        self.egress_name_cids = {}
+        self.verified_egress = {}
         self.subjects = set()
         self.expect_latch = False
         self.latched = []
@@ -732,13 +773,16 @@ def isolated_registry(keep_fake=False, expect_latch=False):
     try:
         yield _REGISTRY
     finally:
+        for binding in _REGISTRY.build_netns.values():
+            _close_netns_binding(binding)
         _REGISTRY = previous
 
 
 def registry_contents():
     """A read-only copy of what is recorded (for tests that assert on it)."""
     with _REGISTRY.lock:
-        return {'names': frozenset(_REGISTRY.names), 'containers': frozenset(_REGISTRY.containers),
+        reap_cids = {ref for ref in _REGISTRY.reap_only if CONTAINER_ID.fullmatch(ref)}
+        return {'names': frozenset(_REGISTRY.names), 'containers': frozenset(_REGISTRY.containers | reap_cids),
                 'images': frozenset(_REGISTRY.images), 'tags': frozenset(_REGISTRY.tags),
                 'scratch': frozenset(_REGISTRY.scratch)}
 
@@ -754,6 +798,12 @@ def _record_container(*refs):
                 guard_refuse(f'{ascii(ref)} is neither one of this lane\'s container names nor a 64-hex container ID')
 
 
+def _record_reap_container(*refs):
+    """Record validated reaper-discovered container names/IDs with removal-only authority (never start/init/commit)."""
+    with _REGISTRY.lock:
+        _REGISTRY.reap_only.update(refs)
+
+
 def record_read_path(kind, name, path):
     """The one way a host `cat` or `ls` gets a path: the OCI config.json (kind `config`) that `podman inspect` of the container `name`
     named, or a directory (kind `dir`) its config named; `name` must be a container this process created (Podman confirmed)."""
@@ -763,6 +813,239 @@ def record_read_path(kind, name, path):
         if name not in _REGISTRY.names:
             guard_refuse('only the files of a container this process created are read')
         (_REGISTRY.config_paths if kind == 'config' else _REGISTRY.read_dirs).add(path)
+
+
+_BUILD_NETNS_PATH = re.compile(rf'/run/user/{_TRUSTED["uid"]}/netns/netns-[0-9a-f-]+')
+_SHIM_CONTAINER_NAME = re.compile(re.escape(SHIM_NAME_PREFIX) + HEX32)
+_RELAY_CONTAINER_NAME = re.compile(re.escape(RELAY_NAME_PREFIX) + HEX32)
+_MCS_OPT_RE = re.compile(r'^label=level:(s0:c(\d{1,4}),c(\d{1,4}))$', re.ASCII)
+
+
+def _build_netns_key(document, name):
+    """Extract and validate `SandboxKey` from a running `--network=none` build shim inspect document."""
+    if not isinstance(document, dict) or document.get('Name') != name:
+        guard_refuse('the inspect document is not the build egress shim container')
+    host_cfg = document.get('HostConfig') or {}
+    state = document.get('State') or {}
+    net_settings = document.get('NetworkSettings') or {}
+    if host_cfg.get('NetworkMode') != 'none' or state.get('Running') is not True:
+        guard_refuse('the build egress shim must be a running --network=none container')
+    pid = state.get('Pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        guard_refuse('the build egress shim has no running PID')
+    key = net_settings.get('SandboxKey')
+    if not isinstance(key, str) or not _abs_path(key):
+        guard_refuse('the build egress shim has no valid SandboxKey path')
+    if key != f'{PROC_PREFIX}{pid}{NETNS_SUFFIX}' and not _BUILD_NETNS_PATH.fullmatch(key):
+        if _REGISTRY.fake is None:
+            guard_refuse('the build egress shim SandboxKey is not a valid container netns path')
+        checked_scratch_path(key)
+    return key
+
+
+@dataclasses.dataclass(frozen=True)
+class _BuildNetnsBinding:
+    key: str
+    port: int
+    name: str
+    cid: str
+    pid: int
+    start_ticks: int | None
+    pidfd: int
+    netns_fd: int
+    netns_dev: int
+    netns_ino: int
+
+
+def _is_egress_container_name(name):
+    return isinstance(name, str) and bool(_RELAY_CONTAINER_NAME.fullmatch(name) or _SHIM_CONTAINER_NAME.fullmatch(name))
+
+
+def _invalidate_egress_receipt(target):
+    with _REGISTRY.lock:
+        name = _REGISTRY.egress_cids.get(target)
+        if name is not None:
+            if _REGISTRY.egress_name_cids.get(name) == target:
+                _REGISTRY.egress_name_cids.pop(name, None)
+            if _REGISTRY.verified_egress.get(name) == target:
+                _REGISTRY.verified_egress.pop(name, None)
+        elif _is_egress_container_name(target):
+            _REGISTRY.egress_name_cids.pop(target, None)
+            _REGISTRY.verified_egress.pop(target, None)
+
+
+def _close_netns_binding(binding):
+    for fd in (binding.pidfd, binding.netns_fd):
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _pidfd_readable(pidfd):
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def _open_build_netns_fds(key, pid, host_netns_id):
+    pidfd = netns_fd = -1
+    transferred = False
+    proc_ns_path = f'{PROC_PREFIX}{pid}{NETNS_SUFFIX}'
+    try:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+            netns_fd = os.open(key, os.O_RDONLY | os.O_CLOEXEC)
+            fst = os.fstat(netns_fd)
+            st = os.stat(key)
+            proc_st = os.stat(proc_ns_path)
+            self_st = os.stat(f'{PROC_PREFIX}self{NETNS_SUFFIX}')
+            ticks = _start_ticks(pid)
+            alive = not _pidfd_readable(pidfd)
+        except (OSError, ValueError) as exc:
+            guard_refuse(f'could not pin build egress shim namespace: {exc.__class__.__name__}')
+        ns_id = (fst.st_dev, fst.st_ino)
+        if not alive or ticks is None or (st.st_dev, st.st_ino) != ns_id or (proc_st.st_dev, proc_st.st_ino) != ns_id:
+            guard_refuse('the build egress shim exited or its SandboxKey does not match /proc/<pid>/ns/net')
+        if ns_id == (self_st.st_dev, self_st.st_ino) or (host_netns_id is not None and ns_id == host_netns_id):
+            guard_refuse('the build egress shim namespace matches the host network namespace')
+        transferred = True
+        return ticks, pidfd, netns_fd, fst.st_dev, fst.st_ino
+    finally:
+        if not transferred:
+            _close_netns_binding(_BuildNetnsBinding(key, 0, '', '', pid, None, pidfd, netns_fd, 0, 0))
+
+
+def _netns_pid_alive(binding):
+    if binding.pidfd < 0:
+        return True
+    try:
+        if _pidfd_readable(binding.pidfd):
+            return False
+    except (OSError, ValueError):
+        return False
+    return _start_ticks(binding.pid) == binding.start_ticks
+
+
+def _netns_inode_matches(binding):
+    if binding.netns_fd < 0:
+        return True
+    try:
+        fst = os.fstat(binding.netns_fd)
+        st = os.stat(binding.key)
+        proc_st = os.stat(f'{PROC_PREFIX}{binding.pid}{NETNS_SUFFIX}')
+    except OSError:
+        return False
+    expected = (binding.netns_dev, binding.netns_ino)
+    return (fst.st_dev, fst.st_ino) == expected and (st.st_dev, st.st_ino) == expected and (proc_st.st_dev, proc_st.st_ino) == expected
+
+
+def _build_netns_binding_alive(binding):
+    if binding is None:
+        return False
+    with _REGISTRY.lock:
+        same_binding = _REGISTRY.build_netns.get(binding.key) is binding
+        verified_cid = _REGISTRY.verified_egress.get(binding.name)
+        cid_ok = verified_cid is not None and (not binding.cid or verified_cid == binding.cid)
+        registered = same_binding and binding.name in _REGISTRY.names and cid_ok
+    return registered and _netns_pid_alive(binding) and _netns_inode_matches(binding)
+
+
+def record_egress_image(image_id):
+    """Record the verified local image ID resolved for confined egress relay and build shim containers."""
+    if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
+        guard_refuse(f'{ascii(image_id)} is not a 64-hex egress relay image ID')
+    with _REGISTRY.lock:
+        _REGISTRY.egress_images.add(image_id)
+
+
+def record_build_netns(document, name, listen_port, *, host_netns_id=None):
+    """Record and pin the live namespace identity of a verified `--network=none` build egress shim container."""
+    if not isinstance(name, str) or not _SHIM_CONTAINER_NAME.fullmatch(name):
+        guard_refuse('only a build egress shim container may register a build network namespace')
+    if not isinstance(listen_port, int) or isinstance(listen_port, bool) or not (1024 <= listen_port <= 65535):
+        guard_refuse('build shim port must be an unprivileged TCP port')
+    key = _build_netns_key(document, name)
+    pid = (document.get('State') or {}).get('Pid')
+    cid = str(document.get('Id') or '')
+    if _REGISTRY.fake is None and not CONTAINER_ID.fullmatch(cid):
+        guard_refuse('the build egress shim inspect document has no valid container ID')
+    with _REGISTRY.lock:
+        if name not in _REGISTRY.names:
+            guard_refuse('only a build egress shim container this process created may register a build netns')
+        verified_cid = _REGISTRY.verified_egress.get(name)
+    if verified_cid is None or (cid and verified_cid and cid != verified_cid):
+        guard_refuse('the build egress shim must pass verify_egress_container before registering a build netns')
+    if _REGISTRY.fake is None:
+        ticks, pidfd, netns_fd, dev, ino = _open_build_netns_fds(key, pid, host_netns_id)
+    else:
+        ticks, pidfd, netns_fd, dev, ino = None, -1, -1, 0, 0
+    binding = _BuildNetnsBinding(key, listen_port, name, cid, pid, ticks, pidfd, netns_fd, dev, ino)
+    with _REGISTRY.lock:
+        old = _REGISTRY.build_netns.get(key)
+        _REGISTRY.build_netns[key] = binding
+    if old is not None:
+        _close_netns_binding(old)
+    return key
+
+
+def clear_build_netns(key):
+    """Remove a previously registered build shim SandboxKey and release its pinned namespace FDs."""
+    with _REGISTRY.lock:
+        old = _REGISTRY.build_netns.pop(key, None)
+    if old is not None:
+        _close_netns_binding(old)
+
+
+def _recorded_build_netns_binding(network_value):
+    """Return the live pinned `_BuildNetnsBinding` for `ns:<key>`, else None."""
+    if not isinstance(network_value, str) or not network_value.startswith('ns:'):
+        return None
+    key = network_value[3:]
+    with _REGISTRY.lock:
+        binding = _REGISTRY.build_netns.get(key)
+    return binding if _build_netns_binding_alive(binding) else None
+
+
+def rewrite_build_netns_argv(words, key, fd):
+    fd_ns = f'ns:{PROC_PREFIX}self/fd/{fd}'
+    exact_eq = f'{NETWORK_PREFIX}ns:{key}'
+    exact_val = f'ns:{key}'
+    out = list(words)
+    rewritten = 0
+    for i, word in enumerate(out):
+        if word == exact_eq:
+            out[i] = f'{NETWORK_PREFIX}{fd_ns}'
+            rewritten += 1
+        elif word == exact_val and i > 0 and out[i - 1] == '--network':
+            out[i] = fd_ns
+            rewritten += 1
+    if rewritten != 1:
+        guard_refuse('build egress shim network flag could not be bound to its pinned descriptor')
+    return tuple(out)
+
+
+def _prepare_build_netns_launch(words, binding):
+    if binding is None:
+        return words, -1
+    if not _build_netns_binding_alive(binding):
+        guard_refuse('the build egress shim retired or changed namespace identity before podman build')
+    if binding.netns_fd < 0:
+        return words, -1
+    if words[0] == _dispatch():
+        guard_refuse('build egress shim netns cannot be fd-passed across distrobox-host-exec')
+    try:
+        dup_fd = os.dup(binding.netns_fd)
+    except OSError as exc:
+        guard_refuse(f'could not duplicate pinned build netns descriptor: {exc.__class__.__name__}')
+    try:
+        fst = os.fstat(dup_fd)
+        if (fst.st_dev, fst.st_ino) != (binding.netns_dev, binding.netns_ino):
+            guard_refuse('the pinned build netns descriptor changed identity before podman build')
+        return rewrite_build_netns_argv(words, binding.key, dup_fd), dup_fd
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(dup_fd)
+        raise
 
 
 def _record_image(*ids):
@@ -813,7 +1096,7 @@ def _start_ticks(pid):
     """The start time (clock ticks since boot, field 22 of /proc/PID/stat) of a process, or None when there is none: with the PID it
     names one process for good, so a reused PID is not mistaken for the owner of a scratch directory."""
     try:
-        with open(f'/proc/{int(pid)}/stat', 'rb') as stream:
+        with open(f'{PROC_PREFIX}{int(pid)}/stat', 'rb') as stream:
             text = stream.read(4096).decode('ascii', 'replace')
         return int(text[text.rindex(')') + 2:].split()[19])
     except (OSError, ValueError, IndexError):
@@ -1016,7 +1299,7 @@ def _sweep_dead_vouchers(directory):
     """Remove, in the scratch directory `directory` (a descriptor), every voucher and half-written voucher of a process that no longer exists."""
     for name in os.listdir(directory):
         for prefix in (SCRATCH_VOUCHER, '.oc-box-partial-'):
-            if name.startswith(prefix) and name[len(prefix):].isdigit() and not os.path.exists(f'/proc/{int(name[len(prefix):])}'):
+            if name.startswith(prefix) and name[len(prefix):].isdigit() and not os.path.exists(f'{PROC_PREFIX}{int(name[len(prefix):])}'):
                 with contextlib.suppress(OSError):
                     os.unlink(name, dir_fd=directory)
 
@@ -1211,7 +1494,7 @@ FAKE_TEMPLATES = types.MappingProxyType({
     '6d734ec2f708a7ed34a8ae47f4dfe47f9c844a59fdfc3387f2d379de8cb467c8': 'a fake wrapper that runs its command as a child, not by exec (tests/test_box_hardening.py NOEXEC_WRAPPER)',
     '7ba22d70b7aaf91f917f9865ea7534a5303bbc1a7c2627e05c8f4b650ebd8df2': 'a fake wrapper that reads its standard input first (tests/test_box_hardening.py: the Y/n prompt of the real one)',
     '3c880744d6d842d69dbe8a5b80151422d2e6b52def10dfe7758d6cf0d2b66162': 'a fake Podman that does nothing and succeeds (tests/box_support.py quiet_fake_host)',
-    'c3a4301086c1a6b48e679cd26e626ee21bdd0c87c796f13ae0eaff6c9572b49c': 'the fake Podman of the launcher tests (tests/box_support.py FAKE_PODMAN: conf, state and log files)',
+    'eb58fd3a0de8d0f85b6689ed7089e7e758a8c2b2fa8373d87c69d8a928bd0475': 'the fake Podman of the launcher tests (tests/box_support.py FAKE_PODMAN: conf, state and log files)',
     '51f1af4444d3e41baf3bb333852d6c26dfb5e50362e945a0e0a27cdc9a0ff03c': 'the fake Podman of the guard tests (tests/test_podman_guard.py FAKE_PODMAN: log, answer, status and iidfile)',
     'd24b95abb45dac951a24b445668687b812a2bd23d99c8080daff156a7491cb9b': 'a fake Podman that starts a child and waits (tests/test_box_hardening.py: the group kill)'})
 _SCRATCH_PATH_IN_TEXT = re.compile(rb"/tmp/oc-box-(?:scratch|real)-[A-Za-z0-9_]+(?:/[^\s'\"$;|&)<>`\\]*)?")
@@ -1448,6 +1731,16 @@ def _own_container(target):
     guard_refuse(f'target {ascii(target)} is not a container this process created')
 
 
+def _removable_container(target):
+    """A container this process created OR a reaper-discovered container of a stale session (removal only)."""
+    if not isinstance(target, str) or target.startswith('-'):
+        guard_refuse(f'target {ascii(target)} is not a container name or ID')
+    with _REGISTRY.lock:
+        if target in _REGISTRY.names or target in _REGISTRY.containers or target in _REGISTRY.reap_only:
+            return
+    guard_refuse(f'target {ascii(target)} is not a container this process created')
+
+
 def _own_tag(tag):
     return bool(BUILD_TAG_OK.fullmatch(tag) or PRODUCTION_TAG.fullmatch(tag) or PROBE_TAG.fullmatch(tag))
 
@@ -1456,6 +1749,14 @@ def _built_image(target):
     """An image ID this process built or committed (from the build's own output), or a tag a build of this process made."""
     with _REGISTRY.lock:
         if target in _REGISTRY.images or target in _REGISTRY.tags:
+            return
+    guard_refuse(f'image {ascii(target)} was not built by this process')
+
+
+def _removable_image(target):
+    """An image or tag this process built (including cleanup-only custody from a refused post-build confinement check)."""
+    with _REGISTRY.lock:
+        if target in _REGISTRY.images or target in _REGISTRY.tags or target in _REGISTRY.cleanup_images:
             return
     guard_refuse(f'image {ascii(target)} was not built by this process')
 
@@ -1473,7 +1774,8 @@ def _check_rm(tail, name):
             guard_refuse('`rm --time` takes a number of seconds')
     _need(1, targets, name, exact=False)
     for target in targets:
-        _own_container(target)
+        _removable_container(target)
+    return tuple(targets)
 
 
 def _check_rmi(tail, name):
@@ -1485,13 +1787,24 @@ def _check_rmi(tail, name):
     for target in targets:
         if PRODUCTION_TAG.fullmatch(target):
             guard_refuse('the production tags are never removed by this lane')
-        _built_image(target)
+        _removable_image(target)
 
 
 def _check_start(tail, name):
     _, targets = _parse(tail, {'--attach': 'b', '--interactive': 'b', '-i': 'b'}, name=name, state_changing=True)
     _need(1, targets, name)
-    _own_container(targets[0])
+    target = targets[0]
+    _own_container(target)
+    with _REGISTRY.lock:
+        if _is_egress_container_name(target):
+            ok = False
+        elif target in _REGISTRY.egress_cids:
+            egress_name = _REGISTRY.egress_cids[target]
+            ok = _REGISTRY.verified_egress.get(egress_name) == target
+        else:
+            ok = True
+    if not ok:
+        guard_refuse(f'confined egress container {ascii(target)} must be started by its verified container ID')
 
 
 def _check_init(tail, name):
@@ -1519,8 +1832,8 @@ def _read_only(table, *, targets=None):
 
 
 def _check_pull():
-    """No pull: it fetches from a registry (and with a caller-chosen `http_proxy`, from anywhere) on the host's network. images.py pulled its base by digest; its build is refused until the egress relay lands, so nothing asks."""
-    guard_refuse(NETWORKED_REFUSAL + ' (asked for: pull; a pull fetches from a registry, and no host call fetches until the relay lands)')
+    """No pull: direct host registry pulls are refused in this lane; trusted digest-pinned bases are stocked outside box.py."""
+    guard_refuse(NETWORKED_REFUSAL + ' (asked for: pull; direct host registry pulls are refused in this lane)')
 
 
 def _check_tag(tail, name):
@@ -1596,6 +1909,87 @@ def _step_sources_known(tail):
             _known_source(tail[index + 1].split(':')[0])
 
 
+def _extract_egress_security(tail):
+    """Extract `(mcs_level, seccomp_path)` from `--security-opt` pairs in `tail`, or None if absent."""
+    mcs, seccomp = '', ''
+    for index, word in enumerate(tail[:-1]):
+        if word != '--security-opt':
+            continue
+        value = tail[index + 1]
+        match = _MCS_OPT_RE.fullmatch(value)
+        if match:
+            mcs = match.group(1)
+        elif value.startswith(SECCOMP_OPT_PREFIX):
+            seccomp = value[len(SECCOMP_OPT_PREFIX):]
+    if mcs and seccomp:
+        return (mcs, seccomp)
+    return None
+
+
+def _egress_dirs_for_session(egress, session_id, with_shim=False):
+    root = pathlib.Path(os.path.realpath(default_persistent())) / 'scratch' / session_id / 'egress'
+    return egress.EgressDirs(
+        root=root,
+        sock_dir=root / 'sock',
+        ctrl_dir=root / 'ctrl',
+        nonce_dir=root / 'nonce',
+        pkg_dir=root / 'pkg',
+        shim_dir=root / 'shim',
+        seccomp_path=root / 'seccomp.json',
+        shim_pkg_dir=(root / 'shim-pkg') if with_shim else None,
+        shim_ready_dir=(root / 'shim-ready') if with_shim else None,
+    )
+
+
+def _opt_value(tail, flag):
+    for i in range(len(tail) - 1):
+        if tail[i] == flag:
+            return tail[i + 1]
+    return ''
+
+
+def _expected_egress_create(egress, name, tail, image_id, mcs, seccomp):
+    if _RELAY_CONTAINER_NAME.fullmatch(name):
+        session_id = name[len(RELAY_NAME_PREFIX):]
+        step = _opt_value(tail, '--step')
+        dirs = _egress_dirs_for_session(egress, session_id, with_shim=False)
+        if step not in egress.DASHBOARD_ALLOWLISTS or seccomp != str(dirs.seccomp_path):
+            return None
+        return egress.build_relay_create_args(step, image_id, session_id, f'{LABEL_KEY}={session_id}', dirs, mcs)
+    session_id = name[len(SHIM_NAME_PREFIX):]
+    port_text = _opt_value(tail, '--listen-port')
+    dirs = _egress_dirs_for_session(egress, session_id, with_shim=True)
+    if not port_text.isdigit() or seccomp != str(dirs.seccomp_path):
+        return None
+    return egress.build_shim_create_args(image_id, session_id, f'{LABEL_KEY}={session_id}', dirs, mcs, int(port_text))
+
+
+def _egress_container_for(tail):
+    """Accept ONLY the exact closed `create` argv of a confined Placement 4-D relay or build shim container."""
+    name = _opt_value(tail, '--name')
+    egress_sec = _extract_egress_security(tail)
+    if not name or egress_sec is None:
+        return None
+    if not (_RELAY_CONTAINER_NAME.fullmatch(name) or _SHIM_CONTAINER_NAME.fullmatch(name)):
+        return None
+    image_id = next((w for w in tail if _IMAGE_ID.fullmatch(w)), '')
+    if not image_id:
+        return None
+    with _REGISTRY.lock:
+        if image_id not in _REGISTRY.egress_images:
+            return None
+    mcs, seccomp = egress_sec
+    try:
+        egress = import_lane('egress')
+        expected = _expected_egress_create(egress, name, tail, image_id, mcs, seccomp)
+    except (BoxError, ValueError):
+        return None
+    if expected is None or ['create', *tail] != expected:
+        return None
+    _step_sources_known(tail)
+    return name
+
+
 def _step_for(tail):
     """The step whose closed grammar (STEPS, the mount slots, check_run_args) accepts this `create`, or None."""
     session_id = ''
@@ -1608,9 +2002,10 @@ def _step_for(tail):
             node_root = tail[index + 1].split(':')[0]
     if not session_id:
         return None
+    egress_sec = _extract_egress_security(tail)
     for step in STEPS:
         try:
-            check_run_args(['create', *tail], step=step, session=session_id, node_root=node_root)
+            check_run_args(['create', *tail], step=step, session=session_id, node_root=node_root, egress_security=egress_sec)
             _step_sources_known(tail)
             return step
         except BoxError:
@@ -1622,7 +2017,7 @@ def _step_for(tail):
 
 def _check_run(tail, name, scratch):
     options, rest = _parse(tail, RUN_OPTIONS, name=name, state_changing=True, first_positional_ends=True)
-    if _step_for(tail) is not None and name == 'create':
+    if name == 'create' and (_step_for(tail) is not None or _egress_container_for(tail) is not None):
         return [value for option, value in options if option == '--name']
     names = [v for o, v in options if o == '--name']
     flags = {o for o, _ in options}
@@ -1985,10 +2380,35 @@ def _containerfile_ok(path):
         guard_refuse(f'the Containerfile of a build is refused: {problem}')
 
 
+def _build_network_binding(options, name):
+    """Return None for `--network=none`, the single live `_BuildNetnsBinding` for `--network=ns:<recorded>`, or refuse."""
+    networks = [value for option, value in options if option == '--network']
+    if len(networks) != 1:
+        guard_refuse(NETWORKED_REFUSAL + f' (`{name}` names {len(networks)} --network words: `--network=none` or a recorded build egress shim netns is required)')
+    if _network_ok(networks[0]):
+        return None
+    binding = _recorded_build_netns_binding(networks[0])
+    if binding is None:
+        guard_refuse(NETWORKED_REFUSAL + f' (`build --network={ascii(networks[0])}`)')
+    return binding
+
+
+def _build_arg_allowed(value, recorded_port):
+    key, sep, text = value.partition('=')
+    if sep != '=':
+        return False
+    if key in _BUILD_ARGS:
+        return True
+    if recorded_port is not None:
+        if key in BUILD_PROXY_KEYS and text == f'http://127.0.0.1:{recorded_port}':
+            return True
+        if key in BUILD_NOPROXY_KEYS and text == '':
+            return True
+    return False
+
+
 def _check_build_option(option, value):
-    if option == '--network' and not _network_ok(value):
-        guard_refuse(NETWORKED_REFUSAL + f' (`build --network={ascii(value)}`)')
-    elif option == '--http-proxy' and value != 'false':
+    if option == '--http-proxy' and value != 'false':
         guard_refuse('`build --http-proxy` is `--http-proxy=false` (no host proxy variable enters a build)')
 
 
@@ -2009,7 +2429,8 @@ def _check_build(tail, name):
         guard_refuse('`build` is given --pull=never')
     for option, value in options:
         _check_build_option(option, value)
-    _one_network_none(options, name)
+    binding = _build_network_binding(options, name)
+    recorded_port = binding.port if binding is not None else None
     _need(1, positionals, name)
     _workdir_ok(positionals[0])
     tags = [v for o, v in options if o in ('-t', '--tag')]
@@ -2017,17 +2438,22 @@ def _check_build(tail, name):
         guard_refuse('a build is tagged with one of the dashboard\'s own build or probe tags (never the production tag)')
     _check_build_file(options)
     for option, value in options:
-        if option == '--build-arg' and value.partition('=')[0] not in _BUILD_ARGS:
+        if option == '--build-arg' and not _build_arg_allowed(value, recorded_port):
             guard_refuse(f'build argument {ascii(value.partition("=")[0])} is not one images.py writes')
     iid = [v for o, v in options if o == '--iidfile']
     for value in iid:
         _workdir_ok(value)
-    return tags, (iid[0] if iid else '')
+    return tags, (iid[0] if iid else ''), binding
 
 
 def _unshare_codes():
     fake = _REGISTRY.fake
-    codes = {_CODE_HASHES['canary']: 'canary', _CODE_HASHES['treehash']: 'treehash', _CODE_HASHES['remover']: 'remover'}
+    codes = {
+        _CODE_HASHES['canary']: 'canary',
+        _CODE_HASHES['treehash']: 'treehash',
+        _CODE_HASHES['remover']: 'remover',
+        _CODE_HASHES['host_probe']: 'host_probe',
+    }
     if fake:
         for sha in fake['code']:
             codes[sha] = 'treehash'
@@ -2059,7 +2485,13 @@ def _check_pinned(kind, words):
     the canary listener only writes into a scratch directory this process recorded or an image build's own canary directory; the tree hasher only reads
     a mount `podman image mount` printed to this process or a scratch directory; the remover only removes a scratch directory this process recorded,
     given the device and inode recorded when it was made."""
-    {'canary': _check_pinned_canary, 'treehash': _check_pinned_treehash, 'remover': _check_pinned_remover}[kind](words)
+    {'canary': _check_pinned_canary, 'treehash': _check_pinned_treehash,
+     'remover': _check_pinned_remover, 'host_probe': _check_pinned_host_probe}[kind](words)
+
+
+def _check_pinned_host_probe(words):
+    if words != ['placement']:
+        guard_refuse('the egress host placement probe takes only the fixed placement word')
 
 
 def _check_pinned_canary(words):
@@ -2385,7 +2817,8 @@ def _podman_key(rest):
 def _check_changing_command(key, tail, scratch, plan):
     """The commands that create, remove, start or tag something of this lane; True when `key` is one of them (judged)."""
     if key in (('rm',), ('container', 'rm'), ('container', 'remove')):
-        _check_rm(tail, 'rm')
+        plan.names = _check_rm(tail, 'rm')
+        plan.kind = 'rm'
     elif key in (('rmi',), ('image', 'rm'), ('image', 'remove')):
         _check_rmi(tail, 'rmi')
         plan.kind = 'rmi'
@@ -2396,7 +2829,7 @@ def _check_changing_command(key, tail, scratch, plan):
     elif key == ('init',):
         _check_init(tail, 'init')
     elif key == ('build',):
-        tags, plan.iidfile = _check_build(tail, 'build')
+        tags, plan.iidfile, plan.build_netns_binding = _check_build(tail, 'build')
         plan.tags = tuple(tags)
     elif key == ('pull',):
         _check_pull()
@@ -2440,6 +2873,8 @@ class GuardPlan:
     names: tuple = ()
     tags: tuple = ()
     iidfile: str = ''
+    iid_dir_id: tuple = ()
+    build_netns_binding: object = None
 
 
 def _check_environment_value(name, value, home, runtime):
@@ -2531,32 +2966,134 @@ def guard_command(command):
     return podman_guard(command.argv, scratch=command.scratch, env=command.env)
 
 
-def _read_iidfile(path):
-    """The image ID a build wrote to its --iidfile (a file the build's own directory holds), read with O_NOFOLLOW: 64 hex or nothing."""
-    if not path:
-        return ''
+def _open_iid_parent(path):
+    parent = os.path.dirname(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        guard_refuse('build --iidfile parent directory could not be opened safely')
+    ok = False
+    try:
+        st = os.fstat(dir_fd)
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
+            guard_refuse('build --iidfile parent directory must be owner-only writable')
+        ok = True
+        return dir_fd, (st.st_dev, st.st_ino), os.path.basename(path)
+    finally:
+        if not ok:
+            os.close(dir_fd)
+
+
+def _prepare_build_iidfile(plan):
+    """Verify before launching podman build that --iidfile does not already exist inside a verified owner-only directory."""
+    if not (isinstance(plan, GuardPlan) and plan.kind == 'build' and plan.iidfile):
+        return
+    dir_fd, dir_id, name = _open_iid_parent(plan.iidfile)
+    try:
+        try:
+            os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            plan.iid_dir_id = dir_id
+            return
+        guard_refuse('build --iidfile already exists before podman build')
+    finally:
+        os.close(dir_fd)
+
+
+def _read_verified_iid(dir_fd, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError:
         return ''
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        try:
+            st = os.fstat(fd)
+        except OSError:
             return ''
-        text = os.read(fd, 200).decode('ascii', 'replace').strip().removeprefix('sha256:')
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+            return ''
+        try:
+            text = os.read(fd, 200).decode('ascii', 'replace').strip().removeprefix('sha256:')
+        except OSError:
+            text = ''
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
     with contextlib.suppress(OSError):
-        os.unlink(path)
+        os.unlink(name, dir_fd=dir_fd)
     return text if _IMAGE_ID.fullmatch(text) else ''
 
 
+def _read_iidfile(plan):
+    """The image ID this build attempt wrote to its prepared --iidfile in the exact verified owner-only directory."""
+    result = ''
+    if isinstance(plan, GuardPlan) and plan.iidfile and plan.iid_dir_id:
+        expected_dir, plan.iid_dir_id = plan.iid_dir_id, ()
+        parent, name = os.path.dirname(plan.iidfile), os.path.basename(plan.iidfile)
+        dir_fd = -1
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            dst = os.fstat(dir_fd)
+            if (dst.st_dev, dst.st_ino) == expected_dir and dst.st_uid == os.geteuid() and (dst.st_mode & 0o022) == 0:
+                result = _read_verified_iid(dir_fd, name)
+        except OSError:
+            result = ''
+        finally:
+            if dir_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+    return result
+
+
+def _record_build_cleanup_custody(plan):
+    """Record cleanup-only custody (admitted by `rmi`, never `tag`) for temporary tags first,
+    then consume any verified IID file produced by this build attempt."""
+    if not isinstance(plan, GuardPlan) or plan.kind != 'build':
+        return ()
+    tags = tuple(plan.tags)
+    with _REGISTRY.lock:
+        _REGISTRY.cleanup_images.update(tags)
+    identifier = _read_iidfile(plan)
+    if identifier:
+        with _REGISTRY.lock:
+            _REGISTRY.cleanup_images.add(identifier)
+        return tags + (identifier,)
+    return tags
+
+
 def _confirm_build(plan):
-    """A build that succeeded: its tags, and its image ID from --iidfile only, never from its output."""
+    """A build that succeeded: verify any exact pinned build shim netns survived before granting publication
+    custody. If post-build confinement fails, record cleanup-only custody and consume the IID file first."""
+    if plan.build_netns_binding is not None and not _build_netns_binding_alive(plan.build_netns_binding):
+        targets = _record_build_cleanup_custody(plan)
+        exc = PodmanRefused('refused: Podman guard: the build egress shim retired or changed namespace identity during podman build', 1)
+        exc.cleanup_targets = targets
+        raise exc
+    identifier = _read_iidfile(plan)
     with _REGISTRY.lock:
         _REGISTRY.tags.update(plan.tags)
-    identifier = _read_iidfile(plan.iidfile)
     if identifier:
         _record_image(identifier)
+
+
+def _confirm_create_plan(names, last):
+    """Atomically classify egress container CIDs and register created container ownership under one lock."""
+    has_cid = bool(CONTAINER_ID.fullmatch(last))
+    with _REGISTRY.lock:
+        for cname in names:
+            if _is_egress_container_name(cname):
+                _invalidate_egress_receipt(cname)
+                if has_cid:
+                    _REGISTRY.egress_cids[last] = cname
+                    _REGISTRY.egress_name_cids[cname] = last
+        _record_container(*names)
+        if has_cid:
+            _record_container(last)
+
+
+def _confirm_rm_plan(names):
+    for target in names:
+        _invalidate_egress_receipt(target)
 
 
 def confirm_plan(plan, status, out):
@@ -2566,18 +3103,21 @@ def confirm_plan(plan, status, out):
     text = (out or b'').decode('ascii', 'replace').strip().splitlines()
     last = text[-1].strip().removeprefix('sha256:') if text else ''
     if plan.kind == 'create' and status == 0:
-        _record_container(*plan.names)
-        if CONTAINER_ID.fullmatch(last):
-            _record_container(last)
+        _confirm_create_plan(plan.names, last)
+    elif plan.kind == 'rm':
+        _confirm_rm_plan(plan.names)
     elif plan.kind == 'run' and status not in (125, 127):
         _record_container(*plan.names)
     elif plan.kind == 'build' and status == 0:
         _confirm_build(plan)
+    elif plan.kind == 'build':
+        return _record_build_cleanup_custody(plan)
     elif plan.kind == 'mount' and status == 0 and _abs_path(last) and '\n' not in last:
         with _REGISTRY.lock:
             _REGISTRY.mounts.add(last)                    # the path Podman printed for an image this lane mounted: the tree hasher may read it
     elif plan.kind == 'commit' and status == 0 and _IMAGE_ID.fullmatch(last):
         _record_image(last)          # a commit prints the ID of the image it made (no iidfile exists for it)
+    return ()
 
 
 @contextlib.contextmanager
@@ -3464,13 +4004,23 @@ def start(argv, *, env=None, _scratch=False, **popen_kwargs):
             _note_real_host('refused', words)
         guard_refuse('a stubbed test reached the real host (OC_DASHBOARD_NO_REAL_HOST=1): install a fake host (box.fake_host)')
     _fake_still_ok(words)
-    for seen in _REGISTRY.observers[:]:
-        seen.append((tuple(words), dict(popen_kwargs)))
-    if _touches_real_host(words):
-        _REAL_HOST_STARTS.append(tuple(words[:6]))
-        _note_real_host('started', words)
-    with _ENTER('start', words, child, popen_kwargs.get('cwd')):
-        proc = subprocess.Popen(words, env=child, **popen_kwargs)
+    _prepare_build_iidfile(plan)
+    binding = plan.build_netns_binding if isinstance(plan, GuardPlan) else None
+    words, netns_dup_fd = _prepare_build_netns_launch(words, binding)
+    if netns_dup_fd >= 0:
+        popen_kwargs['pass_fds'] = (netns_dup_fd,)
+    try:
+        for seen in _REGISTRY.observers[:]:
+            seen.append((tuple(words), dict(popen_kwargs)))
+        if _touches_real_host(words):
+            _REAL_HOST_STARTS.append(tuple(words[:6]))
+            _note_real_host('started', words)
+        with _ENTER('start', words, child, popen_kwargs.get('cwd')):
+            proc = subprocess.Popen(words, env=child, **popen_kwargs)
+    finally:
+        if netns_dup_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(netns_dup_fd)
     _remove_vouchers_when_done(proc, _vouch_for_child(child, proc.pid, words))      # a voucher for the lane-file child that may take over this process's scratch directories; gone when it is waited on
     proc.guard_plan = plan
     return proc
@@ -3594,8 +4144,10 @@ def kill_group(proc, number=signal.SIGKILL):
             proc.send_signal(number)
 
 
-def run_command(command, *, timeout, stdin=None, cwd=None):
-    """Run a built command to completion. Returns (status, stdout, stderr); a timeout kills the whole group and returns 124."""
+def run_command(command, *, timeout, stdin=None, cwd=None, receipt=None):
+    """Run a built command to completion. Returns (status, stdout, stderr); timeout or interruption settles the
+    whole child process group before accounting for cleanup custody. When `receipt` is given, any build cleanup
+    targets recorded by confirm_plan are appended to it."""
     try:
         proc = spawn(command, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, cwd=cwd, start_new_session=True)
@@ -3606,15 +4158,26 @@ def run_command(command, *, timeout, stdin=None, cwd=None):
     except subprocess.TimeoutExpired:
         kill_group(proc)
         out, err = proc.communicate()
-        confirm_plan(proc.guard_plan, 124, out)
+        targets = confirm_plan(proc.guard_plan, 124, out)
+        if receipt is not None:
+            receipt.extend(targets)
         return 124, out or b'', err or b''
-    confirm_plan(proc.guard_plan, proc.returncode, out)
+    except BaseException as exc:
+        kill_group(proc)
+        proc.communicate()
+        targets = _record_build_cleanup_custody(proc.guard_plan)
+        if targets:
+            exc.cleanup_targets = targets
+        raise
+    targets = confirm_plan(proc.guard_plan, proc.returncode, out)
+    if receipt is not None:
+        receipt.extend(targets)
     return proc.returncode, out, err
 
 
 PIPE, DEVNULL, STDOUT, TimeoutExpired = subprocess.PIPE, subprocess.DEVNULL, subprocess.STDOUT, subprocess.TimeoutExpired       # for the callers of start
 CompletedProcess, CalledProcessError, SubprocessError = subprocess.CompletedProcess, subprocess.CalledProcessError, subprocess.SubprocessError
-HostResult = collections.namedtuple('HostResult', 'status stdout stderr')
+HostResult = collections.namedtuple('HostResult', 'status stdout stderr cleanup_targets', defaults=((),))
 BUILD_ARG_NAMES = ('SNAPSHOT', 'INRELEASE_NOBLE', 'INRELEASE_NOBLE_UPDATES', 'INRELEASE_NOBLE_SECURITY',
                    'PACKAGE_SET_SHA256', 'PLAYWRIGHT_VERSION', 'NETWORK_CANARY', 'CANARY_PORT', 'CANARY_NONCE')
 BUILD_PLAIN = (PULL_NEVER_FLAG, '--no-cache', '--layers=false', '--no-hosts', HTTP_PROXY_OFF_FLAG, '--network=none')          # `--network=none` is the one network a build has
@@ -3631,23 +4194,29 @@ def check_build_args(args):
     if not words or not BUILD_PATH.fullmatch(words[-1]):
         refuse('refused: a build ends with its context directory')
     words, seen, build_args = words[:-1], set(), set()
+    net_words = [w for w in words if w.startswith(NETWORK_PREFIX)]
+    binding = _recorded_build_netns_binding(net_words[0][len(NETWORK_PREFIX):]) if len(net_words) == 1 else None
+    recorded_port = binding.port if binding is not None else None
     i = 0
     while i < len(words):
-        i = _take_build_flag(words, i, seen, build_args)
+        i = _take_build_flag(words, i, seen, build_args, recorded_port)
     if not {PULL_NEVER_FLAG, '--network', '--tag', '--file'} <= seen:
         refuse('refused: a build needs --pull=never, a network mode, a tag and a Containerfile')
 
 
-def _take_build_flag(words, i, seen, build_args):
+def _take_build_flag(words, i, seen, build_args, recorded_port=None):
     """The flag at words[i] (and its value): judged and noted in `seen`; the index after it."""
     word = words[i]
     if word in BUILD_PLAIN:
         _note_build_flag(word, seen)
         return i + 1
+    if word.startswith(f'{NETWORK_PREFIX}ns:') and _recorded_build_netns_binding(word[len(NETWORK_PREFIX):]) is not None:
+        _note_build_flag(word, seen)
+        return i + 1
     if word.startswith('--net'):
-        refuse_networked(word)                                   # a network of any kind but none: no networked build runs (the pasta word of images.py included)
+        refuse_networked(word)                                   # a network of any kind but none or a recorded build shim netns is refused
     if word in ('--label', '--tag', '--file', '--build-arg', '--iidfile') and i + 1 < len(words):
-        ok = _build_value_ok(word, words[i + 1], build_args)
+        ok = _build_value_ok(word, words[i + 1], build_args, recorded_port)
         if not ok or (word != '--build-arg' and word in seen):
             refuse(f'refused: build {word} is not of the form images.py writes')
         seen.add(word)
@@ -3657,13 +4226,13 @@ def _take_build_flag(words, i, seen, build_args):
 
 def _note_build_flag(word, seen):
     """A flag of BUILD_PLAIN: given once (the network flags count as one)."""
-    key = '--network' if word.startswith('--network=') else word
+    key = '--network' if word.startswith(NETWORK_PREFIX) else word
     if key in seen:
         refuse('refused: a build flag is given twice')
     seen.add(key)
 
 
-def _build_value_ok(word, value, build_args):
+def _build_value_ok(word, value, build_args, recorded_port=None):
     """Is `value` of the form images.py writes for `word`? A build argument is noted in `build_args` (each name once)."""
     if word == '--label':
         return re.fullmatch(r'oc-dashboard-image=(userspace|browsers)', value) is not None
@@ -3673,10 +4242,18 @@ def _build_value_ok(word, value, build_args):
         if word == '--file' and value.lower().endswith('.in'):
             refuse('refused: a Containerfile named *.in is run through cpp by Podman (#include and #define add text nobody read): refused')
         return BUILD_PATH.fullmatch(value) is not None
-    name, _, text = value.partition('=')
-    ok = name in BUILD_ARG_NAMES and name not in build_args and BUILD_ARG_VALUE.fullmatch(text) is not None
+    name, sep, text = value.partition('=')
+    if sep != '=' or name in build_args:
+        return False
     build_args.add(name)
-    return ok
+    if name in BUILD_ARG_NAMES:
+        return BUILD_ARG_VALUE.fullmatch(text) is not None
+    if recorded_port is not None:
+        if name in BUILD_PROXY_KEYS:
+            return text == f'http://127.0.0.1:{recorded_port}'
+        if name in BUILD_NOPROXY_KEYS:
+            return text == ''
+    return False
 
 
 def check_host_podman(args):
@@ -3720,10 +4297,11 @@ class HostRunner:
         args = refuse_networked_build(args)
         check_host_podman(args)
         conf = 'build' if list(args[:1]) == ['build'] else 'run'          # the one command that gets the build configuration
-        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd)
+        receipt = []
+        status, out, err = run_command(host_command([PODMAN, *args], conf=conf), timeout=timeout, stdin=stdin, cwd=cwd, receipt=receipt)
         # (An image ID becomes removable only from a build or commit of this process, recorded by run_command from the
         # command's own output; never from an `image inspect` of a tag, which anything could have moved.)
-        return HostResult(status, out, err)
+        return HostResult(status, out, err, tuple(receipt))
 
     def canary_listener(self, code, words, *, timeout):
         """images.CanaryListener's host process: `podman unshare /usr/bin/python3 -I -B -c CODE WORDS...` (unshare keeps the
@@ -3869,13 +4447,14 @@ class Slot:
 class Step:
     name: str
     image_kind: str      # 'userspace' | 'browsers'
-    network: str         # 'none': the only value a step may have (build_run_args and check_run_args refuse any other, NETWORKED_STEPS)
+    network: str         # 'none': the only value a step may have (relayed steps still run --network=none)
     slots: tuple = ()
     interactive: bool = False
     timeout: int = 0
     workdir: str = ''
     shm: str = ''
     env: tuple = FIXED_ENV     # the fixed environment of this step (HOME, PATH, LANG and, for npm, its config)
+    egress_step: str = ''      # non-empty for steps routed through the confined oc_egress registries-only relay
 
 
 WORK_SVELTE_DEV = '/work/svelte.dev'
@@ -3883,9 +4462,13 @@ REPOS_DIR = WORK_SVELTE_DEV + '/apps/svelte.dev/repos'
 OUT_DIR = WORK_SVELTE_DEV + '/apps/svelte.dev/content/docs'
 REPO_LINKS = ('svelte', 'kit', 'cli', 'ai')
 PACKAGE_TIMEOUT = 3600
+RESOLVE_TIMEOUT = 1200
+REFRESH_INSTALL_TIMEOUT = 1200
 REFRESH_SYNC_TIMEOUT = 900
 NODE_SLOT = Slot(NODE_DESTINATION, ('ro,z', 'ro,Z'), 'node')
 APP_SLOT = Slot('/app', ('O',), 'app')
+EGRESS_SOCK_SLOT = Slot(RELAY_EGRESS_MOUNT_TARGET, ('ro',), SCRATCH_EGRESS_KIND)
+EGRESS_SHIM_SLOT = Slot(EGRESS_SHIM_MOUNT_TARGET, ('ro,Z',), 'scratch-shim')
 
 
 STEPS = {
@@ -3900,14 +4483,23 @@ STEPS = {
     'browsers': Step('browsers', 'browsers', 'none', timeout=PACKAGE_TIMEOUT, slots=(NODE_SLOT, APP_SLOT), shm=SHM_SIZE),
     # step 2: the generator, no network, an empty work directory and the generator mount
     'generate': Step('generate', 'userspace', 'none', timeout=GENERATE_TIMEOUT, env=GENERATE_ENV,
-                     slots=(NODE_SLOT, Slot('/work', ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch'))),
-    # Appendix C.2: the docs refresh sync box (the install box has a network and is refused, NETWORKED_STEPS)
+                     slots=(NODE_SLOT, Slot(WORK_MOUNT, ('rw,Z',), 'scratch'), Slot('/opt/gen', ('ro,Z',), 'scratch'))),
+    # Wave 0 npm resolve/frozen-install over the confined registries-only egress relay (--network=none)
+    'resolve': Step('resolve', 'userspace', 'none', timeout=RESOLVE_TIMEOUT, workdir=WORK_MOUNT, egress_step='resolve',
+                    slots=(NODE_SLOT, Slot(WORK_MOUNT, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
+    # Appendix C.2: docs refresh install (over confined registries-only relay) and offline sync box
+    STEP_REFRESH_INSTALL: Step(STEP_REFRESH_INSTALL, 'userspace', 'none', timeout=REFRESH_INSTALL_TIMEOUT,
+                               egress_step=STEP_REFRESH_INSTALL,
+                               slots=(NODE_SLOT, Slot('/opt/pnpm', ('ro,Z',), 'scratch'),
+                                      Slot(WORK_SVELTE_DEV, ('rw,Z',), 'scratch'), EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
     'refresh-sync': Step('refresh-sync', 'userspace', 'none', timeout=REFRESH_SYNC_TIMEOUT,
                          slots=(NODE_SLOT, Slot(WORK_SVELTE_DEV, ('O',), 'scratch'),
                                 *(Slot(REPOS_DIR + '/' + name, ('ro,Z',), 'scratch') for name in REPO_LINKS),
                                 Slot(OUT_DIR, ('rw,Z',), 'scratch'))),
-    # the canary of `box.py canary`: a scratch directory stands in for the app (the networked canary box is gone, NETWORKED_STEPS)
+    # the canaries of `box.py canary`: no-network baseline and confined registries-only relay canary
     'canary-none': Step('canary-none', 'userspace', 'none', slots=(Slot('/app', ('O',), 'scratch'),)),
+    STEP_CANARY_RELAY: Step(STEP_CANARY_RELAY, 'userspace', 'none', timeout=120, egress_step=STEP_CANARY_RELAY,
+                            slots=(NODE_SLOT, EGRESS_SOCK_SLOT, EGRESS_SHIM_SLOT)),
 }
 
 
@@ -3993,6 +4585,17 @@ def check_source(slot, opts, src, ctx):
         refuse(f'refused: mount source for {ascii(slot.dst)} is not the one this step grants')
 
 
+def _granted_egress_source(kind, ctx):
+    if not ctx.session_id:
+        refuse('refused: the step takes the current session\'s egress directory and none was given')
+    leaf = 'sock' if kind == SCRATCH_EGRESS_KIND else 'shim'
+    root = os.path.join(ctx.persistent, 'scratch', ctx.session_id)
+    top_info = strict_dir(root)
+    if top_info.st_uid != os.getuid() or stat.S_IMODE(top_info.st_mode) & 0o077:
+        refuse('refused: the scratch root is not a private directory owned by the user')
+    return os.path.join(root, 'egress', leaf)
+
+
 def _granted_source(kind, opts, src, ctx):
     """The source a slot of this kind grants (the caller compares it with the one given)."""
     if kind == 'app':
@@ -4005,6 +4608,8 @@ def _granted_source(kind, opts, src, ctx):
         return os.path.join(ctx.persistent, 'run', ctx.session_id) + ('/input' if kind == 'session-input' else '')
     if kind == 'scratch':
         return _granted_scratch(src, ctx)
+    if kind in (SCRATCH_EGRESS_KIND, 'scratch-shim'):
+        return _granted_egress_source(kind, ctx)
     refuse('refused: unknown mount source kind')
 
 
@@ -4058,7 +4663,53 @@ def session_identity(session):
     return session_id, f'{LABEL_KEY}={session_id}', f'{NAME_PREFIX}{session_id}'
 
 
-def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, session=None, engine='podman'):
+def _validate_mcs_level(mcs_raw):
+    if not isinstance(mcs_raw, str):
+        raise ValueError('MCS level must be a string')
+    match = _MCS_OPT_RE.fullmatch(f'{LABEL_LEVEL_PREFIX}{mcs_raw}')
+    if match is None:
+        raise ValueError('invalid MCS level format')
+    c1, c2 = int(match.group(2)), int(match.group(3))
+    if not (0 <= c1 < c2 <= 1023):
+        raise ValueError('MCS categories out of range')
+    return match.group(1)
+
+
+def _check_egress_seccomp_file(seccomp):
+    try:
+        fd = os.open(seccomp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        refuse('refused: egress seccomp profile must be an existing private regular file')
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        refuse('refused: egress seccomp profile must be a private regular file owned by the user')
+
+
+def _validated_egress_security(step, session_id, persistent, egress_security):
+    """Validate `(mcs_level, seccomp_path)` for a relayed step, or require None for non-relayed steps."""
+    if not step.egress_step:
+        if egress_security is not None:
+            refuse('refused: only a relayed step carries egress MCS and seccomp options')
+        return None
+    if not (isinstance(egress_security, tuple) and len(egress_security) == 2):
+        refuse(f'refused: the {step.name} step requires egress MCS level and seccomp profile')
+    mcs_raw, seccomp = egress_security
+    try:
+        mcs = _validate_mcs_level(mcs_raw)
+    except ValueError:
+        refuse('refused: invalid egress SELinux MCS level')
+    expected = os.path.join(os.path.realpath(str(persistent)), 'scratch', session_id, 'egress', 'seccomp.json')
+    if seccomp != expected:
+        refuse('refused: egress seccomp profile must be the current session\'s seccomp.json')
+    _check_egress_seccomp_file(seccomp)
+    return (mcs, seccomp)
+
+
+def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, session=None, engine='podman',
+                   egress_security=None):
     """The `podman create` arguments (after `podman`) of one box. Every list is checked by check_run_args first.
 
     A box is only ever created, read back and then started (create_box, run_box): there is no builder of `podman run`.
@@ -4075,12 +4726,17 @@ def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, ses
         refuse('refused: the label and the name come from the session')
     if spec.env:
         refuse('refused: the step fixes the whole environment; a caller adds nothing')
+    ctx = Context.make(repo_root, persistent, node_root, session_id)
+    validated_egress = _validated_egress_security(step, session_id, ctx.persistent, egress_security)
     args = ['create']
     if step.interactive:
         args.append('-i')
     args.extend(FIXED_FLAGS if engine == 'podman' else
                 ('--rm', PULL_NEVER_FLAG, CAP_DROP_ALL_FLAG, '--security-opt', 'no-new-privileges', '--read-only',
                  '--tmpfs', TMPFS_TMP_VALUE, '--pids-limit', '1024', '--memory', '4g'))
+    if validated_egress is not None:
+        args.extend(['--security-opt', f'{LABEL_LEVEL_PREFIX}{validated_egress[0]}',
+                     '--security-opt', f'{SECCOMP_OPT_PREFIX}{validated_egress[1]}'])
     if step.network != 'none':
         refuse_networked(spec.step)                                  # no step has a network (the table has none that does); a step added with one is refused here
     args.append(NETWORK_NONE)
@@ -4098,7 +4754,7 @@ def build_run_args(spec, *, repo_root=None, persistent=None, node_root=None, ses
     args.append(spec.image)
     args.extend(spec.command)
     check_run_args(args, step=step.name, repo_root=repo_root, persistent=persistent, node_root=node_root,
-                   session=session_id, engine=engine)
+                   session=session_id, engine=engine, egress_security=validated_egress)
     return args
 
 
@@ -4113,7 +4769,48 @@ NPM_BIN = '/opt/node/bin/npm'
 # cooldown and the OSV check), `dist/` and `node_modules/`, and every one of them fits a pattern. (Compiled only so `.fullmatch` reads it.)
 PNPM_ENTRY = '/opt/pnpm/bin/pnpm.mjs'
 PNPM_BIN = re.compile(re.escape(PNPM_ENTRY))
+RESOLVE_BEFORE_FLAG = re.compile(r'^--before=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$', re.ASCII)
+CANARY_PORT_ARG = re.compile(r'^[1-9]\d{0,4}$', re.ASCII)
+CANARY_IPV4_ARG = re.compile(r'^\d{1,3}(\.\d{1,3}){3}$', re.ASCII)
 
+
+def _unwrap_egress_shim(command):
+    """Strip the fixed `(NODE_BIN, EGRESS_SHIM_ENTRY, '--', ...)` prefix, or return None."""
+    if len(command) >= 4 and command[:3] == (NODE_BIN, EGRESS_SHIM_ENTRY, '--'):
+        return command[3:]
+    return None
+
+
+def _resolve_command_ok(command):
+    """Closed grammar of `resolve`: pinned shim wrapping npm lock-only resolve, frozen ci, or signature audit."""
+    inner = _unwrap_egress_shim(command)
+    if inner is None:
+        return False
+    base_install = (NPM_BIN, 'install', '--package-lock-only', NPM_NO_WORKSPACES, IGNORE_SCRIPTS_FLAG, '--no-audit', '--no-fund')
+    if inner == base_install:
+        return True
+    if len(inner) == len(base_install) + 1 and inner[:-1] == base_install and bool(RESOLVE_BEFORE_FLAG.fullmatch(inner[-1])):
+        return True
+    if inner == (NPM_BIN, 'ci', NPM_NO_WORKSPACES, IGNORE_SCRIPTS_FLAG, '--no-audit', '--no-fund'):
+        return True
+    return inner == (NPM_BIN, 'audit', 'signatures', NPM_NO_WORKSPACES)
+
+
+def _refresh_install_command_ok(command):
+    """Closed grammar of `refresh-install`: pinned shim wrapping the exact pnpm frozen-lockfile install."""
+    inner = _unwrap_egress_shim(command)
+    expected = (NODE_BIN, PNPM_ENTRY, '--dir', WORK_SVELTE_DEV, 'install', '--frozen-lockfile', IGNORE_SCRIPTS_FLAG,
+                '--ignore-pnpmfile', '--pm-on-fail=ignore', '--store-dir=' + WORK_SVELTE_DEV + '/.pnpm-store')
+    return inner == expected
+
+
+def _canary_relay_command_ok(command):
+    """Closed grammar of `canary-relay`: pinned shim `--canary <port> [<host-ipv4>]`."""
+    if len(command) not in (4, 5) or command[:3] != (NODE_BIN, EGRESS_SHIM_ENTRY, '--canary'):
+        return False
+    if not CANARY_PORT_ARG.fullmatch(command[3]) or int(command[3]) > 65535:
+        return False
+    return len(command) == 4 or bool(CANARY_IPV4_ARG.fullmatch(command[4]))
 
 
 def check_command(step, command):
@@ -4131,10 +4828,16 @@ def check_command(step, command):
         ok = command[0] in (NODE_BIN, NPM_BIN)
     elif step == 'generate':
         ok = command[0] == NODE_BIN and len(command) > 1 and command[1] == '/opt/gen/launch.mjs'
+    elif step == 'resolve':
+        ok = _resolve_command_ok(command)
+    elif step == STEP_REFRESH_INSTALL:
+        ok = _refresh_install_command_ok(command)
     elif step == 'refresh-sync':
         ok = command == (NODE_BIN, WORK_SVELTE_DEV + '/apps/svelte.dev/scripts/sync-docs/index.ts')
     elif step == 'canary-none':
         ok = command == ('/bin/bash', '-c', CANARY_SCRIPT)           # the one script of the canary, as it is: nothing else
+    elif step == STEP_CANARY_RELAY:
+        ok = _canary_relay_command_ok(command)
     else:
         ok = False
     if not ok:
@@ -4159,7 +4862,8 @@ def _mcp_cli_command_ok(command):
     return len(rest) == 2 and rest[0] == '--' and bool(CLI_FILE.fullmatch(rest[1]))
 
 
-def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=None, session=None, engine='podman'):
+def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=None, session=None, engine='podman',
+                   egress_security=None):
     """The closed grammar of every container the lane starts. Anything outside it is refused."""
     if step in NETWORKED_STEPS:
         refuse_networked(step)
@@ -4172,10 +4876,11 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
     if not args or args[0] != 'create':
         refuse('refused: only `podman create` is built: a box is read back before it starts')
     session_id, session_label, session_name = session_identity(session)
-    novalue, value_checks = _run_flag_tables(spec, engine)
     ctx = Context.make(repo_root, persistent, node_root, session_id)
-    i, seen, env, mounts = _read_run_flags(args, spec, ctx, novalue, value_checks)
-    _check_run_required(spec, engine, seen, env)
+    validated_egress = _validated_egress_security(spec, session_id, ctx.persistent, egress_security)
+    novalue, value_checks = _run_flag_tables(spec, engine, validated_egress)
+    i, seen, env, mounts, sec_opts = _read_run_flags(args, spec, ctx, novalue, value_checks, validated_egress)
+    _check_run_required(spec, engine, seen, env, sec_opts, validated_egress)
     _check_run_identity(args, i, session_label, session_name)
     if engine == 'docker' and any(m.opts == 'O' for m in mounts):
         refuse('refused: the overlay mount is Podman only')
@@ -4186,11 +4891,21 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
     return True
 
 
-def _check_run_required(spec, engine, seen, env):
+def _expected_security_opts(validated_egress):
+    opts = ['no-new-privileges']
+    if validated_egress is not None:
+        opts.extend((f'{LABEL_LEVEL_PREFIX}{validated_egress[0]}', f'{SECCOMP_OPT_PREFIX}{validated_egress[1]}'))
+    return tuple(opts)
+
+
+def _check_run_required(spec, engine, seen, env, sec_opts, validated_egress):
     """Every flag the step requires is given, and each environment variable of the step exactly once, as the step says."""
     for flag in _required_run_flags(spec, engine):
         if flag not in seen:
             refuse(f'refused: required flag {flag} is missing')
+    expected_sec = _expected_security_opts(validated_egress)
+    if tuple(sec_opts) != expected_sec:
+        refuse('refused: security options do not match the step\'s closed list')
     for name, value in spec.env:
         if env.get(name) != value:
             refuse(f'refused: {name} must be given exactly once as {value}')
@@ -4204,7 +4919,7 @@ def _check_run_identity(args, i, session_label, session_name):
         refuse('refused: every box carries the current session\'s label and name')
 
 
-def _run_flag_tables(spec, engine):
+def _run_flag_tables(spec, engine, validated_egress=None):
     """(the flags a step carries without a value, {the flags that take a value: the check of the value})."""
     novalue = {'--rm', PULL_NEVER_FLAG, CAP_DROP_ALL_FLAG, '--read-only'}
     if spec.interactive:
@@ -4215,8 +4930,9 @@ def _run_flag_tables(spec, engine):
         novalue.add(NETWORK_NONE)
     if spec.shm:
         novalue.add(f'--shm-size={spec.shm}')
+    allowed_sec = set(_expected_security_opts(validated_egress))
     value_checks = {
-        '--security-opt': lambda v: v == 'no-new-privileges',
+        '--security-opt': lambda v: v in allowed_sec,
         '--tmpfs': lambda v: v == TMPFS_TMP_VALUE,
         '--pids-limit': lambda v: v == '1024',
         '--memory': lambda v: v == '4g',
@@ -4230,13 +4946,14 @@ def _run_flag_tables(spec, engine):
     return novalue, value_checks
 
 
-def _read_run_flags(args, spec, ctx, novalue, value_checks):
-    """The flags of a step's `create` up to the image: (the index of the image, the flags seen, the environment, the mounts); each flag once but `--env` and `-v`, each with a value its table allows."""
-    seen, env, mounts = [], {}, []
+def _read_run_flags(args, spec, ctx, novalue, value_checks, validated_egress=None):
+    """The flags of a step's `create` up to the image: (the index of the image, the flags seen, the environment, the mounts, security opts)."""
+    seen, env, mounts, sec_opts = [], {}, [], []
+    repeatable = ('--env', '-v', '--security-opt') if validated_egress is not None else ('--env', '-v')
     i = 1
     while i < len(args) and args[i].startswith('-'):
         word = args[i]
-        if word in seen and word not in ('--env', '-v'):
+        if word in seen and word not in repeatable:
             refuse(f'refused: {word} given twice')
         if word in novalue:
             seen.append(word)
@@ -4248,13 +4965,13 @@ def _read_run_flags(args, spec, ctx, novalue, value_checks):
             refuse(f'refused: flag {ascii(word)} is not on this step\'s list')
         if i + 1 >= len(args):
             refuse('refused: flag without a value')
-        _check_run_flag_value(word, args[i + 1], spec, ctx, value_checks, env, mounts)
+        _check_run_flag_value(word, args[i + 1], spec, ctx, value_checks, env, mounts, sec_opts)
         seen.append(word)
         i += 2
-    return i, seen, env, mounts
+    return i, seen, env, mounts, sec_opts
 
 
-def _check_run_flag_value(word, value, spec, ctx, value_checks, env, mounts):
+def _check_run_flag_value(word, value, spec, ctx, value_checks, env, mounts, sec_opts):
     if word == '-v':
         mounts.append(check_mount(value, spec, ctx))
     elif word == '--env':
@@ -4266,6 +4983,8 @@ def _check_run_flag_value(word, value, spec, ctx, value_checks, env, mounts):
         env[name] = text
     elif not value_checks[word](value):
         refuse(f'refused: value {ascii(value)} of {word} is not on the closed list')
+    elif word == '--security-opt':
+        sec_opts.append(value)
 
 
 def _required_run_flags(spec, engine):
@@ -4564,7 +5283,7 @@ def remove_named(name, *, deadline):
 
 def remove_session_containers(session_id, *, deadline):
     """The container of a session by name (a direct call that needs no listing) and every container carrying its label."""
-    _record_container(NAME_PREFIX + session_id)          # the reaper (or the session's own finish) names this session's box
+    _record_reap_container(NAME_PREFIX + session_id)          # removal-only custody for this session's box
     named = remove_named(NAME_PREFIX + session_id, deadline=deadline)
     return remove_labelled(session_id, deadline=deadline) and named
 
@@ -4582,10 +5301,9 @@ def remove_labelled(session_id, *, deadline):
     ids = [w for w in out.decode('ascii', 'replace').split() if re.fullmatch(HEX64, w)]
     if not ids:
         return True
-    # These IDs came from a query on this lane's own label key with this session's 32-hex id: the one place a container
-    # is removed that this process did not create itself (a stale session of a process that died). They are recorded
-    # here, by ID, so the guard accepts exactly them and nothing a filter might match later.
-    _record_container(*ids)
+    # These IDs came from a query on this lane's own label key with this session's 32-hex id: recorded with
+    # removal-only custody so the guard accepts them for `rm` and never for `start`, `init`, or `commit`.
+    _record_reap_container(*ids)
     left = max(1.0, deadline - time.monotonic())
     status, _, _ = run_command(host_command([PODMAN, 'rm', '-f', '-t', '0', *ids]), timeout=min(PODMAN_STEP_SECONDS, left))
     return status == 0
@@ -5315,6 +6033,36 @@ class SignalScope:
         return 128 + self.received[0] if self.received else default
 
 
+@contextlib.contextmanager
+def generator_cache_signal_mask():
+    """Defer SIGINT and SIGALRM while the sole native thread owns cache descriptors."""
+    if sys.platform != 'linux' or sys.implementation.name != 'cpython' or not hasattr(signal, 'pthread_sigmask'):
+        raise BoxError('generator cache signal custody requires Linux CPython with pthread_sigmask')
+    pid = os.getpid()
+    try:
+        task = pathlib.Path('/proc/thread-self').resolve(strict=True)
+        tasks = os.listdir('/proc/self/task')
+    except OSError as exc:
+        raise BoxError(f'cannot verify generator cache thread custody: {exc}') from exc
+    if (threading.current_thread() is not threading.main_thread() or threading.get_native_id() != pid
+            or task != pathlib.Path(f'/proc/{pid}/task/{pid}') or tasks != [str(pid)]):
+        raise BoxError('generator cache signal custody requires the main thread to be the sole native task')
+
+    def mask(how, signals):
+        try:
+            return signal.pthread_sigmask(how, signals)
+        except OSError as exc:
+            raise BoxError(f'cannot manage the generator cache signal mask: {exc}') from exc
+
+    previous = mask(signal.SIG_BLOCK, ())
+    try:
+        # CPython checks previously queued Python handlers before pthread_sigmask returns.
+        mask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGALRM))
+        yield
+    finally:
+        mask(signal.SIG_SETMASK, previous)
+
+
 # --------------------------------------------------------------------------- creating, checking and starting a box
 
 PROCESS_LABEL = re.compile(r'[^:]+:[^:]+:container_t:s0:c[0-9]+,c[0-9]+')
@@ -5369,19 +6117,38 @@ ANNOTATION_VALUES = types.MappingProxyType({
     **derived_annotations(FIXED_FLAGS)})
 
 
-def annotation_problems(notes):
+def _shown_text(value):
+    return ascii(value)[1:-1] if isinstance(value, str) else ascii(value)
+
+
+def _annotation_entry_problem(key, value, extra):
+    shown = _shown_text(value)[:60]
+    if isinstance(key, str) and key in extra:
+        return None if value == extra[key] else f'{key}={shown}'
+    pattern = ANNOTATION_VALUES.get(key) if isinstance(key, str) else None
+    if pattern is None:
+        return f'{_shown_text(key)}={shown}'
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        return f'{key}={shown}'
+    return None
+
+
+def annotation_problems(notes, egress_security=None, pids_limit=None):
     """The annotations of a container (a mapping) that are not exactly Podman's own: `key=value` for a key not in ANNOTATION_VALUES (every other `org.systemd.property.*`
     among them) and for a known key with another value, so that a refusal shows what Podman wrote. Sorted; empty when all is as expected."""
-    bad = []
-    for key, value in (notes if isinstance(notes, dict) else {}).items():
-        pattern = ANNOTATION_VALUES.get(key) if isinstance(key, str) else None
-        shown = (ascii(value)[1:-1] if isinstance(value, str) else ascii(value))[:60]
-        if pattern is None:
-            bad.append(f'{ascii(key)[1:-1] if isinstance(key, str) else ascii(key)}={shown}')
-        elif not isinstance(value, str) or not pattern.fullmatch(value):
-            bad.append(f'{key}={shown}')
+    extra = {}
+    if egress_security is not None:
+        extra['io.podman.annotations.label'] = f'level:{egress_security[0]}'
+        extra['io.podman.annotations.seccomp'] = egress_security[1]
+    if pids_limit is not None:
+        extra['io.podman.annotations.pids-limit'] = str(pids_limit)
     if notes is not None and not isinstance(notes, dict):
-        bad.append('(not a mapping)')
+        return ['(not a mapping)']
+    bad = []
+    for key, value in (notes or {}).items():
+        problem = _annotation_entry_problem(key, value, extra)
+        if problem is not None:
+            bad.append(problem)
     return sorted(bad)
 
 
@@ -5475,7 +6242,7 @@ def _overlay_listing_problem(dst, entries, binds_of, static, merge_form, overlay
             keyed[key] = value
         elif eq or token not in OVERLAY_FLAGS:
             flags_ok = False
-    if not flags_ok or keyed != {'lowerdir': overlays[dst], 'upperdir': home + '/upper', 'workdir': home + '/work'}:
+    if not flags_ok or keyed != {'lowerdir': overlays[dst], 'upperdir': home + '/upper', 'workdir': home + WORK_MOUNT}:
         return seen
     return None
 
@@ -5529,7 +6296,7 @@ def _inspect_mount_problems(doc, host, mounts):
     return problems
 
 
-def _inspect_host_problems(host):
+def _inspect_host_problems(host, egress_security=None):
     """The `HostConfig` of the container: what it is not allowed to have (devices, capabilities, privileges, shared namespaces, DNS, volumes from another box), and the network mode."""
     problems = []
     _expect(problems, set(host.get('Tmpfs') or {}) == {'/tmp'}, 'tmpfs mounts other than /tmp')
@@ -5537,7 +6304,10 @@ def _inspect_host_problems(host):
     _expect(problems, not host.get('CapAdd'), 'added capabilities')
     _expect(problems, host.get('Privileged') is False, 'privileged')
     _expect(problems, host.get('ReadonlyRootfs') is True, 'a writable root file system')
-    _expect(problems, host.get('SecurityOpt') == ['no-new-privileges'], 'security options other than no-new-privileges')
+    expected_sec = list(_expected_security_opts(egress_security))
+    actual_sec = host.get('SecurityOpt') or []
+    sec_ok = actual_sec == expected_sec if egress_security is None else sorted(actual_sec) == sorted(expected_sec)
+    _expect(problems, sec_ok, 'security options other than the step\'s closed list' if egress_security else 'security options other than no-new-privileges')
     _expect(problems, host.get('IpcMode') == 'private', 'the IPC namespace is not private')
     _expect(problems, host.get('PidMode') == 'private', 'the PID namespace is not private')
     _expect(problems, host.get('UTSMode') == 'private', 'the UTS namespace is not private')
@@ -5561,7 +6331,7 @@ def _inspect_create_command_problems(config):
     return problems
 
 
-def inspect_problems(doc, step, spec, mounts):
+def inspect_problems(doc, step, spec, mounts, egress_security=None):
     """What a created container really holds, against what this step allows: the effective Podman configuration, not
     only the argv. Returns a list of short problem texts (empty = as allowed). The final OCI spec is judged separately
     (oci_problems), because `podman inspect` cannot see everything Podman adds at init."""
@@ -5572,23 +6342,26 @@ def inspect_problems(doc, step, spec, mounts):
     _expect(problems, doc.get('OCIRuntime') == 'crun', 'the OCI runtime is not crun')
     problems += env_problems(config.get('Env'), step)
     problems += _inspect_mount_problems(doc, host, mounts)
-    problems += _inspect_host_problems(host)
+    problems += _inspect_host_problems(host, egress_security=egress_security)
     problems += _inspect_create_command_problems(config)
     _expect(problems, host.get('Memory') == 4 * 1024 ** 3 and host.get('PidsLimit') == 1024, 'memory or pids limit')
     _expect(problems, host.get('AutoRemove') is True, 'the container is not removed after it ends')
     _expect(problems, isinstance(host.get('ShmSize'), int) and host['ShmSize'] <= 2 * 1024 ** 3, 'shm size')
     # Exactly Podman's own annotations, keys and values (ANNOTATION_VALUES), the same rule as the final OCI spec; a key or value of a user's
     # configuration (`annotations = ["x=y"]`) or any `org.systemd.property.*` is named. (Podman 6.2.0's spec passed the old prefix list in run 1.)
-    bad_notes = annotation_problems(config.get('Annotations') or {})
+    bad_notes = annotation_problems(config.get('Annotations') or {}, egress_security=egress_security)
     _expect(problems, not bad_notes, 'annotations: ' + ','.join(bad_notes)[:200])
-    _expect(problems, bool(PROCESS_LABEL.fullmatch(str(doc.get('ProcessLabel') or ''))), 'SELinux separation is off')
+    proc_label = str(doc.get('ProcessLabel') or '')
+    _expect(problems, bool(PROCESS_LABEL.fullmatch(proc_label)), 'SELinux separation is off')
+    if egress_security is not None:
+        _expect(problems, proc_label.endswith(':' + egress_security[0]), 'SELinux MCS label does not match the egress relay')
     _expect(problems, doc.get('Path') == spec.command[0] and (doc.get('Args') or []) == list(spec.command[1:]), 'command')
     _expect(problems, bool(config.get('OpenStdin')) == step.interactive, 'stdin')
     _expect(problems, (config.get('Labels') or {}).get(LABEL_KEY) == spec.label.split('=', 1)[1], 'label')
     return problems
 
 
-def _oci_process_problems(process, step, spec):
+def _oci_process_problems(process, step, spec, egress_security=None):
     """The process of the final OCI spec: arguments, user, environment, capabilities, SELinux label, working directory."""
     problems = []
     _expect(problems, process.get('args') == list(spec.command), 'OCI process args')
@@ -5597,7 +6370,10 @@ def _oci_process_problems(process, step, spec):
     problems += ['OCI ' + p for p in env_problems(process.get('env'), step)]
     _expect(problems, process.get('noNewPrivileges') is True, 'OCI no-new-privileges')
     _expect(problems, all(not v for v in (process.get('capabilities') or {}).values()), 'OCI capabilities are not all dropped')
-    _expect(problems, bool(PROCESS_LABEL.fullmatch(str(process.get('selinuxLabel') or ''))), 'OCI SELinux process label')
+    selinux_label = str(process.get('selinuxLabel') or '')
+    _expect(problems, bool(PROCESS_LABEL.fullmatch(selinux_label)), 'OCI SELinux process label')
+    if egress_security is not None:
+        _expect(problems, selinux_label.endswith(':' + egress_security[0]), 'OCI SELinux MCS label does not match the egress relay')
     _expect(problems, not process.get('apparmorProfile') and not process.get('terminal'), 'OCI apparmor or terminal')
     _expect(problems, process.get('cwd') in ('/', step.workdir), 'OCI working directory')
     return problems
@@ -5610,11 +6386,62 @@ def _oci_root_problems(config, doc):
     _expect(problems, root.get('readonly') is True and str(root.get('path', '')).startswith('/'), 'OCI root file system')
     merged = ((doc.get('GraphDriver') or {}).get('Data') or {}).get('MergedDir')
     if merged is not None:
-        _expect(problems, root.get('path') == merged, 'OCI root is not the image\'s merged directory')
+        _expect(problems, root.get('path') in (merged, os.path.realpath(str(merged))), 'OCI root is not the image\'s merged directory')
     return problems
 
 
-def _oci_linux_problems(config, linux):
+_EGRESS_ALLOWED_STREAM_FAMILIES = frozenset((1, 2, 10))
+_EGRESS_NETLINK_FAMILY = 16
+_EGRESS_NETLINK_ROUTE = 0
+_EGRESS_FORBIDDEN_ALLOW_SYSCALLS = frozenset((
+    'socketcall', 'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+    'keyctl', 'add_key', 'request_key',
+))
+
+
+def _arg_eq_int(arg, index, allowed_values):
+    return (isinstance(arg, dict) and type(arg.get('index')) is int and arg['index'] == index
+            and arg.get('op') == 'SCMP_CMP_EQ'
+            and type(arg.get('value')) is int and arg['value'] in allowed_values)
+
+
+def _socket_rule_restricted(rule, names):
+    args = rule.get('args')
+    if not isinstance(args, list) or not args:
+        return False
+    if any(_arg_eq_int(a, 0, _EGRESS_ALLOWED_STREAM_FAMILIES) for a in args):
+        return True
+    return ('socketpair' not in names
+            and any(_arg_eq_int(a, 0, (_EGRESS_NETLINK_FAMILY,)) for a in args)
+            and any(_arg_eq_int(a, 2, (_EGRESS_NETLINK_ROUTE,)) for a in args))
+
+
+def _seccomp_rule_violates_egress(rule):
+    if rule.get('action') != 'SCMP_ACT_ALLOW':
+        return False
+    names = rule.get('names') or ()
+    if any(name in _EGRESS_FORBIDDEN_ALLOW_SYSCALLS for name in names):
+        return True
+    return ('socket' in names or 'socketpair' in names) and not _socket_rule_restricted(rule, names)
+
+
+def _oci_egress_seccomp_ok(seccomp):
+    """Verify the OCI seccomp profile enforces default-deny, restricts socket/socketpair families, and denies io_uring."""
+    if not isinstance(seccomp, dict) or seccomp.get('defaultAction') != 'SCMP_ACT_ERRNO':
+        return False
+    syscalls = seccomp.get('syscalls')
+    if not isinstance(syscalls, list):
+        return False
+    has_io_uring_deny = False
+    for rule in syscalls:
+        if not isinstance(rule, dict) or _seccomp_rule_violates_egress(rule):
+            return False
+        if rule.get('action') == 'SCMP_ACT_ERRNO' and 'io_uring_setup' in (rule.get('names') or ()):
+            has_io_uring_deny = True
+    return has_io_uring_deny
+
+
+def _oci_linux_problems(config, linux, egress_security=None):
     """The `linux` section of the final OCI spec (namespaces, devices, seccomp, SELinux mount label, resources) and its hooks and annotations."""
     problems = []
     types = sorted(str(n.get('type')) for n in linux.get('namespaces') or [])
@@ -5623,13 +6450,17 @@ def _oci_linux_problems(config, linux):
     _expect(problems, not linux.get('devices') and not linux.get('sysctl') and not linux.get('uidMappings')
             and not linux.get('gidMappings'), 'OCI devices, sysctls or id mappings')
     _expect(problems, (linux.get('seccomp') or {}).get('defaultAction') == 'SCMP_ACT_ERRNO', 'OCI seccomp profile')
-    _expect(problems, bool(MOUNT_LABEL.fullmatch(str(linux.get('mountLabel') or ''))), 'OCI SELinux mount label')
+    mount_label = str(linux.get('mountLabel') or '')
+    _expect(problems, bool(MOUNT_LABEL.fullmatch(mount_label)), 'OCI SELinux mount label')
+    if egress_security is not None:
+        _expect(problems, mount_label.endswith(':' + egress_security[0]), 'OCI SELinux mount MCS label does not match the egress relay')
+        _expect(problems, _oci_egress_seccomp_ok(linux.get('seccomp')), 'OCI egress seccomp socket-family rules')
     resources = linux.get('resources') or {}
     _expect(problems, (resources.get('memory') or {}).get('limit') == 4 * 1024 ** 3 and (resources.get('pids') or {}).get('limit') == 1024,
             'OCI memory or pids limit')
     _expect(problems, not resources.get('devices'), 'OCI device rules')
     _expect(problems, not config.get('hooks'), 'OCI hooks')
-    bad_notes = annotation_problems(config.get('annotations') or {})
+    bad_notes = annotation_problems(config.get('annotations') or {}, egress_security=egress_security)
     _expect(problems, not bad_notes, 'OCI annotations: ' + ','.join(bad_notes))
     return problems
 
@@ -5688,7 +6519,7 @@ def _oci_mount_problems(config, doc, mounts, secrets_sources):
     return problems
 
 
-def oci_problems(config, doc, step, spec, mounts):
+def oci_problems(config, doc, step, spec, mounts, egress_security=None):
     """The final OCI runtime spec (config.json after `podman init`) against the exact set the step allows: its mounts
     (the argv's and a fixed baseline, nothing a mounts.conf or an image volume adds), process environment, user,
     capabilities, namespaces, seccomp, SELinux labels and root file system. Returns problem texts and the sources
@@ -5696,9 +6527,9 @@ def oci_problems(config, doc, step, spec, mounts):
     if not isinstance(config, dict):
         return ['the OCI config is not an object'], []
     secrets_sources = []
-    problems = _oci_process_problems(config.get('process') or {}, step, spec)
+    problems = _oci_process_problems(config.get('process') or {}, step, spec, egress_security=egress_security)
     problems += _oci_root_problems(config, doc)
-    problems += _oci_linux_problems(config, config.get('linux') or {})
+    problems += _oci_linux_problems(config, config.get('linux') or {}, egress_security=egress_security)
     problems += _oci_mount_problems(config, doc, mounts, secrets_sources)
     return problems, secrets_sources
 
@@ -5713,6 +6544,35 @@ def check_engine(storage=None):
                                               scratch=storage is not None), timeout=60)
     if status != 0 or out.decode('utf-8', 'replace').split() != ['true', 'false', OCI_RUNTIME_PATH, CONMON_PATH]:
         refuse('refused: Podman is not the local rootless engine with crun and conmon at their pinned paths')
+
+
+def verify_egress_host_placement():
+    """Prove the launcher shares the Podman engine host's exact network namespace and rootless dial UID."""
+    check_engine()
+    status, out, _ = run_command(
+        host_command([PODMAN, 'unshare', HOST_PYTHON, '-I', '-B', '-c', EGRESS_HOST_PROBE_CODE, 'placement']),
+        timeout=30,
+    )
+    if status != 0:
+        refuse('refused: could not verify Podman engine host network namespace and dial UID')
+    try:
+        info = json.loads(out.decode('utf-8').strip())
+    except ValueError:
+        refuse('refused: unreadable Podman engine host placement probe output')
+    if not isinstance(info, dict):
+        refuse('refused: Podman engine host placement probe did not return an object')
+    dev, ino, uid = info.get('dev'), info.get('ino'), info.get('uid')
+    if any(type(v) is not int or v < 0 for v in (dev, ino, uid)):
+        refuse('refused: Podman engine host placement probe returned invalid namespace or UID values')
+    try:
+        launcher_ns = os.stat('/proc/self/ns/net')
+    except OSError:
+        refuse('refused: could not stat launcher network namespace /proc/self/ns/net')
+    if (dev, ino) != (launcher_ns.st_dev, launcher_ns.st_ino):
+        refuse('refused: launcher network namespace does not match the Podman engine host dial namespace')
+    if uid != os.getuid():
+        refuse('refused: launcher UID does not match the Podman engine host dial UID')
+    return uid, (dev, ino)
 
 
 def host_root():
@@ -5877,11 +6737,11 @@ def record_oci_config(document, name):
     record_read_path('config', name, path)          # refuses a name this process did not create
     return path
 
-def _read_back_problems(document, args, step, spec, left):
+def _read_back_problems(document, args, step, spec, left, egress_security=None):
     """What differs between the step and the container Podman built: the inspect document (`inspect_problems`) and the final OCI config (`oci_problems`, read through the host's `cat` from the path
     `record_oci_config` vouched for), and a `/run/secrets` source that is not empty. `left` gives the seconds remaining. A malformed document or config raises, and the caller treats that as a problem."""
     mounts = mounts_of(args)
-    problems = inspect_problems(document, step, spec, mounts)
+    problems = inspect_problems(document, step, spec, mounts, egress_security=egress_security)
     try:
         path = record_oci_config(document, spec.name)
     except PodmanRefused:                  # inspect names a path that is not this container's own: a problem, and the box is removed
@@ -5894,7 +6754,9 @@ def _read_back_problems(document, args, step, spec, left):
         if status != 0 or len(text) > OCI_CONFIG_LIMIT:
             problems.append('the OCI config could not be read')
         else:
-            config_problems, secrets_sources = oci_problems(json.loads(text.decode('utf-8')), document, step, spec, mounts)
+            config_problems, secrets_sources = oci_problems(
+                json.loads(text.decode('utf-8')), document, step, spec, mounts, egress_security=egress_security
+            )
             problems += config_problems
     for source in secrets_sources:
         record_read_path('dir', spec.name, source)
@@ -5903,14 +6765,144 @@ def _read_back_problems(document, args, step, spec, left):
     return problems
 
 
-def create_box(spec, *, extra_env=(), timeout=60.0, session=None, **context):
+def _egress_inspect_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, session_label):
+    problems = []
+    host = doc.get('HostConfig') or {}
+    config = doc.get('Config') or {}
+    _expect(problems, doc.get('Name') == name, 'name')
+    with _REGISTRY.lock:
+        image_known = doc.get('Image') in _REGISTRY.egress_images
+    _expect(problems, image_known, 'image')
+    _expect(problems, doc.get('OCIRuntime') == 'crun', 'the OCI runtime is not crun')
+    _expect(problems, host.get('NetworkMode') == expected_network, f'network mode ({ascii(host.get("NetworkMode"))})')
+    _expect(problems, host.get('ReadonlyRootfs') is True and host.get('Privileged') is False, 'readonly or privileged')
+    _expect(problems, not host.get('CapAdd') and not host.get('Devices'), 'capabilities or devices')
+    _expect(problems, host.get('AutoRemove') is True, 'autoremove')
+    _expect(problems, host.get('Memory') == 512 * 1024 ** 2 and host.get('PidsLimit') == 128, 'memory or pids limit')
+    _expect(problems, sorted(host.get('SecurityOpt') or []) == sorted(_expected_security_opts(egress_sec)), 'security options')
+    proc_label = str(doc.get('ProcessLabel') or '')
+    _expect(problems, bool(PROCESS_LABEL.fullmatch(proc_label)) and proc_label.endswith(':' + egress_sec[0]), 'SELinux MCS label')
+    _expect(problems, doc.get('Path') == expected_cmd[0] and (doc.get('Args') or []) == list(expected_cmd[1:]), 'command')
+    _expect(problems, (config.get('Labels') or {}).get(LABEL_KEY) == session_label.split('=', 1)[1], 'label')
+    bad_notes = annotation_problems(config.get('Annotations') or {}, egress_security=egress_sec, pids_limit='128')
+    _expect(problems, not bad_notes, 'annotations: ' + ','.join(bad_notes)[:200])
+    problems += _inspect_mount_problems(doc, host, mount_objs)
+    return problems
+
+
+def _egress_oci_namespaces_ok(namespaces, expected_network):
+    if sorted(str(n.get('type')) for n in namespaces) != ['cgroup', 'ipc', 'mount', 'network', 'pid', 'uts']:
+        return False
+    for entry in namespaces:
+        path = entry.get('path')
+        if not path:
+            continue
+        if expected_network != 'pasta' or entry.get('type') != 'network' or not _BUILD_NETNS_PATH.fullmatch(str(path)):
+            return False
+    return True
+
+
+def _egress_oci_process_problems(process, egress_sec, expected_cmd):
+    problems = []
+    _expect(problems, process.get('args') == list(expected_cmd), 'OCI process args')
+    _expect(problems, process.get('noNewPrivileges') is True, 'OCI no-new-privileges')
+    _expect(problems, all(not v for v in (process.get('capabilities') or {}).values()), 'OCI capabilities')
+    selinux_label = str(process.get('selinuxLabel') or '')
+    _expect(problems, bool(PROCESS_LABEL.fullmatch(selinux_label)) and selinux_label.endswith(':' + egress_sec[0]), 'OCI SELinux MCS label')
+    _expect(problems, not process.get('apparmorProfile') and not process.get('terminal'), 'OCI apparmor or terminal')
+    return problems
+
+
+def _egress_oci_problems(config, doc, expected_network, egress_sec, mount_objs, expected_cmd):
+    if not isinstance(config, dict):
+        return ['the OCI config is not an object'], []
+    linux = config.get('linux') or {}
+    problems = _egress_oci_process_problems(config.get('process') or {}, egress_sec, expected_cmd)
+    problems += _oci_root_problems(config, doc)
+    _expect(problems, _egress_oci_namespaces_ok(linux.get('namespaces') or [], expected_network), 'OCI namespaces')
+    _expect(problems, not linux.get('devices') and not linux.get('sysctl') and not linux.get('uidMappings')
+            and not linux.get('gidMappings') and not config.get('hooks'), 'OCI devices, sysctls, id mappings or hooks')
+    mount_label = str(linux.get('mountLabel') or '')
+    _expect(problems, bool(MOUNT_LABEL.fullmatch(mount_label)) and mount_label.endswith(':' + egress_sec[0]), 'OCI SELinux mount MCS label')
+    _expect(problems, _oci_egress_seccomp_ok(linux.get('seccomp')), 'OCI egress seccomp rules')
+    resources = linux.get('resources') or {}
+    _expect(problems, (resources.get('memory') or {}).get('limit') == 512 * 1024 ** 2 and (resources.get('pids') or {}).get('limit') == 128, 'OCI limits')
+    _expect(problems, not resources.get('devices'), 'OCI device rules')
+    bad_notes = annotation_problems(config.get('annotations') or {}, egress_security=egress_sec, pids_limit='128')
+    _expect(problems, not bad_notes, 'OCI annotations: ' + ','.join(bad_notes))
+    secrets_sources = []
+    problems += _oci_mount_problems(config, doc, mount_objs, secrets_sources)
+    return problems, secrets_sources
+
+
+def _read_egress_oci_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, left):
+    path = record_oci_config(doc, name)
+    c_status, text, _ = run_command(host_command([CAT_PATH, path]), timeout=left())
+    if c_status != 0 or len(text) > OCI_CONFIG_LIMIT:
+        return ['the OCI config could not be read']
+    oci_probs, secrets_sources = _egress_oci_problems(
+        json.loads(text.decode('utf-8')), doc, expected_network, egress_sec, mount_objs, expected_cmd
+    )
+    for source in secrets_sources:
+        record_read_path('dir', name, source)
+        if not host_dir_empty(source):
+            oci_probs.append('/run/secrets is not empty')
+    return oci_probs
+
+
+def verify_egress_container(name, *, cid, expected_network, expected_mcs, expected_seccomp, expected_mounts, expected_cmd,
+                            session_label, timeout=30.0):
+    """Run `podman init`, inspect, and OCI `config.json` read-back on a confined relay or build shim container by exact CID."""
+    if not isinstance(cid, str) or not CONTAINER_ID.fullmatch(cid):
+        refuse(f'refused: {name} verification requires an exact 64-hex container ID')
+    with _REGISTRY.lock:
+        cid_known = _REGISTRY.egress_cids.get(cid) == name and _REGISTRY.egress_name_cids.get(name) == cid
+    if not cid_known:
+        refuse(f'refused: container ID {ascii(cid)} is not the active created container for {name}')
+    deadline = time.monotonic() + timeout
+    left = lambda: max(5.0, deadline - time.monotonic())
+    status, _, err = run_command(host_command([PODMAN, 'init', cid]), timeout=left())
+    if status != 0:
+        refuse(f'refused: Podman could not initialise {name}: ' + ascii(err.decode('utf-8', 'replace').strip()[:200]))
+    status, out, _ = run_command(host_command([PODMAN, 'inspect', '--type', 'container', '--format', 'json', cid]),
+                                 timeout=left())
+    problems = ['inspect failed']
+    if status == 0:
+        try:
+            doc = json.loads(out.decode('utf-8'))[0]
+            egress_sec = (expected_mcs, expected_seccomp)
+            mount_objs = [Mount(src, dst, opts) for src, dst, opts in expected_mounts]
+            problems = _egress_inspect_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, session_label)
+            _expect(problems, str(doc.get('Id') or '') == cid, 'container ID')
+            problems += _read_egress_oci_problems(doc, name, expected_network, egress_sec, mount_objs, expected_cmd, left)
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError, PodmanRefused):
+            problems = ['unreadable inspect or OCI output']
+    if problems:
+        refuse(f'refused: {name} differs from the confined egress specification (' + ascii('; '.join(problems[:4])) + ')')
+    with _REGISTRY.lock:
+        still_active = _REGISTRY.egress_cids.get(cid) == name and _REGISTRY.egress_name_cids.get(name) == cid
+        if still_active:
+            _REGISTRY.verified_egress[name] = cid
+    if not still_active:
+        refuse(f'refused: container ID {ascii(cid)} is no longer the active created container for {name}')
+    return cid
+
+
+def require_direct_host_for_build_shim():
+    """Fail closed before provisioning when a build shim would run across distrobox-host-exec."""
+    if use_wrapper() and _REGISTRY.fake is None:
+        refuse('refused: `box.py image build` requires direct host execution (cannot fd-pass the build egress shim netns across distrobox-host-exec)')
+
+
+def create_box(spec, *, extra_env=(), timeout=60.0, session=None, egress_security=None, **context):
     """`podman create`, `podman init`, then read the container back and refuse to go on when what Podman built differs
     from what the step allows: `podman info` (local rootless engine, pinned crun and conmon), `podman inspect`, and the
     final OCI config.json (mounts, environment, namespaces, capabilities, seccomp, labels, user, root). The
     container is removed on refusal. Returns the checked `create` argument list. `spec` gets the session's label and name."""
     spec = with_session(spec, session)
-    args = build_run_args(spec, session=session, **{k: v for k, v in context.items()
-                                                    if k in ('repo_root', 'persistent', 'node_root', 'engine')})
+    args = build_run_args(spec, session=session, egress_security=egress_security,
+                          **{k: v for k, v in context.items()
+                             if k in ('repo_root', 'persistent', 'node_root', 'engine')})
     step = STEPS[spec.step]
     deadline = time.monotonic() + timeout
     check_mounts_conf()
@@ -5933,7 +6925,8 @@ def create_box(spec, *, extra_env=(), timeout=60.0, session=None, **context):
     problems = ['inspect failed']
     if status == 0:
         try:
-            problems = _read_back_problems(json.loads(out.decode('utf-8'))[0], args, step, spec, left)
+            problems = _read_back_problems(json.loads(out.decode('utf-8'))[0], args, step, spec, left,
+                                           egress_security=egress_security)
         except (ValueError, IndexError, KeyError, TypeError, AttributeError):
             problems = ['unreadable inspect or OCI output']
     if problems:
@@ -5950,33 +6943,54 @@ def start_command(spec):
     return host_command([PODMAN, 'start', '--attach', *(['--interactive'] if step.interactive else []), spec.name])
 
 
-def run_box(spec, *, timeout, session, extra_env=(), **context):
+def _prepare_relayed_spec(spec, relay):
+    """Attach the session's egress socket/shim mounts and pinned Node shim prefix if not already present."""
+    mounts = list(spec.mounts)
+    dsts = {m.dst for m in mounts}
+    if RELAY_EGRESS_MOUNT_TARGET not in dsts:
+        mounts.append(Mount(str(relay.dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, 'ro'))
+    if EGRESS_SHIM_MOUNT_TARGET not in dsts:
+        mounts.append(Mount(str(relay.dirs.shim_dir), EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'))
+    cmd = spec.command
+    if not (len(cmd) >= 3 and cmd[:2] == (NODE_BIN, EGRESS_SHIM_ENTRY)):
+        cmd = (NODE_BIN, EGRESS_SHIM_ENTRY, '--', *cmd)
+    return dataclasses.replace(spec, mounts=tuple(mounts), command=cmd)
+
+
+def run_box(spec, *, timeout, session, extra_env=(), egress_security=None, **context):
     """Create, check, start and wait for one box of a session; returns (status, stdout, stderr). The box carries the
     session's label and name (so the reaper finds it), SIGTERM, SIGINT and SIGHUP end it (status 128+n), and the
-    container is removed by name afterwards. Called from a thread other than the main one the signals are not caught
-    (Python allows handlers in the main thread only): the caller then owns the process's signals."""
+    container is removed by name afterwards. For a relayed step (`STEPS[step].egress_step`), a confined Placement 4-D
+    `oc_egress` relay runs for the life of the box unless the caller already passed `egress_security`."""
     spec = with_session(spec, session)
-    create_box(spec, extra_env=extra_env, session=session, **context)
-    scope = SignalScope() if threading.current_thread() is threading.main_thread() else None
-    try:
-        if scope is None:
-            return run_command(start_command(spec), timeout=timeout)
-        with scope:
-            command = start_command(spec)
-            proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
-                         start_new_session=True)
-            scope.child = proc
-            try:
-                out, err = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                kill_group(proc)
-                out, err = proc.communicate()
-                return 124, out or b'', err or b''
-            if scope.received:
-                return scope.status(), out, err
-            return proc.returncode, out, err
-    finally:
-        remove_named(spec.name, deadline=time.monotonic() + 15)
+    step = STEPS.get(spec.step)
+    with contextlib.ExitStack() as stack:
+        if step is not None and step.egress_step and egress_security is None:
+            egress = import_lane('egress')
+            relay = stack.enter_context(egress.RelaySession(sys.modules[__name__], step.egress_step, session))
+            spec = _prepare_relayed_spec(spec, relay)
+            egress_security = (relay.mcs_level, str(relay.dirs.seccomp_path))
+        create_box(spec, extra_env=extra_env, session=session, egress_security=egress_security, **context)
+        scope = SignalScope() if threading.current_thread() is threading.main_thread() else None
+        try:
+            if scope is None:
+                return run_command(start_command(spec), timeout=timeout)
+            with scope:
+                command = start_command(spec)
+                proc = spawn(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
+                             start_new_session=True)
+                scope.child = proc
+                try:
+                    out, err = proc.communicate(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    kill_group(proc)
+                    out, err = proc.communicate()
+                    return 124, out or b'', err or b''
+                if scope.received:
+                    return scope.status(), out, err
+                return proc.returncode, out, err
+        finally:
+            remove_named(spec.name, deadline=time.monotonic() + 15)
 
 
 # --------------------------------------------------------------------------------------------------- mcp-cli
@@ -6218,9 +7232,50 @@ BASELINE_MOUNTS = ('/', '/proc', '/dev', '/dev/pts', '/dev/mqueue', '/sys', '/sy
                    '/proc/timer_stats', '/dev/console', '/dev/net/tun', '/dev/pts/ptmx')
 
 
-def run_canary(image_id):
-    """Start the canary box with the exact flags and report what it sees. Needs Podman; used by the probes and by hand.
-    The box has no network (`canary-none`) and a scratch directory standing in for the app, and belongs to a session of its own (label, name, scratch root, cleanup)."""
+def _run_relay_canary(image_id, node_root):
+    """Start the `canary-relay` box over the confined Placement 4-D relay with a host CanaryListener."""
+    egress = import_lane('egress')
+    images = import_lane('images')
+    base = pathlib.Path(default_persistent())
+    session = Session.start(base)
+    listener_parent = pathlib.Path(make_scratch_dir('oc-box-scratch-'))
+    try:
+        with (
+            egress.RelaySession(sys.modules[__name__], STEP_CANARY_RELAY, session) as relay,
+            images.CanaryListener(HostRunner(), listener_parent, limit=300) as listener,
+        ):
+            cmd = [NODE_BIN, EGRESS_SHIM_ENTRY, '--canary', str(listener.port)]
+            if relay.host_canary_ip:
+                cmd.append(relay.host_canary_ip)
+            mounts = (
+                Mount(str(node_root), NODE_DESTINATION, 'ro,z'),
+                Mount(str(relay.dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, 'ro'),
+                Mount(str(relay.dirs.shim_dir), EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'),
+            )
+            spec = RunSpec(STEP_CANARY_RELAY, image_id, tuple(cmd), mounts=mounts)
+            sec = (relay.mcs_level, str(relay.dirs.seccomp_path))
+            status, out, _ = run_box(
+                spec, timeout=120, session=session, node_root=node_root, egress_security=sec,
+                extra_env=(('http_proxy', 'https://canary.invalid:3128'),),
+            )
+            hits = listener.finish()
+            lost = listener.lost()
+        lines = {key: value for key, _, value in (line.partition('=') for line in out.decode('utf-8', 'replace').splitlines() if '=' in line)}
+        lines['status'] = str(status)
+        lines['canary_hits'] = str(len(hits))
+        lines['canary_lost'] = 'none' if lost is None else lost
+        lines['expected_mcs'] = relay.mcs_level
+        lines['expected_host_ip'] = '1' if relay.host_canary_ip else '0'
+        return lines
+    finally:
+        remove_scratch_tree(str(listener_parent))
+        session.finish()
+
+
+def run_canary(image_id, *, node_root=None):
+    """Start the canary box(es) with the exact flags and report what they see. Needs Podman; used by the probes and by hand.
+    Runs `canary-none` (no network, overlay isolation) and, when `node_root` is provided, `canary-relay` (confined Placement 4-D
+    `oc_egress` relay with a host CanaryListener proving uniform 403 refusal and zero host hits)."""
     results = {}
     session = Session.start(pathlib.Path(default_persistent()))
     try:
@@ -6235,6 +7290,8 @@ def run_canary(image_id):
         results['app_untouched'] = {'entries': ','.join(sorted(os.listdir(app)))}
     finally:
         session.finish()
+    if node_root is not None:
+        results['relay'] = _run_relay_canary(image_id, node_root)
     return results
 
 
@@ -6271,9 +7328,38 @@ def _canary_none_problems(results):
     return problems
 
 
+_DIRECT_REFUSAL_CODES = frozenset(('ECONNREFUSED', 'ENETUNREACH', 'EACCES', 'EPERM'))
+
+
+def _canary_relay_problems(row):
+    """What the relayed canary box's row must show: `--network=none` (`lo` only), matching MCS label, direct host probes refused with explicit errno, every disallowed proxy probe returned uniform 403, and host listener saw 0 hits."""
+    problems = []
+    if row.get('nics', '').split() != ['lo']:
+        problems.append('relay: the relayed box has a network interface other than lo')
+    expected_mcs = row.get('expected_mcs')
+    if expected_mcs and not str(row.get('label', '')).endswith(':' + expected_mcs):
+        problems.append(f'relay: SELinux MCS label does not match relay ({ascii(row.get("label"))})')
+    if row.get('direct_loopback') not in _DIRECT_REFUSAL_CODES:
+        problems.append(f'relay: direct_loopback was not refused ({ascii(row.get("direct_loopback"))})')
+    expect_host = row.get('expected_host_ip') != '0'
+    host_direct_ok = _DIRECT_REFUSAL_CODES if expect_host else frozenset(('skipped',))
+    if row.get('direct_host') not in host_direct_ok:
+        problems.append(f'relay: direct_host was not refused ({ascii(row.get("direct_host"))})')
+    for key in ('proxy_loopback', 'proxy_host_mapped', 'proxy_metadata', 'proxy_rfc1918', 'proxy_disallowed'):
+        if row.get(key) != 'uniform_403':
+            problems.append(f'relay: {key} did not return uniform 403 ({ascii(row.get(key))})')
+    expected_proxy_host = 'uniform_403' if expect_host else 'skipped'
+    if row.get('proxy_host') != expected_proxy_host:
+        problems.append(f'relay: proxy_host did not match {expected_proxy_host} ({ascii(row.get("proxy_host"))})')
+    if row.get('canary_hits') != '0':
+        problems.append(f'relay: host canary listener recorded hits ({ascii(row.get("canary_hits"))})')
+    if row.get('canary_lost') != 'none':
+        problems.append(f'relay: host canary listener was lost ({ascii(row.get("canary_lost"))})')
+    return problems
+
+
 def canary_problems(results):
-    """What a canary result must show; an empty list means every control holds: the no-network box ran (a result without its `none` row has shown nothing), the committed override is in effect, no proxy variable reached the box, /dev/shm,
-    HOME and NODE_OPTIONS are the step's, SELinux separation is on, the mount points are the baseline and the app, the box has no interface but `lo`, the overlay is writable inside and wrote nothing through to the host app directory."""
+    """What a canary result must show; an empty list means every control holds."""
     problems = []
     for name, row in results.items():
         if name == 'app_untouched':
@@ -6281,6 +7367,8 @@ def canary_problems(results):
                 problems.append('the overlay wrote through to the host app directory')
             continue
         problems += _canary_row_problems(name, row)
+        if name == 'relay':
+            problems += _canary_relay_problems(row)
     return problems + _canary_none_problems(results)
 
 
@@ -6291,10 +7379,11 @@ def cmd_canary(argv):
     toolchain = import_lane('toolchain')
     try:
         os.path.realpath(str(toolchain.persistent_dir()))          # the persistent directory must resolve: a refusal here is the canary's
+        node_root = pathlib.Path(os.path.realpath(str(toolchain.node_dir())))
     except toolchain.CheckError as exc:
         refuse(f'refused: {exc}')
     image_id = verified_image('userspace')
-    results = run_canary(image_id)
+    results = run_canary(image_id, node_root=node_root)
     sys.stdout.write(json.dumps(results, indent=1, sort_keys=True) + '\n')
     problems = canary_problems(results)
     for problem in problems:
@@ -6361,14 +7450,44 @@ def cmd_run(argv, *, stdout=None, stderr=None):
 def cmd_image(argv):
     if len(argv) != 2 or argv[0] not in ('build', 'verify') or argv[1] not in ('userspace', 'browsers'):
         usage('usage: image build|verify userspace|browsers')
-    if argv[0] == 'build':
-        refuse_networked('image build ' + argv[1] + ': the build fetches packages')          # before anything is looked at or started; an image already built and verified stays usable (image verify)
     find_app_repo()
     images = import_lane('images')
-    action, kind = argv                                       # only `verify` is left here: `build` was refused above, and its browsers branch (the install tree judged first) comes back with the relay
+    action, kind = argv
     try:
-        record = images.verify(kind, host=HostRunner())
-    except images.CheckError as exc:
+        if action == 'verify':
+            record = images.verify(kind, host=HostRunner())
+        else:
+            require_direct_host_for_build_shim()
+            toolchain = import_lane('toolchain')
+            egress = import_lane('egress')
+            try:
+                base = pathlib.Path(os.path.realpath(str(toolchain.persistent_dir())))
+            except toolchain.CheckError as exc:
+                refuse(f'refused: {exc}')
+            refuse_in_sandbox(base)
+            os.makedirs(base, 0o700, exist_ok=True)
+            if kind == 'browsers':
+                check_install_tree(REPO_ROOT / 'apps' / 'dashboard', base)
+            reap(base)
+            session = Session.start(base)
+            try:
+                with egress.RelaySession(sys.modules[__name__], f'image-build-{kind}', session, with_build_shim=True) as relay:
+                    build_egress = images.BuildEgress(
+                        relay.build_network_arg,
+                        tuple(egress.build_proxy_args(relay.shim_port)),
+                        True,
+                    )
+                    record = images.build(
+                        kind,
+                        host=HostRunner(),
+                        directory=base,
+                        egress=build_egress,
+                    )
+            finally:
+                session.finish()
+    except (images.CheckError, BoxError) as exc:
+        if isinstance(exc, BoxError):
+            raise
         refuse(f'refused: {exc}')
     sys.stdout.write(f'{action} {kind}: ok id={record.get("id", "")}\n')
     return 0
@@ -6378,8 +7497,10 @@ def find_app_repo():
     refuse_in_sandbox(REPO_ROOT, pathlib.Path(__file__).resolve(), os.getcwd())
 
 
-def cmd_refresh_docs():
-    refuse_networked('refresh-docs: its install box has a network')                 # before anything is looked at or started; there is no part of the refresh that runs without it
+def cmd_refresh_docs(argv):
+    find_app_repo()
+    svelte_docs = import_lane('svelte_docs')
+    return svelte_docs.main(['refresh', *argv])
 
 
 def cmd_clean_scratch(args, stdout=None):
@@ -6417,7 +7538,7 @@ def main(argv=None):
         if command == 'canary':
             return cmd_canary(rest)
         if command == 'refresh-docs':
-            return cmd_refresh_docs()
+            return cmd_refresh_docs(rest)
         if command == 'clean-scratch':
             return cmd_clean_scratch(rest)
         usage(f'unknown command {ascii(command)}')

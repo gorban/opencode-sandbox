@@ -17,7 +17,7 @@ guard against an easy mistake, not a control.
 | `supervisor.py` | Whole-tree process supervision used by `provision`. Copied from `tools/ci/supervisor.py`. |
 | `treehash.py` | Canonical tree hash used to verify images and trees. Never follows a link. |
 | `images.py`, `images.lock`, `images/` | The userspace and browsers images and their locks. |
-| `box.py`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`. `image build` and `refresh-docs` refuse until the egress relay lands. |
+| `box.py`, `egress.py`, `egress-shim.mjs`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`, and the confined Placement 4-D `oc_egress` relay (`registries-only`). |
 | `mcp_filter.py`, `svelte-docs-preload.mjs` | The stdio filter between the client and the MCP server, and the preload that serves the committed docs. |
 | `svelte_docs.py` | Refresh, re-derivation, `check` and `compare` for the docs snapshot (`apps/dashboard/svelte-docs/`). |
 | `lock_review.py`, `review-policy.json` | Pre-install review of `package-lock.json` and its stamp. |
@@ -48,8 +48,9 @@ reserved triggers. A job-level permission of every editable workflow is `read` o
 `tools/dashboard/gate.py`, and a new write is added to that list in a tools change first.
 
 The code that `sonar-analysis.yml` runs from main's checkout is pinned the same way: `tools/ci/sonar_ci.py` and every file under `tools/ci/` that it imports or names (today `sonar_checkout.py`,
-`sonar_cloud.py`, `sonar_coverage.py`, `sonar_exec.py`, `sonar_http.py`, `sonar_publish.py`, `sonar_sandbox.py`, `sonar_state.py`, `core_coverage.py` and `sonar-project.properties` under
-`tools/ci/`) is held to the table of sha256 and mode in `tools/dashboard/gate.py`. Any other content, mode, a symlink, a deletion or a rename of a pinned file is red, and so is a file under `tools/ci/` that the code reaches and the table does not list. The gate follows and pins only files under `tools/ci/`. The five other files that the code names are held elsewhere: the two Sonar workflows (`sonar-analysis.yml` is pinned byte for byte to its template; `sonar-coverage.yml` is not pinned), `.sonarcloud.properties` (held by the agent-config rule) and the two root cores that the harness measures (files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`). A change to a pinned file is two pull requests: a tools change that adds the new version to the table, then the change to the file.
+`sonar_cloud.py`, `sonar_coverage.py`, `sonar_exec.py`, `sonar_http.py`, `sonar_publish.py`, `sonar_sandbox.py`, `sonar_state.py`, `sonar_c.py`, `sonar_go.py`, `sonar_js.py`, `sonar_r5_python_copy.py`,
+`sonar_r5_roles.py`, `sonar_r5_source.py`, `sonar_r5_stage.py`, `core_coverage.py` and `sonar-project.properties` under
+`tools/ci/`) is held to the table of sha256 and mode in `tools/dashboard/gate.py`. Any other content, mode, a symlink, a deletion or a rename of a pinned file is red, and so is a file under `tools/ci/` that the code reaches and the table does not list. The gate follows and pins only files under `tools/ci/`. The external references, including measured sources, reviewed assets and fixed coverage exclusions, are listed and decided in `tests/test_gate_round21.py`. A change to a pinned file is two pull requests: a tools change that adds the new version to the table, then the change to the file.
 The advisory `toolchain-changed` job also names a pinned code file that changes and a change to the table in `gate.py`.
 The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist under `tools/ci/`, at any depth, with its
 type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a path there whose name is a standard-library module, a module the pinned code imports
@@ -79,16 +80,8 @@ rootless Podman container started by `box.py`, never on the host.
   --pids-limit 1024 --memory 4g --http-proxy=false --no-hosts --stop-signal=SIGTERM --stop-timeout=10`, with `HOME=/tmp/home`, a fixed `PATH` and a
   few fixed variables. No host environment, no `NODE_OPTIONS`.
 - The image is chosen by its local 64-hex ID, never by a tag. `box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree
-  hash). `box.py image build` is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator's machine now. What still
-  works: `image verify` on an image that was already built and verified, `generate` and the canary of the box without a network, and `mcp`, `mcp-cli` and `run` only on an app tree whose
-  packages were installed before (they check the installed package tree, which no-network code cannot produce today), or once the relay lands. images.py writes the
-  build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.
-- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build and any other `--network` word are refused with one message until the egress relay (docs/prds/prd_l1.md) lands and can control which destinations a box
-  reaches. `box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`,
-  `run package|browsers`, `canary` and the `generate` step need no network. Of these, `mcp`, `mcp-cli` and `run` work only on an app tree whose packages were installed before, or once the relay
-  lands, because they check the installed package tree and no-network code cannot install one today. The `refresh-sync` step is reachable only through `box.py refresh-docs`, which refuses.
-  Images already built and verified stay usable; a machine without one cannot get one
-  until the relay lands. No flag and no environment variable re-enables a network.
+  hash). `box.py image build userspace|browsers` runs directly on the host (refused at entry before provisioning if invoked from inside a distrobox via `distrobox-host-exec`) so `box.py` can pass the `--network=none` build shim's pinned namespace descriptor directly to Podman via `pass_fds` (`--network=ns:/proc/self/fd/<fd>`) through a per-session confined Placement 4-D `oc_egress` relay (`registries-only` allowlist), with `images.CanaryListener` guarding against any host reachability. Direct calls to `images.build` default to `--network=none --pull=never`; its commands that need no Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.
+- Network is `--network=none` for every box in `box.STEPS`. Relayed steps (`resolve`, `refresh-install`, `canary-relay`) stay `--network=none` and reach only their closed per-step registry allowlist through a per-session confined Placement 4-D `oc_egress` relay over a mounted Unix socket (`/run/egress/relay.sock`) and pinned Node loopback shim (`/opt/egress-shim/launch.mjs`), sharing a per-session SELinux MCS pair and socket-family seccomp profile. `box.py image build` uses a `--network=none` shim container whose recorded `SandboxKey` (`--network=ns:<recorded>`) is the only non-`none` build network the guard admits. Direct pasta, `host`, `bridge`, `slirp4netns`, `canary-pasta`, `pull`, and unrecorded `ns:` networks remain refused with one message; no flag or environment variable re-enables them.
 - Mounts come from a closed list: the repository only as `:O` (writes vanish), never `:z` or `:Z`; the
   persistent Node root as `:ro,z`; a per-session run directory `:ro,Z`. Never `HOME`, `~/.npmrc`, `~/.ssh`,
   a socket, the runtime directory or the sandbox directory.
@@ -175,7 +168,7 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   (`rev-parse`, `merge-base`, `ls-tree`, `ls-files`, `cat-file`, `fetch` of https github, never `status`). The repository is the
   repository root, a checkout a gate registered with `box.git_subject` (read only, never the sandbox home), or a scratch directory. The writer
   subcommands (`init`, `add`, `commit`, ...) run only in scratch repositories through `box.git_writer_command`/`box.run_git_writer`.
-- Networks: `none` only, for run, create, create-from-a-step and build, and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, a `--net` alias, two words) is refused with the one message about the egress relay; so is a build that carries any network word but `none`, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network: `box.negative_control_networks()` was removed, and the relay PR brings its own controls.
+- Networks: `none` only for every `run`, `create` and step container (except the exact guard-verified confined Placement 4-D `oc_egress` relay create argv), and for `build` either `--network=none` or `--network=ns:<recorded>` referencing a running `--network=none` build egress shim container created by this process (`box.record_build_netns`), and a call must NAME it: exactly one `--network` word on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, an unrecorded `ns:`, a `--net` alias, two words) is refused with the one message; so is a build that carries any unrecorded network, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network.
   A repeated single-value option (`--pull=never --pull=always`, `-m` and `--memory`, `-f` and `--file`) is refused for every subcommand because Podman lets the last one win; only the list options repeat (environment, mounts, labels, tmpfs, security options, dropped capabilities, build arguments, tags, commit changes, `ps` and `images` filters). `--http-proxy` is `--http-proxy=false` and `--read-only` is never `false` on a generic run. `pull` is refused like every networked step; `load`, `import`, `search`, `manifest`, `push` and the rest that fetch or bring an image from outside are not commands this lane runs. A `--file` whose name ends in `.in` (any case) is refused: Podman runs such a file through `cpp`.
   A build's image ID is read from `--iidfile` only.
 - A build reads its Containerfile from one file (`--file PATH`), never from stdin, and the guard reads that file before the build starts and refuses it fail-closed, in
@@ -244,7 +237,7 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
 - The final spec names no namespace by path: a box has no network of its own to join, so any `path` on a namespace is refused.
   A `/run/secrets` mount in the final spec is accepted only as the container's own empty `userdata/run/secrets` (the vendor `mounts.conf` line, accepted while its source copies
   nothing), and `create_box` lists it and requires it empty.
-- **The canary runs one box, the one without a network.** `box.py canary` starts the `canary-none` box on the verified userspace image and judges what it saw: the committed override is in effect, no proxy variable reached it, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation is on, its mount points are the baseline and the app, it has no network interface but `lo`, the overlay is writable inside it and nothing was written through to the host app directory. It probes no address and starts no listener. The pasta canary (probes of the host's addresses, the control address, the wildcard listener) went with the pasta network; the egress relay PR brings the canary its network needs.
+- **The canary runs both `canary-none` and `canary-relay`.** `box.py canary` starts `canary-none` (no network, overlay isolation) and `canary-relay` (still `--network=none`, routed over a per-session confined Placement 4-D `oc_egress` relay with a host `CanaryListener`) on the verified userspace image and judges what they saw: the committed override is in effect, no host proxy variable reached the box, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation and matching MCS level are on, `nics` is `lo` only, direct probes fail, all disallowed proxy targets (`127.0.0.1`, host IP, `169.254.1.2`, `169.254.169.254`, `10.0.0.1`, disallowed hostname) return uniform `403`, and the host canary listener records zero hits.
 - **Accepted limit.** A non-persistent Node root (CI `--github-path`) is verified against the manifest built from the tree a moment before: there is no
   committed hash of the Node binary to compare it with. The device, inode, size and mtime re-checked at every start close the window after the verification
   (the persistent root is also checked against its manifest on disk).
@@ -346,11 +339,11 @@ Run each from the repository root (the launcher from `apps/dashboard`).
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py clean --node             # recover from an unfinished or mismatched persistent Node install (see below)
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py relock-check             # re-derive mise.lock and compare (needs gpg; maintainers)
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py ci-notices               # one line per pin difference or changed original
-/usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands
+/usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # run directly on host (not in devbox): builds via fd-passed shim netns + confined Placement 4-D oc_egress relay + CanaryListener
 /usr/bin/python3 -I -B tools/dashboard/box.py image verify userspace
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp                            # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections          # the skill CLI, closed grammar; needs an installed package tree
-/usr/bin/python3 -I -B tools/dashboard/box.py canary                         # the box without a network, on the verified userspace image; prints what it saw
+/usr/bin/python3 -I -B tools/dashboard/box.py canary                         # canary-none + canary-relay on the verified userspace image; prints what they saw
 /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config|exact-pins|workflow-pin|register|svelte-docs --rev REV
 /usr/bin/python3 -I -B tools/dashboard/gate.py plan|lock-review --base-rev BASE --rev REV
 /usr/bin/python3 -I -B tools/dashboard/lock_review.py --offline|--online --ci --today YYYY-MM-DD --policy tools/dashboard/review-policy.json ...
@@ -432,81 +425,16 @@ is not empty and no path matched.
 
 Other items for the merger:
 
-- **Provenance of the green trusted check.** `dashboard-trusted.yml` runs on `pull_request_target`, so its run belongs to the base branch, not to the head of the pull
-  request: GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha` (see the `pull_request_target` entry of GitHub's "Events that trigger
-  workflows", https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target). Run the command below beside the
-  precondition-1 command and paste its output; it checks three things apart, and the last line must start with `PASS` and show `moved=no`: (1) the check run is the trusted
-  workflow's, on the base commit, and that commit is the current tip of `main` (a run on an older tip is red, and the merger starts a new run); (2) the run is this pull request's: it
-  is chosen by the head its job judged, not by the run's `pull_requests` list, which GitHub fills by matching a head or branch and which a run against the base branch probably does not
-  fill; the job prints one line, `judged pr_head=<40 hex> base=<40 hex>`, right after it tests its fetch against the head of the event (`test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"`),
-  and the command reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it; a run that judged another
-  head is another pull request's, or an older head's, and is ignored; (3) the newest run chosen that way judged the current head of the pull request (`judged=` equals `pr_head=`)
-  and merged it into the tip of `main`. Anything else, or no output, is red. Of the runs that judged the current head, the newest decides: if it was cancelled, failed, queued or running, the command is red. A run that stopped before its judged line judged nothing and is not counted, so an older run that judged the same head on the current tip then decides. Also red: a check run that no Actions job stands behind, a
-  same-named commit status, a run of another workflow or event, no run that judged the current head, a run on another base commit than the tip of `main`, or a judged base that is not
-  the tip. The command trusts everyone with write access to the repository (see the "required workflow" item): it does not hold against such a principal. Untested until the Gate 2
-  probes.
-
-```
-bash <<'EOF'
-set -Eeuo pipefail
-trap 'echo "FAIL (line $LINENO)"' ERR
-n=<pr number>; r=<owner>/<repo>
-test "$n" -gt 0
-d=$(mktemp -d); cd "$d"; echo "files in $d"
-sha1=$(gh pr view "$n" --repo "$r" --json headRefOid --jq .headRefOid < /dev/null)
-test "${#sha1}" -eq 40
-printf '%s\n' "$sha1" | grep -Eqx '[0-9a-f]{40}'
-main_sha=$(gh api "repos/$r/branches/main" --jq .commit.sha < /dev/null)
-test "${#main_sha}" -eq 40
-printf '%s\n' "$main_sha" | grep -Eqx '[0-9a-f]{40}'
-gh api --paginate "repos/$r/commits/$main_sha/check-runs?filter=all&per_page=100" --jq '.check_runs[] | select(.name == "oc-sandbox dashboard-trusted / required") | "\(.id) app=\(if .app.slug == "github-actions" then "yes" else "no" end)"' > cr.txt < /dev/null
-test -s cr.txt
-: > runs.txt
-while read -r id app_ok; do
-  gh api "repos/$r/actions/jobs/$id" --jq '"\(.id) \(.check_run_url | split("/") | last) \(.run_id) \(.run_attempt) ok=\(if .status == "completed" and .conclusion == "success" then "yes" else "no" end)"' > job.txt < /dev/null
-  test "$(wc -l < job.txt)" -eq 1
-  grep -Eqx '[0-9]+ [0-9]+ [0-9]+ [0-9]+ ok=(yes|no)' job.txt
-  read -r job_id check_id run_id attempt job_ok < job.txt
-  gh api "repos/$r/actions/runs/$run_id" --jq '"\(.run_number) path=\(.path as $p | if any([".github/workflows/dashboard-trusted.yml", ".github/workflows/dashboard-trusted.yml@main", ".github/workflows/dashboard-trusted.yml@refs/heads/main"][]; . == $p) then "yes" else "no" end) event=\(if .event == "pull_request_target" then "yes" else "no" end) head=\(if .head_sha == "'"$main_sha"'" then "yes" else "no" end)"' > run.txt < /dev/null
-  test "$(wc -l < run.txt)" -eq 1
-  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no)' run.txt
-  read -r run_number path_ok event_ok head_ok < run.txt
-  gh run view "$run_id" --repo "$r" --job "$job_id" --log > jlog.txt < /dev/null
-  awk -F'\t' '$2 == "Test-merge the head into main as objects and judge the merge"' jlog.txt > jstep.txt
-  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' jstep.txt || true)
-  pr_match=match=no
-  test "$(echo "$jline" | cut -d' ' -f2)" = "pr_head=$sha1" && pr_match=match=yes
-  echo "$run_number $attempt $id $job_id $check_id $job_ok $path_ok $event_ok $head_ok $pr_match $app_ok $run_id" >> runs.txt
-done < cr.txt
-test "$(wc -l < runs.txt)" = "$(wc -l < cr.txt)"
-gh api --paginate "repos/$r/commits/$sha1/statuses?per_page=100" --jq '.[] | select(.context == "oc-sandbox dashboard-trusted / required") | .state' > st.txt < /dev/null
-test "$(wc -c < st.txt)" -eq 0
-sort -n -k1,1 -k2,2 -k3,3 runs.txt > sorted.txt
-awk '$10 == "match=yes"' sorted.txt > ours.txt
-test -s ours.txt
-awk '(seen[$1 " " $2]++ == 0 && NF == 12 && ($3 "") == ($4 "") && ($3 "") == ($5 "") && $7 == "path=yes" && $8 == "event=yes" && $9 == "head=yes" && $11 == "app=yes") == 0 {bad=1} {ok=$6} END {exit (bad || NR == 0 || (ok == "ok=yes") == 0)}' ours.txt
-newest=$(tail -n 1 ours.txt); run_id=$(echo "$newest" | cut -d' ' -f12); job_id=$(echo "$newest" | cut -d' ' -f4)
-gh run view "$run_id" --repo "$r" --job "$job_id" --log > log.txt < /dev/null
-checkout=$(grep -m 1 -o 'HEAD is now at [0-9a-f]\{7,40\}' log.txt | cut -d' ' -f5)
-test -n "$checkout"
-case "$main_sha" in "$checkout"*) moved=no ;; *) moved=yes ;; esac
-test "$moved" = no
-awk -F'\t' '$2 == "Test-merge the head into main as objects and judge the merge"' log.txt > step.txt
-line=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\{40\} base=[0-9a-f]\{40\}$' step.txt)
-judged=$(echo "$line" | cut -d' ' -f2 | cut -d= -f2); judged_base=$(echo "$line" | cut -d' ' -f3 | cut -d= -f2)
-test "$judged" = "$sha1"
-test "$judged_base" = "$main_sha"
-echo "PASS pr_head=$sha1 judged=$judged base=$main_sha runs=$(wc -l < runs.txt) newest=$newest checkout=$checkout moved=$moved"
-EOF
-```
+- **Verify the trusted check.** Follow [trusted workflow provenance](#trusted-workflow-provenance)
+  beside the precondition-1 check before merging. Record the exact PR head and base it judged.
 
 - **Start a new trusted run if `main` moved after the last one.** "Require branches to be up to date" is off (an
   operator decision, deferred: see "Operator items" below), so a green `oc-sandbox dashboard-trusted / required` was
-  judged against the tip of `main` at the time the run started, and it stays green when `main` moves. The log of the
-  checkout step names that commit. If `origin/main` is a different commit now, close and reopen the pull request
-  and wait for the new run (a re-run of the same run keeps the old `main`: GitHub re-runs with the original
-  `GITHUB_SHA`), then merge. The test merge is git's `merge-ort`; GitHub builds its merge or squash with the same
-  intent but it is not proven byte-identical, so the merger also looks at the merged diff.
+  judged against the tip of `main` at the time the run started, and it stays green when `main` moves. Verify the judged
+  base by matching the bound judge group's `MAIN_SHA` to its `judged` receipt. If `origin/main` is a different commit
+  now, close and reopen the pull request and wait for the new run before merging. A rerun keeps the old `main`
+  because GitHub uses the original `GITHUB_SHA`. The test merge is git's `merge-ort`. GitHub builds its merge or
+  squash with the same intent, and the merger also looks at the merged diff because byte identity is unverified.
 - **Merge with a merge commit (`--merge`); a rebase merge is never used.** A rebase replays the pull request's own
   commits onto `main` one by one, so the tree that lands is decided by those intermediate commits, which neither the
   trusted job's test merge nor the file list above reads. The repository settings allow merge commits only (see
@@ -550,10 +478,99 @@ EOF
 ```
 
   The snapshot is refreshed on the operator's machine only, never in CI. The command that makes it, `box.py refresh-docs --lock F|--inputs F
-  --app-lock F --out DIR`, is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so a new snapshot cannot be made now; the committed snapshot and its checks (`gate.py svelte-docs`, `svelte_docs.py compare`) are not touched by that. The second party re-derives the values from a checkout of `main` with
+  --app-lock F --out DIR`, runs `refresh-install` through the confined Placement 4-D `oc_egress` relay (`registries-only` allowlist) and `refresh-sync` with no network; the committed snapshot and its checks (`gate.py svelte-docs`, `svelte_docs.py compare`) stay unchanged. The second party re-derives the values from a checkout of `main` with
   `svelte_docs.py rederive --repo DIR --head <sha> --verdict-out <file>`, which prints `verdict_sha256=<64 hex>` on its last line;
   that hash, read from the second session's screen, is the `--verdict-sha256` above. CI runs neither the refresh nor
   the re-derivation: its judge is `gate.py svelte-docs --rev`.
+
+### Trusted workflow provenance
+
+The job checks out the base selected by the event. In the hosted probe the Actions API attached
+the job check run to the PR head. Use the API job metadata and raw judge receipt to bind both.
+
+Use this read-only checklist beside the existing Precondition 1 files check before merging a dashboard PR. It verifies the trusted `oc-sandbox dashboard-trusted / required` job; the ordinary dashboard workflow is advisory. Save API responses privately and report only bounded, validated IDs, SHA values, statuses, counts and the decision. This is a manual evidence review, not an automated validator. Ambiguity is **red**.
+
+Replace the angle-bracket placeholders with the verified values before running the examples.
+
+#### 1. Fix the PR, base and workflow
+
+For PR `<N>` in `gorban/opencode-sandbox`, require open, target `main`, positive decimal PR number and full lowercase 40-hex head. Capture current full `main` SHA. Decode and inspect `.github/workflows/dashboard-trusted.yml` **at that base**, never PR head: reviewed `pull_request_target` job, pinned checkout, named object-only judge step, HEAD/FETCH_HEAD tests, fixed receipt `printf`, and seven gates. A material change returns to Gate 1.
+
+```sh
+gh pr view <N> --repo gorban/opencode-sandbox --json state,baseRefName,headRefOid
+gh api repos/gorban/opencode-sandbox/branches/main --jq .commit.sha
+gh api 'repos/gorban/opencode-sandbox/contents/.github/workflows/dashboard-trusted.yml?ref=<MAIN_SHA>' --jq .content | base64 --decode
+```
+
+#### 2. Discover **every** same-head attempt
+
+Page the exact workflow filtered by `pull_request_target` and captured head to completion within 30 pages of 100 records and at most 20 attempts per run; an API error, overflow or incomplete page is red. Fetch each run and attempts `1..run_attempt`. Verify workflow ID, exact path, event, head, run ID/number/attempt consistency; retain each attempt's status, `created_at`, `run_started_at` and available job/check timestamps. `pull_requests` is discovery metadata only, never PR identity or a reason to omit a same-head run.
+
+```sh
+gh api repos/gorban/opencode-sandbox/actions/workflows/dashboard-trusted.yml
+gh api -i 'repos/gorban/opencode-sandbox/actions/workflows/dashboard-trusted.yml/runs?event=pull_request_target&head_sha=<PR_HEAD_SHA>&per_page=100&page=<P>'
+gh api repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>
+gh api repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>/attempts/<ATTEMPT>
+```
+
+For each paginated example, replace `<P>` with 1, 2, ... up to 30, inspect the HTTP `Link: ... rel="next"` header from `-i`, and stop only when no next page remains. If page 30 still has `next`, any page is missing, or more than 3,000 records appear, the decision is red. Apply the same rule to attempt jobs and both status/check-run sweeps.
+
+#### 3. Classify attempts from the judge group's own environment
+
+For each attempt with jobs, page that attempt's jobs and require one expected `oc-sandbox dashboard-trusted / required` job. Fetch it; verify run ID/attempt, and API steps ordered checkout then `Test-merge the head into main as objects and judge the merge`. Parse `job.check_run_url` **only** if it exactly equals `https://api.github.com/repos/gorban/opencode-sandbox/check-runs/<decimal ID>`; fetch the ID through the fixed namespace, never the returned URL. Require equal job/check ID, name, PR-head SHA, GitHub Actions app ID **15368**, slug `github-actions`, coherent status/conclusion and available timestamps.
+
+```sh
+gh api -i 'repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>/attempts/<ATTEMPT>/jobs?per_page=100&page=<P>'
+gh api repos/gorban/opencode-sandbox/actions/jobs/<JOB_ID>
+gh api repos/gorban/opencode-sandbox/check-runs/<CHECK_ID>
+```
+
+Obtain the raw job log with the installed **GitHub CLI v2.105.0** only. In that pinned version, a successful non-JSON `gh api --allow-escape-sequences` response uses `io.Copy` from the HTTP body to stdout, without full-body buffering ([source](https://github.com/cli/cli/blob/v2.105.0/pkg/cmd/api/api.go#L443-L511)). Its auth transport skips token attachment after a hostname-changing redirect ([source](https://github.com/cli/cli/blob/v2.105.0/api/http_client.go#L211-L238)); Go's HTTP client strips sensitive headers on that redirect. Do not pass custom auth headers, enable HTTP debug/verbose output, print a token or signed URL, or reuse this procedure with a changed client without re-review. A JSON/error response is red; the streaming claim applies to the expected successful non-JSON log response.
+
+Use a private scratch directory and `pipefail`. `head` retains at most **8 MiB + 1 byte**; the extra byte is a rejection sentinel. Require the pipeline to exit successfully, `1 <= size <= 8 MiB`, final LF, the expected complete runner envelope and terminal job evidence. `size >= 8 MiB + 1`, a broken pipe, partial/expired log, or any uncertain completion is red. The `head` bound limits bytes delivered to the file; `gh`/Go may read one bounded copy buffer ahead, so do not claim an exact network-byte cap. Inspect saved bytes only through escaped `sed -n l` or `od`; never display raw log lines or unsafe error text.
+
+Run `gh --version` before this Bash example. Proceed only when the first line reports exactly `2.105.0` as the version. Substitute the verified decimal job ID for `JOB_ID`. The final command displays the historical #341 judge region as escaped text. Locate the judge region independently for each live run.
+
+```bash
+set -euo pipefail
+umask 077
+scratch=$(mktemp -d)
+job_id=JOB_ID
+[[ $job_id =~ ^[1-9][0-9]*$ ]]
+if ! GH_DEBUG= gh api --allow-escape-sequences "repos/gorban/opencode-sandbox/actions/jobs/$job_id/logs" 2> "$scratch/gh.err" | head -c 8388609 > "$scratch/job.log"; then
+  printf 'RED: raw log acquisition failed\n' >&2
+  exit 1
+fi
+bytes=$(wc -c < "$scratch/job.log")
+if [ "$bytes" -lt 1 ] || [ "$bytes" -ge 8388609 ] || [ "$(tail -c 1 "$scratch/job.log" | od -An -tu1 | tr -d ' ')" != 10 ]; then
+  printf 'RED: raw log length or termination invalid\n' >&2
+  exit 1
+fi
+LC_ALL=C sed -n '225,255l' "$scratch/job.log"
+```
+
+Allow **at most one** initial UTF-8 BOM (`EF BB BF`) at byte offset 0 immediately before line 1's timestamp; reject BOM anywhere else. Every LF-terminated line must have exact `YYYY-MM-DDTHH:MM:SS.fffffffZ` (seven fractional digits), one space, then payload. Require one judge group beginning `##[group]Run test "$(git rev-parse HEAD)" = "$MAIN_SHA"`, all 13 reviewed command lines in order with only literal `ESC[36;1m`/`ESC[0m` wrappers, `shell: /usr/bin/bash -e {0}`, then `env:` with exactly these two-space-indented lines in order and exact fixed values: `GIT_CONFIG_NOSYSTEM: 1`, `GIT_CONFIG_GLOBAL: /dev/null`, `GIT_ATTR_NOSYSTEM: 1`, `GIT_NO_REPLACE_OBJECTS: 1`, `GIT_AUTHOR_NAME: dashboard-trusted`, `GIT_AUTHOR_EMAIL: dashboard-trusted@invalid`, `GIT_COMMITTER_NAME: dashboard-trusted`, `GIT_COMMITTER_EMAIL: dashboard-trusted@invalid`, `MAIN_SHA: [0-9a-f]{40}`, `PR_HEAD_SHA: [0-9a-f]{40}`, `PR_NUMBER: [1-9][0-9]*`, then `##[endgroup]`. No duplicates or extras. Bind the group to the named judge API step with ordered steps and raw timestamps; a single whole-second checkout/judge boundary overlap is allowed only when the exact group/env resolves it uniquely. Wider or ambiguous overlap is red. Ignore the earlier checkout env.
+
+A complete bound group classifies an attempt as this PR when its `PR_NUMBER` and `PR_HEAD_SHA` match the capture, even if that **historical** attempt failed, has no receipt or used an old `MAIN_SHA`. A bound different PR number proves another PR. Every same-head attempt **without** a fully verified bound judge group and PR number is `unresolved`, including completed cancelled, timed-out, startup-failed, skipped or action-required attempts, zero-job attempts, checkout failures, queued/running attempts, and missing/expired/capped/malformed logs. Never infer a different PR from `pull_requests`.
+
+#### 4. Choose freshest and require selected PASS
+
+Let H be the highest run number classified as this PR/head and choose its highest attempt. **Any unresolved attempt is red** if its run number exceeds H, it is H's selected attempt, it is non-completed, required timing is missing, or any available attempt/job/check timestamp ties or follows H. The sole exemption is a **completed** unresolved attempt with lower run number and non-null `created_at` from **that exact `/actions/runs/{id}/attempts/{n}` endpoint**, strictly before H's selected attempt-endpoint `created_at`; its attempt-endpoint `run_started_at` if present strictly before H's; every available job/check created/start time strictly before H's corresponding time; and all required H comparators present. Never substitute the original top-level run `created_at` for a rerun's attempt time. This applies to completed failures too; there is no success-based fallthrough. A classified older run also cannot tie/follow H by attempt-specific created/start or bound job/check times. Contradictions, missing comparators and older-number reruns that execute later are red. A later zero-job rerun with no start time is red when its attempt `created_at` ties/follows H. Run number alone never establishes freshness.
+
+Only H's selected attempt must have current-base `MAIN_SHA`, completed-successful run/attempt/job/check and both named API steps, and **one** whole output line `judged pr_head=<40 lowercase hex> base=<40 lowercase hex>` after its bound group and before first gate result. Match receipt to that group's env and captured head/base; duplicate receipt anywhere is red. Later judge output, checkout SHA and a green UI label supply no authority. A rerun on an old base cannot refresh it.
+
+Fully page PR-head commit statuses and check runs to completion, within 30 pages of 100 records each. Reject every same-name commit status. Reject any same-name check run **not** backed by an observed exact `dashboard-trusted.yml` `pull_request_target` job with app ID/slug and matching check ID, even when H is green. Require H's **selected check ID** in the PR-head check-run listing with its validated name, app and conclusion. Record a bounded snapshot of all same-name statuses and check runs. Re-page the workflow/head runs and attempts, repeat freshness comparison, then re-read PR state/head/target and `main` **and repeat both bounded status/check-run sweeps immediately before PASS**. Immediately before existing `--match-head-commit <PR_HEAD_SHA>` merge, repeat the PR/head/base and run-list reads **and both sweeps** again. Missing selected ID, changed same-name results, overflow or read error is red. These repeated reads reduce the observation window; they are not an atomic or linearizable proof of external state. `--match-head-commit` binds only the head. Keep the merged-diff review.
+
+```sh
+gh api -i 'repos/gorban/opencode-sandbox/commits/<PR_HEAD_SHA>/statuses?per_page=100&page=<P>'
+gh api -i 'repos/gorban/opencode-sandbox/commits/<PR_HEAD_SHA>/check-runs?filter=all&per_page=100&page=<P>'
+gh pr view <N> --repo gorban/opencode-sandbox --json state,baseRefName,headRefOid
+gh api repos/gorban/opencode-sandbox/branches/main --jq .commit.sha
+```
+
+#### Red outcomes and recovery
+
+Wait for unsettled attempts. Repair a selected failure and start a fresh trusted run. If same-head identity or timing remains ambiguous, use a changed PR head that separates runs or separately review a stronger event-bound receipt. A later zero-job rerun without `run_started_at` is still compared by its attempt-endpoint `created_at`; a tie or later value is red. A moved `main`, changed head, newly appearing run, missing selected check ID, changed status/check-run sweep, log/API limit, unbacked same-name check run, same-name commit status, or unsafe redirect requires a fresh proof. Merged #341 is a pinned historical parser-positive/live-negative fixture. The operator's required-check ruleset cutover remains a separate decision and verification.
 
 ## The workflows
 
@@ -597,14 +614,11 @@ Each is a decision or a check of the operator, not something a file can do.
   with the operator alone: add no collaborator, and give no sandbox or tool a token with push access. `gate.py
   workflow-pin` is defence in depth, not a control; the trusted job is the control. Moving the repository to an
   organisation would let a required workflow be pinned to `main`.
-- **Read the newest trusted run before merging.** Open the newest `oc-sandbox dashboard-trusted / required` run in the
-  Actions tab and read its result and the commit named in its checkout step. A cancelled, queued or still running run
-  is red: find out why before merging. If `main` has moved since that commit, push again or close and reopen the pull
-  request.
-- **Gate 2 probes** (hosted, before the check is made required): the list is in the operator's private notes. Record
-  the observed behaviour there. Two questions have to be settled before the trusted check is made required: whether a required-check ruleset sees the trusted check run, which may be
-  attached to the tip of `main` (the run is against the base branch) and not to the head of the pull request; and whether `gh run view --log` maps log lines to step names (the provenance
-  command reads the judged line from the lines of one named step, and is red if it cannot).
+- **Read the newest trusted run before merging.** Follow [trusted workflow provenance](#trusted-workflow-provenance)
+  and refresh the run when `main` advances.
+- **Gate 2 hosted probes.** Record the provenance result on an open PR at the current base. At ruleset cutover,
+  verify that the rule accepts the trusted GitHub Actions job on the PR head and blocks a PR with the check
+  missing. Association with the PR head was observed in the Actions API; ruleset acceptance is a separate check.
 - **Allowed merge methods (ruleset `27794764` and the repository settings).** The repository settings allow merge
   commits only. Optional backstop: set the ruleset's `allowed_merge_methods` to merge only, so that a later change of
   the repository settings cannot turn another method on unseen. Rebase merges must stay off.
@@ -639,7 +653,7 @@ resolve, install and signature audit, in containers that execute no package code
 - `policy-changed`: not required, needs `gate`; runs the one line `gate.py policy-changed` from base and is red when
   the head's `review-policy.json` widens base's (a licence, a registry key or an exception). A person reads the policy
   diff before such a pull request merges. It skips itself in the bootstrap pull request (base has no `dashboard.yml`).
-- `checks`: recomputes the plan from base, builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, so it is not the operator command `box.py image build`, which is unavailable until the egress relay lands), provisions
+- `checks`: recomputes the plan from base, builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, distinct from the operator command `box.py image build`), provisions
   the pinned Node (`toolchain.py provision node --github-path --into "$RUNNER_TEMP/toolchain/installs/node/<version>"`:
   the directory outlives the step, and a node that is not under `$RUNNER_TEMP` fails the job; a Node or npm bump
   provisions base's Node a second time into `$RUNNER_TEMP/toolchain-base` for the resolution check), checks the
@@ -655,6 +669,6 @@ resolve, install and signature audit, in containers that execute no package code
   only paths left out are the outputs of the package-code steps: `.svelte-kit`, `node_modules/.vite`,
   `node_modules/.vite-temp` and `node_modules/.cache`. A tool that writes elsewhere makes the job red until the script
   names that path in a tools change.
-- `required`: the aggregator, `oc-sandbox dashboard / required`. It reads the results of `gate` and `checks` only.
-  It becomes a required status check only through a ruleset change by the operator, after the first hosted run
-  (ruleset `27794764`); never require the other job names.
+- `required`: the advisory aggregator, `oc-sandbox dashboard / required`. It reads the results of `gate` and
+  `checks` only. The job intended for ruleset `27794764` is the separate `oc-sandbox dashboard-trusted / required`
+  check after the hosted probes above.

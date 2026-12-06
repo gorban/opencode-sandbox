@@ -708,6 +708,7 @@ ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { echo "==> \$*"; }
 sleep() { :; }
+pm_pod() { pm "\$@"; }
 pm() {
   printf '%s\0' "\$@" >> $T/argv.log; printf '\n' >> $T/argv.log
   case "\$1 \${2:-}" in
@@ -840,6 +841,7 @@ $(fn pg_sig); $(fn urlenc); $(fn pgpass_field); $(fn create_pg_auth_secrets); $(
 ensure_seccomp() { SECCOMP=/stub-seccomp.json HARDENING=seccomp-stub-core0; }
 $(grep "^cstate()" "$SCRIPT")
 log() { :; }; sleep() { :; }
+pm_pod() { pm "\$@"; }
 pm() {
   case "\$1 \${2:-}" in
     "volume exists") return 0 ;;
@@ -1491,7 +1493,12 @@ if [ -n "\${STUB_SETUP:-}" ]; then
     printf '%s\\n' "\$*" > "\$setup_dir/headless.args"
   fi
   case "\$1 \${2:-}" in
-    "pod ls") [ -s "\$setup_dir/builds" ] || exit 0;;
+    "pod ls")
+      case "\$*" in *--format\ json*) echo "[]"; exit 0;; esac
+      [ -s "\$setup_dir/builds" ] || exit 0;;
+    "pod inspect")
+      case "\$*" in *InfraContainerID*) echo "1111111111111111111111111111111111111111111111111111111111111111"; exit 0;; esac
+      exit 0;;
     "image inspect")
       case "\$4" in *RepoTags*) echo 1; exit 0;; esac
       name=\$5; record="\$setup_dir/images/\$name"
@@ -1503,7 +1510,14 @@ if [ -n "\${STUB_SETUP:-}" ]; then
         *) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
       case "\$4" in *oc.hash*) printf '%s %s %s\n' "\$id" "\$hash" "\$epoch";; *) echo "\$id";; esac
       exit 0;;
-    "pod exists"|"container inspect") exit 1;;
+    "pod exists") exit 1;;
+    "container inspect")
+      case "\$*" in
+        *State.Pid*) echo "4242"; exit 0;;
+        *SandboxKey*) echo "/run/user/1000/netns/stub"; exit 0;;
+        *1111111111111111111111111111111111111111111111111111111111111111*) echo "running"; exit 0;;
+      esac
+      exit 1;;
     "pod create")
       if [ -n "\${STUB_HOLD_POD:-}" ]; then
         : > "\$setup_dir/entered"
@@ -1648,7 +1662,7 @@ if [[ -n ${STUB_ROLLBACK_STUB_PATH:-} ]]; then
   fi
 fi
 case $1 in
-  cat|podman|systemctl|/usr/bin/python3) exec "$@" ;;
+  cat|env|podman|systemctl|/usr/bin/python3) exec "$@" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -2119,6 +2133,27 @@ check 'a secret naming the target ID blocks deletion' ! grep -q '^podman secret 
 check 'ambiguous secret ID retains state for retry' grep -qx 'rc=1' <<<"$out"
 
 echo "shared setup and teardown barrier (Podman stubbed; scratch HOME)"
+LIFE_REPO=$(mktemp -d /tmp/oc-life-sec.XXXXXX) || exit 2
+cp "$SCRIPT" "$LIFE_REPO/oc-sandbox"
+chmod +x "$LIFE_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$LIFE_REPO/"
+mkdir -p "$LIFE_REPO/tools"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$LIFE_REPO/tools/"
+python3 -B - "$LIFE_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+text = text.replace('PODMAN_BIN = "/usr/bin/podman"', f'PODMAN_BIN = {sys.argv[2]!r}', 1)
+text = text.replace('CLEAN_ENV_KEYS = (', 'CLEAN_ENV_KEYS = ("STUB_ROLLBACK", "STUB_SETUP", ', 1)
+text = text.replace(
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:\n    return 0\n\ndef _orig_cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    1,
+)
+p.write_text(text)
+PYCODE
+LIFE_SCRIPT="$LIFE_REPO/oc-sandbox"
 LHOME=$T/lifecycle/home LSTATE=$T/lifecycle/home/.local/share/oc-sandbox
 mkdir -p "$T/lifecycle/images" "$T/lifecycle/runtime" "$LHOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$LSTATE/policy"
 # Seed only the scratch policy marker, so these tests never invoke host SELinux tools.
@@ -2132,8 +2167,8 @@ life_run() {
     STUB_SETUP=1 "$@"
 }
 : > "$T/lifecycle/builds"; : > "$T/stub.log"
-life_run timeout 30 "$SCRIPT" -n -i first -K > "$T/lifecycle/first.out" 2>&1 </dev/null & P1=$!
-life_run timeout 30 "$SCRIPT" -n -i second -K > "$T/lifecycle/second.out" 2>&1 </dev/null & P2=$!
+life_run timeout 30 "$LIFE_SCRIPT" -n -i first -K > "$T/lifecycle/first.out" 2>&1 </dev/null & P1=$!
+life_run timeout 30 "$LIFE_SCRIPT" -n -i second -K > "$T/lifecycle/second.out" 2>&1 </dev/null & P2=$!
 r1=0; wait "$P1" || r1=$?; r2=0; wait "$P2" || r2=$?
 check "two scratch setups complete" test "$r1:$r2" = 0:0
 check "agent image built once across concurrent setups" test "$(grep -c '^oc-agent$' "$T/lifecycle/builds")" = 1
@@ -2141,29 +2176,29 @@ check "chromium image built once across concurrent setups" test "$(grep -c '^oc-
 check "keep skips update containers" ! grep -q 'oc-opencode-update' "$T/stub.log"
 check "waiting setup names the holder" grep -qE 'Waiting for setup \(pid=[0-9]+ instance=(first|second)\)' "$T/lifecycle/first.out" "$T/lifecycle/second.out"
 : > "$T/stub.log"
-life_run env -u OC_OPENCODE_VERSION timeout 30 "$SCRIPT" -n -i baked-default -K > "$T/lifecycle/baked.out" 2>&1 </dev/null
+life_run env -u OC_OPENCODE_VERSION timeout 30 "$LIFE_SCRIPT" -n -i baked-default -K > "$T/lifecycle/baked.out" 2>&1 </dev/null
 rc=$?
 check "default baked mode skips update containers" sh -c \
   "[ '$rc' -eq 0 ] && ! grep -q 'oc-opencode-update' '$T/stub.log' && ! grep -q 'warning: image' '$T/lifecycle/baked.out'"
 printf '%s\n' "$(( $(date -u +%s) - 20 * 86400 ))" > "$T/lifecycle/images/oc-chromium.epoch"
-life_run env -u OC_OPENCODE_VERSION timeout 30 "$SCRIPT" -n -i stale-chrome -K > "$T/lifecycle/stale.out" 2>&1 </dev/null
+life_run env -u OC_OPENCODE_VERSION timeout 30 "$LIFE_SCRIPT" -n -i stale-chrome -K > "$T/lifecycle/stale.out" 2>&1 </dev/null
 rc=$?
 check "stale Chromium image emits age warning with -r guidance" sh -c \
   "[ '$rc' -eq 0 ] && grep -q \"warning: image 'oc-chromium' is 20 days old\" '$T/lifecycle/stale.out' && grep -q 'oc-sandbox -r' '$T/lifecycle/stale.out'"
 printf '%s\n' "$(date -u +%s)" > "$T/lifecycle/images/oc-chromium.epoch"
 for mode in '' invalid; do
   : > "$T/stub.log"
-  life_run env OC_CHROMIUM_MODE="$mode" "$SCRIPT" -n -i invalid-mode > "$T/lifecycle/chrome-mode.out" 2>&1
+  life_run env OC_CHROMIUM_MODE="$mode" "$LIFE_SCRIPT" -n -i invalid-mode > "$T/lifecycle/chrome-mode.out" 2>&1
   rc=$?
   check "invalid Chromium mode ($mode) is refused before Podman" sh -c \
     "[ '$rc' -eq 2 ] && grep -q 'OC_CHROMIUM_MODE must be' '$T/lifecycle/chrome-mode.out' && [ ! -s '$T/stub.log' ]"
 done
-life_run env WAYLAND_DISPLAY=unused-socket "$SCRIPT" -n -i wayland-default > "$T/lifecycle/default.out" 2>&1
+life_run env WAYLAND_DISPLAY=unused-socket "$LIFE_SCRIPT" -n -i wayland-default > "$T/lifecycle/default.out" 2>&1
 rc=$?
 check "default Chromium still requires a Wayland socket" sh -c \
   "[ '$rc' -ne 0 ] && grep -q 'No Wayland socket' '$T/lifecycle/default.out'"
 : > "$T/lifecycle/headless.args"
-life_run env OC_CHROMIUM_MODE=headless WAYLAND_DISPLAY=unused-socket timeout 30 "$SCRIPT" -n -i headless \
+life_run env OC_CHROMIUM_MODE=headless WAYLAND_DISPLAY=unused-socket timeout 30 "$LIFE_SCRIPT" -n -i headless \
   > "$T/lifecycle/headless.out" 2>&1
 rc=$?
 check "headless setup succeeds without a Wayland socket or -K" test "$rc" -eq 0
@@ -2174,10 +2209,10 @@ check "headless Chromium uses no display or physical keys" sh -c '
 ' fixture "$browser_args"
 setup_inode=$(stat -c '%d:%i' "$LSTATE/setup.lock" 2>/dev/null || true)
 life_inode=$(stat -c '%d:%i' "$LSTATE/lifecycle.lock" 2>/dev/null || true)
-life_run env STUB_HOLD_POD=1 timeout 30 "$SCRIPT" -n -i third -K > "$T/lifecycle/third.out" 2>&1 </dev/null & P3=$!
+life_run env STUB_HOLD_POD=1 timeout 30 "$LIFE_SCRIPT" -n -i third -K > "$T/lifecycle/third.out" 2>&1 </dev/null & P3=$!
 for _ in $(seq 1 200); do [[ -e $T/lifecycle/entered ]] && break; sleep .02; done
 check "setup reached per-instance pod creation" test -e "$T/lifecycle/entered"
-life_run env STUB_DELETE_SIGNAL=1 timeout 30 "$SCRIPT" -d -a -y > "$T/lifecycle/delete.out" 2>&1 </dev/null & P4=$!
+life_run env STUB_DELETE_SIGNAL=1 timeout 30 "$LIFE_SCRIPT" -d -a -y > "$T/lifecycle/delete.out" 2>&1 </dev/null & P4=$!
 sleep .4
 check "global teardown waits while instance creation is active" test ! -e "$T/lifecycle/deleted"
 touch "$T/lifecycle/release"
@@ -2187,6 +2222,7 @@ check "teardown proceeds after instance creation" test -e "$T/lifecycle/deleted"
 check "setup lock inode survives global teardown" test "$setup_inode" = "$(stat -c '%d:%i' "$LSTATE/setup.lock" 2>/dev/null || true)"
 check "lifecycle lock inode survives global teardown" test "$life_inode" = "$(stat -c '%d:%i' "$LSTATE/lifecycle.lock" 2>/dev/null || true)"
 kill "$LSOCK" 2>/dev/null || true; wait "$LSOCK" 2>/dev/null || true
+rm -rf "$LIFE_REPO"
 
 echo "new pod rollback on failed managed launch (Podman stubbed; scratch HOME)"
 MANAGED_REPO=$(mktemp -d /tmp/oc-managed-launch.XXXXXX) || exit 2
@@ -2194,6 +2230,22 @@ sed "s|^readonly HOST_DISPATCH=/usr/bin/distrobox-host-exec\$|readonly HOST_DISP
   "$SCRIPT" > "$MANAGED_REPO/oc-sandbox"
 chmod +x "$MANAGED_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$MANAGED_REPO/"
+mkdir -p "$MANAGED_REPO/tools"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$MANAGED_REPO/tools/"
+python3 -B - "$MANAGED_REPO/tools/oc_net.py" "$T/stub/podman" <<'PYCODE'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+text = text.replace('PODMAN_BIN = "/usr/bin/podman"', f'PODMAN_BIN = {sys.argv[2]!r}', 1)
+text = text.replace('CLEAN_ENV_KEYS = (', 'CLEAN_ENV_KEYS = ("STUB_ROLLBACK", "STUB_SETUP", ', 1)
+text = text.replace(
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    'def _cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:\n    return 0\n\ndef _orig_cmd_ensure_netfilter(args: Sequence[str], env: Mapping[str, str]) -> int:',
+    1,
+)
+p.write_text(text)
+PYCODE
 if [[ -f $MANAGED_REPO/oc-launch-recovery.py ]]; then
   python3 -B - "$MANAGED_REPO/oc-launch-recovery.py" "$T/stub/podman" <<'PYCODE'
 from pathlib import Path
@@ -2771,6 +2823,191 @@ print(s.st_ino, s.st_ctime_ns, os.getxattr(p, "security.selinux").rstrip(b"\0").
     "${H[@]}" podman volume rm -f "$VOL" >/dev/null
   fi
 fi
+
+echo "per-instance loopback networking and infra-only start (podman stubbed)"
+NET_REPO=$(mktemp -d /tmp/oc-net-sec.XXXXXX) || exit 2
+NET_HOME=$T/net-bad-home
+NET_STATE=$NET_HOME/.local/share/oc-sandbox
+mkdir -p "$NET_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$NET_STATE/policy" "$NET_HOME/opencode-sandbox"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$NET_STATE/policy/installed"
+cp "$SCRIPT" "$NET_REPO/oc-sandbox"
+chmod +x "$NET_REPO/oc-sandbox"
+cp "$REPO"/oc-*.py "$NET_REPO/"
+mkdir -p "$NET_REPO/tools"
+ln -s "$NET_HOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
+: > "$NET_HOME/opencode-sandbox/oc_net.py"
+net_sandbox_rc=0
+net_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$NET_HOME" PATH="$T/stub:$PATH" \
+  OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 \
+  "$NET_REPO/oc-sandbox" -n -K -i netbad 2>&1 </dev/null) || net_sandbox_rc=$?
+check "sandbox-linked tools/oc_net.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "missing or unsafe tools/oc_net.py" <<<"$2"' _ "$net_sandbox_rc" "$net_sandbox_out"
+rm -f "$NET_REPO/tools/oc_net.py"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$NET_REPO/tools/"
+net_ctrl_out=$(bash -c '
+  set -euo pipefail
+  SCRIPT_DIR=$1 SB=$2
+  sb_real=$(/usr/bin/realpath -m -- "$SB")
+  '"$(fn in_sb)"'
+  '"$(fn trusted_path)"'
+  '"$(fn trusted_file)"'
+  '"$(fn oc_net_helper)"'
+  oc_net_helper
+' _ "$NET_REPO" "$NET_HOME/opencode-sandbox" 2>&1)
+check "regular tools/oc_net.py accepted by helper resolver" test "$net_ctrl_out" = "$(/usr/bin/realpath -e -- "$NET_REPO/tools/oc_net.py")"
+
+mkdir -p "$T/net-bin"
+cat > "$T/net-bin/podman" <<EOF
+#!/usr/bin/bash
+printf '%s|%s\n' "\${CONTAINERS_CONF_OVERRIDE:-NONE}" "\$*" >> "$T/net-pm.log"
+case "\$1 \${2:-}" in
+  "pod inspect") echo "infra123" ;;
+  "container inspect")
+    if [[ "\$*" == *State.Pid* ]]; then echo "4242"
+    elif [[ "\$*" == *SandboxKey* ]]; then echo "/run/user/1000/netns/stub"
+    fi ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$T/net-bin/podman"
+cat > "$T/net-unit.sh" <<EOF
+set -euo pipefail
+H=()
+die() { echo "die: \$*" >&2; exit 2; }
+$(grep "^pm()" "$SCRIPT")
+$(fn pm_pod)
+$(fn podcfg_excl_csv)
+$(fn verify_pod_network)
+POD=oc-t1 SB=$T/dhome/opencode-sandbox
+# 1. pm_pod fails closed without POD_PASTA_CONF
+POD_PASTA_CONF=""
+if ( pm_pod pod ls >/dev/null 2>&1 ); then echo "UNEXPECTED_PM_POD_OK"; exit 1; fi
+# 2. pm_pod scopes CONTAINERS_CONF_OVERRIDE strictly to pm_pod, never plain pm
+PATH="$T/net-bin:/usr/bin:/bin"
+POD_PASTA_CONF="$T/pasta-oc-t1.conf"
+pm info >/dev/null
+pm_pod start infra123 >/dev/null
+pm info >/dev/null
+# 3. podcfg_excl_csv extracts excl list from v2 and rejects v1
+excl=\$(podcfg_excl_csv "v2|addr=127.0.1.2|excl=5432,9222|18080:3000")
+[[ \$excl == "5432,9222" ]]
+! podcfg_excl_csv "v1|18080:3000"
+# 4. verify_pod_network failure stops the pod fail-closed
+oc_net_run() { return 1; }
+if verify_pod_network oc-t1 127.0.1.2 5432,9222 ""; then echo "UNEXPECTED_VERIFY_OK"; exit 1; fi
+EOF
+: > "$T/net-pm.log"
+bash "$T/net-unit.sh" > "$T/net-unit.out" 2>&1; net_rc=$?
+check "pm_pod scoping and fail-closed verify_pod_network" [ "$net_rc" -eq 0 ]
+check "plain pm never sees CONTAINERS_CONF_OVERRIDE" sh -c "grep -qx 'NONE|info' '$T/net-pm.log'"
+check "pm_pod exports per-instance CONTAINERS_CONF_OVERRIDE" sh -c "grep -qx '$T/pasta-oc-t1.conf|start infra123' '$T/net-pm.log'"
+check "verify_pod_network stops pod on mismatch" sh -c "grep -qx 'NONE|pod stop -t 5 oc-t1' '$T/net-pm.log'"
+
+# 5. Source-level and stubbed -x attach + infra-only start + cold v1 migration checks
+check "oc-sandbox starts only INFRA_ID before verification (no pod start)" \
+  sh -c "grep -q 'pm_pod start \"\$INFRA_ID\"' '$SCRIPT' && ! grep -q 'pm_pod pod start' '$SCRIPT'"
+check "oc-sandbox recreates legacy v1 pod without -P" \
+  sh -c "grep -q 'elif \[\[ \$have_podcfg != \"\$want_podcfg\" \]\]; then recreate=' '$SCRIPT'"
+check "oc-sandbox -x attach verifies pod network before podman exec" \
+  sh -c "python3 -c 's=open(\"$SCRIPT\").read(); b=s[s.index(\"if (( EXEC )); then\"):]; b=b[:b.index(\"\\nfi\\n\")]; assert b.index(\"verify_pod_network\") < b.index(\"podman exec -it\")'"
+check "oc-sandbox final exec scopes CONTAINERS_CONF_OVERRIDE" \
+  sh -c "grep -q 'exec \"\${H\[@\]}\" env CONTAINERS_CONF_OVERRIDE=\"\$POD_PASTA_CONF\" podman start -ai \"\$agent_id\"' '$SCRIPT'"
+
+# 6. Stubbed -l shows ADDRESS and NAME columns
+cat > "$T/stub-list-podman" <<'STUBLP'
+#!/usr/bin/bash
+case "$1 ${2:-}" in
+  "pod ls") printf 'oc\noc-feat\n' ;;
+  "pod exists") exit 0 ;;
+  "pod inspect")
+    if [[ "$*" == *oc.addr* ]]; then
+      if [[ "$*" == *" oc "* ]]; then echo "127.0.1.2"; else echo "127.0.1.3"; fi
+    elif [[ "$*" == *oc.ports* ]]; then echo ""
+    fi ;;
+  "container inspect") exit 1 ;;
+  *) exit 0 ;;
+esac
+STUBLP
+chmod +x "$T/stub-list-podman"
+mkdir -p "$T/lbin"
+cp "$T/stub-list-podman" "$T/lbin/podman"
+for c in systemctl pkexec sudo semodule; do ln -sf "$T/stub/$c" "$T/lbin/$c"; done
+list_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/lbin:$PATH" "$SCRIPT" -l 2>&1 </dev/null || true)
+check "-l header includes ADDRESS and NAME" grep -q 'ADDRESS.*NAME' <<<"$list_out"
+check "-l shows default address and oc-sandbox.internal" grep -q 'default.*127\.0\.1\.2.*oc-sandbox\.internal' <<<"$list_out"
+check "-l shows named instance address and hostname" grep -q 'feat.*127\.0\.1\.3.*feat\.oc-sandbox\.internal' <<<"$list_out"
+
+# 7. Stubbed -x attach refuses legacy v1 pod, inconsistent oc.podcfg, and published sensitive ports
+cat > "$T/stub-exec-podman" <<EOF
+#!/usr/bin/bash
+printf '%s\n' "\$*" >> "$T/exec-pm.log"
+case "\$1 \${2:-}" in
+  "info --format")
+    printf '%s\n' "$T/stub-seccomp.json" ;;
+  "container inspect")
+    if [[ "\$*" == *State.Status* ]]; then echo "running"
+    elif [[ "\$*" == *oc.hardening* ]]; then echo "|openai"
+    fi ;;
+  "pod inspect")
+    if [[ "\$*" == *oc.addr* ]]; then printf '%s\n' "\${STUB_EXEC_ADDR:-}"
+    elif [[ "\$*" == *oc.podcfg* ]]; then printf '%s\n' "\${STUB_EXEC_PODCFG:-v1|}"
+    elif [[ "\$*" == *oc.ports* ]]; then printf '%s\n' "\${STUB_EXEC_PORTS:-}"
+    elif [[ "\$*" == *PortBindings* ]]; then printf '%s\n' "\${STUB_EXEC_BINDINGS:-null}"
+    fi ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$T/stub-exec-podman"
+printf '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}\n' > "$T/stub-seccomp.json"
+mkdir -p "$T/ebin"
+cp "$T/stub-exec-podman" "$T/ebin/podman"
+for c in systemctl pkexec sudo semodule; do ln -sf "$T/stub/$c" "$T/ebin/$c"; done
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses legacy v1 pod without oc.addr" [ "$exec_rc" -ne 0 ]
+check "-x explains missing v2 loopback configuration" grep -q 'missing or invalid v2 loopback configuration' <<<"$exec_out"
+check "-x stops unverified pod before refusing" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.9|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|" \
+  STUB_EXEC_PORTS="" STUB_EXEC_BINDINGS="null" \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses inconsistent oc.podcfg addr mismatch" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on inconsistent oc.podcfg" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:9222" \
+  STUB_EXEC_PORTS="18080:9222" \
+  STUB_EXEC_BINDINGS='{"9222/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses pod with published DevTools port 9222" [ "$exec_rc" -ne 0 ]
+check "-x reports unsafe published port bindings" grep -q 'unsafe published port bindings' <<<"$exec_out"
+check "-x stops pod with published DevTools port 9222" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:8080" \
+  STUB_EXEC_PORTS="18080:8080" \
+  STUB_EXEC_BINDINGS='{"08080/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses leading-zero PortBindings key 08080/tcp" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on leading-zero PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+: > "$T/exec-pm.log"
+exec_rc=0
+exec_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$T/dhome" PATH="$T/ebin:$PATH" \
+  STUB_EXEC_ADDR="127.0.1.2" \
+  STUB_EXEC_PODCFG="v2|addr=127.0.1.2|excl=5432,8401,8402,8403,8404,8405,8406,8407,8408,8409,8410,8411,8412,8413,8414,8415,8416,9222|18080:80" \
+  STUB_EXEC_PORTS="18080:80" \
+  STUB_EXEC_BINDINGS=$'{"\u0668\u0660/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}' \
+  "$SCRIPT" -x 2>&1 </dev/null) || exec_rc=$?
+check "-x refuses non-ASCII digit PortBindings key" [ "$exec_rc" -ne 0 ]
+check "-x stops pod on non-ASCII digit PortBindings key" grep -qx 'pod stop -t 5 oc' "$T/exec-pm.log"
+rm -rf "$NET_REPO"
 
 echo "image ledger under parallel use (podman stubbed)"
 cat > "$T/ledger.sh" <<EOF
