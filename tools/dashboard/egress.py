@@ -541,15 +541,27 @@ def primary_host_ipv4(snapshot) -> str:
     return candidates[0] if candidates else ''
 
 
-def _run_teardown_steps(steps: list) -> None:
-    if not steps:
-        return
-    head, *tail = steps
-    try:
-        with contextlib.suppress(Exception):
-            head()
-    finally:
-        _run_teardown_steps(tail)
+class _Teardown:
+    """Continue each cleanup after failure, then propagate the first interruption."""
+
+    def __init__(self) -> None:
+        self.first_stop: BaseException | None = None
+
+    def __enter__(self) -> _Teardown:
+        return self
+
+    def __exit__(self, _kind, failure, _traceback) -> bool:
+        if failure is None:
+            return False
+        if not isinstance(failure, Exception) and self.first_stop is None:
+            self.first_stop = failure
+        return True
+
+    def run(self, step) -> object:
+        result: object = False
+        with self:
+            result = step()
+        return result
 
 
 class RelaySession:
@@ -724,40 +736,36 @@ class RelaySession:
 
     def close(self) -> None:
         """Shielded teardown: revoke streams, close IPC, clear netns, remove containers, and clean scratch."""
-        steps: list = []
+        teardown = _Teardown()
         if self._ctrl_client is not None:
             client, self._ctrl_client = self._ctrl_client, None
-            steps.extend((client.revoke, client.close))
+            teardown.run(client.revoke)
+            teardown.run(client.close)
         if self._ctrl_thread is not None:
             thread, self._ctrl_thread = self._ctrl_thread, None
-            steps.append(lambda: thread.join(timeout=2.0))
+            teardown.run(lambda: thread.join(timeout=2.0))
         if self._backend is not None:
             backend, self._backend = self._backend, None
-            steps.append(backend.close)
+            teardown.run(backend.close)
         if self.sandbox_key:
             key, self.sandbox_key = self.sandbox_key, ''
-            steps.append(lambda: self._box.clear_build_netns(key))
+            teardown.run(lambda: self._box.clear_build_netns(key))
         deadline = time.monotonic() + 15.0
-        removed = {'shim': not self.with_build_shim, 'relay': False}
-
-        def _record_remove(key: str, target: str) -> None:
-            removed[key] = bool(self._box.remove_named(target, deadline=deadline))
-
+        shim_removed = True
         if self.with_build_shim:
             shim_target = self.shim_cid or self.shim_name
-            steps.append(lambda: _record_remove('shim', shim_target))
+            shim_removed = bool(teardown.run(
+                lambda: self._box.remove_named(shim_target, deadline=deadline)
+            ))
         relay_target = self.relay_cid or self.relay_name
-        steps.append(lambda: _record_remove('relay', relay_target))
-        if self.dirs is not None:
-            dirs_root = self.dirs.root
-
-            def _cleanup_dirs() -> None:
-                if removed['shim'] and removed['relay']:
-                    self.dirs = None
-                    shutil.rmtree(dirs_root, ignore_errors=True)
-
-            steps.append(_cleanup_dirs)
-        _run_teardown_steps(steps)
+        relay_removed = bool(teardown.run(
+            lambda: self._box.remove_named(relay_target, deadline=deadline)
+        ))
+        if self.dirs is not None and shim_removed and relay_removed:
+            dirs_root, self.dirs = self.dirs.root, None
+            teardown.run(lambda: shutil.rmtree(dirs_root, ignore_errors=True))
+        if teardown.first_stop is not None:
+            raise teardown.first_stop
 
     def __exit__(self, *_exc) -> bool:
         self.close()

@@ -2505,12 +2505,12 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
             self.assertEqual(ready_file.read_text(encoding="ascii").strip(), buf.getvalue().strip().split("=", 1)[1])
 
             # Arbitrary/traversal --ready-file paths are rejected before touching the filesystem.
-            for bad_ready in (os.fspath(Path(tmp) / "other"), "/etc/passwd", "/run/shim-ready/../ready"):
+            tmp_dir = Path(tmp)
+            relay_sock_str = os.fspath(relay_sock)
+            for bad_ready in (os.fspath(tmp_dir / "other"), "/etc/passwd", "/run/shim-ready/../ready"):
+                bad_ready_argv = ["--relay-sock", relay_sock_str, "--listen-port", "0", "--ready-file", bad_ready]
                 with self.assertRaises(ValueError):
-                    shim_mod.main(
-                        ["--relay-sock", os.fspath(relay_sock), "--listen-port", "0", "--ready-file", bad_ready],
-                        ready_dir=Path(tmp),
-                    )
+                    shim_mod.main(bad_ready_argv, ready_dir=tmp_dir)
 
             # Without --ready-file also works, and invalid ports / ready-file write errors fail closed.
             buf2 = io.StringIO()
@@ -2532,6 +2532,10 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                     shim_mod.main(bad_shim_argv)
             fail_ready_dir = Path(tmp) / "fail-ready-dir"
             fail_ready_dir.mkdir(mode=0o700)
+            with patch("oc_egress.shim.os.fdopen", side_effect=OSError("fdopen failed")):
+                with self.assertRaises(OSError):
+                    shim_mod._write_ready_file(fail_ready_dir, 18080)
+            self.assertEqual(list(fail_ready_dir.iterdir()), [])
             with patch("oc_egress.shim.os.fsync", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     shim_mod._write_ready_file(fail_ready_dir, 18080)

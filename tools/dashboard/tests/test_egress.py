@@ -658,6 +658,39 @@ class RelaySessionLifecycleTests(BoundedTestCase):
             self.assertTrue(relay._backend is None)
             self.assertTrue(egress_dir.exists())  # not rmtree'd while remove_named returned False
 
+        # Dual interruption preserves first-interruption precedence and gives container removal a full post-IPC 15s deadline.
+        with _box_scratch() as root:
+            scratch = root / 'scratch'
+            fake_box, state = self._make_stub_box(scratch, remove_ok=True)
+            clock = [100.0]
+            seen_deadlines = []
+            orig_remove = fake_box.remove_named
+
+            def record_deadline(target, deadline=None):
+                seen_deadlines.append((target, deadline))
+                return orig_remove(target, deadline=deadline)
+
+            fake_box.remove_named = record_deadline
+            relay = egress.RelaySession(fake_box, 'image-build-userspace', session, with_build_shim=True)
+            relay.sandbox_key = f'/run/user/{os.getuid()}/netns/netns-cafebabe'
+
+            def slow_first_stop():
+                clock[0] += 5.0
+                raise KeyboardInterrupt('first-stop')
+
+            relay._ctrl_client = types.SimpleNamespace(
+                revoke=slow_first_stop,
+                close=lambda: (_ for _ in ()).throw(SystemExit(9)),
+            )
+            with (
+                mock.patch.object(egress.time, 'monotonic', side_effect=lambda: clock[0]),
+                self.assertRaises(KeyboardInterrupt) as first_cm,
+            ):
+                relay.close()
+            self.assertEqual(str(first_cm.exception), 'first-stop')
+            self.assertEqual(state['cleared'], [f'/run/user/{os.getuid()}/netns/netns-cafebabe'])
+            self.assertEqual(seen_deadlines, [(relay.shim_name, 120.0), (relay.relay_name, 120.0)])
+
         # connect_control failure triggers auth failure refusal cleanly.
         with _box_scratch() as root:
             seccomp = _make_base_seccomp(root)

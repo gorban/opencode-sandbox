@@ -313,14 +313,19 @@ def _write_ready_file(ready_dir: Path, port: int) -> None:
         tmp_name = f".{READY_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        stream = None
         try:
-            with os.fdopen(fd, "wb") as stream:
+            stream = os.fdopen(fd, "wb")
+            with stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(f"{port}\n".encode("ascii"))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_name, READY_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
+            if stream is None:
+                with suppress(OSError):
+                    os.close(fd)
             with suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
             raise
