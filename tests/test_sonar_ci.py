@@ -1228,10 +1228,9 @@ class R5GenericStageTest(unittest.TestCase):
         mkdir = os.mkdir
 
         def loose_child(path, mode=0o777, *, dir_fd=None):
-            if Path(path).name == 'nested':
-                mkdir(path, 0o750, dir_fd=dir_fd)
-                return
             mkdir(path, mode, dir_fd=dir_fd)
+            if Path(path).name == 'nested':
+                os.chmod(path, 0o750, dir_fd=dir_fd)
 
         with patch.object(native_stage.os, 'mkdir', side_effect=loose_child), \
                 self.assertRaisesRegex(PublishError, 'stage directory is not private'):
