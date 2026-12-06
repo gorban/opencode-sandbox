@@ -817,7 +817,7 @@ class RunCheckoutAdmission(Env):
                     mock.patch.object(gen, 'run_generator', return_value=0) as run:
                 out = io.StringIO()
                 self.assertEqual(gen.main(argv, stdout=out), 0, out.getvalue())
-                run.assert_called_once_with(str(self.repo), ctx, out)
+                run.assert_called_once_with(str(self.repo), ctx, out, False)
 
     def test_alternative_checkout_or_final_link_refuses_even_with_injected_context(self):
         other = self.tmp / 'other-checkout'
