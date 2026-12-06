@@ -1032,7 +1032,7 @@ class Created:
     def remove(self, ids=None):
         if ids is None:
             remaining = []
-            for target in list(self.cleanup_targets):
+            for target in self.cleanup_targets:
                 removed = False
                 try:
                     result = self.host.podman(['rmi', target], timeout=300)

@@ -117,16 +117,20 @@ function startShimServer(avoidPort = 0, attempt = 0) {
   return listenShimServer(server, closeAll, avoidPort, attempt);
 }
 
+function createProbeSettler(sock, resolve) {
+  let settled = false;
+  return (result) => {
+    if (settled) return;
+    settled = true;
+    sock.destroy();
+    resolve(result);
+  };
+}
+
 function directTcpProbe(host, port) {
   return new Promise((resolve) => {
     const sock = net.createConnection({ host, port });
-    let settled = false;
-    const done = (result) => {
-      if (settled) return;
-      settled = true;
-      sock.destroy();
-      resolve(result);
-    };
+    const done = createProbeSettler(sock, resolve);
     sock.setTimeout(PROBE_TIMEOUT_MS, () => done('timeout'));
     sock.once('connect', () => done('connected'));
     sock.once('error', (err) => done(err.code || 'error'));
@@ -150,14 +154,8 @@ function parseConnectResponse(buf) {
 function proxyConnectProbe(shimPort, target) {
   return new Promise((resolve) => {
     const sock = net.createConnection({ host: '127.0.0.1', port: shimPort });
-    let settled = false;
     let buf = '';
-    const done = (result) => {
-      if (settled) return;
-      settled = true;
-      sock.destroy();
-      resolve(result);
-    };
+    const done = createProbeSettler(sock, resolve);
     sock.setTimeout(PROBE_TIMEOUT_MS, () => done('timeout'));
     sock.once('error', (err) => done(err.code || 'error'));
     sock.once('connect', () => {
@@ -172,12 +170,12 @@ function proxyConnectProbe(shimPort, target) {
 }
 
 async function runCanary(portArg, hostIp) {
-  if (!/^[1-9][0-9]{0,4}$/.test(portArg || '') || Number(portArg) > 65535) {
+  if (!/^[1-9]\d{0,4}$/.test(portArg || '') || Number(portArg) > 65535) {
     process.stderr.write('egress-shim: invalid canary port\n');
     process.exit(2);
   }
   const canaryPort = Number(portArg);
-  if (hostIp && !/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(hostIp)) {
+  if (hostIp && !/^\d{1,3}(\.\d{1,3}){3}$/.test(hostIp)) {
     process.stderr.write('egress-shim: invalid host IP\n');
     process.exit(2);
   }

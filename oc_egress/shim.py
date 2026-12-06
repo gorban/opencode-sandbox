@@ -6,6 +6,7 @@ import argparse
 from contextlib import suppress
 import os
 from pathlib import Path
+import secrets
 import select
 import signal
 import socket
@@ -301,23 +302,33 @@ class LoopbackUdsShim:
             self._thread = None
 
 
-def _write_ready_file(ready_path: Path, port: int) -> None:
-    tmp_path = ready_path.with_name(f".{ready_path.name}.tmp.{os.getpid()}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(tmp_path), flags, 0o600)
+READY_DIR = Path("/run/shim-ready")
+READY_FILENAME = "ready"
+
+
+def _write_ready_file(ready_dir: Path, port: int) -> None:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(os.fspath(ready_dir), dir_flags)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, f"{port}\n".encode("ascii"))
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
-    os.close(fd)
-    os.replace(tmp_path, ready_path)
+        tmp_name = f".{READY_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(f"{port}\n".encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_name, READY_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, ready_dir: Path | None = None) -> int:
     """Run the untrusted loopback TCP -> relay UDS shim until signalled."""
     parser = argparse.ArgumentParser(prog="oc_egress.shim")
     parser.add_argument("--relay-sock", required=True)
@@ -326,6 +337,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not (0 <= args.listen_port <= 65535):
         raise ValueError("listen-port must be between 0 and 65535")
+    target_dir = READY_DIR if ready_dir is None else ready_dir
+    expected_ready = os.fspath(target_dir / READY_FILENAME)
+    if args.ready_file is not None and args.ready_file != expected_ready:
+        raise ValueError(f"ready-file must be {expected_ready!r}")
     stop_event = threading.Event()
     previous: dict[int, Any] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -335,7 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             port = shim.start()
             if args.ready_file is not None:
-                _write_ready_file(Path(args.ready_file), port)
+                _write_ready_file(target_dir, port)
             sys.stdout.write(f"READY port={port}\n")
             sys.stdout.flush()
             while not stop_event.is_set():

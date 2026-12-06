@@ -54,7 +54,7 @@ if str(REPO_ROOT) not in sys.path:
 CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
-EGRESS_SHIM_SHA256 = 'dbe89963192f5470f17c264f0aa14b6b8efe89a8117ba3e7c26fcd3c81cbd421'
+EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
@@ -773,7 +773,7 @@ def isolated_registry(keep_fake=False, expect_latch=False):
     try:
         yield _REGISTRY
     finally:
-        for binding in list(_REGISTRY.build_netns.values()):
+        for binding in _REGISTRY.build_netns.values():
             _close_netns_binding(binding)
         _REGISTRY = previous
 
@@ -818,7 +818,7 @@ def record_read_path(kind, name, path):
 _BUILD_NETNS_PATH = re.compile(rf'/run/user/{_TRUSTED["uid"]}/netns/netns-[0-9a-f-]+')
 _SHIM_CONTAINER_NAME = re.compile(re.escape(SHIM_NAME_PREFIX) + HEX32)
 _RELAY_CONTAINER_NAME = re.compile(re.escape(RELAY_NAME_PREFIX) + HEX32)
-_MCS_OPT_RE = re.compile(r'^label=level:(s0:c([0-9]{1,4}),c([0-9]{1,4}))$')
+_MCS_OPT_RE = re.compile(r'^label=level:(s0:c(\d{1,4}),c(\d{1,4}))$', re.ASCII)
 
 
 def _build_netns_key(document, name):
@@ -3026,24 +3026,23 @@ def _read_verified_iid(dir_fd, name):
 
 def _read_iidfile(plan):
     """The image ID this build attempt wrote to its prepared --iidfile in the exact verified owner-only directory."""
-    if not isinstance(plan, GuardPlan) or not plan.iidfile or not plan.iid_dir_id:
-        return ''
-    expected_dir, plan.iid_dir_id = plan.iid_dir_id, ()
-    parent, name = os.path.dirname(plan.iidfile), os.path.basename(plan.iidfile)
-    try:
-        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return ''
-    try:
-        dst = os.fstat(dir_fd)
-        if (dst.st_dev, dst.st_ino) != expected_dir or dst.st_uid != os.geteuid() or (dst.st_mode & 0o022) != 0:
-            return ''
-        return _read_verified_iid(dir_fd, name)
-    except OSError:
-        return ''
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(dir_fd)
+    result = ''
+    if isinstance(plan, GuardPlan) and plan.iidfile and plan.iid_dir_id:
+        expected_dir, plan.iid_dir_id = plan.iid_dir_id, ()
+        parent, name = os.path.dirname(plan.iidfile), os.path.basename(plan.iidfile)
+        dir_fd = -1
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            dst = os.fstat(dir_fd)
+            if (dst.st_dev, dst.st_ino) == expected_dir and dst.st_uid == os.geteuid() and (dst.st_mode & 0o022) == 0:
+                result = _read_verified_iid(dir_fd, name)
+        except OSError:
+            result = ''
+        finally:
+            if dir_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+    return result
 
 
 def _record_build_cleanup_custody(plan):
@@ -4770,9 +4769,9 @@ NPM_BIN = '/opt/node/bin/npm'
 # cooldown and the OSV check), `dist/` and `node_modules/`, and every one of them fits a pattern. (Compiled only so `.fullmatch` reads it.)
 PNPM_ENTRY = '/opt/pnpm/bin/pnpm.mjs'
 PNPM_BIN = re.compile(re.escape(PNPM_ENTRY))
-RESOLVE_BEFORE_FLAG = re.compile(r'^--before=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')
-CANARY_PORT_ARG = re.compile(r'^[1-9][0-9]{0,4}$')
-CANARY_IPV4_ARG = re.compile(r'^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+RESOLVE_BEFORE_FLAG = re.compile(r'^--before=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$', re.ASCII)
+CANARY_PORT_ARG = re.compile(r'^[1-9]\d{0,4}$', re.ASCII)
+CANARY_IPV4_ARG = re.compile(r'^\d{1,3}(\.\d{1,3}){3}$', re.ASCII)
 
 
 def _unwrap_egress_shim(command):
@@ -4893,9 +4892,10 @@ def check_run_args(args, *, step, repo_root=None, persistent=None, node_root=Non
 
 
 def _expected_security_opts(validated_egress):
-    if validated_egress is None:
-        return ('no-new-privileges',)
-    return ('no-new-privileges', f'{LABEL_LEVEL_PREFIX}{validated_egress[0]}', f'{SECCOMP_OPT_PREFIX}{validated_egress[1]}')
+    opts = ['no-new-privileges']
+    if validated_egress is not None:
+        opts.extend((f'{LABEL_LEVEL_PREFIX}{validated_egress[0]}', f'{SECCOMP_OPT_PREFIX}{validated_egress[1]}'))
+    return tuple(opts)
 
 
 def _check_run_required(spec, engine, seen, env, sec_opts, validated_egress):
@@ -7210,24 +7210,26 @@ def _run_relay_canary(image_id, node_root):
     session = Session.start(base)
     listener_parent = pathlib.Path(make_scratch_dir('oc-box-scratch-'))
     try:
-        with egress.RelaySession(sys.modules[__name__], STEP_CANARY_RELAY, session) as relay:
-            with images.CanaryListener(HostRunner(), listener_parent, limit=300) as listener:
-                cmd = [NODE_BIN, EGRESS_SHIM_ENTRY, '--canary', str(listener.port)]
-                if relay.host_canary_ip:
-                    cmd.append(relay.host_canary_ip)
-                mounts = (
-                    Mount(str(node_root), NODE_DESTINATION, 'ro,z'),
-                    Mount(str(relay.dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, 'ro'),
-                    Mount(str(relay.dirs.shim_dir), EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'),
-                )
-                spec = RunSpec(STEP_CANARY_RELAY, image_id, tuple(cmd), mounts=mounts)
-                sec = (relay.mcs_level, str(relay.dirs.seccomp_path))
-                status, out, _ = run_box(
-                    spec, timeout=120, session=session, node_root=node_root, egress_security=sec,
-                    extra_env=(('http_proxy', 'http://canary.invalid:3128'),),
-                )
-                hits = listener.finish()
-                lost = listener.lost()
+        with (
+            egress.RelaySession(sys.modules[__name__], STEP_CANARY_RELAY, session) as relay,
+            images.CanaryListener(HostRunner(), listener_parent, limit=300) as listener,
+        ):
+            cmd = [NODE_BIN, EGRESS_SHIM_ENTRY, '--canary', str(listener.port)]
+            if relay.host_canary_ip:
+                cmd.append(relay.host_canary_ip)
+            mounts = (
+                Mount(str(node_root), NODE_DESTINATION, 'ro,z'),
+                Mount(str(relay.dirs.sock_dir), RELAY_EGRESS_MOUNT_TARGET, 'ro'),
+                Mount(str(relay.dirs.shim_dir), EGRESS_SHIM_MOUNT_TARGET, 'ro,Z'),
+            )
+            spec = RunSpec(STEP_CANARY_RELAY, image_id, tuple(cmd), mounts=mounts)
+            sec = (relay.mcs_level, str(relay.dirs.seccomp_path))
+            status, out, _ = run_box(
+                spec, timeout=120, session=session, node_root=node_root, egress_security=sec,
+                extra_env=(('http_proxy', 'https://canary.invalid:3128'),),
+            )
+            hits = listener.finish()
+            lost = listener.lost()
         lines = {key: value for key, _, value in (line.partition('=') for line in out.decode('utf-8', 'replace').splitlines() if '=' in line)}
         lines['status'] = str(status)
         lines['canary_hits'] = str(len(hits))

@@ -2496,12 +2496,21 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                 contextlib.redirect_stdout(buf),
             ):
                 rc = shim_mod.main(
-                    ["--relay-sock", os.fspath(relay_sock), "--listen-port", "0", "--ready-file", os.fspath(ready_file)]
+                    ["--relay-sock", os.fspath(relay_sock), "--listen-port", "0", "--ready-file", os.fspath(ready_file)],
+                    ready_dir=Path(tmp),
                 )
             t.join(timeout=3.0)
             self.assertEqual(rc, 0)
             self.assertRegex(buf.getvalue().strip(), r"^READY port=[1-9]\d*$")
             self.assertEqual(ready_file.read_text(encoding="ascii").strip(), buf.getvalue().strip().split("=", 1)[1])
+
+            # Arbitrary/traversal --ready-file paths are rejected before touching the filesystem.
+            for bad_ready in (os.fspath(Path(tmp) / "other"), "/etc/passwd", "/run/shim-ready/../ready"):
+                with self.assertRaises(ValueError):
+                    shim_mod.main(
+                        ["--relay-sock", os.fspath(relay_sock), "--listen-port", "0", "--ready-file", bad_ready],
+                        ready_dir=Path(tmp),
+                    )
 
             # Without --ready-file also works, and invalid ports / ready-file write errors fail closed.
             buf2 = io.StringIO()
@@ -2521,10 +2530,22 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                 bad_shim_argv = ["--relay-sock", os.fspath(relay_sock), "--listen-port", bad_port]
                 with self.assertRaises(ValueError):
                     shim_mod.main(bad_shim_argv)
-            fail_ready_path = Path(tmp) / "fail-ready"
+            fail_ready_dir = Path(tmp) / "fail-ready-dir"
+            fail_ready_dir.mkdir(mode=0o700)
             with patch("oc_egress.shim.os.fsync", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
-                    shim_mod._write_ready_file(fail_ready_path, 18080)
+                    shim_mod._write_ready_file(fail_ready_dir, 18080)
+            self.assertEqual(list(fail_ready_dir.iterdir()), [])
+            with patch("oc_egress.shim.os.replace", side_effect=OSError("rename failed")):
+                with self.assertRaises(OSError):
+                    shim_mod._write_ready_file(fail_ready_dir, 18080)
+            self.assertEqual(list(fail_ready_dir.iterdir()), [])
+            unowned_tmp = fail_ready_dir / f".ready.tmp.{os.getpid()}.0011223344556677"
+            unowned_tmp.write_text("keep\n", encoding="ascii")
+            with patch("oc_egress.shim.secrets.token_hex", return_value="0011223344556677"):
+                with self.assertRaises(FileExistsError):
+                    shim_mod._write_ready_file(fail_ready_dir, 18080)
+            self.assertEqual(unowned_tmp.read_text(encoding="ascii"), "keep\n")
 
         with (
             patch.object(sys, "argv", ["oc_egress.shim", "--help"]),

@@ -58,7 +58,7 @@ SHIM_READY_FILE_IN_CONTAINER = SHIM_READY_MOUNT_TARGET + '/ready'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
 EGRESS_SHIM_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'egress-shim.mjs'
-EGRESS_SHIM_SHA256 = 'dbe89963192f5470f17c264f0aa14b6b8efe89a8117ba3e7c26fcd3c81cbd421'
+EGRESS_SHIM_SHA256 = '12cfc3020a3d932dd9ab39f6feb393aa6322a9e9d16b546336412aa1d9b8e470'
 RELAY_SOCK_IN_CONTAINER = RELAY_EGRESS_MOUNT_TARGET + '/relay.sock'
 CTRL_SOCK_IN_CONTAINER = RELAY_CTRL_MOUNT_TARGET + '/hostview.sock'
 NONCE_FILE_IN_CONTAINER = RELAY_NONCE_MOUNT_TARGET + '/control.nonce'
@@ -77,11 +77,11 @@ MOUNT_RO_Z = 'ro,Z'
 MOUNT_RW_Z = 'rw,Z'
 NPM_REGISTRY_HOST = 'registry.npmjs.org'
 RELAY_ENV = (
-    ('HOME', '/tmp'),
+    ('HOME', '/nonexistent'),
     ('LANG', 'C.UTF-8'),
 )
 SHIM_ENV = (
-    ('HOME', '/tmp'),
+    ('HOME', '/nonexistent'),
     ('LANG', 'C.UTF-8'),
 )
 RELAY_ENTRY = RELAY_PKG_MOUNT_TARGET + '/run_relay.py'
@@ -468,7 +468,7 @@ def _wait_for_socket_file(path: pathlib.Path, timeout_s: float) -> None:
 def _read_ready_port(path: pathlib.Path) -> str | None:
     try:
         return _read_regular_bytes(path, 64).decode(ASCII_ENCODING, DECODE_ERRORS).strip()
-    except (FileNotFoundError, ValueError, OSError):
+    except (ValueError, OSError):
         return None
 
 
@@ -512,7 +512,7 @@ def _inspect_container_doc(box_mod, container_name: str, timeout: float = 20.0) 
         if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
             raise ValueError('empty inspect list')
         return docs[0]
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:
         box_mod.refuse(f'refused: unreadable Podman inspect output for {container_name}')
 
 
@@ -541,13 +541,15 @@ def primary_host_ipv4(snapshot) -> str:
     return candidates[0] if candidates else ''
 
 
-def _run_teardown_step(fn, deferred: list[BaseException]) -> object:
+def _run_teardown_steps(steps: list) -> None:
+    if not steps:
+        return
+    head, *tail = steps
     try:
-        return fn()
-    except BaseException as exc:
-        if not isinstance(exc, Exception):
-            deferred.append(exc)
-        return False
+        with contextlib.suppress(Exception):
+            head()
+    finally:
+        _run_teardown_steps(tail)
 
 
 class RelaySession:
@@ -722,36 +724,40 @@ class RelaySession:
 
     def close(self) -> None:
         """Shielded teardown: revoke streams, close IPC, clear netns, remove containers, and clean scratch."""
-        deferred: list[BaseException] = []
+        steps: list = []
         if self._ctrl_client is not None:
             client, self._ctrl_client = self._ctrl_client, None
-            _run_teardown_step(client.revoke, deferred)
-            _run_teardown_step(client.close, deferred)
+            steps.extend((client.revoke, client.close))
         if self._ctrl_thread is not None:
             thread, self._ctrl_thread = self._ctrl_thread, None
-            _run_teardown_step(lambda: thread.join(timeout=2.0), deferred)
+            steps.append(lambda: thread.join(timeout=2.0))
         if self._backend is not None:
             backend, self._backend = self._backend, None
-            _run_teardown_step(backend.close, deferred)
+            steps.append(backend.close)
         if self.sandbox_key:
             key, self.sandbox_key = self.sandbox_key, ''
-            _run_teardown_step(lambda: self._box.clear_build_netns(key), deferred)
+            steps.append(lambda: self._box.clear_build_netns(key))
         deadline = time.monotonic() + 15.0
-        shim_removed = True
+        removed = {'shim': not self.with_build_shim, 'relay': False}
+
+        def _record_remove(key: str, target: str) -> None:
+            removed[key] = bool(self._box.remove_named(target, deadline=deadline))
+
         if self.with_build_shim:
             shim_target = self.shim_cid or self.shim_name
-            shim_removed = bool(_run_teardown_step(
-                lambda: self._box.remove_named(shim_target, deadline=deadline), deferred
-            ))
+            steps.append(lambda: _record_remove('shim', shim_target))
         relay_target = self.relay_cid or self.relay_name
-        relay_removed = bool(_run_teardown_step(
-            lambda: self._box.remove_named(relay_target, deadline=deadline), deferred
-        ))
-        if self.dirs is not None and shim_removed and relay_removed:
-            dirs_root, self.dirs = self.dirs.root, None
-            _run_teardown_step(lambda: shutil.rmtree(dirs_root, ignore_errors=True), deferred)
-        if deferred:
-            raise deferred[0]
+        steps.append(lambda: _record_remove('relay', relay_target))
+        if self.dirs is not None:
+            dirs_root = self.dirs.root
+
+            def _cleanup_dirs() -> None:
+                if removed['shim'] and removed['relay']:
+                    self.dirs = None
+                    shutil.rmtree(dirs_root, ignore_errors=True)
+
+            steps.append(_cleanup_dirs)
+        _run_teardown_steps(steps)
 
     def __exit__(self, *_exc) -> bool:
         self.close()
