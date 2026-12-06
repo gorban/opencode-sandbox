@@ -162,7 +162,7 @@ GitHub Actions caches are **untrusted acceleration storage**, never a security b
   [PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md)).
 - [ ] Implement Option 2A public GHCR mirror after Gate 1 walkthrough review (Stage 2A-1a `gate.py`
   admission + Stage 2A-1b mirror tool/workflow + one-time owner Public visibility flip + Stage
-  2A-2a/2A-2b `sonar_sandbox.py` cutover after PR `#334`).
+  2A-2a/2A-2b `sonar_sandbox.py` cutover).
 - [ ] `(decision needed)` Select Option O3-A (`main`-seeded warm cache + read-only PR restore),
   Option O3-B (read+write per PR branch), or Option O3-C (digest-pinned GHCR CI toolchain image)
   for non-OCI toolchain/wheel/npm artifacts.
