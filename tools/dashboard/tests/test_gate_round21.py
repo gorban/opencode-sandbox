@@ -131,7 +131,9 @@ def require_closed_code_pins(test, observed, declared=None, listing=None):
     pins = gate.SONAR_CODE_PINS if declared is None else declared
     listing = gate.SONAR_CI_LISTING if listing is None else listing
     actual = gate.sonar_code_table(observed)
-    transitioning = observed.get(NEXT_TEMPLATE) is not None
+    transitioning = pins.get(ENTRY, (None, None))[1] is not None
+    slot = gate.sonar_bundle_slot(observed, pins)
+    test.assertIsNotNone(slot, 'the entry must identify a permitted code bundle')
     test.assertLessEqual(actual.keys(), pins.keys(), 'every reachable file needs a declared pin')
     modules = actual.keys() & R5_MODULE_PATHS
     if modules:
@@ -142,10 +144,9 @@ def require_closed_code_pins(test, observed, declared=None, listing=None):
             test.assertTrue(path.startswith(gate.TOOLS_CI_PREFIX), path)
             rel = path.removeprefix(gate.TOOLS_CI_PREFIX)
             test.assertEqual(listing.get(rel), (None, 'file'), path)
-        if path in actual:
-            test.assertIn(actual[path], row, path)
-        else:
-            test.assertIsNone(current, f'missing current pin {path}')
+        selected = row[slot] if row[slot] is not None else current
+        test.assertEqual(actual.get(path), selected, path)
+        if selected is None:
             test.assertIsNone(observed.get(path), f'present pin absent from closure {path}')
     return actual
 
@@ -329,7 +330,9 @@ class StagedCodePinContract(unittest.TestCase):
             (current, pins | {self.LEAF: (None, ('a' * 64, '120000'))}, listing),
             (current, pins | {self.LEAF: (None,)}, listing),
             (current, pins, {'sonar_fixture.py': (None, 'symlink')}),
-            ({ENTRY: self.ORIGINAL}, pins, listing),
+            ({ENTRY: self.ORIGINAL}, pins | {ENTRY: (pins[ENTRY][0], None)}, listing),
+            (active, pins | {self.LEAF: (pins[self.LEAF][1], ('a' * 64, '100644'))}, listing),
+            (current | {ENTRY: b'VALUE = 9\n'}, pins, listing),
         ):
             with self.subTest(files=tuple(files), pin_rows=declared):
                 observed = tree(files)

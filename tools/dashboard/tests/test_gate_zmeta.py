@@ -93,7 +93,10 @@ class CommandLine(unittest.TestCase):
 
     def test_exit_0_and_1(self):
         d = self.tmp()
-        (d / '.sonarcloud.properties').write_bytes(gate.SONARCLOUD_PROPERTIES)
+        for name, payload in gate_support.sonar_mirror_fixture().items():
+            leaf = d / name
+            leaf.parent.mkdir(exist_ok=True, parents=True)
+            leaf.write_bytes(payload)
         (d / 'AGENTS.md').write_text('Plain.\n')
         code, out, _ = cli('agent-config', '--dir', str(d))
         self.assertEqual((code, out.strip()), (0, 'OK agent-config'))
@@ -109,6 +112,7 @@ class CommandLine(unittest.TestCase):
         d = self.tmp()
         (d / '.github' / 'workflows').mkdir(parents=True)
         (d / '.github' / 'workflows' / 'dashboard.yml').write_text('name: x\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n')
+        (d / gate.CI_BASELINES_PATH).write_bytes(gate_support.CI_BASELINES)
         code, out, _ = cli('workflow-pin', '--dir', str(d), '--template', str(d / 'missing.template'))
         self.assertEqual(code, 2)
         self.assertIn('CANNOT-CHECK', out)
@@ -164,6 +168,7 @@ class CommandLine(unittest.TestCase):
         (d / '.github' / 'workflows').mkdir(parents=True)
         text = gate_support.good_dashboard_yml()
         (d / '.github' / 'workflows' / 'dashboard.yml').write_text(text)
+        (d / gate.CI_BASELINES_PATH).write_bytes(gate_support.CI_BASELINES)
         (d / 'tools' / 'dashboard').mkdir(parents=True)
         template = d / 'tools' / 'dashboard' / 'dashboard.yml.template'
         template.write_text(gate.mask_workflow(text)[0] + '# drift\n')
@@ -234,11 +239,7 @@ class WholeFileProperties(unittest.TestCase):
             gate.agent_config(tree, rep)
         finally:
             tree.close()
-        remaining = [f for f in rep.findings if f[0] != 'AC-SONAR-CONTENT']
-        self.assertEqual(remaining, [])
-        old_sonar = (ROOT / '.sonarcloud.properties').read_bytes()
-        if old_sonar != gate.SONARCLOUD_PROPERTIES:
-            self.skipTest('.sonarcloud.properties has not been edited yet (S7)')
+        self.assertEqual((ROOT / '.sonarcloud.properties').read_bytes(), gate_support.live_sonar_properties())
         self.assertEqual(rep.findings, [])
 
 

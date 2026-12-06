@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import neg  # noqa: E402
+from tools.dashboard.tests.gate_support import neg, with_ci_baselines  # noqa: E402
 from tools.dashboard.tests.test_gate_pins import reg, reg_files, sha  # noqa: E402
 from tools.dashboard.tests.test_gate_round4 import (GOOD, OFFENDERS, TRUSTED, dashboard_routes, trusted_routes)  # noqa: E402
 
@@ -29,7 +29,7 @@ REAL = {'pr.yml': PR, 'ci-baselines.yml': CI}
 
 def spoof(files):
     rep = gate.Report()
-    gate.check_name_spoofing(gate.MemTree(files), rep)
+    gate.check_name_spoofing(gate.MemTree(with_ci_baselines(files)), rep)
     return rep
 
 

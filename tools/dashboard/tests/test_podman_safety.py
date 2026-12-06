@@ -753,9 +753,9 @@ REACH_ALLOWED = frozenset((
 # A computed-name exception is valid only for the reviewed file that contains it. An edit to any
 # of these files requires checking the receivers and their bindings before updating its digest.
 REACH_FILE_HASHES = {
-    'tests/test_gate_round25.py': '9f3341a50b0544ad3e5e0e32c9ac23ddc1abe6879420d82a7da9c6ddf620bdb4',
-    'tests/test_gate_round6.py': '1ab42262280b1094b5737d6c5ffb37495e57b2b3bf0aa737614d729e86508cba',
-    'tests/test_gate_zmeta.py': '78fe7656558a2918124239eaeaf9005917c1401164d31c236103c75d180fe939',
+    'tests/test_gate_round25.py': '14e13e38de45d91530e67e785a84e659d93cbdc31518bd8bb6aeafb03e6b2107',
+    'tests/test_gate_round6.py': '47fbea3f3d5cf5e76dd4ff61579b6e9f398d2992e31940d99abc4f65c033fd12',
+    'tests/test_gate_zmeta.py': '355056ff693f94e6232d37bdce82b1e8df3752dd62f6f96a09edd95f42ab2c2e',
     'tests/test_lock_review_zmeta.py': 'c9ac9876f486b0e688005bb7d31a250340acb412b158b0805428fbd0dd40a8f9',
     'tests/test_guard_equivalence.py': '51a66acfbfdfb8869ac09fcca2ffd8218429efc8b7613819b7ec3375d6ec7edb',
     'tests/test_images_run1fix3.py': 'b35736a144ce1a27cd28412f5b17ed99e0e934fb76dfb82dda6dde0e9bd55a4a',

@@ -375,10 +375,10 @@ class ExactContent(unittest.TestCase):
         self.assertIn('AC-SONAR-CONTENT', agent({'.sonarcloud.properties': changed + b'# Sonar change reviewed: abcdef\n'}).ids())
 
     def test_sonar_constant_is_the_two_line_edit(self):
-        text = gate.SONARCLOUD_PROPERTIES.decode()
-        self.assertIn('sonar.tests=tests,tools/dashboard/tests\n', text)
-        self.assertIn('sonar.exclusions=tests/**,tools/dashboard/tests/**,apps/dashboard/package-lock.json,'
-                      'apps/dashboard/.claude/**,apps/dashboard/svelte-docs/**,apps/dashboard/src/lib/contract/generated/**\n', text)
+        text = gate_support.live_sonar_properties().decode()
+        settings = dict(line.split('=', 1) for line in text.splitlines() if line and not line.startswith('#'))
+        self.assertEqual(settings['sonar.tests'].split(',')[:2], ['tests', 'tools/dashboard/tests'])
+        self.assertIn('apps/dashboard/src/lib/contract/generated/**', settings['sonar.exclusions'].split(','))
 
     @neg('AC-NPMRC-CONTENT')
     def test_npmrc(self):

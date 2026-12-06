@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import agent, neg, paths_only  # noqa: E402
+from tools.dashboard.tests.gate_support import agent, neg, paths_only, with_ci_baselines  # noqa: E402
 
 WORKFLOWS = ROOT / '.github' / 'workflows'
 COVERAGE_PATH = '.github/workflows/sonar-coverage.yml'
@@ -77,8 +77,10 @@ def with_reusable_caller(text, job_id):
 
 
 def real_files(**changes):
-    files = {COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, TEMPLATE_PATH: TEMPLATE_COPY,
-             '.github/workflows/pr.yml': 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n'}
+    files = with_ci_baselines({
+        COVERAGE_PATH: COVERAGE, ANALYSIS_PATH: ANALYSIS, TEMPLATE_PATH: TEMPLATE_COPY,
+        '.github/workflows/pr.yml': 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n',
+    })
     if (ROOT / NEXT_PATH).is_file():
         files[NEXT_PATH] = (ROOT / NEXT_PATH).read_text()
     files.update(changes)

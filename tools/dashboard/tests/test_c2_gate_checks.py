@@ -66,6 +66,13 @@ class ReadingBytesThroughATree(unittest.TestCase):
         with self.assertRaisesRegex(gate.CannotCheck, 'object store is gone'):
             gate._read(Failing({'a': 'x'}), unsized, 10, gate.Report(), gate.R_SIZE)
 
+    def test_oversized_automatic_sonar_settings_are_reported_once(self):
+        path = gate.FILE_SONARCLOUD
+        tree = gate.MemTree({path: b'x' * (gate.EXACT_FILE_LIMIT + 1)})
+        report = gate.Report()
+        gate._check_sonar_properties(tree, report)
+        self.assertEqual(report.findings, [(gate.R_SONAR, path, gate.MSG_OVER_BYTES % gate.EXACT_FILE_LIMIT)])
+
     def test_a_sonar_properties_file_that_is_a_link_is_left_to_the_path_rules(self):
         rep = gate.Report()
         gate._check_sonar_properties(gate.MemTree({gate.FILE_SONARCLOUD: ('120000', b'elsewhere')}), rep)

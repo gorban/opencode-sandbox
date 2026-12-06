@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import box, gate  # noqa: E402
-from tools.dashboard.tests.gate_support import (DOCKER_HEAD, SHA, agent, good_dashboard_yml, good_trusted_yml, neg)  # noqa: E402
+from tools.dashboard.tests.gate_support import (DOCKER_HEAD, SHA, agent, good_dashboard_yml, good_trusted_yml, neg, with_ci_baselines)  # noqa: E402
 
 FIX = ROOT / 'tools' / 'dashboard' / 'fixtures' / 'gate'
 APP = gate.APP
@@ -78,7 +78,7 @@ class DashboardRound2(unittest.TestCase):
     def test_no_other_workflow_reports_a_control_check_name(self):
         def spoof(files):
             rep = gate.Report()
-            gate.check_name_spoofing(gate.MemTree(files), rep)
+            gate.check_name_spoofing(gate.MemTree(with_ci_baselines(files)), rep)
             return rep
         pr = 'name: pr\\non:\\n  pull_request:\\n    branches: [main]\\njobs:\\n  %s\\n'
         for job, wname in (('required:\\n    name: oc-sandbox dashboard-trusted / required\\n    runs-on: ubuntu-24.04', 'x'),

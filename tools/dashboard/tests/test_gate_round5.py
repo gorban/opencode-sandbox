@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import neg  # noqa: E402
+from tools.dashboard.tests.gate_support import neg, with_ci_baselines  # noqa: E402
 from tools.dashboard.tests.test_gate_pins import reg, reg_files, sha  # noqa: E402
 from tools.dashboard.tests.test_gate_round4 import (GOOD, IND, OFFENDERS, RUN_HEAD, TRUSTED, after, dashboard_routes,  # noqa: E402
                                                     trusted_routes)
@@ -26,7 +26,7 @@ PR_OK = 'name: pr\non:\n  pull_request:\n    branches: [main]\npermissions: {}\n
 
 def spoof(files):
     rep = gate.Report()
-    gate.check_name_spoofing(gate.MemTree(files), rep)
+    gate.check_name_spoofing(gate.MemTree(with_ci_baselines(files)), rep)
     return rep
 
 
@@ -83,7 +83,7 @@ class OtherWorkflowChars(unittest.TestCase):
                 self.assertIn('WF-OTHER-CHARS', rep.ids(), (path, name))
                 self.assertEqual([p for r, p, _ in rep.findings], [path])
         invalid = gate.Report()
-        gate.check_name_spoofing(gate.MemTree({'.github/actions/lint/run.sh': b'echo \xff\n'}), invalid)
+        gate.check_name_spoofing(gate.MemTree(with_ci_baselines({'.github/actions/lint/run.sh': b'echo \xff\n'})), invalid)
         self.assertIn('WF-OTHER-CHARS', invalid.ids())
         return rep
 

@@ -6,6 +6,7 @@ whole recursive listing of tools/ci/: `gate.SONAR_CI_LISTING`, {path relative to
 the pinned code imports or the name of a pinned file in any form (a package directory, an extension module, anything under __pycache__) is
 `SA-LISTING` even when it is listed. The listing changes the same two-PR way as the hash table. A removal is not red (it adds nothing); a rename
 is an addition, so it is."""
+import hashlib
 import pathlib
 import sys
 import unittest
@@ -41,10 +42,13 @@ def with_paths(*paths, kind='100644'):
     return real_ci(**{'tools/ci/' + p: (kind, b'x = 1\n') for p in paths})
 
 
-def require_closed_listing(test, observed, declared=None):
+def require_closed_listing(test, observed, declared=None, code_pins=None):
     listing = gate.SONAR_CI_LISTING if declared is None else declared
     actual = gate.sonar_ci_listing(observed)
-    transitioning = observed.get(NEXT_TEMPLATE) is not None
+    pins = gate.SONAR_CODE_PINS if code_pins is None else code_pins
+    transitioning = pins.get(SONAR_CI, (None, None))[1] is not None
+    slot = gate.sonar_bundle_slot(observed, pins)
+    test.assertIsNotNone(slot, 'the entry must identify a permitted listing bundle')
     test.assertLessEqual(actual.keys(), listing.keys())
     for path, row in sorted(listing.items()):
         test.assertIs(type(row), tuple, path)
@@ -59,10 +63,11 @@ def require_closed_listing(test, observed, declared=None):
                 test.assertIn(kind, ('file', 'symlink', 'gitlink'), path)
         if path in R5_MODULES:
             test.assertTrue(all(kind in (None, 'file') for kind in row), path)
-        if path in actual:
-            test.assertIn(actual[path], row, path)
-        else:
-            test.assertIsNone(current, f'missing current listing {path}')
+        if current is None:
+            test.assertEqual(nxt, 'file', path)
+            test.assertIsNotNone(pins.get(gate.TOOLS_CI_PREFIX + path, (None, None))[1], path)
+        selected = row[slot] if row[slot] is not None else current
+        test.assertEqual(actual.get(path), selected, path)
     return actual
 
 
@@ -177,27 +182,33 @@ class TheProbes(unittest.TestCase):
 
 class StagedListingContract(unittest.TestCase):
     def test_staged_absence_and_exact_kind_are_admitted_without_widening(self):
-        current = {SONAR_CI: b'VALUE = 0\n', NEXT_TEMPLATE: b'inert fixture marker'}
+        old, new = (b'VALUE = 0\n', b'VALUE = 1\n')
+        current = {SONAR_CI: old, NEXT_TEMPLATE: b'inert fixture marker'}
         added = 'tools/ci/sonar_go.py'
         expected = {'sonar_ci.py': ('file', None), 'sonar_go.py': (None, 'file')}
-        self.assertEqual(require_closed_listing(self, tree(current), expected), {'sonar_ci.py': 'file'})
-        present = current | {added: b'VALUE = 1\n'}
-        self.assertEqual(require_closed_listing(self, tree(present), expected),
+        old_pin, new_pin = [(hashlib.sha256(data).hexdigest(), '100644') for data in (old, new)]
+        pins = {SONAR_CI: (old_pin, new_pin), added: (None, new_pin)}
+        self.assertEqual(require_closed_listing(self, tree(current), expected, pins), {'sonar_ci.py': 'file'})
+        present = current | {SONAR_CI: new, added: new}
+        self.assertEqual(require_closed_listing(self, tree(present), expected, pins),
                          {'sonar_ci.py': 'file', 'sonar_go.py': 'file'})
 
-        for files, listing in (
-            (present, {'sonar_ci.py': ('file', None)}),
-            (current, expected | {'absent.py': ('file', None)}),
-            (current, expected | {'sonar_go.py': (None, 'invalid')}),
-            (current, expected | {'sonar_go.py': (None, 'symlink')}),
-            (current, expected | {'sonar_go.py': (None, None)}),
-            (current | {added: ('120000', b'target')}, expected),
-            ({SONAR_CI: b'VALUE = 0\n'}, expected),
+        for files, listing, declared in (
+            (present, {'sonar_ci.py': ('file', None)}, pins),
+            (current, expected | {'absent.py': ('file', None)}, pins),
+            (current, expected | {'sonar_go.py': (None, 'invalid')}, pins),
+            (current, expected | {'sonar_go.py': (None, 'symlink')}, pins),
+            (current, expected | {'sonar_go.py': (None, None)}, pins),
+            (current | {added: ('120000', b'target')}, expected, pins),
+            (current | {added: new}, expected, pins),
+            (current, expected, {SONAR_CI: (old_pin, None)}),
+            (current, expected, {SONAR_CI: (old_pin, new_pin)}),
+            ({SONAR_CI: b'VALUE = 2\n'}, expected, pins),
         ):
-            with self.subTest(files=tuple(files), listing=listing):
+            with self.subTest(files=tuple(files), listing=listing, pins=declared):
                 observed = tree(files)
                 with self.assertRaises(AssertionError):
-                    require_closed_listing(self, observed, listing)
+                    require_closed_listing(self, observed, listing, declared)
 
 
 class TheListingIsTheWayIn(unittest.TestCase):
@@ -217,10 +228,16 @@ class TheListingIsTheWayIn(unittest.TestCase):
     def test_a_listing_change_alone_adds_the_next_form_and_is_green(self):
         self.assertEqual(self.check(REAL, self.listing(**{'helper.py': (None, 'file')})).findings, [])
 
-    def test_with_the_next_form_listed_the_file_passes_and_so_does_its_absence(self):
+    def test_next_only_path_without_a_successor_cannot_activate(self):
         listing = self.listing(**{'helper.py': (None, 'file')})
-        self.assertEqual(self.check(with_paths('helper.py'), listing).findings, [])
+        self.assertEqual([item[:2] for item in self.check(with_paths('helper.py'), listing).findings],
+                         [('SA-LISTING', 'tools/ci/helper.py')])
         self.assertEqual(self.check(REAL, listing).findings, [])
+
+    def test_existing_non_code_path_keeps_an_independent_type_transition(self):
+        listing = self.listing(**{'mise.lock': ('file', 'symlink')})
+        linked = real_ci(**{'tools/ci/mise.lock': ('120000', b'fixture-target')})
+        self.assertEqual(self.check(linked, listing).findings, [])
 
     def test_a_type_the_listing_does_not_have_is_red(self):
         listing = self.listing(**{'helper.py': ('file', None)})
