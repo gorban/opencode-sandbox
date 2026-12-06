@@ -48,6 +48,126 @@ The Gate 1 walkthrough cleared both reviews at SHA-256
 `83f1d8bc608d496905382a47f4f63c788c0eae080bc27e29da5348a2bae5d839`.
 The readiness-only check and production launch commands retain their existing scope.
 
+## Harness-interface design
+
+The Google route runs the unmodified pinned `agy acp` as a harness on the workstation. oc-sandbox is
+its interface: the harness keeps its own agent loop, its credential sits in a separate keyring
+principal and is unreachable to anything its model can trigger, and all of its traffic leaves through
+the named `llm-egress` proxy. The first qualification is text-only. The tool path, where OpenCode's tools
+reach the harness as one MCP server and run in the sandbox, is off behind a single switch until the
+separately authorized I4f tools step. The
+[harness writer design](spikes/i4f/ordinary-dual-provider/GOOGLE_HARNESS_WRITER.md) replaces the
+text-only ACP handoff as the product route. The text-only items below remain as offline evidence. Items
+that depend on that handoff are marked superseded. The pinned binary, private profile, keyring, bounded
+ACP channel and egress items are reused with the revised boundary. A host-brokered Gemini API key route
+stays as a technical fallback with its own billing rule (section 13 of that design).
+
+- [ ] (operator confirmation needed before the harness writer design is merged) The operator confirms that
+  inspecting the pinned build, and publishing the generic design facts derived from it, is permitted.
+- [ ] Gate 1 security and general review of the
+  [harness writer design](spikes/i4f/ordinary-dual-provider/GOOGLE_HARNESS_WRITER.md). Google stays
+  closed until it passes. Inspection of the pinned archive (decision (0), done) changed the design. The
+  findings are recorded privately, keyed to member digest `f4fd2a6b…`, and the design states only the
+  requirements and defences: a credential-store fallback that the defences must make impossible, no
+  verifiable account identifier, built-in tools that cannot be removed by a supported switch, and a
+  network client that ignores the proxy settings. Requirement 7 is not met with this build as it stands
+  and the route stays closed pending decision (h). Requirements 2, 3, 4 and 5 are partly met.
+  Measurement can close only requirement 3, through gate G0. Requirements 4, 5 and 7 cannot be closed by
+  any measurement under passthrough TLS and need decision (a) below. The design
+  needs a root-administered deployment (or the isolated VM); the rootless placement is for fixtures only.
+  Estimate on top of the shared baseline: about 8 to 11 weeks for text-only plus 4 to 6 for the tools
+  step. Its measurement spike (credential backend and fallback files, deny rules, built-in tool set and
+  denial signals, proxy handling, remote configuration, mention and slash handling, updater, request
+  kind in the pinned OpenCode) and its blocking gates (no credential in the holder's view, an
+  independent per-window usage record) run before implementation.
+The next eight decisions block Gate 1. Each relaxes a reviewed rule or leaves a requirement open, and only
+the operator can accept it. One reviewed rule is kept and needs no decision: the pinned scopes.
+
+- [x] Decided (0): the measurement spike. Authorized by the operator on 2026-12-02 (reported by the
+  integrator): offline inspection of the verified pinned archive, and sealed-guest runs only against a
+  fake upstream with no account or credential. The inspection is done and nothing was executed. The
+  sealed-guest captures remain.
+- [ ] (decision needed) (a) Gate 1 residual for requirements 4, 5 and 7: accept it, or terminate TLS at
+  the proxy. The residual is unverified request content, including calls to other Google APIs that share
+  an allowed host, and meter (4), a request count that is not bounded, with only a byte limit, time, rounds and usage
+  evidenced (5), and server-side tools, declared tools and native attempts held as build-level properties with tripwires
+  (7). Options: (1) accept it with passthrough TLS (recommended; the harness and its trust store stay
+  unmodified, the service never holds the access token or sees the harness's own system prompt and tool
+  declarations; it is the less verifiable option, and the
+  workstation already handles prompt and reply text either way; about 2 to 3 weeks of proxy work already
+  in the estimate); (2) terminate TLS at the proxy with a staged certificate authority (closes the gaps
+  and can count requests, but the service also handles the access token and the harness's system prompt
+  and tool declarations, it covers only the main client, and it adds a 4 to 6 week
+  verifier); (3) no live use until a provider-side per-request record exists (no date). Recommended: (1)
+  with text-only first.
+- [ ] (decision needed) (b) Measured keyring writes, which narrow the I4c native-holder stop rule. A
+  refresh write-back is ordinary in a long session. Options: (1) allow only the measured writes through
+  a mediator, with the keyring owned by a separate principal and a stop if more is needed (recommended;
+  the route works for long sessions, at the cost of a mediator of about 1 week that must be reviewed);
+  (2) keep the stop rule with a read-only bus (no deviation, but the route stops, because every refresh
+  writes the item). Recommended: (1). The writes are certain for the pinned build.
+- [ ] (decision needed) (c) A per-prompt billing check instead of the I4fa per-request rule. Options:
+  (1) check once per prompt and require an independent per-window usage record, gate B1 (recommended,
+  only if B1 is met; a request-level overage between checks is seen only afterward); (2) keep the
+  per-request rule, which needs TLS termination or a provider per-request record, so the route stays
+  closed otherwise. Recommended: (1), conditioned on B1.
+- [ ] (decision needed) (d) Causal binding of ordinary replies. The reviewed rule requires the fresh
+  response challenge in the first text event. It is kept for the fixed canary and qualification runs.
+  Options: (1) replace it for ordinary prompts with prompt-frame digest, session and request ID binding,
+  one prompt in flight and window attribution (recommended; the user's text is unaltered, but an unrelated
+  reply is not detected by content); (2) require an echoed challenge on every prompt, checked and stripped
+  by the supervisor (keeps the proof, but alters the typed prompt, depends on a free-form model complying,
+  and about 1 week). Recommended: (1).
+- [ ] (decision needed) (e) Human-submit attestation. The baseline's trusted submission is a workstation
+  composer that attests one actual human submit. Options: (1) plugin gate, durable per-account dispatch
+  caps and text-only first, with a composer-attested submit for the first fixed canary (recommended; a
+  compromised pod can then originate prompts up to the caps); (2) a composer attests every submit (3 to 5
+  days; human-only is attested, but it leaves the stock text box and breaks continuous use). Recommended:
+  (1).
+- [ ] (decision needed) (f) Revoke-first relaxed. oc-sandbox code must never present the credential to any
+  endpoint, and the harness's own sign-out is not a revocation, so nothing can revoke at the provider's
+  endpoint. Options: (1) an attended revocation at the account, with the store sealed and the instance
+  held until the operator confirms; the confirmation is the operator's attestation, and revoking the
+  vendor client's access also ends the operator's other sessions with it (recommended; no oc-sandbox
+  component outside the keyring principal handles the credential, none presents or transmits it, and the
+  keyring unit has no network; revocation time becomes a
+  person's, so a leaked full-cloud-scope grant stays live until the operator acts; about 2 to 3 days);
+  (2) a no-output revocation call from the keyring principal through a one-destination egress window
+  (not recommended; machine-speed revocation after a leak, but oc-sandbox code presents the token once,
+  contradicting the invariant; about 1 week). Recommended: (1).
+- [ ] (decision needed) (g) The pinned build stores no verifiable account identifier. Its only identity is
+  one field that the harness writes, unsigned, so the earlier stop rule stops the route unless decided.
+  Options: (1) accept lineage from that field, with the address shown once on the attended terminal and
+  confirmed at enrollment, any change treated as a lineage change, and gate B1 attribution as the
+  after-the-fact check (recommended; weaker, because a compromised harness could keep the field and
+  store another account's tokens, and safe only because B1 blocks live admission); (2) stop; (3) another
+  identity source, none of which is visible under passthrough TLS, so it depends on decision (a) option
+  2. The signature, audience and issuer check is dropped. Recommended: (1).
+- [ ] (decision needed) (h) The pinned build's built-in tools cannot be removed by any supported switch,
+  so the model may attempt them and the zero-native-attempt count cannot be met; requirement 7 is not
+  met and the route stays closed until this is decided. Options: (1) measure a supervisor-owned custom
+  agent definition that excludes the default components, with the tool-enabling experiment flags
+  switched on in the capture, and consider it only if exact build-level qualification establishes
+  absence of native declarations and of any native dispatch path, including undeclared names
+  (recommended first step; about 1 to 2 weeks for the candidate measurement, outside the 8 to 11
+  week estimate); (2) if it does
+  not, consider denied attempts only after a separately reviewed independent instrument proves
+  complete coverage, including internally denied attempts invisible to ACP and logs, and fails
+  closed on loss. Only then can an operator-approved counted ceiling be enforced; requirement 7
+  remains not met as written, and the model may waste rounds on denied tools. Without that proof,
+  option 2 leaves the route held. (3) wait for a different pinned build with a structural switch
+  (no date); (4) stop. Recommended: measure (1), then (3) or (4) unless (2) is accepted and qualified.
+
+These two are needed before implementation and do not block Gate 1.
+
+- [ ] (decision needed) Choose how pinned OpenCode loads the harness provider. Recommended: an external
+  plugin, 3 to 4 weeks. It can see the request kind and parent session, which a plain provider package
+  cannot, and it can disable OpenCode's retry loop. The alternative is a patched OpenCode, 6 to 9 weeks.
+- [ ] (decision needed) Which Google account holds the subscription for this route. The grant's scope
+  is fixed by the vendor client and carries full cloud authority, and the telemetry opt-out the holder
+  uses persists a setting on the operator's account. A dedicated account is recommended.
+- [ ] Switch the tool path on, as a separately reviewed and authorized step (I4f milestone 3).
+
 - [x] Demonstrate one text-only OpenCode turn through the bundled ACP peer
   (`codex/antigravity-acp-text-proxy`). The pinned worker returned exact `ok` in devbox.
   The peer counted one prompt, replay was refused, and cleanup was verified. Offline controls
@@ -102,6 +222,7 @@ The readiness-only check and production launch commands retain their existing sc
   [offline ACP tests](../../tests/test_google_offline_acp.py) cover process refusal and the
   [synthetic broker tests](../../tests/test_google_text_adapter.py) cover worker delivery.
   Keep the live route and combined picker gates in [I4f](prd_i4f.md) open.
+  **Reframed** by the [harness writer design](spikes/i4f/ordinary-dual-provider/GOOGLE_HARNESS_WRITER.md): the fixed text canary with zero tool calls is the switch-off configuration of the first qualification, and the harness's own settings and counts apply.
 
 ## First native holder with synthetic credentials
 
@@ -125,6 +246,7 @@ prepared public admission, and picker rollout.
       accounting, one owner-written inference attempt, verified retirement and a one-use
       host result slot that honors stop through final release. Record the negative controls,
       exact candidate and evidence reviewed at Gate 2.
+  **Reframed** by the [harness writer design](spikes/i4f/ordinary-dual-provider/GOOGLE_HARNESS_WRITER.md): the five restated counts, per-prompt ceilings and retirement tests replace the single-attempt text proof, and the response challenge is kept for the fixed canary and qualification runs and replaced for ordinary prompts (decision (d)).
 
 [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp/#authentication)
 
@@ -168,6 +290,10 @@ fixtures rather than reopening or silently migrating them.
   `cloud-platform` refresh token at Google's OAuth revocation endpoint first and then removes
   the local workstation profile (verified in that order), and invoke that revocation path when
   an enrollment fails after a grant was issued.
+  **Relaxed; decision (f).** oc-sandbox code never presents the credential and the harness's sign-out is
+  not a revocation, so disconnect, a failed enrollment that issued a grant, and a leak hit seal the
+  store and wait for an attended revocation at the account, with the instance held until the operator
+  confirms ([custody and retirement](spikes/i4f/ordinary-dual-provider/GOOGLE_HARNESS_WRITER.md#5-custody-fencing-and-retirement-across-the-loop)).
 - [ ] Before live use, add an attended recovery operation for interrupted registration states
   (a crash after registration directory creation and before the first ready marker) so operators
   can inspect and reconcile without manual state deletion.
