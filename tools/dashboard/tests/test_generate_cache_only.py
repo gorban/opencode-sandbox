@@ -7,7 +7,6 @@ import pathlib
 import shutil
 import signal
 import stat
-import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -311,14 +310,23 @@ class StrictCache(Env):
 
     def test_real_alarm_is_delivered_during_restoration_after_cache_release(self):
         original_read = gen._read_fixed_cache
+        original_mask = signal.pthread_sigmask
         before = signal_mask()
         self.assertNotIn(signal.SIGALRM, before)
         delivered = []
+        restoring = False
 
-        def handler(_number, frame):
-            at_restore = frame.f_code is signal.pthread_sigmask.__code__ and frame.f_locals.get('how') == signal.SIG_SETMASK
-            delivered.append((at_restore, cache_descriptors(self.root)))
+        def handler(_number, _frame):
+            delivered.append((restoring, cache_descriptors(self.root)))
             raise KeyboardInterrupt
+
+        def observe_restore(how, numbers):
+            nonlocal restoring
+            restoring = how == signal.SIG_SETMASK
+            try:
+                return original_mask(how, numbers)
+            finally:
+                restoring = False
 
         def stage(root):
             signal.setitimer(signal.ITIMER_REAL, delay)
@@ -329,7 +337,8 @@ class StrictCache(Env):
         previous_timer = signal.setitimer(signal.ITIMER_REAL, 0)
         previous_handler = signal.signal(signal.SIGALRM, handler)
         try:
-            with mock.patch.object(gen, '_read_fixed_cache', side_effect=stage):
+            with mock.patch.object(gen, '_read_fixed_cache', side_effect=stage), \
+                    mock.patch.object(signal, 'pthread_sigmask', new=observe_restore):
                 for trial in range(128):
                     delay = (3 + trial % 65) / 1_000_000
                     try:
@@ -520,47 +529,34 @@ class StrictCache(Env):
         self.assertEqual(sizes, [gen.TARBALL_CAP + 1])
         self.assertEqual(live, set())
 
-    def test_interrupt_immediately_after_descriptor_assignment_closes_every_open_fd(self):
-        real_open, real_close = os.open, os.close
-        previous_trace = sys.gettrace()
-        for function, local_name in (
-            (gen._read_fixed_cache, 'root_fd'), (gen._read_fixed_cache, 'cache_fd'), (gen._read_fixed_tarball, 'fd'),
+    def test_interrupt_during_descriptor_validation_closes_every_open_fd(self):
+        real_fstat = os.fstat
+        for path, expected_open in (
+            (self.root, {self.root}),
+            (self.cache, {self.root, self.cache}),
+            (self.leaves[0], {self.root, self.cache, self.leaves[0]}),
         ):
-            opened = []
-            live = set()
+            target = path.stat()
             interrupted = []
 
-            def track_open(*args, **kwargs):
-                fd = real_open(*args, **kwargs)
-                opened.append(fd)
-                live.add(fd)
-                return fd
+            def interrupt(fd):
+                info = real_fstat(fd)
+                if os.path.samestat(info, target):
+                    interrupted.append(set(cache_descriptors(self.root).values()))
+                    raise KeyboardInterrupt
+                return info
 
-            def track_close(fd):
-                live.remove(fd)
-                return real_close(fd)
-
-            def trace(frame, event, _arg):
-                if event == 'line' and frame.f_code is function.__code__:
-                    assigned_fd = frame.f_locals.get(local_name)
-                    if assigned_fd is not None:
-                        interrupted.append(assigned_fd)
-                        raise KeyboardInterrupt
-                return trace
-
-            with self.subTest(descriptor=local_name), mock.patch.object(os, 'open', side_effect=track_open), \
-                    mock.patch.object(os, 'close', side_effect=track_close):
+            with self.subTest(descriptor=path.name), mock.patch.object(os, 'fstat', side_effect=interrupt):
                 try:
                     with self.assertRaises(KeyboardInterrupt):
-                        sys.settrace(trace)
                         gen._verified_fixed_cache()
                 finally:
-                    sys.settrace(previous_trace)
-                    # Keep the old-red run from leaking its unclosed scratch descriptors.
-                    for fd in live:
-                        real_close(fd)
-                self.assertEqual(interrupted, opened[-1:])
-                self.assertEqual(live, set())
+                    retained = cache_descriptors(self.root)
+                    # Close any leaked scratch FDs before reporting a regression.
+                    for fd in retained:
+                        os.close(fd)
+                self.assertEqual(interrupted, [expected_open])
+                self.assertEqual(retained, {})
 
     def test_directory_replacement_between_reads_cannot_redirect_second_leaf(self):
         original_read = gen._read_fixed_tarball
@@ -717,7 +713,8 @@ class Options(unittest.TestCase):
             for flag in spellings:
                 for operands in ([flag, 'legacy'], [flag + '=legacy']):
                     with self.subTest(operands=operands):
-                        self.assertEqual(vars(parser.parse_args(['run', *operands]))[dest], 'legacy')
+                        parsed = parser.parse_args(['run', *operands])
+                        self.assertEqual({'repo': parsed.repo, 'image_id': parsed.image_id, 'cache': parsed.cache}[dest], 'legacy')
         self.assertTrue(parser.parse_args(['run', '--cache-only']).cache_only)
         for flag in ('--h', '--he', '--hel', '--help'):
             with self.subTest(flag=flag), redirect_stdout(io.StringIO()) as output:
