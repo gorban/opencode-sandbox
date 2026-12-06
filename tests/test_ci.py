@@ -21,6 +21,8 @@ from tools.ci import supervisor as lifecycle
 from tools.ci.supervisor import Supervisor
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
+
 # The coverage measurement sets exactly this, and runs on a copy of the tree without .git. Only
 # there may a test that needs the Git checkout skip; anywhere else a missing .git fails it.
 MEASUREMENT_COPY = os.environ.get('COVERAGE_RCFILE') == '/inputs/coverage.ini'
@@ -213,18 +215,30 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(own.partition('\nomit =\n')[2].split(), list(core_coverage.OMIT))
 
     def test_the_measurement_and_its_hosted_jobs_allow_the_longest_suite_run(self):
-        # The whole measurement was one container and 10 minutes before a package kept its own suites.
-        from tools.ci import sonar_sandbox
+        from tools.ci import sonar_coverage, sonar_sandbox
+
         containers = 1 + len(core_coverage.OWN_SUITES)
+        python = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
+        self.assertEqual(python, 4200)
+        # C uses the Python store. Each of Go and JavaScript needs a new store with separate
+        # verification, one deadline for both empty inventories, and bounded verified cleanup.
+        child_store = 30 + 30 + 195
+        c = 20 + 75 + 45 + 30
+        go = 360 + 30 + 2 * (130 + 75)
+        javascript = 750  # Includes the shared 120-second source custody budget.
+        joint = python + c + go + javascript + 2 * child_store
+        self.assertEqual(joint, 6430)
+        self.assertEqual(115 * 60 - joint, 470)
+
+        active = bool(sonar_coverage.generic_paths())
+        expected, worst = (115, joint) if active else (75, python)
         for workflow, job in (('sonar-analysis.yml', 'validate'), ('ci-baselines.yml', 'coverage')):
             text = (ci.ROOT / '.github/workflows' / workflow).read_text()
-            block = re.search(rf'(?m)^  {job}:\n(.*?)(?=^  \S)', text + '\n  end:', re.DOTALL).group(1)
-            minutes = int(re.search(r'(?m)^    timeout-minutes: (\d+)$', block).group(1))
             with self.subTest(workflow=workflow, job=job):
-                # The worst case: every container's pull and run at their limits, then the steps around
-                # them (checkout, the wheel, cleanup) in ten minutes. The job still fails closed at its limit.
-                worst = containers * (sonar_sandbox.PULL_TIMEOUT + sonar_sandbox.MEASURE_TIMEOUT) + 600
-                self.assertGreaterEqual(minutes * 60, worst)
+                body, = re.findall(rf'^  {job}:\n(.*?)(?=^  \S|\Z)', text, re.MULTILINE | re.DOTALL)
+                timeout, = re.findall(r'^    timeout-minutes: (\d+)$', body, re.MULTILINE)
+                minutes = int(timeout)
+                self.assertEqual(minutes, expected)
                 self.assertLessEqual(worst, minutes * 60 - 300, 'a margin of five minutes')
 
     def test_a_measured_file_may_not_import_code_from_a_package_test_directory(self):
@@ -822,6 +836,7 @@ class CoverageTests(unittest.TestCase):
             return b'raw'
 
         with tempfile.TemporaryDirectory() as directory, \
+                patch.object(check.coverage, 'GENERIC_COHORTS', ()), \
                 patch.object(check.sandbox.cloud, 'download', return_value=b'wheel') as download, \
                 patch.object(check.sandbox, 'measurement_inputs') as inputs, \
                 patch.object(check.sandbox, 'private_store', private_store), \
@@ -835,6 +850,22 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(calls['measure'], (Store, ci.ROOT, check.wheel))
         self.assertEqual(canonical.call_args.args,
                          (b'raw', ci.ROOT, check.wheel.measured_files(ci.ROOT), check.wheel.CORES))
+
+    def test_coverage_check_binds_the_active_local_checkout_inputs(self):
+        from tools.ci import coverage_check as check
+
+        snapshot = object()
+        measured = ({'fixture.py'}, set())
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(check.wheel, 'measured_files', return_value=measured), \
+                patch.object(check.coverage, 'checkout_generic_assets', return_value=snapshot) as assets, \
+                patch.object(check.sandbox, 'measure_checkout', return_value='report') as measure:
+            scratch = Path(directory)
+            self.assertEqual(check.measure(ci.ROOT, scratch), 'report')
+            assets.assert_called_once_with(ci.ROOT)
+            measure.assert_called_once_with(ci.ROOT, scratch / 'tooling', scratch / 'store', measured,
+                                            assets=snapshot, allow_git_worktree=True,
+                                            trusted_settings=(check.TOOLS / 'sonar-project.properties').read_bytes())
 
 
 def workflow_blocks(lines, indent):
@@ -1001,6 +1032,36 @@ def sonar_pattern(pattern):
         else:
             out, index = out + re.escape(pattern[index]), index + 1
     return re.compile(out)
+
+
+SONAR_COVERABLE_SUFFIXES = (
+    '.py', '.c', '.h', '.cc', '.cpp', '.go', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.svelte',
+)
+R5_GO_SOURCE = 'docs/prds/spikes/e1/clients/go_tls.go'
+R5_NATIVE_SOURCES = {
+    'oc_claude/native_namespace.c', R5_GO_SOURCE,
+    *('apps/dashboard/src/lib/fixtures/generate/' + name + '.mjs' for name in (
+        'commands', 'common', 'crew-parts', 'crew-views', 'crew', 'design', 'events', 'gaps', 'host',
+        'hostile', 'lib', 'main', 'mergemap', 'meta', 'mini', 'negative', 'policy',
+    )),
+}
+R5_REVIEWED_ASSETS = {
+    'tests/coverage/c_native_namespace.py',
+    'tests/coverage/native_namespace_model.c',
+    'tests/go-tls-coverage/go_tls_test.go',
+    'tests/js-generator-coverage/coverage-edges.test.mjs',
+    'tests/js-generator-coverage/fixture-generation.test.mjs',
+    'tests/js-generator-coverage/pack.mjs',
+    'tests/js-generator-coverage/expected-fixture-paths.txt',
+}
+
+
+def coverage_scope_errors(tracked, owners, settings):
+    """Paths that are both covered and excluded, or neither, under the fixed analyzer suffix scope."""
+    patterns = [sonar_pattern(item) for setting in ('sonar.exclusions', 'sonar.coverage.exclusions')
+                for item in settings[setting].split(',')]
+    return [name for name in sorted(tracked) if name.lower().endswith(SONAR_COVERABLE_SUFFIXES)
+            and (name in owners) == any(pattern.fullmatch(name) for pattern in patterns)]
 
 
 class SonarWorkflowTests(unittest.TestCase):
@@ -1216,25 +1277,53 @@ class SonarWorkflowTests(unittest.TestCase):
                         self.assertTrue(any(item.fullmatch(path) for item in patterns), path)
                     self.assertFalse(core_coverage.within(f'{start}/helpers/support.py'))
 
+    def test_the_native_registry_has_the_reviewed_sources_and_assets(self):
+        from tools.ci import sonar_coverage, sonar_publish
+
+        native = sonar_coverage.generic_paths()
+        self.assertEqual(len(R5_NATIVE_SOURCES), 19)
+        self.assertEqual(len(R5_REVIEWED_ASSETS), 7)
+        self.assertEqual(native, R5_NATIVE_SOURCES if native else set())
+        expected = R5_REVIEWED_ASSETS if native else set()
+        digests = sonar_coverage.generic_asset_digests()
+        self.assertEqual(set(digests), expected)
+        self.assertCountEqual(sonar_publish.PUBLISHER_ASSETS, expected)
+        self.assertEqual(sonar_coverage.checkout_generic_assets(ci.ROOT).digests, digests)
+
+    def test_effective_coverage_scope_enforces_ownership_exclusion_and_suffixes(self):
+        settings = {'sonar.exclusions': 'apps/dashboard/.claude/**',
+                    'sonar.coverage.exclusions': 'docs/prds/spikes/i4f/**'}
+        old_ordinary = 'docs/prds/spikes/i4f/ordinary-dual-provider/entry-discovery/ordinary-client'
+        hidden = 'apps/dashboard/.claude/deep/Fixture.TsX'
+        self.assertEqual(coverage_scope_errors({old_ordinary, hidden, R5_GO_SOURCE}, {R5_GO_SOURCE}, settings), [])
+        self.assertEqual(coverage_scope_errors({hidden}, {hidden}, settings), [hidden])
+        new_paths = {f'future/source.{suffix}' for suffix in (
+            'PY', 'C', 'H', 'CC', 'CPP', 'GO', 'JS', 'MJS', 'CJS', 'JSX', 'TS', 'TSX', 'SVELTE',
+        )}
+        self.assertEqual(coverage_scope_errors(new_paths | {'oc-sandbox', 'notes.txt'}, set(), settings), sorted(new_paths))
+        self.assertEqual(coverage_scope_errors(new_paths, new_paths, settings), [])
+
     @unittest.skipIf(MEASUREMENT_COPY, 'the coverage measurement runs on a copy of the tree without .git')
-    def test_every_tracked_python_file_is_measured_or_excluded_from_coverage(self):
+    def test_every_tracked_coverable_file_has_one_owner_or_is_effectively_excluded(self):
+        from tools.ci import sonar_coverage
+
         settings = {}
         for line in (ci.ROOT / 'tools/ci/sonar-project.properties').read_text().splitlines():
             if line and not line.startswith('#'):
                 key, _, value = line.partition('=')
                 settings[key] = value
-        patterns = [sonar_pattern(item) for item in settings['sonar.coverage.exclusions'].split(',')]
-        tracked = subprocess.run(['git', 'ls-files', '-z'], cwd=ci.ROOT, check=True,
-                                 capture_output=True).stdout.decode().split('\0')[:-1]
+        result = subprocess.run(['git', 'ls-files', '-z'], cwd=ci.ROOT, check=True, capture_output=True)
+        tracked = set(result.stdout.decode().split('\0')[:-1])
         self.assertGreater(len(tracked), 100)
         required, empty = core_coverage.measured_files(ci.ROOT)
+        native = sonar_coverage.generic_paths()
         self.assertIn('oc_claude/text_turn.py', required)
-        for name in tracked:
-            if not name.endswith(('.py', '.c', '.ts', '.mjs', '.js', '.go', '.svelte')):
-                continue
-            with self.subTest(path=name):
-                excluded = any(pattern.fullmatch(name) for pattern in patterns)
-                self.assertNotEqual(excluded, name in required | empty)
+        self.assertFalse(required & empty)
+        self.assertFalse((required | empty) & native)
+        owners = required | empty | native
+        self.assertLessEqual(native, tracked)
+        self.assertEqual(coverage_scope_errors(tracked, owners, settings), [])
+
         auto = (ci.ROOT / '.sonarcloud.properties').read_text()
         for key in ('sonar.sources', 'sonar.tests', 'sonar.exclusions', 'sonar.cpd.exclusions',
                     'sonar.python.version'):

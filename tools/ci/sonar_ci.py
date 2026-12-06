@@ -212,7 +212,7 @@ def measured_files(tree):
         fail(f'Could not list the measured files: {error}')
 
 
-def measure(repo, *, assets=None):
+def measure(repo, *, assets=None, trusted_settings=None):
     """Coverage of the PR tree, measured by this trusted checkout's pinned harness.
 
     The PR supplies its code and suites only. The harness (`core_coverage.COVERAGE_ENTRY`, the
@@ -222,6 +222,11 @@ def measure(repo, *, assets=None):
     """
     measured = measured_files(repo)
     temporary = Path(os.environ['RUNNER_TEMP'])
+    if trusted_settings is not None:
+        measurement = scratch('sonar-measure')
+        return sandbox.measure_checkout(repo, measurement / 'tooling', measurement / 'measure-store', measured,
+                                        assets=assets, trusted_settings=trusted_settings,
+                                        scanner_inputs=(temporary / 'sonar-inputs', temporary / 'work'))
     return sandbox.measure_checkout(repo, temporary / 'sonar-measure', temporary / 'sonar-measure-store', measured,
                                     assets=assets)
 
@@ -238,7 +243,8 @@ def validate(opts):
     if (repo / PROPERTIES).exists():
         fail('The analyzed tree has its own sonar-project.properties')
     assets = coverage.checkout_generic_assets(opts.trusted) if coverage.GENERIC_COHORTS else None
-    report = measure(repo, assets=assets)
+    config = SETTINGS.read_bytes() if assets is not None else None
+    report = measure(repo, assets=assets, trusted_settings=config) if config is not None else measure(repo, assets=assets)
     opts.output.mkdir(mode=0o700)
     (opts.output / REPORT).write_bytes(report.xml)
     generic_digest = None
@@ -255,7 +261,7 @@ def validate(opts):
         'new_coverable': new_coverable(repo, env, merge_base, revision, report.xml, report.generic_xml),
     }
     if assets is not None:
-        receipt['coverage_inputs'] = {'assets': dict(assets.digests), 'settings': sha256(SETTINGS.read_bytes()).hexdigest()}
+        receipt['coverage_inputs'] = {'assets': dict(assets.digests), 'settings': sha256(config).hexdigest()}
     write_json(opts.output / RECEIPT, receipt)
     output('target', revision.number or 'main')
     output('head', revision.head)
@@ -283,6 +289,12 @@ def load_receipt(directory, run):
     return receipt
 
 
+def write_scanner_input(path, data):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with os.fdopen(os.open(path, flags, 0o600), 'wb') as stream:
+        stream.write(data)
+
+
 def checked_reports(directory, receipt, inputs=None):
     """Verify exact report hashes and optionally write fresh scanner copies without parsing XML."""
     python_digest = receipt['report_sha256']
@@ -303,8 +315,7 @@ def checked_reports(directory, receipt, inputs=None):
         if inputs is None:
             continue
         copy = inputs / target
-        with copy.open('xb') as stream:
-            stream.write(data)
+        write_scanner_input(copy, data)
         if sha256(read_bytes(copy, coverage.REPORT_LIMIT)).hexdigest() != digest:
             fail('The scanner report copy does not match its receipt')
 
@@ -331,8 +342,7 @@ def stage_active_scanner(work, artifacts, receipt):
     inputs = work / 'inputs'
     inputs.mkdir(mode=0o700)
     checked_reports(artifacts, receipt, inputs)
-    with (inputs / PROPERTIES).open('xb') as stream:
-        stream.write(SETTINGS.read_bytes())
+    write_scanner_input(inputs / PROPERTIES, SETTINGS.read_bytes())
     return {'receipt': sha256(json_bytes(receipt)).hexdigest(),
             'inputs': sandbox.scanner_inputs(inputs, active_scanner_hashes(receipt))}
 
@@ -538,7 +548,7 @@ def scan(opts):
         if not generic:
             inputs = scratch('sonar-inputs')
             checked_reports(opts.input, receipt, inputs)
-            (inputs / PROPERTIES).write_bytes(SETTINGS.read_bytes())
+            write_scanner_input(inputs / PROPERTIES, SETTINGS.read_bytes())
         with sandbox.private_store(Path(os.environ['RUNNER_TEMP']) / 'sonar-store') as store:
             store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
             admitted(run, receipt, state, revision)
@@ -590,11 +600,12 @@ def arguments(argv=None):
 
 def main(argv=None):
     opts = arguments(argv)
-    # Read-only Actions token for GitHub API reads. It goes to the HTTP child on stdin only.
-    cloud.GITHUB_TOKEN = os.environ.pop('GITHUB_TOKEN', '') or None
-    if opts.phase != 'scan' and 'SONAR_TOKEN' in os.environ:
-        fail(f'{opts.phase} must run without the Sonar token')
+    previous_umask = os.umask(0o077)
     try:
+        # Read-only Actions token for GitHub API reads. It goes to the HTTP child on stdin only.
+        cloud.GITHUB_TOKEN = os.environ.pop('GITHUB_TOKEN', '') or None
+        if opts.phase != 'scan' and 'SONAR_TOKEN' in os.environ:
+            fail(f'{opts.phase} must run without the Sonar token')
         return {'validate': validate, 'prepare': prepare, 'baseline': baseline, 'scan': scan}[opts.phase](opts) or 0
     except Skip as skip:
         print(f'::notice::Skipped: {skip}')
@@ -602,6 +613,8 @@ def main(argv=None):
             output('skip', 'true')
             output('retry', 'true' if skip.retry else 'false')
         return 0
+    finally:
+        os.umask(previous_umask)
 
 
 if __name__ == '__main__':
