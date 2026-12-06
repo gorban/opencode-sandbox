@@ -249,7 +249,6 @@ class MaterializedSource:
                 parent = held.enter_context(self.checked_directory(parent, name, initial))
                 self.parents[path] = signature
             yield parent
-        self.check_root()
 
     def observe_leaf(self, name, info):
         require(regular_leaf(info, FILE_LIMIT), 'Materialized source leaf is not an admitted regular file')
@@ -300,6 +299,7 @@ class MaterializedSource:
                 info = named_state(parent, parts[-1])
                 require(regular_leaf(info, FILE_LIMIT), 'External coverage owner is not an admitted regular file')
                 observed[name] = stamp(info)
+            self.check_root()
         self.check_root()
         return observed
 
@@ -335,6 +335,7 @@ class MaterializedSource:
                     'Materialized leaf differs from the held inventory')
             data = self.bounded_leaf(parent, parts[-1], initial, limit)
             signature = LeafBinding(stamp(initial), sha256(data).hexdigest(), len(data.splitlines()))
+        self.check_root()
         require(path not in self.leaves or self.leaves[path] == signature, 'Captured materialized bytes changed')
         self.leaves[path] = signature
         return data

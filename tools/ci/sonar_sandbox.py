@@ -219,10 +219,13 @@ def preserve_failure(cleanup, note):
     try:
         yield
     except BaseException as primary:
-        try:
-            cleanup()
-        except BaseException as secondary:
-            primary.add_note(f'{note} ({type(secondary).__name__})')
+        # Only the secondary failure is suppressed. Preserve the original traceback and cause.
+        with suppress(BaseException):
+            try:
+                cleanup()
+            except BaseException as secondary:
+                primary.add_note(f'{note} ({type(secondary).__name__})')
+                raise
         raise
     else:
         cleanup()

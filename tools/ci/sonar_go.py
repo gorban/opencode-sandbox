@@ -50,6 +50,7 @@ COMMENTS_AND_LITERALS = re.compile(
 )
 COMMENT_BYTE = re.compile(rb'[^\n]')
 IGNORABLE = b' \t{}'
+WORK_TMP = '/go-coverage-tmp'
 ENVIRONMENT = {
     'GOTOOLCHAIN': 'local',
     'GOPROXY': 'off',
@@ -59,9 +60,10 @@ ENVIRONMENT = {
     'CGO_ENABLED': '0',
     'GOMAXPROCS': '2',
     'HOME': '/home/proof',
-    'GOCACHE': '/tmp/go-build',
-    'GOMODCACHE': '/tmp/go-mod',
-    'GOPATH': '/tmp/go-path',
+    'TMPDIR': WORK_TMP,
+    'GOCACHE': f'{WORK_TMP}/go-build',
+    'GOMODCACHE': f'{WORK_TMP}/go-mod',
+    'GOPATH': f'{WORK_TMP}/go-path',
     'OC_GO_TLS_COVERAGE': 'isolated',
 }
 RUN = r'''
@@ -78,12 +80,12 @@ awk '
 test "$(go version)" = 'go version go1.27.4 linux/amd64'
 test "$(go list -m -mod=readonly)" = coverage.invalid/oc-sandbox
 go test -mod=readonly -p=2 -parallel=1 -timeout=30s -count=1 \
-    -covermode=set -coverprofile=/tmp/coverage.out -run "$1" >/tmp/test.log 2>&1 || {
-    cat /tmp/test.log >&2
+    -covermode=set -coverprofile="$TMPDIR/coverage.out" -run "$1" >"$TMPDIR/test.log" 2>&1 || {
+    cat "$TMPDIR/test.log" >&2
     exit 1
 }
 printf 'OC-GO-COVERPROFILE 1\n'
-cat /tmp/coverage.out
+cat "$TMPDIR/coverage.out"
 '''
 
 
@@ -263,7 +265,7 @@ def run_profiles(store, scratch, parent, stage, inputs, user):
         '--cpus=2', '--pids-limit=256', '--memory=2g', '--timeout=120',
         '--tmpfs=/w:rw,nosuid,nodev,noexec,size=1m,mode=0700,U',
         '--tmpfs=/home/proof:rw,nosuid,nodev,noexec,size=16m,mode=0700,U',
-        '--tmpfs=/tmp:rw,nosuid,nodev,size=1g,mode=0700,U',
+        f'--tmpfs={WORK_TMP}:rw,nosuid,nodev,size=1g,mode=0700,U',
         '--workdir=/src', '-v', f'{scratch / "src"}:/src:ro,Z',
         '-v', f'{scratch / RESOLV_LEAF}:/etc/resolv.conf:ro,Z',
         *(f'--env={key}={value}' for key, value in ENVIRONMENT.items()),

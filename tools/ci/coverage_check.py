@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure coverage as the K1-A consumer does, and require 100% on every measured Python file.
+"""Measure coverage as the K1-A consumer does, and require 100% on every measured file.
 
 `ci-baselines.yml` runs this on each pull request, with no token. It uses the consumer's own
 measurement container, image, harness and report checks, so a pull request learns before it

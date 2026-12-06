@@ -1,6 +1,6 @@
 """K1-A Sonar consumer: untrusted-artifact, binding, baseline and token boundaries, all stubbed."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import base64
@@ -48,6 +48,11 @@ REPO = Path(__file__).resolve().parents[1]
 MEASUREMENT_COPY = os.environ.get('COVERAGE_RCFILE') == '/inputs/coverage.ini'
 MEASURED = wheel.measured_files(REPO)[0]
 CORE_COUNTS = {'lines_to_cover': 2, 'uncovered_lines': 0, 'conditions_to_cover': 0, 'uncovered_conditions': 0}
+
+
+def assert_context_refused(test, manager, reason):
+    with ExitStack() as stack:
+        test.assertRaisesRegex(PublishError, reason, stack.enter_context, manager)
 
 
 def producer_run(**changes):
@@ -466,6 +471,13 @@ class GeneratorAdapterTest(unittest.TestCase):
         self.assertEqual([(name, row) for name, rows in partial.items() for row in rows if row[2] != row[3]],
                          [(self.negative, (52, True, 2, 1))])
 
+    def test_native_numeric_fields_only_accept_ascii_digits(self):
+        self.assertIsNotNone(js.INTEGER.fullmatch('12'))
+        self.assertIsNone(js.INTEGER.fullmatch('1\N{ARABIC-INDIC DIGIT TWO}'))
+        self.assertIsNotNone(js.PROFILE.fullmatch('coverage-12-1234567890123-0.json'))
+        self.assertIsNone(js.PROFILE.fullmatch('coverage-1\N{ARABIC-INDIC DIGIT TWO}-1234567890123-0.json'))
+        self.assertIsNone(js.PROFILE.fullmatch('coverage-12-123456789012\N{ARABIC-INDIC DIGIT THREE}-0.json'))
+
     def test_invalid_native_shapes_refuse(self):
         invalid = [(self.frame(self.report(variant)), reason) for variant, reason in (
             ('orphan', 'line and branch'), ('contradiction', 'line and branch'),
@@ -623,13 +635,10 @@ class R5HeldSourceTest(unittest.TestCase):
 
     def test_wrong_settings_or_owner_set_refuse_before_root_open(self):
         with patch.object(held_source, 'open_directory', side_effect=AssertionError('opened')):
-            with self.assertRaisesRegex(PublishError, 'ownership differs'):
-                with self.captured(owners=held_source.OWNERS - {HELD_C}):
-                    self.fail('owner accepted')
+            assert_context_refused(self, self.captured(owners=held_source.OWNERS - {HELD_C}), 'ownership differs')
             for options in ({'coverage': 'apps/**'}, {'source': held_source.SOURCE_EXCLUSIONS + ',oc_claude/**'}):
-                with self.subTest(options=options), self.assertRaisesRegex(PublishError, 'settings differ'):
-                    with self.captured(**options):
-                        self.fail('settings accepted')
+                with self.subTest(options=options):
+                    assert_context_refused(self, self.captured(**options), 'settings differ')
         self.assertTrue(held_source.excluded('apps/dashboard/svelte-docs/extra.js'))
         self.assertTrue(held_source.excluded('apps/dashboard/src/lib/contract/generated/new.data'))
         self.assertFalse(held_source.excluded('apps/dashboard/new/extra.data'))
@@ -639,9 +648,7 @@ class R5HeldSourceTest(unittest.TestCase):
                      'apps/dashboard/src/lib/fixtures/generate/extra.cjs'):
             with self.subTest(path=path):
                 file = self.write(path, b'fixture\n', mode=0o755)
-                with self.assertRaisesRegex(PublishError, 'no exact coverage owner'):
-                    with self.captured():
-                        self.fail('unowned entry accepted')
+                assert_context_refused(self, self.captured(), 'no exact coverage owner')
                 file.unlink()
 
     def test_symlinks_and_hardlinks_never_admit_source(self):
@@ -649,22 +656,16 @@ class R5HeldSourceTest(unittest.TestCase):
         parked = self.root / 'parked'
         file.rename(parked)
         file.symlink_to(parked)
-        with self.assertRaisesRegex(PublishError, 'not an admitted regular file'):
-            with self.captured():
-                self.fail('linked owner accepted')
+        assert_context_refused(self, self.captured(), 'not an admitted regular file')
         file.unlink()
         parked.rename(file)
         linked = self.root.parent / 'alias'
         linked.hardlink_to(file)
-        with self.assertRaisesRegex(PublishError, 'not an admitted regular file'):
-            with self.captured():
-                self.fail('hardlinked owner accepted')
+        assert_context_refused(self, self.captured(), 'not an admitted regular file')
         linked.unlink()
         shortcut = self.root.parent / 'shortcut'
         shortcut.symlink_to(self.root, target_is_directory=True)
-        with self.assertRaisesRegex(PublishError, 'scope preflight'):
-            with self.captured(root=shortcut):
-                self.fail('linked root accepted')
+        assert_context_refused(self, self.captured(root=shortcut), 'scope preflight')
         explicit = self.root / HELD_SUPPORT
         explicit.unlink()
         explicit.symlink_to(file)
@@ -675,15 +676,11 @@ class R5HeldSourceTest(unittest.TestCase):
 
     def test_missing_owners_and_invalid_path_components_refuse(self):
         (self.root / HELD_C).unlink()
-        with self.assertRaisesRegex(PublishError, 'scope preflight'):
-            with self.captured():
-                self.fail('missing framework owner accepted')
+        assert_context_refused(self, self.captured(), 'scope preflight')
         self.write(HELD_C, b'one\ntwo\n')
         branches = 'docs/' + '/'.join(f'd{i}' for i in range(17)) + '/x'
         self.write(branches, b'x')
-        with self.assertRaisesRegex(PublishError, 'source path or depth'):
-            with self.captured():
-                self.fail('deep path accepted')
+        assert_context_refused(self, self.captured(), 'source path or depth')
         with self.assertRaisesRegex(PublishError, 'source path or depth'):
             held_source.validate_parts(('apps', '.git'))
 
@@ -691,9 +688,7 @@ class R5HeldSourceTest(unittest.TestCase):
         with self.captured() as probe:
             count = len(probe.scope)
         with patch.object(held_source, 'FILE_COUNT_LIMIT', count - 1):
-            with self.assertRaisesRegex(PublishError, 'entry budget'):
-                with self.captured():
-                    self.fail('split budgets accepted')
+            assert_context_refused(self, self.captured(), 'entry budget')
         with patch.object(held_source, 'FILE_COUNT_LIMIT', count + 1):
             with self.captured() as capture:
                 read = capture.reader((HELD_REFERENCE, HELD_SUPPORT))
@@ -1149,16 +1144,13 @@ class R5PythonCopyTest(unittest.TestCase):
     def test_scratch_path_privacy_and_boundaries_before_creation(self):
         alias = self.root / 'alias'
         alias.symlink_to(self.scratch, target_is_directory=True)
-        with self.assertRaisesRegex(PublishError, 'physical directory'), self.slot(alias):
-            self.fail()
+        assert_context_refused(self, self.slot(alias), 'physical directory')
         for protected in (self.original, self.original / 'new', self.sandbox, self.scanner):
             with self.subTest(protected=protected):
                 protected.mkdir(exist_ok=True)
-                with self.assertRaisesRegex(PublishError, 'overlaps'), self.slot(protected):
-                    self.fail()
+                assert_context_refused(self, self.slot(protected), 'overlaps')
         self.scratch.chmod(0o750)
-        with self.assertRaisesRegex(PublishError, 'privacy changed'), self.slot():
-            self.fail()
+        assert_context_refused(self, self.slot(), 'privacy changed')
         self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_new_directory_open_drift_closes_its_unadmitted_descriptor(self):
@@ -1232,10 +1224,8 @@ class R5GenericStageTest(unittest.TestCase):
             if Path(path).name == 'nested':
                 os.chmod(path, 0o750, dir_fd=dir_fd)
 
-        with patch.object(native_stage.os, 'mkdir', side_effect=loose_child), \
-                self.assertRaisesRegex(PublishError, 'stage directory is not private'):
-            with native_stage.staged_inputs(self.scratch, self.files):
-                pass
+        with patch.object(native_stage.os, 'mkdir', side_effect=loose_child):
+            assert_context_refused(self, native_stage.staged_inputs(self.scratch, self.files), 'stage directory is not private')
         self.assertEqual(list(self.scratch.iterdir()), [])
 
         with patch.object(native_stage.os, 'mkdir', wraps=mkdir) as make_directory:
@@ -1270,47 +1260,51 @@ class R5GenericStageTest(unittest.TestCase):
             ('content', 'input changed'), ('mode', 'unsafe input'), ('extra', 'unexpected entry'),
             ('missing', 'inventory changed'), ('new inode', 'changed during measurement'),
         ):
-            with self.subTest(kind=kind), self.assertRaisesRegex(PublishError, reason):
-                with native_stage.staged_inputs(self.scratch, self.files) as root:
-                    path = root / 'source/nested/fixture.c'
-                    if kind == 'link':
-                        path.unlink()
-                        path.hardlink_to(sentinel)
-                    elif kind == 'symlink':
-                        path.unlink()
-                        path.symlink_to(sentinel)
-                    elif kind == 'content':
-                        path.write_bytes(b'different data\n')
-                    elif kind == 'mode':
-                        path.chmod(0o644)
-                    elif kind == 'extra':
-                        (root / 'unlisted').touch()
-                    elif kind == 'missing':
-                        path.unlink()
-                    elif kind == 'new inode':
-                        replacement = self.scratch / 'replacement'
-                        replacement.write_bytes(path.read_bytes())
-                        replacement.chmod(0o600)
-                        replacement.replace(path)
+            with self.subTest(kind=kind), ExitStack() as stage:
+                root = stage.enter_context(native_stage.staged_inputs(self.scratch, self.files))
+                path = root / 'source/nested/fixture.c'
+                if kind == 'link':
+                    path.unlink()
+                    path.hardlink_to(sentinel)
+                elif kind == 'symlink':
+                    path.unlink()
+                    path.symlink_to(sentinel)
+                elif kind == 'content':
+                    path.write_bytes(b'different data\n')
+                elif kind == 'mode':
+                    path.chmod(0o644)
+                elif kind == 'extra':
+                    (root / 'unlisted').touch()
+                elif kind == 'missing':
+                    path.unlink()
+                elif kind == 'new inode':
+                    replacement = self.scratch / 'replacement'
+                    replacement.write_bytes(path.read_bytes())
+                    replacement.chmod(0o600)
+                    replacement.replace(path)
+                with self.assertRaisesRegex(PublishError, reason):
+                    stage.close()
             self.assertEqual(sentinel.read_bytes(), b'captured bytes\n')
             self.assertEqual(list(self.scratch.iterdir()), [sentinel])
 
     def test_refuses_replaced_name_after_opening_directory(self):
         same = os.path.samestat
-        with self.assertRaisesRegex(PublishError, 'stage directory changed'):
-            with native_stage.staged_inputs(self.scratch, self.files) as root:
-                inode = (root / 'source/nested').stat().st_ino
-                with patch.object(native_stage.os.path, 'samestat',
-                                  side_effect=lambda held, named: held.st_ino != inode and same(held, named)), _open_r5_stage_fd(root) as fd:
-                    native_stage.stage_snapshot(fd, root, *native_stage.expected_inputs(self.files))
+        expected = native_stage.expected_inputs(self.files)
+        with native_stage.staged_inputs(self.scratch, self.files) as root:
+            inode = (root / 'source/nested').stat().st_ino
+            with patch.object(native_stage.os.path, 'samestat',
+                              side_effect=lambda held, named: held.st_ino != inode and same(held, named)), _open_r5_stage_fd(root) as fd:
+                with self.assertRaisesRegex(PublishError, 'stage directory changed'):
+                    native_stage.stage_snapshot(fd, root, *expected)
 
     def test_fresh_stage_census_must_match_the_held_directory(self):
+        expected = native_stage.expected_inputs(self.files)
         with native_stage.staged_inputs(self.scratch, self.files) as root, _open_r5_stage_fd(root) as fd:
             info = os.fstat(fd)
             replacement = Mock(wraps=info, st_ino=info.st_ino + 1)
             with patch.object(native_stage, 'private_directory', side_effect=(info, replacement)), \
                     self.assertRaisesRegex(PublishError, 'stage directory changed'):
-                native_stage.stage_snapshot(fd, root, *native_stage.expected_inputs(self.files))
+                native_stage.stage_snapshot(fd, root, *expected)
 
     def test_shared_budget_has_pre_and_post_staging_checkpoints(self):
         order = []
@@ -1326,9 +1320,8 @@ class R5GenericStageTest(unittest.TestCase):
         with native_stage.staged_inputs(self.scratch, self.files, operation=operation):
             order.append('measurement')
         self.assertEqual(order, ['begin', 'end', 'measurement', 'begin', 'end'])
-        with self.assertRaisesRegex(PublishError, 'inventory is inconsistent'):
-            with native_stage.staged_inputs(self.scratch, {}, operation=operation):
-                self.fail('empty stage admitted')
+        empty = native_stage.staged_inputs(self.scratch, {}, operation=operation)
+        assert_context_refused(self, empty, 'inventory is inconsistent')
         self.assertEqual(list(self.scratch.iterdir()), [])
 
 
@@ -2941,9 +2934,12 @@ class NativeRoleAdmissionTest(unittest.TestCase):
             def copy_slot():
                 yield copy
 
+            scratch = Path('/private')
+            measurement = Mock(side_effect=primary)
+            copy_manager = copy_slot()
             with self.subTest(retired=retired), patch.object(roles.sandbox, 'private_store', private), \
                     self.assertRaises(KeyboardInterrupt) as failure:
-                roles.measure_python_and_c(None, Path('/private'), Mock(side_effect=primary), None, copy_slot())
+                roles.measure_python_and_c(None, scratch, measurement, None, copy_manager)
             self.assertIs(failure.exception, primary)
             self.assertEqual(copy.retire.call_count, int(retired))
             self.assertEqual(bool(getattr(primary, '__notes__', [])), not retired)
@@ -2959,13 +2955,16 @@ class NativeRoleAdmissionTest(unittest.TestCase):
         def child(_path, role):
             yield role
 
+        scratch = Path('/private')
+        source = Mock()
+        assets = Mock()
         with patch.object(roles, 'measure_python_and_c', return_value=py_and_c), \
                 patch.object(roles.sandbox, 'generic_child_store', child), \
                 patch.object(roles.go, 'measure', return_value=go_report), \
                 patch.object(roles, 'prepare_js'), \
                 patch.object(roles.js, 'measure_prepared', return_value=js_report), \
                 self.assertRaisesRegex(PublishError, 'overlaps Python'):
-            roles.collect_roles(Mock(), Path('/private'), None, Mock(), None)
+            roles.collect_roles(source, scratch, None, assets, None)
 
 
 if __name__ == '__main__':

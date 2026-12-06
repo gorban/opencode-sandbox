@@ -1,6 +1,6 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO, StringIO
@@ -40,6 +40,11 @@ SINCE = datetime(2026, 11, 21, 19, 12, 1, tzinfo=timezone.utc)
 REVISION = checkout.Revision(HEAD, BASE, 36, 'fix/readme', 'fork/opencode-sandbox')
 COUNTS = {'lines_to_cover': 1, 'uncovered_lines': 0, 'conditions_to_cover': 2, 'uncovered_conditions': 1}
 PATH = 'core.py'
+
+
+def assert_context_refused(test, manager, reason):
+    with ExitStack() as stack:
+        test.assertRaisesRegex(PublishError, reason, stack.enter_context, manager)
 
 
 class TrustAnchorTransportTest(unittest.TestCase):
@@ -1104,7 +1109,7 @@ class SandboxTest(unittest.TestCase):
             source_root.mkdir()
             # The copied tree holds a file that the pattern `test_*.py` matches, were the shell to expand it.
             (tools / 'tar').write_text('#!/bin/sh\nprev=\nfor a; do [ "$a" = . ] && touch "$prev"; prev=$a; done\n'
-                                       'case "$*" in *-xf*) touch "$2/test_a.py";; esac\n')
+                                       'case "$*" in *-xf*) touch "$2/test_a.py" && chmod 0644 "$2/test_a.py";; esac\n')
             (tools / 'python').write_text('#!/bin/sh\nmkdir -p "$3/bin"\ncp "$0.log" "$3/bin/python"\n')
             (tools / 'python.log').write_text(f'#!/bin/sh\nprintf "%s|" "$@" >>{root}/calls\nstat -c %a test_a.py >>{root}/calls\n')
             for tool in tools.iterdir():
@@ -1421,7 +1426,11 @@ class GoAdapterTest(unittest.TestCase):
             user = f'{os.getuid()}:{os.getgid()}'
             self.assertEqual(record.kwargs, {'timeout': 130, 'limit': 32_768, 'user': user})
             self.assertLessEqual({'--network=none', '--userns=keep-id', '--http-proxy=false',
-                                  '--env=GOPROXY=off', '--env=CGO_ENABLED=0'}, set(options))
+                                  '--env=GOPROXY=off', '--env=CGO_ENABLED=0',
+                                  '--tmpfs=/go-coverage-tmp:rw,nosuid,nodev,size=1g,mode=0700,U',
+                                  '--env=TMPDIR=/go-coverage-tmp', '--env=GOCACHE=/go-coverage-tmp/go-build',
+                                  '--env=GOMODCACHE=/go-coverage-tmp/go-mod', '--env=GOPATH=/go-coverage-tmp/go-path'},
+                                 set(options))
             self.assertIn(f'{stage}:/src:ro,Z', options)
             self.assertIn(f'{stage.parent / "resolv.conf"}:/etc/resolv.conf:ro,Z', options)
 
@@ -1748,24 +1757,18 @@ class TestBaselineLimit(unittest.TestCase):
     def test_missing_receipt_and_conflicting_lock(self):
         with self.assertRaisesRegex(PublishError, 'No trusted main receipt'):
             self.read()
-        with self.assertRaisesRegex(PublishError, 'Another publisher'):
-            with state.state_directory(self.home):
-                self.fail('concurrent state lock admitted')
+        assert_context_refused(self, state.state_directory(self.home), 'Another publisher')
 
     def test_refuses_untrusted_or_substituted_state_directory(self):
         self.home.chmod(0o777)
-        with self.assertRaisesRegex(PublishError, 'owner-controlled publisher directory'):
-            with state.state_directory(self.home):
-                self.fail('writable home admitted')
+        assert_context_refused(self, state.state_directory(self.home), 'owner-controlled publisher directory')
         self.home.chmod(0o700)
         with TemporaryDirectory() as other:
             other = Path(other)
             with self.assertRaisesRegex(PublishError, 'state directory changed$'):
                 state.check_directory(other, self.fd)
             with patch.object(state.os.path, 'samestat', return_value=False):
-                with self.assertRaisesRegex(PublishError, 'changed while opening'):
-                    with state.state_directory(other):
-                        self.fail('substituted state directory admitted')
+                assert_context_refused(self, state.state_directory(other), 'changed while opening')
 
 
 class NativeCoverageTest(unittest.TestCase):
@@ -1843,8 +1846,9 @@ class NativeCoverageTest(unittest.TestCase):
             (self.image_record(digest=native_c.LEAF, names=[index]), wrong_pin),
         ):
             store = Mock(require=Mock(return_value=data))
+            stage = Mock()
             with self.subTest(reason=reason), self.assertRaisesRegex(PublishError, reason):
-                native_c.measure(store, lambda *_: self.SOURCE, self.asset, Mock())
+                native_c.measure(store, lambda *_: self.SOURCE, self.asset, stage)
             store.run.assert_not_called()
 
     def test_c_reuses_the_parent_and_foreign_inputs_never_run(self):
@@ -1887,8 +1891,9 @@ class NativeCoverageTest(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(PublishError, reason):
                 native_c.measure(store, lambda *_: data, asset, stage)
         store.require.assert_not_called()
+        refused_stage = Mock(side_effect=PermissionError('fixture'))
         with self.assertRaisesRegex(PublishError, 'input custody or execution'):
-            native_c.measure(store, read_source, self.asset, Mock(side_effect=PermissionError('fixture')))
+            native_c.measure(store, read_source, self.asset, refused_stage)
         store.run.assert_not_called()
 
 
@@ -1921,6 +1926,7 @@ class ChildStoreTest(unittest.TestCase):
                                  'pins', 'mounted', 'measured', ('closed', 'measure-go-store')])
 
     def test_never_stages_after_an_elapsed_nonempty_or_failed_inventory(self):
+        scratch = Path('/unused-test-path')
         options = (
             ([0, 30], [b''], 'timed out', 0),
             ([0, 0, 30], [b''], 'timed out', 1),
@@ -1936,9 +1942,7 @@ class ChildStoreTest(unittest.TestCase):
             with self.subTest(times=times, results=results), patch.object(sandbox, 'private_store', private), \
                  patch.object(sandbox.time, 'monotonic', side_effect=times), \
                  patch.object(sandbox, 'measurement_mounts') as mounts:
-                with self.assertRaisesRegex(PublishError, error):
-                    with sandbox.generic_child_store(Path('/unused-test-path'), 'js'):
-                        self.fail('measurement admitted after inventory failure')
+                assert_context_refused(self, sandbox.generic_child_store(scratch, 'js'), error)
                 self.assertEqual(store.require.call_count, calls)
                 mounts.assert_not_called()
                 self.assertEqual(order, [('verified', 'measure-js-store'), ('closed', 'measure-js-store')])
@@ -1953,10 +1957,9 @@ class ChildStoreTest(unittest.TestCase):
             sentinel.write_bytes(b'retained fixture')
             store = Mock(env={'HOME': str(home), 'XDG_CONFIG_HOME': str(home)}, require=Mock(return_value=b''))
             private = lambda path: fixture_store(store, [], path)
-            with patch.object(sandbox, 'private_store', private), \
-                 self.assertRaisesRegex(PublishError, 'Could not configure private generic measurement mounts'):
-                with sandbox.generic_child_store(home, 'go'):
-                    self.fail('measurement admitted with a preexisting mounts file')
+            with patch.object(sandbox, 'private_store', private):
+                assert_context_refused(self, sandbox.generic_child_store(home, 'go'),
+                                       'Could not configure private generic measurement mounts')
             self.assertEqual(sentinel.read_bytes(), b'retained fixture')
             self.assertEqual([call.args[0] for call in store.require.call_args_list], ['images', 'ps'])
 
@@ -2006,9 +2009,7 @@ class StoreBindingTest(unittest.TestCase):
         with patch.object(sandbox, 'owner_directory'), patch.object(sandbox, 'Store', return_value=instance), \
              patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
              patch.object(sandbox.shutil, 'rmtree') as rmtree:
-            with self.assertRaisesRegex(PublishError, 'store identity changed'):
-                with sandbox.private_store(extra):
-                    self.fail('unverified store admitted')
+            assert_context_refused(self, sandbox.private_store(extra), 'store identity changed')
         instance.release.assert_called_once_with()
         instance.cleanup.assert_not_called()
         rmtree.assert_not_called()
@@ -2037,15 +2038,26 @@ class StoreBindingTest(unittest.TestCase):
     def test_primary_interruption_survives_secondary_cleanup_failure(self):
         primary = KeyboardInterrupt('measurement interrupted')
         cleanup = Mock(side_effect=PublishError('cleanup refused'))
-        with self.assertRaises(KeyboardInterrupt) as result:
-            with sandbox.preserve_failure(cleanup, 'Unverified cleanup'):
-                raise primary
+        preserve = sandbox.preserve_failure(cleanup, 'Unverified cleanup')
+        with self.assertRaises(KeyboardInterrupt) as result, preserve:
+            raise primary
         self.assertIs(result.exception, primary)
         self.assertEqual(primary.__notes__, ['Unverified cleanup (PublishError)'])
         cleanup.assert_called_once_with()
-        with self.assertRaisesRegex(PublishError, 'cleanup refused'):
-            with sandbox.preserve_failure(cleanup, 'Unverified cleanup'):
-                pass
+        with ExitStack() as stage:
+            stage.enter_context(sandbox.preserve_failure(cleanup, 'Unverified cleanup'))
+            with self.assertRaisesRegex(PublishError, 'cleanup refused'):
+                stage.close()
+
+    def test_unavailable_cleanup_note_preserves_primary_failure(self):
+        primary = KeyboardInterrupt('measurement interrupted')
+        primary.add_note = Mock(side_effect=RuntimeError('fixture note failed'))
+        cleanup = Mock(side_effect=PublishError('cleanup refused'))
+        preserve = sandbox.preserve_failure(cleanup, 'Unverified cleanup')
+        with self.assertRaises(KeyboardInterrupt) as result, preserve:
+            raise primary
+        self.assertIs(result.exception, primary)
+        cleanup.assert_called_once_with()
 
 
 if __name__ == '__main__':
