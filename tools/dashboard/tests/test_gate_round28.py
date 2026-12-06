@@ -18,10 +18,14 @@ if str(ROOT) not in sys.path:
 
 from tools.dashboard import gate  # noqa: E402
 from tools.dashboard.tests.gate_support import neg  # noqa: E402
-from tools.dashboard.tests.test_gate_round15 import ANALYSIS, ANALYSIS_PATH, COVERAGE, edit, only, real_files, spoof  # noqa: E402
+from tools.dashboard.tests.test_gate_round15 import (  # noqa: E402
+    ANALYSIS, ANALYSIS_PATH, COVERAGE, before_job_timeout, edit, only, real_files, spoof,
+)
+from tools.dashboard.tests.test_gate_round17 import assert_template_state  # noqa: E402
+from tools.dashboard.tests.test_gate_round21 import ADAPTER_PATHS, C_SOURCE, GO_SOURCE, R5_SOURCES, require_closed_code_pins  # noqa: E402
+from tools.dashboard.tests.test_gate_round22 import require_closed_listing  # noqa: E402
 from tools.dashboard.tests.test_gate_round24 import BASELINES, PR  # noqa: E402
 
-TEMPLATE = (ROOT / 'tools/dashboard/sonar-analysis.yml.template').read_text()
 RETRY_PERMISSIONS = '    permissions:\n      actions: write\n      pull-requests: read\n'
 DISPATCH = 'exec gh workflow run sonar-analysis.yml --repo "$GITHUB_REPOSITORY" --ref main \\\n'
 INPUTS_START = '  workflow_dispatch:\n    inputs:\n'
@@ -40,10 +44,9 @@ def spoof_messages(text):
 
 
 class TheRealFile(unittest.TestCase):
-    def test_the_template_is_main_s_file_byte_for_byte_and_the_shape_has_nothing_to_say(self):
-        self.assertEqual(TEMPLATE, ANALYSIS)
+    def test_the_actual_workflow_matches_one_exact_copy_and_both_copies_have_shape(self):
+        assert_template_state(self, gate.DirTree(ROOT))
         self.assertEqual(shape(ANALYSIS), [])
-        self.assertEqual(gate.sonar_analysis_problems(gate.parse_yaml(TEMPLATE)), [])
 
     def test_the_constants_are_what_the_file_has(self):
         doc = gate.parse_yaml(ANALYSIS)
@@ -189,8 +192,11 @@ class TheRetryCommands(unittest.TestCase):
 
     def test_the_environment_and_the_secrets_belong_to_scan_alone(self):
         env = '    environment: sonar-analysis\n'
+        validate = before_job_timeout(ANALYSIS, 'validate', env)
+        self.assertNotEqual(validate, ANALYSIS)
+        self.assertTrue([m for m in shape(validate) if 'belongs to the job' in m])
+        self.assertTrue([f for f in judged(validate).findings if f[1] == ANALYSIS_PATH])
         cases = {
-            'an environment on validate': ('    timeout-minutes: 75\n', '    timeout-minutes: 75\n' + env),
             'an environment on retry': ('    timeout-minutes: 5\n    permissions:\n      actions: write', '    timeout-minutes: 5\n' + env + '    permissions:\n      actions: write'),
             'another environment name on scan': (env, '    environment: other\n'),
             'scan without the environment': (env, ''),
@@ -209,35 +215,76 @@ class TheRetryCommands(unittest.TestCase):
                 self.assertTrue([f for f in judged(variant).findings if f[1] == ANALYSIS_PATH])
 
 
+BASELINE_COVERAGE = '.github/**,apps/**,docs/**,examples/**,tests/**,oc_claude/**/*.c,tools/dashboard/**/*.mjs,tools/dashboard/tests/**'
+R5_COVERAGE = (
+    '.github/**,apps/*,apps/dashboard/*,apps/dashboard/src/*,apps/dashboard/src/lib/*,apps/dashboard/src/lib/fixtures/*,'
+    'apps/dashboard/src/lib/contract/**,apps/dashboard/src/lib/fixtures/commands/**,apps/dashboard/src/lib/fixtures/conformance/**,'
+    'apps/dashboard/src/lib/fixtures/crew/**,apps/dashboard/src/lib/fixtures/design/**,apps/dashboard/src/lib/fixtures/events/**,'
+    'apps/dashboard/src/lib/fixtures/host/**,apps/dashboard/src/lib/fixtures/hostile/**,apps/dashboard/src/lib/fixtures/mini/**,'
+    'apps/dashboard/src/lib/fixtures/negative/**,apps/dashboard/src/lib/fixtures/session/**,'
+    'docs/*,docs/prds/*,docs/prds/spikes/*,docs/prds/spikes/e1/*,docs/prds/spikes/d/**,docs/prds/spikes/d1/**,'
+    'docs/prds/spikes/f/**,docs/prds/spikes/g1/**,docs/prds/spikes/i4/**,docs/prds/spikes/i4c/**,docs/prds/spikes/i4f/**,'
+    'docs/prds/spikes/k1/**,docs/prds/spikes/l/**,docs/prds/spikes/l1a/**,docs/prds/spikes/l_m_profile/**,'
+    'docs/prds/spikes/m/**,docs/prds/spikes/n/**,docs/prds/spikes/o/**,docs/prds/spikes/e1/clients/chromium.sh,'
+    'docs/prds/spikes/e1/clients/curl.sh,docs/prds/spikes/e1/clients/node_tls.mjs,docs/prds/spikes/e1/clients/node_tls_probe.mjs,'
+    'docs/prds/spikes/e1/clients/nss_certutil.sh,docs/prds/spikes/e1/clients/openssl_verify.sh,docs/prds/spikes/e1/clients/psql.sh,'
+    'docs/prds/spikes/e1/clients/py_tls.py,docs/prds/spikes/e1/clients/sclient.sh,docs/prds/spikes/e1/clients/servers.sh,'
+    'examples/**,tests/**,tools/dashboard/**/*.mjs,tools/dashboard/tests/**'
+)
+
+
+def settings_map(source):
+    return dict(line.split('=', 1) for line in source.splitlines() if line and not line.startswith('#'))
+
+
+def excluded_from_coverage(path, settings):
+    replacements = {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]'}
+    for name in ('sonar.exclusions', 'sonar.coverage.exclusions'):
+        for glob in settings[name].split(','):
+            pattern = ''.join(replacements.get(part, re.escape(part)) for part in re.findall(r'\*\*/|\*\*|\*|.', glob))
+            if re.fullmatch(pattern, path):
+                return True
+    return False
+
+
 class ThePinsAndTheSettings(unittest.TestCase):
     PROPERTIES = (ROOT / 'tools/ci/sonar-project.properties').read_text()
     AUTO = (ROOT / '.sonarcloud.properties').read_text()
 
-    def test_apps_is_excluded_from_coverage_right_after_the_github_directory(self):
-        line = next(l for l in self.PROPERTIES.splitlines() if l.startswith('sonar.coverage.exclusions='))
-        items = line.split('=', 1)[1].split(',')
-        self.assertEqual(items[:3], ['.github/**', 'apps/**', 'docs/**'])
-        self.assertEqual(items.count('apps/**'), 1)
+    def test_coverage_settings_match_the_exact_frontier_for_the_observed_closure(self):
+        tree = gate.DirTree(ROOT)
+        active = bool(gate.sonar_code_table(tree).keys() & ADAPTER_PATHS)
+        settings = settings_map(self.PROPERTIES)
+        self.assertEqual(settings['sonar.coverage.exclusions'], R5_COVERAGE if active else BASELINE_COVERAGE)
+        paths = {entry.path for entry in tree.entries() if entry.path.startswith(('docs/', 'apps/'))}
+        eligible = {path for path in paths if not excluded_from_coverage(path, settings)}
+        self.assertEqual(eligible, R5_SOURCES - {C_SOURCE} if active else set())
+        self.assertEqual(excluded_from_coverage(C_SOURCE, settings), not active)
+
+    def test_source_exclusion_precedes_coverage_in_the_effective_frontier(self):
+        settings = settings_map(self.PROPERTIES) | {'sonar.coverage.exclusions': R5_COVERAGE}
+        self.assertFalse(excluded_from_coverage(GO_SOURCE, settings))
+        overlay = settings | {'sonar.exclusions': settings['sonar.exclusions'] + ',' + GO_SOURCE}
+        self.assertTrue(excluded_from_coverage(GO_SOURCE, overlay))
+        for path in ('apps/dashboard/.claude/deep/sample.mjs', 'apps/dashboard/svelte-docs/sample.ts',
+                     'docs/prds/spikes/i4f/ordinary-dual-provider/entry-discovery/ordinary-client'):
+            self.assertTrue(excluded_from_coverage(path, settings), path)
+        for path in ('docs/prds/spikes/e1/clients/future.go',
+                     'apps/dashboard/src/lib/fixtures/generate/future.mjs'):
+            self.assertFalse(excluded_from_coverage(path, settings), path)
 
     def test_the_mirror_lines_equal_the_automatic_analysis_file(self):
         """The contract of tests/test_ci.py: each of these keys, with the value of tools/ci/sonar-project.properties, is a line of .sonarcloud.properties."""
-        settings = {}
-        for line in self.PROPERTIES.splitlines():
-            if line and not line.startswith('#'):
-                key, _, value = line.partition('=')
-                settings[key] = value
+        settings = settings_map(self.PROPERTIES)
         for key in ('sonar.sources', 'sonar.tests', 'sonar.exclusions', 'sonar.cpd.exclusions', 'sonar.python.version'):
             self.assertIn('%s=%s' % (key, settings[key]), self.AUTO.splitlines(), key)
         self.assertEqual(self.AUTO.encode(), gate.SONARCLOUD_PROPERTIES.encode() if isinstance(gate.SONARCLOUD_PROPERTIES, str) else gate.SONARCLOUD_PROPERTIES)
 
     def test_the_properties_file_and_the_listing_are_pinned_as_regenerated(self):
         tree = gate.DirTree(ROOT)
-        current = gate.sonar_code_table(tree)
-        self.assertEqual(current.keys(), gate.SONAR_CODE_PINS.keys())
-        for path, version in current.items():
-            self.assertIn(version, gate.SONAR_CODE_PINS[path], path)
-        self.assertIn('tools/ci/sonar-project.properties', gate.SONAR_CODE_PINS)
-        self.assertEqual(gate.sonar_ci_listing(tree), {p: v[0] for p, v in gate.SONAR_CI_LISTING.items()})
+        observed = require_closed_code_pins(self, tree)
+        self.assertIn('tools/ci/sonar-project.properties', observed)
+        require_closed_listing(self, tree)
 
     def test_coverage_check_is_listed_and_not_part_of_the_consumer_s_code(self):
         paths, _other, problems = gate.sonar_code_closure(gate.DirTree(ROOT))

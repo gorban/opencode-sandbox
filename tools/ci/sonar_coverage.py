@@ -10,8 +10,11 @@ from types import MappingProxyType
 from xml.etree import ElementTree as XML
 
 from core_coverage import open_directory, read_bounded, within
+import sonar_c
 import sonar_checkout as checkout
 from sonar_exec import PublishError
+import sonar_go
+import sonar_js
 
 
 # About 42 bytes per measured statement: room for every package in PRD K1's plan, still bounded.
@@ -29,10 +32,6 @@ GENERIC_ASSET_LIMIT = 2 * 1024**2
 GENERIC_ASSETS_LIMIT = 4 * 1024**2
 ASSET_DIGEST = re.compile(r'[0-9a-f]{64}')
 HUNK = re.compile(rb'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
-# Activate a cohort only with its own offline measurement and scanner scope review.
-GENERIC_COHORTS = ()
-
-
 @dataclass(frozen=True)
 class Coverage:
     xml: bytes
@@ -46,6 +45,14 @@ class GenericCohort:
     pins: tuple[str, ...]
     measure: Callable
     assets: tuple[tuple[str, str], ...] = ()
+
+
+# Each collector has an independent offline proof and exact scanner ownership.
+GENERIC_COHORTS = (
+    GenericCohort(sonar_c.PATHS, sonar_c.PINS, sonar_c.measure, sonar_c.ASSETS),
+    GenericCohort((sonar_go.SOURCE,), sonar_go.PINS, sonar_go.measure, sonar_go.ASSETS),
+    GenericCohort(sonar_js.PATHS, sonar_js.PINS, sonar_js.measure_prepared, sonar_js.ASSETS),
+)
 
 
 @dataclass(frozen=True)
@@ -182,17 +189,23 @@ def checkout_generic_assets(trusted_checkout):
             raise PublishError('Generic coverage asset is invalid') from error
 
 
+def bound_generic_assets(assets, expected_assets):
+    """Resolve the reviewed asset snapshot before opening a measurement store."""
+    if assets is None and not expected_assets:
+        assets = _GenericAssetSnapshot(MappingProxyType({}), MappingProxyType({}))
+    if not isinstance(assets, _GenericAssetSnapshot) or assets.digests != expected_assets:
+        raise PublishError('Generic coverage asset snapshot does not match the registry')
+    return assets
+
+
 def with_generic(report, source, store, *, assets=None):
-    """Measure any configured cohorts in the token-free store and keep their report separate."""
+    """Measure configured collectors through a supplied token-free store."""
     if not GENERIC_COHORTS:
         return report
     required, expected_assets = _generic_inventory()
     if required & report.metrics.keys():
         raise PublishError('Generic coverage overlaps Python coverage')
-    if assets is None and not expected_assets:
-        assets = _GenericAssetSnapshot(MappingProxyType({}), MappingProxyType({}))
-    if not isinstance(assets, _GenericAssetSnapshot) or assets.digests != expected_assets:
-        raise PublishError('Generic coverage asset snapshot does not match the registry')
+    assets = bound_generic_assets(assets, expected_assets)
     rows = {}
     for cohort in GENERIC_COHORTS:
         measured = cohort.measure(store, source, assets.reader(cohort.assets))
@@ -203,7 +216,7 @@ def with_generic(report, source, store, *, assets=None):
     return Coverage(report.xml, report.metrics | generic.metrics, generic.xml)
 
 
-def canonical_generic(source, rows):
+def canonical_generic(source, rows, *, line_limits=None):
     """Render the validated line and branch rows for Sonar's generic coverage sensor."""
     if not rows:
         raise PublishError('Generic coverage has no source files')
@@ -211,13 +224,16 @@ def canonical_generic(source, rows):
         validate_generic_path(name)
     if sum(map(len, rows.values())) > GENERIC_LINE_LIMIT:
         raise PublishError('Generic coverage exceeds the line limit')
+    if line_limits is not None and line_limits.keys() != rows.keys():
+        raise PublishError('Generic source validation covers a different inventory')
     root = XML.Element('coverage', version='1')
     metrics = {}
     for name, lines in sorted(rows.items()):
         if not lines:
             raise PublishError('Generic coverage source has no coverable lines')
         entry = XML.SubElement(root, 'file', path=name)
-        metrics[name] = generic_lines(lines, entry, _generic_line_count(source, name))
+        limit = _generic_line_count(source, name) if line_limits is None else line_limits[name]
+        metrics[name] = generic_lines(lines, entry, limit)
     xml = XML.tostring(root, encoding='utf-8', xml_declaration=True)
     if len(xml) > REPORT_LIMIT:
         raise PublishError('Generic coverage exceeds the report limit')

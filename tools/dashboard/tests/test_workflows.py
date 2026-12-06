@@ -1257,18 +1257,6 @@ class Readme(unittest.TestCase):
         template = (ROOT / 'tools' / 'dashboard' / 'dashboard-trusted.yml.template').read_text().split('\non:\n', 1)[0]
         self.assertEqual(template, header)
 
-    def test_the_merger_reads_the_newest_trusted_run_and_treats_a_cancelled_or_queued_one_as_red(self):
-        """The README keeps the merger's steps for the newest trusted run and none of the explanation of how it could be cancelled, held or replaced
-        (that text is in the operator's private notes)."""
-        items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
-        flat = ' '.join(items.split())
-        self.assertIn('**Read the newest trusted run before merging.**', flat)
-        self.assertIn('Open the newest `oc-sandbox dashboard-trusted / required` run in the Actions tab and read its result and the commit named in its '
-                      'checkout step.', flat)
-        self.assertIn('A cancelled, queued or still running run is red: find out why before merging.', flat)
-        self.assertIn('If `main` has moved since that commit, push again or close and reopen the pull request.', flat)
-        self.assertNotIn('cancel-in-progress: true', README)
-
     def test_the_readme_describes_no_way_to_get_round_the_merge_protection(self):
         """A public list of open weaknesses in the merge protection is not committed. These phrases described how the
         required check could be satisfied by name, cancelled or held through a shared group, or replaced by a re-run; none may come back."""
@@ -1278,139 +1266,80 @@ class Readme(unittest.TestCase):
                        'still lists merge, squash and rebase', 'ruleset still lists', 'stays open'):
             self.assertNotIn(phrase, flat, phrase)
 
-    def provenance_block(self):
-        """The fenced provenance command of the merge checklist: the one block that starts with the `bash <<'EOF'` wrapper (text with its final newline)."""
-        section = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
-        blocks = [block[1:] for block in section.split('```')[1::2] if block.startswith("\nbash <<'EOF'\n")]
-        self.assertEqual(len(blocks), 1)
-        return blocks[0]
-
-    PROVENANCE_ITEM = (
-        '- **Provenance of the green trusted check.** `dashboard-trusted.yml` runs on `pull_request_target`, so its run belongs to the base branch, not to the '
-        'head of the pull request: GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha` (see the `pull_request_target` '
-        'entry of GitHub\'s "Events that trigger workflows", '
-        'https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target). Run the command below beside '
-        'the precondition-1 command and paste its output; it checks three things apart, and the last line must start with `PASS` and show `moved=no`: (1) the '
-        'check run is the trusted workflow\'s, on the base commit, and that commit is the current tip of `main` (a run on an older tip is red, and the merger '
-        'starts a new run); (2) the run is this pull request\'s: it is chosen by the head its job judged, not by the run\'s `pull_requests` list, which GitHub '
-        'fills by matching a head or branch and which a run against the base branch probably does not fill; the job prints one line, `judged pr_head=<40 hex> '
-        'base=<40 hex>`, right after it tests its fetch against the head of the event (`test "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD_SHA"`), and the command '
-        'reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it; a run that '
-        'judged another head is another pull request\'s, or an older head\'s, and is ignored; (3) the newest run chosen that way judged the current head of the '
-        'pull request (`judged=` equals `pr_head=`) and merged it into the tip of `main`. Anything else, or no output, is red. Of the runs that judged the '
-        'current head, the newest decides: if it was cancelled, failed, queued or running, the command is red. A run that stopped before its judged line judged '
-        'nothing and is not counted, so an older run that judged the same head on the current tip then decides. Also red: a check run that no Actions job '
-        'stands behind, a same-named commit status, a run of another workflow or event, no run that judged the current head, a run on another base commit than '
-        'the tip of `main`, or a judged base that is not the tip. The command trusts everyone with write access to the repository (see the "required workflow" '
-        'item): it does not hold against such a principal. Untested until the Gate 2 probes.')
-    PROVENANCE_BLOCK_SHA256 = 'd154df5b726d17d8c7dc1871d95f8781b8e878becc85cb163b149ddc65ba5122'
     FORK_ITEM = (
         '- **Fork pull request workflows: "Require approval for all outside collaborators".** The operator sets it in Settings > Actions > General > '
         '"Fork pull request workflows from outside collaborators". With it set, a workflow run from a fork waits for a maintainer\'s approval before it '
         'runs (read the workflow diff before approving). Residual: a branch in the same repository needs no approval, and that case falls under the '
         'accepted write-access residual (see the "required workflow" item above).')
 
-    def test_the_provenance_command_is_the_one_the_harness_passed_and_has_no_exclamation_mark(self):
-        """Round 9: the README holds the provenance command byte for byte as the scratch harness passed it. The harness is not in the repository; it
-        is kept with the review record. It ran the block below (wrapper included, as `bash -c` over the whole block, with a stub `gh` that refuses
-        any call whose stdin is not /dev/null) over 69 scenarios, each with its expected verdict, and over 35 mutants of the block that each turn at
-        least one scenario wrong. The sha256 of the block is pinned here, so any edit of the command needs a new run and a new pin. This test starts
-        no process.
+    def trusted_provenance(self):
+        checklist = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
+        link = '[trusted workflow provenance](#trusted-workflow-provenance)'
+        merger_items = checklist.split('Other items for the merger:', 1)[1].lstrip()
+        self.assertTrue(merger_items.startswith('- **Verify the trusted check.** Follow ' + link))
+        _, heading, provenance = merger_items.partition('### Trusted workflow provenance\n')
+        self.assertTrue(heading, 'the merger checklist links to the provenance procedure')
+        return provenance
 
-        The command has no `!` at all: zsh expands history when a block is pasted, and `($8 ~ /re/) == 0` style tests and `-eq 0` take the place of `!~`,
-        `!=` and `test !`. No API string reaches `awk` as such: the path, the event, the head, the job's status and conclusion, the app and the pull
-        request are decided in jq and come out as `yes` or `no`; every other field is a number that a whole-line pattern has checked; each response
-        is exactly one line; the two SHAs are 40 hex digits before they are used."""
-        block = self.provenance_block()
-        self.assertTrue(block.startswith("bash <<'EOF'\n"))
-        self.assertTrue(block.endswith('\nEOF\n'))
-        body = block[len("bash <<'EOF'\n"):-len('EOF\n')]
-        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(), '5b2a7a45ebf440acc6c56c12cf1797b8ef89adac3025f6f1eb0d115570445391')
-        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), self.PROVENANCE_BLOCK_SHA256)
-        # the placeholders stay placeholders; nothing real is named
-        self.assertIn('n=<pr number>; r=<owner>/<repo>\n', body)
-        self.assertEqual(body.count('<owner>'), 1)
-        self.assertNotIn('\r', block)
-        self.assertNotIn('!', block)
-        # the properties the fixes rest on (the hash pins the whole text; these name what each line is for)
-        self.assertIn('NF == 12', block)
-        self.assertIn('awk \'$10 == "match=yes"\' sorted.txt > ours.txt\n', block)
-        self.assertIn('commits/$main_sha/check-runs?filter=all&per_page=100', block)
-        self.assertNotIn('commits/$sha1/check-runs', block)
-        self.assertIn('commits/$sha1/statuses?per_page=100', block)
-        self.assertIn('awk -F\'\\t\' \'$2 == "Test-merge the head into main as objects and judge the merge"\' log.txt > step.txt\nline=$(grep -m 1 -o \'judged pr_head=[0-9a-f]\\{40\\} base=[0-9a-f]\\{40\\}$\' step.txt)\n', block)
-        self.assertIn('test "$judged" = "$sha1"\ntest "$judged_base" = "$main_sha"\n', block)
-        self.assertNotIn('PR_HEAD_SHA: [0-9a-f]', block)
-        self.assertNotIn('pull_requests', block)
-        self.assertNotIn('.number == ', block)
-        self.assertIn("  jline=$(grep -m 1 -o 'judged pr_head=[0-9a-f]\\{40\\} base=[0-9a-f]\\{40\\}$' jstep.txt || true)\n  pr_match=match=no\n  test \"$(echo \"$jline\" | cut -d' ' -f2)\" = \"pr_head=$sha1\" && pr_match=match=yes\n", block)
-        self.assertNotIn('index(', block)
-        self.assertNotIn('-v sha', block)
-        self.assertIn('test "$n" -gt 0\n', block)
-        self.assertIn('--json headRefOid --jq .headRefOid < /dev/null)\n', block)
-        self.assertIn('"repos/$r/branches/main" --jq .commit.sha < /dev/null)\n', block)
-        self.assertEqual(block.count('gh '), block.count('< /dev/null'))
-        # round 9: one line per response, a whole-line shape, and tokens decided in jq
-        self.assertEqual(block.count('-eq 1\n'), 2)
-        self.assertIn('  test "$(wc -l < job.txt)" -eq 1\n', block)
-        self.assertIn('  test "$(wc -l < run.txt)" -eq 1\n', block)
-        self.assertIn("  grep -Eqx '[0-9]+ [0-9]+ [0-9]+ [0-9]+ ok=(yes|no)' job.txt\n", block)
-        self.assertIn("  grep -Eqx '[0-9]+ path=(yes|no) event=(yes|no) head=(yes|no)' run.txt\n", block)
-        for token in ('\\(.path as $p | if any([".github/workflows/dashboard-trusted.yml", ".github/workflows/dashboard-trusted.yml@main", '
-                      '".github/workflows/dashboard-trusted.yml@refs/heads/main"][]; . == $p) then "yes" else "no" end)',
-                      'if .event == "pull_request_target" then', 'if .head_sha == "\'"$main_sha"\'" then', 'if .app.slug == "github-actions" then',
-                      'if .status == "completed" and .conclusion == "success" then'):
-            self.assertEqual(block.count(token), 1, token)
-        for text in ('test "${#sha1}" -eq 40\n', "printf '%s\\n' \"$sha1\" | grep -Eqx '[0-9a-f]{40}'\n",
-                     'test "${#main_sha}" -eq 40\n', "printf '%s\\n' \"$main_sha\" | grep -Eqx '[0-9a-f]{40}'\n"):
-            self.assertEqual(block.count(text), 1, text)
-        self.assertNotIn('\\(.event)', block)
-        self.assertNotIn('\\(.path)', block)
-        self.assertNotIn('\\(.head_sha)', block)
-        self.assertNotIn('\\(.status)', block)
-        self.assertNotIn('\\(.conclusion)', block)
-        self.assertNotIn('\\(.app.slug)', block)
-
-    def test_the_provenance_command_parses_and_separates_the_base_commit_from_the_pull_request_head(self):
-        """Round 37 (an external review finding on the pull request): the command parses (`bash -n`, the one shell form the guard admits without a pinned text), and its text keeps
-        the two commits apart: the check runs and the run's `head_sha` are the BASE commit (`$main_sha`, the tip of main), the pull request head (`$sha1`) is only
-        compared with the head the job judged and used for the commit statuses. A valid `pull_request_target` run has a base that differs from the pull request
-        head, so the command never compares the run's `head_sha` with `$sha1`. The harness that runs the command over fixtures (69 scenarios and 35 mutants,
-        among them a valid run whose base and pull request head differ, a stale judged head, a missing judged line, a judged base that is not the tip, a matching line of another step, an empty pull_requests list, another pull request's run that judged another head and a run on an older base) is not part of
-        the repository: the guard refuses `bash -c` with a text that is not pinned, so the command cannot run in this suite."""
-        block = self.provenance_block()
-        body = block[len("bash <<'EOF'\n"):-len('EOF\n')]
-        parsable = body.replace('n=<pr number>; r=<owner>/<repo>', 'n=7; r=o/r')
-        result = box.run_program(['/usr/bin/bash', '-n', '-c', parsable], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('.head_sha == "\'"$sha1"\'"', body)
-        self.assertNotIn('commits/$sha1/check-runs', body)
-        self.assertEqual(body.count('"\'"$main_sha"\'"'), 1)
-        self.assertEqual(body.count('test "$judged" = "$sha1"'), 1)
-
-    def test_the_provenance_bullet_cites_the_pull_request_target_event_docs(self):
-        """Round 37: the bullet says the trusted run belongs to the base branch and cites GitHub's documentation of the `pull_request_target` event; it names the
-        three checks (the base commit is the tip of main, the run is listed under this pull request, the judged head is the current head) and says the job
-        prints no line of its own for the head it judged."""
-        section = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
-        flat = ' '.join(section.split())
-        self.assertIn('https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target', flat)
-        for gone in ('The job does not print the head it judged on a line of its own', 'in the `env:` listing of the step log', 'that listing'):
-            self.assertNotIn(gone, flat, gone)
-        for text in ('runs on `pull_request_target`, so its run belongs to the base branch, not to the head of the pull request',
-                     'GitHub gives such a run the last commit of the base branch as its `GITHUB_SHA` and `head_sha`',
-                     '(1) the check run is the trusted workflow\'s, on the base commit, and that commit is the current tip of `main`',
-                     '(2) the run is this pull request\'s: it is chosen by the head its job judged, not by the run\'s `pull_requests` list',
-                     'which GitHub fills by matching a head or branch and which a run against the base branch probably does not fill',
-                     'the job prints one line, `judged pr_head=<40 hex> base=<40 hex>`, right after it tests its fetch against the head of the event',
-                     'the command reads that line from the log lines of that step only, matched by the step name, so that a line of another step cannot stand in for it',
-                     'a run that judged another head is another pull request\'s, or an older head\'s, and is ignored',
-                     '(3) the newest run chosen that way judged the current head of the pull request (`judged=` equals `pr_head=`) and merged it into the tip of `main`',
-                     'no run that judged the current head',
-                     'Of the runs that judged the current head, the newest decides: if it was cancelled, failed, queued or running, the command is red.',
-                     'A run that stopped before its judged line judged nothing and is not counted, so an older run that judged the same head on the current tip then decides.'):
+    def test_trusted_provenance_binds_the_base_workflow_and_judge_receipt(self):
+        flat = ' '.join(self.trusted_provenance().split())
+        for text in (
+            'Use this read-only checklist beside the existing Precondition 1 files check',
+            'This is a manual evidence review',
+            'Decode and inspect `.github/workflows/dashboard-trusted.yml` **at that base**, never PR head',
+            'reviewed `pull_request_target` job, pinned checkout, named object-only judge step',
+            '`https://api.github.com/repos/gorban/opencode-sandbox/check-runs/<decimal ID>`',
+            'GitHub Actions app ID **15368**, slug `github-actions`',
+            'Bind the group to the named judge API step with ordered steps and raw timestamps',
+            'Ignore the earlier checkout env.',
+            '**one** whole output line `judged pr_head=<40 lowercase hex> base=<40 lowercase hex>` '
+            'after its bound group and before first gate result.',
+            "Match receipt to that group's env and captured head/base; duplicate receipt anywhere is red.",
+        ):
             self.assertIn(text, flat, text)
-        self.assertNotIn('Anything else, or no output, is red: a cancelled, failed, queued or running trusted run', flat)
+
+    def test_trusted_provenance_requires_fresh_attempts_and_repeats_both_sweeps(self):
+        flat = ' '.join(self.trusted_provenance().split())
+        for text in (
+            'within 30 pages of 100 records and at most 20 attempts per run',
+            'repos/gorban/opencode-sandbox/actions/workflows/dashboard-trusted.yml/runs?'
+            'event=pull_request_target&head_sha=<PR_HEAD_SHA>&per_page=100&page=<P>',
+            'Apply the same rule to attempt jobs and both status/check-run sweeps.',
+            '`pull_requests` is discovery metadata only',
+            'Every same-head attempt **without** a fully verified bound judge group and PR number is `unresolved`',
+            'zero-job attempts, checkout failures, queued/running attempts',
+            'choose its highest attempt',
+            '**Any unresolved attempt is red** if its run number exceeds H',
+            'any available attempt/job/check timestamp ties or follows H',
+            'non-null `created_at` from **that exact `/actions/runs/{id}/attempts/{n}` endpoint**',
+            "Never substitute the original top-level run `created_at` for a rerun's attempt time.",
+            "Only H's selected attempt must have current-base `MAIN_SHA`, completed-successful run/attempt/job/check and both named API steps",
+            'Reject every same-name commit status.',
+            'Reject any same-name check run **not** backed by an observed exact `dashboard-trusted.yml`',
+            "Require H's **selected check ID** in the PR-head check-run listing",
+            '**and repeat both bounded status/check-run sweeps immediately before PASS**',
+            'Immediately before existing `--match-head-commit <PR_HEAD_SHA>` merge, repeat the PR/head/base and run-list reads **and both sweeps** again.',
+            'they are not an atomic or linearizable proof of external state',
+            'unbacked same-name check run, same-name commit status, or unsafe redirect requires a fresh proof',
+        ):
+            self.assertIn(text, flat, text)
+
+    def test_trusted_provenance_pins_the_cli_and_bounded_raw_log_example(self):
+        provenance = self.trusted_provenance()
+        preamble, fence, fenced = provenance.partition('\n```bash\n')
+        self.assertTrue(fence, 'the provenance section contains a Bash example')
+        self.assertIn(
+            'Run `gh --version` before this Bash example. Proceed only when the first line reports exactly `2.105.0` as the version.',
+            ' '.join(preamble.split()),
+        )
+        script, end, remaining = fenced.partition('```\n')
+        self.assertTrue(end, 'the raw log example has a closing fence')
+        self.assertNotIn('\n```bash\n', remaining)
+        # Review changes to the complete acquisition, validation and escaped display block together.
+        self.assertEqual(hashlib.sha256(script.encode('utf-8')).hexdigest(),
+                         '0d8209a34a07202502a1dd060366cc9d3a462c9a7444211cab393911ad37cf11')
+        result = box.run_program(['/usr/bin/bash', '-n', '-c', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_sonar_analysis_environment_item_keeps_its_deployment_branch_policy_at_main(self):
         """Round 43: the operator item on the `sonar-analysis` environment: its deployment branch policy stays at `main` only, because the consumer has a
@@ -1465,36 +1394,16 @@ class Readme(unittest.TestCase):
                      'box.py canary IMAGE_ID', "images.py names its build network", "build that names images.py's pasta build network", '`BUILD_NETWORK`', '`pull_base`', 'build-args userspace --canary'):
             self.assertNotIn(gone, flat, gone)
 
-    def test_the_gate_2_probe_item_names_the_two_questions_before_the_check_is_made_required(self):
-        """Round 40 (review notes): the operator item on the Gate 2 probes says two questions have to be settled before the trusted check is made required:
-        whether a required-check ruleset sees the trusted check run (which may be attached to the tip of main, the run being against the base branch) and whether
-        `gh run view --log` maps log lines to step names (the provenance command reads the judged line from one named step and is red if it cannot)."""
+    def test_trusted_provenance_keeps_the_hosted_probe_and_ruleset_cutover_separate(self):
         items = README.split('### Operator items', 1)[1].split('`dashboard.yml` runs on every pull request', 1)[0]
         flat = ' '.join(items.split())
-        item = flat.split('- **Gate 2 probes**', 1)[1].split('- **Allowed merge methods', 1)[0]
-        for text in ('Two questions have to be settled before the trusted check is made required:',
-                     'whether a required-check ruleset sees the trusted check run, which may be attached to the tip of `main` (the run is against the base branch) and not to the head of the pull request;',
-                     'and whether `gh run view --log` maps log lines to step names (the provenance command reads the judged line from the lines of one named step, and is red if it cannot).'):
-            self.assertIn(text, item, text)
-
-    def test_the_provenance_item_is_the_first_of_the_other_items_for_the_merger_and_is_pinned_whole(self):
-        """Round 9: the whole item, from its bullet through the closing fence of the command up to the next item, is pinned: the bullet text
-        (whitespace-normalised), then the fenced command (the hashed block of the test above), then nothing but white space. A paragraph after the
-        fence, or a second fence, fails."""
-        section = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
-        after = section.split('Other items for the merger:', 1)[1].lstrip()
-        self.assertTrue(after.startswith('- **Provenance of the green trusted check.**'), after[:80])
-        self.assertEqual(section.count('**Provenance of the green trusted check.**'), 1)
-        whole = after.split('\n- **', 1)[0]
-        parts = whole.split('```')
-        self.assertEqual(len(parts), 3, 'the item holds exactly one fenced block and nothing after it')
-        self.assertEqual(' '.join(parts[0].split()), self.PROVENANCE_ITEM)
-        self.assertEqual(parts[1][0], '\n')
-        self.assertEqual(hashlib.sha256(parts[1][1:].encode()).hexdigest(), self.PROVENANCE_BLOCK_SHA256)
-        self.assertEqual(parts[2].strip(), '')
-        # the trust is stated as a property, and no who-can-do-what example of it is committed
-        self.assertIn('The command trusts everyone with write access to the repository', ' '.join(parts[0].split()))
-        self.assertNotIn('a branch of such a principal', whole)
+        self.assertIn('**Read the newest trusted run before merging.** Follow '
+                      '[trusted workflow provenance](#trusted-workflow-provenance) and refresh the run when `main` advances.', flat)
+        self.assertIn('**Gate 2 hosted probes.** Record the provenance result on an open PR at the current base.', flat)
+        self.assertIn('At ruleset cutover, verify that the rule accepts the trusted GitHub Actions job on the PR head '
+                      'and blocks a PR with the check missing.', flat)
+        self.assertIn('Association with the PR head was observed in the Actions API; ruleset acceptance is a separate check.', flat)
+        self.assertNotIn('cancel-in-progress: true', README)
 
     def test_the_fork_workflow_approval_is_an_operator_item_pinned_whole(self):
         """Round 8: the whole operator item equals the expected text. It says the run waits for a maintainer's approval, not that the
@@ -1874,7 +1783,7 @@ class Readme(unittest.TestCase):
     def test_the_sonar_code_pin_paragraph_and_the_ci_listing_are_the_ones_s4_sent_in_rounds_21_and_22_and_the_prd_says_the_same(self):
         """Rounds 29 and 30: S4's paragraph (requests.md, `S4 -> S7 (round 21, 2026-12-01)`), word for word (line breaks are free), directly after the
         paragraph on `sonar-analysis.yml`, followed by S4's round 22 text on the pinned listing of `tools/ci/` with the combined regeneration sentence (it replaces
-        the round 21 regeneration sentence); the files it names today are the files of `gate.SONAR_CODE_PINS`. Round 20 asked for no README
+        the round 21 regeneration sentence); it names the observed consumer closure even when next-only pins have been staged. Round 20 asked for no README
         change (a mode-only change is not described in the README). `docs/prds/prd_k1.md` says in one sentence that the code the consumer runs is pinned in the
         same two-pull-request way."""
         flat = ' '.join(README.split())
@@ -1888,6 +1797,22 @@ class Readme(unittest.TestCase):
                      "(files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`). A change to a pinned file is two "
                      "pull requests: a tools change that adds the new version to the table, then the change to the file. The advisory `toolchain-changed` job also "
                      "names a pinned code file that changes and a change to the table in `gate.py`.")
+        from tools.dashboard.tests.test_gate_round21 import ADAPTER_PATHS, require_closed_code_pins
+
+        observed = require_closed_code_pins(self, gate.DirTree(ROOT))
+        if observed.keys() & ADAPTER_PATHS:
+            paragraph = paragraph.replace(
+                "`sonar_sandbox.py`, `sonar_state.py`, `core_coverage.py` and",
+                "`sonar_sandbox.py`, `sonar_state.py`, `sonar_c.py`, `sonar_go.py`, `sonar_js.py`, "
+                "`sonar_r5_python_copy.py`, `sonar_r5_roles.py`, `sonar_r5_source.py`, `sonar_r5_stage.py`, `core_coverage.py` and",
+            ).replace(
+                "The five other files that the code names are held elsewhere: the two Sonar workflows "
+                "(`sonar-analysis.yml` is pinned byte for byte to its template; `sonar-coverage.yml` is not pinned), "
+                "`.sonarcloud.properties` (held by the agent-config rule) and the two root cores that the harness measures "
+                "(files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`).",
+                "The external references, including measured sources, reviewed assets and fixed coverage exclusions, are listed "
+                "and decided in `tests/test_gate_round21.py`.",
+            )
         listing = ("The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist "
                    "under `tools/ci/`, at any depth, with its type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a "
                    "path there whose name is a standard-library module, a module the pinned code imports or the name of a pinned file in any form, even if it is "
@@ -1897,8 +1822,8 @@ class Readme(unittest.TestCase):
         self.assertIn(self.WORKFLOW_RULES + ' ' + paragraph + ' ' + listing + ' ## Running the tests', flat)
         self.assertNotIn('prints the table of pinned code files for the tree', flat)
         self.assertTrue(hasattr(gate, 'SONAR_CI_LISTING'))
-        named = {'tools/ci/sonar_ci.py'} | {'tools/ci/' + name for name in re.findall(r'`([a-z_.-]+\.(?:py|properties))`', paragraph.split('(today', 1)[1].split(' under ', 1)[0])}
-        self.assertEqual(named, set(gate.SONAR_CODE_PINS))
+        named = {'tools/ci/sonar_ci.py'} | {'tools/ci/' + name for name in re.findall(r'`([a-z0-9_.-]+\.(?:py|properties))`', paragraph.split('(today', 1)[1].split(' under ', 1)[0])}
+        self.assertEqual(named, set(observed))
         prd = ' '.join((ROOT / 'docs' / 'prds' / 'prd_k1.md').read_text().split())
         self.assertIn('red. The code the consumer runs is pinned in the same two-pull-request way, and so is the listing of `tools/ci/`: a new path there is a '
                       'two-pull-request change too. They also reject', prd)
@@ -1975,9 +1900,13 @@ class Readme(unittest.TestCase):
 
     def test_the_checklist_starts_a_new_trusted_run_when_main_moved(self):
         checklist = README.split('## Merge checklist', 1)[1].split('## The workflows', 1)[0]
-        self.assertIn('**Start a new trusted run if `main` moved after the last one.**', checklist)
-        self.assertIn('close and reopen the pull request', checklist)
-        self.assertIn('keeps the old `main`', checklist)
+        heading = '- **Start a new trusted run if `main` moved after the last one.**'
+        self.assertIn(heading, checklist)
+        item = ' '.join(checklist.split(heading, 1)[1].split('\n- **', 1)[0].split())
+        self.assertIn("Verify the judged base by matching the bound judge group's `MAIN_SHA` to its `judged` receipt.", item)
+        self.assertNotIn('checkout step names that commit', item)
+        self.assertIn('close and reopen the pull request', item)
+        self.assertIn('keeps the old `main`', item)
         self.assertIn('red `policy-changed` job', checklist)
         self.assertIn('red `toolchain-changed`', checklist)
 

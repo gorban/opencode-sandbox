@@ -130,8 +130,17 @@ long oc_model_syscall(long number, ...)
             assert(!data[i].effective && !data[i].permitted && !data[i].inheritable);
         return status(CAP_SET);
     }
-    case SYS_add_key:
+    case SYS_add_key: {
+        va_list args;
+        va_start(args, number);
+        assert(!strcmp(va_arg(args, char *), "user"));
+        assert(!strcmp(va_arg(args, const char *), "oc-claude-offline-session-probe"));
+        assert(!strcmp(va_arg(args, const char *), "synthetic-keyring-only"));
+        assert(va_arg(args, size_t) == sizeof("synthetic-keyring-only"));
+        assert(va_arg(args, int) == KEY_SPEC_SESSION_KEYRING);
+        va_end(args);
         return status(KEY_ADD) < 0 ? -1 : 190;
+    }
     case SYS_keyctl: {
         va_list args;
         va_start(args, number);
@@ -139,9 +148,14 @@ long oc_model_syscall(long number, ...)
         int result;
         switch (command) {
         case KEYCTL_JOIN_SESSION_KEYRING:
+            assert(va_arg(args, void *) == NULL);
             result = status(KEY_JOIN) < 0 ? -1 : 191;
             break;
         case KEYCTL_SEARCH:
+            assert(va_arg(args, int) == KEY_SPEC_SESSION_KEYRING);
+            assert(!strcmp(va_arg(args, char *), "user"));
+            assert(!strcmp(va_arg(args, const char *), "oc-claude-offline-session-probe"));
+            assert(va_arg(args, int) == 0);
             result = status(KEY_SEARCH) < 0 ? -1 : 190;
             break;
         case KEYCTL_READ: {
@@ -160,6 +174,7 @@ long oc_model_syscall(long number, ...)
             break;
         }
         case KEYCTL_REVOKE:
+            assert(va_arg(args, int) == KEY_SPEC_SESSION_KEYRING);
             result = status(KEY_REVOKE);
             break;
         default:

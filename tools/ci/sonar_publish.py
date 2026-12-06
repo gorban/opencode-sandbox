@@ -19,11 +19,20 @@ import warnings
 
 
 MODULES = ('core_coverage', 'sonar_exec', 'sonar_checkout', 'sonar_cloud', 'sonar_http',
-           'sonar_coverage', 'sonar_sandbox', 'sonar_state')
+           'sonar_coverage', 'sonar_sandbox', 'sonar_state', 'sonar_c', 'sonar_go', 'sonar_js',
+           'sonar_r5_python_copy', 'sonar_r5_roles', 'sonar_r5_source', 'sonar_r5_stage')
 SHA = re.compile(r'[0-9a-f]{40}')
 PUBLISHER_FILES = ('.sonarcloud.properties', *(f'tools/ci/{module}.py' for module in MODULES))
 PUBLISHER_SETTINGS = 'tools/ci/sonar-project.properties'
-PUBLISHER_ASSETS = ()
+PUBLISHER_ASSETS = (
+    'tests/coverage/c_native_namespace.py',
+    'tests/coverage/native_namespace_model.c',
+    'tests/go-tls-coverage/go_tls_test.go',
+    'tests/js-generator-coverage/coverage-edges.test.mjs',
+    'tests/js-generator-coverage/expected-fixture-paths.txt',
+    'tests/js-generator-coverage/fixture-generation.test.mjs',
+    'tests/js-generator-coverage/pack.mjs',
+)
 SCANNER_SETTINGS_NAME = 'sonar-project.properties'
 GIT = ('/usr/bin/git', '--no-pager', '--literal-pathspecs', '-c', 'core.hooksPath=/dev/null',
        '-c', 'core.fsmonitor=false')
@@ -268,7 +277,14 @@ def publish(opts, root, state, config):
     except (OSError, RecursionError, SyntaxError, ValueError) as error:
         raise PublishError(f'Could not list the measured files: {error}') from error
     print(f'Measuring coverage for {revision.head} without credentials.', flush=True)
-    report = sandbox.measure_checkout(source, root / 'measure', root / 'measure-store', measured, assets=assets)
+    if generic:
+        measurement = root / sandbox.MEASUREMENT_SCRATCH
+        measurement.mkdir(mode=0o700)
+        report = sandbox.measure_checkout(source, measurement / 'tooling', measurement / sandbox.MEASURE_STORE,
+                                          measured, assets=assets, trusted_settings=config,
+                                          scanner_inputs=(root / 'scan',))
+    else:
+        report = sandbox.measure_checkout(source, root / 'measure', root / sandbox.MEASURE_STORE, measured, assets=assets)
     required = checkout.changed_cores(source, git_env, merge_base, revision, report.metrics)
     receipt = {'identity': identity, 'head': revision.head, 'base': revision.base, 'pr': revision.number,
                'head_repository': revision.repository, 'merge_base': merge_base,
@@ -281,7 +297,7 @@ def publish(opts, root, state, config):
 
     scan = root / 'scan'
     hashes, staged = stage_reports(scan, report, config, receipt)
-    with sandbox.private_store(root / 'scan-store') as store:
+    with sandbox.private_store(root / sandbox.SCAN_STORE) as store:
         store.require('pull', '--quiet', sandbox.SCANNER, timeout=300)
         verify_admission(opts, revision, checkout, cloud, state, identity, policy, exact_scope=exact_scope)
         print(f'Ready to publish {revision.head} to SonarCloud.', flush=True)
@@ -309,6 +325,7 @@ def publish(opts, root, state, config):
 def run(opts, home):
     with tempfile.TemporaryDirectory(prefix='.oc-sonar-code-', dir=home) as temporary:
         config = stage_modules(Path(temporary), opts)
+        import sonar_sandbox as sandbox
         from sonar_state import state_directory
 
         with state_directory(home) as state:
@@ -316,7 +333,7 @@ def run(opts, home):
             try:
                 return publish(opts, root, state, config)
             finally:
-                if any((root / name).exists() for name in ('measure-store', 'scan-store')):
+                if sandbox.retained_store(root) or sandbox.retained_store(root / sandbox.MEASUREMENT_SCRATCH):
                     print(f'Private Podman cleanup needs attention at {root}', file=sys.stderr)
                 else:
                     shutil.rmtree(root)
