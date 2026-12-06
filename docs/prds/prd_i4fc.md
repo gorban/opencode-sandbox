@@ -46,16 +46,25 @@ blocks unsafe promotion of the relevant routes.
   and shell access must not read workstation credentials, SSH material, other
   jobs' state, or unrelated broker profiles. Use synthetic sentinels to test
   the denied paths; keep real secrets out of fixtures.
+  Spike: a read-only [boundary probe](spikes/i4fc/sandbox-boundary/probe.py), its
+  [expected verdicts under today's launcher flags](spikes/i4fc/sandbox-boundary/BASELINE.md)
+  and the [Gate 1 design](spikes/i4fc/sandbox-boundary/GATE1_WALKTHROUGH.md#1-what-within-reason-means).
+  The real-container run is still open.
 - [ ] Enable one stock OpenCode file read, file write, and shell command in
   the sandbox's allowed workspace. Verify the exact bytes and command result
   through the selected provider's tool continuation, then repeat for GPT,
   Claude, and Gemini. Block writes to host-trusted state, unsafe shared-kernel
   interfaces, and other jobs while leaving normal app development useful.
+  Design: [Gate 1 walkthrough](spikes/i4fc/sandbox-boundary/GATE1_WALKTHROUGH.md#3-design)
+  (what "within reason" means, enforcement points, refusals and recovery); positive
+  controls in the [probe](spikes/i4fc/sandbox-boundary/probe.py).
 - [ ] Inventory every built-in tool in the pinned stock OpenCode version and
   test each allowed tool's request, effect, result, and continuation through
   every qualified provider. Keep tools with unqualified effects disabled and
   explain that limitation in the picker or launch output. Recheck the inventory
   when the stock version changes.
+  Proposed enablement order and reasons for OpenCode 2.3.0:
+  [tool inventory](spikes/i4fc/sandbox-boundary/GATE1_WALKTHROUGH.md#2-tool-inventory-pinned-stock-opencode-230-per-model-family).
 - [ ] Test cancellation, owner loss, stale route, selection change, retry,
   provider disconnect, and partial tool result for every adapter. Verify no
   further provider write or tool execution after revoke, and clean retirement
