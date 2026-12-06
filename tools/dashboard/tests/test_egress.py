@@ -1377,20 +1377,33 @@ class RelayedStepsAndCanaryTests(StepCase):
                     with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
                 # Open failure, poll ValueError (releasing acquired FDs), and exited checks refuse cleanly.
-                class _FakePoll:
-                    def __init__(self, results):
-                        self._results = list(results)
-                        self._idx = 0
+                real_poll = box.select.poll
 
-                    def register(self, _fd, _mask):
-                        return None
+                def _make_fake_poll(results=(), target_fd=None, retire_when=None):
+                    seq = list(results)
+                    idx = [0]
 
-                    def poll(self, _timeout):
-                        val = self._results[min(self._idx, len(self._results) - 1)]
-                        self._idx += 1
-                        if isinstance(val, BaseException):
-                            raise val
-                        return val
+                    class _ScopedPoll:
+                        def __init__(self):
+                            self._delegate = None
+
+                        def register(self, fd, mask=box.select.POLLIN):
+                            if target_fd is not None and fd != target_fd:
+                                self._delegate = real_poll()
+                                self._delegate.register(fd, mask)
+
+                        def poll(self, timeout=None):
+                            if self._delegate is not None:
+                                return self._delegate.poll(timeout)
+                            if retire_when is not None:
+                                return [(target_fd, box.select.POLLIN)] if retire_when() else []
+                            val = seq[min(idx[0], len(seq) - 1)]
+                            idx[0] += 1
+                            if isinstance(val, BaseException):
+                                raise val
+                            return val
+
+                    return _ScopedPoll
 
                 with mock.patch.object(box.os, 'pidfd_open', side_effect=OSError('no pidfd')):
                     with self.assertRaisesRegex(box.PodmanRefused, 'could not pin'):
@@ -1404,13 +1417,13 @@ class RelayedStepsAndCanaryTests(StepCase):
                     return fd
 
                 with mock.patch.object(box.os, 'pidfd_open', side_effect=track_pidfd), \
-                     mock.patch.object(box.select, 'poll', return_value=_FakePoll([ValueError('fd range')])):
+                     mock.patch.object(box.select, 'poll', side_effect=_make_fake_poll([ValueError('fd range')])):
                     with self.assertRaisesRegex(box.PodmanRefused, 'could not pin'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
                 self.assertEqual(len(opened_fds), 1)
                 with self.assertRaises(OSError):
                     os.fstat(opened_fds[0])  # acquired pidfd released in finally on ValueError
-                with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[(1, box.select.POLLIN)]])):
+                with mock.patch.object(box.select, 'poll', side_effect=_make_fake_poll([[(1, box.select.POLLIN)]])):
                     with self.assertRaisesRegex(box.PodmanRefused, 'does not match /proc/<pid>/ns/net'):
                         box.record_build_netns(doc, shim_name, 18080, host_netns_id=(0, 0))
 
@@ -1431,11 +1444,11 @@ class RelayedStepsAndCanaryTests(StepCase):
             reg.verified_egress[shim_name] = cid
 
             # Retirement (pidfd readable), poll OSError/ValueError, start_ticks change, netns inode swap, stat OSError, and removed name all fail liveness.
-            with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[(binding.pidfd, box.select.POLLIN)]])):
+            with mock.patch.object(box.select, 'poll', side_effect=_make_fake_poll([[(binding.pidfd, box.select.POLLIN)]])):
                 refused(self, box.check_build_args, build_argv)
-            with mock.patch.object(box.select, 'poll', return_value=_FakePoll([OSError('ebadf')])):
+            with mock.patch.object(box.select, 'poll', side_effect=_make_fake_poll([OSError('ebadf')])):
                 refused(self, box.check_build_args, build_argv)
-            with mock.patch.object(box.select, 'poll', return_value=_FakePoll([ValueError('bad fd')])):
+            with mock.patch.object(box.select, 'poll', side_effect=_make_fake_poll([ValueError('bad fd')])):
                 refused(self, box.check_build_args, build_argv)
             real_open = open
             with mock.patch('builtins.open', side_effect=lambda p, *a, **kw: (_ for _ in ()).throw(OSError('gone')) if p == f'/proc/{my_pid}/stat' else real_open(p, *a, **kw)):
@@ -1540,8 +1553,8 @@ class RelayedStepsAndCanaryTests(StepCase):
                     box.start(wrapped_cmd.argv, env=wrapped_cmd.env)
 
                 # TOCTOU retirement between _judge and _prepare_build_netns_launch fails closed.
-                toctou_poller = _FakePoll([[], [(live_binding.pidfd, box.select.POLLIN)]])
-                with mock.patch.object(box.select, 'poll', return_value=toctou_poller):
+                toctou_poller = _make_fake_poll([[], [(live_binding.pidfd, box.select.POLLIN)]], target_fd=live_binding.pidfd)
+                with mock.patch.object(box.select, 'poll', side_effect=toctou_poller):
                     with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity before podman build'):
                         box.start(real_build_cmd.argv, env=real_build_cmd.env)
 
@@ -1661,7 +1674,11 @@ class RelayedStepsAndCanaryTests(StepCase):
                 built_id = '77' * 32
                 temp_tag = guard_tests.BUILD_TAG
                 self.s.set_conf({'build_output': built_id})
-                with mock.patch.object(box.select, 'poll', return_value=_FakePoll([[], [], [], [(live_binding.pidfd, box.select.POLLIN)]])):
+                with mock.patch.object(
+                    box.select,
+                    'poll',
+                    side_effect=_make_fake_poll(target_fd=live_binding.pidfd, retire_when=lambda: os.path.exists(iid_path)),
+                ):
                     with self.assertRaisesRegex(box.PodmanRefused, 'retired or changed namespace identity') as caught:
                         box.run_command(real_build_cmd, timeout=30)
                 self.assertEqual(caught.exception.cleanup_targets, (temp_tag, built_id))
