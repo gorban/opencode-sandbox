@@ -437,11 +437,11 @@ Other items for the merger:
 
 - **Start a new trusted run if `main` moved after the last one.** "Require branches to be up to date" is off (an
   operator decision, deferred: see "Operator items" below), so a green `oc-sandbox dashboard-trusted / required` was
-  judged against the tip of `main` at the time the run started, and it stays green when `main` moves. The log of the
-  checkout step names that commit. If `origin/main` is a different commit now, close and reopen the pull request
-  and wait for the new run (a re-run of the same run keeps the old `main`: GitHub re-runs with the original
-  `GITHUB_SHA`), then merge. The test merge is git's `merge-ort`; GitHub builds its merge or squash with the same
-  intent but it is not proven byte-identical, so the merger also looks at the merged diff.
+  judged against the tip of `main` at the time the run started, and it stays green when `main` moves. Verify the judged
+  base by matching the bound judge group's `MAIN_SHA` to its `judged` receipt. If `origin/main` is a different commit
+  now, close and reopen the pull request and wait for the new run before merging. A rerun keeps the old `main`
+  because GitHub uses the original `GITHUB_SHA`. The test merge is git's `merge-ort`. GitHub builds its merge or
+  squash with the same intent, and the merger also looks at the merged diff because byte identity is unverified.
 - **Merge with a merge commit (`--merge`); a rebase merge is never used.** A rebase replays the pull request's own
   commits onto `main` one by one, so the tree that lands is decided by those intermediate commits, which neither the
   trusted job's test merge nor the file list above reads. The repository settings allow merge commits only (see
@@ -520,7 +520,7 @@ gh api repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>
 gh api repos/gorban/opencode-sandbox/actions/runs/<RUN_ID>/attempts/<ATTEMPT>
 ```
 
-For each paginated example, replace `<P>` with 1, 2, ... up to 30, inspect the HTTP `Link: ... rel="next"` header from `-i`, and stop only when no next page remains. If page 30 still has `next`, any page is missing, or more than 3,000 records appear, the decision is red. Apply the same rule to attempt jobs and both spoof sweeps.
+For each paginated example, replace `<P>` with 1, 2, ... up to 30, inspect the HTTP `Link: ... rel="next"` header from `-i`, and stop only when no next page remains. If page 30 still has `next`, any page is missing, or more than 3,000 records appear, the decision is red. Apply the same rule to attempt jobs and both status/check-run sweeps.
 
 #### 3. Classify attempts from the judge group's own environment
 
@@ -536,7 +536,7 @@ Obtain the raw job log with the installed **GitHub CLI v2.105.0** only. In that 
 
 Use a private scratch directory and `pipefail`. `head` retains at most **8 MiB + 1 byte**; the extra byte is a rejection sentinel. Require the pipeline to exit successfully, `1 <= size <= 8 MiB`, final LF, the expected complete runner envelope and terminal job evidence. `size >= 8 MiB + 1`, a broken pipe, partial/expired log, or any uncertain completion is red. The `head` bound limits bytes delivered to the file; `gh`/Go may read one bounded copy buffer ahead, so do not claim an exact network-byte cap. Inspect saved bytes only through escaped `sed -n l` or `od`; never display raw log lines or unsafe error text.
 
-Substitute the verified decimal job ID for `JOB_ID` before running this Bash example. The final command displays the historical #341 judge region as escaped text. Locate the judge region independently for each live run.
+Run `gh --version` before this Bash example. Proceed only when the first line reports exactly `2.105.0` as the version. Substitute the verified decimal job ID for `JOB_ID`. The final command displays the historical #341 judge region as escaped text. Locate the judge region independently for each live run.
 
 ```bash
 set -euo pipefail
@@ -577,7 +577,7 @@ gh api repos/gorban/opencode-sandbox/branches/main --jq .commit.sha
 
 #### Red outcomes and recovery
 
-Wait for unsettled attempts. Repair a selected failure and start a fresh trusted run. If same-head identity or timing remains ambiguous, use a changed PR head that separates runs or separately review a stronger event-bound receipt. A later zero-job rerun without `run_started_at` is still compared by its attempt-endpoint `created_at`; a tie or later value is red. A moved `main`, changed head, newly appearing run, missing selected check ID, changed status/check-run sweep, log/API limit, spoofed check or status, or unsafe redirect requires a fresh proof. Merged #341 is a pinned historical parser-positive/live-negative fixture. The operator's required-check ruleset cutover remains a separate decision and verification.
+Wait for unsettled attempts. Repair a selected failure and start a fresh trusted run. If same-head identity or timing remains ambiguous, use a changed PR head that separates runs or separately review a stronger event-bound receipt. A later zero-job rerun without `run_started_at` is still compared by its attempt-endpoint `created_at`; a tie or later value is red. A moved `main`, changed head, newly appearing run, missing selected check ID, changed status/check-run sweep, log/API limit, unbacked same-name check run, same-name commit status, or unsafe redirect requires a fresh proof. Merged #341 is a pinned historical parser-positive/live-negative fixture. The operator's required-check ruleset cutover remains a separate decision and verification.
 
 ## The workflows
 
