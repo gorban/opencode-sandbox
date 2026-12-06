@@ -1,0 +1,125 @@
+{
+ "cases": [
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - name: x\n        \"u\\u0073es\": attacker/action@main\n"
+   },
+   "finding": "P1-5",
+   "id": "T1",
+   "rule": "WT-CHECKOUT"
+  },
+  {
+   "edit": {
+    "new": "    timeout-minutes: 15\n    \"environm\\u0065nt\": production\n",
+    "old": "    timeout-minutes: 15\n",
+    "op": "replace"
+   },
+   "finding": "P1-5",
+   "id": "T2",
+   "rule": "WT-FORBIDDEN"
+  },
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - run: |\n          $SHELL -c \"$PAYLOAD\"\n"
+   },
+   "finding": "P1-5",
+   "id": "T3",
+   "rule": "WT-RUN"
+  },
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - run: |\n          git cat-file blob \"$PR_HEAD_SHA:tools/dashboard/gate.py\" > tools/dashboard/gate.py\n"
+   },
+   "finding": "P1-5",
+   "id": "T4",
+   "rule": "WT-RUN"
+  },
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - run: |\n          cd /tmp/pr\n"
+   },
+   "finding": "P1-5",
+   "id": "T4b",
+   "rule": "WT-RUN"
+  },
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - shell: sh -c \"git cat-file blob $PR_HEAD_SHA:x.sh | sh\" {0}\n        run: true\n"
+   },
+   "finding": "P1-5",
+   "id": "T5",
+   "rule": "WT-FORBIDDEN"
+  },
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - run: git -c core.fsmonitor='sh x.sh' diff --raw\n"
+   },
+   "finding": "P1-5",
+   "id": "T6",
+   "rule": "WT-GIT"
+  },
+  {
+   "edit": {
+    "all": true,
+    "new": "--rev HEAD",
+    "old": "--rev \"$MERGE_SHA\"",
+    "op": "replace"
+   },
+   "finding": "P1-6",
+   "id": "T7",
+   "rule": "WT-JUDGE"
+  },
+  {
+   "edit": {
+    "new": "agent-config --rev \"$MERGE_SHA\" --dir .",
+    "old": "agent-config --rev \"$MERGE_SHA\"",
+    "op": "replace"
+   },
+   "finding": "P1-6",
+   "id": "T10",
+   "rule": "WT-JUDGE"
+  },
+  {
+   "edit": {
+    "new": "agent-config --rev \"$MERGE_SHA\" || true",
+    "old": "agent-config --rev \"$MERGE_SHA\"",
+    "op": "replace"
+   },
+   "finding": "P1-6",
+   "id": "T11",
+   "rule": "WT-JUDGE"
+  },
+  {
+   "edit": {
+    "new": "  judges:\n",
+    "old": "  required:\n    name: oc-sandbox dashboard-trusted / required\n",
+    "op": "replace"
+   },
+   "finding": "P1-6",
+   "id": "T8",
+   "rule": "WT-NAME"
+  },
+  {
+   "edit": {
+    "anchor": "      - name: Test-merge the head into main as objects and judge the merge\n",
+    "op": "insert_before",
+    "text": "      - working-directory: /tmp/pr\n        run: /usr/bin/python3 -I -B tools/dashboard/gate.py plan --rev x --base-rev y\n"
+   },
+   "finding": "P1-5",
+   "id": "T9",
+   "rule": "WT-FORBIDDEN"
+  }
+ ]
+}

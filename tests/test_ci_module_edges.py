@@ -764,6 +764,7 @@ class PublishEdgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'object indirection'):
             self.checkout_with()
 
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
     def test_staging_writes_the_reviewed_modules_and_the_properties(self):
         saved = list(sys.path)
         try:
@@ -829,6 +830,7 @@ class PublishEdgeTests(unittest.TestCase):
         with self.assertRaisesRegex(PublishError, 'Automatic Analysis'):
             publish.verify_admission(opts, PR, local, remote, 'state', 'id')
 
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
     def test_main_admission_skips_the_baseline_and_a_moving_main_is_refused(self):
         remote = Mock(github=None)
         remote.mode_policy.return_value = (False, {'gate': 1})
@@ -852,6 +854,7 @@ class PublishEdgeTests(unittest.TestCase):
                 patch.object(publish.Path, 'exists', return_value=False):
             self.assertIsNone(publish.require_host())
 
+    @patch.object(coverage, 'GENERIC_COHORTS', ())
     def run_publish(self, *, prepare_only, measured=None, gate='OK', revision=MAIN, pr=None):
         opts = SimpleNamespace(head=MAIN.head, base=MAIN.base, pr=pr, publisher=SHA, prepare_only=prepare_only)
         root = self.home / 'run'

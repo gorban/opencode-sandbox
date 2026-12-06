@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import argparse
 from contextlib import suppress
 from dataclasses import dataclass
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import ssl
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 from .config import (
@@ -24,8 +27,10 @@ from .config import (
     HostSnapshot,
     IPAddress,
     RelayLimits,
+    StepAllowlist,
     normalize_hostname,
 )
+from .control_ipc import RelayControlChannel, read_launch_nonce
 from .policy import RouteChecker, classify_ip, filter_dns_answers
 from .shim import sendall_bounded
 from .tls_inspect import (
@@ -1206,3 +1211,98 @@ def _stream_remaining_tls(
             return
         left -= len(chunk)
         last_activity = time.monotonic()
+
+
+def _build_relay_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="oc_egress.relay")
+    parser.add_argument("--instance-id", required=True)
+    parser.add_argument("--egress-sock", required=True)
+    parser.add_argument("--ctrl-sock", required=True)
+    parser.add_argument("--nonce-file", required=True)
+    parser.add_argument("--step", required=True)
+    parser.add_argument("--allow-host", action="append", required=True)
+    parser.add_argument("--allow-port", action="append", type=int)
+    parser.add_argument("--allow-http-get-upgrade", action="store_true")
+    parser.add_argument("--cafile", default=None)
+    parser.add_argument("--auth-timeout", type=float, default=30.0)
+    parser.add_argument("--tier", choices=("dashboard", "managed"), default="dashboard")
+    return parser
+
+
+def _install_stop_signals(stop_event: threading.Event) -> dict[int, Any]:
+    previous: dict[int, Any] = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        previous[int(sig)] = signal.signal(sig, lambda _signum, _frame: stop_event.set())
+    return previous
+
+
+def _restore_signals(previous: dict[int, Any]) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
+NONCE_DIR = Path("/run/egress-nonce")
+NONCE_FILENAME = "control.nonce"
+
+
+def main(argv: Sequence[str] | None = None, *, nonce_dir: Path | None = None) -> int:
+    """Run the confined Placement 4-D registries-only L7 relay server until revoked or signalled."""
+    args = _build_relay_arg_parser().parse_args(argv)
+    if not (math.isfinite(args.auth_timeout) and args.auth_timeout > 0):
+        raise ValueError("auth-timeout must be a finite positive number")
+    target_nonce_dir = NONCE_DIR if nonce_dir is None else nonce_dir
+    expected_nonce_path = target_nonce_dir / NONCE_FILENAME
+    if args.nonce_file != os.fspath(expected_nonce_path):
+        raise ValueError(f"nonce-file must be {os.fspath(expected_nonce_path)!r}")
+    nonce = read_launch_nonce(expected_nonce_path)
+    ports = frozenset(args.allow_port) if args.allow_port else frozenset({443})
+    allowlist = StepAllowlist(
+        step_name=args.step,
+        hosts=frozenset(args.allow_host),
+        ports=ports,
+    )
+    policy = EgressPolicy(
+        mode="registries-only",
+        tier=args.tier,
+        allowlist=allowlist,
+        allow_http_get_upgrade=bool(args.allow_http_get_upgrade),
+        cache_mode="disabled",
+    )
+    relay_ref: list[RelayServer] = []
+    ctrl = RelayControlChannel(
+        Path(args.ctrl_sock),
+        expected_nonce=nonce,
+        expected_peer_uid=os.getuid(),
+        on_snapshot=lambda snap: relay_ref[0].on_snapshot_updated(snap),
+        on_revoke=lambda _reason: relay_ref[0].streams.revoke_all(),
+    )
+    relay = RelayServer(
+        Path(args.egress_sock),
+        args.instance_id,
+        policy,
+        get_snapshot=ctrl.latest_snapshot,
+        route_checker=ctrl,
+        revoked_event=ctrl.revoked_event,
+        cafile=args.cafile,
+    )
+    relay_ref.append(relay)
+    previous = _install_stop_signals(ctrl.revoked_event)
+    try:
+        try:
+            try:
+                ctrl.bind()
+                relay.start()
+                ctrl.accept_once_and_authenticate(timeout_s=args.auth_timeout)
+                while not ctrl.revoked_event.is_set():
+                    ctrl.revoked_event.wait(timeout=0.5)
+            finally:
+                relay.stop()
+        finally:
+            ctrl.close()
+    finally:
+        _restore_signals(previous)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

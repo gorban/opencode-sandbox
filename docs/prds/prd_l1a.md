@@ -1098,11 +1098,12 @@ gives options with pros, cons and a rough time, including cons of the recommende
       PR `#299`, `b3ac4354`, R4 SHA-256 `2036c7ed...`): Security and General reciprocal reviews
       cleared (`0` P1–P3) for `oc_egress/` (shared Rule 4 policy engine, Placement 4-D control-UDS
       IPC, `registries-only` L7 `CONNECT`/SNI+no-ECH relay, sandbox shim, and seccomp generator).
-- [ ] **Slice 2 Gate 1 walkthrough** ([SLICE2_GATE1_WALKTHROUGH.md](spikes/l1a/SLICE2_GATE1_WALKTHROUGH.md):
-      Option E confined `TUN <-> SOCK_SEQPACKET` + userspace L3/L4 `gVisor netstack` router,
-      split/filtering DNS, `-P`/PRD D loopback splicing, `dind` Compose under `dind` seccomp, and
-      any `managed` `public-internet` override grant), reviewed by the security reviewer and a
-      general reviewer, before Slice 2 code.
+- [x] **Slice 2 Gate 1 walkthrough** ([SLICE2_GATE1_WALKTHROUGH.md](spikes/l1a/SLICE2_GATE1_WALKTHROUGH.md),
+      PR `#311`, `53c9fe51`, R10 `SLICE2_GATE1_WALKTHROUGH.md` SHA-256 `86327997...`,
+      `slice2_probe.py` SHA-256 `d79257e1...`): Security and General reciprocal reviews cleared
+      (`0` P1–P3) for Option E confined `TUN <-> SOCK_SEQPACKET` + Placement 4-D userspace L3/L4
+      `gVisor netstack` router, Rule 10 filtering DNS, `-P`/PRD D loopback splicing, `dind` Compose
+      under `dind` seccomp, and `managed` `public-internet` override grant contract.
 - [ ] **Gate 1 walkthrough** for each adapter, including its field list, parser and R1 mechanism,
       before code.
 - [x] Amend [prd_l1](prd_l1.md) invariant 2 with the narrow `64:ff9b::/96` NAT64 rule (recorded in
@@ -1129,8 +1130,16 @@ gives options with pros, cons and a rough time, including cons of the recommende
       Option E; direct syscalls verified in `#299`, application workload matrix pending).
 - [ ] opencode pod migration to the relay, with `tests/parallel.sh` coverage for `-P`, forwarding,
       Chromium and docker-in-docker (including Compose with a bridge network).
-- [ ] Dashboard box migration to the relay, after PR #235 merges, as a separate feature PR. Until
+- [ ] Dashboard box migration to the relay, after PR #235 merges, as a separate feature PR. Restore
+      the networked image-build, dependency-resolution and refresh-install paths removed from
+      `dashboard-gates` at `8bec3f2d` through the relay, with positive and refusal tests. Until
       then, #235 refuses every networked step.
+- [ ] Qualify the Slice 1 `registries-only` route for the token-free K1 TypeScript coverage job.
+      If it is ready before the [K1 interim fetch](prd_k1.md#typescript-coverage-dependency-order)
+      lands, K1 uses the relay directly. If the interim fetch lands first, this migration owns
+      replacing it and removing its fetch-specific code, cache staging, and CI exception after the
+      offline install and coverage proof pass through the relay. The
+      [M Wave 0 dependency order](prd_m.md#wave-0-egress-relay) records the same decision.
 - [ ] Credential adapters in the order the recommendation gives.
 - [ ] Live host transport and SELinux qualification of the whole path, on Linux and macOS
       (merges with the open item in [prd_l1](prd_l1.md#open-implementation--qualification-checkboxes)).
