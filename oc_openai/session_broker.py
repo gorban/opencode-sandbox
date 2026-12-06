@@ -129,6 +129,11 @@ _SPEC_KEYS = _BASE_SPEC_KEYS | _OPTIONAL_SPEC_KEYS
 _VALID_CLI_UI_MODES = frozenset({"default", "full", "mini"})
 
 _ERR_PROOF_NOT_ARMED = "proof_gate_not_armed"
+_EXPOSURE_REFUSALS = frozenset({
+    "exposure_hold_active", "exposure_hold_changed", "invalid_exposure_record",
+    "untrusted_exposure_store", "exposure_store_unavailable",
+})
+_OPERATION_CANCELLED = "openai_operation_cancelled"
 
 _ERROR_MAP = {
     "chatgpt_usage_limit": (429, "rate_limit_exceeded", "ChatGPT plan usage limit reached."),
@@ -142,7 +147,7 @@ _ERROR_MAP = {
     "openai_model_unavailable": (400, "model_unavailable", "Requested model is unavailable on this plan."),
     "connection_retired": (401, "session_revoked", "ChatGPT session has been disconnected or revoked."),
     "openai_operation_timed_out": (504, "timeout", "Upstream response timed out."),
-    "openai_operation_cancelled": (503, "cancelled", "Request was cancelled."),
+    _OPERATION_CANCELLED: (503, "cancelled", "Request was cancelled."),
     "exposure_hold_active": (403, "exposure_hold", "ChatGPT interactive dispatch is blocked by an exposure hold."),
     "exposure_hold_changed": (403, "exposure_hold", "ChatGPT exposure hold changed; interactive dispatch blocked."),
     "exposure_lock_busy": (503, "exposure_busy", "ChatGPT exposure ledger is temporarily busy; retry shortly."),
@@ -279,13 +284,15 @@ class SessionBroker:
         self._turn_counter = 0
         self._stopped = threading.Event()
         self._revoked = threading.Event()
-        self._exposure_revoked = threading.Event()
+        self._exposure_revoked = False
+        self._generic_revoked = False
         self._revoke_notified = False
         self._lock = threading.Lock()
         self._clients: dict[socket.socket, threading.Thread] = {}
         self._client_arrivals: dict[socket.socket, object] = {}
-        self._streaming_peers: set[socket.socket] = set()
-        self._cancels: set[threading.Event] = set()
+        self._possible_send_peers: set[socket.socket] = set()
+        # True only when exposure revocation first set this request's event.
+        self._cancels: dict[threading.Event, bool] = {}
         self._listener: socket.socket | None = None
         self._wake_r: int | None = None
         self._wake_w: int | None = None
@@ -376,47 +383,66 @@ class SessionBroker:
         return self._acknowledged_exposure_digest is not None
 
     def _trigger_revocation(self, *, exposure: bool = False, exclude_peer: socket.socket | None = None) -> None:
-        if exposure:
-            self._exposure_revoked.set()
-        self._revoked.set()
-        self._cancel_active_turns(exclude_peer=exclude_peer, streaming_only=exposure)
-        notify = False
         with self._lock:
-            if not self._revoke_notified:
-                self._revoke_notified = True
-                notify = True
+            if not exposure and self._generic_revoked:
+                self._revoked.set()
+                return
+            if exposure:
+                self._exposure_revoked = True
+            else:
+                self._generic_revoked = True
+            self._revoked.set()
+            self._cancel_active_turns_locked(exposure=exposure, exclude_peer=exclude_peer)
+            notify = not self._revoke_notified
+            self._revoke_notified = True
         if notify and self._on_revoke is not None:
             with suppress(Exception):
                 self._on_revoke()
 
+    def _binding_or_profile_is_retired(self) -> bool:
+        try:
+            self._connection.require_active(self._binding)
+            return self._is_selected is not None and not self._is_selected()
+        except ConnectionError:
+            return True
+
     def _watch_revocation(self) -> None:
         while not self._stopped.is_set():
-            retired = False
-            exposure_changed = False
-            try:
-                self._connection.require_active(self._binding)
-                if self._is_selected is not None and not self._is_selected():
-                    retired = True
-            except ConnectionError:
-                retired = True
-            if not retired and self._exposure_mutated():
-                exposure_changed = True
-                retired = True
-            if retired or self._lease.status() == "terminal":
-                self._trigger_revocation(exposure=exposure_changed)
+            with self._lock:
+                if self._generic_revoked:
+                    return
+            if self._binding_or_profile_is_retired() or self._lease.status() == "terminal":
+                self._trigger_revocation()
                 return
+            with self._lock:
+                if self._stopped.is_set() or self._generic_revoked:
+                    return
+                check_exposure = not self._exposure_revoked
+            if check_exposure and self._exposure_mutated():
+                self._trigger_revocation(exposure=True)
             self._stopped.wait(0.15)
 
-    def _cancel_active_turns(self, *, exclude_peer: socket.socket | None = None, streaming_only: bool = False) -> None:
-        with self._lock:
-            for event in self._cancels:
-                event.set()
-            targets = self._streaming_peers if streaming_only else self._clients
-            for peer in targets:
-                if peer is exclude_peer:
-                    continue
-                with suppress(OSError):
-                    peer.shutdown(socket.SHUT_RDWR)
+    def _cancel_active_turns_locked(self, *, exposure: bool = False, exclude_peer: socket.socket | None = None) -> None:
+        exposure_only = exposure and not (self._generic_revoked or self._stopped.is_set())
+        for event in self._cancels:
+            if exposure_only and not event.is_set():
+                self._cancels[event] = True
+            event.set()
+        targets = self._possible_send_peers if exposure else self._clients
+        for peer in targets:
+            if peer is exclude_peer:
+                continue
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+
+    def _revocation_error_locked(self) -> str | None:
+        if self._stopped.is_set() or self._generic_revoked:
+            return "connection_retired"
+        if self._exposure_revoked:
+            return "exposure_hold_active"
+        if self._revoked.is_set():
+            return "connection_retired"
+        return None
 
     def _try_accept_from(self, listener: socket.socket | None) -> tuple[socket.socket | None, bool]:
         """Return (peer, fatal_error). BlockingIOError/EINTR/ECONNABORTED are non-fatal empty drains."""
@@ -577,17 +603,25 @@ class SessionBroker:
     def _exposure_fence(self, peer: socket.socket | None = None):
         if self._exposure_dir is None:
             raise ConnectionError("exposure_store_unavailable")
+        write_error = None
         try:
             with ExposureLedger(self._exposure_dir).dispatch_fence(
                 acknowledged_digest=self._acknowledged_exposure_digest,
                 wait=0.5,
             ):
-                yield
+                try:
+                    yield
+                except OSError as exc:
+                    # The ledger translates OSError inside its context as an
+                    # unavailable store. Preserve failures from the write itself.
+                    write_error = exc
         except ExposureError as exc:
             code = exc.args[0] if exc.args and type(exc.args[0]) is str else "exposure_hold_active"
             if code != "exposure_lock_busy":
                 self._trigger_revocation(exposure=True, exclude_peer=peer)
             raise ConnectionError(code) from None
+        if write_error is not None:
+            raise write_error
 
     def _require_turn_active(self) -> None:
         if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
@@ -658,6 +692,25 @@ class SessionBroker:
         except Exception:
             raise ConnectionError(_ERR_PROOF_NOT_ARMED) from None
 
+    def _require_first_write_active(self) -> None:
+        with self._lock:
+            reason = self._revocation_error_locked()
+        if reason == "connection_retired" or not self._lease.active():
+            raise ConnectionError("connection_retired")
+        if reason is not None:
+            raise ConnectionError(reason)
+        if self._authorization is None and self._is_selected is not None and not self._is_selected():
+            raise ConnectionError("connection_retired")
+
+    def _enroll_possible_send(self, peer: socket.socket, cancel: threading.Event) -> None:
+        with self._lock:
+            reason = self._revocation_error_locked()
+            if reason is not None:
+                raise ConnectionError(reason)
+            if cancel.is_set():
+                raise ConnectionError(_OPERATION_CANCELLED)
+            self._possible_send_peers.add(peer)
+
     def _stream_responses_turn(self, peer: socket.socket, parsed, cancel: threading.Event,
                                state: dict, *, arrival=None) -> tuple[str, tuple[int, int, int] | None]:
         turn_deadline = min(time.monotonic() + TURN_TIMEOUT_SECONDS, self._lease.deadline_ns / 1e9)
@@ -676,11 +729,9 @@ class SessionBroker:
         )
 
         def before_write():
-            if self._stopped.is_set() or self._revoked.is_set() or not self._lease.active():
-                raise ConnectionError("connection_retired")
-            if self._authorization is None and self._is_selected is not None and not self._is_selected():
-                raise ConnectionError("connection_retired")
+            self._require_first_write_active()
             self._claim_proof_write(arrival, outbound_body)
+            self._enroll_possible_send(peer, cancel)
 
         with self._connection.interactive_responses(
             self._binding, outbound_body, before_write,
@@ -690,8 +741,9 @@ class SessionBroker:
             cancelled=cancel, inspect_media=True, observe_media=lambda _kind: None,
         ) as upstream_events:
             peer.settimeout(5)
-            self._send_fenced(peer, sse_response_headers())
+            headers = sse_response_headers()
             state["headers_sent"] = True
+            self._send_fenced(peer, headers)
             for event in upstream_events:
                 self._require_turn_active()
                 with self._vault_lock:
@@ -718,30 +770,66 @@ class SessionBroker:
             with suppress(OSError):
                 peer.sendall(format_error_response(status, code, message))
 
+    def _classify_peer_error(self, peer: socket.socket, cancel: threading.Event, code: str) -> str | None:
+        explicit_exposure = code in _EXPOSURE_REFUSALS
+        cancelled = code == _OPERATION_CANCELLED
+        if not (explicit_exposure or cancelled):
+            return code
+        lease_active = self._lease.active()
+        with self._lock:
+            exposure_cancelled = cancelled and self._cancels.get(cancel, False)
+            broker_cancelled = cancelled and cancel in self._cancels and cancel.is_set()
+            if peer in self._possible_send_peers and (explicit_exposure or broker_cancelled):
+                return None
+            if not (explicit_exposure or broker_cancelled):
+                return code
+            if not lease_active or self._revocation_error_locked() == "connection_retired":
+                return "connection_retired"
+            return "exposure_hold_active" if exposure_cancelled else code
+
+    def _reply_peer_error(self, peer: socket.socket, code: str) -> None:
+        status, error, message = _ERROR_MAP.get(code, (502, "provider_error", "OpenAI request failed."))
+        with suppress(OSError):
+            if code in _EXPOSURE_REFUSALS:
+                timeout = peer.gettimeout()
+                peer.settimeout(5 if timeout is None else min(5, timeout))
+            peer.sendall(format_error_response(status, error, message))
+
+    def _register_peer_cancel(self, cancel: threading.Event) -> None:
+        reason = self._revocation_error_locked()
+        self._cancels[cancel] = reason == "exposure_hold_active"
+        if reason is not None:
+            cancel.set()
+
+    def _early_peer_refusal(self) -> str | None:
+        if not self._lease.active():
+            return "connection_retired"
+        with self._lock:
+            return self._revocation_error_locked()
+
     def _handle_peer(self, peer: socket.socket) -> None:
         cancel = threading.Event()
         with self._lock:
             arrival = self._client_arrivals.pop(peer, None)
-            self._cancels.add(cancel)
-        if arrival is None and self._proof_gate is not None:
-            arrival = self._proof_gate.snapshot_arrival()
+            self._register_peer_cancel(cancel)
         state = {"headers_sent": False}
         model: str | None = None
         outcome = "error"
         usage = None
         try:
+            if arrival is None and self._proof_gate is not None:
+                arrival = self._proof_gate.snapshot_arrival()
             raw = self._read_peer_request(peer)
             if raw is None:
                 return
-            if self._exposure_revoked.is_set():
-                peer.sendall(format_error_response(
-                    403, "exposure_hold", "ChatGPT interactive dispatch is blocked by an exposure hold.",
-                ))
-                outcome = "exposure_hold_active"
-                return
-            if self._revoked.is_set() or not self._lease.active():
-                peer.sendall(format_error_response(401, "session_revoked", "ChatGPT session is no longer active."))
-                outcome = "session_revoked"
+            refusal = self._early_peer_refusal()
+            if refusal is not None:
+                outcome = refusal
+                if refusal == "connection_retired":
+                    outcome = "session_revoked"
+                    self._send_peer_error(peer, False, 401, "session_revoked", "ChatGPT session is no longer active.")
+                else:
+                    self._reply_peer_error(peer, refusal)
                 return
             with self._vault_lock:
                 parsed = parse_worker_request(
@@ -754,13 +842,7 @@ class SessionBroker:
                 outcome = "models_ok"
                 return
             model = parsed.model
-            with self._lock:
-                self._streaming_peers.add(peer)
-            try:
-                outcome, usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
-            finally:
-                with self._lock:
-                    self._streaming_peers.discard(peer)
+            outcome, usage = self._stream_responses_turn(peer, parsed, cancel, state, arrival=arrival)
         except RequestRefused as error:
             outcome = error.code
             self._send_peer_error(peer, state["headers_sent"], error.status, error.code, error.message)
@@ -773,8 +855,11 @@ class SessionBroker:
             self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
         except (ConnectionError, StreamFailure) as error:
             outcome = error.code
-            status, code, msg = _ERROR_MAP.get(error.code, (502, "provider_error", "OpenAI request failed."))
-            self._send_peer_error(peer, state["headers_sent"], status, code, msg)
+            if not state["headers_sent"]:
+                refusal = self._classify_peer_error(peer, cancel, error.code)
+                if refusal is not None:
+                    outcome = refusal
+                    self._reply_peer_error(peer, refusal)
         except (OSError, EOFError):
             outcome = "transport_error"
         finally:
@@ -782,7 +867,8 @@ class SessionBroker:
                 with suppress(Exception):
                     self._record_usage(model=model, outcome=outcome, usage=usage)
             with self._lock:
-                self._cancels.discard(cancel)
+                self._cancels.pop(cancel, None)
+                self._possible_send_peers.discard(peer)
                 with suppress(OSError):
                     peer.shutdown(socket.SHUT_RDWR)
                 with suppress(OSError):
@@ -799,12 +885,14 @@ class SessionBroker:
                     os.close(fd)
 
     def close(self) -> None:
-        self._stopped.set()
+        with self._lock:
+            self._stopped.set()
         unreg_drain = getattr(self._proof_gate, "unregister_accept_drain", None)
         if callable(unreg_drain):
             unreg_drain(self._rotate_listener_locked)
         self._wake_accept_loop()
-        self._cancel_active_turns()
+        with self._lock:
+            self._cancel_active_turns_locked()
         if self._listener is not None:
             with suppress(OSError):
                 self._listener.close()

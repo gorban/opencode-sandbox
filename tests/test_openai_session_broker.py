@@ -3,6 +3,7 @@
 import contextlib
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import os
 import shlex
@@ -16,10 +17,13 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from oc_openai.connection import ConnectionError
+from oc_openai import responses, session_broker
+from oc_openai.connection import Connection, ConnectionError
+from oc_openai.exposure import ExposureError
 from oc_openai.managed import relay as relay_mod
 from oc_openai.session_broker import (
     SessionBroker,
@@ -27,6 +31,7 @@ from oc_openai.session_broker import (
     USAGE_LOG_NAME,
     generate_opencode_config,
 )
+from oc_openai.session_protocol import StreamAborted
 from oc_openai.session_relay import forward_stream
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -95,6 +100,491 @@ def _send_via_relay(sock_path: Path, lease: relay_mod.Lease, proof: bytes, raw_r
     finally:
         w_client.close()
         t.join(3)
+
+
+class BrokerRefusalTests(unittest.TestCase):
+    """Exercise the broker with local in-memory state and application write sentinels."""
+
+    def setUp(self):
+        self.connect = self.enterContext(patch.object(responses, "_connect"))
+        self._make_broker()
+
+    def _make_broker(self):
+        self.model = "gpt-6.2-sol"
+        self.proof = b"p" * relay_mod.PROOF_SIZE
+        self.token = "t" * 43
+        self.status = Mock(return_value="active")
+        lease = SimpleNamespace(
+            status=self.status,
+            active=lambda: self.status() == "active",
+            fence=contextlib.nullcontext,
+            deadline_ns=time.monotonic_ns() + 60 * 10**9,
+        )
+        self.peer = Mock()
+        self.peer.gettimeout.return_value = 2
+        self.sock = Mock()
+        self.sock.send.side_effect = len
+        self.connection = Connection(Path("unused"))
+        self.connection._store = SimpleNamespace(
+            locked=contextlib.nullcontext,
+            read=lambda _directory, *, on_read=None: {},
+        )
+        self.connection._current = lambda _binding: lambda _record: None
+        self.connection._require_dispatchable = Mock()
+        self.connection.require_active = Mock()
+        self.connection._refresh = Mock(return_value="inert")
+        self.connection._models = Mock(return_value=(self.model,))
+        self.connect.reset_mock()
+        self.connect.return_value = contextlib.nullcontext(self.sock)
+        self.notify = Mock()
+        self.selected = Mock(return_value=True)
+        self.broker = SessionBroker(
+            socket_path=Path("unused"), relay_proof=self.proof, worker_token=self.token,
+            lease=lease, connection=self.connection, binding=SimpleNamespace(generation=1),
+            models=(self.model,), profile_label="inert",
+            policy=SessionPolicy(is_selected=self.selected, on_revoke=self.notify),
+        )
+        self.broker._clients[self.peer] = threading.current_thread()
+        self.broker._exposure_fence = lambda _peer: contextlib.nullcontext()
+        self.broker._claim_proof_write = Mock()
+        body = json.dumps({
+            "model": self.model, "stream": True, "store": False,
+            "input": [{"role": "user", "content": "synthetic"}],
+        }).encode()
+        self.request = (
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:8401\r\n"
+            f"Authorization: Bearer {self.token}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode() + body
+        self.broker._read_peer_request = Mock(return_value=self.request)
+
+    def _framed_peer(self):
+        del self.broker._read_peer_request
+        frame = (
+            relay_mod.PROOF_PREFIX + self.proof
+            + session_broker.REQUEST_LENGTH.pack(len(self.request)) + self.request
+        )
+        self.peer.recv.side_effect = BytesIO(frame).read
+        actions = Mock()
+        actions.attach_mock(self.peer.sendall, "reply")
+        actions.attach_mock(self.peer.shutdown, "shutdown")
+        actions.attach_mock(self.peer.close, "close")
+        return actions
+
+    def _assert_original_peer_refusal(self, actions):
+        self._assert_response(b"403 Forbidden", b"exposure_hold")
+        self.assertEqual([action[0] for action in actions.mock_calls], ["reply", "shutdown", "close"])
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+        self.broker._claim_proof_write.assert_not_called()
+        self.sock.send.assert_not_called()
+        self.sock.sendall.assert_not_called()
+
+    def test_fenced_exposure_refusal_is_sent_before_original_peer_retirement(self):
+        actions = self._framed_peer()
+        self.broker._exposure_dir = Path("unused")
+        del self.broker._exposure_fence
+        self.broker._record_usage = Mock()
+
+        with patch.object(session_broker, "ExposureLedger") as ledger:
+            ledger.return_value.dispatch_fence.side_effect = ExposureError("exposure_hold_changed")
+            self.broker._handle_peer(self.peer)
+
+        self._assert_original_peer_refusal(actions)
+        self.broker._record_usage.assert_called_once_with(
+            model=self.model, outcome="exposure_hold_changed", usage=None,
+        )
+        self.connect.assert_called_once()
+
+    def test_already_latched_watcher_refuses_newly_registered_original_peer(self):
+        actions = self._framed_peer()
+        self.broker._exposure_mutated = Mock(return_value=True)
+        latched = threading.Event()
+        self.notify.side_effect = latched.set
+        watcher = threading.Thread(target=self.broker._watch_revocation, daemon=True)
+        self.addCleanup(watcher.join, 1)
+        self.addCleanup(self.broker._stopped.set)
+        self.broker._clients.pop(self.peer)
+        watcher.start()
+        self.assertTrue(latched.wait(3))
+        self.broker._clients[self.peer] = threading.current_thread()
+        read = self.peer.recv.side_effect
+
+        def read_registered_peer(size):
+            with self.broker._lock:
+                registrations = [(event.is_set(), exposure) for event, exposure in self.broker._cancels.items()]
+            self.assertEqual(registrations, [(True, True)])
+            return read(size)
+
+        self.peer.recv.side_effect = read_registered_peer
+        self.broker._handle_peer(self.peer)
+
+        self._assert_original_peer_refusal(actions)
+        self.connect.assert_not_called()
+        self.connection._refresh.assert_not_called()
+        self.broker._exposure_mutated.assert_called_once()
+
+    def _assert_response(self, status, code):
+        self.peer.sendall.assert_called_once()
+        reply = self.peer.sendall.call_args.args[0]
+        self.assertIn(status, reply)
+        self.assertIn(code, reply)
+
+    def test_broker_event_cancellation_before_dispatch_has_an_exposure_reply(self):
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            self.peer.shutdown.assert_not_called()
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"403 Forbidden", b"exposure_hold")
+        self.peer.settimeout.assert_called_once_with(2)
+        self.notify.assert_called_once()
+        self.connect.assert_called_once()
+        self.broker._claim_proof_write.assert_not_called()
+        self.sock.send.assert_not_called()
+
+    def _watch_without_sleep(self):
+        error = AssertionError("watcher must retire without another poll")
+        with patch.object(self.broker._stopped, "wait", side_effect=error):
+            self.broker._watch_revocation()
+
+    def test_watch_checks_terminal_before_exposure_ledger(self):
+        self.status.return_value = "terminal"
+        self.broker._exposure_mutated = Mock(return_value=True)
+        self._watch_without_sleep()
+
+        self.broker._exposure_mutated.assert_not_called()
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def test_watch_latches_exposure_and_observes_subsequent_retirement(self):
+        for retired in ("connection", "profile", "lease"):
+            with self.subTest(retired=retired):
+                self._make_broker()
+                self.broker._exposure_mutated = Mock(return_value=True)
+
+                def retire(_timeout):
+                    wait.assert_called_once()
+                    self.peer.shutdown.assert_not_called()
+                    if retired == "connection":
+                        self.connection.require_active.side_effect = ConnectionError("connection_retired")
+                    elif retired == "profile":
+                        self.selected.return_value = False
+                    else:
+                        self.status.return_value = "terminal"
+
+                with patch.object(self.broker._stopped, "wait", side_effect=retire) as wait:
+                    self.broker._watch_revocation()
+
+                wait.assert_called_once()
+                self.broker._exposure_mutated.assert_called_once()
+                self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                self.notify.assert_called_once()
+                self.sock.send.assert_not_called()
+
+    def test_watch_does_not_redispatch_an_already_known_generic_retirement(self):
+        self.broker._trigger_revocation()
+        self.broker._exposure_mutated = Mock()
+        self._watch_without_sleep()
+
+        self.connection.require_active.assert_not_called()
+        self.broker._exposure_mutated.assert_not_called()
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+
+    def test_watcher_does_not_repeat_generic_revocation_published_during_binding_check(self):
+        def retire(_binding):
+            self.broker._trigger_revocation()
+            raise ConnectionError("connection_retired")
+
+        self.connection.require_active.side_effect = retire
+        self.broker._exposure_mutated = Mock()
+        self._watch_without_sleep()
+
+        self.broker._exposure_mutated.assert_not_called()
+        self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.notify.assert_called_once()
+
+    def test_generic_reason_takes_precedence_in_both_observation_orders(self):
+        for reasons in ((True, False), (False, True)):
+            with self.subTest(exposure_order=reasons):
+                self._make_broker()
+                for exposure in reasons:
+                    self.broker._trigger_revocation(exposure=exposure)
+                self.broker._handle_peer(self.peer)
+
+                self._assert_response(b"401 Unauthorized", b"session_revoked")
+                self.notify.assert_called_once()
+                self.sock.send.assert_not_called()
+
+    def test_exposure_skips_an_excluded_peer_and_peers_before_enrollment(self):
+        enrolled = Mock()
+        waiting = Mock()
+        excluded = self.peer
+        peers = (excluded, enrolled, waiting)
+        cancellations = [threading.Event() for _ in peers]
+        with self.broker._lock:
+            for peer, event in zip(peers, cancellations, strict=True):
+                self.broker._clients[peer] = threading.current_thread()
+                self.broker._register_peer_cancel(event)
+        self.broker._enroll_possible_send(excluded, cancellations[0])
+        self.broker._enroll_possible_send(enrolled, cancellations[1])
+
+        self.broker._trigger_revocation(exposure=True, exclude_peer=excluded)
+
+        excluded.shutdown.assert_not_called()
+        waiting.shutdown.assert_not_called()
+        enrolled.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.assertTrue(all(event.is_set() for event in cancellations))
+        self.notify.assert_called_once()
+
+    def test_preexisting_cancellation_refuses_enrollment(self):
+        cancel = threading.Event()
+        cancel.set()
+
+        with self.assertRaisesRegex(ConnectionError, "^openai_operation_cancelled$"):
+            self.broker._enroll_possible_send(self.peer, cancel)
+
+        self.assertNotIn(self.peer, self.broker._possible_send_peers)
+        self.peer.shutdown.assert_not_called()
+
+    def test_cancellation_without_a_set_registered_event_keeps_normal_refusal(self):
+        error_code = "openai_operation_cancelled"
+        foreign_cancel = threading.Event()
+        foreign_cancel.set()
+        self.connection._models.side_effect = ConnectionError(error_code)
+
+        self.assertEqual(self.broker._classify_peer_error(self.peer, foreign_cancel, error_code), error_code)
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"503", b"cancelled")
+        self.connect.assert_not_called()
+        self.sock.send.assert_not_called()
+
+    def test_inactive_lease_refuses_request_before_provider_work(self):
+        self.status.return_value = "pending"
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"401 Unauthorized", b"session_revoked")
+        self.connection._refresh.assert_not_called()
+        self.connect.assert_not_called()
+        self.sock.send.assert_not_called()
+
+    def _stop_or_revoke(self, reason):
+        if reason == "stop":
+            self.broker.close()
+        else:
+            self.broker._trigger_revocation(exposure=reason == "exposure")
+
+    def _assert_write_refused(self, reason):
+        if reason == "exposure":
+            self._assert_response(b"403 Forbidden", b"exposure_hold")
+        else:
+            self._assert_response(b"401 Unauthorized", b"session_revoked")
+        self.connect.assert_called_once()
+        self.sock.send.assert_not_called()
+        self.sock.sendall.assert_not_called()
+
+    def test_refusal_inside_write_fence_leaves_proof_unspent(self):
+        for reason in ("exposure", "generic", "stop"):
+            with self.subTest(reason=reason):
+                self._make_broker()
+
+                @contextlib.contextmanager
+                def exposure_fence(_peer):
+                    self._stop_or_revoke(reason)
+                    yield
+
+                self.broker._exposure_fence = exposure_fence
+                self.broker._handle_peer(self.peer)
+
+                self._assert_write_refused(reason)
+                self.broker._claim_proof_write.assert_not_called()
+
+    def test_refusal_after_proof_preserves_claim_and_prevents_first_write(self):
+        for reason in ("exposure", "generic", "stop"):
+            with self.subTest(reason=reason):
+                self._make_broker()
+                self.broker._claim_proof_write.side_effect = lambda *_args: self._stop_or_revoke(reason)
+                self.broker._handle_peer(self.peer)
+
+                self._assert_write_refused(reason)
+                self.broker._claim_proof_write.assert_called_once()
+
+    def test_retirement_callback_can_remove_original_reply_path_without_a_send(self):
+        retired = threading.Event()
+
+        def retire():
+            self.peer.sendall.side_effect = OSError("inert peer closed")
+            retired.set()
+
+        worker = threading.Thread(target=retire, daemon=True)
+        self.notify.side_effect = worker.start
+
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            self.assertTrue(retired.wait(1))
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        self.broker._handle_peer(self.peer)
+
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.notify.assert_called_once()
+        self.peer.sendall.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def test_lease_can_become_terminal_before_exposure_refusal(self):
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            self.status.return_value = "terminal"
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"401 Unauthorized", b"session_revoked")
+        self.notify.assert_called_once()
+        self.sock.send.assert_not_called()
+
+    def test_independent_errors_keep_their_existing_status_during_exposure(self):
+        for error, status, code in (
+            ("exposure_lock_busy", b"503", b"exposure_busy"),
+            ("connection_retired", b"401", b"session_revoked"),
+            ("openai_operation_timed_out", b"504", b"timeout"),
+            ("proof_gate_spent", b"403", b"proof_gate_spent"),
+            ("provider_network_error", b"502", b"provider_error"),
+        ):
+            with self.subTest(error=error):
+                self._make_broker()
+
+                def refuse(*_args):
+                    self.broker._trigger_revocation(exposure=True)
+                    raise ConnectionError(error)
+
+                self.broker._claim_proof_write.side_effect = refuse
+                self.broker._handle_peer(self.peer)
+
+                self._assert_response(status, code)
+                self.sock.send.assert_not_called()
+
+    def test_exposure_stops_an_enrolled_stream_without_a_second_response(self):
+        def next_event():
+            self.broker._send_fenced.assert_called_once()
+            self.broker._trigger_revocation(exposure=True)
+            self.peer.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+            yield {"type": "response.output_text.delta", "delta": "synthetic"}
+
+        self.broker._send_fenced = Mock()
+        with (
+            patch.object(responses, "_StrictResponse", return_value=Mock(status=200)),
+            patch.object(responses, "_validate_http"),
+            patch.object(responses, "_events", return_value=next_event()),
+        ):
+            self.broker._handle_peer(self.peer)
+
+        self.sock.send.assert_called_once()
+        self.broker._send_fenced.assert_called_once()
+        self.peer.sendall.assert_not_called()
+        self.notify.assert_called_once()
+
+    def test_enrolled_cancellation_before_headers_has_no_fallback_reply(self):
+        self.broker._send_fenced = Mock()
+        self.broker._record_usage = Mock()
+        before_retirement = []
+
+        def complete_inert_send(payload):
+            self.broker._trigger_revocation(exposure=True)
+            return len(payload)
+
+        def record_before_retirement(**_usage):
+            with self.broker._lock:
+                enrolled = self.peer in self.broker._possible_send_peers
+            before_retirement.append((enrolled, self.peer.shutdown.call_count))
+
+        self.sock.send.side_effect = complete_inert_send
+        self.broker._record_usage.side_effect = record_before_retirement
+        with patch.object(self.broker, "_classify_peer_error", wraps=self.broker._classify_peer_error) as classify:
+            self.broker._handle_peer(self.peer)
+
+        self.sock.send.assert_called_once()
+        self.notify.assert_called_once()
+        classify.assert_called_once()
+        self.assertIs(classify.call_args.args[0], self.peer)
+        self.assertEqual(classify.call_args.args[2], "openai_operation_cancelled")
+        self.broker._send_fenced.assert_not_called()
+        self.peer.sendall.assert_not_called()
+        self.broker._record_usage.assert_called_once_with(
+            model=self.model, outcome="openai_operation_cancelled", usage=None,
+        )
+        self.assertEqual(before_retirement, [(True, 1)])
+        self.assertEqual(self.peer.shutdown.call_count, 2)
+        self.assertNotIn(self.peer, self.broker._possible_send_peers)
+
+    def test_failed_header_attempt_never_gets_a_second_status(self):
+        for exposure in (False, True):
+            with self.subTest(exposure=exposure):
+                self._make_broker()
+                response = Mock(status=200)
+
+                def fail_header(_peer, _payload):
+                    if exposure:
+                        self.broker._trigger_revocation(exposure=True)
+                    raise StreamAborted("session_revoked")
+
+                self.broker._send_fenced = Mock(side_effect=fail_header)
+                with (
+                    patch.object(responses, "_StrictResponse", return_value=response),
+                    patch.object(responses, "_validate_http"),
+                    patch.object(responses, "_events", return_value=iter(())),
+                ):
+                    self.broker._handle_peer(self.peer)
+
+                self.sock.send.assert_called_once()
+                self.broker._send_fenced.assert_called_once()
+                self.peer.sendall.assert_not_called()
+                if exposure:
+                    # Exposure shutdown and the outer peer retirement both own this peer.
+                    self.assertEqual(self.peer.shutdown.call_count, 2)
+
+    def test_exposure_fence_distinguishes_write_and_ledger_errors(self):
+        self.broker._exposure_dir = Path("unused")
+        del self.broker._exposure_fence
+        write_error = OSError("inert transport error")
+
+        @contextlib.contextmanager
+        def dispatch_fence(**_kwargs):
+            try:
+                yield
+            except OSError:
+                raise ExposureError("exposure_store_unavailable") from None
+
+        with patch.object(session_broker, "ExposureLedger") as ledger:
+            ledger.return_value.dispatch_fence.side_effect = dispatch_fence
+            with self.assertRaises(OSError) as error, self.broker._exposure_fence(self.peer):
+                raise write_error
+            self.assertIs(error.exception, write_error)
+            self.notify.assert_not_called()
+
+            ledger.return_value.dispatch_fence.side_effect = ExposureError("exposure_store_unavailable")
+            with self.assertRaisesRegex(ConnectionError, "^exposure_store_unavailable$"):
+                with self.broker._exposure_fence(self.peer):
+                    self.fail("ledger refusal must precede write")
+            self.notify.assert_called_once()
+
+    def test_unrevoked_first_send_error_keeps_existing_provider_error(self):
+        self.sock.send.side_effect = OSError
+        self.broker._handle_peer(self.peer)
+
+        self._assert_response(b"502 Bad Gateway", b"provider_error")
+        self.sock.send.assert_called_once()
+        self.sock.sendall.assert_not_called()
+        self.connect.assert_called_once()
 
 
 class SessionBrokerTests(unittest.TestCase):
@@ -692,9 +1182,9 @@ class SessionBrokerTests(unittest.TestCase):
         self.assertEqual(upstream_calls, [])
 
         # Exact foreground-acknowledged snapshot allows dispatch, but any new receipt immediately blocks again.
+        broker.close()
         hold = ledger.inspect_hold()
         self.assertTrue(hold.blocked)
-        broker.close()
         sock2 = self.root / "provider2.sock"
         broker2 = SessionBroker(
             socket_path=sock2, relay_proof=self.proof, worker_token=self.worker_token,
