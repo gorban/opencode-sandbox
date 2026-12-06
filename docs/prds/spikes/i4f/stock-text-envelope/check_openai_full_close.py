@@ -2,10 +2,11 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from struct import pack
 import unittest
 
 from openai_full_close import CloseError, Operation, TerminalFrame, checkpoint_digest, decode, encode
-from submit_witness import ClockSample
+from submit_witness import ClockSample, MAX_UNCERTAINTY_NS
 
 
 SUBJECT = b"subject-for-private-fixture-0001"
@@ -61,6 +62,25 @@ class TerminalRecordTests(unittest.TestCase):
         with self.assertRaises(CloseError):
             decode(Operation.FULL_CLOSE1, CLOSE_HEADER + SUBJECT + reversed_sample + CHECKPOINT)
 
+    def test_clock_sample_above_maximum_bracket_width_refuses(self):
+        before = SAMPLE.realtime_before_ns
+        maximum_after = before + MAX_UNCERTAINTY_NS
+        maximum = pack(">QQQ", before, SAMPLE.monotonic_ns, maximum_after)
+        too_wide = pack(">QQQ", before, SAMPLE.monotonic_ns, maximum_after + 1)
+        maximum_frame = CLOSE_HEADER + SUBJECT + maximum + CHECKPOINT
+        oversized_frame = CLOSE_HEADER + SUBJECT + too_wide + CHECKPOINT
+        self.assertEqual(decode(Operation.FULL_CLOSE1, maximum_frame).sample.realtime_after_ns, maximum_after)
+        with self.assertRaises(CloseError):
+            decode(Operation.FULL_CLOSE1, oversized_frame)
+
+    def test_post_init_mutated_clock_sample_refuses(self):
+        modified = replace(SAMPLE)
+        modified.__dict__["realtime_after_ns"] = SAMPLE.realtime_before_ns - 1
+        modified.__dict__["__post_init__"] = lambda: None
+        frame = TerminalFrame(Operation.FULL_CLOSE1, SUBJECT, modified, CHECKPOINT)
+        with self.assertRaises(CloseError):
+            encode(frame)
+
     def test_typed_fields_and_operation_specific_echo(self):
         close = TerminalFrame(Operation.FULL_CLOSE1, SUBJECT, SAMPLE, CHECKPOINT)
         ack = TerminalFrame(Operation.FULL_CLOSE1_ACK, SUBJECT, SAMPLE, CHECKPOINT, CLOSE_DIGEST)
@@ -75,8 +95,9 @@ class TerminalRecordTests(unittest.TestCase):
             (ack, {"close_frame_sha256": CLOSE_DIGEST + b"\x00"}),
         )
         for index, (frame, changes) in enumerate(cases):
+            candidate = replace(frame, **changes)
             with self.subTest(index=index), self.assertRaises(CloseError):
-                encode(replace(frame, **changes))
+                encode(candidate)
 
     def test_repr_does_not_include_private_fields(self):
         rendered = repr(decode(Operation.FULL_CLOSE1, CLOSE_FRAME))

@@ -99,6 +99,16 @@ class FullCloseModelTests(unittest.TestCase):
                 self.assertEqual(result.ack_frame_sha256, sha256(observed.ack.raw).digest())
                 self.assertEqual(repr(result), "CloseProof(<redacted>)")
 
+    def test_input_evidence_repr_is_redacted(self) -> None:
+        observed = self.observed
+        evidence = (self.expected, self.expected.scope, self.expected.checkpoint, observed,
+                    observed.close, observed.committed_read, observed.observer_acceptance,
+                    observed.continuity, observed.close.peer_released.release_after)
+        for value in evidence:
+            name = type(value).__name__
+            with self.subTest(name=name):
+                self.assertEqual(repr(value), f"{name}(<redacted>)")
+
     def test_endpoint_closes_need_no_relative_order(self) -> None:
         close = self.observed.controller_closed
         observer = replace(self.observed.observer_closed, sample=close.sample)
@@ -173,6 +183,32 @@ class FullCloseModelTests(unittest.TestCase):
                 revised = replace(transfer, **{producer: replace(event, occurrence=different_occurrence)})
                 self.refuse(replace(self.observed, **{name: revised}), "crossed release producer occurrence")
 
+    def test_each_direction_requires_distinct_send_and_half_close_occurrences(self) -> None:
+        for name in ("close", "ack"):
+            transfer = getattr(self.observed, name)
+            repeated = transfer.send_complete.occurrence
+            revised = replace(
+                transfer,
+                write_half_closed=replace(transfer.write_half_closed, occurrence=repeated),
+                peer_released=replace(transfer.peer_released, release_after=ReleaseDependencies(repeated, repeated)),
+            )
+            with self.subTest(direction=name):
+                self.refuse(replace(self.observed, **{name: revised}), "crossed release producer occurrence")
+
+    def test_close_and_ack_producer_occurrences_must_be_disjoint(self) -> None:
+        close = self.observed.close
+        ack = self.observed.ack
+        for close_role in ("send_complete", "write_half_closed"):
+            reused = getattr(close, close_role).occurrence
+            for ack_role, dependency in (("send_complete", "send_occurrence"),
+                                         ("write_half_closed", "half_close_occurrence")):
+                ack_event = replace(getattr(ack, ack_role), occurrence=reused)
+                release = replace(ack.peer_released.release_after, **{dependency: reused})
+                revised = replace(ack, peer_released=replace(ack.peer_released, release_after=release),
+                                  **{ack_role: ack_event})
+                with self.subTest(close_role=close_role, ack_role=ack_role):
+                    self.refuse(replace(self.observed, ack=revised), "reused close producer occurrence")
+
     def test_ack_cannot_precede_or_overlap_close_eof(self) -> None:
         transfer = self.observed.ack
         frame = decode(Operation.FULL_CLOSE1_ACK, transfer.raw)
@@ -201,6 +237,15 @@ class FullCloseModelTests(unittest.TestCase):
             with self.subTest(digest_changed=crossed.commitment != actual.commitment):
                 continuity = replace(self.observed.continuity, committed_read=crossed.sample)
                 self.refuse(replace(self.observed, committed_read=crossed, continuity=continuity), "crossed")
+
+    def test_committed_read_and_endpoint_closes_bind_their_roles(self) -> None:
+        scope = self.expected.scope
+        for name, crossed_endpoint in (("committed_read", scope.observer_endpoint),
+                                       ("controller_closed", scope.observer_endpoint),
+                                       ("observer_closed", scope.controller_endpoint)):
+            crossed = replace(getattr(self.observed, name), endpoint=crossed_endpoint)
+            with self.subTest(name=name):
+                self.refuse(replace(self.observed, **{name: crossed}), "crossed")
 
     def test_observer_acceptance_must_bind_observer_receipt_and_exact_close_frame(self) -> None:
         original = self.observed.observer_acceptance
@@ -237,8 +282,11 @@ class FullCloseModelTests(unittest.TestCase):
         ack = self.observed.ack
         ack_frame = decode(Operation.FULL_CLOSE1_ACK, ack.raw)
         revised = with_wire(close, replace(close_frame, sample=sample(3)))
-        reecho = with_wire(ack, replace(ack_frame, close_frame_sha256=sha256(revised.raw).digest()))
-        self.refuse(replace(self.observed, close=revised, ack=reecho), "producer sample")
+        close_digest = sha256(revised.raw).digest()
+        reecho = with_wire(ack, replace(ack_frame, close_frame_sha256=close_digest))
+        acceptance = replace(self.observed.observer_acceptance, close_frame_sha256=close_digest)
+        self.refuse(replace(self.observed, close=revised, ack=reecho, observer_acceptance=acceptance),
+                    "producer sample")
 
     def test_stale_ack_sample_with_recomputed_receipts(self) -> None:
         ack = self.observed.ack

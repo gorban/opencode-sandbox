@@ -45,8 +45,15 @@ class EventKind(Enum):
     CAPTURE_CUTOFF = auto()
 
 
+class _RedactedEvidence:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(<redacted>)"
+
+
 @dataclass(frozen=True, slots=True, repr=False)
-class CloseScope:
+class CloseScope(_RedactedEvidence):
     subject_digest: bytes
     clock_scope: ClockScope
     controller_endpoint: bytes
@@ -54,7 +61,7 @@ class CloseScope:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class CheckpointReceipt:
+class CheckpointReceipt(_RedactedEvidence):
     """Held receipt verified independently of the two control frames."""
 
     scope: CloseScope
@@ -67,7 +74,7 @@ class CheckpointReceipt:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class ExpectedClose:
+class ExpectedClose(_RedactedEvidence):
     scope: CloseScope
     checkpoint: CheckpointReceipt
     # Comparable in scope. The owner applies other timing ceilings in their
@@ -77,7 +84,7 @@ class ExpectedClose:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class ReleaseDependencies:
+class ReleaseDependencies(_RedactedEvidence):
     """Producer commitments captured independently by the release observer."""
 
     send_occurrence: bytes
@@ -85,7 +92,7 @@ class ReleaseDependencies:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class CloseEvent:
+class CloseEvent(_RedactedEvidence):
     kind: EventKind
     scope: CloseScope
     endpoint: bytes | None
@@ -97,13 +104,13 @@ class CloseEvent:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class CheckpointAcceptance:
+class CheckpointAcceptance(_RedactedEvidence):
     event: CloseEvent
     close_frame_sha256: bytes
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class Direction:
+class Direction(_RedactedEvidence):
     raw: bytes
     pre_send: CloseEvent
     send_complete: CloseEvent
@@ -117,7 +124,7 @@ class Direction:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class ClockContinuity:
+class ClockContinuity(_RedactedEvidence):
     """An independently verified continuous same-domain interval."""
 
     scope: CloseScope
@@ -126,7 +133,7 @@ class ClockContinuity:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class CloseObservation:
+class CloseObservation(_RedactedEvidence):
     committed_read: CloseEvent
     checkpoint_retirement: CloseEvent
     close: Direction
@@ -213,7 +220,7 @@ def _ordered(*samples: _Sample) -> None:
 
 def _direction(direction: Direction, scope: CloseScope, operation: Operation,
                writer: bytes, reader: bytes, checkpoint: bytes,
-               after: _Sample, echo: bytes | None = None) -> tuple[_Sample, bytes]:
+               after: _Sample, echo: bytes | None = None) -> tuple[_Sample, bytes, frozenset[bytes]]:
     _require(type(direction) is Direction and direction.empty_channel_and_reader_held is True,
              "unconfirmed close release custody")
     frame = decode(operation, direction.raw)
@@ -241,7 +248,7 @@ def _direction(direction: Direction, scope: CloseScope, operation: Operation,
              and send_occurrence != half_close_occurrence, "crossed release producer occurrence")
     _require(_sample(frame.sample) == samples[0], "close frame producer sample mismatch")
     _ordered(after, *samples)
-    return samples[-1], raw_digest
+    return samples[-1], raw_digest, frozenset((send_occurrence, half_close_occurrence))
 
 
 def _reconcile(expected: ExpectedClose, body: bytes, observed: CloseObservation) -> CloseProof:
@@ -269,8 +276,9 @@ def _reconcile(expected: ExpectedClose, body: bytes, observed: CloseObservation)
     _require(committed == _sample(checkpoint.committed_read_sample)
              and retirement == _sample(checkpoint.retirement_sample), "crossed checkpoint event sample")
     _ordered(committed, retirement)
-    close_eof, close_digest = _direction(observed.close, scope, Operation.FULL_CLOSE1,
-                                         controller, observer, digest, retirement)
+    close_eof, close_digest, close_occurrences = _direction(
+        observed.close, scope, Operation.FULL_CLOSE1, controller, observer, digest, retirement,
+    )
     acceptance = observed.observer_acceptance
     _require(type(acceptance) is CheckpointAcceptance, "missing observer checkpoint acceptance")
     _require(valid_digest(acceptance.close_frame_sha256) and acceptance.close_frame_sha256 == close_digest,
@@ -278,8 +286,10 @@ def _reconcile(expected: ExpectedClose, body: bytes, observed: CloseObservation)
     accepted = _event(acceptance.event, scope, EventKind.CHECKPOINT1_ACCEPTED, observer,
                       commitment=checkpoint.receipt_digest)
     _ordered(close_eof, accepted)
-    ack_eof, ack_digest = _direction(observed.ack, scope, Operation.FULL_CLOSE1_ACK,
-                                     observer, controller, digest, accepted, close_digest)
+    ack_eof, ack_digest, ack_occurrences = _direction(
+        observed.ack, scope, Operation.FULL_CLOSE1_ACK, observer, controller, digest, accepted, close_digest,
+    )
+    _require(close_occurrences.isdisjoint(ack_occurrences), "reused close producer occurrence")
     cutoff = _event(observed.capture_cutoff, scope, EventKind.CAPTURE_CUTOFF, None)
     continuity = observed.continuity
     _require(type(continuity) is ClockContinuity, "missing close clock continuity")

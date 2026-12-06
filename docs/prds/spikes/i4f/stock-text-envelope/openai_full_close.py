@@ -24,6 +24,7 @@ _HEADER = Struct(">8sBBH")
 _BODY_LENGTHS = {Operation.FULL_CLOSE1: 88, Operation.FULL_CLOSE1_ACK: 120}
 _DIGEST_SIZE = 32
 _SAMPLE_SIZE = 24
+_INVALID_CLOCK_SAMPLE = "invalid terminal clock sample"
 _CHECKPOINT_MAX_BYTES = 16 * 1024
 _CHECKPOINT_DOMAIN = b"oc-sandbox/openai-full/checkpoint-1/v1\x00"
 
@@ -69,12 +70,12 @@ def encode(frame: TerminalFrame) -> bytes:
         raise CloseError("invalid close frame digest")
 
     if type(sample) is not ClockSample:
-        raise CloseError("invalid terminal clock sample")
+        raise CloseError(_INVALID_CLOCK_SAMPLE)
     try:
         ClockSample.__post_init__(sample)
         sample_bytes = _encode_sample(sample)
     except (AttributeError, ProtocolError, WitnessError):
-        raise CloseError("invalid terminal clock sample") from None
+        raise CloseError(_INVALID_CLOCK_SAMPLE) from None
     return header + subject + sample_bytes + checkpoint + close_digest
 
 
@@ -91,7 +92,7 @@ def decode(operation: Operation, raw: bytes) -> TerminalFrame:
     try:
         sample = _decode_sample(raw, sample_start)
     except ProtocolError:
-        raise CloseError("invalid terminal clock sample") from None
+        raise CloseError(_INVALID_CLOCK_SAMPLE) from None
     close_digest = raw[checkpoint_end:] if operation is Operation.FULL_CLOSE1_ACK else None
     return TerminalFrame(operation, raw[_HEADER.size:sample_start], sample,
                          raw[checkpoint_start:checkpoint_end], close_digest)
