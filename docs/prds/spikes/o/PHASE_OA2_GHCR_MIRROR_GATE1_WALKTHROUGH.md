@@ -147,9 +147,10 @@ INSPECT_TIMEOUT = 60
 COPY_TIMEOUT = 600
 STOP_GRACE = 2.0
 PIPE_CHUNK = 65536
-TOKEN_LIMIT = 64 * 1024
-RAW_MANIFEST_LIMIT = 4 * 1024 * 1024  # 4 MiB cap on raw OCI index/manifest bytes
-ERROR_BODY_LIMIT = 16 * 1024
+HEADER_WIRE_LIMIT = 64 * 1024        # raw status line + headers wire cap during getresponse()
+TOKEN_LIMIT = 64 * 1024              # decoded /token 200 body cap (total raw wire <= 128 KiB)
+RAW_MANIFEST_LIMIT = 4 * 1024 * 1024 # decoded manifest 200 body cap (total raw wire <= 4 MiB + 64 KiB)
+ERROR_BODY_LIMIT = 16 * 1024         # decoded 404 error body cap (total raw wire <= 80 KiB)
 STDERR_LIMIT = 16 * 1024
 REF_TOKEN_RE = re.compile(r'^(?:sha256:[0-9a-f]{64}|[a-z0-9][a-z0-9._-]{0,63})$')
 MANIFEST_MEDIA_TYPES = frozenset({
@@ -206,62 +207,210 @@ def run_bounded(cmd, env, timeout, *, stdout_limit=STDERR_LIMIT, stderr_limit=ST
     ...
 
 
-def _apply_deadline(sock, deadline, path):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise MirrorError(f'GHCR HTTPS request timed out for {path}')
-    if sock is not None:
-        sock.settimeout(remaining)
+class _StrictHTTPResponse(http.client.HTTPResponse):
+    def _read_status(self):
+        version, status, reason = super()._read_status()
+        # Reject ALL interim 1xx status lines (100 Continue, 103 Early Hints, etc.)
+        # directly before http.client.HTTPResponse.begin() can skip 100 responses.
+        if 100 <= status < 200:
+            raise MirrorError(f'Unexpected interim HTTP status {status}')
+        return version, status, reason
+
+
+class _BoundedDeadlineSocket:
+    # Wraps a connected SSLSocket so EVERY underlying send/sendall/recv/recv_into call
+    # made by http.client (including status line, headers, chunk headers, trailers, and
+    # body reads through makefile('rb') -> SocketIO -> recv_into) enforces:
+    #   1. one request-wide monotonic wall-clock `deadline`, and
+    #   2. a strict total raw-wire-byte cap `wire_limit` across headers, framing, trailers, and body.
+    # Maintains `_io_refs` refcounting matching socket.socket so `Connection: close`
+    # (`conn.close()` during `getresponse()`) never closes the FD while `resp.fp` is reading,
+    # and always closes the underlying FD once `resp.close()` + `wrapper.close()` complete.
+    def __init__(self, sock, deadline, wire_limit):
+        self._sock = sock
+        self._deadline = deadline
+        self._wire_limit = wire_limit
+        self._wire_bytes = 0
+        self._io_refs = 0
+        self._closed = False
+
+    def set_wire_limit(self, new_limit):
+        if self._wire_bytes > new_limit:
+            raise MirrorError(f'GHCR raw wire response exceeded {new_limit} bytes')
+        self._wire_limit = new_limit
+
+    def _arm(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('GHCR request exceeded wall-clock deadline')
+        self._sock.settimeout(remaining)
+
+    def _account(self, n):
+        self._wire_bytes += n
+        if self._wire_bytes > self._wire_limit:
+            raise MirrorError(f'GHCR raw wire response exceeded {self._wire_limit} bytes')
+        return n
+
+    def recv_into(self, buf, nbytes=0, flags=0):
+        self._arm()
+        cap = self._wire_limit + 1 - self._wire_bytes
+        if cap <= 0:
+            raise MirrorError(f'GHCR raw wire response exceeded {self._wire_limit} bytes')
+        req = len(buf) if nbytes == 0 else nbytes
+        view = memoryview(buf)[:min(req, cap)]
+        return self._account(self._sock.recv_into(view, len(view), flags))
+
+    def recv(self, bufsize, flags=0):
+        self._arm()
+        cap = self._wire_limit + 1 - self._wire_bytes
+        if cap <= 0:
+            raise MirrorError(f'GHCR raw wire response exceeded {self._wire_limit} bytes')
+        data = self._sock.recv(min(bufsize, cap), flags)
+        self._account(len(data))
+        return data
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            self._arm()
+            n = self._sock.send(view[sent:], flags)
+            if n == 0:
+                raise OSError('Socket closed during send')
+            sent += n
+
+    def send(self, data, flags=0):
+        self._arm()
+        return self._sock.send(data, flags)
+
+    def makefile(self, mode='r', buffering=None, *args, **kwargs):
+        self._io_refs += 1
+        return io.BufferedReader(
+            socket.SocketIO(self, 'r'), buffer_size=buffering or io.DEFAULT_BUFFER_SIZE,
+        )
+
+    def _decref_socketios(self):
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._sock.close()
+
+    def close(self):
+        self._closed = True
+        if self._io_refs <= 0:
+            self._sock.close()
+
+
+def _handshake_with_deadline(tls, deadline):
+    # Non-blocking select-driven TLS handshake so even multi-record TLS trickle
+    # is bounded by the same request-wide monotonic `deadline`.
+    tls.setblocking(False)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('GHCR TLS handshake exceeded wall-clock deadline')
+            try:
+                tls.do_handshake()
+                return
+            except ssl.SSLWantReadError:
+                if not select.select([tls], [], [], remaining)[0]:
+                    raise TimeoutError('GHCR TLS handshake timed out') from None
+            except ssl.SSLWantWriteError:
+                if not select.select([], [tls], [], remaining)[1]:
+                    raise TimeoutError('GHCR TLS handshake timed out') from None
+    finally:
+        tls.setblocking(True)
+
+
+def _open_ghcr_tls(deadline):
+    # TCP connect + TLS handshake to ghcr.io:443 sharing one wall-clock `deadline`
+    # across candidate addresses (after libc getaddrinfo resolution).
+    ctx = ssl.create_default_context()
+    last_err = None
+    for family, socktype, proto, _, sa in socket.getaddrinfo(GHCR_HOST, 443, type=socket.SOCK_STREAM):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('GHCR connect exceeded wall-clock deadline')
+        raw = socket.socket(family, socktype, proto)
+        tls = None
+        try:
+            raw.settimeout(remaining)
+            raw.connect(sa)
+            tls = ctx.wrap_socket(raw, server_hostname=GHCR_HOST, do_handshake_on_connect=False)
+            _handshake_with_deadline(tls, deadline)
+            return tls
+        except TimeoutError:
+            with suppress(OSError):
+                (tls or raw).close()
+            raise
+        except OSError as exc:
+            last_err = exc
+            with suppress(OSError):
+                (tls or raw).close()
+        except BaseException:
+            with suppress(OSError):
+                (tls or raw).close()
+            raise
+    raise last_err or OSError('Unable to connect to ghcr.io:443')
+
+
+def _read_framed_body(resp, limit, path):
+    encoding = (resp.getheader('Content-Encoding') or '').strip().lower()
+    if encoding not in ('', 'identity'):
+        raise MirrorError(f'Unexpected Content-Encoding for {path}: {encoding!r}')
+    if not resp.chunked and resp.length is None:
+        raise MirrorError(f'Unframed GHCR response for {path}')
+    if resp.length is not None and resp.length > limit:
+        raise MirrorError(f'GHCR response Content-Length exceeded {limit} bytes for {path}')
+    chunks, total = [], 0
+    while True:
+        chunk = resp.read1(min(PIPE_CHUNK, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise MirrorError(f'GHCR response exceeded {limit} bytes for {path}')
+        chunks.append(chunk)
+    if resp.length not in (None, 0):
+        raise MirrorError(f'Truncated GHCR response for {path} ({resp.length} bytes missing)')
+    return b''.join(chunks)
 
 
 def _ghcr_get(path, headers, status_limits):
     # Direct TLS-verified HTTPS connection to ghcr.io:443 with ZERO redirects and ZERO ambient
-    # credentials/proxy config. Enforces one wall-clock `INSPECT_TIMEOUT` across connect/headers
-    # and every `resp.read1(...)` call, closes BOTH `resp` and `conn` in `finally:` (preventing
-    # FD leaks on `Connection: close`), enforces per-status wire read caps (skipping body reads
-    # on rejected statuses), rejects non-identity `Content-Encoding`, and rejects truncated
-    # `Content-Length` or unframed close-delimited bodies.
+    # credentials/proxy config. Enforces:
+    #   - one request-wide wall-clock `INSPECT_TIMEOUT` across TCP connect, TLS handshake,
+    #     request send, status/headers, chunk framing/trailers, and body reads,
+    #   - raw wire byte cap (`HEADER_WIRE_LIMIT` during headers; `HEADER_WIRE_LIMIT + limit`
+    #     across headers + framing + trailers + body combined; `<= HEADER_WIRE_LIMIT` on rejected
+    #     statuses where zero body bytes are read),
+    #   - decoded body cap (`limit`), rejection of all 1xx interim statuses, non-identity
+    #     `Content-Encoding`, unframed close-delimited bodies, and truncated `Content-Length`,
+    #   - deterministic `resp.close()` + `conn.close()` + `wrapper.close()` FD cleanup in `finally:`.
     deadline = time.monotonic() + INSPECT_TIMEOUT
-    conn = http.client.HTTPSConnection(
-        GHCR_HOST, 443, timeout=INSPECT_TIMEOUT, context=ssl.create_default_context(),
-    )
-    resp = None
+    wrapper = conn = resp = None
     try:
+        tls = _open_ghcr_tls(deadline)
+        wrapper = _BoundedDeadlineSocket(tls, deadline, HEADER_WIRE_LIMIT)
+        conn = http.client.HTTPSConnection(GHCR_HOST, 443, timeout=INSPECT_TIMEOUT)
+        conn.response_class = _StrictHTTPResponse
+        conn.sock = wrapper
         conn.request('GET', path, headers={'Accept-Encoding': 'identity', **headers})
-        sock = conn.sock  # capture before getresponse(), which sets conn.sock = None on Connection: close
-        _apply_deadline(sock, deadline, path)
         resp = conn.getresponse()
         limit = status_limits.get(resp.status)
         if limit is None:
             return resp.status, '', None, b''
-        encoding = (resp.getheader('Content-Encoding') or '').strip().lower()
-        if encoding not in ('', 'identity'):
-            raise MirrorError(f'Unexpected Content-Encoding for {path}: {encoding!r}')
-        if not resp.chunked and resp.length is None:
-            raise MirrorError(f'Unframed GHCR response for {path}')
-        if resp.length is not None and resp.length > limit:
-            raise MirrorError(f'GHCR response Content-Length exceeded {limit} bytes for {path}')
-        chunks, total = [], 0
-        while True:
-            _apply_deadline(sock, deadline, path)
-            chunk = resp.read1(min(PIPE_CHUNK, limit + 1 - total))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise MirrorError(f'GHCR response exceeded {limit} bytes for {path}')
-            chunks.append(chunk)
-        if resp.length not in (None, 0):
-            raise MirrorError(f'Truncated GHCR response for {path} ({resp.length} bytes missing)')
-        return resp.status, resp.getheader('Content-Type') or '', resp.getheader('Docker-Content-Digest'), b''.join(chunks)
+        wrapper.set_wire_limit(HEADER_WIRE_LIMIT + limit)
+        body = _read_framed_body(resp, limit, path)
+        return resp.status, resp.getheader('Content-Type') or '', resp.getheader('Docker-Content-Digest'), body
     except (OSError, http.client.HTTPException) as exc:
         raise MirrorError(f'GHCR HTTPS request failed for {path}: {type(exc).__name__}') from None
     finally:
-        if resp is not None:
-            with suppress(OSError, http.client.HTTPException):
-                resp.close()
-        with suppress(OSError, http.client.HTTPException):
-            conn.close()
+        for obj in (resp, conn, wrapper):
+            if obj is not None:
+                with suppress(OSError, http.client.HTTPException):
+                    obj.close()
 
 
 def _fetch_ghcr_token(token):
@@ -497,8 +646,8 @@ In `tools/ci/sonar_sandbox.py`:
 | **Mutable tag overwrite or untagged dangling digest on rotation** | `load_manifest` requires `mirror_tag` to end with `'-' + digest_hex[:12]`; `mirror_entry` fails closed if `tag_ref` already exists with a different digest. |
 | **Upstream or mirror digest tampering / silent re-encoding** | Source pull is digest-only (`docker://<upstream_repo>@sha256:<hex>`), copy uses `--all --preserve-digests --src-tls-verify=true --dest-tls-verify=true`, and post-push direct HTTPS `inspect_digest` validates manifest `Content-Type`, recomputes `sha256(raw_manifest)` locally on both `@digest` and `:mirror_tag`, and checks `Docker-Content-Digest` agreement when present, failing closed on any mismatch. |
 | **Manifest injection / duplicate JSON keys / boolean `schema` / SSRF** | `tools/ci_images.json` is opened with `O_NOFOLLOW` + `64 KiB` cap, parsed with duplicate-key refusal and `type(schema) is int`, enforces closed schema, hardcoded `mirror_repo`, strict `docker.io/` upstream regex, strict tag/digest regexes (`REF_TOKEN_RE`), direct `ghcr.io:443` HTTPS with zero redirects, and `--` before positional `skopeo` arguments. |
-| **Unbounded `skopeo` stdout/stderr OOM, disk bloat, or hang** | Live non-blocking pipe enforcement (`os.pipe()` + `select.poll()`) caps stdout and stderr (`16 KiB` with `--quiet`) while `skopeo copy` runs; hitting either cap or timeout immediately closes pipes, kills `skopeo`'s process group (non-reaping `waitid` + `SIGTERM` -> `2s` -> `SIGKILL` -> `wait()`), and raises `MirrorError`. Direct HTTPS reads enforce one wall-clock deadline across connect/headers and single-recv `resp.read1(...)` loops, close both `resp` and `conn` in `finally:`, enforce per-status wire read caps (`64 KiB` `/token` `200`, `4 MiB` manifest `200`, `16 KiB` `404`, `0` bytes read on rejected statuses), reject non-identity `Content-Encoding`, and reject truncated `Content-Length` or unframed responses. |
-| **Unrelated HTTP 404 or non-404 status triggers unintended copy or masks outage** | Eliminated at the root: `inspect_digest` performs a single direct TLS-verified `GET https://ghcr.io/v2/gorban/opencode-sandbox/ci-mirror/manifests/<exact_ref>` (zero redirects, zero stderr regex parsing) and classifies a manifest as absent **only** on exact integer `status == 404` with valid `<= 16 KiB` JSON `errors` all in `{'MANIFEST_UNKNOWN', 'NAME_UNKNOWN'}`. Every non-200/non-404 status (`1xx`/`2xx != 200`/`3xx`/`400`/`401`/`403`/`429`/`500`/`501`/`502`/`503`/`504`/etc.) and every malformed/non-OCI `404` raises `MirrorError` fail-closed. |
+| **Unbounded `skopeo` stdout/stderr OOM, disk bloat, or hang** | Live non-blocking pipe enforcement (`os.pipe()` + `select.poll()`) caps stdout and stderr (`16 KiB` with `--quiet`) while `skopeo copy` runs; hitting either cap or timeout immediately closes pipes, kills `skopeo`'s process group (non-reaping `waitid` + `SIGTERM` -> `2s` -> `SIGKILL` -> `wait()`), and raises `MirrorError`. Direct HTTPS requests wrap the TLS socket in `_BoundedDeadlineSocket`, enforcing one request-wide wall-clock deadline across TCP connect, select-driven TLS handshake, request send, status/headers, chunk framing/trailers, and body reads, plus a two-layer byte cap: raw wire bytes `<= 64 KiB` during headers (and on rejected statuses with zero body reads) and `<= 64 KiB + body_limit` across headers + chunk framing + trailers + body combined, alongside decoded body caps (`64 KiB` `/token` `200`, `4 MiB` manifest `200`, `16 KiB` `404`), `_io_refs`-safe socket cleanup, non-identity `Content-Encoding` rejection, and truncated `Content-Length`/unframed body rejection. |
+| **Unrelated HTTP 404 or non-404 status triggers unintended copy or masks outage** | Eliminated at the root: `inspect_digest` performs a single direct TLS-verified `GET https://ghcr.io/v2/gorban/opencode-sandbox/ci-mirror/manifests/<exact_ref>` (zero redirects, zero stderr regex parsing) using `_StrictHTTPResponse` (which rejects every `1xx` interim status line directly before `http.client` can skip `100 Continue`) and classifies a manifest as absent **only** on exact integer `status == 404` with valid `<= 16 KiB` JSON `errors` all in `{'MANIFEST_UNKNOWN', 'NAME_UNKNOWN'}`. Every non-200/non-404 status (`1xx`/`2xx != 200`/`3xx`/`400`/`401`/`403`/`429`/`500`/`501`/`502`/`503`/`504`/etc.) and every malformed/non-OCI `404` raises `MirrorError` fail-closed. |
 | **Consumer switched before package is Public or layers are accessible** | Stage 2A-2 is gated on `verify --public` (anonymous direct HTTPS `inspect_digest` + full credential-free `linux/amd64` child-manifest/layer `skopeo --override-os=linux --override-arch=amd64 copy --quiet --src-no-creds` of all 3 images) AND a live credential-free `/usr/bin/podman pull` of all 3 pinned digests in a throwaway store (`{"auths":{}}`). |
 | **Drift between `tools/ci_images.json` and `tools/ci/sonar_sandbox.py`** | Side-effect-free AST `check` subcommand and `tests/test_ci_image_mirror.py` fail CI if any digest in `sonar_sandbox.py` is absent from `tools/ci_images.json`. |
 
@@ -509,7 +658,7 @@ In `tools/ci/sonar_sandbox.py`:
 1. **Stage 2A-1a (`gate.py` admission & pin staging):**
    - Full `tools/dashboard/tests/` suite green (100% statement and branch coverage on `tools/dashboard/gate.py`), including updated `test_gate_round17.py:83,166`, `test_gate_round25.py:366-377`, `test_gate_round28.py:58`, `test_workflows.py:1759-1780` (`tools/dashboard/README.md` + `docs/prds/prd_k1.md`), `MIRROR_CODE_PINS` two-PR staging & `SA-CHANGED` tests, and negative tests verifying `ci_images_mirror_problems` rejects `pull_request` / `pull_request_target`, extra write permissions, missing `main` branch guard, `secrets.` references, and unpinned actions.
 2. **Stage 2A-1b (Mirror tool, manifest & workflow):**
-   - `tests/test_ci_image_mirror.py`: manifest schema validation (valid, unknown keys, duplicate JSON keys, `schema: true`, wrong `mirror_repo`, non-`docker.io` upstream, tag/digest regex failures, missing digest-suffix in `mirror_tag`, duplicate tags/digests, symlink/oversized file rejection), `auth.json` `0600` creation + `O_NOFOLLOW` wipe + cleanup + control-char token rejection + token/`REGISTRY_AUTH_FILE` absent from `skopeo` argv & env, `--src-no-creds` on copy + public pull, direct GHCR OCI v2 HTTPS `inspect_digest` contract tests (valid `200` with matching `sha256` & optional `Docker-Content-Digest` returns hex; `200` wrong `Content-Type`, non-identity `Content-Encoding`, oversized `> 4 MiB`, truncated `Content-Length` EOF, unframed close-delimited body, slow-trickle wall-clock timeout via `read1`, `Connection: close` `resp.close()` + `conn.close()` cleanup on early abort, header/body digest mismatch, or requested-digest mismatch raise `MirrorError`; `404` with JSON `errors` all in `{'MANIFEST_UNKNOWN', 'NAME_UNKNOWN'}` returns `None`; `404` with non-JSON body, oversized `> 16 KiB` wire cap, empty `errors`, or unexpected error code raises `MirrorError`; every non-200/non-404 status including `100`, `204`, `302`, `400`, `401`, `403`, `429`, `500`, `501`, `502`, `503` raises `MirrorError` without reading body bytes; `/token` non-200, missing/control-char token, or invalid `ref_token` raises `MirrorError`; anonymous `--public` sends zero `Authorization` header), idempotent skip on matching `@digest` + `:mirror_tag`, fail-closed refusal when existing tag points to a different digest, copy + post-push readback verification (pass, digest mismatch fail-closed, tag mismatch fail-closed), live non-blocking pipe-cap termination tests (real subprocess exceeding stdout or stderr limit is terminated via non-reaping process-group `SIGTERM`/`SIGKILL` without writing unbounded data), timeout termination, `verify --public` full credential-free pull path, and side-effect-free AST `sonar_sandbox.py` parity check across both pre-cutover `docker.io` and post-cutover `ghcr.io` formats.
+   - `tests/test_ci_image_mirror.py`: manifest schema validation (valid, unknown keys, duplicate JSON keys, `schema: true`, wrong `mirror_repo`, non-`docker.io` upstream, tag/digest regex failures, missing digest-suffix in `mirror_tag`, duplicate tags/digests, symlink/oversized file rejection), `auth.json` `0600` creation + `O_NOFOLLOW` wipe + cleanup + control-char token rejection + token/`REGISTRY_AUTH_FILE` absent from `skopeo` argv & env, `--src-no-creds` on copy + public pull, direct GHCR OCI v2 HTTPS `inspect_digest` + `_BoundedDeadlineSocket` + `_StrictHTTPResponse` offline socket contract tests (valid `200` with matching `sha256` & optional `Docker-Content-Digest` returns hex; `200` wrong `Content-Type`, non-identity `Content-Encoding`, oversized decoded body `> 4 MiB`, oversized raw headers `> 64 KiB`, chunk-extension/trailer raw wire bomb exceeding `HEADER_WIRE_LIMIT + limit`, truncated `Content-Length` EOF, truncated chunked EOF, unframed close-delimited body, slow-trickle wall-clock timeout across headers, chunk framing, and body reads on loopback sockets, `Connection: close` `_io_refs` cleanup asserting underlying socket `fileno() == -1` on normal and abort exits, header/body digest mismatch, or requested-digest mismatch raise `MirrorError`; `404` with JSON `errors` all in `{'MANIFEST_UNKNOWN', 'NAME_UNKNOWN'}` returns `None`; `404` with non-JSON body, oversized `> 16 KiB` decoded / `> 80 KiB` raw wire cap, empty `errors`, or unexpected error code raises `MirrorError`; every non-200/non-404 status including interim `100 Continue` and `103 Early Hints` rejected directly by `_StrictHTTPResponse._read_status()`, plus `204`, `302`, `400`, `401`, `403`, `429`, `500`, `501`, `502`, `503` raises `MirrorError` without reading body bytes; `/token` non-200, missing/control-char token, or invalid `ref_token` raises `MirrorError`; anonymous `--public` sends zero `Authorization` header), idempotent skip on matching `@digest` + `:mirror_tag`, fail-closed refusal when existing tag points to a different digest, copy + post-push readback verification (pass, digest mismatch fail-closed, tag mismatch fail-closed), live non-blocking pipe-cap termination tests (real subprocess exceeding stdout or stderr limit is terminated via non-reaping process-group `SIGTERM`/`SIGKILL` without writing unbounded data), timeout termination, `verify --public` full credential-free pull path, and side-effect-free AST `sonar_sandbox.py` parity check across both pre-cutover `docker.io` and post-cutover `ghcr.io` formats.
    - `tools/ci_image_mirror.py` and `tests/test_ci_image_mirror.py` registered in `tools/ci/run.py:PYTHON_FILES` + `SUITES` and `tools/ci/core_coverage.py:PACKAGES['tools']`; exact **100.0% statement and 100.0% branch coverage** on `tools/ci_image_mirror.py` (`coverage_check.py`), SonarCloud Quality Gate `OK` (`0` violations, `<= 15` cognitive complexity, `<= 7` parameters for `python:S107`), `toolchain.py` quality green, `dashboard-trusted` green, real Podman `bash tests/security.sh` green.
 3. **One-time Owner Public Flip & Live Verification:**
    - Observe `oc-sandbox ci-images-mirror` succeed on `main` (logging `/usr/bin/skopeo --version` and mirroring all 3 images).
