@@ -54,7 +54,7 @@ if str(REPO_ROOT) not in sys.path:
 CONF_SHA256 = 'd323a0707a56a7ea1963b951f06ec4bbcfc2e9af93920538a5b5acb9e6343ae0'
 BUILD_CONF_SHA256 = '991b157e0fa61b16ceafffd5085173c440503fee1feb3a20c8301e78497a4ca6'
 PRELOAD_SHA256 = '7f5b641b29fa5318294baa22311513e5f55cc892b981f26936fffc34c5c8ab2a'
-EGRESS_SHIM_SHA256 = 'f896b4a197b96cd06b1499f6f3efd7a1c9bf01227848e25eca8685ed3e978a46'
+EGRESS_SHIM_SHA256 = 'dbe89963192f5470f17c264f0aa14b6b8efe89a8117ba3e7c26fcd3c81cbd421'
 RELAY_EGRESS_MOUNT_TARGET = '/run/egress'
 EGRESS_SHIM_MOUNT_TARGET = '/opt/egress-shim'
 EGRESS_SHIM_ENTRY = EGRESS_SHIM_MOUNT_TARGET + '/launch.mjs'
@@ -122,18 +122,18 @@ TREEHASH_SOURCE = REPO_ROOT / 'tools' / 'dashboard' / 'treehash.py'
 DOCS_DIR = 'apps/dashboard/svelte-docs'
 APP_REL = ('apps', 'dashboard')
 
-# No box has a network (operator decision, "refuse networked steps for now"). The pasta network had no outbound filter (three independent reviews, and supervised run 6g showed a box reaching the
-# host); a common egress relay, shared with the opencode sandboxes, is planned separately (docs/prds/prd_l1.md) and lands in a later PR. Until it does, no networked step runs: the three steps that
-# had the pasta network (`resolve`, `refresh-install`, `canary-pasta`) are not in the step table and are refused by name here, the guard admits `--network=none` and nothing else (a build included),
-# `box.py image build` and `box.py refresh-docs` refuse before they start, and there is no flag or environment variable that re-enables any of it. Nothing of the pasta machinery (outbound
-# binding, the default-route detection, the canary's pasta box and its wildcard listener) is kept in THIS file: the relay PR will bring the network it needs, and a network of this lane is a thing to be built
-# and reviewed again, not to be found here. images.py (S1) no longer names a build network or pulls a base: its build is `--network=none` and its `CanaryListener` is started by nothing. The refusals here do not
-# depend on that and stay until the relay PR replaces them: the word images.py used to write (`IMAGE_BUILD_NETWORK`) is refused by `refuse_networked_build` and the guard, `pull` is refused by the guard and by
-# `check_host_podman`, and `HostRunner.canary_listener` (the pinned listener images.py's class asks for) runs no code but that one.
+# Direct network access is refused; reviewed egress relay paths are permitted (docs/prds/prd_l1.md).
+# The pasta network had no outbound filter (three independent reviews, and supervised run 6g showed a box reaching
+# the host), so every box runs with `--network=none`. Relayed steps (`resolve`, `refresh-install`, `canary-relay`)
+# reach only their closed per-step allowlists through a confined Placement 4-D `oc_egress` relay over a mounted
+# Unix socket and pinned loopback shim, and `box.py image build` uses a `--network=none` build-shim container whose
+# pinned netns FD (`--network=ns:/proc/self/fd/<fd>`) is the only non-`none` build network the guard admits.
+# Direct pasta, `canary-pasta`, `pull`, `IMAGE_BUILD_NETWORK`, and unrecorded `ns:` networks remain refused with
+# one message; no flag or environment variable re-enables direct box networking.
 NETWORK_NONE = '--network=none'
 NETWORKED_STEPS = ('canary-pasta',)
-NETWORKED_REFUSAL = ('no networked step runs until the egress relay lands (docs/prds/prd_l1.md): the pasta network has no outbound filter, so a box with a network could reach the host and its '
-                     'services; every box runs with --network=none for now')
+NETWORKED_REFUSAL = ('direct network access is refused; reviewed egress relay paths are permitted (docs/prds/prd_l1.md): '
+                     'the pasta network has no outbound filter, so boxes run with --network=none')
 
 
 def refuse_networked(what=''):
@@ -893,7 +893,7 @@ def _open_build_netns_fds(key, pid, host_netns_id):
     proc_ns_path = f'{PROC_PREFIX}{pid}{NETNS_SUFFIX}'
     try:
         try:
-            pidfd = os.pidfd_open(pid, os.PIDFD_NONBLOCK)
+            pidfd = os.pidfd_open(pid, 0)
             netns_fd = os.open(key, os.O_RDONLY | os.O_CLOEXEC)
             fst = os.fstat(netns_fd)
             st = os.stat(key)
@@ -1832,8 +1832,8 @@ def _read_only(table, *, targets=None):
 
 
 def _check_pull():
-    """No pull: it fetches from a registry (and with a caller-chosen `http_proxy`, from anywhere) on the host's network. images.py pulled its base by digest; its build is refused until the egress relay lands, so nothing asks."""
-    guard_refuse(NETWORKED_REFUSAL + ' (asked for: pull; a pull fetches from a registry, and no host call fetches until the relay lands)')
+    """No pull: direct host registry pulls are refused in this lane; trusted digest-pinned bases are stocked outside box.py."""
+    guard_refuse(NETWORKED_REFUSAL + ' (asked for: pull; direct host registry pulls are refused in this lane)')
 
 
 def _check_tag(tail, name):

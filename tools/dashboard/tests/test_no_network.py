@@ -1017,7 +1017,7 @@ class NoProductFileWritesANetworkWordButTheOnesListed(BoundedTestCase):
         'images.py': {'--network=none'},
         'gate.py': {'--network'},
     }
-    PIECES = (re.compile(r'^no networked step runs until the egress relay lands \(docs/prds/prd_l1\.md\)'), re.compile(r'every box runs with --network=none for now$'),
+    PIECES = (re.compile(r'^direct network access is refused; reviewed egress relay paths are permitted \(docs/prds/prd_l1\.md\)'), re.compile(r'so boxes run with --network=none$'),
               re.compile(r'^[ (`]*(build )?--network=$'), re.compile(r'^ --network words: exactly one, '), re.compile(r'^a build reads one Containerfile from a file'))
     NETWORK_WORD = re.compile(r'--net(work)?\b|pasta|slirp4netns')
 

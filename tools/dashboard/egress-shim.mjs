@@ -29,66 +29,62 @@ function ensureRelaySocket() {
   }
 }
 
-function startShimServer(avoidPort = 0, attempt = 0) {
-  const active = new Set();
-  let connCount = 0;
+function handleShimConnection(state, client) {
+  if (state.connCount >= MAX_CONNS) {
+    client.destroy();
+    return;
+  }
+  state.connCount += 1;
+  const upstream = net.createConnection({ path: RELAY_SOCK, allowHalfOpen: true });
+  state.active.add(client);
+  state.active.add(upstream);
 
-  const server = net.createServer({ allowHalfOpen: true }, (client) => {
-    if (connCount >= MAX_CONNS) {
-      client.destroy();
-      return;
-    }
-    connCount += 1;
-    const upstream = net.createConnection({ path: RELAY_SOCK, allowHalfOpen: true });
-    active.add(client);
-    active.add(upstream);
-
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      connCount = Math.max(0, connCount - 1);
-      active.delete(client);
-      active.delete(upstream);
-      client.destroy();
-      upstream.destroy();
-    };
-
-    client.setTimeout(IDLE_MS, finish);
-    upstream.setTimeout(IDLE_MS, finish);
-    client.on('error', finish);
-    upstream.on('error', finish);
-
-    let clientClosed = false;
-    let upstreamClosed = false;
-    const checkClosed = () => {
-      if (clientClosed && upstreamClosed) finish();
-    };
-    client.on('close', () => {
-      clientClosed = true;
-      checkClosed();
-    });
-    upstream.on('close', () => {
-      upstreamClosed = true;
-      checkClosed();
-    });
-
-    client.pipe(upstream);
-    upstream.pipe(client);
-  });
-
-  const closeAll = () => {
-    for (const sock of active) {
-      sock.destroy();
-    }
-    active.clear();
-    try {
-      server.close();
-    } catch {
-      // ignore close errors during teardown
-    }
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    state.connCount = Math.max(0, state.connCount - 1);
+    state.active.delete(client);
+    state.active.delete(upstream);
+    client.destroy();
+    upstream.destroy();
   };
 
+  client.setTimeout(IDLE_MS, finish);
+  upstream.setTimeout(IDLE_MS, finish);
+  client.on('error', finish);
+  upstream.on('error', finish);
+
+  let clientClosed = false;
+  let upstreamClosed = false;
+  const onHalfClose = (which) => {
+    if (which === 'client') {
+      clientClosed = true;
+    } else {
+      upstreamClosed = true;
+    }
+    if (clientClosed && upstreamClosed) finish();
+  };
+  client.on('close', () => onHalfClose('client'));
+  upstream.on('close', () => onHalfClose('upstream'));
+
+  client.pipe(upstream);
+  upstream.pipe(client);
+}
+
+function closeShimServer(state, server) {
+  for (const sock of state.active) {
+    sock.destroy();
+  }
+  state.active.clear();
+  try {
+    server.close();
+  } catch {
+    // ignore close errors during teardown
+  }
+}
+
+function listenShimServer(server, closeAll, avoidPort, attempt) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -112,6 +108,15 @@ function startShimServer(avoidPort = 0, attempt = 0) {
   });
 }
 
+function startShimServer(avoidPort = 0, attempt = 0) {
+  const state = { active: new Set(), connCount: 0 };
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
+    handleShimConnection(state, client);
+  });
+  const closeAll = () => closeShimServer(state, server);
+  return listenShimServer(server, closeAll, avoidPort, attempt);
+}
+
 function directTcpProbe(host, port) {
   return new Promise((resolve) => {
     const sock = net.createConnection({ host, port });
@@ -126,6 +131,20 @@ function directTcpProbe(host, port) {
     sock.once('connect', () => done('connected'));
     sock.once('error', (err) => done(err.code || 'error'));
   });
+}
+
+function parseConnectResponse(buf) {
+  const sep = buf.indexOf('\r\n\r\n');
+  if (sep === -1) {
+    return 'malformed';
+  }
+  const head = buf.slice(0, sep);
+  const body = buf.slice(sep + 4);
+  const statusLine = head.split('\r\n', 1)[0];
+  if (statusLine === 'HTTP/1.1 403 Forbidden' && body === 'egress denied\n') {
+    return 'uniform_403';
+  }
+  return `unexpected:${statusLine.replaceAll(/[^\x20-\x7e]/g, '?').slice(0, 48)}`;
 }
 
 function proxyConnectProbe(shimPort, target) {
@@ -148,21 +167,7 @@ function proxyConnectProbe(shimPort, target) {
       buf += chunk.toString('latin1');
       if (buf.length > 4096) done('oversize');
     });
-    sock.once('end', () => {
-      const sep = buf.indexOf('\r\n\r\n');
-      if (sep === -1) {
-        done('malformed');
-        return;
-      }
-      const head = buf.slice(0, sep);
-      const body = buf.slice(sep + 4);
-      const statusLine = head.split('\r\n', 1)[0];
-      if (statusLine === 'HTTP/1.1 403 Forbidden' && body === 'egress denied\n') {
-        done('uniform_403');
-      } else {
-        done(`unexpected:${statusLine.replace(/[^\x20-\x7e]/g, '?').slice(0, 48)}`);
-      }
-    });
+    sock.once('end', () => done(parseConnectResponse(buf)));
   });
 }
 
@@ -179,10 +184,10 @@ async function runCanary(portArg, hostIp) {
   ensureRelaySocket();
   const { port: shimPort, closeAll } = await startShimServer(canaryPort);
   try {
-    const nics = Object.keys(os.networkInterfaces()).sort().join(' ');
+    const nics = Object.keys(os.networkInterfaces()).sort((a, b) => a.localeCompare(b)).join(' ');
     let label = '';
     try {
-      label = fs.readFileSync('/proc/self/attr/current', 'utf8').replace(/\0/g, '').trim();
+      label = fs.readFileSync('/proc/self/attr/current', 'utf8').replaceAll('\0', '').trim();
     } catch {
       label = '';
     }
@@ -230,7 +235,7 @@ async function runCanary(portArg, hostIp) {
 }
 
 async function runExec(cmd, args) {
-  if (!cmd || !cmd.startsWith('/')) {
+  if (!cmd?.startsWith('/')) {
     process.stderr.write('egress-shim: command must be an absolute path\n');
     process.exit(2);
   }
@@ -287,7 +292,9 @@ async function main() {
   process.exit(2);
 }
 
-main().catch((err) => {
-  process.stderr.write(`egress-shim: ${err && err.message ? err.message : String(err)}\n`);
+try {
+  await main();
+} catch (err) {
+  process.stderr.write(`egress-shim: ${err?.message || String(err)}\n`);
   process.exit(1);
-});
+}

@@ -4253,9 +4253,9 @@ class StepsAndOci(Base):
         networked = dataclasses.replace(box.STEPS['mcp'], network='pasta')
         spec = box.RunSpec('pasta', IMAGE_ID, ('/opt/node/bin/node',))
         with mock.patch.dict(box.STEPS, {'pasta': networked}):
-            with self.assertRaisesRegex(box.BoxError, 'no networked step runs'):
+            with self.assertRaisesRegex(box.BoxError, 'direct network access is refused'):
                 box.build_run_args(spec, session='1' * 32)
-            with self.assertRaisesRegex(box.BoxError, 'no networked step runs'):
+            with self.assertRaisesRegex(box.BoxError, 'direct network access is refused'):
                 box.check_run_args(['create'], step='pasta', session='1' * 32)
         with mock.patch.dict(box.STEPS, {'unshaped': box.STEPS['mcp']}):
             with self.assertRaisesRegex(box.BoxError, 'command is not of the shape the unshaped step allows'):
