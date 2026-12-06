@@ -1,6 +1,6 @@
 """Test exact-revision admission and the publisher's untrusted boundaries."""
 
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO, StringIO
@@ -20,10 +20,12 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools' / 'ci'))
 
 import core_coverage as wheel
+import sonar_c as native_c
 import sonar_checkout as checkout
 import sonar_cloud as cloud
 import sonar_coverage as coverage
 from sonar_exec import PublishError, capture
+import sonar_go as go
 import sonar_http as http
 import sonar_publish as publish
 import sonar_sandbox as sandbox
@@ -38,6 +40,11 @@ SINCE = datetime(2026, 11, 21, 19, 12, 1, tzinfo=timezone.utc)
 REVISION = checkout.Revision(HEAD, BASE, 36, 'fix/readme', 'fork/opencode-sandbox')
 COUNTS = {'lines_to_cover': 1, 'uncovered_lines': 0, 'conditions_to_cover': 2, 'uncovered_conditions': 1}
 PATH = 'core.py'
+
+
+def assert_context_refused(test, manager, reason):
+    with ExitStack() as stack:
+        test.assertRaisesRegex(PublishError, reason, stack.enter_context, manager)
 
 
 class TrustAnchorTransportTest(unittest.TestCase):
@@ -416,7 +423,8 @@ class CoverageTest(unittest.TestCase):
                 yield Mock()
 
             opts = SimpleNamespace(head=HEAD, base=BASE, pr=None, publisher=HEAD, prepare_only=True)
-            with patch.object(checkout, 'resolve', return_value=REVISION), \
+            with patch.object(coverage, 'GENERIC_COHORTS', ()), \
+                    patch.object(checkout, 'resolve', return_value=REVISION), \
                     patch.object(checkout, 'checkout', return_value=(tree, {}, BASE)), \
                     patch.object(cloud, 'download', return_value=b'wheel'), \
                     patch.object(sandbox, 'measurement_inputs'), \
@@ -438,7 +446,8 @@ class CoverageTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'sonar-project.properties').touch()
-            with patch.object(checkout, 'resolve', return_value=REVISION), \
+            with patch.object(coverage, 'GENERIC_COHORTS', ()), \
+                    patch.object(checkout, 'resolve', return_value=REVISION), \
                     patch.object(checkout, 'checkout', return_value=(root, {}, BASE)), \
                     self.assertRaisesRegex(PublishError, 'analyzed tree has its own'):
                 publish.publish(opts, root, (None, None), b'config')
@@ -484,6 +493,11 @@ class CoverageTest(unittest.TestCase):
             self.assertEqual(receipt['new_coverable'], 1)
             self.assertNotEqual(receipt['generic_report_sha256'], receipt['report_sha256'])
             self.assertEqual(receipt['identity']['generic'][0]['assets'], dict(measure.call_args.kwargs['assets'].digests))
+            measurement = root / sandbox.MEASUREMENT_SCRATCH
+            self.assertEqual(measure.call_args.args[:3],
+                             (root / 'source', measurement / 'tooling', measurement / sandbox.MEASURE_STORE))
+            self.assertEqual(measure.call_args.kwargs['scanner_inputs'], (root / 'scan',))
+            self.assertEqual(measure.call_args.kwargs['trusted_settings'], b'trusted shared settings')
 
     def test_active_attended_rechecks_report_identity_after_the_prompt(self):
         @contextmanager
@@ -723,29 +737,42 @@ class BootstrapTest(unittest.TestCase):
                 else:
                     self.assertEqual(fetch.call_args.args[-1], '.sonarcloud.properties')
 
-    def test_legacy_bootstrap_imports_coverage_from_the_reviewed_staged_modules(self):
+    def test_bootstrap_imports_coverage_from_the_reviewed_staged_modules(self):
         checkout_root = Path(__file__).resolve().parents[1]
         code = '''
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-checkout, staging = map(Path, sys.argv[1:])
+checkout, staging = map(Path, sys.argv[1:3])
+active = sys.argv[3] == 'active'
 sys.path.insert(0, str(checkout / 'tools' / 'ci'))
 import sonar_publish
 
 assert 'sonar_coverage' not in sys.modules
-sonar_publish.publisher_blob = lambda repo, _, path: (repo / path).read_bytes()
+def read_blob(repo, _, path):
+    data = (repo / path).read_bytes()
+    if not active and path == 'tools/ci/sonar_coverage.py':
+        data += b'\\nGENERIC_COHORTS = ()\\n'
+    return data
+
+sonar_publish.publisher_blob = read_blob
 config = sonar_publish.stage_modules(staging, SimpleNamespace(checkout=checkout, publisher='a' * 40))
-assert Path(sys.modules['sonar_coverage'].__file__).parent == staging
-assert config == (checkout / '.sonarcloud.properties').read_bytes() + (
-    b'\\nsonar.sca.enabled=false\\nsonar.scm.exclusions.disabled=true\\n'
-)
+coverage = sys.modules['sonar_coverage']
+assert Path(coverage.__file__).parent == staging
+if active:
+    assert config is None and len(coverage.generic_paths()) == 19
+    assert len(coverage.generic_asset_digests()) == 7
+else:
+    assert config == (checkout / '.sonarcloud.properties').read_bytes() + (
+        b'\\nsonar.sca.enabled=false\\nsonar.scm.exclusions.disabled=true\\n'
+    )
 '''
-        with TemporaryDirectory(prefix='publisher-bootstrap-') as directory:
-            status, _out, errors = capture([sys.executable, '-IB', '-c', code, str(checkout_root), directory],
-                                           cwd=checkout_root, env={}, limit=4096)
-            self.assertEqual(status, 0, errors.decode('utf-8', 'replace'))
+        for mode in ('active', 'legacy'):
+            with self.subTest(mode=mode), TemporaryDirectory(prefix='publisher-bootstrap-') as directory:
+                status, _out, errors = capture([sys.executable, '-IB', '-c', code, str(checkout_root), directory, mode],
+                                               cwd=checkout_root, env={}, limit=4096)
+                self.assertEqual(status, 0, errors.decode('utf-8', 'replace'))
 
     def test_caller_environment_is_cleared_before_network_boundary(self):
         options = SimpleNamespace(checkout=Path.cwd(), publisher=HEAD)
@@ -824,6 +851,7 @@ class SandboxTest(unittest.TestCase):
         store = Mock(spec=sandbox.Store)
         store.invoke.side_effect = PublishError('output limit')
         store.require.return_value = b''
+        store.remove_container.side_effect = lambda: sandbox.Store.remove_container(store)
         with self.assertRaises(PublishError):
             sandbox.Store.run(store, 'image', ['--network=none'], ['-ec', 'unused'],
                               limit=8, timeout=1)
@@ -1081,7 +1109,7 @@ class SandboxTest(unittest.TestCase):
             source_root.mkdir()
             # The copied tree holds a file that the pattern `test_*.py` matches, were the shell to expand it.
             (tools / 'tar').write_text('#!/bin/sh\nprev=\nfor a; do [ "$a" = . ] && touch "$prev"; prev=$a; done\n'
-                                       'case "$*" in *-xf*) touch "$2/test_a.py";; esac\n')
+                                       'case "$*" in *-xf*) touch "$2/test_a.py" && chmod 0644 "$2/test_a.py";; esac\n')
             (tools / 'python').write_text('#!/bin/sh\nmkdir -p "$3/bin"\ncp "$0.log" "$3/bin/python"\n')
             (tools / 'python.log').write_text(f'#!/bin/sh\nprintf "%s|" "$@" >>{root}/calls\nstat -c %a test_a.py >>{root}/calls\n')
             for tool in tools.iterdir():
@@ -1287,7 +1315,8 @@ class BaselineTest(unittest.TestCase):
         ):
             old = {'head': BASE, 'identity': identity, 'policy': {'gate': 1},
                    'result': {'analysis': ANALYSIS, 'measures': measures}}
-            with self.subTest(name), patch.object(state, 'read_baseline', return_value=old):
+            with self.subTest(name), patch.object(state, 'read_baseline', return_value=old), \
+                    patch.object(coverage, 'GENERIC_COHORTS', ()):
                 if accepted:
                     publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
                 else:
@@ -1301,6 +1330,7 @@ class BaselineTest(unittest.TestCase):
         remote = Mock()
         remote.latest_main.return_value = (ANALYSIS, BASE, SINCE)
         with patch.object(state, 'read_baseline', return_value=old), \
+                patch.object(coverage, 'GENERIC_COHORTS', ()), \
                 patch.dict(wheel.CORES, {PATH: 'suite'}, clear=True), \
                 patch.object(wheel, 'INCLUDE', (PATH,)):
             publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
@@ -1309,6 +1339,725 @@ class BaselineTest(unittest.TestCase):
             remote.latest_main.return_value = ('later-analysis', BASE, SINCE)
             with self.assertRaises(PublishError):
                 publish.verify_baseline(remote, checkout, REVISION, (None, None), identity, {'gate': 1})
+
+
+class GoAdapterTest(unittest.TestCase):
+    """Small synthetic profile and store contracts for the shared-reader Go adapter."""
+
+    SOURCE = b'package main\nfunc main() {\n\ta(); b()\n\tc()\n}\n'
+    PATH = 'docs/prds/spikes/e1/clients/go_tls.go'
+    SOURCE_NAME = 'go_tls.go'
+    ASSET_PATH = 'tests/go-tls-coverage/go_tls_test.go'
+    HEADER = b'OC-GO-COVERPROFILE 1\nmode: set\n'
+    PREFIX = b'coverage.invalid/oc-sandbox/go_tls.go:'
+    BLOCKS = (b'3.2,3.6 2', b'3.7,3.10 1', b'4.2,5.1 1')
+    INVENTORY_SLOT = '^$'
+    TEST_SLOT = '^TestBoth$'
+    INPUT_SHAPE = 'Invalid or oversized'
+
+    @classmethod
+    def profile(cls, counts):
+        return cls.HEADER + b''.join(cls.PREFIX + block + b' ' + hit + b'\n'
+                                     for block, hit in zip(cls.BLOCKS, counts, strict=True))
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.asset = (Path(__file__).resolve().parents[1] / self.ASSET_PATH).read_bytes()
+        self.source = Mock(return_value=self.SOURCE)
+        self.read_asset = Mock(return_value=self.asset)
+
+    def store(self, counts=(b'1', b'1', b'1')):
+        return Mock(root=self.root / 'measure-go-store',
+                    require=Mock(side_effect=[b'', (go.IMAGE_INSPECT + '\n').encode('ascii')]),
+                    run=Mock(side_effect=[(0, self.profile((b'0',) * 3), b''), (0, self.profile(counts), b'')]))
+
+    @staticmethod
+    def mounts(options):
+        source, resolver = (options[index + 1] for index, value in enumerate(options) if value == '-v')
+        return Path(source.split(':', 1)[0]), Path(resolver.split(':', 1)[0])
+
+    def measure(self, store):
+        return go.measure(store, self.source, self.read_asset)
+
+    def test_shared_reader_stages_only_the_fixed_inputs(self):
+        store = self.store()
+        stage = None
+        revised = self.SOURCE + b'// changed analyzed bytes outside the denominator\n'
+        self.source.return_value = revised
+        reports = iter(store.run.side_effect)
+
+        def measured(_image, options, _entry, **_limits):
+            nonlocal stage
+            stage, resolver = self.mounts(options)
+            self.assertEqual({file.name: file.read_bytes() for file in stage.iterdir()},
+                             {'go.mod': go.MODULE, self.SOURCE_NAME: revised, 'go_tls_test.go': self.asset})
+            self.assertEqual(resolver.read_bytes(), b'')
+            return next(reports)
+
+        store.run.side_effect = measured
+        with patch.object(go, 'open_directory', wraps=go.open_directory) as opened:
+            rows = self.measure(store)
+        self.assertEqual(rows, {self.PATH: [(3, True, 0, 0), (4, True, 0, 0)]})
+        self.source.assert_called_once_with(self.PATH, 4096)
+        self.read_asset.assert_called_once_with(self.ASSET_PATH)
+        first, second, *censuses = (record.args for record in opened.call_args_list)
+        self.assertEqual(first, (stage.parent, None, 'Go coverage scratch'))
+        self.assertEqual((second[0], second[2]), ('src', 'Go coverage stage'))
+        self.assertIs(type(second[1]), int)
+        self.assertEqual(len(censuses), 8)
+        stage_fd = censuses[1][1]
+        self.assertIs(type(stage_fd), int)
+        self.assertNotEqual(stage_fd, second[1])
+        self.assertEqual(censuses, [
+            ('.', second[1], 'Go coverage census'), ('.', stage_fd, 'Go coverage census'),
+        ] * 4)
+        self.assertFalse(stage.exists())
+
+        acquisition, identification = store.require.call_args_list
+        self.assertEqual(acquisition.args, ('pull', '--quiet', '--platform=linux/amd64',
+                                            f'--authfile={store.root}/auth.json', go.IMAGE))
+        self.assertEqual(acquisition.kwargs, {'timeout': 360, 'limit': 131_072})
+        self.assertEqual(identification.args[:3], ('image', 'inspect', go.IMAGE))
+        self.assertEqual(identification.kwargs, {'timeout': 30, 'limit': 4096})
+        slots = (self.INVENTORY_SLOT, self.TEST_SLOT)
+        for record, slot in zip(store.run.call_args_list, slots, strict=True):
+            image, options, entry = record.args
+            self.assertEqual((image, entry), (go.IMAGE, ('-ec', go.RUN, 'go-coverage', slot)))
+            user = f'{os.getuid()}:{os.getgid()}'
+            self.assertEqual(record.kwargs, {'timeout': 130, 'limit': 32_768, 'user': user})
+            self.assertLessEqual({'--network=none', '--userns=keep-id', '--http-proxy=false',
+                                  '--env=GOPROXY=off', '--env=CGO_ENABLED=0',
+                                  '--tmpfs=/go-coverage-tmp:rw,nosuid,nodev,size=1g,mode=0700,U',
+                                  '--env=TMPDIR=/go-coverage-tmp', '--env=GOCACHE=/go-coverage-tmp/go-build',
+                                  '--env=GOMODCACHE=/go-coverage-tmp/go-mod', '--env=GOPATH=/go-coverage-tmp/go-path'},
+                                 set(options))
+            self.assertIn(f'{stage}:/src:ro,Z', options)
+            self.assertIn(f'{stage.parent / "resolv.conf"}:/etc/resolv.conf:ro,Z', options)
+
+    def test_synthetic_opposite_declines_preserve_row_ownership(self):
+        for hits, flags in (((b'1', b'0', b'1'), (False, True)), ((b'1', b'1', b'0'), (True, False))):
+            with self.subTest(missing=flags):
+                self.assertEqual(self.measure(self.store(hits)),
+                                 {self.PATH: [(3, flags[0], 0, 0), (4, flags[1], 0, 0)]})
+
+    def test_profile_framing_and_exact_inventory_refusals(self):
+        full = self.profile((b'1',) * 3)
+        inventory = self.profile((b'0',) * 3)
+        row = full.splitlines(keepends=True)[-1]
+        for bad, reason in (
+            (full[:-1], 'framing'), (bytearray(full), 'framing'), (full + b'x' * 4096, 'framing'),
+            (full.replace(b'coverage.invalid', b'wrong.invalid'), 'Malformed'),
+            (full.replace(b'3.6 2 1', b'3.6 2 2'), 'Malformed'),
+            (full.replace(b'3.2,3.6', b'3.2,3.2'), 'Out-of-range'),
+            (full.replace(b'3.2,3.6', b'3.2,7.1'), 'Out-of-range'),
+            (full.replace(b'3.2,3.6', b'3.2,3.99'), 'Out-of-range'),
+            (full.replace(b'3.2,3.6', b'3.99,5.1'), 'Out-of-range'),
+            (full + row, 'Duplicate'), (self.HEADER + row * 65, 'Too many Go coverage blocks'),
+            (full.replace(b'4.2,5.1', b'3.8,5.1'), 'Overlapping'),
+            (full.replace(b'3.6 2 1', b'3.6 512 1'), 'Too many Go coverage statements'),
+            (full.replace(b'3.6 2', b'3.6 1').replace(b'3.10 1', b'3.10 2'), 'compiler inventory'),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PublishError, reason):
+                go.native_rows(self.SOURCE, inventory, bad)
+        store = self.store()
+        store.run.side_effect = [(0, full, b'')]
+        with self.assertRaisesRegex(PublishError, 'inventory contains a hit'):
+            self.measure(store)
+        self.assertEqual(store.run.call_count, 1)
+
+    def test_byte_projection_and_source_refusals(self):
+        inventory = self.profile((b'0',) * 3)
+        for bad in (b'\n' * 4097, b'\xff\n', b'x\r\n', b'x\x00\n', b'x'):
+            with self.subTest(source=bad[:10]), self.assertRaises(PublishError):
+                go.native_rows(bad, inventory, inventory)
+        for source, expected in ((b'// comment\n', 'comment-only'), (b'{}\n', 'no eligible lines')):
+            row = self.HEADER + self.PREFIX + f'1.1,1.{len(source)} 1 '.encode('ascii')
+            with self.subTest(source=source), self.assertRaisesRegex(PublishError, expected):
+                go.native_rows(source, row + b'0\n', row + b'1\n')
+        source = 'print("é//", `/* text */`, \'/\') // inline\n'.encode()
+        row = self.HEADER + self.PREFIX + f'1.1,1.{len(source)} 1 '.encode('ascii')
+        self.assertEqual(go.native_rows(source, row + b'0\n', row + b'1\n'), [(1, True, 0, 0)])
+
+    def test_preconditions_refuse_before_tool_or_stage_use(self):
+        store = self.store()
+        store.root = self.root / 'measure-store'
+        with self.assertRaisesRegex(PublishError, 'dedicated measurement'):
+            self.measure(store)
+        store.root = self.root / 'measure-go-store'
+        for function in ('getuid', 'getgid'):
+            with patch.object(go.os, function, return_value=0), self.assertRaisesRegex(PublishError, 'non-root'):
+                self.measure(store)
+        for asset in (b'', bytearray(self.asset), b'changed', b'x' * 32_769):
+            self.read_asset.return_value = asset
+            with self.subTest(asset_length=len(asset)), self.assertRaisesRegex(PublishError, 'companion differs'):
+                self.measure(store)
+        self.read_asset.return_value = self.asset
+        for content in ('not bytes', b'', b'x' * 4097):
+            self.source.return_value = content
+            with self.subTest(source_type=type(content)), self.assertRaisesRegex(PublishError, 'invalid or oversized bytes'):
+                self.measure(store)
+        self.source.side_effect = OSError('synthetic read failure')
+        with self.assertRaisesRegex(PublishError, 'input custody'):
+            self.measure(store)
+        self.assertEqual(store.mock_calls, [])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_identity_run_or_final_pin_never_returns_rows(self):
+        store = self.store()
+        store.require.side_effect = [b'', b'wrong image']
+        with self.assertRaisesRegex(PublishError, 'image identity'):
+            self.measure(store)
+        store.run.assert_not_called()
+        store = self.store()
+        store.run.side_effect = [(124, b'', b'synthetic timeout')]
+        with self.assertRaisesRegex(PublishError, 'slot failed'):
+            self.measure(store)
+        self.assertEqual(store.run.call_count, 1)
+        store = self.store()
+        store.check_pins.side_effect = [None] * 4 + [PublishError('synthetic final pin refusal')]
+        with self.assertRaisesRegex(PublishError, 'final pin refusal'):
+            self.measure(store)
+
+    def test_stage_readback_refuses_directory_resolver_shape_and_bytes(self):
+        def replace_directory(stage, _resolver):
+            stage.rename(stage.parent / 'prior')
+            stage.mkdir()
+
+        for mutate, reason in (
+            (replace_directory, 'stage directory changed'),
+            (lambda _stage, resolver: resolver.write_bytes(b'x'), self.INPUT_SHAPE),
+            (lambda stage, _resolver: (stage / 'extra.go').touch(), 'stage file inventory differs'),
+            (lambda stage, _resolver: (stage / self.SOURCE_NAME).write_bytes(b'x' * len(self.SOURCE)), 'stage bytes differ'),
+        ):
+            with self.subTest(reason=reason):
+                store = self.store()
+
+                def run(_image, options, _entry, **_limits):
+                    mutate(*self.mounts(options))
+                    return 0, self.profile((b'0',) * 3), b''
+
+                store.run.side_effect = run
+                with self.assertRaisesRegex(PublishError, reason):
+                    self.measure(store)
+                self.assertEqual(store.run.call_count, 1)
+
+    def assert_refuses_after_first_profile(self, mutate, reason):
+        store = self.store()
+        outputs = iter(store.run.side_effect)
+
+        def run(_image, options, _entry, **_limits):
+            if store.run.call_count == 1:
+                mutate(*self.mounts(options))
+            return next(outputs)
+
+        store.run.side_effect = run
+        with self.assertRaisesRegex(PublishError, reason):
+            self.measure(store)
+        self.assertEqual(store.run.call_count, 1)
+
+    def test_go_stage_requires_private_modes_and_closed_scratch(self):
+        for name, mutate, reason in (
+            ('scratch mode', lambda stage, _: stage.parent.chmod(0o750), 'stage directory mode'),
+            ('source dir mode', lambda stage, _: stage.chmod(0o750), 'stage directory mode'),
+            ('resolver mode', lambda _, resolver: resolver.chmod(0o640), self.INPUT_SHAPE),
+            ('source mode', lambda stage, _: (stage / self.SOURCE_NAME).chmod(0o640), self.INPUT_SHAPE),
+            ('extra parent leaf', lambda stage, _: (stage.parent / 'extra').touch(), 'scratch inventory differs'),
+        ):
+            with self.subTest(name=name):
+                self.assert_refuses_after_first_profile(mutate, reason)
+
+    def test_go_stage_rejects_a_different_owner(self):
+        fstat = os.fstat
+        for target, reason in (
+            ('scratch', 'stage directory mode or owner'),
+            ('src', 'stage directory mode or owner'),
+            (self.SOURCE_NAME, self.INPUT_SHAPE),
+        ):
+            with self.subTest(target=target):
+                changed_inode = None
+
+                def mark(stage, _resolver):
+                    nonlocal changed_inode
+                    filename = stage.parent if target == 'scratch' else stage
+                    if target == self.SOURCE_NAME:
+                        filename /= target
+                    changed_inode = filename.stat().st_ino
+
+                def changed_owner(descriptor):
+                    info = fstat(descriptor)
+                    if info.st_ino != changed_inode:
+                        return info
+                    fields = {name: getattr(info, name) for name in dir(info) if name.startswith('st_')}
+                    fields['st_uid'] += 1
+                    return SimpleNamespace(**fields)
+
+                with patch.object(go.os, 'fstat', side_effect=changed_owner):
+                    self.assert_refuses_after_first_profile(mark, reason)
+
+    def test_stage_census_checks_and_closes_the_fresh_descriptor(self):
+        foreign = self.root / 'foreign'
+        foreign.mkdir(mode=0o700)
+        original = go.open_directory
+        opened = []
+
+        def open_candidate(name, parent, what):
+            if name != '.':
+                return original(name, parent, what)
+            probe = original(foreign, None, what)
+            opened.append(probe)
+            return probe
+
+        store = self.store()
+        with patch.object(go, 'open_directory', side_effect=open_candidate):
+            with self.assertRaisesRegex(PublishError, 'stage directory changed'):
+                self.measure(store)
+        store.require.assert_not_called()
+        store.run.assert_not_called()
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
+    def test_same_byte_stage_entry_replacement_is_refused(self):
+        original = os.stat
+
+        def swapped(name, *args, **kwargs):
+            parent = kwargs.get('dir_fd')
+            if name == self.SOURCE_NAME and parent is not None:
+                os.rename(name, 'prior.go', src_dir_fd=parent, dst_dir_fd=parent)
+                go.stage_input(parent, name, self.SOURCE)
+            return original(name, *args, **kwargs)
+
+        store = self.store()
+        with patch.object(go.os, 'stat', side_effect=swapped), self.assertRaisesRegex(PublishError, 'changed while reading'):
+            self.measure(store)
+        self.assertEqual(store.mock_calls, [])
+
+
+class TestBaselineLimit(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory()))
+        self.directory, self.fd = self.enterContext(state.state_directory(self.home))
+        self.target = self.directory / 'main.json'
+
+    def record(self, document):
+        state.record_baseline(self.directory, self.fd, document)
+
+    def read(self):
+        return state.read_baseline(self.directory, self.fd)
+
+    def test_doubled_active_main_receipt_roundtrips_below_the_fixture_ceiling(self):
+        repo = Path(__file__).resolve().parents[1]
+        measured, empty = wheel.measured_files(repo)
+        native = coverage.generic_paths()
+        self.assertEqual(len(native), 19)
+        self.assertFalse((measured | empty) & native)
+        originals = measured | empty | native
+        names = originals | {f'grown/{name}' for name in originals}
+        self.assertEqual(len(names), 2 * len(originals))
+        config = (repo / publish.PUBLISHER_SETTINGS).read_bytes()
+        identity = sandbox.coverage_identity('publisher', BASE, config)
+        self.assertEqual(len(identity['generic']), 3)
+        assets = {path: digest for cohort in identity['generic'] for path, digest in cohort['assets'].items()}
+        self.assertEqual(len(assets), 7)
+        self.assertEqual(assets, coverage.generic_asset_digests())
+        self.assertCountEqual(assets, publish.PUBLISHER_ASSETS)
+        self.assertEqual({path for cohort in identity['generic'] for path in cohort['paths']}, native)
+        policy = {'gate': '1', 'conditions': [['new_coverage', 'LT', '100'], ['new_violations', 'GT', '0']],
+                  'settings': [{'key': 'sonar.leak.period', 'value': 'previous_version'}]}
+        result = {'task': TASK, 'analysis': ANALYSIS, 'gate': 'ERROR', 'new_coverage': None, 'check': None,
+                  'date': SINCE.isoformat(), 'measures': dict.fromkeys(names, dict.fromkeys(COUNTS, 99_999))}
+        document = {'identity': identity, 'head': BASE, 'base': BASE, 'pr': None, 'head_repository': checkout.REPOSITORY,
+                    'merge_base': BASE, 'report_sha256': 'd' * 64, 'generic_report_sha256': 'e' * 64, 'new_coverable': None,
+                    'phase': 'published', 'policy': policy, 'previous_check_id': None, 'result': result}
+        self.record(document)
+        self.assertLessEqual(self.target.stat().st_size, 98_304)
+        self.assertEqual(self.read(), document)
+
+    def test_exact_limit_and_one_byte_over_preserves_prior(self):
+        self.assertEqual(state.BASELINE_LIMIT, 131_072)
+        value = 'x' * (131_072 - len(b'{"x":""}\n'))
+        exact = {'x': value}
+        self.record(exact)
+        self.assertEqual(self.target.stat().st_size, 131_072)
+        self.assertEqual(self.read(), exact)
+        with patch.object(state, 'secrets') as secrets:
+            with self.assertRaisesRegex(PublishError, 'exceeds the size limit'):
+                self.record({'x': value + 'x'})
+            secrets.token_hex.assert_not_called()
+        self.assertEqual(self.read(), exact)
+        with self.target.open('ab') as file:
+            file.write(b' ')
+        with self.assertRaisesRegex(PublishError, 'Unsafe or oversized'):
+            self.read()
+
+    def test_spaced_receipt_and_finite_numbers(self):
+        self.record({'label': 'é', 'number': 12.5})
+        self.assertEqual(self.target.read_bytes(), b'{"label":"\\u00e9","number":12.5}\n')
+        self.target.write_bytes(b'{ "label": "legacy", "number" : 12.5 }')
+        self.assertEqual(self.read(), {'label': 'legacy', 'number': 12.5})
+
+    def test_rejects_nonfinite_and_unserializable_values(self):
+        self.record({'retained': True})
+        for value in (float('nan'), float('inf'), float('-inf'), object()):
+            with self.subTest(value=value), self.assertRaisesRegex(PublishError, 'cannot be serialized'):
+                self.record({'bad': value})
+        self.assertEqual(self.read(), {'retained': True})
+        for literal in (b'NaN', b'Infinity', b'-Infinity', b'1e9999', b'?'):
+            with self.subTest(literal=literal):
+                self.target.write_bytes(b'{"number":' + literal + b'}')
+                with self.assertRaisesRegex(PublishError, 'invalid JSON'):
+                    self.read()
+
+    def test_detects_same_size_write_and_name_replacement(self):
+        actual_stat = os.stat
+        for replace in (False, True):
+            self.record({'x': 'a'})
+            previous = self.target.stat()
+
+            def change_before_stat(path, *args, **kwargs):
+                if path == 'main.json' and kwargs.get('dir_fd') == self.fd:
+                    if replace:
+                        sibling = self.directory / 'replacement'
+                        sibling.write_bytes(b'{"x":"b"}\n')
+                        sibling.chmod(0o600)
+                        sibling.replace(self.target)
+                    else:
+                        self.target.write_bytes(b'{"x":"b"}\n')
+                        os.utime(self.target, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+                return actual_stat(path, *args, **kwargs)
+
+            with self.subTest(replace=replace), patch.object(state.os, 'stat', side_effect=change_before_stat):
+                with self.assertRaisesRegex(PublishError, 'receipt (changed|was replaced) during read'):
+                    self.read()
+
+    def test_open_flags_explicitly_include_cloexec(self):
+        with TemporaryDirectory() as other_home:
+            with patch.object(state.os, 'open', wraps=os.open) as opened:
+                with state.state_directory(Path(other_home)) as (directory, descriptor):
+                    state.record_baseline(directory, descriptor, {'kept': 1})
+                    self.assertEqual(state.read_baseline(directory, descriptor), {'kept': 1})
+        flags = [call.args[1] for call in opened.call_args_list if len(call.args) >= 2]
+        self.assertEqual(len(flags), 3)
+        self.assertTrue(all(flag & os.O_CLOEXEC for flag in flags))
+
+    def test_name_refused_while_original_link_is_stable(self):
+        self.record({'x': 'a'})
+        original_stat = os.stat
+
+        def different_entry(path, *args, **kwargs):
+            current = original_stat(path, *args, **kwargs)
+            if path == 'main.json' and kwargs.get('dir_fd') == self.fd:
+                return SimpleNamespace(st_dev=current.st_dev, st_ino=current.st_ino + 1)
+            return current
+
+        with patch.object(state.os, 'stat', side_effect=different_entry):
+            with self.assertRaisesRegex(PublishError, 'receipt was replaced during read'):
+                self.read()
+
+    def test_missing_receipt_and_conflicting_lock(self):
+        with self.assertRaisesRegex(PublishError, 'No trusted main receipt'):
+            self.read()
+        assert_context_refused(self, state.state_directory(self.home), 'Another publisher')
+
+    def test_refuses_untrusted_or_substituted_state_directory(self):
+        self.home.chmod(0o777)
+        assert_context_refused(self, state.state_directory(self.home), 'owner-controlled publisher directory')
+        self.home.chmod(0o700)
+        with TemporaryDirectory() as other:
+            other = Path(other)
+            with self.assertRaisesRegex(PublishError, 'state directory changed$'):
+                state.check_directory(other, self.fd)
+            with patch.object(state.os.path, 'samestat', return_value=False):
+                assert_context_refused(self, state.state_directory(other), 'changed while opening')
+
+
+class NativeCoverageTest(unittest.TestCase):
+    SOURCE = b'fixture a\nfixture b\n'
+
+    @staticmethod
+    def frame(rows, source=native_c.SOURCE):
+        return native_c.HEADER + json.dumps({'source': source, 'rows': rows}).encode('ascii') + b'\n'
+
+    def test_complete_and_partial_c_rows_are_distinct(self):
+        for covered in (1, 2):
+            rows = [[1, True, 2, covered], [2, False, 0, 0]]
+            self.assertEqual(native_c.read_rows(0, self.frame(rows), 2), {native_c.SOURCE: rows})
+
+    def test_c_frame_refuses_invalid_status_framing_and_rows(self):
+        good = self.frame([[1, True, 2, 2]])
+        header = native_c.HEADER
+        line_error = 'invalid or duplicate line data'
+        branch_error = 'invalid branch data'
+        cases = (
+            (3, good, 'collector failed'),
+            (False, good, 'collector failed'),
+            (0, None, 'framing'),
+            (0, good[1:], 'framing'),
+            (0, good[:-1], 'framing'),
+            (0, header + b' ' * native_c.LIMIT, 'framing'),
+            (0, good + b'\n', 'one JSON line'),
+            (0, header + b'{}\r\n', 'one JSON line'),
+            (0, header + b'\xff\n', 'invalid JSON'),
+            (0, header + b'{"source":"other","rows":[],"rows":[]}\n', 'duplicate field'),
+            (0, self.frame([[1, True, 2, 2]], 'foreign.c'), 'wrong source or fields'),
+            (0, self.frame([]), 'no line rows'),
+            (0, self.frame([[1, True, 2]]), 'invalid line row'),
+            (0, self.frame([[1, True, 2, 2], [1, True, 0, 0]]), line_error),
+            (0, self.frame([[1, True, 2, 2], [3, True, 0, 0]]), line_error),
+            (0, self.frame([[True, True, 2, 2]]), line_error),
+            (0, self.frame([[1, 1, 2, 2]]), line_error),
+            (0, self.frame([[1, True, True, 1]]), branch_error),
+            (0, self.frame([[1, True, 2, 3]]), branch_error),
+            (0, self.frame([[1, True, 256, 0]]), branch_error),
+            (0, self.frame([[1, False, 2, 1]]), 'inconsistent branch'),
+            (0, self.frame([[1, True, 0, 0]]), 'no branch outcomes'),
+        )
+        for case, (status, output, reason) in enumerate(cases):
+            with self.subTest(case=case), self.assertRaisesRegex(PublishError, reason):
+                native_c.read_rows(status, output, 2)
+
+    @staticmethod
+    def image_record(*, config=native_c.CONFIG, digest=native_c.INDEX, architecture='amd64', system='linux', names=None):
+        if names is None:
+            names = [f'{native_c.REPOSITORY}@{pin}' for pin in (native_c.LEAF, native_c.INDEX)]
+        return f'{config}|{digest}|{architecture}|{system}|{json.dumps(names)}\n'.encode('ascii')
+
+    @staticmethod
+    def asset(name):
+        return (Path(__file__).resolve().parents[1] / name).read_bytes()
+
+    def test_c_bookworm_requires_pinned_platform_and_image_metadata(self):
+        index = f'{native_c.REPOSITORY}@{native_c.INDEX}'
+        leaf = f'{native_c.REPOSITORY}@{native_c.LEAF}'
+        for data in (self.image_record(), self.image_record(names=[index]), self.image_record(digest=native_c.LEAF)):
+            store = Mock(require=Mock(return_value=data))
+            native_c.verify_image(store)
+            self.assertEqual(store.require.call_args.args[-1], native_c.IMAGE)
+            self.assertEqual(store.require.call_args.kwargs, {'timeout': 20, 'limit': 4096})
+        wrong_pin = 'Unexpected Bookworm'
+        for data, reason in (
+            (b'malformed', 'Invalid coverage image identity'),
+            (self.image_record(config='other'), wrong_pin),
+            (self.image_record(digest='changed'), wrong_pin),
+            (self.image_record(architecture='arm64'), wrong_pin),
+            (self.image_record(system='other'), wrong_pin),
+            (self.image_record(names=[leaf]), wrong_pin),
+            (self.image_record(names=[index, 'unreviewed']), wrong_pin),
+            (self.image_record(digest=native_c.LEAF, names=[index]), wrong_pin),
+        ):
+            store = Mock(require=Mock(return_value=data))
+            stage = Mock()
+            with self.subTest(reason=reason), self.assertRaisesRegex(PublishError, reason):
+                native_c.measure(store, lambda *_: self.SOURCE, self.asset, stage)
+            store.run.assert_not_called()
+
+    def test_c_reuses_the_parent_and_foreign_inputs_never_run(self):
+        partial = [[1, True, 2, 1]]
+        store = Mock(require=Mock(return_value=self.image_record()),
+                     run=Mock(return_value=(0, self.frame(partial), b'')))
+        order = []
+
+        @contextmanager
+        def stage(data):
+            expected = {
+                'target/' + native_c.SOURCE: self.SOURCE,
+                'target/' + native_c.MODEL: self.asset(native_c.MODEL),
+                'tooling/c_native_namespace.py': self.asset(native_c.DRIVER),
+            }
+            self.assertEqual(data, expected)
+            order.append('staged')
+            yield Path('/fixed/private/inputs')
+            order.append('retired')
+
+        read_source = Mock(return_value=self.SOURCE)
+        self.assertEqual(native_c.measure(store, read_source, self.asset, stage), {native_c.SOURCE: partial})
+        self.assertEqual(order, ['staged', 'retired'])
+        read_source.assert_called_once_with(native_c.SOURCE, native_c.SOURCE_LIMIT)
+        store.require.assert_called_once()
+        image, args, entry = store.run.call_args.args
+        self.assertEqual(image, native_c.IMAGE)
+        self.assertIn('/fixed/private/inputs:/inputs:ro,Z', args)
+        self.assertIn('--userns=keep-id:uid=1000,gid=1000', args)
+        self.assertIn('--network=none', args)
+        self.assertTrue(entry[-1].endswith('--export-rows'))
+        self.assertEqual(store.run.call_args.kwargs, {'timeout': 75, 'limit': native_c.LIMIT, 'user': '1000:1000'})
+        store.reset_mock()
+        for data, asset, reason in (
+            (None, self.asset, 'source'), (b'', self.asset, 'source'),
+            (b'x' * (native_c.SOURCE_LIMIT + 1), self.asset, 'source'),
+            (self.SOURCE, lambda _: None, 'asset'), (self.SOURCE, lambda _: b'', 'asset'),
+            (self.SOURCE, lambda _: b'x', 'asset'),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PublishError, reason):
+                native_c.measure(store, lambda *_: data, asset, stage)
+        store.require.assert_not_called()
+        refused_stage = Mock(side_effect=PermissionError('fixture'))
+        with self.assertRaisesRegex(PublishError, 'input custody or execution'):
+            native_c.measure(store, read_source, self.asset, refused_stage)
+        store.run.assert_not_called()
+
+
+@contextmanager
+def fixture_store(store, calls, path):
+    calls.append(('verified', path.name))
+    try:
+        yield store
+    finally:
+        calls.append(('closed', path.name))
+
+
+class ChildStoreTest(unittest.TestCase):
+    def test_uses_one_empty_inventory_deadline_and_cleans_on_exit(self):
+        calls = []
+        store = Mock()
+        store.require.side_effect = lambda *args, **limits: calls.append((args, limits)) or b''
+        store.check_pins.side_effect = lambda: calls.append('pins')
+        private = lambda path: fixture_store(store, calls, path)
+
+        with patch.object(sandbox, 'private_store', private), \
+             patch.object(sandbox, 'measurement_mounts', side_effect=lambda _store: calls.append('mounted')), \
+             patch.object(sandbox.time, 'monotonic', side_effect=[40, 40, 62, 63]):
+            with sandbox.generic_child_store(Path('/unused-test-path'), 'go') as entered:
+                self.assertIs(entered, store)
+                calls.append('measured')
+        self.assertEqual(calls, [('verified', 'measure-go-store'),
+                                 (('images', '--quiet'), {'timeout': 30}),
+                                 (('ps', '--all', '--quiet'), {'timeout': 8}),
+                                 'pins', 'mounted', 'measured', ('closed', 'measure-go-store')])
+
+    def test_never_stages_after_an_elapsed_nonempty_or_failed_inventory(self):
+        scratch = Path('/unused-test-path')
+        options = (
+            ([0, 30], [b''], 'timed out', 0),
+            ([0, 0, 30], [b''], 'timed out', 1),
+            ([0, 0, 0, 30], [b'', b''], 'timed out', 2),
+            ([0, 0], [b'image-id'], 'not empty', 1),
+            ([0, 0, 0], [b'', b'container-id'], 'not empty', 2),
+            ([0, 0], [PublishError('fixture engine failed')], 'fixture engine failed', 1),
+        )
+        for times, results, error, calls in options:
+            order = []
+            store = Mock(require=Mock(side_effect=results))
+            private = lambda path: fixture_store(store, order, path)
+            with self.subTest(times=times, results=results), patch.object(sandbox, 'private_store', private), \
+                 patch.object(sandbox.time, 'monotonic', side_effect=times), \
+                 patch.object(sandbox, 'measurement_mounts') as mounts:
+                assert_context_refused(self, sandbox.generic_child_store(scratch, 'js'), error)
+                self.assertEqual(store.require.call_count, calls)
+                mounts.assert_not_called()
+                self.assertEqual(order, [('verified', 'measure-js-store'), ('closed', 'measure-js-store')])
+
+    def test_existing_mount_configuration_stops_the_role(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / '.config/containers'
+            config.parent.mkdir(mode=0o700)
+            config.mkdir(parents=True, mode=0o700)
+            sentinel = config / 'mounts.conf'
+            sentinel.write_bytes(b'retained fixture')
+            store = Mock(env={'HOME': str(home), 'XDG_CONFIG_HOME': str(home)}, require=Mock(return_value=b''))
+            private = lambda path: fixture_store(store, [], path)
+            with patch.object(sandbox, 'private_store', private):
+                assert_context_refused(self, sandbox.generic_child_store(home, 'go'),
+                                       'Could not configure private generic measurement mounts')
+            self.assertEqual(sentinel.read_bytes(), b'retained fixture')
+            self.assertEqual([call.args[0] for call in store.require.call_args_list], ['images', 'ps'])
+
+
+class StoreBindingTest(unittest.TestCase):
+    def setUp(self):
+        parent = Path(self.enterContext(TemporaryDirectory()))
+        self.root, self.runtime = parent / 'store', parent / 'runtime'
+        for path in (self.root, self.runtime):
+            path.mkdir(mode=0o700)
+        self.store = sandbox.Store(self.root, self.runtime)
+        self.addCleanup(self.store.release)
+
+    def test_refuses_removal_after_graph_change_even_if_restored(self):
+        graph, displaced = self.root / 'graph', self.root / 'displaced'
+
+        def run(*_args, **_kwargs):
+            graph.rename(displaced)
+            graph.mkdir(mode=0o700)
+            return 0, b'ok', b''
+
+        with patch.object(sandbox, 'capture', side_effect=run) as capture:
+            with self.assertRaisesRegex(PublishError, 'store identity changed'):
+                self.store.run('fixture', [], ['-ec', 'true'], limit=16, timeout=1)
+            self.assertEqual(capture.call_count, 1)
+            graph.rmdir()
+            displaced.rename(graph)
+            with self.assertRaisesRegex(PublishError, 'store identity changed'):
+                self.store.cleanup()
+            self.assertEqual(capture.call_count, 1)
+            self.assertTrue(graph.is_dir())
+
+    def test_unreadable_or_changed_runtime_cannot_begin_engine_call(self):
+        for failure in (False, OSError('fixture identity failure')):
+            self.store.pin_failure = None
+            with self.subTest(failure=failure), patch.object(sandbox, 'capture') as capture, \
+                 patch.object(self.store, 'pinned', side_effect=[True, failure]):
+                with self.assertRaisesRegex(PublishError, 'runtime identity'):
+                    self.store.require('images', '--quiet')
+                capture.assert_not_called()
+
+    def test_pin_refusal_during_store_setup_preserves_owned_scratch(self):
+        extra = self.root / 'owned'
+        expected = PublishError('Private Podman store identity changed')
+        instance = Mock(pin_failure=str(expected))
+        instance.verify.side_effect = expected
+        with patch.object(sandbox, 'owner_directory'), patch.object(sandbox, 'Store', return_value=instance), \
+             patch.object(sandbox.tempfile, 'mkdtemp', return_value=str(self.runtime)), \
+             patch.object(sandbox.shutil, 'rmtree') as rmtree:
+            assert_context_refused(self, sandbox.private_store(extra), 'store identity changed')
+        instance.release.assert_called_once_with()
+        instance.cleanup.assert_not_called()
+        rmtree.assert_not_called()
+
+    def test_every_store_leaf_including_dangling_or_unreadable_preserves_scratch(self):
+        self.assertFalse(sandbox.retained_store(self.root))
+        self.assertEqual(sandbox.STORE_LEAVES,
+                         ('measure-store', 'measure-go-store', 'measure-js-store', 'scan-store', 'python-copy'))
+        for name in sandbox.STORE_LEAVES:
+            with self.subTest(name=name):
+                path = self.root / name
+                path.symlink_to(self.root / 'missing')
+                self.assertTrue(sandbox.retained_store(self.root))
+                path.unlink()
+        with patch.object(Path, 'lstat', side_effect=PermissionError('fixture')):
+            self.assertTrue(sandbox.retained_store(self.root))
+
+    def test_retirement_needs_confirmed_absence_after_engine_cleanup(self):
+        with patch.object(sandbox, 'capture', return_value=(0, b'', b'')), \
+                patch.object(sandbox.shutil, 'rmtree'), \
+                self.assertRaisesRegex(PublishError, 'path remains'):
+            self.store.cleanup()
+        self.assertFalse(self.store.retired)
+        self.assertTrue(self.root.is_dir())
+
+    def test_primary_interruption_survives_secondary_cleanup_failure(self):
+        primary = KeyboardInterrupt('measurement interrupted')
+        cleanup = Mock(side_effect=PublishError('cleanup refused'))
+        preserve = sandbox.preserve_failure(cleanup, 'Unverified cleanup')
+        with self.assertRaises(KeyboardInterrupt) as result, preserve:
+            raise primary
+        self.assertIs(result.exception, primary)
+        self.assertEqual(primary.__notes__, ['Unverified cleanup (PublishError)'])
+        cleanup.assert_called_once_with()
+        with ExitStack() as stage:
+            stage.enter_context(sandbox.preserve_failure(cleanup, 'Unverified cleanup'))
+            with self.assertRaisesRegex(PublishError, 'cleanup refused'):
+                stage.close()
+
+    def test_unavailable_cleanup_note_preserves_primary_failure(self):
+        primary = KeyboardInterrupt('measurement interrupted')
+        primary.add_note = Mock(side_effect=RuntimeError('fixture note failed'))
+        cleanup = Mock(side_effect=PublishError('cleanup refused'))
+        preserve = sandbox.preserve_failure(cleanup, 'Unverified cleanup')
+        with self.assertRaises(KeyboardInterrupt) as result, preserve:
+            raise primary
+        self.assertIs(result.exception, primary)
+        cleanup.assert_called_once_with()
 
 
 if __name__ == '__main__':

@@ -36,14 +36,16 @@ HELPERS = {'memcmp', 'memcpy', 'strcmp', 'strnlen', '__errno_location', '__stack
            '__gcov_exit', '__gcov_init', '__gcov_merge_add'}
 EXPORTS = {'fixture_clone', 'fixture_seed_keyring', 'fixture_clear_keyring'}
 LIFECYCLE = {'init': ('_sub_I_00100_0', '__gcov_init'), 'fini': ('_sub_D_00100_1', '__gcov_exit')}
-INITIALIZER = re.compile(r'^\.(?:rela?\.)?(?:preinit_array|init_array|fini_array|ctors|dtors)(?:\.|$)')
+INITIALIZER = re.compile(r'^\.(?:rela?\.)?(?:preinit_array|init_array|fini_array|ctors|dtors|init|fini)(?:\.|$)')
 SECTION = re.compile(r'^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+[a-f0-9]+\s+[a-f0-9]+\s+([a-f0-9]+)')
 RELOCATION_SECTION = re.compile(r"^Relocation section '([^']+)'")
+RELOCATION_CLASSES = frozenset(('R_X86_64_64', 'R_X86_64_PC32', 'R_X86_64_PLT32'))
 HEX = re.compile(r'[a-f0-9]+')
 SYM = re.compile(r'[a-zA-Z_][a-zA-Z_0-9]*')
 PROFILE_LIMIT = 64 * 1024
 EXPANDED_LIMIT = 256 * 1024
 FRAME = b'OC-C-NATIVE-COVERAGE-V1\n'
+ROWS_FRAME = b'OC-C-NATIVE-ROWS-V1\n'
 INCOMPLETE = 3
 COUNTS = (83, 92)
 BUILD = Path('/build')
@@ -153,7 +155,7 @@ def row_from(record, source_lines):
     return Row(number, function, hits, partial, tuple(edges))
 
 
-def parse_profile(raw, build, source_lines):
+def parse_profile(raw, build, source_lines, *, expected_counts=COUNTS):
     report = read_json(raw)
     require(report['gcc_version'] == '12.2.0' and report['format_version'] == '1'
             and report['current_working_directory'] == str(build)
@@ -164,15 +166,16 @@ def parse_profile(raw, build, source_lines):
     require(isinstance(files[0]['lines'], list), 'Missing gcov lines')
     rows = [row_from(record, source_lines) for record in files[0]['lines']]
     require(len({row.number for row in rows}) == len(rows), 'Duplicate gcov line number')
-    require((len(rows), sum(len(row.edges) for row in rows)) == COUNTS,
+    counts = (len(rows), sum(len(row.edges) for row in rows))
+    require(all(counts) and (expected_counts is None or counts == expected_counts),
             'Unexpected gcov line or branch denominator')
     return sorted(rows, key=lambda row: row.number)
 
 
-def profile_at(build, source_lines):
+def profile_at(build, source_lines, *, expected_counts=COUNTS):
     with opened_regular(build, PROFILE, PROFILE_LIMIT) as fd:
         raw = inflate(read_chunks(fd, PROFILE_LIMIT))
-    return parse_profile(raw, build, source_lines)
+    return parse_profile(raw, build, source_lines, expected_counts=expected_counts)
 
 
 def compare_profiles(baseline, measured):
@@ -185,12 +188,23 @@ def compare_profiles(baseline, measured):
                      for pos, edge in enumerate(row.edges) if edge[2] == 0]
     if not missing_lines and not missing_edges:
         require(not any(row.partial for row in measured), 'A covered line retains an unexecuted block')
+    lines = len(measured)
+    branches = sum(len(row.edges) for row in measured)
     return {
         'source': SOURCE.as_posix(),
-        'lines': COUNTS[0], 'covered_lines': COUNTS[0] - len(missing_lines),
-        'branches': COUNTS[1], 'covered_branches': COUNTS[1] - len(missing_edges),
+        'lines': lines, 'covered_lines': lines - len(missing_lines),
+        'branches': branches, 'covered_branches': branches - len(missing_edges),
         'uncovered_lines': missing_lines, 'uncovered_branches': missing_edges,
     }
+
+
+def coverage_rows(measured):
+    rows = [[row.number, row.hits > 0, len(row.edges),
+             sum(edge[2] > 0 for edge in row.edges)] for row in measured]
+    report = {'source': SOURCE.as_posix(), 'rows': rows}
+    output = ROWS_FRAME + json.dumps(report, ensure_ascii=True, separators=(',', ':')).encode('ascii') + b'\n'
+    require(len(output) <= PROFILE_LIMIT, 'Coverage rows exceed the report limit')
+    return output
 
 
 def command(build, tool, *args, timeout=5, inspect=False):
@@ -236,6 +250,7 @@ def selected_sections(text):
 
 def relocation_rows(text):
     result = {}
+    section = None
     for line in text.splitlines():
         if match := RELOCATION_SECTION.match(line):
             section = match[1]
@@ -244,6 +259,10 @@ def relocation_rows(text):
         else:
             columns = line.split()
             if columns and HEX.fullmatch(columns[0]):
+                require(section is not None, 'ELF relocation row precedes its section')
+                require(len(columns) == 7 and columns[2] in RELOCATION_CLASSES and columns[5] in ('+', '-')
+                        and all(HEX.fullmatch(columns[index]) for index in (1, 3, 6)),
+                        'Unexpected ELF relocation row')
                 result[section].append(columns)
     return result
 
@@ -294,12 +313,12 @@ def stage(source, target, paths):
         dest.write_bytes(file_bytes(source, path))
 
 
-def measure(build, negative):
+def measure(build, negative, *, export_rows=False):
     require(os.uname().machine == 'x86_64' and os.geteuid() != 0, 'Expected a nonroot x86-64 Linux container')
     mountpoints = {line.split()[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()}
     require({'/build', '/proof-home', '/inputs'} <= mountpoints and '/run/secrets' not in mountpoints,
             'Unexpected proof mounts')
-    stage(INPUTS, build, (SOURCE, MODEL))
+    stage(INPUTS / 'target' if export_rows else INPUTS, build, (SOURCE, MODEL))
     source_lines = len((build / SOURCE).read_bytes().splitlines())
     gcc, gcov = '/usr/bin/gcc', '/usr/bin/gcov'
     require(command(build, gcc, '-dumpmachine', inspect=True).strip() == 'x86_64-linux-gnu'
@@ -312,7 +331,8 @@ def measure(build, negative):
     audit_target(build, OBJECT, set(REDIRECTS) | HELPERS)
     require(not (build / DATA).exists(), 'Unexpected existing compiler profile')
     command(build, gcov, '-b', '--json-format', 'native_namespace.gcno')
-    baseline = profile_at(build, source_lines)
+    expected_counts = None if export_rows else COUNTS
+    baseline = profile_at(build, source_lines, expected_counts=expected_counts)
     (build / PROFILE).unlink()
     rewritten = 'modelled.o'
     command(build, '/usr/bin/objcopy',
@@ -325,7 +345,11 @@ def measure(build, negative):
     command(build, './fixture_model', *(['--omit-keyring-mismatch'] if negative else []))
     with opened_regular(build, DATA, PROFILE_LIMIT):
         command(build, gcov, '-b', '--json-format', 'native_namespace.gcno')
-    summary = compare_profiles(baseline, profile_at(build, source_lines))
+    measured = profile_at(build, source_lines, expected_counts=expected_counts)
+    summary = compare_profiles(baseline, measured)
+    if export_rows:
+        sys.stdout.buffer.write(coverage_rows(measured))
+        return 0
     sys.stdout.buffer.write(FRAME + json.dumps(summary, ensure_ascii=True).encode('ascii') + b'\n')
     return INCOMPLETE if summary['uncovered_lines'] or summary['uncovered_branches'] else 0
 
@@ -408,14 +432,16 @@ def verify_envelope(status, output, negative):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--negative-control', action='store_true')
-    parser.add_argument('--measure', action='store_true', help=argparse.SUPPRESS)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--measure', action='store_true', help=argparse.SUPPRESS)
+    mode.add_argument('--export-rows', action='store_true', help=argparse.SUPPRESS)
     options = parser.parse_args()
     try:
-        if options.measure:
+        if options.measure or options.export_rows:
             import resource
 
             resource.setrlimit(resource.RLIMIT_FSIZE, (1024**2, 1024**2))
-            return measure(BUILD, options.negative_control)
+            return measure(BUILD, options.negative_control, export_rows=options.export_rows)
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix='oc-c-coverage-', dir='/var/tmp') as directory:
             status, output, _ = run_measurement(root, Path(directory), options.negative_control)

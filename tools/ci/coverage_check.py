@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure coverage as the K1-A consumer does, and require 100% on every measured Python file.
+"""Measure coverage as the K1-A consumer does, and require 100% on every measured file.
 
 `ci-baselines.yml` runs this on each pull request, with no token. It uses the consumer's own
 measurement container, image, harness and report checks, so a pull request learns before it
@@ -30,6 +30,10 @@ def incomplete(metrics):
 def measure(root, scratch):
     measured = wheel.measured_files(root)
     assets = coverage.checkout_generic_assets(root) if coverage.GENERIC_COHORTS else None
+    if assets is not None:
+        config = (TOOLS / 'sonar-project.properties').read_bytes()
+        return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured,
+                                        assets=assets, trusted_settings=config, allow_git_worktree=True)
     return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured, assets=assets)
 
 
