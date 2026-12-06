@@ -16,6 +16,9 @@ probe guest.
 
 ## Evidence gates
 
+- [x] Implement the [offline Google relay image acquisition fixture](spikes/i4f/google-peer-image-acquisition/README.md)
+  on `codex/google-peer-image-acquisition`. Synthetic tests cover the bounded
+  guest flow, firewall ownership, role retirement, and OCI receipt validation.
 - [ ] Pin the exact source tree, stock OpenCode binary, images, observer,
   controller, and test inputs. Verify the package again inside a disposable,
   no-host-mount guest before execution. Record independent guest stop and cleanup.
