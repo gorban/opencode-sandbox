@@ -1783,7 +1783,7 @@ class Readme(unittest.TestCase):
     def test_the_sonar_code_pin_paragraph_and_the_ci_listing_are_the_ones_s4_sent_in_rounds_21_and_22_and_the_prd_says_the_same(self):
         """Rounds 29 and 30: S4's paragraph (requests.md, `S4 -> S7 (round 21, 2026-12-01)`), word for word (line breaks are free), directly after the
         paragraph on `sonar-analysis.yml`, followed by S4's round 22 text on the pinned listing of `tools/ci/` with the combined regeneration sentence (it replaces
-        the round 21 regeneration sentence); the files it names today are the files of `gate.SONAR_CODE_PINS`. Round 20 asked for no README
+        the round 21 regeneration sentence); it names the observed consumer closure even when next-only pins have been staged. Round 20 asked for no README
         change (a mode-only change is not described in the README). `docs/prds/prd_k1.md` says in one sentence that the code the consumer runs is pinned in the
         same two-pull-request way."""
         flat = ' '.join(README.split())
@@ -1797,6 +1797,22 @@ class Readme(unittest.TestCase):
                      "(files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`). A change to a pinned file is two "
                      "pull requests: a tools change that adds the new version to the table, then the change to the file. The advisory `toolchain-changed` job also "
                      "names a pinned code file that changes and a change to the table in `gate.py`.")
+        from tools.dashboard.tests.test_gate_round21 import ADAPTER_PATHS, require_closed_code_pins
+
+        observed = require_closed_code_pins(self, gate.DirTree(ROOT))
+        if observed.keys() & ADAPTER_PATHS:
+            paragraph = paragraph.replace(
+                "`sonar_sandbox.py`, `sonar_state.py`, `core_coverage.py` and",
+                "`sonar_sandbox.py`, `sonar_state.py`, `sonar_c.py`, `sonar_go.py`, `sonar_js.py`, "
+                "`sonar_r5_python_copy.py`, `sonar_r5_roles.py`, `sonar_r5_source.py`, `sonar_r5_stage.py`, `core_coverage.py` and",
+            ).replace(
+                "The five other files that the code names are held elsewhere: the two Sonar workflows "
+                "(`sonar-analysis.yml` is pinned byte for byte to its template; `sonar-coverage.yml` is not pinned), "
+                "`.sonarcloud.properties` (held by the agent-config rule) and the two root cores that the harness measures "
+                "(files of the analysed tree, listed and decided by a test, `EXPECTED_OTHER` in `tests/test_gate_round21.py`).",
+                "The external references, including measured sources, reviewed assets and fixed coverage exclusions, are listed "
+                "and decided in `tests/test_gate_round21.py`.",
+            )
         listing = ("The whole listing of `tools/ci/` is pinned as well: the table `SONAR_CI_LISTING` in `tools/dashboard/gate.py` holds every path that may exist "
                    "under `tools/ci/`, at any depth, with its type (file, symlink or submodule). A path that is not listed or has another type is red, and so is a "
                    "path there whose name is a standard-library module, a module the pinned code imports or the name of a pinned file in any form, even if it is "
@@ -1806,8 +1822,8 @@ class Readme(unittest.TestCase):
         self.assertIn(self.WORKFLOW_RULES + ' ' + paragraph + ' ' + listing + ' ## Running the tests', flat)
         self.assertNotIn('prints the table of pinned code files for the tree', flat)
         self.assertTrue(hasattr(gate, 'SONAR_CI_LISTING'))
-        named = {'tools/ci/sonar_ci.py'} | {'tools/ci/' + name for name in re.findall(r'`([a-z_.-]+\.(?:py|properties))`', paragraph.split('(today', 1)[1].split(' under ', 1)[0])}
-        self.assertEqual(named, set(gate.SONAR_CODE_PINS))
+        named = {'tools/ci/sonar_ci.py'} | {'tools/ci/' + name for name in re.findall(r'`([a-z0-9_.-]+\.(?:py|properties))`', paragraph.split('(today', 1)[1].split(' under ', 1)[0])}
+        self.assertEqual(named, set(observed))
         prd = ' '.join((ROOT / 'docs' / 'prds' / 'prd_k1.md').read_text().split())
         self.assertIn('red. The code the consumer runs is pinned in the same two-pull-request way, and so is the listing of `tools/ci/`: a new path there is a '
                       'two-pull-request change too. They also reject', prd)
