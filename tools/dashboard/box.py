@@ -3017,7 +3017,8 @@ def _read_verified_iid(dir_fd, name):
         except OSError:
             text = ''
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
     with contextlib.suppress(OSError):
         os.unlink(name, dir_fd=dir_fd)
     return text if _IMAGE_ID.fullmatch(text) else ''
@@ -3041,19 +3042,24 @@ def _read_iidfile(plan):
     except OSError:
         return ''
     finally:
-        os.close(dir_fd)
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
 
 
 def _record_build_cleanup_custody(plan):
-    """Consume any IID file produced by this build attempt and record cleanup-only custody
-    (admitted by `rmi`, never `tag`) for temporary tags and the built image ID."""
+    """Record cleanup-only custody (admitted by `rmi`, never `tag`) for temporary tags first,
+    then consume any verified IID file produced by this build attempt."""
     if not isinstance(plan, GuardPlan) or plan.kind != 'build':
         return ()
-    identifier = _read_iidfile(plan)
-    targets = tuple(plan.tags) + ((identifier,) if identifier else ())
+    tags = tuple(plan.tags)
     with _REGISTRY.lock:
-        _REGISTRY.cleanup_images.update(targets)
-    return targets
+        _REGISTRY.cleanup_images.update(tags)
+    identifier = _read_iidfile(plan)
+    if identifier:
+        with _REGISTRY.lock:
+            _REGISTRY.cleanup_images.add(identifier)
+        return tags + (identifier,)
+    return tags
 
 
 def _confirm_build(plan):

@@ -2246,6 +2246,91 @@ class BuildOneIIDCustodyTests(guard_tests.Base):
         box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_c], wrapper=False))
         self.assertFalse(pathlib.Path(iid_c).exists())
 
+    def test_iid_dir_and_file_close_errors_preserve_known_tag_and_primary_exception(self):
+        import selectors
+        real_close = os.close
+        real_open = os.open
+        real_select = selectors.PollSelector.select
+        context_dir = self.context
+
+        # 1. os.close(dir_fd) OSError in _read_iidfile during confirm_plan (nonzero build) must not
+        #    override return or stop known tag (or verified ID) from reaching cleanup custody.
+        tag_a = 'localhost/oc-dashboard-userspace:build-dddddddddddd'
+        iid_a = str(context_dir / 'build-dddddddddddd.iid')
+        valid_id = '56' * 32
+        cmd_a = box.host_command([
+            box.PODMAN, 'build', '--pull=never', '--network=none',
+            '--tag', tag_a, '--file', str(self.containerfile), '--iidfile', iid_a, str(context_dir),
+        ], wrapper=False)
+        proc_a = box.spawn(cmd_a)
+        proc_a.wait(timeout=10)
+        pathlib.Path(iid_a).write_text(valid_id + '\n', encoding='ascii')
+        opened_dir_fds = set()
+
+        def track_dir_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_DIRECTORY:
+                opened_dir_fds.add(fd)
+            return fd
+
+        def fail_dir_close(fd):
+            real_close(fd)
+            if fd in opened_dir_fds:
+                opened_dir_fds.discard(fd)
+                raise OSError('dir close failed')
+
+        with (
+            mock.patch.object(os, 'open', side_effect=track_dir_open),
+            mock.patch.object(os, 'close', side_effect=fail_dir_close),
+        ):
+            targets_a = box.confirm_plan(proc_a.guard_plan, 1, b'')
+        self.assertEqual(targets_a, (tag_a, valid_id))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_a], wrapper=False))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', valid_id], wrapper=False))
+
+        # 2. os.close(dir_fd) and os.close(fd) OSErrors while run_command unwinds KeyboardInterrupt
+        #    must preserve KeyboardInterrupt and still record the known temporary tag.
+        tag_b = 'localhost/oc-dashboard-userspace:build-eeeeeeeeeeee'
+        iid_b = str(context_dir / 'build-eeeeeeeeeeee.iid')
+        valid_id_b = '78' * 32
+        cmd_b = box.host_command([
+            box.PODMAN, 'build', '--pull=never', '--network=none',
+            '--tag', tag_b, '--file', str(self.containerfile), '--iidfile', iid_b, str(context_dir),
+        ], wrapper=False)
+        interrupted = [False]
+
+        def interrupt_select(self_sel, timeout=None):
+            if not interrupted[0]:
+                interrupted[0] = True
+                pathlib.Path(iid_b).write_text(valid_id_b + '\n', encoding='ascii')
+                raise KeyboardInterrupt('operator cancel close')
+            return real_select(self_sel, timeout)
+
+        tracked_fds = set()
+
+        def track_iid_opens(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if interrupted[0] and ((flags & os.O_DIRECTORY) or path == 'build-eeeeeeeeeeee.iid'):
+                tracked_fds.add(fd)
+            return fd
+
+        def fail_tracked_close(fd):
+            real_close(fd)
+            if fd in tracked_fds:
+                tracked_fds.discard(fd)
+                raise OSError('fd close failed')
+
+        with (
+            mock.patch.object(selectors.PollSelector, 'select', new=interrupt_select),
+            mock.patch.object(os, 'open', side_effect=track_iid_opens),
+            mock.patch.object(os, 'close', side_effect=fail_tracked_close),
+        ):
+            with self.assertRaises(KeyboardInterrupt) as cm_b:
+                box.run_command(cmd_b, timeout=10)
+        self.assertEqual(getattr(cm_b.exception, 'cleanup_targets', ()), (tag_b, valid_id_b))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_b], wrapper=False))
+        box.guard_command(box.host_command([box.PODMAN, 'rmi', valid_id_b], wrapper=False))
+
 
 if __name__ == '__main__':
     unittest.main()
