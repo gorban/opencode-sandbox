@@ -2348,6 +2348,11 @@ class BuildOneIIDCustodyTests(guard_tests.Base):
         box.guard_command(box.host_command([box.PODMAN, 'rmi', tag_b], wrapper=False))
         box.guard_command(box.host_command([box.PODMAN, 'rmi', valid_id_b], wrapper=False))
 
+    def test_own_container_rejects_option_like_start_target(self):
+        argv = [box.PODMAN, 'start', '--', '-not-a-container']
+        with self.assertRaisesRegex(box.PodmanRefused, 'is not a container name or ID'):
+            box.host_command(argv, wrapper=False)
+
 
 if __name__ == '__main__':
     unittest.main()
