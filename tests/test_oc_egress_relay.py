@@ -2392,7 +2392,8 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                     "registry.npmjs.org",
                     "--auth-timeout",
                     "5.0",
-                ]
+                ],
+                nonce_dir=nonce_dir,
             )
             t_client.join(timeout=3.0)
             self.assertEqual(rc, 0)
@@ -2441,10 +2442,33 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                         "443",
                         "--auth-timeout",
                         "5.0",
-                    ]
+                    ],
+                    nonce_dir=nonce_dir,
                 )
             t_sig.join(timeout=3.0)
             self.assertEqual(rc2, 0)
+
+            other_nonce = nonce_dir / "other"
+            other_nonce.write_text(f"{nonce}\n", encoding="ascii")
+            alt_nonce_dir = root / "alt-nonce"
+            alt_nonce_dir.mkdir(mode=0o700)
+            alt_nonce = alt_nonce_dir / "control.nonce"
+            alt_nonce.write_text(f"{nonce}\n", encoding="ascii")
+            egress_sock2_str = os.fspath(egress_sock2)
+            ctrl_sock2_str = os.fspath(ctrl_sock2)
+            traversal_nonce = os.fspath(nonce_dir / ".." / nonce_dir.name / "control.nonce")
+            with patch("oc_egress.relay.read_launch_nonce", wraps=relay_mod.read_launch_nonce) as read_spy:
+                for bad_nonce in (os.fspath(other_nonce), os.fspath(alt_nonce), traversal_nonce):
+                    bad_nonce_argv = [
+                        "--instance-id", "inst-bad-nonce", "--egress-sock", egress_sock2_str,
+                        "--ctrl-sock", ctrl_sock2_str, "--nonce-file", bad_nonce,
+                        "--step", "resolve", "--allow-host", "registry.npmjs.org",
+                    ]
+                    with self.assertRaisesRegex(ValueError, r"nonce-file must be "):
+                        relay_mod.main(bad_nonce_argv)
+                    with self.assertRaisesRegex(ValueError, r"nonce-file must be "):
+                        relay_mod.main(bad_nonce_argv, nonce_dir=nonce_dir)
+                read_spy.assert_not_called()
 
             for bad_timeout in ("0", "-1", "nan", "inf"):
                 bad_relay_argv = [
