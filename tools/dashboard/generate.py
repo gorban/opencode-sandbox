@@ -3,13 +3,14 @@
 
 Run as `/usr/bin/python3 -I -B tools/dashboard/generate.py <command>`:
 
-  run           fetch the two generator tarballs (sv 1.7.1 and @sveltejs/sv-utils 1.1.4), check their sha512 integrity
-                before extraction, run `sv create` in a box with no network and an empty work directory, check the
+  run           acquire the two pinned tarballs (sv 1.7.1 and @sveltejs/sv-utils 1.1.4), check their hashes before
+                extraction, and run `sv create` in a box with no network and an empty work directory. `--cache-only`
+                reads both artifacts from the fixed private local cache. Check the
                 output and the tree, and either write apps/dashboard and GENERATOR.manifest (first run: the generator
                 runs twice and the trees must be equal) or compare with the committed manifest (later runs: every
                 difference is reported, nothing is normalised). The sv argv is a constant of this file.
   commit-check  the generator output is committed exactly as the manifest says (fails closed).
-  record        print GENERATOR.md (the recorded command sequence and pins).
+  record        print the legacy GENERATOR.md preview (the recorded command sequence and pins).
   register      print the DEVIATIONS.md skeleton (the register gate.py reads), optionally filled from an app directory.
 
 Exit 0 pass, 1 policy violation (differences printed), 2 could not check (no Podman, no image, no network). Standard
@@ -71,6 +72,9 @@ TARBALLS = (
 
 GENERATOR_MANIFEST = 'GENERATOR.manifest'
 GENERATOR_MD = 'GENERATOR.md'
+GENERATOR_CACHE = 'generator-cache'
+GENERATOR_RUN_COMMAND = '/usr/bin/python3 -I -B tools/dashboard/generate.py run'
+CACHE_ONLY_OPTION = '--cache-only'
 PUBLICATION_MARKER = '.oc-dashboard-generation-incomplete'
 PACKAGE_JSON = 'package.json'
 VITE_CONFIG = 'vite.config.ts'
@@ -244,12 +248,16 @@ def verified_tarballs(fetch=http_fetch, cache=None):
         data = _cached_tarball(cache, spec)
         if data is None:
             data = fetch(spec['url'])
-        if sri_of(data) != spec['sri']:
-            raise GenError('%s %s: sha512 integrity differs from the pin; nothing was extracted' % (spec['name'], spec['version']))
-        if sha256_hex(data) != spec['sha256']:
-            raise GenError('%s %s: sha256 differs from the recorded value' % (spec['name'], spec['version']))
+        _verify_tarball(spec, data)
         out.append((spec, data))
     return out
+
+
+def _verify_tarball(spec, data):
+    if sri_of(data) != spec['sri']:
+        raise GenError('%s %s: sha512 integrity differs from the pin; nothing was extracted' % (spec['name'], spec['version']))
+    if sha256_hex(data) != spec['sha256']:
+        raise GenError('%s %s: sha256 differs from the recorded value' % (spec['name'], spec['version']))
 
 
 def _cached_tarball(cache, spec):
@@ -270,6 +278,89 @@ def _cached_tarball(cache, spec):
     if len(data) > TARBALL_CAP:
         raise GenError('cached tarball too large: ' + spec['file'])
     return data
+
+
+def _fixed_cache_root():
+    from tools.dashboard import box, toolchain
+    root = box.default_persistent()
+    validated = toolchain.persistent_dir()
+    if not isinstance(root, str) or not pathlib.Path(root).is_absolute() or '\0' in root:
+        raise CannotCheck('invalid account dashboard persistent directory')
+    if not isinstance(validated, pathlib.Path) or os.path.normpath(root) != os.path.normpath(str(validated)):
+        raise CannotCheck('dashboard persistent directory disagrees with the validated account root')
+    # Keep the validator's path components intact when checking and opening the root.
+    validated_root = str(validated)
+    box.refuse_in_sandbox(os.path.join(validated_root, GENERATOR_CACHE))
+    return validated_root
+
+
+def _require_private_cache_dir(fd, name):
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise CannotCheck(name + ' must be a directory owned by the current user with mode 0700')
+
+
+def _close_cache_fd(fd):
+    if fd is not None:
+        os.close(fd)
+
+
+def _read_fixed_tarball(cache_fd, spec):
+    name = spec['file']
+    fd = None
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=cache_fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise CannotCheck('cached tarball is not a regular file: ' + name)
+            # Read without buffer prefetch, including when a raw read returns short.
+            data = bytearray()
+            limit = TARBALL_CAP + 1
+            with os.fdopen(fd, 'rb', 0, closefd=False) as fh:
+                while len(data) < limit:
+                    chunk = fh.read(limit - len(data))
+                    if chunk is None:
+                        raise BlockingIOError('read would block')
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+        finally:
+            _close_cache_fd(fd)
+    except OSError as exc:
+        raise CannotCheck('cannot read cached tarball %s: %s' % (name, exc.strerror or str(exc))) from exc
+    if len(data) > TARBALL_CAP:
+        raise GenError('cached tarball too large: ' + name)
+    data = bytes(data)
+    _verify_tarball(spec, data)
+    return spec, data
+
+
+def _read_fixed_cache(root):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root_fd = None
+    try:
+        root_fd = os.open(root, flags)
+        _require_private_cache_dir(root_fd, 'dashboard persistent directory')
+        cache_fd = None
+        try:
+            cache_fd = os.open(GENERATOR_CACHE, flags, dir_fd=root_fd)
+            _require_private_cache_dir(cache_fd, GENERATOR_CACHE)
+            # Both pinned leaves are relative to this same open directory, even if its name is replaced.
+            return [_read_fixed_tarball(cache_fd, spec) for spec in TARBALLS]
+        finally:
+            _close_cache_fd(cache_fd)
+    finally:
+        _close_cache_fd(root_fd)
+
+
+def _verified_fixed_cache():
+    from tools.dashboard import box, toolchain
+    try:
+        root = _fixed_cache_root()
+        with box.generator_cache_signal_mask():
+            return _read_fixed_cache(root)
+    except (box.BoxError, toolchain.CheckError, KeyError, OSError) as exc:
+        raise CannotCheck('cannot admit the fixed generator cache: %s' % exc) from exc
 
 
 def safe_members(data):
@@ -468,6 +559,7 @@ def check_expected_paths(entries):
 # ---------------------------------------------------------------------------------------
 
 ENTRY_PATTERN = r'^([0-9a-f]{64})\t(0|[1-9][0-9]{0,15})\t(644|755)\t(.+)$'     # a size is written without leading zeros, and has at most 16 digits (int() of a longer one raises)
+NODE_HEADER_PATTERN = r'# node ([0-9]+\.[0-9]+\.[0-9]+) lts=([A-Za-z]+)'
 
 
 def path_key(path):
@@ -559,11 +651,15 @@ def manifest_content_problems(headers, entries):
     """Problems with a parsed manifest: the six header lines the generator writes (the Node line may name any version; it is
     not compared with the pin, r11) and exactly the Appendix B paths."""
     problems = []
-    node = re.fullmatch(r'# node ([0-9]+\.[0-9]+\.[0-9]+) lts=([A-Za-z]+)', headers[3]) if len(headers) > 3 else None
+    node = _manifest_node(headers)
     if node is None or headers != header_lines(node.group(1), node.group(2)):
         problems.append('the manifest headers are not the ones the generator writes')
     problems.extend(manifest_path_problems(entries))
     return problems
+
+
+def _manifest_node(headers):
+    return re.fullmatch(NODE_HEADER_PATTERN, headers[3]) if len(headers) > 3 else None
 
 
 def manifest_problems(text):
@@ -1293,29 +1389,57 @@ def copy_generated(src_root, entries, dest, allow_overlay=False, expected_presee
         _clear_marker(publication_repo, marker_identity)
 
 
-def _verify_committed_records(app, headers, entries, node_version, out):
-    """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs via bounded no-follow reads."""
-    _require_no_marker(str(app.parent.parent))
+def _read_committed_manifest(app):
     try:
         raw_manifest = _read_app_file(str(app), GENERATOR_MANIFEST)
         if raw_manifest is None:
             raise GenError('not a regular file')
         committed_text = raw_manifest.decode('utf-8')
-    except (GenError, UnicodeDecodeError) as exc:
+    except (GenError, OSError, UnicodeDecodeError) as exc:
         raise GenError('cannot read the committed manifest: %s' % exc) from exc
     committed_headers, committed = parse_manifest(committed_text)
     if render_manifest(committed_headers, [(p, v[0], v[1], v[2]) for p, v in committed.items()]) != committed_text:
         raise GenError('the committed manifest is not in the canonical form the generator writes')
+    return committed_headers, committed
+
+
+def _read_committed_record(app):
+    try:
+        record = _read_app_file(str(app), GENERATOR_MD)
+    except (GenError, OSError) as exc:
+        raise GenError('cannot read GENERATOR.md: %s' % exc) from exc
+    if record is None:
+        raise GenError('GENERATOR.md is missing from apps/dashboard')
+    return record
+
+
+def _check_seed_mode(app, cache_only):
+    headers, _ = _read_committed_manifest(app)
+    node = _manifest_node(headers)
+    if node is None:
+        raise GenError('the committed manifest has an invalid Node header')
+    version = node.group(1)
+    record = _read_committed_record(app)
+    if record == generator_md(version, cache_only).encode():
+        return
+    if record == generator_md(version, not cache_only).encode():
+        if cache_only:
+            raise GenError('GENERATOR.md records legacy mode; use a fresh reviewed checkout for a strict seed')
+        raise GenError('GENERATOR.md records cache-only mode; rerun with ' + GENERATOR_RUN_COMMAND + ' ' + CACHE_ONLY_OPTION)
+    raise GenError('GENERATOR.md does not match the generator record')
+
+
+def _verify_committed_records(app, headers, entries, node_version, out, cache_only):
+    """Verify both GENERATOR.manifest and GENERATOR.md on subsequent runs via bounded no-follow reads."""
+    _require_no_marker(str(app.parent.parent))
+    committed_headers, committed = _read_committed_manifest(app)
     diffs = compare_manifests(committed_headers, committed, headers, entries_dict(entries))
     if diffs:
         out.write('FAIL the generator output differs from the committed manifest\n')
         for d in diffs:
             out.write('  ' + d + '\n')
         return 1
-    record_bytes = _read_app_file(str(app), GENERATOR_MD)
-    if record_bytes is None:
-        raise GenError('GENERATOR.md is missing from apps/dashboard')
-    if record_bytes != generator_md(node_version).encode():
+    if _read_committed_record(app) != generator_md(node_version, cache_only).encode():
         raise GenError('GENERATOR.md does not match the generator record')
     out.write('OK the generator output equals the committed manifest (%d files)\n' % len(entries))
     return 0
@@ -1331,8 +1455,10 @@ def _check_publication_app(app):
             raise GenError('generator publication path is a link or not a directory: ' + ascii(str(component)))
 
 
-def run_generator(repo, ctx, out):
+def run_generator(repo, ctx, out, cache_only=False):
     """The `run` command. Returns the exit status."""
+    if type(cache_only) is not bool:
+        raise GenError('cache-only mode must be a boolean')
     _require_no_marker(repo)
     app = pathlib.Path(repo) / TARGET
     _check_publication_app(app)
@@ -1345,7 +1471,9 @@ def run_generator(repo, ctx, out):
         preseed = scan_preseed_tree(str(app))
         first = True
         overlay = True
-    tarballs = verified_tarballs(ctx.fetch, ctx.cache)
+    if not first:
+        _check_seed_mode(app, cache_only)
+    tarballs = _verified_fixed_cache() if cache_only else verified_tarballs(ctx.fetch, ctx.cache)
     scratch = ctx.new_scratch()
     try:
         headers, entries = generate_once(ctx, scratch, 'a', tarballs)
@@ -1359,12 +1487,12 @@ def run_generator(repo, ctx, out):
                 return 1
             records = (
                 (GENERATOR_MANIFEST, render_manifest(headers, entries).encode()),
-                (GENERATOR_MD, generator_md(ctx.node_version).encode()),
+                (GENERATOR_MD, generator_md(ctx.node_version, cache_only).encode()),
             )
             copy_generated(os.path.join(scratch, 'work-a', TARGET), entries, str(app), overlay, preseed, records, repo)
             out.write('OK first run: %d files, GENERATOR.manifest and GENERATOR.md written to apps/dashboard\n' % len(entries))
             return 0
-        return _verify_committed_records(app, headers, entries, ctx.node_version, out)
+        return _verify_committed_records(app, headers, entries, ctx.node_version, out, cache_only)
     finally:
         if not ctx.remove_scratch(scratch):
             out.write('NOTICE Podman did not confirm the removal of the generator box; the next box.py start removes it (its reaper)\n')
@@ -1455,7 +1583,7 @@ def commit_check(repo, rev=None):
         return problems + mode_problems
     manifest_blob = git_lines(repo, ['cat-file', 'blob', rel_tracked[GENERATOR_MANIFEST][1]])
     headers, manifest = parse_manifest(_manifest_text(manifest_blob))
-    node = re.fullmatch(r'# node ([0-9]+\.[0-9]+\.[0-9]+) lts=([A-Za-z]+)', headers[3]) if len(headers) > 3 else None
+    node = _manifest_node(headers)
     # the manifest is held to what r11 fixes about it: the generator's headers and exactly the 38 Appendix B paths (so no glob, no
     # empty manifest, no swapped or hand-added path), whatever the git objects hold
     problems.extend(manifest_content_problems(headers, manifest))
@@ -1489,7 +1617,8 @@ def _record_problems(repo, manifest, rel_tracked, node, problems):
     """GENERATOR.md is the record the generator writes (for the manifest's Node), and nothing else is tracked outside the manifest."""
     if node is not None and GENERATOR_MD in rel_tracked and rel_tracked[GENERATOR_MD][0] != GITLINK_MODE:
         record = git_lines(repo, ['cat-file', 'blob', rel_tracked[GENERATOR_MD][1]])
-        if record != generator_md(node.group(1)).encode():
+        version = node.group(1)
+        if record not in (generator_md(version).encode(), generator_md(version, True).encode()):
             problems.append('GENERATOR.md is not the record the generator writes')
     for path in sorted(rel_tracked):
         if path in manifest or path in RECORD_FILES:
@@ -1540,7 +1669,8 @@ def _manifest_content_problems(repo, manifest, rel_tracked, rev, problems):
 # Records: GENERATOR.md and the DEVIATIONS.md skeleton (the register format gate.py reads)
 # ---------------------------------------------------------------------------------------
 
-def generator_md(node_version):
+def generator_md(node_version, cache_only=False):
+    command = GENERATOR_RUN_COMMAND + ' ' + CACHE_ONLY_OPTION if cache_only else GENERATOR_RUN_COMMAND
     return '\n'.join([
         '# Generator record',
         '',
@@ -1550,7 +1680,7 @@ def generator_md(node_version):
         '## Recorded command sequence',
         '',
         '```',
-        '/usr/bin/python3 -I -B tools/dashboard/generate.py run',
+        command,
         '```',
         '',
         'The generator itself (two files, both self-contained bundles with no install scripts, checked by sha512 before',
@@ -1717,15 +1847,21 @@ def register_skeleton(app_dir=None):
 def build_parser():
     p = argparse.ArgumentParser(prog='generate.py', allow_abbrev=False)
     sub = p.add_subparsers(dest='command', required=True)
-    r = sub.add_parser('run')
-    r.add_argument('--repo', default=None,
+    r = sub.add_parser('run', allow_abbrev=False)
+    # These were unambiguous prefixes before the cache-only option was added.
+    r.add_argument('--h', '--he', '--hel', action='help', help=argparse.SUPPRESS)
+    r.add_argument('--repo', '--r', '--re', '--rep', dest='repo', default=None,
                    help="assert this script's checkout (to publish elsewhere, run the reviewed script from that checkout)")
-    r.add_argument('--cache', default=None, help='directory holding the two tarballs (still hash-checked)')
-    r.add_argument('--image-id', default=None, help='the 64-hex local image ID (default: images.json userspace)')
+    cache = r.add_mutually_exclusive_group()
+    cache.add_argument('--cache', '--c', '--ca', '--cac', '--cach', dest='cache', default=None,
+                       help='directory holding the two tarballs (still hash-checked)')
+    cache.add_argument(CACHE_ONLY_OPTION, action='store_true', help='read both pinned tarballs from the fixed private local cache')
+    r.add_argument('--image-id', '--i', '--im', '--ima', '--imag', '--image', '--image-', '--image-i', dest='image_id',
+                   default=None, help='the 64-hex local image ID (default: images.json userspace)')
     c = sub.add_parser('commit-check')
     c.add_argument('--repo', default=str(REPO_ROOT))
     c.add_argument('--rev', default=None, help='check a commit instead of the index')
-    sub.add_parser('record')
+    sub.add_parser('record', help='print the legacy GENERATOR.md preview', description='Print the legacy GENERATOR.md preview.')
     g = sub.add_parser('register')
     g.add_argument('--app', default=None)
     return p
@@ -1780,7 +1916,7 @@ def _run_generator_command(args, context, out):
     # Check before context setup here, and in run_generator for direct callers.
     _check_publication_app(REPO_ROOT / TARGET)
     ctx = context if context is not None else default_context(args)
-    return run_generator(str(REPO_ROOT), ctx, out)
+    return run_generator(str(REPO_ROOT), ctx, out, args.cache_only)
 
 
 def main(argv=None, stdout=None, context=None):
