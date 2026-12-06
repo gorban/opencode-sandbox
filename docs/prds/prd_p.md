@@ -64,10 +64,11 @@ Related: [operator dashboard](prd_i1.md#dashboard), [frontend design](prd_m3a1.m
 
 ## Sequence and design relationship
 
-- [ ] **Requirements/design exploration:** settle the remaining manifest fields; add extension
-      management, local search, and future web-discovery card specimens to a later
-      design supplement. This is independent of the current workflow-screen council and does not
-      block that round.
+- [ ] **Requirements/design exploration:** design where Extensions fits in the dashboard shell,
+      its management flow, local search, and future web-discovery card specimens in the current
+      [dashboard design supplement](prd_m3a1.md#design-supplement). Use the mockups to show how
+      the first-release shell can accommodate later surfaces. The workflow-screen council can
+      continue in parallel. Settle the remaining manifest fields as part of Gate 1.
 - [ ] **Architecture Gate 1:** `(decision needed)` Select one useful first extension point.
       Map its trust boundary, write normal/failure/recovery pseudocode and tests, and obtain
       security and general review
