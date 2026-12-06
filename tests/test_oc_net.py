@@ -92,9 +92,13 @@ class ValidationAndRenderingTests(unittest.TestCase):
             oc_net.validate_instance_hostname("relay-1")
 
     def test_addr_and_ports_and_rendering(self) -> None:
+        self.assertIsNone(oc_net.RELAY_NAME_RE.match("relay-\u0661"))
         self.assertEqual(oc_net.parse_loopback_addr("127.0.1.2"), 2)
         self.assertEqual(oc_net.parse_loopback_addr("127.0.1.254"), 254)
-        for bad in (123, "127.0.1.0", "127.0.1.1", "127.0.1.255", "127.0.1.02", "127.0.0.2"):
+        for bad in (
+            123, "127.0.1.0", "127.0.1.1", "127.0.1.255",
+            "127.0.1.02", "127.0.0.2", "127.0.1.\u0661\u0660",
+        ):
             with self.assertRaises(oc_net.NetValidationError):
                 oc_net.parse_loopback_addr(bad)
 

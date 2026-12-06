@@ -42,9 +42,10 @@ RESERVED_NAMES = frozenset({
     "relay",
 })
 INSTANCE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$")
-RELAY_NAME_RE = re.compile(r"^relay(?:-[0-9]+)?$")
+RELAY_NAME_RE = re.compile(r"^relay(?:-\d+)?$", re.ASCII)
 LOOPBACK_ADDR_RE = re.compile(
-    r"^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$"
+    r"^127\.0\.1\.([2-9]|[1-9]\d|1\d{2}|2[0-4]\d|25[0-4])$",
+    re.ASCII,
 )
 DNS_SUFFIX = "oc-sandbox.internal"
 ADDR_RECORD_VERSION = 1
