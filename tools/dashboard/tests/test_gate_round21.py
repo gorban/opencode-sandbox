@@ -363,6 +363,11 @@ class StagedEntryBundle(unittest.TestCase):
         self.assertEqual(code(self.current, self.pins).findings, [])
         self.assertEqual(code(self.successor, self.pins).findings, [])
 
+    def test_entry_outside_both_staged_versions_is_refused(self):
+        unreviewed = self.successor | {ENTRY: self.successor[ENTRY] + b'VALUE = 0\n'}
+        report = code(unreviewed, self.pins)
+        self.assertEqual([(rule, path) for rule, path, _ in report.findings], [('SA-CODE', ENTRY)])
+
     def test_successor_entry_refuses_a_current_dependency(self):
         mixed = self.successor | {self.DEPENDENCY: self.current[self.DEPENDENCY]}
         self.assertTrue(messages(code(mixed, self.pins), self.DEPENDENCY))
