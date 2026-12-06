@@ -1367,31 +1367,23 @@ class Readme(unittest.TestCase):
         self.assertEqual(flat.count(paragraph + ' ' + extension), 1)
         self.assertIn('runs them all. | ' + paragraph + ' ' + extension + ' The workflows are `.github/workflows/dashboard.yml`', flat)
 
-    def test_the_operator_instructions_mark_the_networked_steps_unavailable_and_say_what_still_works(self):
-        """Round 46 (an external review finding on the pull request): the operator instructions no longer present `box.py image build`, `box.py refresh-docs` or
-        any networked step as available. The image bullet, the Commands block, the docs refresh paragraph and the `checks` job each say so, name what still works
-        (`image verify` on images already built and verified, `generate`, the no-network canary; `mcp`, `mcp-cli` and `run` only on an installed package tree; `refresh-sync` only
-        through the refused `refresh-docs`), say `canary` takes no argument, and keep CI's own Docker
-        build apart from the blocked operator command. images.py no longer names a pasta build network."""
+    def test_the_operator_instructions_describe_the_confined_egress_relay_and_available_commands(self):
+        """Slice 1B: operator instructions describe the confined Placement 4-D `oc_egress` relay for `image build`, `refresh-docs`, and `canary` (`canary-none` + `canary-relay`), keeping CI's own Docker build distinct."""
         flat = ' '.join(README.split())
-        for text in ('`box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree hash). `box.py image build` is '
-                     'unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator\'s machine now. What '
-                     'still works: `image verify` on an image that was already built and verified, `generate` and the canary of the box without a network, and `mcp`, `mcp-cli` '
-                     'and `run` only on an app tree whose packages were installed before (they check the installed package tree, which no-network code cannot produce today), '
-                     'or once the relay lands. images.py writes the build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no '
-                     'Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.',
-                     'box.py image build userspace # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands',
-                     'box.py mcp # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree',
-                     'box.py mcp-cli list-sections # the skill CLI, closed grammar; needs an installed package tree',
-                     'box.py canary # the box without a network, on the verified userspace image; prints what it saw',
-                     'The command that makes it, `box.py refresh-docs --lock F|--inputs F --app-lock F --out DIR`, is unavailable: it refuses until the egress relay '
-                     '(docs/prds/prd_l1.md) is reviewed and lands, so a new snapshot cannot be made now; the committed snapshot and its checks (`gate.py svelte-docs`, '
-                     '`svelte_docs.py compare`) are not touched by that.',
-                     "builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, so it is not "
-                     "the operator command `box.py image build`, which is unavailable until the egress relay lands)"):
+        for text in (
+            '`box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree hash). '
+            '`box.py image build userspace|browsers` runs directly on the host (refused at entry before provisioning if invoked from inside a distrobox via `distrobox-host-exec`) '
+            'so `box.py` can pass the `--network=none` build shim\'s pinned namespace descriptor directly to Podman via `pass_fds` (`--network=ns:/proc/self/fd/<fd>`) '
+            'through a per-session confined Placement 4-D `oc_egress` relay (`registries-only` allowlist), with `images.CanaryListener` guarding against any host reachability.',
+            'box.py image build userspace # run directly on host (not in devbox): builds via fd-passed shim netns + confined Placement 4-D oc_egress relay + CanaryListener',
+            'box.py mcp # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree',
+            'box.py mcp-cli list-sections # the skill CLI, closed grammar; needs an installed package tree',
+            'box.py canary # canary-none + canary-relay on the verified userspace image; prints what they saw',
+            'The command that makes it, `box.py refresh-docs --lock F|--inputs F --app-lock F --out DIR`, runs `refresh-install` through the confined Placement 4-D `oc_egress` relay',
+            "builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, distinct from the operator command `box.py image build`)",
+        ):
             self.assertEqual(flat.count(text), 1, text)
-        for gone in ('`box.py image build|verify userspace|browsers`', '# build and verify the userspace image', "refresh-docs --lock F|--inputs F --app-lock F --out DIR` makes it",
-                     'box.py canary IMAGE_ID', "images.py names its build network", "build that names images.py's pasta build network", '`BUILD_NETWORK`', '`pull_base`', 'build-args userspace --canary'):
+        for gone in ('box.py canary IMAGE_ID', "images.py names its build network", "build that names images.py's pasta build network", '`BUILD_NETWORK`', '`pull_base`', 'build-args userspace --canary'):
             self.assertNotIn(gone, flat, gone)
 
     def test_trusted_provenance_keeps_the_hosted_probe_and_ruleset_cutover_separate(self):
@@ -1478,12 +1470,12 @@ class Readme(unittest.TestCase):
             "- The final spec names no namespace by path: a box has no network of its own to join, so any `path` on a namespace is refused. A `/run/secrets` mount in the final spec is accepted only as the container's "
             "own empty `userdata/run/secrets` (the vendor `mounts.conf` line, accepted while its source copies nothing), and `create_box` lists it and requires "
             "it empty.",
-        'the canary (S2 no-network round, part 6)':
-            "- **The canary runs one box, the one without a network.** `box.py canary` starts the `canary-none` box on the verified userspace image and judges what it "
-            "saw: the committed override is in effect, no proxy variable reached it, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation "
-            "is on, its mount points are the baseline and the app, it has no network interface but `lo`, the overlay is writable inside it and nothing was written "
-            "through to the host app directory. It probes no address and starts no listener. The pasta canary (probes of the host's addresses, the control address, "
-            "the wildcard listener) went with the pasta network; the egress relay PR brings the canary its network needs.",
+        'the canary (Slice 1B)':
+            "- **The canary runs both `canary-none` and `canary-relay`.** `box.py canary` starts `canary-none` (no network, overlay isolation) and `canary-relay` "
+            "(still `--network=none`, routed over a per-session confined Placement 4-D `oc_egress` relay with a host `CanaryListener`) on the verified userspace "
+            "image and judges what they saw: the committed override is in effect, no host proxy variable reached the box, `/dev/shm` is empty, HOME and NODE_OPTIONS "
+            "are the step's, SELinux separation and matching MCS level are on, `nics` is `lo` only, direct probes fail, all disallowed proxy targets (`127.0.0.1`, "
+            "host IP, `169.254.1.2`, `169.254.169.254`, `10.0.0.1`, disallowed hostname) return uniform `403`, and the host canary listener records zero hits.",
         'the persistent directory (S2 PR-235 round, part 3)':
             "- Under the kill switch `default_persistent()` is refused unless the password-database home is a scratch directory of this process, `conf_path` then "
             "leaves the committed file where it is, and the suite's last tests (`test_zzz_home_sentinel`) prove that nothing in a fake account home, and no write "
@@ -1582,46 +1574,35 @@ class Readme(unittest.TestCase):
             self.assertNotIn(gone, flat, gone)
         self.assertEqual(flat.count(self.SCRATCH_VARIABLE), 1)
 
-    def test_the_box_rules_network_bullet_is_the_no_network_text_s2_sent_in_the_no_network_round(self):
-        """Round 36: S2's text (requests.md, `S2 -> S7 (no-network round, 2026-12-01)`, part 2), word for word (line breaks are free), in `## The box rules`: the
-        network is `none` for every box with no exception, and the networked steps, image builds and every other `--network` word are refused until the egress
-        relay. The pasta text of rounds 33 to 35 (the bound outbound interface, the probes of the host's addresses) is gone from the README, and so are the
-        grammar words `none` or `pasta` networks."""
+    def test_the_box_rules_network_bullet_describes_slice_1b_confined_egress_relay(self):
+        """Slice 1B: `## The box rules` states that every box in `box.STEPS` stays `--network=none` and relayed steps use the confined Placement 4-D `oc_egress` relay."""
         section = README.split('## The box rules', 1)[1].split('## Podman safety', 1)[0]
         flat = ' '.join(section.split())
-        text = ("- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build "
-                "and any other `--network` word are refused with one message until the egress "
-                "relay (docs/prds/prd_l1.md) lands and can control which destinations a box reaches. "
-                "`box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`, `run package|browsers`, "
-                "`canary` and the `generate` step need no network. Of these, `mcp`, `mcp-cli` and `run` work only on an app tree whose packages were installed before, or once the relay "
-                "lands, because they check the installed package tree and no-network code cannot install one today. The `refresh-sync` step is reachable only through "
-                "`box.py refresh-docs`, which refuses. Images already built and verified stay usable; a machine without "
-                "one cannot get one until the relay lands. No flag and no environment variable re-enables a network.")
+        text = ("- Network is `--network=none` for every box in `box.STEPS`. Relayed steps (`resolve`, `refresh-install`, `canary-relay`) stay `--network=none` "
+                "and reach only their closed per-step registry allowlist through a per-session confined Placement 4-D `oc_egress` relay over a mounted Unix socket "
+                "(`/run/egress/relay.sock`) and pinned Node loopback shim (`/opt/egress-shim/launch.mjs`), sharing a per-session SELinux MCS pair and socket-family "
+                "seccomp profile. `box.py image build` uses a `--network=none` shim container whose recorded `SandboxKey` (`--network=ns:<recorded>`) is the only "
+                "non-`none` build network the guard admits. Direct pasta, `host`, `bridge`, `slirp4netns`, `canary-pasta`, `pull`, and unrecorded `ns:` networks "
+                "remain refused with one message; no flag or environment variable re-enables them.")
         self.assertEqual(flat.count(text), 1)
-        self.assertIn('`image`, `run`, `canary`, `refresh-docs`. `image build` and `refresh-docs` refuse until the egress relay lands. |', ' '.join(README.split()))
-        self.assertIn('`--security-opt no-new-privileges`, and the `none` network only.', ' '.join(README.split()))
+        self.assertIn('`box.py`, `egress.py`, `egress-shim.mjs`, `containers.conf`', ' '.join(README.split()))
         for gone in ('the pasta network has no outbound filter', 'could reach the host and its services', 'so the host is not reachable through the gateway address', 'so those addresses refuse or time out', '`none` or `pasta` networks only',
                      '--outbound-if4', 'probe_pasta', '169.254.77.77', 'wildcard addresses', 'The pasta canary judges', 'R-13 The bound outbound interface',
                      'the rebuilt rule is described in "Podman safety"'):
             self.assertNotIn(gone, ' '.join(README.split()), gone)
 
-    def test_the_networks_bullet_is_the_one_s2_sent_in_no_network_round_2_and_no_fixture_is_described(self):
-        """Round 38: S2's Networks bullet (requests.md, `S2 -> S7 (no-network round 2, ... R-NONET-P2-1)`, edit 1), pinned by the sha256 of its whitespace-normalised
-        text (it names the removed fixture, and the scan lets no file but the guard's own tests name that; a hash needs no copy of the name). The bullet says a call
-        must NAME `--network=none` exactly once, that both committed conf files pin `netns = "none"`, and that no fixture, flag or variable admits another network.
-        The old bullet on the fixture's callers and the round 1 wording are gone."""
+    def test_the_networks_bullet_describes_none_and_recorded_build_shim_netns(self):
+        """Slice 1B: Networks bullet documents `--network=none` for boxes, exact confined relay create argv, and `--network=ns:<recorded>` build shim netns."""
         section = README.split('## Podman safety', 1)[1].split('## Commands', 1)[0]
         flat = ' '.join(section.split())
         bullet = '- Networks: `none` only' + flat.split('- Networks: `none` only', 1)[1].split(' - A build reads its Containerfile', 1)[0]
-        self.assertEqual(hashlib.sha256(bullet.encode()).hexdigest(), 'b0e416789d1c4e6da3e4e371f6176656b6d525f0f33ec8282a7a2b83172b94a6')
-        for text in ('and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build`',
+        for text in ('`box.record_build_netns`',
                      'both pin `netns = "none"`',
-                     'There is no fixture, flag or environment variable that admits another network:',
+                     'There is no fixture, flag or environment variable that admits another network.',
                      'A repeated single-value option (`--pull=never --pull=always`, `-m` and `--memory`, `-f` and `--file`) is refused for every subcommand because Podman lets the last one win;',
                      '`--http-proxy` is `--http-proxy=false` and `--read-only` is never `false` on a generic run.',
                      '`pull` is refused like every networked step;',
                      'A `--file` whose name ends in `.in` (any case) is refused: Podman runs such a file through `cpp`.',
-                     'and the relay PR brings its own controls. A repeated single-value option',
                      'Podman runs such a file through `cpp`. A build\'s image ID is read from `--iidfile` only.'):
             self.assertIn(text, bullet, text)
         self.assertIn('which reads one physical line as one instruction (a line continuation is refused outside the body of a `RUN [--mount=...] <<\'TAG\'` heredoc, where the committed files use them; that single-quoted `RUN` form is the only heredoc there is: any other `<<` is refused, a body ends only at a line exactly equal to its tag, and the end of the file inside a body is refused)', flat)

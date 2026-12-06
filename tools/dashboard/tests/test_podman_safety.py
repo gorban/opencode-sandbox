@@ -84,7 +84,11 @@ HOST_PROGRAMS = ('/usr/bin/ls', '/usr/bin/cat', '/usr/bin/podman')
 # assignment, no setattr may name one. test_the_frozen_tuple_covers_the_guard_section compares it with the names box.py defines there.
 GUARD_NAMES = frozenset((
     'CONTAINERFILE_LIMIT', '_REFUSED_WORDS', '_PARSER_DIRECTIVE', '_instruction_lines', '_HEREDOC_RUN', '_earlier_stage', 'CONTAINERFILE_COPY_PATTERNS', '_refuse_all_flag', '_take_positional', '_check_run_isolation_option', '_check_run_signal_option', '_abandoned_scratch', '_check_bind_probe', '_check_mise_empty_file', '_check_mise_values', '_check_python_code', '_check_python_entry', '_add_code_objects', '_check_environment_value', '_check_process_environment', '_check_read_program', '_confirm_build', '_reached_from', '_check_changing_command', '_check_pinned_canary', '_check_pinned_remover', '_check_pinned_treehash', '_check_reading_command', '_check_storage', '_check_storage_options', '_git_cat_file_ok', '_git_fetch_ok', '_git_prefix', '_git_reader_ok', '_git_revision_ok', '_git_writer_ok', '_podman_key', '_treehash_mode', '_check_build_file', '_check_build_option', '_copy_option_problem', '_copy_path_problem', '_character_problem', '_from_problem', '_instruction_problem', '_run_problem', '_text_problem', '_without_onbuild', '_check_run_head', '_check_volume', '_check_run_option', '_check_run_image', '_take_long_option', '_take_short_options', '_scratch_component_exists', '_make_refuser', '_make_path_judge', '_make_address_judge', '_make_socket_judge', '_make_ctypes_judge', '_make_word_judge', '_make_part_lister', '_make_popen_judge', '_make_start_judge', '_make_window', '_make_toolchain_judge', 'ENGINE_TOKEN', '_COPY_SOURCE', '_COPY_DESTINATION', '_copy_problem', 'CONTAINERFILE_PATTERNS', 'containerfile_words', '_BLANKS', '_OPTION_FLAGS', '_MOUNT_VALUE_CHARS', '_MOUNT_SHAPE', '_COPY_OPTIONS', '_ADD_OPTIONS', '_OPTION_VALUE_CHARS', '_mount_problem', '_copy_options_problem', '_STAGE_NUMBER', '_STAGE_ALIAS', '_REPEATABLE', '_SHORT_OPTIONS', '_SHORT_BY_CALL', '_canonical_option', '_no_repeats', '_CONTINUATION_GAP', '_BLANK_AFTER_CONTINUATION', '_REMOTE_SOURCE', '_PINNED_IMAGE', '_MOUNT_TYPES', 'containerfile_problem', '_containerfile_ok', '_one_network_none', 'IMAGE_BUILD_NETWORK', 'NETWORKED_REFUSAL', 'NETWORKED_STEPS', 'refuse_networked', 'refuse_networked_build', 'SOCKET_EVENTS', '_check_label_filters', 'ALL_FLAG', 'BIND_PROBE_CODE', 'BUILD_ARG_NAMES', 'BUILD_OPTIONS', 'BUILD_TAG_OK', 'CANARY_LISTENER', 'CANARY_LISTENER_SHA256',
-    'CONTAINER_ID', 'DIGEST_REF', 'ENGINE_NAME', 'ENGINE_WORD', 'ENV_BIN', 'FAKE_MARKER', 'FAKE_TEMPLATES',
+    'CONTAINER_ID', 'DIGEST_REF', 'EGRESS_HOST_PROBE_CODE', 'EGRESS_HOST_PROBE_SHA256', 'ENGINE_NAME', 'ENGINE_WORD', 'ENV_BIN', 'FAKE_MARKER', 'FAKE_TEMPLATES',
+    '_BuildNetnsBinding', '_close_netns_binding', '_open_build_netns_fds', '_build_netns_binding_alive', 'record_egress_image', '_check_pinned_host_probe',
+    '_is_egress_container_name', '_invalidate_egress_receipt', '_netns_pid_alive', '_netns_inode_matches',
+    '_pidfd_readable', '_record_build_cleanup_custody', '_confirm_create_plan', '_confirm_rm_plan',
+    '_open_iid_parent', '_prepare_build_iidfile', '_read_verified_iid',
     'FILE_LIMITED_EXEC_SHA256', 'GIT', 'GIT_ENV', 'GIT_FLAGS', 'GIT_REV', 'GROUPS', 'GUARD_ENV_NAMES', 'GuardPlan', 'HOST_DISPATCH',
     'HOST_PATH', 'HOST_PROGRAMS', 'HOST_PYTHON', 'HostCommand', 'HostRunner', 'IMAGE_ID', 'IMAGE_REF', 'MIN_STALE_SECONDS',
     'MISE_BINARY_SHA256', 'MOUNT_OPTIONS', 'NAME_OK', 'NAME_PREFIX', 'NETWORK_BUILD', 'NETWORK_RUN', 'OWNER_MARKER', 'PODMAN', 'PROBE_NAME',
@@ -113,7 +117,15 @@ GUARD_NAMES = frozenset((
     'make_scratch_storage', 'mentions_engine', 'observe_spawns', 'podman_guard', 'podman_run', 'probe_name',
     'probe_tag', 'SCRATCH_DROPPED', 'SCRATCH_ENV', 'SCRATCH_VOUCHER', 'SCRATCH_VOUCHER_PATIENCE', '_scratch_vouched', '_vouch_for_child', '_open_recorded_dir', '_lane_file_child', '_sweep_dead_vouchers', '_remove_vouchers', '_remove_vouchers_when_done', '_MODULE_CODES', '_codes_of', '_cell_values', '_FILE_CODES', '_codes_of_file', '_equal_to_its_files_code', '_is_its_modules_own_code', '_register_module', 'record_lane_modules', 'mount_mode_ok', '_adopt_scratch', '_control_networks', '_inherit_scratch', '_scratch_entry_problem', '_scratch_for_children', 'real_host_attempts', 'real_host_latched', 'real_host_log_path', 'real_host_starts', 'record_read_path',
     'registry_contents', 'remove_scratch_tree', 'run_command', 'run_git_writer', 'run_program', 'spawn', 'stale_scratch_dirs', 'start',
-    'supervised_start', 'sweep_stale_scratch', 'system_tmp',))
+    'supervised_start', 'sweep_stale_scratch', 'system_tmp',
+    'EGRESS_SHIM_SHA256', 'RELAY_EGRESS_MOUNT_TARGET', 'EGRESS_SHIM_MOUNT_TARGET', 'EGRESS_SHIM_ENTRY',
+    'RELAY_NAME_PREFIX', 'SHIM_NAME_PREFIX', 'BUILD_PROXY_KEYS', 'BUILD_NOPROXY_KEYS',
+    '_BUILD_NETNS_PATH', '_MCS_OPT_RE', '_RELAY_CONTAINER_NAME', '_SHIM_CONTAINER_NAME',
+    '_build_arg_allowed', '_build_netns_key', '_build_network_binding', '_egress_container_for', '_egress_dirs_for_session',
+    '_expected_egress_create', '_extract_egress_security', '_opt_value', '_recorded_build_netns_binding',
+    'rewrite_build_netns_argv', '_prepare_build_netns_launch', '_record_reap_container',
+    '_removable_container', '_removable_image',
+    'clear_build_netns', 'record_build_netns',))
 PATCHERS = {'patch', 'object', 'setattr', 'multiple', 'setitem', 'dict'}
 STRING_FORM = re.compile(r'(?i)\b(podman|buildah)\b.*(\b(rm|rmi|stop|kill)\b.*(\s-[a-z]*a[a-z]*\b|--all\b)|\bprune\b|\bsystem\s+reset\b)')
 

@@ -32,29 +32,31 @@ NPM_CI = [NPM, 'ci', '--workspaces=false', '--ignore-scripts', '--no-audit', '--
 
 
 class PnpmEntryPoint(StepCase):
-    """R1-P2-3, S6's request and R2-P2-1: `refresh-install` ran exactly the one pnpm command line of Appendix C.2, and its entry point was exactly the package's own `/opt/pnpm/bin/pnpm.mjs`.
-    No-network round: the step has a network and is refused whatever the command says (the literal entry point stays: svelte_docs.py and its tests pin it, and the relay PR's step will use it)."""
+    """R1-P2-3, S6's request and R2-P2-1: `refresh-install` runs ONLY the pinned egress shim wrapping the exact pnpm command line of Appendix C.2 with `/opt/pnpm/bin/pnpm.mjs`."""
 
     def install(self, entry='/opt/pnpm/bin/pnpm.mjs'):
         words = list(PNPM_INSTALL)
         words[1] = entry
         return words
 
-    def test_the_entry_point_is_still_the_literal_and_no_command_of_the_step_is_accepted(self):
+    def test_the_entry_point_is_still_the_literal_and_only_the_shimmed_form_is_accepted(self):
         self.assertEqual(box.PNPM_ENTRY, '/opt/pnpm/bin/pnpm.mjs')
+        box.check_command('refresh-install', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *self.install('/opt/pnpm/bin/pnpm.mjs')))
         for entry in ('/opt/pnpm/bin/pnpm.mjs', '/opt/pnpm/bin/pnpx.mjs', '/opt/pnpm/dist/pnpm.mjs', '/opt/pnpm/../x', '/opt/node/bin/npm'):
-            with self.subTest(entry=entry):
-                message = refused(self, box.check_command, 'refresh-install', tuple(self.install(entry)))
-                self.assertIn('egress relay', message)
+            with self.subTest(unshimmed=entry):
+                refused(self, box.check_command, 'refresh-install', tuple(self.install(entry)))
+            if entry != '/opt/pnpm/bin/pnpm.mjs':
+                with self.subTest(shimmed=entry):
+                    refused(self, box.check_command, 'refresh-install', (box.NODE_BIN, box.EGRESS_SHIM_ENTRY, '--', *self.install(entry)))
 
-    def test_the_builder_refuses_the_step_with_the_mounts_it_had(self):
+    def test_the_builder_refuses_the_step_without_egress_security(self):
         root = self.scratch_root()
         pnpm, svelte_dev = os.path.join(root, 'pnpm'), os.path.join(root, 'svelte.dev')
         for directory in (pnpm, svelte_dev):
             os.mkdir(directory, 0o700)
         mounts = [self.node(), box.Mount(pnpm, '/opt/pnpm', 'ro,Z'), box.Mount(svelte_dev, box.WORK_SVELTE_DEV, 'rw,Z')]
         message = refused(self, self.build, 'refresh-install', mounts, self.install('/opt/pnpm/bin/pnpm.mjs'))
-        self.assertIn('egress relay', message)
+        self.assertIn('egress', message)
 
 
 VALID_BUILD = ['build', '--pull=never', '--no-cache', '--no-hosts', '--http-proxy=false', '--network=none',

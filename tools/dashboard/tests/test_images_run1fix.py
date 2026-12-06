@@ -119,7 +119,7 @@ class RealProbesFollowTheMachine(guard.Base):
         created = images.Created(host)
         step('build', images.build_one, 'userspace', host, context=top, containerfile=top / 'Containerfile', lock=lock, playwright_lock=None,
              created=created)
-        (top / 'tamper').mkdir(exist_ok=True)                                            # the tamper probe: a no-network, no-pull build FROM the local image ID, then rmi by ID
+        (top / 'tamper').mkdir(mode=0o700, exist_ok=True)                                            # the tamper probe: a no-network, no-pull build FROM the local image ID, then rmi by ID
         containerfile = support.write_tamper_containerfile(top / 'tamper' / 'Containerfile', IMAGE_ID)
         results = [('tamper build', host.podman(support.tamper_build(box.probe_tag('tamper'), containerfile, top / 'tamper', top / 'tamper' / 'image.iid'), timeout=20))]
         results.append(('rmi of the tampered image', host.podman(['rmi', IMAGE_ID], timeout=20)))

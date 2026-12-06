@@ -17,7 +17,7 @@ guard against an easy mistake, not a control.
 | `supervisor.py` | Whole-tree process supervision used by `provision`. Copied from `tools/ci/supervisor.py`. |
 | `treehash.py` | Canonical tree hash used to verify images and trees. Never follows a link. |
 | `images.py`, `images.lock`, `images/` | The userspace and browsers images and their locks. |
-| `box.py`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`. `image build` and `refresh-docs` refuse until the egress relay lands. |
+| `box.py`, `egress.py`, `egress-shim.mjs`, `containers.conf` | The one Podman argv builder, the MCP launcher (`mcp`, `mcp-cli`), `image`, `run`, `canary`, `refresh-docs`, and the confined Placement 4-D `oc_egress` relay (`registries-only`). |
 | `mcp_filter.py`, `svelte-docs-preload.mjs` | The stdio filter between the client and the MCP server, and the preload that serves the committed docs. |
 | `svelte_docs.py` | Refresh, re-derivation, `check` and `compare` for the docs snapshot (`apps/dashboard/svelte-docs/`). |
 | `lock_review.py`, `review-policy.json` | Pre-install review of `package-lock.json` and its stamp. |
@@ -80,16 +80,8 @@ rootless Podman container started by `box.py`, never on the host.
   --pids-limit 1024 --memory 4g --http-proxy=false --no-hosts --stop-signal=SIGTERM --stop-timeout=10`, with `HOME=/tmp/home`, a fixed `PATH` and a
   few fixed variables. No host environment, no `NODE_OPTIONS`.
 - The image is chosen by its local 64-hex ID, never by a tag. `box.py image verify userspace|browsers` checks an image against `images.lock` (package set, three `InRelease` hashes, tree
-  hash). `box.py image build` is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so no image can be built on the operator's machine now. What still
-  works: `image verify` on an image that was already built and verified, `generate` and the canary of the box without a network, and `mcp`, `mcp-cli` and `run` only on an app tree whose
-  packages were installed before (they check the installed package tree, which no-network code cannot produce today), or once the relay lands. images.py writes the
-  build argv with `--network=none --pull=never`, pulls nothing and starts no listener; its commands that need no Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.
-- Network is `--network=none`, for every box, with no exception. A networked step (`resolve`, `refresh-install`, `canary-pasta`), an image build and any other `--network` word are refused with one message until the egress relay (docs/prds/prd_l1.md) lands and can control which destinations a box
-  reaches. `box.py image build` and `box.py refresh-docs` refuse before they look at anything; `image verify`, `mcp`, `mcp-cli`,
-  `run package|browsers`, `canary` and the `generate` step need no network. Of these, `mcp`, `mcp-cli` and `run` work only on an app tree whose packages were installed before, or once the relay
-  lands, because they check the installed package tree and no-network code cannot install one today. The `refresh-sync` step is reachable only through `box.py refresh-docs`, which refuses.
-  Images already built and verified stay usable; a machine without one cannot get one
-  until the relay lands. No flag and no environment variable re-enables a network.
+  hash). `box.py image build userspace|browsers` runs directly on the host (refused at entry before provisioning if invoked from inside a distrobox via `distrobox-host-exec`) so `box.py` can pass the `--network=none` build shim's pinned namespace descriptor directly to Podman via `pass_fds` (`--network=ns:/proc/self/fd/<fd>`) through a per-session confined Placement 4-D `oc_egress` relay (`registries-only` allowlist), with `images.CanaryListener` guarding against any host reachability. Direct calls to `images.build` default to `--network=none --pull=never`; its commands that need no Podman are `build-args KIND`, `check-record KIND FILE` and `lock-check`.
+- Network is `--network=none` for every box in `box.STEPS`. Relayed steps (`resolve`, `refresh-install`, `canary-relay`) stay `--network=none` and reach only their closed per-step registry allowlist through a per-session confined Placement 4-D `oc_egress` relay over a mounted Unix socket (`/run/egress/relay.sock`) and pinned Node loopback shim (`/opt/egress-shim/launch.mjs`), sharing a per-session SELinux MCS pair and socket-family seccomp profile. `box.py image build` uses a `--network=none` shim container whose recorded `SandboxKey` (`--network=ns:<recorded>`) is the only non-`none` build network the guard admits. Direct pasta, `host`, `bridge`, `slirp4netns`, `canary-pasta`, `pull`, and unrecorded `ns:` networks remain refused with one message; no flag or environment variable re-enables them.
 - Mounts come from a closed list: the repository only as `:O` (writes vanish), never `:z` or `:Z`; the
   persistent Node root as `:ro,z`; a per-session run directory `:ro,Z`. Never `HOME`, `~/.npmrc`, `~/.ssh`,
   a socket, the runtime directory or the sandbox directory.
@@ -176,7 +168,7 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
   (`rev-parse`, `merge-base`, `ls-tree`, `ls-files`, `cat-file`, `fetch` of https github, never `status`). The repository is the
   repository root, a checkout a gate registered with `box.git_subject` (read only, never the sandbox home), or a scratch directory. The writer
   subcommands (`init`, `add`, `commit`, ...) run only in scratch repositories through `box.git_writer_command`/`box.run_git_writer`.
-- Networks: `none` only, for run, create, create-from-a-step and build, and a call must NAME it: exactly one `--network=none` on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, a `--net` alias, two words) is refused with the one message about the egress relay; so is a build that carries any network word but `none`, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network: `box.negative_control_networks()` was removed, and the relay PR brings its own controls.
+- Networks: `none` only for every `run`, `create` and step container (except the exact guard-verified confined Placement 4-D `oc_egress` relay create argv), and for `build` either `--network=none` or `--network=ns:<recorded>` referencing a running `--network=none` build egress shim container created by this process (`box.record_build_netns`), and a call must NAME it: exactly one `--network` word on every `run`, `create` and `build` (a call that names no network, or two, is refused). The committed `containers.conf` and `containers-build.conf` both pin `netns = "none"`, so the default of a call that omits the word is no network either (the two files are pinned by `box.CONF_SHA256` and `box.BUILD_CONF_SHA256`). Every other network word (pasta in any form, `host`, `bridge`, an unrecorded `ns:`, a `--net` alias, two words) is refused with the one message; so is a build that carries any unrecorded network, by `host_command`, by the host runner and by the guard itself. There is no fixture, flag or environment variable that admits another network.
   A repeated single-value option (`--pull=never --pull=always`, `-m` and `--memory`, `-f` and `--file`) is refused for every subcommand because Podman lets the last one win; only the list options repeat (environment, mounts, labels, tmpfs, security options, dropped capabilities, build arguments, tags, commit changes, `ps` and `images` filters). `--http-proxy` is `--http-proxy=false` and `--read-only` is never `false` on a generic run. `pull` is refused like every networked step; `load`, `import`, `search`, `manifest`, `push` and the rest that fetch or bring an image from outside are not commands this lane runs. A `--file` whose name ends in `.in` (any case) is refused: Podman runs such a file through `cpp`.
   A build's image ID is read from `--iidfile` only.
 - A build reads its Containerfile from one file (`--file PATH`), never from stdin, and the guard reads that file before the build starts and refuses it fail-closed, in
@@ -245,7 +237,7 @@ after its scratch-storage patch had been undone, and removed 425 containers.)
 - The final spec names no namespace by path: a box has no network of its own to join, so any `path` on a namespace is refused.
   A `/run/secrets` mount in the final spec is accepted only as the container's own empty `userdata/run/secrets` (the vendor `mounts.conf` line, accepted while its source copies
   nothing), and `create_box` lists it and requires it empty.
-- **The canary runs one box, the one without a network.** `box.py canary` starts the `canary-none` box on the verified userspace image and judges what it saw: the committed override is in effect, no proxy variable reached it, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation is on, its mount points are the baseline and the app, it has no network interface but `lo`, the overlay is writable inside it and nothing was written through to the host app directory. It probes no address and starts no listener. The pasta canary (probes of the host's addresses, the control address, the wildcard listener) went with the pasta network; the egress relay PR brings the canary its network needs.
+- **The canary runs both `canary-none` and `canary-relay`.** `box.py canary` starts `canary-none` (no network, overlay isolation) and `canary-relay` (still `--network=none`, routed over a per-session confined Placement 4-D `oc_egress` relay with a host `CanaryListener`) on the verified userspace image and judges what they saw: the committed override is in effect, no host proxy variable reached the box, `/dev/shm` is empty, HOME and NODE_OPTIONS are the step's, SELinux separation and matching MCS level are on, `nics` is `lo` only, direct probes fail, all disallowed proxy targets (`127.0.0.1`, host IP, `169.254.1.2`, `169.254.169.254`, `10.0.0.1`, disallowed hostname) return uniform `403`, and the host canary listener records zero hits.
 - **Accepted limit.** A non-persistent Node root (CI `--github-path`) is verified against the manifest built from the tree a moment before: there is no
   committed hash of the Node binary to compare it with. The device, inode, size and mtime re-checked at every start close the window after the verification
   (the persistent root is also checked against its manifest on disk).
@@ -347,11 +339,11 @@ Run each from the repository root (the launcher from `apps/dashboard`).
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py clean --node             # recover from an unfinished or mismatched persistent Node install (see below)
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py relock-check             # re-derive mise.lock and compare (needs gpg; maintainers)
 /usr/bin/python3 -I -B tools/dashboard/toolchain.py ci-notices               # one line per pin difference or changed original
-/usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # UNAVAILABLE: refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands
+/usr/bin/python3 -I -B tools/dashboard/box.py image build userspace          # run directly on host (not in devbox): builds via fd-passed shim netns + confined Placement 4-D oc_egress relay + CanaryListener
 /usr/bin/python3 -I -B tools/dashboard/box.py image verify userspace
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp                            # the one command .mcp.json runs (cwd apps/dashboard); needs an installed package tree
 /usr/bin/python3 -I -B tools/dashboard/box.py mcp-cli list-sections          # the skill CLI, closed grammar; needs an installed package tree
-/usr/bin/python3 -I -B tools/dashboard/box.py canary                         # the box without a network, on the verified userspace image; prints what it saw
+/usr/bin/python3 -I -B tools/dashboard/box.py canary                         # canary-none + canary-relay on the verified userspace image; prints what they saw
 /usr/bin/python3 -I -B tools/dashboard/gate.py agent-config|exact-pins|workflow-pin|register|svelte-docs --rev REV
 /usr/bin/python3 -I -B tools/dashboard/gate.py plan|lock-review --base-rev BASE --rev REV
 /usr/bin/python3 -I -B tools/dashboard/lock_review.py --offline|--online --ci --today YYYY-MM-DD --policy tools/dashboard/review-policy.json ...
@@ -486,7 +478,7 @@ Other items for the merger:
 ```
 
   The snapshot is refreshed on the operator's machine only, never in CI. The command that makes it, `box.py refresh-docs --lock F|--inputs F
-  --app-lock F --out DIR`, is unavailable: it refuses until the egress relay (docs/prds/prd_l1.md) is reviewed and lands, so a new snapshot cannot be made now; the committed snapshot and its checks (`gate.py svelte-docs`, `svelte_docs.py compare`) are not touched by that. The second party re-derives the values from a checkout of `main` with
+  --app-lock F --out DIR`, runs `refresh-install` through the confined Placement 4-D `oc_egress` relay (`registries-only` allowlist) and `refresh-sync` with no network; the committed snapshot and its checks (`gate.py svelte-docs`, `svelte_docs.py compare`) stay unchanged. The second party re-derives the values from a checkout of `main` with
   `svelte_docs.py rederive --repo DIR --head <sha> --verdict-out <file>`, which prints `verdict_sha256=<64 hex>` on its last line;
   that hash, read from the second session's screen, is the `--verdict-sha256` above. CI runs neither the refresh nor
   the re-derivation: its judge is `gate.py svelte-docs --rev`.
@@ -661,7 +653,7 @@ resolve, install and signature audit, in containers that execute no package code
 - `policy-changed`: not required, needs `gate`; runs the one line `gate.py policy-changed` from base and is red when
   the head's `review-policy.json` widens base's (a licence, a registry key or an exception). A person reads the policy
   diff before such a pull request merges. It skips itself in the bootstrap pull request (base has no `dashboard.yml`).
-- `checks`: recomputes the plan from base, builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, so it is not the operator command `box.py image build`, which is unavailable until the egress relay lands), provisions
+- `checks`: recomputes the plan from base, builds the userspace image (tagged `dashboard-userspace:ci`; this is CI's own Docker build on the runner, which does not go through `box.py`, distinct from the operator command `box.py image build`), provisions
   the pinned Node (`toolchain.py provision node --github-path --into "$RUNNER_TEMP/toolchain/installs/node/<version>"`:
   the directory outlives the step, and a node that is not under `$RUNNER_TEMP` fails the job; a Node or npm bump
   provisions base's Node a second time into `$RUNNER_TEMP/toolchain-base` for the resolution check), checks the

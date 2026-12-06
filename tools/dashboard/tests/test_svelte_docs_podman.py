@@ -174,15 +174,15 @@ class TheInstallProbeIsRefused(unittest.TestCase):
         self.assertTrue(PnpmFlags.__unittest_skip__)
         self.assertEqual(PnpmFlags.__unittest_skip_why__, PNPM_SKIP_REASON)
 
-    def test_the_install_argv_is_refused_with_the_one_message_and_nothing_starts(self):
+    def test_the_install_argv_requires_confined_egress_security_and_starts_nothing_without_it(self):
         with BoxScratch() as host:
             session = box.Session.start(host.base)
             scratch = pathlib.Path(box.new_scratch(session))
             spec = sd.box_spec('install', 'ab' * 32, scratch, host.node, 'bin/pnpm.mjs')
+            base_dir = str(host.base)
             with self.assertRaises(box.BoxError) as caught:
-                sd.box_argv(spec, host.node, str(host.base), session)
-            self.assertIn(box.NETWORKED_REFUSAL, str(caught.exception))
-            self.assertIn('refresh-install', str(caught.exception))
+                sd.box_argv(spec, host.node, base_dir, session, repo_root=host.repo)
+            self.assertIn('egress', str(caught.exception))
             self.assertEqual((host.calls(), host.runs(), host.starts()), ([], [], []))
             session.finish()
 
