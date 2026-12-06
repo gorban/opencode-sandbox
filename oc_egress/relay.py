@@ -1241,12 +1241,20 @@ def _restore_signals(previous: dict[int, Any]) -> None:
         signal.signal(sig, handler)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+NONCE_DIR = Path("/run/egress-nonce")
+NONCE_FILENAME = "control.nonce"
+
+
+def main(argv: Sequence[str] | None = None, *, nonce_dir: Path | None = None) -> int:
     """Run the confined Placement 4-D registries-only L7 relay server until revoked or signalled."""
     args = _build_relay_arg_parser().parse_args(argv)
     if not (math.isfinite(args.auth_timeout) and args.auth_timeout > 0):
         raise ValueError("auth-timeout must be a finite positive number")
-    nonce = read_launch_nonce(Path(args.nonce_file))
+    target_nonce_dir = NONCE_DIR if nonce_dir is None else nonce_dir
+    expected_nonce_path = target_nonce_dir / NONCE_FILENAME
+    if args.nonce_file != os.fspath(expected_nonce_path):
+        raise ValueError(f"nonce-file must be {os.fspath(expected_nonce_path)!r}")
+    nonce = read_launch_nonce(expected_nonce_path)
     ports = frozenset(args.allow_port) if args.allow_port else frozenset({443})
     allowlist = StepAllowlist(
         step_name=args.step,

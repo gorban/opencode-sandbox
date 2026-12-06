@@ -2392,7 +2392,8 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                     "registry.npmjs.org",
                     "--auth-timeout",
                     "5.0",
-                ]
+                ],
+                nonce_dir=nonce_dir,
             )
             t_client.join(timeout=3.0)
             self.assertEqual(rc, 0)
@@ -2441,10 +2442,26 @@ class Slice1RelayAndShimCliTests(unittest.TestCase):
                         "443",
                         "--auth-timeout",
                         "5.0",
-                    ]
+                    ],
+                    nonce_dir=nonce_dir,
                 )
             t_sig.join(timeout=3.0)
             self.assertEqual(rc2, 0)
+
+            other_nonce = nonce_dir / "other"
+            other_nonce.write_text(f"{nonce}\n", encoding="ascii")
+            egress_sock2_str = os.fspath(egress_sock2)
+            ctrl_sock2_str = os.fspath(ctrl_sock2)
+            for bad_nonce in (os.fspath(other_nonce), "/etc/passwd", "/run/egress-nonce/../control.nonce"):
+                bad_nonce_argv = [
+                    "--instance-id", "inst-bad-nonce", "--egress-sock", egress_sock2_str,
+                    "--ctrl-sock", ctrl_sock2_str, "--nonce-file", bad_nonce,
+                    "--step", "resolve", "--allow-host", "registry.npmjs.org",
+                ]
+                with self.assertRaises(ValueError):
+                    relay_mod.main(bad_nonce_argv)
+                with self.assertRaises(ValueError):
+                    relay_mod.main(bad_nonce_argv, nonce_dir=nonce_dir)
 
             for bad_timeout in ("0", "-1", "nan", "inf"):
                 bad_relay_argv = [
