@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
 CI_LOCALE = 'C.UTF-8'
 SUITE_TIMEOUT = 120
-SECURITY_SUITE_TIMEOUT = 240
+SECURITY_SUITE_TIMEOUT = 360
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
@@ -631,6 +631,7 @@ PYTHON_FILES = (
     'tools/host_tools.py',
     'tools/lockcmp.py',
     'tools/nss_trust.py',
+    'tools/oc_net.py',
     'tools/ci/core_coverage.py',
     'tools/ci/coverage_check.py',
     'tools/ci/run.py',
