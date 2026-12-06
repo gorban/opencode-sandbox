@@ -108,6 +108,25 @@ REAL = real_ci()
 SONAR_CI = 'tools/ci/sonar_ci.py'
 
 
+def require_pin_row(test, path, row, transitioning):
+    test.assertIs(type(row), tuple, path)
+    test.assertEqual(len(row), 2, path)
+    current, nxt = row
+    test.assertNotEqual(current, nxt, path)
+    if not transitioning:
+        test.assertIsNotNone(current, path)
+        test.assertIsNone(nxt, path)
+    for version in row:
+        if version is not None:
+            test.assertIs(type(version), tuple, path)
+            test.assertEqual(len(version), 2, path)
+            digest, mode = version
+            test.assertIs(type(digest), str, path)
+            test.assertRegex(digest, r'\A[0-9a-f]{64}\Z')
+            test.assertIn(mode, ('100644', '100755'), path)
+    return current
+
+
 def require_closed_code_pins(test, observed, declared=None, listing=None):
     pins = gate.SONAR_CODE_PINS if declared is None else declared
     listing = gate.SONAR_CI_LISTING if listing is None else listing
@@ -118,21 +137,7 @@ def require_closed_code_pins(test, observed, declared=None, listing=None):
     if modules:
         test.assertEqual(modules, R5_MODULE_PATHS)
     for path, row in sorted(pins.items()):
-        test.assertIs(type(row), tuple, path)
-        test.assertEqual(len(row), 2, path)
-        current, nxt = row
-        test.assertNotEqual(current, nxt, path)
-        if not transitioning:
-            test.assertIsNotNone(current, path)
-            test.assertIsNone(nxt, path)
-        for version in row:
-            if version is not None:
-                test.assertIs(type(version), tuple, path)
-                test.assertEqual(len(version), 2, path)
-                digest, mode = version
-                test.assertIs(type(digest), str, path)
-                test.assertRegex(digest, r'\A[0-9a-f]{64}\Z')
-                test.assertIn(mode, ('100644', '100755'), path)
+        current = require_pin_row(test, path, row, transitioning)
         if current is None:
             test.assertTrue(path.startswith(gate.TOOLS_CI_PREFIX), path)
             rel = path.removeprefix(gate.TOOLS_CI_PREFIX)
@@ -327,8 +332,56 @@ class StagedCodePinContract(unittest.TestCase):
             ({ENTRY: self.ORIGINAL}, pins, listing),
         ):
             with self.subTest(files=tuple(files), pin_rows=declared):
+                observed = tree(files)
                 with self.assertRaises(AssertionError):
-                    require_closed_code_pins(self, tree(files), declared, listed)
+                    require_closed_code_pins(self, observed, declared, listed)
+
+
+class StagedEntryBundle(unittest.TestCase):
+    DEPENDENCY = 'tools/ci/sonar_dependency.py'
+    NEW_MODULE = 'tools/ci/sonar_fixture.py'
+    STABLE_MODULE = 'tools/ci/sonar_stable.py'
+
+    def setUp(self):
+        self.current = {
+            ENTRY: b'import sonar_dependency\nimport sonar_stable\n',
+            self.DEPENDENCY: b'VALUE = 1\n',
+            self.STABLE_MODULE: b'VALUE = 3\n',
+        }
+        self.successor = {
+            ENTRY: b'import sonar_dependency\nimport sonar_fixture\nimport sonar_stable\n',
+            self.DEPENDENCY: b'VALUE = 2\n',
+            self.NEW_MODULE: b'FIXTURE = None\n',
+            self.STABLE_MODULE: self.current[self.STABLE_MODULE],
+        }
+        current = gate.sonar_code_table(tree(self.current))
+        successor = gate.sonar_code_table(tree(self.successor))
+        self.pins = {path: (current.get(path), version) for path, version in successor.items()}
+        self.pins[self.STABLE_MODULE] = (current[self.STABLE_MODULE], None)
+
+    def test_complete_current_and_successor_bundles_pass(self):
+        self.assertEqual(code(self.current, self.pins).findings, [])
+        self.assertEqual(code(self.successor, self.pins).findings, [])
+
+    def test_successor_entry_refuses_a_current_dependency(self):
+        mixed = self.successor | {self.DEPENDENCY: self.current[self.DEPENDENCY]}
+        self.assertTrue(messages(code(mixed, self.pins), self.DEPENDENCY))
+
+    def test_successor_entry_requires_a_staged_import_to_exist(self):
+        incomplete = {path: data for path, data in self.successor.items() if path != self.NEW_MODULE}
+        self.assertTrue(messages(code(incomplete, self.pins), self.NEW_MODULE))
+
+    def test_current_entry_refuses_successor_only_versions(self):
+        mixed = self.successor | {ENTRY: self.current[ENTRY]}
+        findings = code(mixed, self.pins)
+        self.assertTrue(messages(findings, self.DEPENDENCY))
+        self.assertTrue(messages(findings, self.NEW_MODULE))
+
+    def test_either_entry_requires_unchanged_dependencies(self):
+        for phase, files in (('current', self.current), ('successor', self.successor)):
+            with self.subTest(phase=phase):
+                incomplete = {path: data for path, data in files.items() if path != self.STABLE_MODULE}
+                self.assertTrue(messages(code(incomplete, self.pins), self.STABLE_MODULE))
 
 
 class TheTableIsTheWayIn(unittest.TestCase):

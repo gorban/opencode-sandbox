@@ -5443,6 +5443,7 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # a file it names elsewhere in the repository is not followed or pinned here, see below). A change to a pinned
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
+# Staging a successor for the entry also stages a complete code bundle. The entry selects the current or successor column for every path.
 SONAR_CODE_PINS = {
     'tools/ci/core_coverage.py': (('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'), None),
     'tools/ci/sonar-project.properties': (('af207e9861bd155345253f6f94239f8e19bdfb9f1df5b3311e9d5936e5349092', '100644'), ('b9f2c1930bb0d7a6ace6ce4689b1211c7a4b2627c1a745b90d4f397dfa6e8217', '100644')),
@@ -5762,26 +5763,63 @@ def _accepted(pin):
     return [v for v in pin if v is not None]
 
 
-def _check_pinned_code_file(head, rep, path, entry, accepted):
+def _pinned_code_version(head, entry):
+    return hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode
+
+
+def _check_pinned_code_file(head, rep, path, entry, accepted, *, bundled=False):
     if not entry.is_blob():
         rep.fail(R_SA_CODE, path, 'the pinned file must be a regular file, not mode %s' % ascii(entry.mode))
         return
-    version = (hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode)
-    if tuple(version) not in [tuple(a) for a in accepted]:
-        rep.fail(R_SA_CODE, path, 'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
-                 'tools pull request first, then this file in a later one')
+    if _pinned_code_version(head, entry) not in [tuple(a) for a in accepted]:
+        reason = ('differs from the versions main accepts for the bundle selected by the Sonar entry (sha256 and mode)' if bundled else
+                  'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
+                  'tools pull request first, then this file in a later one')
+        rep.fail(R_SA_CODE, path, reason)
 
 
-def check_pinned_code(head, rep, pins=None):
-    """Every pinned file in head has (sha256, mode) equal to the current or next version of main's table (a symlink, a submodule, another
-    mode and any other byte are red), and the closure of the entry in head (files under tools/ci/ only) reaches no file that the table does not pin. A file that base has
-    and head lacks is judged by plan (pinned_code_kept)."""
-    pins = SONAR_CODE_PINS if pins is None else pins
-    for path in sorted(pins):
-        accepted = _accepted(pins[path])
+def _staged_code_pins(head, pins):
+    current, successor = pins.get(SONAR_CODE_ENTRY, (None, None))
+    entry = head.get(SONAR_CODE_ENTRY)
+    if successor is None or entry is None or not entry.is_blob():
+        return None
+    observed = _pinned_code_version(head, entry)
+    if observed not in (current, successor):
+        return None
+    if observed == successor:
+        return {path: nxt or old for path, (old, nxt) in pins.items()}
+    return {path: old for path, (old, _nxt) in pins.items()}
+
+
+def _check_staged_code_files(head, rep, versions):
+    for path, version in sorted(versions.items()):
+        entry = head.get(path)
+        if entry is None:
+            if version is not None:
+                rep.fail(R_SA_CODE, path, 'is missing from the code bundle selected by the Sonar entry')
+        elif version is None:
+            rep.fail(R_SA_CODE, path, 'must be absent in the code bundle selected by the Sonar entry')
+        else:
+            _check_pinned_code_file(head, rep, path, entry, (version,), bundled=True)
+
+
+def _check_independent_code_pins(head, rep, pins):
+    for path, versions in sorted(pins.items()):
+        accepted = _accepted(versions)
         entry = head.get(path)
         if entry is not None and accepted:
             _check_pinned_code_file(head, rep, path, entry, accepted)
+
+
+def check_pinned_code(head, rep, pins=None):
+    """Check exact code pins and the entry's import closure. A staged entry selects one complete bundle. Otherwise pins may advance
+    individually, and plan (pinned_code_kept) checks that a pinned file that base has is also in head."""
+    pins = SONAR_CODE_PINS if pins is None else pins
+    bundle = _staged_code_pins(head, pins)
+    if bundle is None:
+        _check_independent_code_pins(head, rep, pins)
+    else:
+        _check_staged_code_files(head, rep, bundle)
     if head.get(SONAR_CODE_ENTRY) is not None:
         paths, _other, problems = sonar_code_closure(head)
         for problem in problems:

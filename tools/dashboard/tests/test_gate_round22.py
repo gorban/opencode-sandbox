@@ -195,8 +195,9 @@ class StagedListingContract(unittest.TestCase):
             ({SONAR_CI: b'VALUE = 0\n'}, expected),
         ):
             with self.subTest(files=tuple(files), listing=listing):
+                observed = tree(files)
                 with self.assertRaises(AssertionError):
-                    require_closed_listing(self, tree(files), listing)
+                    require_closed_listing(self, observed, listing)
 
 
 class TheListingIsTheWayIn(unittest.TestCase):

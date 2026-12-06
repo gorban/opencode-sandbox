@@ -95,8 +95,9 @@ class TheRealTree(unittest.TestCase):
              NEXT_PATH: before_job_timeout(previous, 'validate', '    environment: other\n')},
         ):
             with self.subTest(paths=tuple(files)):
+                candidate = gate.MemTree(files)
                 with self.assertRaises(AssertionError):
-                    assert_template_state(self, gate.MemTree(files))
+                    assert_template_state(self, candidate)
 
     def test_the_real_tree_passes_by_both_routes_and_plan_keeps_the_file(self):
         for tree in (gate.MemTree(real_files()), gate.DirTree(ROOT)):
