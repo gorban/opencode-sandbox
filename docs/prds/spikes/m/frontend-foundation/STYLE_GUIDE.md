@@ -245,9 +245,6 @@ external adversarial review):
   can verify that the bad identifier is neither displayed nor sent and that a projected Reject
   uses only the anomaly binding. [Merged action contract](../ui-contract/WALKTHROUGH.md#13-commands-writes)
 
-The Tier B checks also draw on the locally reviewed drawer draft at `4d0b11ab`
-(`docs/prds/spikes/m/WAVE1_TIER_B_DRAWER_GATE1.md`, acceptance evidence).
-
 ### Story Parity & Evidence (Area 9)
 - [ ] **`SG-09.1`–`SG-09.3`:** Stories exist for every applicable state on the states sheet in both themes & densities, plus a hostile-content story using shared fixtures, with zero network calls, `TZ=America/Chicago`, and behavioral `play` assertions.
 - [ ] **`SG-09.4`–`SG-09.6`:** Story imports the exact production component (zero story-only appearance/behavior wrappers or `$app/*` imports `SG-01.5`), shares `vite.config.ts` (`experimental.async`) and `tokens.css`/`base.css`, and matches the locked mockup revision by screenshot (`SG-10.7`).
