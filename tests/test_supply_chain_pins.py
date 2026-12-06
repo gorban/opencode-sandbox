@@ -393,7 +393,11 @@ sys.exit(0)
         copy_dir.mkdir(mode=0o700, exist_ok=True)
         for helper in ("oc-bridge.py", "oc-bridge-unit.py", "oc-launch-recovery.py", "oc-setup-lock.py",
                        "oc-opencode-run.py", "oc-opencode-update.py", "oc-opencode-supervisor.py"):
-            shutil.copy2(ROOT / helper, copy_dir / helper)
+            dst = copy_dir / helper
+            if dst.exists():
+                dst.unlink()
+            shutil.copyfile(ROOT / helper, dst)
+            dst.chmod(0o644)
         tools_dst = copy_dir / "tools"
         tools_dst.mkdir(mode=0o700, exist_ok=True)
         (tools_dst / "oc_net.py").write_text(

@@ -2384,7 +2384,11 @@ esac
             "oc-openai-session.py", "oc-opencode-run.py", "oc-opencode-update.py",
             "oc-opencode-supervisor.py",
         ):
-            shutil.copy2(SOURCE / fname, relay_checkout / fname)
+            dst = relay_checkout / fname
+            if dst.exists():
+                dst.unlink()
+            shutil.copyfile(SOURCE / fname, dst)
+            dst.chmod(0o755 if fname == "oc-sandbox" else 0o644)
         (relay_checkout / "tools").mkdir(mode=0o700, exist_ok=True)
         oc_net_p = relay_checkout / "tools" / "oc_net.py"
         oc_net_p.write_text(
