@@ -2982,7 +2982,7 @@ ensure_postgres() {
         -e POSTGRES_USER="$PG_USER" -e POSTGRES_DB="$PG_DB" \
         --entrypoint docker-entrypoint.sh "$PG_IMAGE" postgres \
         -c listen_addresses=127.0.0.1 -c hba_file=/run/secrets/oc-pg-hba \
-        -c password_encryption=scram-sha-256 >/dev/null ;;
+        -c password_encryption=scram-sha-256 >/dev/null || return 1 ;;
   esac
   for _ in $(seq 1 60); do
     pm exec "$PGC" pg_isready -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" -q 2>/dev/null && { ok=1; break; }
