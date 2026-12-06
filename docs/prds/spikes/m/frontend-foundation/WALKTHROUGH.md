@@ -325,17 +325,24 @@ procedure run_tech_stack_spike():
         # Do NOT run Tauri qualification; do NOT fall back to loopback; stop UI work and report to operator.
         return STOP_FOR_OPERATOR_DECISION
 
-    # E. Run independent devtools qualification on variant_dt (does not fail Shared Frontend Qualification)
-    dt_result = run_devtools_qualification(variant_dt)
-    record_evidence("docs/prds/spikes/m/tech-stack/DEVTOOLS_QUALIFICATION.md", dt_result)
+    # E. Collect non-native devtools evidence on variant_dt (§2.3)
+    dt_non_native = run_non_native_devtools_checks(variant_dt)
 
     # F. Run Chromium half of UI SDK CSP probe on variant_uisdk (feeds prd_m3a2 open decision only)
     uisdk_chromium = run_uisdk_csp_probe(variant_uisdk, engine="chromium")
     record_evidence("docs/prds/spikes/m/tech-stack/UISDK_PROBE.md", uisdk_chromium)
 
-    # G. Run Tauri Qualification (requires Rust toolchain pin under prd_f first)
-    tauri_result = run_tauri_qualification(scratch_base, variant_uisdk)
-    record_evidence("docs/prds/spikes/m/tech-stack/TAURI_QUALIFICATION.md", tauri_result)
+    # G. Gate both Tauri probe sets on the dedicated, reviewed Rust pin under prd_f (FF-4)
+    dt_native = EVIDENCE_PENDING
+    if reviewed_rust_pin_has_landed():
+        tauri_result = run_tauri_qualification(scratch_base, variant_uisdk)
+        record_evidence("docs/prds/spikes/m/tech-stack/TAURI_QUALIFICATION.md", tauri_result)
+
+        # H. Collect devtools checks 1 and 7's Tauri dev/release evidence on the same variant_dt
+        dt_native = run_tauri_devtools_checks(variant_dt)
+
+    dt_result = qualify_devtools_if_all_7_checks_pass(dt_non_native, dt_native)
+    record_evidence("docs/prds/spikes/m/tech-stack/DEVTOOLS_QUALIFICATION.md", dt_result)
 ```
 
 ### 2.2 Shared Frontend Qualification: concrete verification procedure (all 13 must-pass items)
@@ -358,9 +365,13 @@ procedure run_tech_stack_spike():
 
 ### 2.3 `devtools` Qualification (Variant C — all 7 checks)
 
-Every check runs on `variant_dt` in Step 3 AND runs again on the promoted tree (with Storybook) in
-Step 4. Failing any single check in either step excludes `devtools` cleanly without failing Shared
-Frontend Qualification:
+After Shared Frontend Qualification passes, run the non-native portions of the seven checks on
+`variant_dt`. Collect the Tauri dev evidence for check 1 and Tauri release evidence for check 7 on
+that exact scratch variant only after the dedicated, reviewed Rust pin lands (FF-4). Record the
+`devtools` verdict independently of the Shared verdict and the Tauri shell outcome. All seven
+checks must pass in Step 3 for promotion. Unavailable native evidence leaves `devtools` unqualified.
+If promoted, rerun all seven checks on the combined tree with Storybook in Step 4. Any failure in
+that rerun excludes `devtools`:
 
 1. **Refuses real daemon state:** Launch Vite dev server with `devtools` active pointed at (a) a
    real/populated `$STATE` env/path and (b) a real daemon socket path -> both MUST exit non-zero

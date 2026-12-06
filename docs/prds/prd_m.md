@@ -219,7 +219,8 @@ In order:
       2026-11-28: the frontend lives in `apps/dashboard/`, which holds the generated project as
       it comes, with the Tauri shell in `src-tauri/` inside it
       ([prd_m3a3](prd_m3a3.md#code-home)). PR `#235` merged the Node pins and dashboard tooling.
-      The Rust pin ([prd_f](prd_f.md)) is due before the Step 3 Tauri qualification.
+      Land the Rust pin ([prd_f](prd_f.md)) after the Step 3 shared frontend qualification
+      passes and before the Tauri qualification starts.
       Where the daemon modules live is not decided here. It stays with
       [prd_k](prd_k.md#later-runtime-layout) and is needed before the Wave 1 daemon port, not
       before steps 2 to 5.
