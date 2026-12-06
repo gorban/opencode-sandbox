@@ -245,7 +245,15 @@ def _snapshot_plan(plan: ResolvedLaunchPlan, approved: ApprovedFirstWorkerTurn) 
     _require(type(plan.acknowledged_digests) is dict and len(plan.acknowledged_digests) <= MAX_PROVIDER_SLOTS)
     _require(all(type(item) is InstancePreflight and type(item.models) is tuple and len(item.models) <= _MAX_ROWS
                  for item in plan.admitted))
-    snapshot = replace(plan, acknowledged_digests=plan.acknowledged_digests.copy())
+    snapshot = ResolvedLaunchPlan(
+        admitted=plan.admitted,
+        excluded=plan.excluded,
+        acknowledged_digests=plan.acknowledged_digests.copy(),
+        initial_provider_id=plan.initial_provider_id,
+        initial_model=plan.initial_model,
+        ui_mode=plan.ui_mode,
+        ui_source=plan.ui_source,
+    )
     _validate_plan(snapshot, approved.selection)
     _validate_plan_metadata(snapshot)
     return snapshot
