@@ -7,9 +7,10 @@
   (drafted here prior to Wave 0 Step 2 scaffolding; promoted to `apps/dashboard/STYLE_GUIDE.md` in Step 4)
 - **State:** Gate 1 walkthrough merged in [PR #319](https://github.com/gorban/opencode-sandbox/pull/319)
   after security and general review of `259bbf67`. Generator overlay tooling merged on `main` in
-  [PR #349](https://github.com/gorban/opencode-sandbox/pull/349) (`fab6326b`). Step 2A still awaits
-  PRD L1a Slice 1B, qualified generator artifact acquisition and cache-only launch, and qualification
-  and ruleset enrollment of the trusted dashboard check.
+  [PR #349](https://github.com/gorban/opencode-sandbox/pull/349) (`fab6326b`). The trusted dashboard
+  runbook merged in [PR #351](https://github.com/gorban/opencode-sandbox/pull/351) (`76197167`).
+  Positive hosted job provenance was observed. Ruleset enrollment and hosted enforcement probes
+  remain open. Step 2A also awaits the qualified egress paths below.
 - **Operator decision recorded (`2026-12-03`):** **Option A** — wait for the
   [PRD L1a](../../../prd_l1a.md) Slice 1 `registries-only` egress relay (`oc_egress/` Slice 1A merged
   in `#305`; Slice 1B supplies the `tools/dashboard/box.py` wiring).
@@ -22,8 +23,8 @@
 
 | Step | Branch / PR(s) | Owned files | Prerequisite(s) |
 |---|---|---|---|
-| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PR `#235` and generator overlay PR `#349` merged; still needs PRD L1a Slice 1B merged, generator artifact acquisition and cache-only launch qualified, and trusted dashboard check qualified and required |
-| **Step 2B** | `dashboard-docs` | `apps/dashboard/svelte-docs/` (lock, manifest, `sections.json`, pages) verified via second-party re-derivation and `svelte_docs.py compare` | Step 2A (`dashboard-base`) merged |
+| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PRs `#235`, `#349` and `#351` merged; L1a Slice 1B merged; qualified generator producer and cache-only consumer; post-Slice-1B lock-review and hosted npm follow-up landed and qualified; trusted check enrolled and enforcement probed |
+| **Step 2B** | `dashboard-docs` | `apps/dashboard/svelte-docs/` (lock, manifest, `sections.json`, pages) verified via second-party re-derivation and `svelte_docs.py compare` | Step 2A (`dashboard-base`) merged, then separate Svelte docs acquisition and independent re-derivation follow-up landed and qualified |
 | **Step 3** | `wave0-tech-stack-spike` (throwaway spike; retained findings & probes in docs PR) | `docs/prds/spikes/m/tech-stack/` only (never edits `apps/dashboard/`); records Shared Frontend Qualification + `devtools` Qualification + feeds UI SDK decision + Tauri Qualification handoff | Step 2A merged (plus Rust toolchain pin under `prd_f` before Tauri half runs) |
 | **Step 4** | `dashboard-foundation-finish` | Promoted Storybook framework (and `devtools` only if every Step 3 & Step 4 check passes), `GENERATOR.finish.manifest`, updated production `package-lock.json` + review stamp, two-engine Chromium + WebKit test harness, ESLint rules (`apps/dashboard/eslint-rules/`), fixture-exclusion checks, `apps/dashboard/STYLE_GUIDE.md` | Step 3 Shared Frontend Qualification must-pass checks green |
 | **Step 5** | `dashboard-client-join` | `apps/dashboard/src/lib/client/` (typed transport-neutral `DashboardClient`, `(generation, link)` fence, shared `$lib/contract/` decoder wrapper, `loopback`/`native`/`fixture` transports), `apps/dashboard/scripts/fixture-server.mjs`, conformance & negative tests | Step 4 merged (Shared UI contract `apps/dashboard/src/lib/{contract,fixtures}/` is already on `main`; any pending contract guard-set PR such as `#264` merged or aligned) |
@@ -57,13 +58,20 @@
 ```mermaid
 flowchart LR
     P235["PR #235\ndashboard-gates\n(Step 1)"] --> L1B["PRD L1a Slice 1B\nbox.py registries-only\n(uses merged #305 oc_egress)"]
-    P235 --> REQ["Qualify and require:\noc-sandbox dashboard-trusted / required"]
+    P235 --> RUNBOOK["Trusted provenance runbook merged\n(PR #351)"]
+    RUNBOOK --> REQ["Enroll trusted check and verify\naccepted-job and missing-check probes"]
     P235 --> OVERLAY["Generator overlay tooling merged\n(PR #349)"]
-    L1B --> ACQUIRE["Qualify generator artifact acquisition\nand cache-only launch"]
-    OVERLAY --> ACQUIRE
-    ACQUIRE --> S2A["Step 2A: dashboard-base\n(sv create in scratch + zero-collision\noverlay onto apps/dashboard/)"]
+    L1B --> ACQUIRE["Post-merge provider for both pinned tarballs\nand verified cache handoff"]
+    OVERLAY --> CACHE["Qualify Wave 0 strict cache-only launch"]
+    ACQUIRE --> CACHE
+    L1B --> LOCK["Post-Slice-1B lock tooling and CI follow-up\nEgress acquisition and verified handover"]
+    LOCK --> REVIEW["Qualify Wave 0 lock-review consumers\nand protected-main hosted orchestration"]
+    CACHE --> S2A["Step 2A: dashboard-base\n(audit installed tree before browser build,\nfinal trusted check with browser pin)"]
     REQ --> S2A
-    S2A --> S2B["Step 2B: dashboard-docs\n(svelte-docs snapshot + 2nd-party compare)"]
+    REVIEW --> S2A
+    S2A --> DOCS["Post-seed Svelte docs tooling follow-up\nEgress acquisition and verified handover"]
+    DOCS --> DOCSCONSUMER["Qualify Wave 0 snapshot and\nindependent re-derivation consumers"]
+    DOCSCONSUMER --> S2B["Step 2B: dashboard-docs\n(exact-head offline compare)"]
     S2A --> S3["Step 3: Tech-Stack Spike\n(docs/prds/spikes/m/tech-stack/)"]
     S3 -->|"Shared Frontend Qual PASS"| S4["Step 4: Foundation Finish\n(Storybook, 2-engine harness,\nESLint rules, STYLE_GUIDE.md)"]
     S3 -->|"Shared Frontend Qual FAIL"| STOP["STOP all UI work;\nreturn to operator"]
@@ -79,30 +87,66 @@ flowchart LR
 
 ### 1.1 Normal flow (`Step 2A: dashboard-base`)
 
-Review the active ruleset and complete the [hosted qualification and operator checks](../../../../../tools/dashboard/README.md#operator-items)
-before starting Step 2A. Use `oc-sandbox dashboard-trusted / required` from the base-owned workflow
-as the intended required status. Verify the ruleset accepts that run for its PR and that the merger
-can verify the latest run against the current base. The ordinary dashboard workflow remains advisory.
+Complete the [hosted qualification and operator checks](../../../../../tools/dashboard/README.md#operator-items)
+before starting Step 2A. The Actions API showed positive provenance for the base-owned
+`oc-sandbox dashboard-trusted / required` job. Enroll that check in the ruleset and record both
+hosted enforcement probes. The ruleset must accept the trusted job on its PR head and block a PR
+when the check is missing. The merger verifies the latest trusted run against the exact head and
+current protected base. The ordinary dashboard workflow remains advisory.
 
-Every networked command runs inside a rootless Podman box launched by `tools/dashboard/box.py`
-configured with `--network=none` + loopback shim + per-instance UDS to the confined Placement `4-D`
-`oc_egress` L7 relay (`registries-only` allowlist, verified TLS SNI/certificate chain, ECH rejected).
-Host `npm`/`node` are never invoked directly against `apps/dashboard/`.
+Use the Slice 1B `registries-only` path for local npm resolution and frozen install once it lands
+and qualifies. The rootless Podman boxes use `--network=none`, a loopback shim, and per-instance
+UDS to the confined Placement `4-D` `oc_egress` L7 relay with verified TLS SNI and certificate chain
+and ECH rejected. Run npm and Node against the app only in their qualified boxes.
 
 **Stop Step 2A at generator artifact acquisition.** Both pinned tarballs, `sv@1.7.1` and
 `@sveltejs/sv-utils@1.1.4`, must be supplied through the qualified `registries-only` relay under the
 [Wave 0 egress decision](../../../prd_m.md#wave-0-egress-relay). Slice 1B R11 (`007b902a`) has no
 supported command to acquire those tarballs. Step 2A depends on a separate post-Slice-1B PR owned
 by Common Egress Relay & Credential Broker to add relay-backed acquisition and verified handover
-into the generator cache. Generation also requires an established cache-only launch path that
-prevents host egress and fails if either artifact is missing or invalid. The merged
-`generate.py run` CLI lacks a supported cache-only mode. A missing or nonregular cache entry
-triggers direct host HTTPS before the offline generator box starts, including when `--cache` is
-set. Preserve the pinned SHA-512 SRI and SHA-256 checks before extraction.
+into the generator cache. Wave 0 owns the strict cache-only consumer. Its signal amendment
+`3ff2b7bd` received both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's ownership
+of the narrow signal helper in `box.py`. Implementation and runtime qualification remain open.
+The consumer must prevent host egress and fail if either artifact is missing or invalid. The
+merged generator falls back to direct host HTTPS for a missing or nonregular cache entry before
+starting the offline generator box. Preserve the pinned SHA-512 SRI and SHA-256 checks before extraction.
 
 The qualified launch must invoke the reviewed `tools/dashboard/generate.py` from the intended
 checkout root. Optional `--repo` only asserts the checkout that contains the script. Publication is
 bound to that checkout.
+
+Land a separate reviewed tools and CI follow-up after Slice 1B and before live Step 2A. Egress
+owns confined acquisition and verified handover of npm registry and OSV evidence. Wave 0 owns the
+review consumers. Only protected-main orchestration may grant relay access for hosted review
+and hosted npm operations. It stages PR Git objects as data and binds the hosted online review
+of the graph and stamp to the exact PR head and protected base before hosted install. Relay-backed
+steps use protected code and run with package scripts disabled.
+
+The current PR-editable advisory workflow uses default-network Docker for npm re-resolution,
+frozen install, signature audit and `npm ls`. Replace or disable those steps before publishing
+`dashboard-base`. Qualify protected-main re-resolution, frozen install and signature audit under
+confinement, and run hosted `npm ls` with networking disabled. Hosted package-code execution
+requires a passing signature audit of the inventoried hosted install. Hosted runner choice and
+approval remain open.
+
+The qualified local online reviewer writes and validates the stamp for the exact graph. Its
+`--ci` flag controls diagnostics. Use its `before` and exclusions for confined re-resolution
+in scratch without installing packages or running scripts, run the lockfile-only `npm ls`
+check offline, and pass both results to the R comparator. Use pinned Node/npm and exact project
+inputs. Seal local review, R and input evidence before committing. Before the first install,
+check the sealed inputs against committed Git blobs and run the protected-base
+offline lock judge over the committed lock, stamp and package manifest with the protected-base
+review inputs. The judge opens no network.
+
+Perform the first frozen install with scripts disabled. Verify its tree against the reviewed
+lock and keep `app-tree.manifest.json` in private local tooling state beside the Node manifest
+and outside the Git index and commit. Require a passing confined local signature audit that
+verifies every installed package against that same inventory before building or locking the
+browser image or running any other code from the installed tree. The builder reads the local
+inventory and checks its copies of Playwright and Playwright Core against it before running the
+installed Playwright CLI. Commit `playwright-image.lock` with its entry in
+`DEVIATIONS.md`. The full trusted dashboard job runs on that final seed head because its
+`register` judge requires the committed pin.
 
 ```text
 procedure seed_dashboard_base():
@@ -163,30 +207,67 @@ procedure seed_dashboard_base():
 
     # 4. Resolve -> Review -> Commit -> Frozen Install (exact order)
     #    4a. Resolve candidate lockfile ONLY (--package-lock-only --ignore-scripts --before=<BEFORE>)
-    run_in_box(policy="registries-only", cmd=npm_resolve_lockfile_only)
-    #    4b. Review exact resolved graph offline + online (prd_f, 7-day cooldown, licences, OSV, scripts)
-    run(tools/dashboard/lock_review.py --ci -> emits apps/dashboard/package-lock.review.json)
-    #    4c. Commit reviewed package-lock.json + package-lock.review.json
-    #    4d. Frozen install from committed lockfile only (--ignore-scripts where permitted; boxed)
-    run_in_box(policy="registries-only", cmd=npm_frozen_install_and_pin_playwright_image_lock)
+    candidate_lock = run_in_box(policy="registries-only", cmd=npm_resolve_lockfile_only)
+    #    4b. Review the exact graph online under prd_f (7-day cooldown, licences, OSV, scripts).
+    local_review, stamp = write_and_validate_stamp_with_qualified_local_online_review(candidate_lock)
+    resolved = confined_reresolve(project_inputs, candidate_lock, stamp.before, stamp.exclude_values)
+    tree_status = run_offline_npm_ls(project_inputs, candidate_lock)
+    r_evidence = require_r_comparator(candidate_lock, resolved, tree_status)
+    sealed = seal_review_and_r_evidence(project_inputs, generator_manifest, candidate_lock,
+                                       stamp, local_review, r_evidence)
+    #    4c. Commit the reviewed files and compare the Git blobs for package.json, .npmrc,
+    #        package-lock.json, package-lock.review.json and GENERATOR.manifest to the seal.
+    head = commit_reviewed_inputs_and_stamp(sealed)
+    require_committed_blobs_match_seal(head, sealed)
+    current_protected_base = read_current_protected_main()
+    run_protected_base_offline_lock_judge(head, current_protected_base)
+    assert_protected_main_still_current(current_protected_base)
+    #    4d. First frozen install from the exact committed inputs, with scripts disabled.
+    installed_tree = run_in_box(policy="registries-only", inputs=committed_npm_blobs(head),
+                                cmd=npm_frozen_install_without_scripts)
+    inventory = verify_and_record_tree_inventory(installed_tree, committed_npm_blobs(head),
+                                                 private_state_file="app-tree.manifest.json")
+    require_confined_local_signature_audit(installed_tree, inventory)
+    require_installed_tree_still_matches_inventory(installed_tree, inventory)
+    build_and_pin_playwright_image_from_audited_tree(installed_tree, inventory)
+    record_playwright_image_lock_deviation()
 
     # 5. Offline verification gates (all run with --network=none)
+    stage_seed_with_browser_lock_and_deviation()
+    assert_inventory_outside_git_index(inventory)
     run(tools/dashboard/gate.py agent-config)   # checks repo root + apps/dashboard/ allowlist
     run(tools/dashboard/gate.py exact-pins)     # no semver ranges in package.json
     run(tools/dashboard/gate.py register)       # every diff vs GENERATOR.manifest has a DEVIATIONS.md entry
-    run(tools/dashboard/gate.py tree-inventory) # zero inline Sonar suppressions, zero CR bytes, closed dot-entry allowlist
+    require_source_hygiene()                    # zero inline Sonar suppressions, zero CR bytes, closed dot-entry allowlist
     run_in_box(policy="none", cmd=box.py mcp --offline-self-check) # MCP starts cleanly with no network
     run_in_box(policy="none", cmd=npm_build_and_base_checks)       # static build, typecheck, lint, base tests
+
+    # 6. Check the final seed head. The full trusted job includes the register judge.
+    final_head = commit_staged_seed_with_browser_lock_and_deviation()
+    assert_inventory_outside_commit(final_head, inventory)
+    require_committed_blobs_match_seal(final_head, sealed)
+    assert_default_network_hosted_npm_steps_replaced_or_disabled()
+    publish_seed_for_hosted_checks(final_head)
+    current_protected_base = read_current_protected_main()
+    require_protected_main_online_review_before_hosted_install(final_head, current_protected_base)
+    require_full_trusted_dashboard_job(final_head, current_protected_base)
 ```
 
 ### 1.2 Step 2B (`dashboard-docs`)
 
-After `dashboard-base` merges, build the version-matched Svelte documentation snapshot in a separate
-PR (`dashboard-docs`) via `tools/dashboard/svelte_docs.py refresh` (tags derived strictly from the
-committed `apps/dashboard/package-lock.json`, verified against GitHub upstream `git/ref/tags/<tag>`
-and `compare/<sha>...main` ancestor check, `ai` topic excluded, cross-checked offline against
-committed `content/docs` and raw tag markdown), obtain independent second-party re-derivation, and
-verify with `tools/dashboard/svelte_docs.py compare` from a `main` checkout.
+After `dashboard-base` merges, land and qualify a separate Svelte docs tooling follow-up before
+any live acquisition. Egress owns confined upstream acquisition and verified handover. Wave 0
+owns the refresh and independent re-derivation consumers. Use the committed
+`apps/dashboard/package-lock.json` to derive the exact upstream tags for the separate
+`dashboard-docs` PR. Verify the GitHub tag ref and the tagged commit's ancestry on upstream
+`main`. Review the pinned upstream pnpm lock before the confined frozen install with scripts
+disabled, then run docs sync offline. Exclude the `ai` topic and cross-check the snapshot offline
+against committed `content/docs` and raw tag markdown. Obtain independent
+second-party re-derivation for the exact docs PR head and read the verdict SHA-256 independently
+from the second party's session. From a `main` checkout, run the offline
+`tools/dashboard/svelte_docs.py compare` against the committed Git objects of that exact head and
+the supplied verdict file, using the independently read digest. Repeat the comparison with a
+fresh second-party verdict if the PR head changes.
 
 ### 1.3 Step 2 failure & recovery paths
 
@@ -198,6 +279,11 @@ verify with `tools/dashboard/svelte_docs.py compare` from a `main` checkout.
 | A tracked seed file differs in working-tree bytes, type or mode from the pinned pre-generation base, or the staged/committed seed tree differs | Refuse before generation or after overlay; no seed preservation claim from `git write-tree` alone | Preserve dirty and untracked work without reset or cleanup; inspect the mismatch, coordinate with Shared UI contract if needed, and retry only from a verified checkout |
 | Unexpected files in `apps/dashboard/` or a generator path collision with `src/lib/{contract,fixtures}/` | Precheck or collision check refuses before overlay | Inspect unexpected entries and preserve existing work. Coordinate a path collision with Shared UI contract before retrying |
 | Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run generation through the qualified cache-only path and re-run `gate.py` |
+| Online review, R evidence, committed inputs or offline lock judgment fails | Stop before the first install | Recover the affected path and repeat the evidence checks against exact inputs |
+| Local inventory verification or signature audit fails, or the installed tree changes after audit | Stop before the browser build and other installed package-code execution | Verify a fresh install against the reviewed lock and rerun the confined audit against its inventory |
+| Protected-main orchestration is unqualified or default-network hosted npm is still active | Stop before publishing the seed | Land and qualify the hosted replacements first |
+| Final trusted job or protected-main online review is missing, stale or mismatched | Stop hosted install if its review is missing or stale, and block merge | Repeat the affected checks on the exact final head and current protected base |
+| Confined Svelte docs acquisition or independent re-derivation is unavailable | Stop Step 2B acquisition | Resume after the seed merges and the docs path qualifies |
 | Candidate lockfile fails 7-day `--before` cooldown, OSV advisory, licence check, or non-registry spec | `lock_review.py` fails; zero packages installed | Pick newest version passing `--before` or wait for cooldown; never bypass with unreviewed override |
 | Precondition 1 check detects edit to `.github/`, `tools/dashboard/`, `tools/ci/`, or `.sonarcloud.properties` | Merge blocked | Split tooling changes into their own reviewed PR first |
 

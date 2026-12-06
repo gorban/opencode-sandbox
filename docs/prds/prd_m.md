@@ -228,10 +228,18 @@ In order:
       installing, and with async Svelte on; record the pinned command sequence and generator
       manifest from that clean output, assert zero path collision with the already-merged
       `apps/dashboard/src/lib/{contract,fixtures}/` trees, and overlay generator-owned files into
-      `apps/dashboard/`. Resolve the base into a candidate lockfile, review that exact graph under
-      [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
-      not in the base. Nothing is built on it yet. The resolve is a networked step: it waits for
-      the [egress relay](#wave-0-egress-relay) below.
+      `apps/dashboard/`. In Step 2A, resolve without installing, write and validate the stamp
+      under [prd_f](prd_f.md), and use its `before` and exclusions for the R checks. Seal the review,
+      R and input evidence before committing. Verify the committed manifest, `.npmrc`, lock and
+      stamp against the seal and run the protected-base offline lock judge on the committed inputs
+      before the first frozen install. Install with scripts disabled, verify the resulting tree
+      against the reviewed lock, and retain its `app-tree.manifest.json` in private tooling state.
+      Require a passing confined local signature audit bound to that inventory before building
+      the browser image or running other installed package code. Commit `playwright-image.lock`
+      with its deviation entry and run the full trusted dashboard job on the final seed head.
+      Storybook and `devtools` are excluded from the base. Step 2B starts acquisition after
+      the seed merges and its separate Svelte docs follow-up lands and qualifies. Both steps
+      depend on the [egress prerequisites](#wave-0-egress-relay).
 - [ ] **Step 3: tech-stack spike** ([prd_m3b](prd_m3b.md#tech-stack-spike)). Under
       `docs/prds/spikes/`, it reruns the generation and checks it against the manifest. It then
       builds scratch variants on a copy of the base, each with its own frozen lockfile: one for
@@ -253,15 +261,13 @@ In order:
 
 Who starts when:
 
-- **Critical path.** Steps 2 to 4 each resolve or install packages, which are networked steps, and
-  they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (Slice 1A
-  `oc_egress/` merged in `#305`; Slice 1B supplies the remaining `tools/dashboard/box.py` wiring;
-  operator decided on `2026-12-03` to wait for the `registries-only` slice rather than take an
-  interim trusted-fetcher exception). Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
-  are already merged on `main` (Step 2A generates `sv create` in scratch, captures
-  `GENERATOR.manifest` from clean generator output, asserts zero path collision, and overlays
-  generator-owned files into `apps/dashboard/`). Every later UI stream waits for step 4 or 5.
-  Contract, fixture, design, host, and non-networked Gate 1 / style-guide drafting work do not wait
+- **Critical path.** Networked work in Steps 2 to 4 waits for the applicable
+  [egress prerequisites](#wave-0-egress-relay). The trusted dashboard runbook merged in `#351`
+  (`76197167`), and positive hosted job provenance was observed. Step 2A still requires ruleset
+  enrollment and hosted probes that show the rule accepts the exact trusted job and blocks a PR
+  missing the check. Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
+  are already merged on `main`. Every later UI stream waits for step 4 or 5. Contract, fixture,
+  design, host, and non-networked Gate 1 / style-guide drafting work can proceed
   ([Wave 0 Steps 2–5 Gate 1 walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md),
   [draft style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md)).
 - Drafting the style guide can begin during steps 2 and 3. It is finished in step 4.
@@ -283,13 +289,34 @@ In parallel with those steps:
       switching the K1 job and deleting the temporary path.
 
 - [ ] **Common egress relay** ([prd_l1a](prd_l1a.md); operator direction, 2026-12-01). Every
-      networked step of the dashboard lane waits for it: the dependency resolves and installs in
-      steps 2 to 4, refresh-install, and image builds. The dashboard box tool (`tools/dashboard/box.py`, PR #235)
-      refuses these steps until the relay exists, and its boxes then use the relay's
-      `registries-only` policy. The relay is also the network for the opencode agent sandboxes
+      networked step of the dashboard lane waits for its qualified confinement path. Slice 1B
+      covers the dashboard box tool's `registries-only` path for npm resolution, frozen and
+      refresh installs, and image builds. The relay is also the network for the opencode agent sandboxes
       ([prd_i](prd_i.md)), so it is built once for both. It has open decisions and a first spike
-      in [prd_l1a](prd_l1a.md#decisions-and-open-items). Steps that need no network (the scaffold
-      without install, the contract, fixtures, design) do not wait.
+      in [prd_l1a](prd_l1a.md#decisions-and-open-items). Contract, fixture and design work can
+      proceed independently.
+      - **Generator acquisition (Step 2A prerequisite).** Slice 1B is frozen at `007b902a` and
+        awaits merge. Egress owns the separate post-merge producer and verified cache handover for
+        both pinned tarballs. Wave 0 owns the strict cache-only consumer. Its signal amendment
+        `3ff2b7bd` received both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's
+        ownership of the narrow signal helper. Implementation and runtime qualification remain
+        open. Even scaffolding without an install requires the qualified producer and consumer.
+      - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed
+        tools and CI follow-up after Slice 1B. Egress owns the acquisition path and verified
+        handover. Wave 0 owns the review consumers. Qualify local access to npm registry
+        metadata, keys and OSV. Only protected-main orchestration may grant relay access for hosted
+        online review and npm operations. It stages PR objects as data and binds the review to
+        the exact PR head and protected base before hosted install. Qualify hosted npm re-resolution,
+        frozen install and signature audit under confinement, and run hosted `npm ls` offline.
+        Replace or disable the ordinary workflow's default-network npm steps before publishing
+        `dashboard-base`. Runner choice and approval remain open. Use the pinned Node/npm toolchain
+        and exact committed `package.json`, `.npmrc` and `package-lock.json`. Re-resolution applies
+        the validated stamp's `before` and exclusions.
+      - **Confined Svelte docs acquisition (Step 2B).** Land a separate reviewed tooling follow-up
+        after the seed merges. Egress owns acquisition and verified handover, and Wave 0 owns
+        the snapshot and independent re-derivation consumers. Derive the snapshot from the
+        merged seed lock and compare it offline against the exact docs PR head and the
+        independently read second-party verdict digest.
       - [x] **Interim path for the lockfile review (decided 2026-12-03: wait for `PRD L1a`
             Slice 1 `registries-only` proxy).** What is wrong with running a resolve now: a package
             manager's own fetches are chosen by third-party registry data. A dependency can be a
