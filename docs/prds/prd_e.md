@@ -1,6 +1,6 @@
 # prd_e: Local HTTPS / TLS per instance
 
-[Index](README.md) · children: [prd_e1](prd_e1.md) (CA and trust), [prd_e2](prd_e2.md) (per-instance certificates), [prd_e3](prd_e3.md) (Postgres TLS) · [Gate 1 walkthrough](spikes/e/GATE1_WALKTHROUGH.md)
+[Index](README.md) · children: [prd_e1](prd_e1.md) (CA and trust), [prd_e2](prd_e2.md) (per-instance certificates), [prd_e3](prd_e3.md) (Postgres TLS) · [Gate 1 walkthrough](spikes/e1/GATE1_WALKTHROUGH.md)
 
 ## Goal
 

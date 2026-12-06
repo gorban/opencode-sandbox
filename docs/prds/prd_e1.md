@@ -428,7 +428,7 @@ pinned `certutil` (Option A in [prd_f](prd_f.md); `mkcert` is not used for `-ins
   | D (fallback) | C + `localhost` and every `*.localhost` | selects `prd_e2`'s `localhost` + loopback IP SAN option; `localhost` URLs work in pods | a leaked key can impersonate every loopback HTTPS service, names and IPs (finding 4) | about 1 hour |
 
   The choice is fixed when the CA is created; implementation design is in
-  [Gate 1 walkthrough](spikes/e/GATE1_WALKTHROUGH.md).
+  [Gate 1 walkthrough](spikes/e1/GATE1_WALKTHROUGH.md).
 - [x] **Correction for prd_e2** (applied in `prd-f-reserve`; crypto updated 2026-12-04): with E,
       issue the leaf with SAN `DNS:NAME` only, `CN=NAME`; drop `localhost` and `127.0.0.1` (the plan
       as written is accepted only by variant D; under A, B, C, E and F every client rejects the whole
