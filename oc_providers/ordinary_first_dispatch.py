@@ -491,6 +491,8 @@ class _FirstWriteReceipt:
     grant_commitment: str
     endpoint_commitment: str
     accepted_at: _BootMoment
+    recorded_reservation: _reservation.RecordedReservation
+    original_worker_transfer_commitment: str
 
     def __repr__(self) -> str:
         return "_FirstWriteReceipt(<redacted>)"
@@ -595,6 +597,7 @@ def _validate_first_write_scope(sealed: _Sealed, held: _HeldFirstWrite) -> None:
              and held.body_readback is sealed.body_readback
              and held.grant is sealed.grant and held.ref is sealed.ref
              and held.grant_commitment == _grant_commitment(sealed.ref))
+    _require(held.transfer_commitment == sealed.body_readback.worker_transfer_commitment)
     _require(all(_opaque_id(value) for value in (
         held.owner_instance, held.holder, held.attempt, held.transfer_id,
         held.credential_generation, held.cohort, held.observer_id,
@@ -720,8 +723,11 @@ def _validate_acceptance(attempt: _Attempting,
              and accepted.accepted_count == held.provider_application_size
              and attempt.sink_before is not None and attempt.sink_after is not None)
     accepted_at = _time_in_scope(accepted.accepted_at, held.cutoff)
+    readback = attempt.sealed.body_readback
     _require(attempt.sink_before <= accepted_at <= attempt.sink_after
-             and type(attempt.recorded) is _reservation.RecordedReservation)
+             and type(attempt.recorded) is _reservation.RecordedReservation
+             and type(readback) is _OriginalWorkerBodyReadback
+             and readback.worker_transfer_commitment == held.transfer_commitment)
     first_write_receipt = _first_write_acceptance_receipt(accepted)
     durable_spend_receipt = attempt.recorded.commit_id
     _distinct_digests((durable_spend_receipt, first_write_receipt,
@@ -731,6 +737,7 @@ def _validate_acceptance(attempt: _Attempting,
         held.binding, held.owner_instance, held.holder, held.attempt, held.operation,
         durable_spend_receipt, first_write_receipt, held.provider_application_request_sha256,
         held.grant_commitment, held.endpoint_commitment, accepted.accepted_at,
+        attempt.recorded, readback.worker_transfer_commitment,
     )
 
 

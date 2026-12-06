@@ -60,6 +60,23 @@ class _EntryTransferReceipt:
         return "_EntryTransferReceipt(<redacted>)"
 
 
+class _InstalledDataRetirement(Protocol):
+    def check_connection(self, connection: socket.socket, approval: _EntryApproval, /) -> bool: ...
+
+    def change_sender(self, connection: socket.socket, approval: _EntryApproval, /, *, exported: bool) -> bool: ...
+
+    def close_sender(self, connection: socket.socket, /) -> bool: ...
+
+    def close_parent(
+        self, connection: socket.socket, approval: _EntryApproval, receipt: _EntryTransferReceipt | None,
+        exited_normally: bool, /,
+    ) -> bool: ...
+
+    def socket_closed(self, connection: socket.socket, /) -> bool: ...
+
+    def normally_retired(self, connection: socket.socket, /) -> bool: ...
+
+
 class _RequireEntryCurrent(Protocol):
     def __call__(self, approval: _EntryApproval, /) -> None: ...
 
@@ -103,11 +120,13 @@ class _ProtectedParentEntryAttempt:
     """Consume one already-held parent approval under the original owner guard."""
 
     __slots__ = ("_connection", "_approval", "_expected_attempt_id", "_stop", "_require_current", "_fd",
-                 "_pid", "_thread", "_phase", "_poisoned", "_last_clock")
+                 "_pid", "_thread", "_phase", "_poisoned", "_last_clock", "_data_retirement",
+                 "_receipt", "_exited_normally")
 
     def __init__(
         self, connection: socket.socket, /, *, approval: _EntryApproval,
         expected_attempt_id: str, stop: Event, require_current: _RequireEntryCurrent,
+        data_retirement: _InstalledDataRetirement | None = None,
     ) -> None:
         try:
             pid, thread = os.getpid(), current_thread()
@@ -116,6 +135,9 @@ class _ProtectedParentEntryAttempt:
             fd = _connection_fd(connection, approval.deadline_boottime_ns)
             _verify_socket_identity(connection, fd, approval)
             _require(os.getpid() == pid and current_thread() is thread)
+            if data_retirement is not None:
+                _require(data_retirement.check_connection(connection, approval) is True)
+                _require(os.getpid() == pid and current_thread() is thread)
         except Exception:
             raise OrdinaryParentEntryRefused() from None
         except BaseException as error:
@@ -127,6 +149,9 @@ class _ProtectedParentEntryAttempt:
         self._approval, self._expected_attempt_id = approval, expected_attempt_id
         self._stop, self._require_current = stop, require_current
         self._phase, self._poisoned, self._last_clock = _Phase.READY, False, 0
+        self._data_retirement = data_retirement
+        self._receipt: _EntryTransferReceipt | None = None
+        self._exited_normally = False
 
     def __repr__(self) -> str:
         return "_ProtectedParentEntryAttempt(<redacted>)"
@@ -155,6 +180,22 @@ class _ProtectedParentEntryAttempt:
         fd = _connection_fd(self._connection, self._approval.deadline_boottime_ns)
         _require(fd == self._fd)
         _verify_socket_identity(self._connection, fd, self._approval)
+        if self._data_retirement is not None:
+            _require(self._same_owner())
+            _require(self._data_retirement.check_connection(self._connection, self._approval) is True)
+            _require(self._same_owner())
+
+    def _export_claim(self) -> ClaimedEntryAttempt:
+        approval = self._approval
+        if self._data_retirement is None:
+            return ClaimedEntryAttempt(self._connection, approval.intent, approval.attempt_id,
+                                       approval.deadline_boottime_ns)
+        retire_on_failure = self._data_retirement.close_sender
+        _require(callable(retire_on_failure))
+        return ClaimedEntryAttempt(
+            self._connection, approval.intent, approval.attempt_id, approval.deadline_boottime_ns,
+            retire_on_failure=retire_on_failure,
+        )
 
     def claim_entry_attempt(self, intent: OrdinaryLaunchIntent, /) -> ClaimedEntryAttempt:
         _require(self._same_owner())
@@ -171,7 +212,9 @@ class _ProtectedParentEntryAttempt:
         self._require_unstopped()
         self._check_original()
         self._require_live()
-        claim = ClaimedEntryAttempt(self._connection, approval.intent, approval.attempt_id, approval.deadline_boottime_ns)
+        claim = self._export_claim()
+        self._require_unstopped()
+        self._change_sender(exported=True)
         self._phase = _Phase.EXPORTED
         return claim
 
@@ -181,11 +224,26 @@ class _ProtectedParentEntryAttempt:
                  and _opaque_id(result.attempt_id) and result.attempt_id == self._expected_attempt_id)
         self._check_original()
         _require(self._same_owner())
+        self._change_sender(exported=False)
         self._phase = _Phase.ADOPTED
+
+    def _change_sender(self, *, exported: bool) -> None:
+        if self._data_retirement is not None:
+            _require(self._data_retirement.change_sender(self._connection, self._approval, exported=exported) is True)
+            _require(self._same_owner())
 
     def _release_closed(self) -> None:
         self._phase = _Phase.CLOSED
         self._connection = None
+
+    def _close_original_socket(self) -> bool:
+        if self._data_retirement is not None:
+            return self._data_retirement.close_parent(
+                self._connection, self._approval, self._receipt, self._exited_normally,
+            ) is True
+        _verify_socket_identity(self._connection, self._fd, self._approval)
+        _require(self._same_owner())
+        return _retire(self._connection) is True
 
     def _close_owned(self) -> None:
         if not self._same_owner():
@@ -193,9 +251,8 @@ class _ProtectedParentEntryAttempt:
         # From this point an interrupted or failed close is terminal quarantine.
         self._phase = _Phase.QUARANTINED
         try:
-            _verify_socket_identity(self._connection, self._fd, self._approval)
-            _require(self._same_owner())
-            closed = _retire(self._connection) is True and self._connection.fileno() == -1
+            closed = self._close_original_socket()
+            closed = closed and self._same_owner() and self._connection.fileno() == -1 and self._same_owner()
         except Exception:
             raise OrdinaryParentEntryCloseUncertain() from None
         except BaseException as error:
@@ -206,8 +263,12 @@ class _ProtectedParentEntryAttempt:
         self._release_closed()
 
     def _corroborate_exported_close(self) -> None:
+        if not self._same_owner():
+            raise OrdinaryParentEntryCloseUncertain() from None
         self._phase = _Phase.QUARANTINED
         try:
+            if self._data_retirement is not None:
+                _require(self._data_retirement.socket_closed(self._connection) is True and self._same_owner())
             closed = self._connection.fileno() == -1
             _require(self._same_owner())
         except Exception:
@@ -260,12 +321,15 @@ class _ProtectedParentEntryAttempt:
                 self._adopt_result(result)
                 self._require_live()
                 receipt = _EntryTransferReceipt(self._approval.attempt_id, self._approval.approval_sha256)
+                self._receipt = receipt
             except Exception as error:
                 self._fail_transfer(error)
             except BaseException as error:
                 self._interrupt_transfer()
                 raise error from None
             yield receipt
+            if self._same_owner():
+                self._exited_normally = True
         except BaseException as error:
             interrupted = not isinstance(error, Exception)
             if interrupted:
