@@ -551,13 +551,37 @@ TRUSTED_MUTANTS = {
 
 class Sonar(unittest.TestCase):
     def test_the_file_is_the_expected_content(self):
-        self.assertEqual((ROOT / '.sonarcloud.properties').read_bytes(), gate.SONARCLOUD_PROPERTIES)
+        from tools.dashboard.tests.gate_support import live_sonar_properties
+
+        self.assertEqual((ROOT / '.sonarcloud.properties').read_bytes(), live_sonar_properties())
 
     def test_the_two_edited_lines(self):
-        text = gate.SONARCLOUD_PROPERTIES.decode()
-        self.assertIn('sonar.tests=tests,tools/dashboard/tests\n', text)
+        from tools.dashboard.tests.gate_support import live_sonar_properties
+
+        text = live_sonar_properties().decode()
+        [tests] = [line.partition('=')[2] for line in text.splitlines() if line.startswith('sonar.tests=')]
+        self.assertEqual(tests.split(',')[:2], ['tests', 'tools/dashboard/tests'])
         self.assertIn('tools/dashboard/tests/**', text)
         self.assertIn('apps/dashboard/svelte-docs/**', text)
+
+
+class BaselineCoverageProjection(unittest.TestCase):
+    def test_jobs_must_be_a_mapping(self):
+        report = gate.Report()
+        path = gate.CI_BASELINES_PATH
+        gate._check_ci_baseline_coverage({'jobs': []}, report, path)
+        self.assertEqual(report.findings, [
+            (gate.R_WF_SPOOF, path, 'the CI baselines workflow and jobs must be mappings'),
+        ])
+
+    def test_workflow_header_keys_must_be_unique_ignoring_case(self):
+        report = gate.Report()
+        path = gate.CI_BASELINES_PATH
+        document = {'jobs': {'coverage': {}}, 'label': 'one', 'Label': 'two'}
+        gate._check_ci_baseline_coverage(document, report, path)
+        self.assertEqual(report.findings, [
+            (gate.R_WF_SPOOF, path, 'the CI baselines workflow and jobs require unique ASCII keys ignoring case'),
+        ])
 
 
 class Dashboard(unittest.TestCase):

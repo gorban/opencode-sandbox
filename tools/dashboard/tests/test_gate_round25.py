@@ -27,7 +27,7 @@ from tools.dashboard.tests.test_gate_round24 import BASELINES, COVERAGE, PR  # n
 
 GATE = ROOT / 'tools' / 'dashboard' / 'gate.py'
 WORKFLOWS = ROOT / '.github' / 'workflows'
-MINIMAL = {'AGENTS.md': 'Plain text.\n', '.gitignore': 'x\n', '.sonarcloud.properties': gate.SONARCLOUD_PROPERTIES}
+MINIMAL = gate_support.sonar_mirror_fixture() | {'AGENTS.md': 'Plain text.\n', '.gitignore': 'x\n'}
 
 
 def head_sha(repo):

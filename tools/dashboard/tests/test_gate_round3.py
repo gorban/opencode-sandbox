@@ -66,7 +66,7 @@ def spoof(text, path='.github/workflows/pr.yml', extra=None):
     files = {path: text}
     files.update(extra or {})
     rep = gate.Report()
-    gate.check_name_spoofing(gate.MemTree(files), rep)
+    gate.check_name_spoofing(gate.MemTree(gate_support.with_ci_baselines(files)), rep)
     return rep
 
 
@@ -94,7 +94,7 @@ class SpoofDefence(unittest.TestCase):
 
     def test_the_owner_keeps_its_own_name_only(self):
         rep = gate.Report()
-        gate.check_name_spoofing(gate.MemTree({gate.WORKFLOW_PATH: GOOD}), rep)
+        gate.check_name_spoofing(gate.MemTree(gate_support.with_ci_baselines({gate.WORKFLOW_PATH: GOOD})), rep)
         self.assertEqual(rep.findings, [])
         self.assertIn('WF-SPOOF', spoof(GOOD.replace('name: oc-sandbox dashboard / required', 'name: oc-sandbox dashboard-trusted / required'), gate.WORKFLOW_PATH).ids())
 
@@ -334,7 +334,8 @@ class ReadOnlyMounts(unittest.TestCase):
 
 def wt_text(text, templates=None):
     rep = gate.Report()
-    gate.check_name_spoofing(gate.MemTree({gate.TRUSTED_PATH: text, '.github/workflows/pr.yml': PR_OK}), rep, templates)
+    files = gate_support.with_ci_baselines({gate.TRUSTED_PATH: text, '.github/workflows/pr.yml': PR_OK})
+    gate.check_name_spoofing(gate.MemTree(files), rep, templates)
     return rep
 
 
@@ -372,18 +373,18 @@ class TrustedFileAndOtherWorkflows(unittest.TestCase):
         rep = None
         for label, text in cases.items():
             rep = gate.Report()
-            gate.check_name_spoofing(gate.MemTree({'.github/workflows/pr.yml': text}), rep)
+            gate.check_name_spoofing(gate.MemTree(gate_support.with_ci_baselines({'.github/workflows/pr.yml': text})), rep)
             self.assertIn('WF-SPOOF', rep.ids(), label)
         for ok in (base, base.replace('permissions: {}\n', 'permissions: read-all\n'), base.replace('permissions: {}\n', 'permissions:\n  contents: read\n')):
             rep2 = gate.Report()
-            gate.check_name_spoofing(gate.MemTree({'.github/workflows/pr.yml': ok}), rep2)
+            gate.check_name_spoofing(gate.MemTree(gate_support.with_ci_baselines({'.github/workflows/pr.yml': ok})), rep2)
             self.assertEqual(rep2.findings, [])
         return rep
 
     def test_dashboard_yml_needs_its_permissions_key_too(self):
         text = good_dashboard_yml().replace('permissions: {}\ndefaults', 'defaults')
         rep = gate.Report()
-        gate.check_name_spoofing(gate.MemTree({gate.WORKFLOW_PATH: text}), rep)
+        gate.check_name_spoofing(gate.MemTree(gate_support.with_ci_baselines({gate.WORKFLOW_PATH: text})), rep)
         self.assertIn('WF-SPOOF', rep.ids())
 
 

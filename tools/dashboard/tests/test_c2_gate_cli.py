@@ -182,7 +182,7 @@ class ThePlanCommand(unittest.TestCase):
 class TheExitStatusAndOutputOfMain(unittest.TestCase):
     def agent_tree(self, extra=None):
         top = scratch(self)
-        files = {'.sonarcloud.properties': gate.SONARCLOUD_PROPERTIES, 'AGENTS.md': 'Plain text.\n', '.gitignore': 'x\n'}
+        files = gate_support.sonar_mirror_fixture() | {'AGENTS.md': 'Plain text.\n', '.gitignore': 'x\n'}
         files.update(extra or {})
         for path, text in files.items():
             (top / path).parent.mkdir(parents=True, exist_ok=True)

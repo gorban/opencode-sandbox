@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from tools.dashboard import gate  # noqa: E402
-from tools.dashboard.tests.gate_support import neg  # noqa: E402
+from tools.dashboard.tests.gate_support import live_sonar_properties, neg  # noqa: E402
 from tools.dashboard.tests.test_gate_round15 import (  # noqa: E402
     ANALYSIS, ANALYSIS_PATH, COVERAGE, before_job_timeout, edit, only, real_files, spoof,
 )
@@ -278,7 +278,7 @@ class ThePinsAndTheSettings(unittest.TestCase):
         settings = settings_map(self.PROPERTIES)
         for key in ('sonar.sources', 'sonar.tests', 'sonar.exclusions', 'sonar.cpd.exclusions', 'sonar.python.version'):
             self.assertIn('%s=%s' % (key, settings[key]), self.AUTO.splitlines(), key)
-        self.assertEqual(self.AUTO.encode(), gate.SONARCLOUD_PROPERTIES.encode() if isinstance(gate.SONARCLOUD_PROPERTIES, str) else gate.SONARCLOUD_PROPERTIES)
+        self.assertEqual(self.AUTO.encode(), live_sonar_properties())
 
     def test_the_properties_file_and_the_listing_are_pinned_as_regenerated(self):
         tree = gate.DirTree(ROOT)

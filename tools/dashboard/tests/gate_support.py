@@ -11,6 +11,12 @@ if str(ROOT) not in sys.path:
 from tools.dashboard import box, gate  # noqa: E402
 
 CASES = {}
+CI_BASELINES = (ROOT / gate.CI_BASELINES_PATH).read_bytes()
+
+
+def with_ci_baselines(files):
+    """Supply the current baseline for a complete synthetic workflow set."""
+    return {gate.CI_BASELINES_PATH: CI_BASELINES} | files
 
 
 def scratch_repo_of(testcase, source=ROOT, files=None):
@@ -65,9 +71,26 @@ def uncovered_rules(rules, cases):
     return sorted(set(rules) - set(cases))
 
 
+def sonar_mirror_slot():
+    slot = gate.sonar_bundle_slot(gate.DirTree(ROOT))
+    assert slot is not None
+    return slot
+
+
+def live_sonar_properties():
+    return gate._sonar_slot_value((gate.SONARCLOUD_PROPERTIES, gate.SONARCLOUD_PROPERTIES_NEXT), sonar_mirror_slot())
+
+
+def sonar_mirror_fixture():
+    trusted = 'tools/ci/sonar-project.properties'
+    files = {'.sonarcloud.properties': live_sonar_properties(), trusted: (ROOT / trusted).read_bytes()}
+    if gate.SONAR_CODE_PINS[gate.SONAR_CODE_ENTRY][1] is not None:
+        files[gate.SONAR_CODE_ENTRY] = (ROOT / gate.SONAR_CODE_ENTRY).read_bytes()
+    return files
+
+
 def mem(files=None, **kw):
-    base = {'.sonarcloud.properties': gate.SONARCLOUD_PROPERTIES, 'AGENTS.md': 'Plain text.\n',
-            '.gitignore': 'x\n'}
+    base = sonar_mirror_fixture() | {'AGENTS.md': 'Plain text.\n', '.gitignore': 'x\n'}
     base.update(files or {})
     return gate.MemTree(base)
 
