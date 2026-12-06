@@ -97,7 +97,7 @@ class ValidationAndRenderingTests(unittest.TestCase):
         self.assertEqual(oc_net.parse_loopback_addr("127.0.1.254"), 254)
         for bad in (
             123, "127.0.1.0", "127.0.1.1", "127.0.1.255",
-            "127.0.1.02", "127.0.0.2", "127.0.1.\u0661\u0660",
+            "127.0.1.02", "127.0.0.2", "127.0.1.\u0661\u0660", "127.0.1.1\u0660",
         ):
             with self.assertRaises(oc_net.NetValidationError):
                 oc_net.parse_loopback_addr(bad)
