@@ -2826,18 +2826,34 @@ fi
 
 echo "per-instance loopback networking and infra-only start (podman stubbed)"
 NET_REPO=$(mktemp -d /tmp/oc-net-sec.XXXXXX) || exit 2
+NET_HOME=$T/net-bad-home
+NET_STATE=$NET_HOME/.local/share/oc-sandbox
+mkdir -p "$NET_HOME/.oh-my-zsh/custom/plugins/zsh-vi-mode" "$NET_STATE/policy" "$NET_HOME/opencode-sandbox"
+sed -n '/^; SELinux type/,/^POL$/p' "$SCRIPT" | sed '$d' | sha256sum | cut -c1-16 > "$NET_STATE/policy/installed"
 cp "$SCRIPT" "$NET_REPO/oc-sandbox"
 chmod +x "$NET_REPO/oc-sandbox"
 cp "$REPO"/oc-*.py "$NET_REPO/"
 mkdir -p "$NET_REPO/tools"
-ln -s "$LHOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
-mkdir -p "$LHOME/opencode-sandbox"
-: > "$LHOME/opencode-sandbox/oc_net.py"
-net_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$LHOME" PATH="$T/stub:$PATH" \
+ln -s "$NET_HOME/opencode-sandbox/oc_net.py" "$NET_REPO/tools/oc_net.py"
+: > "$NET_HOME/opencode-sandbox/oc_net.py"
+net_sandbox_rc=0
+net_sandbox_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$NET_HOME" PATH="$T/stub:$PATH" \
   OC_CHROMIUM_MODE=headless OC_OPENCODE_VERSION=keep STUB_SETUP=1 \
-  "$NET_REPO/oc-sandbox" -n -K -i netbad 2>&1 </dev/null || true)
-check "sandbox-linked tools/oc_net.py refused" grep -q 'missing or unsafe tools/oc_net.py' <<<"$net_sandbox_out"
+  "$NET_REPO/oc-sandbox" -n -K -i netbad 2>&1 </dev/null) || net_sandbox_rc=$?
+check "sandbox-linked tools/oc_net.py refused" bash -c '[ "$1" -ne 0 ] && grep -q "missing or unsafe tools/oc_net.py" <<<"$2"' _ "$net_sandbox_rc" "$net_sandbox_out"
 rm -f "$NET_REPO/tools/oc_net.py"
+cp "$REPO/tools/host_tools.py" "$REPO/tools/oc_net.py" "$NET_REPO/tools/"
+net_ctrl_out=$(bash -c '
+  set -euo pipefail
+  SCRIPT_DIR=$1 SB=$2
+  sb_real=$(/usr/bin/realpath -m -- "$SB")
+  '"$(fn in_sb)"'
+  '"$(fn trusted_path)"'
+  '"$(fn trusted_file)"'
+  '"$(fn oc_net_helper)"'
+  oc_net_helper
+' _ "$NET_REPO" "$NET_HOME/opencode-sandbox" 2>&1)
+check "regular tools/oc_net.py accepted by helper resolver" test "$net_ctrl_out" = "$(/usr/bin/realpath -e -- "$NET_REPO/tools/oc_net.py")"
 
 mkdir -p "$T/net-bin"
 cat > "$T/net-bin/podman" <<EOF

@@ -439,7 +439,9 @@ class AddrLifecycleTests(unittest.TestCase):
             r_fd2, w_fd2 = os.pipe()
             try:
                 with os.fdopen(r_fd2, "rb") as stream2, mock.patch("sys.stdout", new_callable=io.StringIO):
-                    rc2 = oc_net.hold_addr_lock(net_dir, sb, env, parent_pid=1, stdin_stream=stream2)
+                    rc2 = oc_net.hold_addr_lock(
+                        net_dir, sb, env, parent_pid=os.getppid() + 1, stdin_stream=stream2
+                    )
                     self.assertEqual(rc2, 0)
             finally:
                 os.close(w_fd2)
