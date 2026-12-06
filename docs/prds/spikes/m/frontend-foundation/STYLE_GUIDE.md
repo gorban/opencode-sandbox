@@ -102,8 +102,8 @@
 | **SG-06.2** | **Visible disabled explanation.** Every disabled control exposes why it is disabled in visible adjacent or helper text (tied via `aria-describedby` where appropriate), never only via greyed styling or hover-only tooltips. | `Test`, `Review` |
 | **SG-06.3** | **In-flight lock prevents duplicate submission.** Clicking a mutating control immediately marks the action in flight and disables repeat submission until the command settles or the session retires; one `idempotency_key` is minted per operator activation. | `Test`, `Review` |
 | **SG-06.4** | **No server-rendered or prerendered interactive controls.** `ssr = false` and `prerender = false` at root (`+layout.ts`). If any public static page is ever prerendered in the future, every interactive control on it MUST remain disabled until mounted on the client. | `Build/CI`, `Test` |
-| **SG-06.5** | **Immutable 750 ms visible arming & fresh trusted activation.** Tier A `Approve`, Tier B `Resolve`, and confirmation modal `Confirm` buttons remain disabled ("Arming…") for the immutable `750 ms` post-first-paint visible dwell constant imported from `src/lib/contract/arming.ts` (**never** read from a CSS custom property!). Activation requires `event.isTrusted === true` AND an initiating `pointerdown`/`keydown` that occurred **after** arming completed (rejecting held keys, pre-modal pointers, and synthetic JS clicks while preserving legitimate keyboard and assistive-technology activation). | `Test` (unit + component + E2E negative synthetic-input & held-key tests), `Review` |
-| **SG-06.6** | **Disarm, re-arm, and fail-closed safety rules.** (a) Never auto-advance the next pending Tier A approval card underneath the operator's pointer after Approve/Deny. (b) On any unknown or unmapped approval scope key, refuse to render Approve and display an explicit invalid-scope error. (c) Never silently default a missing/unknown composer target to the first list item — fail closed with Send disabled. (d) Confirmation modals focus Cancel (or dialog container) initially, enforce single-flight (no queue, max 3/min) and a 5 s post-cancel cooldown unaffected by Pause/Resume, and cancel immediately on visibility loss, Escape, Pause, target change, `bump_link()`, or `retire()`. (e) On `stream.reset` or `bump_link()`, bound views disarm until a fresh post-event read lands; arming + dwell restore automatically ONLY if revision, `pin_state`, and every covering digest are unchanged, else full `SG-06.5` re-arm is required. | `Test`, `Review` |
+| **SG-06.5** | **Immutable 750 ms visible arming & fresh trusted activation.** Use `ARMING_DWELL_MS` from `src/lib/contract/arming.ts` as the sole arming duration in code. Bound Approve and Resolve require a fresh, visible view and the full visible dwell after initial publication or a binding change. The trusted initiating `keydown` or `pointerdown` must be timestamped at or after arming and strictly after the binding change. For a trusted assistive-technology click with `detail === 0` and no associated key or pointer press, use the click's own timestamp. Reject held-key repeats and synthetic input. Modal Confirm uses its post-first-paint visible delay. Refuse presses that begin before arming, including after the modal opens. Once armed and prior input is released, require a fresh trusted activation. | `Test` (unit, component and E2E), `Review` |
+| **SG-06.6** | **Disarm, re-arm, and fail-closed safety rules.** (a) Never auto-advance the next pending Tier A approval card underneath the operator's pointer after Approve/Deny. (b) On any unknown or unmapped approval scope key, refuse to render Approve and display an explicit invalid-scope error. (c) Never silently default a missing/unknown composer target to the first list item — fail closed with Send disabled. (d) Confirmation modals focus Cancel (or dialog container) initially, enforce single-flight (no queue, max 3/min) and a 5 s post-cancel cooldown unaffected by Pause/Resume, and cancel immediately on visibility loss, Escape, Pause, target change, `bump_link()`, or `retire()`. (e) On a concerning invalidation, `stream.reset`, or `bump_link()`, bound views disarm until a qualifying post-event read is published; arming + dwell restore automatically ONLY if revision, `pin_state`, and every covering digest are unchanged, else full `SG-06.5` re-arm is required. | `Test`, `Review` |
 
 ---
 
@@ -129,7 +129,7 @@
 | **SG-08.3** | **Direction-isolated `Address` component with twin disambiguation.** Every host sentence or header embedding a target, project, sandbox, or peer name uses the dedicated `<bdi>` `Address` component (`location / name`, remote host styled distinctly). When two targets collide on normalized display text, surface an explicit trusted host discriminator and same-name twin warning computed from normalized display forms while keying selection on opaque IDs (`SG-04.5`). | `Test`, `Review` |
 | **SG-08.4** | **Reserved host visual vocabulary.** The lock glyph, Tier A red/square styling, Tier B blue/rounded styling, Tier C neutral capsule, provenance badges (`Operator`, `Orchestrator`, `Peer: <addr>`, `TUI Input · In-Sandbox` amber + "No operator authority", `Sandbox-Local / Unverified` dashed crimson + external `.hostnote`), workflow pills (`Deterministic Workflow`, `Orchestrator Overlay`), Input Lease Bar, tooltips, and security frame belong exclusively to host components. Untrusted containers can never overlap chrome, render full-width banners, or borrow reserved glyphs/colours. | `Test`, `Review` |
 | **SG-08.5** | **No free-text host voice on the wire; closed action labels.** Host button text and accessible names (e.g. Tier B inbox actions) come exclusively from closed enum `kind` codes mapped in host-owned client code. Any authored `label` sits beside the button in untrusted presentation, never inside the button text or accessible name. | `Typecheck`, `Test`, `Review` |
-| **SG-08.6** | **Per-field `Withheld` & zero truncation on operator decisions.** A field returning `{ placeholder: 'WITHHELD', reason_code }` renders an explicit host withheld badge without hiding sibling host fields or Deny/non-approving actions. Operator-decided content (bound approval/inbox cards, evidence artifacts) is never truncated silently (`content_too_large: true` disables Approve and retains `reject` / `request_changes`; Approve/Resolve exist only inside the open card). | `Test`, `Review` |
+| **SG-08.6** | **Per-field `Withheld` & zero truncation on operator decisions.** A field returning `{ placeholder: 'WITHHELD', reason_code }` renders an explicit host withheld badge without hiding sibling host fields or offered non-approving actions. Show actionable controls only on the current open card and only for actions the host offers. Render an approving control only when all required decision content for that binding is shown in full. Suppress it when required content is missing, `Withheld`, truncated, or beyond the review limit, and keep the current host-projected non-approving actions available. | `Test`, `Review` |
 
 ---
 
@@ -200,7 +200,33 @@ external adversarial review):
 
 ### Interactivity & Arming (Area 6)
 - [ ] **`SG-06.1`–`SG-06.3`:** Controls are enabled only when handlers and dependencies are ready; disabled controls visibly explain why; mutating actions lock while in flight.
-- [ ] **`SG-06.5`–`SG-06.6`:** Any Approve / Resolve / Confirm control uses the immutable 750 ms visible dwell from `contract/arming.ts`, enforces fresh `event.isTrusted === true` activation (tested against held keys & synthetic events while preserving keyboard/AT activation), never auto-advances under the pointer, fails closed on unknown scopes/targets, and disarms on invalidation/reset/reconnect.
+- [ ] **`SG-06.5`–`SG-06.6`:** Verify visible dwell, fresh trusted activation, no auto-advance
+  under the pointer, and fail-closed handling of unknown scopes and targets. For bound cards,
+  reject input timestamped before arming even if handled afterward. In both engines, test that
+  a held key cannot fire after refocus, that a trusted `keyup` reaching `window` or `document`
+  after blur lets a fresh press succeed, and that synthetic input is refused while eligible
+  keyboard and assistive-technology activation still works. Verify disarm and fresh read
+  handling after concerning invalidation, reset, and reconnect.
+- [ ] **`SG-06.5` (confirmation modal):** With focus unchanged, start a press after the modal
+  opens and before it arms. Releasing it after arming must produce no confirmation. After
+  release, verify in separate cases that a fresh eligible keyboard activation and a fresh
+  trusted assistive-technology activation each succeed. [Modal arming](../../../prd_m3a2.md#bridge-security)
+- [ ] **`SG-02.7` and `SG-06.5`–`SG-06.6` (Tier B drawer with paged evidence):** Every
+  `inbox.artifact` request, including the first fetch and any refetch, comes from the visible
+  pager's own handler on an eligible operator activation with `event.isTrusted === true`. Verify
+  one request per eligible activation and zero from automatic loads or refetches, scripted
+  clicks or scrolling, or SDK or agent activity. Drop coverage on
+  applicable invalidation, reset, or link bump and wait for fresh trusted pager input.
+  [Contract V12(4)](../ui-contract/WALKTHROUGH.md#45-how-tests-verify-each-item)
+- [ ] **`SG-06.5`–`SG-06.6` (Tier B approving actions with paged evidence):** Count only
+  current, published pages whose evidence intersects the viewport in a visible document.
+  Approval requires full coverage and 750 ms of visible dwell on the page that completes it,
+  regardless of page number. Test refusal just before that boundary and acceptance of a fresh
+  eligible activation at the boundary. A qualifying read of an unchanged card can restore card
+  arming. Dropped evidence coverage still requires fresh viewing. Verify a projected Reject or
+  Request Changes remains actionable before any page is fetched.
+  [Binding and dwell contract](../ui-contract/WALKTHROUGH.md#43-command-binding-to-what-the-operator-saw)
+  [Evidence and action contract](../ui-contract/WALKTHROUGH.md#13-commands-writes)
 
 ### Accessibility & Selectors (Area 7)
 - [ ] **`SG-07.1`–`SG-07.4`:** Passes automated axe checks + WCAG 2.2 AA contrast (4.5:1 / 3:1), >= 24×24 px targets, unobscured 2 px focus ring, visible-label prefix in accessible names, row context on repeated row buttons, labelled regions, and throttled live regions where streaming.
@@ -209,7 +235,18 @@ external adversarial review):
 
 ### Trust & Anti-Spoofing (Area 8)
 - [ ] **`SG-08.1`–`SG-08.2`:** All untrusted text renders inside `Well` (mono, dashed, colourless, `dir="auto"`, `unicode-bidi: plaintext`, `.ctl` visible control-char markers); zero `{@html}` or raw HTML injection.
-- [ ] **`SG-08.3`–`SG-08.6`:** All names/targets render via `<bdi>` `Address` with trusted twin discriminator; reserved host glyphs/colours/frames are never usable by untrusted content; action button labels come from closed host enums only; `Withheld` fields and `content_too_large` fail closed without hiding Deny/Reject or truncating operator-decided content.
+- [ ] **`SG-08.3`–`SG-08.6`:** All names/targets render via `<bdi>` `Address` with trusted twin discriminator; reserved host glyphs/colours/frames are never usable by untrusted content; action button labels come from closed host enums only; suppress approving controls when required decision content is missing, `Withheld`, truncated, or oversize. Keep the current host-projected non-approving actions available.
+- [ ] **`SG-08.6` (Tier B drawer):** An open oversize item has no pager or approving action and
+  retains only host-offered non-approving actions. Both open pin-anomaly states show the
+  host-owned explanation of the reason code. Show the projected Reject when offered, or recovery
+  guidance when no action is offered. A closed item has no action, binding, or dispatch.
+  A stale item disarms and rereads without submitting from the stale view. For malformed stored
+  pins, the [`pl-gate-pin-anomaly-badid` specimen](../../../../../apps/dashboard/src/lib/fixtures/crew/pl-gate-pin-anomaly-badid.json)
+  can verify that the bad identifier is neither displayed nor sent and that a projected Reject
+  uses only the anomaly binding. [Merged action contract](../ui-contract/WALKTHROUGH.md#13-commands-writes)
+
+The Tier B checks also draw on the locally reviewed drawer draft at `4d0b11ab`
+(`docs/prds/spikes/m/WAVE1_TIER_B_DRAWER_GATE1.md`, acceptance evidence).
 
 ### Story Parity & Evidence (Area 9)
 - [ ] **`SG-09.1`–`SG-09.3`:** Stories exist for every applicable state on the states sheet in both themes & densities, plus a hostile-content story using shared fixtures, with zero network calls, `TZ=America/Chicago`, and behavioral `play` assertions.
