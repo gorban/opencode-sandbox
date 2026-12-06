@@ -807,6 +807,19 @@ class SessionBroker:
         with self._lock:
             return self._revocation_error_locked()
 
+    def _reply_early_peer_refusal(self, peer: socket.socket, refusal: str) -> None:
+        if refusal == "connection_retired":
+            self._send_peer_error(peer, False, 401, "session_revoked", "ChatGPT session is no longer active.")
+        else:
+            self._reply_peer_error(peer, refusal)
+
+    def _classify_unstarted_peer_error(
+        self, peer: socket.socket, cancel: threading.Event, headers_sent: bool, code: str,
+    ) -> str | None:
+        if headers_sent:
+            return None
+        return self._classify_peer_error(peer, cancel, code)
+
     def _handle_peer(self, peer: socket.socket) -> None:
         cancel = threading.Event()
         with self._lock:
@@ -824,12 +837,8 @@ class SessionBroker:
                 return
             refusal = self._early_peer_refusal()
             if refusal is not None:
-                outcome = refusal
-                if refusal == "connection_retired":
-                    outcome = "session_revoked"
-                    self._send_peer_error(peer, False, 401, "session_revoked", "ChatGPT session is no longer active.")
-                else:
-                    self._reply_peer_error(peer, refusal)
+                outcome = "session_revoked" if refusal == "connection_retired" else refusal
+                self._reply_early_peer_refusal(peer, refusal)
                 return
             with self._vault_lock:
                 parsed = parse_worker_request(
@@ -855,11 +864,10 @@ class SessionBroker:
             self._send_peer_error(peer, state["headers_sent"], 401, "session_revoked", "ChatGPT session is no longer active.")
         except (ConnectionError, StreamFailure) as error:
             outcome = error.code
-            if not state["headers_sent"]:
-                refusal = self._classify_peer_error(peer, cancel, error.code)
-                if refusal is not None:
-                    outcome = refusal
-                    self._reply_peer_error(peer, refusal)
+            refusal = self._classify_unstarted_peer_error(peer, cancel, state["headers_sent"], outcome)
+            if refusal is not None:
+                outcome = refusal
+                self._reply_peer_error(peer, refusal)
         except (OSError, EOFError):
             outcome = "transport_error"
         finally:

@@ -246,6 +246,24 @@ class BrokerRefusalTests(unittest.TestCase):
         self.broker._claim_proof_write.assert_not_called()
         self.sock.send.assert_not_called()
 
+    def test_interrupted_exposure_reply_records_the_classified_refusal(self):
+        self.broker._record_usage = Mock()
+        self.peer.sendall.side_effect = KeyboardInterrupt
+
+        def check_model(*_args):
+            self.broker._trigger_revocation(exposure=True)
+            return (self.model,)
+
+        self.connection._models.side_effect = check_model
+        with self.assertRaises(KeyboardInterrupt):
+            self.broker._handle_peer(self.peer)
+
+        self.broker._record_usage.assert_called_once_with(
+            model=self.model, outcome="exposure_hold_active", usage=None,
+        )
+        self.peer.close.assert_called_once()
+        self.sock.send.assert_not_called()
+
     def _watch_without_sleep(self):
         error = AssertionError("watcher must retire without another poll")
         with patch.object(self.broker._stopped, "wait", side_effect=error):
@@ -566,15 +584,16 @@ class BrokerRefusalTests(unittest.TestCase):
 
         with patch.object(session_broker, "ExposureLedger") as ledger:
             ledger.return_value.dispatch_fence.side_effect = dispatch_fence
-            with self.assertRaises(OSError) as error, self.broker._exposure_fence(self.peer):
+            fence = self.broker._exposure_fence(self.peer)
+            with self.assertRaises(OSError) as error, fence:
                 raise write_error
             self.assertIs(error.exception, write_error)
             self.notify.assert_not_called()
 
             ledger.return_value.dispatch_fence.side_effect = ExposureError("exposure_store_unavailable")
-            with self.assertRaisesRegex(ConnectionError, "^exposure_store_unavailable$"):
-                with self.broker._exposure_fence(self.peer):
-                    self.fail("ledger refusal must precede write")
+            fence = self.broker._exposure_fence(self.peer)
+            with contextlib.ExitStack() as stack:
+                self.assertRaisesRegex(ConnectionError, "^exposure_store_unavailable$", stack.enter_context, fence)
             self.notify.assert_called_once()
 
     def test_unrevoked_first_send_error_keeps_existing_provider_error(self):
