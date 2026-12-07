@@ -247,7 +247,8 @@ procedure seed_dashboard_base():
     run(tools/dashboard/gate.py exact-pins)     # no semver ranges in package.json
     run(tools/dashboard/gate.py register)       # every diff vs GENERATOR.manifest has a DEVIATIONS.md entry
     require_source_hygiene()                    # zero inline Sonar suppressions, zero CR bytes, closed dot-entry allowlist
-    run_in_box(policy="none", cmd=box.py mcp --offline-self-check) # MCP starts cleanly with no network
+    run_host_launcher(cmd=tools/dashboard/box.py mcp,
+                      probe=mcp_initialize_and_tools_list) # launcher supplies --network=none
     run_in_box(policy="none", cmd=npm_build_and_base_checks)       # static build, typecheck, lint, base tests
 
     # 6. Check the final seed head. The full trusted job includes the register judge.
@@ -496,12 +497,21 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     # 3. Record generator output in GENERATOR.finish.manifest and project edits in DEVIATIONS.md.
     record_finish_manifest_and_deviations(mode)
 
-    # 4. Commit the exact promoted checkpoint before its install or execution. Verify the
-    #    disposable checkout's commit and tree IDs, working tree and index against that commit,
-    #    then apply §1.1 point 4 and verify the browser pairing for those exact committed inputs.
-    promoted = commit_and_identify_promoted_checkpoint(mode)
+    # 4. Apply §1.1 point 4 in order. Before committing, 4a resolves the exact candidate lock
+    #    without installing and 4b reviews and stamps that graph, performs the confined re-resolve,
+    #    offline npm ls and R comparison, and seals all review and R evidence.
+    promoted_seal = resolve_review_stamp_compare_and_seal_precommit(mode)
+    #    Only then does 4c commit the reviewed package.json, .npmrc, package-lock.json,
+    #    package-lock.review.json and finish manifests, match their Git blobs to the seal, and
+    #    pass the protected-base offline lock judge while that protected base remains current.
+    promoted = commit_reviewed_checkpoint(mode, promoted_seal)
+    require_committed_blobs_match_seal(promoted, promoted_seal)
+    run_protected_base_offline_lock_judge_and_recheck_base(promoted)
     require_clean_disposable_checkout_of_exact_commit_and_tree(promoted)
-    prepare_reviewed_audited_install_and_browser_pairing(promoted)
+    #    From that clean exact checkout, 4d performs the confined frozen install with scripts
+    #    disabled, records and verifies its inventory, passes a confined local signature audit,
+    #    re-verifies the installed tree, and verifies the browser pairing before any check runs.
+    install_inventory_signature_and_browser_pairing_postcommit(promoted, promoted_seal)
 
     # 5. Rerun applicable Shared must-pass checks with reviewed probes on that exact checkpoint.
     if mode == storybook_only:
@@ -509,9 +519,12 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     require_promoted_shared_checks(promoted)
     if mode == devtools_promoted and not run_all_7_devtools_checks(promoted):
         rollback = prepare_devtools_rollback_inputs(mode)
-        promoted = commit_and_identify_rollback_checkpoint(rollback)
+        rollback_seal = resolve_review_stamp_compare_and_seal_precommit(rollback)
+        promoted = commit_reviewed_checkpoint(rollback, rollback_seal)
+        require_committed_blobs_match_seal(promoted, rollback_seal)
+        run_protected_base_offline_lock_judge_and_recheck_base(promoted)
         require_clean_disposable_checkout_of_exact_commit_and_tree(promoted)
-        prepare_reviewed_audited_install_and_browser_pairing(promoted)
+        install_inventory_signature_and_browser_pairing_postcommit(promoted, rollback_seal)
         require_no_devtools_config_imports_or_dependency_residue(promoted)
         require_promoted_shared_checks(promoted)
         mode = finalize_devtools_rollback(rollback)
@@ -524,18 +537,58 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     wire_contract_scripts_and_cr_check()
     promote_style_guide()
 
-    # 7. Establish exact final inputs before running the production checks.
-    candidate = commit_and_identify_final_candidate()
-    verify_or_renew_reviewed_audited_install_and_browser_pairing(candidate)
+    # 7. Step 6 changes the final graph, so repeat 4a-4b before its commit even if evidence might
+    #    later prove an identical graph. Resolve, review, stamp, re-resolve, run offline npm ls and
+    #    the R comparator, and seal the exact final package, lock, stamp, manifest and policy inputs.
+    candidate_seal = resolve_review_stamp_compare_and_seal_precommit(step6_final_inputs)
+    #    Apply 4c to those reviewed inputs, then bind every subsequent action to a clean disposable
+    #    checkout of the exact committed candidate and tree.
+    candidate = commit_reviewed_checkpoint(step6_final_inputs, candidate_seal)
+    require_committed_blobs_match_seal(candidate, candidate_seal)
+    run_protected_base_offline_lock_judge_and_recheck_base(candidate)
+    require_clean_disposable_checkout_of_exact_commit_and_tree(candidate)
+    #    Apply 4d before any final devtools or production check.
+    install_inventory_signature_and_browser_pairing_postcommit(candidate, candidate_seal)
     if mode == devtools_promoted and not verify_or_rerun_all_7_devtools_checks(candidate):
         rollback = prepare_devtools_rollback_inputs(mode)
-        candidate = commit_and_identify_final_candidate(rollback)
-        verify_or_renew_reviewed_audited_install_and_browser_pairing(candidate)
+        rollback_seal = resolve_review_stamp_compare_and_seal_precommit(rollback)
+        candidate = commit_reviewed_checkpoint(rollback, rollback_seal)
+        require_committed_blobs_match_seal(candidate, rollback_seal)
+        run_protected_base_offline_lock_judge_and_recheck_base(candidate)
+        require_clean_disposable_checkout_of_exact_commit_and_tree(candidate)
+        install_inventory_signature_and_browser_pairing_postcommit(candidate, rollback_seal)
         mode = finalize_devtools_rollback(rollback)
     if mode != devtools_promoted:
         require_no_devtools_config_imports_or_dependency_residue(candidate)
     require_shared_checks_and_production_foundation_checks(candidate)
     require_current_base_trusted_dashboard_receipt(candidate)
+
+procedure resolve_review_stamp_compare_and_seal_precommit(checkpoint_inputs):
+    # §1.1 4a: resolve only; this stage neither installs nor executes package code.
+    candidate_lock = run_in_box(policy="registries-only", inputs=checkpoint_inputs,
+                                cmd=npm_resolve_lockfile_only_with_scripts_disabled)
+    # §1.1 4b: review and stamp the exact graph, then independently reproduce and inspect it.
+    local_review, stamp = write_and_validate_qualified_online_review_stamp(candidate_lock)
+    resolved = confined_reresolve(checkpoint_inputs, candidate_lock,
+                                  stamp.before, stamp.exclude_values)
+    tree_status = run_offline_npm_ls(checkpoint_inputs, candidate_lock)
+    r_evidence = require_r_comparator(candidate_lock, resolved, tree_status)
+    return seal_review_and_r_evidence(checkpoint_inputs, candidate_lock, stamp,
+                                     local_review, r_evidence)
+
+procedure commit_reviewed_checkpoint(checkpoint_inputs, seal):
+    # §1.1 4c: include every reviewed package/policy/lock/stamp file and applicable manifest.
+    return commit_reviewed_package_policy_lock_stamp_and_manifests(checkpoint_inputs, seal)
+
+procedure install_inventory_signature_and_browser_pairing_postcommit(checkpoint, seal):
+    # §1.1 4d: consume only sealed blobs from the verified clean checkout of checkpoint.
+    installed_tree = run_in_box(policy="registries-only", inputs=committed_npm_blobs(checkpoint),
+                                cmd=npm_frozen_install_without_scripts)
+    inventory = verify_and_record_tree_inventory(installed_tree, committed_npm_blobs(checkpoint),
+                                                 private_state_file="app-tree.manifest.json")
+    require_confined_local_signature_audit(installed_tree, inventory, seal)
+    require_installed_tree_still_matches_inventory(installed_tree, inventory)
+    verify_or_requalify_browser_pairing(checkpoint, installed_tree, inventory)
 
 procedure prepare_devtools_rollback_inputs(mode):
     require(mode == devtools_promoted)
