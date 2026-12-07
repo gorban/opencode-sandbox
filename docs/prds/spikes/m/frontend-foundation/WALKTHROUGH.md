@@ -3,8 +3,11 @@
 - **Lane:** **Frontend foundation Wave 0** ([PRD index](../../../README.md#workstream-reservations))
 - **Scope:** Wave 0 Steps 2 to 5 ([prd_m](../../../prd_m.md#wave-0-prove-and-decide),
   [prd_m3a3](../../../prd_m3a3.md), [prd_m3b](../../../prd_m3b.md#tech-stack-spike))
-- **Companion draft:** [Frontend Style Guide & Story Review Checklist](STYLE_GUIDE.md)
-  (drafted here prior to Wave 0 Step 2 scaffolding; promoted to `apps/dashboard/STYLE_GUIDE.md` in Step 4)
+- **Companion drafts:** [Frontend Style Guide & Story Review Checklist](STYLE_GUIDE.md)
+  (drafted here prior to Wave 0 Step 2 scaffolding; promoted to `apps/dashboard/STYLE_GUIDE.md` in
+  Step 4) and the focused
+  [protected-main cache-only generator-record judge](CACHE_ONLY_RECORD_JUDGE.md). The latter is a
+  Gate 1 design only; it does not claim implementation, enrolment or qualification.
 - **State:** Gate 1 walkthrough merged in [PR #319](https://github.com/gorban/opencode-sandbox/pull/319)
   after security and general review of `259bbf67`. Generator overlay tooling merged on `main` in
   [PR #349](https://github.com/gorban/opencode-sandbox/pull/349) (`fab6326b`). The trusted dashboard

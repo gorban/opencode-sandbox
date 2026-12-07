@@ -330,6 +330,11 @@ In parallel with those steps:
         branch is published but before final seed merge or release. It rejects the legacy record,
         symlinks, gitlinks and every other non-canonical record; this remains a prerequisite, not an
         implemented gate.
+
+        - [ ] Review, implement and qualify the focused
+          [protected-main cache-only generator-record judge design](spikes/m/frontend-foundation/CACHE_ONLY_RECORD_JUDGE.md)
+          in separate tooling/CI changes before Step 2A release; keep activation, exact accepted
+          bytes, tree selection and protected-workflow provenance within the reviewed design.
       - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed
         tools and CI follow-up after Slice 1B. Egress owns the acquisition path and verified
         handover. Wave 0 owns the review consumers. Qualify local access to npm registry
@@ -349,6 +354,10 @@ In parallel with those steps:
         `dashboard-base`. Runner choice and approval remain open. Use the pinned Node/npm toolchain
         and exact committed `package.json`, `.npmrc` and `package-lock.json`. Re-resolution applies
         the validated stamp's `before` and exclusions.
+
+        - [ ] Complete the separate hosted npm review-consumer and base-coupled release-contract
+          Gate 1 review, implementation, qualification and explicit handoff before Step 2A release.
+          That design is not included or claimed landed by the cache-judge documentation change.
       - **Confined Svelte docs acquisition (Step 2B).** Land a separate reviewed tooling follow-up
         after the seed merges. Egress owns acquisition and verified handover, and Wave 0 owns
         the snapshot and independent re-derivation consumers. Derive the snapshot from the
