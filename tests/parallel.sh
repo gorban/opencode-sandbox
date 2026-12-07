@@ -148,6 +148,18 @@ socketserver.TCPServer(('127.0.0.1', 3000), H).serve_forever()" >/dev/null 2>&1 
   sleep 2
   check "...and restores host DNS for dnsprobe2.oc-sandbox.internal" \
     sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  host_podman pod kill oc-dnsprobe2 >/dev/null 2>&1 || true
+  sleep 2
+  check "killed dnsprobe2.oc-sandbox.internal stops resolving" \
+    ! "${H[@]}" getent ahostsv4 dnsprobe2.oc-sandbox.internal
+  "$OCS" -n -K -i dnsprobe2 > "$T/dnsprobe2.kill-recover.log" 2>&1
+  kill_rec_rc=$?
+  check "restarted dnsprobe2 after SIGKILL succeeds" [ "$kill_rec_rc" -eq 0 ]
+  check "...preserves dnsprobe2 address after SIGKILL ($addr2)" \
+    [ "$(host_podman pod inspect oc-dnsprobe2 --format '{{index .Labels "oc.addr"}}')" = "$addr2" ]
+  sleep 2
+  check "...and restores host DNS after SIGKILL for dnsprobe2.oc-sandbox.internal" \
+    sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
   "$OCS" -d -i dnsprobe1 -a -y >/dev/null 2>&1
   sleep 2
   check "removed dnsprobe1.oc-sandbox.internal stops resolving" \
@@ -161,6 +173,7 @@ socketserver.TCPServer(('127.0.0.1', 3000), H).serve_forever()" >/dev/null 2>&1 
   else
     ok "real-host split-DNS probe cleanup verified complete"
   fi
+  echo "note: probe cleanup removes only dnsprobe1/dnsprobe2 (-d -i); global DNS route remains active (use -d -a separately to verify global teardown)"
   echo; echo "$pass passed, $fail failed"
   (( fail == 0 && cleanup_rc == 0 ))
   exit

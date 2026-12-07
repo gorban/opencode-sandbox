@@ -137,6 +137,8 @@ _SC_DISABLE = "disable"
 _SC_USER = "--user"
 _SC_IS_ACTIVE = "is-active"
 _SC_ACTIVE = "active"
+_SC_INACTIVE = "inactive"
+_SC_NOT_FOUND = "not-found"
 _SC_NOW = "--now"
 _BIN_OC_DNS = "oc-dns"
 _DIR_LOCAL = ".local"
@@ -1904,21 +1906,36 @@ def _priv_remove_owned(
         os.close(parent_fd)
 
 
+_BUS_WORD_RE = re.compile(r"(?:^|\s)d?bus(?=$|[\s:,.;])")
+
+
 def _is_bus_error(err: str) -> bool:
     low = err.lower()
-    return any(tok in low for tok in ("failed to connect to", "system has not been booted", "transport", "bus"))
-
-
-def _is_absent_unit_error(err: str) -> bool:
-    if _is_bus_error(err):
-        return False
-    low = err.lower()
-    if "unit" not in low:
-        return False
-    return any(
-        tok in low
-        for tok in ("not loaded", "not found", "could not be found", "does not exist", "no such file or directory")
+    return (
+        "failed to connect to" in low
+        or "system has not been booted" in low
+        or "transport" in low
+        or bool(_BUS_WORD_RE.search(low))
     )
+
+
+def _is_absent_unit_error(err: str, unit: str) -> bool:
+    if not err or "\n" in err or _is_bus_error(err):
+        return False
+    low = err.strip().lower()
+    u = unit.lower()
+    exact_prefixes = (
+        f"unit {u} not loaded",
+        f"unit {u} could not be found",
+        f"unit {u} not found",
+        f"unit {u} does not exist",
+        f"unit file {u} does not exist",
+        f"failed to stop {u}: unit {u} not loaded",
+        f"failed to disable unit: unit {u} does not exist",
+        f"failed to disable unit: unit file {u} does not exist",
+        f"failed to get unit file state for {u}: no such file or directory",
+    )
+    return any(low == p or low.startswith(p + ".") for p in exact_prefixes)
 
 
 def _systemctl_cleanup(
@@ -1926,45 +1943,86 @@ def _systemctl_cleanup(
     *,
     allow_absent: bool,
     runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    unit: str | None = None,
 ) -> None:
     res = _run_cmd([SYSTEMCTL_BIN, *args], runner=runner)
     if res.returncode == 0:
         return
     err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
-    if allow_absent and _is_absent_unit_error(err):
+    if allow_absent and unit is not None and _is_absent_unit_error(err, unit):
         return
     raise RouteTransactionError(f"systemctl {' '.join(args)} failed (rc={res.returncode}): {err}")
 
 
 def _verify_unit_disabled_or_absent(
     runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    *,
+    unit: str = UNIT_NAME,
+    user: bool = False,
 ) -> None:
-    res = _run_cmd([SYSTEMCTL_BIN, "is-enabled", UNIT_NAME], runner=runner)
+    cmd = [SYSTEMCTL_BIN, _SC_USER, "is-enabled", unit] if user else [SYSTEMCTL_BIN, "is-enabled", unit]
+    res = _run_cmd(cmd, runner=runner)
     state = res.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip()
     err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
+    if _is_bus_error(err):
+        raise RouteTransactionError(f"cannot verify {unit} disabled state (rc={res.returncode}): {err}")
     if res.returncode == 0:
-        raise RouteTransactionError(f"{UNIT_NAME} is still enabled after teardown ({state})")
-    if state in ("disabled", "not-found", "masked") or _is_absent_unit_error(err):
+        raise RouteTransactionError(f"{unit} is still enabled after teardown ({state})")
+    if not err and ((res.returncode == 1 and state in ("disabled", "masked")) or (res.returncode == 4 and state == _SC_NOT_FOUND)):
+        return
+    if res.returncode in (1, 4) and not state and _is_absent_unit_error(err, unit):
         return
     raise RouteTransactionError(
-        f"cannot verify {UNIT_NAME} disabled state (rc={res.returncode}): {err or state}"
+        f"cannot verify {unit} disabled state (rc={res.returncode}): {err or state}"
+    )
+
+
+def _is_inactive_or_absent_result(
+    res: subprocess.CompletedProcess[bytes],
+    state: str,
+    err: str,
+    unit: str,
+) -> bool:
+    if not err and (
+        (res.returncode == 3 and state in (_SC_INACTIVE, "failed"))
+        or (res.returncode == 4 and state in (_SC_INACTIVE, "unknown", _SC_NOT_FOUND))
+    ):
+        return True
+    return res.returncode in (3, 4) and not state and _is_absent_unit_error(err, unit)
+
+
+def _verify_unit_inactive_or_absent(
+    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    *,
+    unit: str,
+    user: bool = False,
+) -> None:
+    cmd = [SYSTEMCTL_BIN, _SC_USER, _SC_IS_ACTIVE, unit] if user else [SYSTEMCTL_BIN, _SC_IS_ACTIVE, unit]
+    res = _run_cmd(cmd, runner=runner)
+    state = res.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip()
+    err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
+    if _is_bus_error(err):
+        raise RouteTransactionError(f"cannot verify {unit} inactive state (rc={res.returncode}): {err}")
+    if _is_inactive_or_absent_result(res, state, err, unit):
+        return
+    raise RouteTransactionError(
+        f"cannot verify {unit} inactive state (rc={res.returncode}): {err or state}"
     )
 
 
 def _priv_reload_nm_if_active(runner: Callable[..., subprocess.CompletedProcess[bytes]]) -> None:
-    act = _run_cmd([SYSTEMCTL_BIN, _SC_IS_ACTIVE, "NetworkManager.service"], runner=runner)
+    nm_unit = "NetworkManager.service"
+    act = _run_cmd([SYSTEMCTL_BIN, _SC_IS_ACTIVE, nm_unit], runner=runner)
     state = act.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip()
     err = act.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
-    if act.returncode == 0 and state == _SC_ACTIVE:
-        _systemctl_cleanup(["reload", "NetworkManager.service"], allow_absent=False, runner=runner)
+    if _is_bus_error(err):
+        raise RouteTransactionError(f"cannot inspect {nm_unit} state (rc={act.returncode}): {err}")
+    if act.returncode == 0 and state == _SC_ACTIVE and not err:
+        _systemctl_cleanup(["reload", nm_unit], allow_absent=False, runner=runner)
         return
-    if not _is_bus_error(err) and (
-        state in ("inactive", "failed", "unknown", "not-found") or _is_absent_unit_error(err)
-    ):
+    if _is_inactive_or_absent_result(act, state, err, nm_unit):
         return
-    raise RouteTransactionError(
-        f"cannot inspect NetworkManager.service state (rc={act.returncode}): {err or state}"
-    )
+    raise RouteTransactionError(f"cannot inspect {nm_unit} state (rc={act.returncode}): {err or state}")
 
 
 def _priv_stop_and_clear_fdstore(
@@ -1972,7 +2030,8 @@ def _priv_stop_and_clear_fdstore(
     *,
     clear_fdstore: bool,
 ) -> None:
-    _systemctl_cleanup(["stop", UNIT_NAME], allow_absent=True, runner=runner)
+    _systemctl_cleanup(["stop", UNIT_NAME], allow_absent=True, runner=runner, unit=UNIT_NAME)
+    _verify_unit_inactive_or_absent(runner, unit=UNIT_NAME)
     if not _inspect_link_absent(runner):
         raise RouteTransactionError(f"{LINK_NAME} still present after stopping {UNIT_NAME}")
     if clear_fdstore and _get_fdstore_count(runner) > 0:
@@ -2017,12 +2076,12 @@ def _priv_rollback_apply(
     backups = payload["backups_b64"]
     if prev is None:
         _priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
-        _systemctl_cleanup([_SC_DISABLE, UNIT_NAME], allow_absent=True, runner=runner)
+        _systemctl_cleanup([_SC_DISABLE, UNIT_NAME], allow_absent=True, runner=runner, unit=UNIT_NAME)
         for key in ARTIFACT_KEYS:
             path_str = intended[key][_KEY_PATH]
             if path_str is not None:
                 _priv_remove_owned(Path(path_str), owned_map[key], allowed_paths={allowed_map[key]})
-        _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
+        _systemctl_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)
         _priv_reload_nm_if_active(runner)
         return
     _priv_stop_and_clear_fdstore(runner, clear_fdstore=bool(payload.get(_KEY_BIND_CHANGED)))
@@ -2035,9 +2094,9 @@ def _priv_rollback_apply(
             backups,
             allowed_paths={allowed_map[key]},
         )
-    _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
+    _systemctl_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)
     _priv_reload_nm_if_active(runner)
-    _run_cmd([SYSTEMCTL_BIN, "enable", _SC_NOW, UNIT_NAME], runner=runner)
+    _systemctl_cleanup(["enable", _SC_NOW, UNIT_NAME], allow_absent=False, runner=runner)
 
 
 def _validate_apply_payload(
@@ -2142,7 +2201,7 @@ def privileged_teardown_payload(
         hashes = _require_valid_hex_digests(item.get(_KEY_OWNED_HASHES), f"teardown.{target.name}")
         validated.append((target, hashes))
     _priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
-    _systemctl_cleanup([_SC_DISABLE, UNIT_NAME], allow_absent=True, runner=runner)
+    _systemctl_cleanup([_SC_DISABLE, UNIT_NAME], allow_absent=True, runner=runner, unit=UNIT_NAME)
     for target, hashes in validated:
         _priv_remove_owned(target, hashes, allowed_paths=allowed_set)
     _systemctl_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)
@@ -2223,7 +2282,9 @@ def reconcile_failed_transaction(
                 pass
             return True
         return False
-    if _matches_previous_state(pending):
+    prev_addr = pending.get(_KEY_PREV_BIND_ADDR, pending[_KEY_BIND_ADDR])
+    prev_port = int(pending.get(_KEY_PREV_BIND_PORT, pending[_KEY_BIND_PORT]))
+    if _matches_previous_state(pending) and _verify_live_route_stage4(prev_addr, prev_port, runner=runner):
         save_receipt(receipt_path, _build_installed_record(pending, prev, use_previous_bind=True), sandbox_home)
         shutil.rmtree(backup_dir, ignore_errors=True)
         return True
@@ -2467,8 +2528,9 @@ def _systemctl_user_cleanup(
     *,
     allow_absent: bool,
     runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    unit: str | None = None,
 ) -> None:
-    _systemctl_cleanup([_SC_USER, *args], allow_absent=allow_absent, runner=runner)
+    _systemctl_cleanup([_SC_USER, *args], allow_absent=allow_absent, runner=runner, unit=unit)
 
 
 def _remove_user_dns_units(
@@ -2494,8 +2556,13 @@ def _remove_user_dns_units(
             raise RouteTransactionError(
                 f"refusing teardown: user DNS file was modified externally: {targets[key]}"
             )
-    _systemctl_user_cleanup([_SC_DISABLE, _SC_NOW, USER_SOCKET_NAME], allow_absent=True, runner=runner)
-    _systemctl_user_cleanup(["stop", USER_SERVICE_NAME], allow_absent=True, runner=runner)
+    _systemctl_user_cleanup(
+        [_SC_DISABLE, _SC_NOW, USER_SOCKET_NAME], allow_absent=True, runner=runner, unit=USER_SOCKET_NAME
+    )
+    _systemctl_user_cleanup(["stop", USER_SERVICE_NAME], allow_absent=True, runner=runner, unit=USER_SERVICE_NAME)
+    _verify_unit_inactive_or_absent(runner, unit=USER_SOCKET_NAME, user=True)
+    _verify_unit_disabled_or_absent(runner, unit=USER_SOCKET_NAME, user=True)
+    _verify_unit_inactive_or_absent(runner, unit=USER_SERVICE_NAME, user=True)
     for key in (_KEY_SOCKET, _KEY_SERVICE, _KEY_BIN):
         _unlink_owned_regular_pinned(targets[key], owned[key], sandbox_home)
     _systemctl_user_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)

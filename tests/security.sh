@@ -3238,14 +3238,30 @@ check "install_dns refuses isolated DNS_MODE when STATE escapes private HOME (XD
   [ "$dns_iso_xdg_calls" = REFUSED ]
 out=$(pathrun "HOME=$dns_h" "OC_DNS_MODE=bogus" -- -l)
 check "OC_DNS_MODE rejects unknown mode fail-closed" grep -q 'OC_DNS_MODE must be host or isolated' <<<"$out"
-# Early startup refusal: OC_DNS_MODE=isolated with aliased XDG_DATA_HOME refuses BEFORE podman/systemctl!
+# Early startup refusal: OC_DNS_MODE=isolated with aliased XDG_DATA_HOME/XDG_CONFIG_HOME refuses BEFORE podman/systemctl!
 iso_early_priv=$T/iso-early-priv
-mkdir -p "$iso_early_priv/opencode-sandbox"
+iso_early_stub=$T/iso-early-stub
+iso_early_log=$T/iso-early.log
+mkdir -p "$iso_early_priv/opencode-sandbox" "$iso_early_stub"
+: > "$iso_early_log"
+for cmd in podman systemctl; do
+  cat > "$iso_early_stub/$cmd" <<'SH'
+#!/usr/bin/bash
+printf '%s %s\n' "$(basename "$0")" "$*" >> "$ISO_EARLY_LOG"
+exit 99
+SH
+  chmod +x "$iso_early_stub/$cmd"
+done
 iso_early_rc=0
 iso_early_out=$(env -u CONTAINER_ID -u XDG_CONFIG_HOME HOME="$iso_early_priv" XDG_DATA_HOME="$dns_h/.local/share" \
-  PATH="$T/stub:$PATH" OC_DNS_MODE=isolated "$SCRIPT" -n -K -i isoearly 2>&1 </dev/null) || iso_early_rc=$?
-check "OC_DNS_MODE=isolated refuses XDG_DATA_HOME outside private HOME at early startup" \
-  bash -c '[ "$1" -ne 0 ] && grep -q "refused outside a private test home" <<<"$2"' _ "$iso_early_rc" "$iso_early_out"
+  ISO_EARLY_LOG="$iso_early_log" PATH="$iso_early_stub:$T/stub:$PATH" OC_DNS_MODE=isolated "$SCRIPT" -n -K -i isoearly 2>&1 </dev/null) || iso_early_rc=$?
+check "OC_DNS_MODE=isolated refuses XDG_DATA_HOME outside private HOME at early startup without calling podman/systemctl" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "refused outside a private test home" <<<"$2" && [ ! -s "$3" ]' _ "$iso_early_rc" "$iso_early_out" "$iso_early_log"
+iso_cfg_rc=0
+iso_cfg_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME HOME="$iso_early_priv" XDG_CONFIG_HOME="$dns_h/.config" \
+  ISO_EARLY_LOG="$iso_early_log" PATH="$iso_early_stub:$T/stub:$PATH" OC_DNS_MODE=isolated "$SCRIPT" -n -K -i isoearly 2>&1 </dev/null) || iso_cfg_rc=$?
+check "OC_DNS_MODE=isolated refuses XDG_CONFIG_HOME outside private HOME at early startup without calling podman/systemctl" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "refused outside a private test home" <<<"$2" && [ ! -s "$3" ]' _ "$iso_cfg_rc" "$iso_cfg_out" "$iso_early_log"
 # Inert contract test: global teardown (-d -a -y) under OC_DNS_MODE=isolated MUST fail and retain receipts/binding!
 mkdir -p "$dns_h/.config/systemd/user/.oc-sandbox"
 printf 'binding-sentinel\n' > "$dns_h/.config/systemd/user/.oc-sandbox/binding"
@@ -3331,7 +3347,7 @@ case "${1:-}:${2:-}" in
   container:exists) [[ -f "$st/ctr-$3" ]]; exit ;;
   pod:inspect)
     if [[ $3 == oc-dnsprobe1 ]]; then echo 127.0.1.21; else echo 127.0.1.22; fi ;;
-  pod:stop)
+  pod:stop|pod:kill)
     name=${!#}
     rm -f "$st/up-${name#oc-}" ;;
   run:*)
@@ -3385,6 +3401,13 @@ par_both_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PA
   /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_both_rc=$?
 check "parallel.sh OC_PTEST_HOST_DNS=1 preserves both DNS failure and cleanup failure" \
   bash -c '[ "$1" -ne 0 ] && grep -q "FAIL  host DNS resolves dnsprobe2" <<<"$2" && grep -q "FAIL  real-host split-DNS probe cleanup verified complete" <<<"$2"' _ "$par_both_rc" "$par_both_out"
+rm -f "$par_clean_dir/state"/*
+par_ok_rc=0
+par_ok_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PATH="$par_clean_dir/bin:/usr/bin:/bin" \
+  PAR_STUB_STATE="$par_clean_dir/state" OC_PTEST_HOST_DNS=1 \
+  /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_ok_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 verifies SIGKILL stale-entry recovery and passes clean teardown" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "ok    killed dnsprobe2.oc-sandbox.internal stops resolving" <<<"$2" && grep -q "ok    ...and restores host DNS after SIGKILL" <<<"$2"' _ "$par_ok_rc" "$par_ok_out"
 
 # 2. Sandbox-linked tools/oc_dns.py and tools/oc_dns_route.py refused
 DNS_REPO=$(mktemp -d /tmp/oc-dns-sec.XXXXXX) || exit 2
