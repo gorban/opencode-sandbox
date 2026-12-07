@@ -528,17 +528,25 @@ transition above. Afterward it independently verifies the final wrapper authenti
 digest, actual merge result, transaction identity and complete release-time platform snapshot. The
 primitive repeats repository/open/target/`H`/`B`/`T` checks and authoritative required-review,
 ruleset, accepted-identity and freshest-attempt checks inside the merge operation; the consumer does
-not convert a successful preflight read into authority. If any comparison fails, no merge and no
-dashboard-base artifact publication occurs. Wave 0 repeats the entire hosted proof on the new exact
-pair. After success, the artifact publisher accepts only the returned exact commit with tree `T`,
+not convert a successful preflight read into authority. If an in-merge comparison fails, no merge
+and no dashboard-base artifact publication occurs; Wave 0 repeats the entire hosted proof on the
+new exact pair. If independent final-wrapper verification fails after the merge, no artifact
+publishes and recovery uses only the authenticated actual-commit record under the post-merge rule
+below. After success, the artifact publisher accepts only the returned exact commit with tree `T`,
 bound candidate digest, authenticated final wrapper and matching durable publication state, not a
 moving branch name.
 
 ## Failure and recovery
 
+Candidate qualification and ref-state rows above the first post-merge row apply only before the
+atomic release. A successful merge closes the PR and advances `main` by design; neither event
+invalidates the committed transaction or sends post-merge recovery back to the old `H`/`B` pair.
+After release, use only the authenticated actual-commit, final-wrapper and durable-publication
+chain for recovery.
+
 | Failure | Fail-closed behavior | Recovery |
 |---|---|---|
-| `H` changes, PR closes/retargets, or protected `main` differs from `B` | Stop; discard the whole hosted qualification and receipt candidate | Capture the new exact head/base and repeat every phase, including online review and install |
+| Before atomic release, `H` changes, PR closes/retargets, or protected `main` differs from `B` | Stop; discard the unpublished hosted qualification and receipt candidate; make no ref change | Capture the new exact head/base and repeat every phase, including online review and install |
 | Candidate merge conflicts, object fetch is incomplete, or an input is absent/wrong type/mode | Stop before review or npm | Correct the PR and start a fresh run; never borrow a blob from another revision |
 | Ordinary workflow retains any direct-network `lock_review.py --online` path (including the candidate-reviewer edit case) or active default-network npm resolve/install/audit/tree-check path, protected workflow blob is wrong, or workflow-pin is not bound and passing | Block publication and release regardless of other green checks | Replace/disable the unsafe paths in a separately reviewed change and rerun the exact static and operational proof |
 | `P_base`, `P_candidate`, reviewer, toolchain, stamp or four-input binding differs; candidate policy widens authority | Stop before relay access or install | Regenerate/review the committed inputs or policy through the normal lane, publish a new head, and rerun; candidate policy never overrides base authority |
@@ -636,7 +644,8 @@ cancelled attempt.
   confined re-resolution, scripts-disabled frozen install, inventory-bound signature audit and
   offline `npm ls`, followed by independent candidate-receipt and final-wrapper validation.
 - The strict release probes below remain the requirement only if a qualifying strict primitive is
-  selected. Before implementing Option A, a reviewed amendment must instead prove exact
+  selected. Before implementing Option A, a reviewed amendment must specify the design and the
+  hosted probes that will, after implementation, prove exact
   [`merge_group`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group)
   identity, organization-owned repository eligibility, no candidate-editable workflow access to
   relay/signing credentials or authoritative check issuance, pinned required-workflow or external

@@ -73,6 +73,10 @@ def main() -> int:
             "After atomic release, the final wrapper has the wrong candidate digest",
             "recover only from an authenticated post-merge record that binds the actual commit",
             "never repeat finalization against `B`",
+            "A successful merge closes the PR and advances `main` by design",
+            "Before atomic release, `H` changes, PR closes/retargets, or protected `main` differs from `B`",
+            "If independent final-wrapper verification fails after the merge",
+            "a reviewed amendment must specify the design and the hosted probes that will, after implementation, prove exact",
         ),
     }
     failures = []
