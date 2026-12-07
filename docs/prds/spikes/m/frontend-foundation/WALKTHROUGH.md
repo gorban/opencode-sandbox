@@ -179,7 +179,10 @@ procedure seed_dashboard_base():
     assert generator_producer_and_verified_cache_handover_qualified()
 
     # 1. Once artifact acquisition and cache-only launch are qualified, generate the stock
-    #    skeleton in clean scratch directories without installing.
+    #    skeleton twice in clean scratch directories without installing. From the intended
+    #    checkout, both runs MUST invoke the exact `/usr/bin/python3 -I -B
+    #    tools/dashboard/generate.py run --cache-only` command; handle any `--repo` identity
+    #    assertion separately. Legacy mode or an implicit/default launch is not acceptable.
     #    - Exact pinned tool: sv@<pinned_exact_version> (e.g., 1.7.1, subject to 7-day cooldown)
     #    - Template: minimal, TypeScript
     #    - Base add-ons ONLY: eslint, prettier, vitest (unit+component), playwright,
@@ -188,9 +191,10 @@ procedure seed_dashboard_base():
     #    - Explicitly OMITTED from base: storybook, devtools, tailwindcss, drizzle,
     #      better-auth, mdsvex, paraglide, enhanced-img
     #    - Flags: non-interactive (all answers on CLI) + --no-install
-    # 2. The host driver runs the generator twice in confined boxes, compares the outputs,
-    #    captures the generated manifest, and publishes only generated paths after checking
-    #    for collisions. It writes GENERATOR.md and GENERATOR.manifest before manual edits.
+    # 2. The host driver runs that exact cache-only command twice in confined boxes, compares
+    #    the outputs, captures the generated manifest, and publishes only generated paths after
+    #    checking for collisions. It writes GENERATOR.md and GENERATOR.manifest before manual
+    #    edits; the final committed GENERATOR.md MUST record the exact system-interpreter command.
     # Recompare every tracked seed path's working-tree bytes, type and mode to the
     # pinned base Git blob/entry. Separately compare the staged tree (git write-tree)
     # or committed tree IDs to the same base. Neither tree check substitutes for the
@@ -255,11 +259,33 @@ procedure seed_dashboard_base():
     final_head = commit_staged_seed_with_browser_lock_and_deviation()
     assert_inventory_outside_commit(final_head, inventory)
     require_committed_blobs_match_seal(final_head, sealed)
+    require_final_generator_record(
+        final_head,
+        exact_mode="/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only",
+    )
     assert_default_network_hosted_npm_steps_replaced_or_disabled()
-    publish_seed_for_hosted_checks(final_head)
     current_protected_base = read_current_protected_main()
+    publish_seed_for_hosted_checks(final_head)
+    # A separate tools/CI follow-up must provide this protected-main trusted judge before
+    # Step 2A. On the published exact final head, it rejects a legacy-mode GENERATOR.md before
+    # the final seed merge or release; recording this does not claim that gate is implemented.
+    require_protected_main_cache_only_record_judge(final_head, current_protected_base)
     require_protected_main_online_review_before_hosted_install(final_head, current_protected_base)
     require_full_trusted_dashboard_job(final_head, current_protected_base)
+    # Before release, retain an exact final-head operational receipt bound to the current
+    # protected base and the committed package.json, .npmrc, package-lock.json and
+    # package-lock.review.json blobs. It names successful confined hosted npm re-resolution,
+    # scripts-disabled frozen install, inventory-bound signature audit and offline npm ls results.
+    # A static judge alone does not substitute for this operational receipt.
+    require_final_head_hosted_npm_receipt(
+        final_head, current_protected_base,
+        committed=["package.json", ".npmrc", "package-lock.json", "package-lock.review.json"],
+        operations=["confined-reresolve", "frozen-install-no-scripts",
+                    "inventory-bound-signature-audit", "offline-npm-ls"],
+    )
+    # Recheck immediately before the final Step 2A merge or release. If the protected base
+    # changed while hosted jobs ran, repeat the exact-head/base hosted proofs and receipt.
+    assert_protected_main_still_current(current_protected_base)
 ```
 
 ### 1.2 Step 2B (`dashboard-docs`)

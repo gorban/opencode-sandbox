@@ -309,7 +309,14 @@ In parallel with those steps:
         ownership of the narrow signal helper. The strict cache-only consumer merged in
         PR `#358` (`2a74a60d`). Before any live Step 2A scaffolding, even without an install,
         qualify that consumer in the complete local route and qualify the separate producer
-        and its verified cache handover.
+        and its verified cache handover. From the intended checkout, both reproducibility runs
+        must use exact `/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only`
+        (with any `--repo` identity assertion handled separately), and the final committed
+        `GENERATOR.md` must record that system-interpreter command. A separate tools/CI follow-up
+        must qualify a protected-main trusted judge that rejects a legacy-mode record on the
+        exact final head after its PR branch is published but before the final seed merge or
+        release; this remains
+        a prerequisite, not an implemented gate.
       - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed
         tools and CI follow-up after Slice 1B. Egress owns the acquisition path and verified
         handover. Wave 0 owns the review consumers. Qualify local access to npm registry
@@ -317,6 +324,13 @@ In parallel with those steps:
         online review and npm operations. It stages PR objects as data and binds the review to
         the exact PR head and protected base before hosted install. Qualify hosted npm re-resolution,
         frozen install and signature audit under confinement, and run hosted `npm ls` offline.
+        Before release, retain an operational receipt bound to the exact final head, current
+        protected base, and committed `package.json`, `.npmrc`, `package-lock.json`, and
+        `package-lock.review.json`. It must name successful confined hosted npm re-resolution,
+        scripts-disabled frozen install, inventory-bound signature audit, and offline `npm ls`;
+        the trusted static judge does not substitute for that receipt. Recheck the protected base
+        immediately before final Step 2A merge or release; if it changed while hosted jobs ran,
+        repeat the exact-head/base hosted proofs and receipt.
         Replace or disable the ordinary workflow's default-network npm steps before publishing
         `dashboard-base`. Runner choice and approval remain open. Use the pinned Node/npm toolchain
         and exact committed `package.json`, `.npmrc` and `package-lock.json`. Re-resolution applies
