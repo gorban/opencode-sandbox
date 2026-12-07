@@ -3207,6 +3207,99 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             )
             self.assertFalse(rec_p.exists())
 
+    def test_missing_bus_errors_never_treated_as_absent_and_nm_rollback_guards(self) -> None:
+        uid = os.geteuid()
+        bus_errors = (
+            "Failed to connect to bus: No such file or directory",
+            "Failed to connect to user scope bus via local transport: No such file or directory",
+            "System has not been booted with systemd as init system (PID 1). Can't operate.",
+            "No such file or directory",
+        )
+        for msg in bus_errors:
+            self.assertFalse(oc_dns._is_absent_unit_error(msg), msg)
+        for ok_msg in (
+            "Unit oc-sandbox-dns-route.service not loaded.",
+            "Unit oc-sandbox-dns-route.service could not be found.",
+            "Unit file oc-dns.socket does not exist.",
+            "Failed to get unit file state for oc-sandbox-dns-route.service: No such file or directory",
+        ):
+            self.assertTrue(oc_dns._is_absent_unit_error(ok_msg), ok_msg)
+
+        # _verify_unit_disabled_or_absent rejects "static" and every missing-bus error
+        static_runner = lambda *a, **k: _cp(b"static\n", rc=1)
+        with self.assertRaises(oc_dns.RouteTransactionError):
+            oc_dns._verify_unit_disabled_or_absent(static_runner)
+        for msg in bus_errors:
+            bus_runner = lambda *a, _m=msg.encode("utf-8"), **k: _cp(stderr=_m, rc=1)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._verify_unit_disabled_or_absent(bus_runner)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._priv_stop_and_clear_fdstore(bus_runner, clear_fdstore=True)
+
+        # _priv_reload_nm_if_active accepts inactive/failed/unknown/not-found and rejects bus error or reloading
+        for ok_state in (b"inactive\n", b"failed\n", b"unknown\n", b"not-found\n"):
+            oc_dns._priv_reload_nm_if_active(lambda *a, _s=ok_state, **k: _cp(_s, rc=3))
+        for bad_res in (
+            _cp(b"reloading\n", rc=3),
+            _cp(stderr=b"Failed to connect to bus: No such file or directory\n", rc=1),
+        ):
+            bad_nm_runner = lambda *a, _r=bad_res, **k: _r
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._priv_reload_nm_if_active(bad_nm_runner)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            script_src = Path(oc_dns.__file__).resolve()
+            oc_dns.install_user_units(home, sb, script_src, state_dir=state)
+            # Missing user-scope bus during _remove_user_dns_units MUST fail BEFORE unlinking any unit file!
+            user_bus_runner = lambda *a, **k: _cp(
+                stderr=b"Failed to connect to user scope bus via local transport: No such file or directory\n",
+                rc=1,
+            )
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._remove_user_dns_units(state, home, sb, runner=user_bus_runner)
+            self.assertTrue((home / ".local" / "bin" / "oc-dns").is_file())
+            self.assertTrue((home / ".config" / "systemd" / "user" / "oc-dns.socket").is_file())
+            self.assertTrue((home / ".config" / "systemd" / "user" / "oc-dns.service").is_file())
+            self.assertTrue((state / "dns" / oc_dns.USER_RECEIPT_FILENAME).is_file())
+
+            # Fresh-install rollback reconciliation retains pending receipt when unit is still enabled or bus fails
+            helper_bytes = b"#!/usr/bin/env python3\n# h1\n"
+            intended, _ = oc_dns.compute_intended_artifacts(uid, helper_bytes, route_paths=rpaths)
+            rec_p = state / "dns" / oc_dns.RECEIPT_FILENAME
+            bak_d = state / "dns" / oc_dns.BACKUP_DIRNAME
+            absent_ip = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (_cp(b"enabled\n", rc=0) if "is-enabled" in argv else _cp(b"0\n"))
+            )
+            pend = oc_dns.prepare_pending_transaction(
+                rec_p, bak_d, intended, uid, sb, options=oc_dns.RouteOptions(route_paths=rpaths), runner=absent_ip
+            )
+            self.assertFalse(oc_dns.reconcile_failed_transaction(rec_p, bak_d, pend, sb, runner=absent_ip))
+            self.assertTrue(rec_p.is_file())
+
+            # Repeated pending resume back to prev_bind still sets _is_bind_changed() == True
+            self.assertTrue(
+                oc_dns._is_bind_changed(
+                    {"state": "pending", "bind_addr": "127.0.0.1", "bind_port": 15353, "previous_bind_addr": "127.0.0.1", "previous_bind_port": 15353},
+                    ("127.0.0.1", 15353),
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3168,50 +3168,84 @@ dns_unchanged_log=$(bash -c '
 check "install_dns skips restart when active oc-dns.service units are unchanged" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_unchanged_log"
 dns_no_restart_log=$(bash -c '
   set -euo pipefail
-  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=isolated
+  HOME=/tmp/h SB=/tmp/h/opencode-sandbox STATE=/tmp/h/.local/share/oc-sandbox DNS_MODE=isolated
   log=$(mktemp)
   trap "rm -f \"\$log\"" EXIT
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
   oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
   sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 3; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
   '"$(fn install_dns)"'
   install_dns
   cat "$log"
 ')
 check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_no_restart_log"
 check "install_dns skips ensure-route in isolated DNS_MODE" bash -c '! grep -q "^dns ensure-route$" <<<"$1"' _ "$dns_no_restart_log"
-dns_iso_rec_rc=0
-bash -c '
+dns_iso_rec_calls=$(bash -c '
   set -euo pipefail
   td=$(mktemp -d)
   trap "rm -rf \"\$td\"" EXIT
-  HOME=$td/h SB=$td/sb STATE=$td/st DNS_MODE=isolated
+  HOME=$td/h SB=$td/h/opencode-sandbox STATE=$td/h/.local/share/oc-sandbox DNS_MODE=isolated
   mkdir -p "$STATE/dns"
   printf "{}\n" > "$STATE/dns/route-installed.json"
+  log=$td/calls.log; : > "$log"
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { echo changed; return 0; }
-  sc() { return 0; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
   '"$(fn install_dns)"'
-  install_dns
-' >/dev/null 2>&1 || dns_iso_rec_rc=$?
-check "install_dns refuses isolated DNS_MODE when route-installed.json exists" [ "$dns_iso_rec_rc" -ne 0 ]
-dns_iso_home_rc=0
-bash -c '
+  if install_dns >/dev/null 2>&1; then echo UNEXPECTED_OK; else echo REFUSED; fi
+  cat "$log"
+')
+check "install_dns refuses isolated DNS_MODE when route-installed.json exists without calling oc_dns_run or sc" \
+  [ "$dns_iso_rec_calls" = REFUSED ]
+dns_iso_home_calls=$(bash -c '
   set -euo pipefail
+  td=$(mktemp -d)
+  trap "rm -rf \"\$td\"" EXIT
   acct=$(/usr/bin/getent passwd "$EUID" | cut -d: -f6)
-  HOME=$acct SB=/tmp/sb STATE=/tmp/st-no-route DNS_MODE=isolated
+  HOME=$acct SB=$acct/opencode-sandbox STATE=$td/st-no-route DNS_MODE=isolated
+  log=$td/calls.log; : > "$log"
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { echo changed; return 0; }
-  sc() { return 0; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
   '"$(fn install_dns)"'
-  install_dns
-' >/dev/null 2>&1 || dns_iso_home_rc=$?
-check "install_dns refuses isolated DNS_MODE on real account HOME" [ "$dns_iso_home_rc" -ne 0 ]
+  if install_dns >/dev/null 2>&1; then echo UNEXPECTED_OK; else echo REFUSED; fi
+  cat "$log"
+')
+check "install_dns refuses isolated DNS_MODE on real account HOME without calling oc_dns_run or sc" \
+  [ "$dns_iso_home_calls" = REFUSED ]
+dns_iso_xdg_calls=$(bash -c '
+  set -euo pipefail
+  td=$(mktemp -d)
+  trap "rm -rf \"\$td\"" EXIT
+  HOME=$td/priv-home SB=$td/priv-home/opencode-sandbox STATE=$td/other-xdg/oc-sandbox DNS_MODE=isolated
+  log=$td/calls.log; : > "$log"
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; echo changed; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; return 0; }
+  '"$(fn verify_isolated_dns_mode)"'
+  '"$(fn install_dns)"'
+  if install_dns >/dev/null 2>&1; then echo UNEXPECTED_OK; else echo REFUSED; fi
+  cat "$log"
+')
+check "install_dns refuses isolated DNS_MODE when STATE escapes private HOME (XDG_DATA_HOME alias)" \
+  [ "$dns_iso_xdg_calls" = REFUSED ]
 out=$(pathrun "HOME=$dns_h" "OC_DNS_MODE=bogus" -- -l)
 check "OC_DNS_MODE rejects unknown mode fail-closed" grep -q 'OC_DNS_MODE must be host or isolated' <<<"$out"
+# Early startup refusal: OC_DNS_MODE=isolated with aliased XDG_DATA_HOME refuses BEFORE podman/systemctl!
+iso_early_priv=$T/iso-early-priv
+mkdir -p "$iso_early_priv/opencode-sandbox"
+iso_early_rc=0
+iso_early_out=$(env -u CONTAINER_ID -u XDG_CONFIG_HOME HOME="$iso_early_priv" XDG_DATA_HOME="$dns_h/.local/share" \
+  PATH="$T/stub:$PATH" OC_DNS_MODE=isolated "$SCRIPT" -n -K -i isoearly 2>&1 </dev/null) || iso_early_rc=$?
+check "OC_DNS_MODE=isolated refuses XDG_DATA_HOME outside private HOME at early startup" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "refused outside a private test home" <<<"$2"' _ "$iso_early_rc" "$iso_early_out"
 # Inert contract test: global teardown (-d -a -y) under OC_DNS_MODE=isolated MUST fail and retain receipts/binding!
 mkdir -p "$dns_h/.config/systemd/user/.oc-sandbox"
 printf 'binding-sentinel\n' > "$dns_h/.config/systemd/user/.oc-sandbox/binding"
@@ -3255,6 +3289,17 @@ par_vol_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:
   OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_vol_rc=$?
 check "parallel.sh OC_PTEST_HOST_DNS=1 refuses pre-existing oc-dnsprobe1-chrome volume" \
   bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing volume oc-dnsprobe1-chrome" <<<"$2"' _ "$par_vol_rc" "$par_vol_out"
+cat > "$par_stub/podman" <<'SH'
+#!/usr/bin/bash
+if [[ ${1:-} == container && ${2:-} == exists && ${3:-} == dnsprobe1-echo ]]; then exit 0; fi
+exit 1
+SH
+chmod +x "$par_stub/podman"
+par_ctr_rc=0
+par_ctr_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:/bin" \
+  OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_ctr_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 refuses pre-existing dnsprobe1-echo container" \
+  bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing container dnsprobe1-echo" <<<"$2"' _ "$par_ctr_rc" "$par_ctr_out"
 # Inert stubbed real-host acceptance cleanup-failure test: passing DNS checks + leftover pod MUST fail!
 par_clean_dir=$T/par-clean-harness
 mkdir -p "$par_clean_dir/tests" "$par_clean_dir/bin" "$par_clean_dir/state"

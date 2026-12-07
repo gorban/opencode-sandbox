@@ -63,7 +63,13 @@ if [[ ${OC_PTEST_HOST_DNS:-} == 1 ]]; then
       exit 2
     fi
   done
-  export OC_CHROMIUM_MODE=headless
+  for c in dnsprobe1-echo dnsprobe2-echo; do
+    if host_podman container exists "$c" >/dev/null 2>&1; then
+      echo "refusing to overwrite existing container $c" >&2
+      exit 2
+    fi
+  done
+  export OC_CHROMIUM_MODE=headless OC_DNS_MODE=host
   host_dns_cleanup_done=0
   host_dns_teardown_and_verify() {
     local cfail=0 i
