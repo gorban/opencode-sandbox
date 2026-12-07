@@ -330,6 +330,8 @@ In parallel with those steps:
         branch is published but before final seed merge or release. It rejects the legacy record,
         symlinks, gitlinks and every other non-canonical record; this remains a prerequisite, not an
         implemented gate.
+        - [ ] Review, implement and qualify that protected-main canonical cache-only record judge
+          in a separate tooling/CI change before starting the later hosted npm consumer follow-up.
       - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed
         tools and CI follow-up after Slice 1B. Egress owns the acquisition path and verified
         handover. Wave 0 owns the review consumers. Qualify local access to npm registry
@@ -349,6 +351,18 @@ In parallel with those steps:
         `dashboard-base`. Runner choice and approval remain open. Use the pinned Node/npm toolchain
         and exact committed `package.json`, `.npmrc` and `package-lock.json`. Re-resolution applies
         the validated stamp's `before` and exclusions.
+        - [ ] (decision needed) Select and Gate 1 review the Step 2A release model before the hosted
+          npm consumer qualifies. A feasibility spike found no documented GitHub transaction that
+          atomically couples a fixed-base ref CAS with authoritative PR review/ruleset/check state
+          and the signed release outcome. Evaluate the native merge-queue/post-merge-outcome,
+          custom-App CAS and strict-defer options in the focused design. Coordinate authoritative
+          enforcement with the PRD K required-check owner; neither a prior read nor
+          `--match-head-commit` binds the protected base. No implementation proceeds until the
+          selected model has security/general review and hosted negative qualification.
+        - [ ] After that handoff, resolve the open choices in, review, implement and qualify the
+          focused [hosted npm review-consumer and base-coupled release design](spikes/m/frontend-foundation/HOSTED_NPM_CONSUMER_GATE1.md)
+          before Step 2A release. It covers Wave 0's consumer and release evidence only and does not
+          assign or approve the Egress producer, relay or runner.
       - **Confined Svelte docs acquisition (Step 2B).** Land a separate reviewed tooling follow-up
         after the seed merges. Egress owns acquisition and verified handover, and Wave 0 owns
         the snapshot and independent re-derivation consumers. Derive the snapshot from the
