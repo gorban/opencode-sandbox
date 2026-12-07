@@ -38,9 +38,9 @@ oc-sandbox
 │   └── list
 ├── orchestrate
 ├── workflow
-│   ├── list [--output FORMAT]
+│   ├── list [-o FORMAT | --output FORMAT]
 │   └── run
-│       └── show RUN [--output FORMAT]
+│       └── show RUN [-o FORMAT | --output FORMAT]
 ├── worker
 │   ├── list [--json]
 │   ├── enroll
@@ -60,6 +60,9 @@ oc-sandbox
 │   └── lock
 └── dashboard
     └── open
+
+oc-sandbox -o
+oc-sandbox --orchestrator
 ```
 
 The shared instance inputs are `--type TYPE`, `--host WORKER`,
@@ -84,9 +87,10 @@ names on run, prepare and shell select the existing default instance.
 - `worker` manages runtime backends and their enrollment. Qualify remote
   addressing and mutation separately with [I2](prd_i2.md). Show the exact
   worker and instance before remote mutations.
-- `orchestrate` launches the restricted orchestration session. `oc-sandbox -o`
-  and `oc-sandbox --orchestrator` are equivalent root-orchestrator launch forms.
-  Config approval and provider sign-in require the workstation operator. Handle
+- `orchestrate` launches the restricted orchestration session. The standalone forms
+  `oc-sandbox -o` and `oc-sandbox --orchestrator` launch the same root orchestrator.
+  Reject either root alias with trailing arguments, including a subcommand or output
+  format. Config approval and provider sign-in require the workstation operator. Handle
   approval against the exact proposal as specified by [L](prd_l.md).
 - `dashboard open` opens the read-only loopback web dashboard first, with
   Tauri following its own PRD. The CLI and desktop reuse typed workstation
@@ -101,10 +105,13 @@ oc-sandbox workflow run show RUN --output json
 ```
 
 Plain text is the default for workflow read commands. `-o` and `--output`
-are aliases that accept `text` or `json`. Parse these options only in the
-selected workflow read subcommand, so top-level `oc-sandbox -o` continues
-to launch the root orchestrator. Both formats render the same daemon-authorized
-data. Write JSON results to stdout and diagnostics to stderr.
+are aliases that accept `text` or `json`. Parse them only in the selected
+workflow read subcommand. Inspection commands such as `worker list` retain
+their own `--json` option. Misplaced or invalid options, such as
+`oc-sandbox -o json workflow list` and `oc-sandbox workflow -o json list`,
+exit 2 before config or credential reads and before launching the orchestrator.
+Both formats render the same daemon-authorized, redacted data. Write JSON
+results to stdout and diagnostics to stderr.
 
 Plain text and JSON cover the current headless CLI scope. See
 [M3a](prd_m3a.md#dashboard-and-headless-cli) for dashboard collaboration and
@@ -122,8 +129,9 @@ Reject unknown, ambiguous and mixed legacy/canonical invocations before
 effects. Invalid usage exits 2 with the nearest usage on stderr.
 
 Reserve `-h` as the general short flag. `-o` has the explicit root-launch
-and workflow read scopes above. Use structured, redacted `--json` output on
-inspection commands that specify it and keep diagnostics on stderr. A
+and workflow read scopes above. Redact all inspection output. Use structured
+JSON on commands that request JSON via their documented output flags and keep
+diagnostics on stderr. A
 non-interactive flag grants only the action it explicitly names. Inference and
 provider sign-in continue to require their own operator approval.
 

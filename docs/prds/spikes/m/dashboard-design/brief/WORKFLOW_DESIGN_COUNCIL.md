@@ -5,7 +5,7 @@ attempt uses the intended product shell for both current and planned destination
 track implementation by wave. Complete the crew path and extension-management detour as a clickable
 mockup. Show other planned interactions where they fit in that same shell.
 
-## Carry forward the locked design
+## Carry forward from V0
 
 Use the [locked dashboard](../DESIGN.md) as V0. Carry forward its shell, components, tokens and trust
 vocabulary, plus the accepted human feedback, except for the changes approved for this pass. Offer
@@ -15,16 +15,27 @@ changed against V0, which decision authorized it, and any requirement the attemp
 instructions collide, resolve the conflict with the operator before kickoff. Keep, merge or kill
 can select a V0 facet.
 
+- Preserve the sortable, dense Fleet, Attention, compact sandbox tree, live threads, terminal
+  observation and explicit Attach, and file diffs with their return paths.
+- Preserve the locked account-usage area and visible copyright credit and external project link.
+  Keep V0's trusted action styles and use attributed containers for authored text.
+
+## Existing workflow requirements
+
+Apply [N3's synchronized filtering](../../../../prd_n3.md#4-workflow-views-and-change-review).
+Fleet and the tree share sticky Status, Workers, Projects and Workflows filters. Indicate active
+filters and provide a clear action. Viewing or editing a workflow scopes the tree to it, keeping
+the pinned Orchestrator and project groupings visible while collapsing unmatched hosts or remotes.
+
+## Approved changes for this pass
+
 - Use one sidebar selector that shows the current destination and a chevron. It contains Fleet,
   Workflows, Settings, Browser and the design views, including the existing `oc-ui@1` catalog.
-  Keep one tree row per sandbox. A compact Workflow marker and a contextual run link are enough.
-- Keep Fleet sortable and dense. With the shared busy fixture, show Attention and at least one
-  sandbox on the first screen at 320×568. Keep live threads, terminal observation and explicit
-  Attach, and file diffs reachable in sandbox context.
-- Preserve the locked account-usage area, with a compact empty state when needed. Add third-party
-  licenses under the Operator menu. Keep the existing copyright credit and external project link
-  visible separately, with space on narrow screens and a full header. Use representative attribution
-  in anonymized council material and verify the actual credit locally.
+  Keep one tree row per sandbox, with a compact Workflow marker and a contextual run link.
+  Show Attention and at least one sandbox on the first screen at 320×568 with the shared busy fixture.
+- Give account usage a compact empty state when needed. Add third-party licenses under Operator.
+  Reserve enough space for visible attribution at narrow widths and with a full header. Use
+  representative attribution in anonymized council material and verify the actual credit locally.
 - Settings contains Extensions and operator-only Secret Entry. Use PRD P's
   [metadata and discovery design](../../../../prd_p.md#metadata-and-discovery-design) for local
   extension search, preview, registration management and the discovery specimen. Package-authored
@@ -38,10 +49,10 @@ can select a V0 facet.
 
 | Operator action | What the prototype shows |
 | --- | --- |
-| Find or edit a definition | Open `/workflows.html` with Runs and Definitions tabs. Open a run or follow its definition link to the relevant revision. Expand the definition editor in place and return to the list on cancel. Show global/project scope, copy to project, built-in source and version, and later built-in revisions. Show the stage diagram, effects, limits and plan digest. Label deterministic host actions at step level. Use staged diffs for orchestrator-proposed edits. |
-| Start or queue a run | Start from the definition, enter run inputs and review the exact lease in the Approval Inbox. Show capacity and blocked states on the affected run. A queued step with one eligible sandbox also appears in that sandbox. A pool confined to one project can appear in the project queue; a cross-project pool stays at workflow level. |
+| Find or edit a definition | Open `/workflows.html` with Runs and Definitions tabs. Open a run or follow its definition link to the relevant revision. Expand the edit flow in place and return to the list on cancel. Show global/project scope, copy to project, built-in source and version, and later built-in revisions. Show a view-only stage diagram, effects, limits and plan digest. Label deterministic host actions at step level. Link to the host folder for direct file edits, with validation on save and the last valid definition active after a failed save. In-app edits stage a side-by-side diff and require approval of the exact candidate before activation. |
+| Start or queue a run | Start from the definition, name the run instance, enter its inputs and review the exact lease in the Approval Inbox. Show capacity and blockers on the affected run. Disable Approve & Start Run while prerequisite blockers remain. A queued step with one eligible sandbox also appears in that sandbox. A pool confined to one project can appear in the project queue; a cross-project pool stays at workflow level. |
 | Follow the ship lane and verification | Show stage state, log and evidence, with links to the exact conversation, approval and Human Inbox gate. Distinguish an LLM lane, deterministic host action, and human gate. Return from Extensions to the selected run and stage. |
-| Respond to a blocker or hold | Show the requested Inbox action with a concise, attributed description and a link to evidence. Reply to the description author, or open the exact blocked conversation. Show the active watcher holding an otherwise ready transition, release from another window, and the Inbox item clearing. Give operator messages queued before the transition their turn. |
+| Respond to a blocker or hold | In the Human Inbox, show the requested action with a concise, attributed description and a link to evidence. Reply to the description author, or open the exact blocked conversation. Show the active watcher holding an otherwise ready transition, release from another window, and the Human Inbox item clearing. Give operator messages queued before the transition their turn. |
 | Continue from saved work | Move finished workflow conversations into History, reachable from both run and sandbox. Continue from the handoff with an explicit choice to start fresh or carry context. Show sealed handoffs and live shared folders, with one writer by default and concurrent writing explicitly enabled. Represent several source resources in the same run. |
 | Ask a side question | Nest the child under the parent thread. Choose explicitly between current files and an available dated checkpoint, with current files first. A human-started child builds and tests in an isolated writable copy whose changes stay there. Mark workflow-spawned children with their workflow provenance. Show two labeled buttons or a chevron menu where a human must choose. |
 
@@ -57,9 +68,14 @@ can select a V0 facet.
   settings diff using the existing approval surface.
 - Show read and write access, direct/fork options, and independent PR review and merge grants.
   Make resource requests visible in run context. A required request waits; an optional request
-  can leave a notice and continue. A QA merge recommendation links to exact-head evidence.
-  Supervisor judgments follow operator-authored prompts and grants. The Approval Inbox governs
-  new grants and exact revisions; the Human Inbox presents requests for human decisions.
+  can leave a non-blocking notice and continue. A QA merge recommendation links to exact-head
+  evidence. Supervisor judgments follow operator-authored prompts and grants.
+- Keep the Approval Inbox (Tier A) and Human Inbox (Tier B) visually and structurally distinct.
+  Tier A checks the exact request, revision and digest and shows the security delta for affected
+  grants, required resource leases and revisions. The requesting action waits for approval.
+  Tier B provides decisions and advisory notices with no grant or approval authority, and can
+  submit a Tier A proposal when new authority is needed. A declared human gate can pause its own
+  lane; siblings continue.
 - Use synthetic fixtures. Retain distinct trusted labels and attributed authored content, and add
   state and hostile-content coverage. At desktop and narrow widths, check keyboard navigation
   and focus, the busy Fleet state, the crew path from definition through completed run, and

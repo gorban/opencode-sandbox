@@ -239,13 +239,16 @@ and components stay as they are. This is a Wave 0 item in the
     attempts where the design is least settled. Every attempt extends the locked system and may
     not change its tokens, trust vocabulary, tiers or components, which guards against drift.
     These three screens are the ones Wave 1 needs, so this round runs first. ~4–6 days.
-  - **Change review, settings, secret entry and the browser view: one design extending the
-    locked system**, with operator review and an audit. Their layout mostly follows from
+  - **Change review, settings, secret entry and the browser view: one detailed design extending
+    the locked system**, with operator review and an audit. Their layout mostly follows from
     existing components. They are needed in Waves 2 and 3. ~2–4 days.
-  - Each council attempt produces one canonical dashboard shell for the intended product.
-    Show where later destinations fit in that shell and track implementation waves separately.
-    Follow the [council brief](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md)
-    for the comparison against the locked baseline and the required interactions.
+  - Each Wave 0 council attempt produces one canonical dashboard shell for the intended product.
+    Place later destinations in this shell and demonstrate the Extensions detour. Track detailed
+    design and implementation separately. Follow the
+    [council brief](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md) for the comparison
+    against the locked baseline and the required interactions.
+  - Considered and not chosen: one design for every screen, a council round for every screen,
+    and designing the screens directly as Storybook stories.
 
 ## Design selection process
 

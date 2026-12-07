@@ -4,9 +4,10 @@ Parent: [prd_i](prd_i.md) · related: [worker fleet](prd_i2.md), [credential bro
 
 ## Orchestrator and profiles
 
-- [ ] Launch the root orchestrator with either `oc-sandbox -o` or `oc-sandbox --orchestrator`.
-      Both forms use the same dedicated OpenCode configuration and minimal home, in an OS
-      sandbox with a distinct, verifiable identity. Deny generic file reads, writes,
+- [ ] Launch the root orchestrator with `oc-sandbox orchestrate`, `oc-sandbox -o`, or
+      `oc-sandbox --orchestrator`. All three use the same dedicated OpenCode configuration
+      and minimal home, in an OS sandbox with a distinct, verifiable identity. Deny generic
+      file reads, writes,
       shell, subagent launch and web fetch/search by default. Allow named MCP tools and curated
       knowledge lookups. Run from trusted configuration, plugins and a working directory outside
       agent-writable trees. Prevent loading user or project configuration and plugins. Deny access
