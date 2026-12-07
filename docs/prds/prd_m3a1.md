@@ -242,8 +242,10 @@ and components stay as they are. This is a Wave 0 item in the
   - **Change review, settings, secret entry and the browser view: one design extending the
     locked system**, with operator review and an audit. Their layout mostly follows from
     existing components. They are needed in Waves 2 and 3. ~2–4 days.
-  - Considered and not chosen: one design for every screen, a council round for every screen,
-    and designing the screens directly as Storybook stories.
+  - Each council attempt produces one canonical dashboard shell for the intended product.
+    Show where later destinations fit in that shell and track implementation waves separately.
+    Follow the [council brief](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md)
+    for the comparison against the locked baseline and the required interactions.
 
 ## Design selection process
 

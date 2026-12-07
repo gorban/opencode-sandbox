@@ -4,14 +4,16 @@ Parent: [prd_i](prd_i.md) · related: [worker fleet](prd_i2.md), [credential bro
 
 ## Orchestrator and profiles
 
-- [ ] Launch `oc-sandbox -o` with a dedicated OpenCode configuration and minimal home, using
-      an OS sandbox that uses a distinct, verifiable identity. Deny generic file reads, writes,
+- [ ] Launch the root orchestrator with either `oc-sandbox -o` or `oc-sandbox --orchestrator`.
+      Both forms use the same dedicated OpenCode configuration and minimal home, in an OS
+      sandbox with a distinct, verifiable identity. Deny generic file reads, writes,
       shell, subagent launch and web fetch/search by default. Allow named MCP tools and curated
       knowledge lookups. Run from trusted configuration, plugins and a working directory outside
       agent-writable trees. Prevent loading user or project configuration and plugins. Deny access
       to the operator's home, SSH agent, Podman socket, D-Bus and arbitrary network destinations.
       Allow only the files and connections explicitly needed by this role. Enforce and test this
       boundary independently of OpenCode's tool permissions.
+      See [L2](prd_l2.md#read-only-workflow-output) for the subcommand-scoped workflow output flag.
       See [OpenCode permissions](https://opencode.ai/docs/permissions/) and
       [MCP servers](https://opencode.ai/docs/mcp-servers/).
 - [ ] Search curated repo docs, runbooks and examples. Consider an opt-in search tool with
