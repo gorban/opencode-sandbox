@@ -71,13 +71,15 @@ trusted workflow on pull_request_target:
     MERGE_SHA = git commit-tree(MERGE_TREE,
                                 parents=[MAIN_SHA, PR_HEAD_SHA])
 
-    run protected-main gate.py cache-record --repo head
+    run protected-main gate.py cache-record in its protected checkout
         --base-rev MAIN_SHA --rev MERGE_SHA
 
 cache_record_cli(args):
     require --base-rev and --rev, each an explicit full commit ID, before open_tree
-    refuse --dir and --base-dir; no index, worktree or REPO_ROOT fallback
-    open base and result from the named Git object repository only
+    refuse --dir and --base-dir; no index or worktree-content fallback
+    select the Git object repository from explicit --repo when present, otherwise
+        the protected checkout REPO_ROOT; require both revision objects there
+    read judged records and protected constants only through those Git trees
 
 cache_record(base_tree, result_tree):
     base_state = shared_strict_pre_seed_classifier(base_tree)
@@ -120,6 +122,10 @@ The final ordinary base-judge sequence is `agent-config`, `exact-pins`, `workflo
 the new trusted line is exactly
 `/usr/bin/python3 -I -B tools/dashboard/gate.py cache-record --base-rev "$MAIN_SHA" --rev "$MERGE_SHA"`.
 `cache-record` is never a bootstrap head-run judge and must stay out of `BOOTSTRAP_HEAD_LINES`.
+In the trusted job, omitted `--repo` selects the protected checkout's `REPO_ROOT` **only as the
+Git object repository** after both full revisions are required; it never selects working-tree
+files as judged evidence or constants. The ordinary advisory job explicitly uses `--repo head` to
+select its separate data checkout.
 
 Rollout uses three reviewed PRs because protected `adcc0c13` structurally rejects an unfamiliar
 `.template.next` judge line, and strict addition to `JUDGES` would reject the still-old live
@@ -136,12 +142,16 @@ workflows:
    remain unchanged.
 3. Promote the reviewed next templates into the canonical templates and matching live workflows,
    remove the consumed `.next` files, and **remove all old-shape acceptance**. The final validator
-   requires the new sequence everywhere it applies. Verify the exact actual-main result before
-   considering the judge enrolled.
+   requires the new sequence everywhere it applies. Its own PR check still runs PR 2's protected
+   live workflow, so that check is not evidence that the new judge ran. After merging PR 3, verify
+   the actual protected-main parents/tree, native Sonar and baseline, then trigger a dedicated
+   probe PR/event against that exact new main. The probe's `pull_request_target` trusted job must
+   show the newly enrolled `cache-record` line on `MAIN_SHA` equal to PR 3's actual main.
 
-Before Step 2A, the third PR must have a fresh actual-main trusted result, the accepted-job and
-missing-required-check hosted probes, and an operator ruleset readback proving the intended check is
-accepted and absence blocks. Hosted probing uses only the runner's ephemeral checkout, which is
+Before Step 2A, use that post-cutover probe for the accepted-job behavior, a separate missing-check
+negative probe, and an operator ruleset readback proving the intended check is accepted and absence
+blocks. A push to main alone does not trigger `dashboard-trusted`; the pre-merge PR 3 check cannot
+substitute for the probe. Hosted probing uses only the runner's ephemeral checkout, which is
 destroyed with that runner; any local reproduction uses a fresh temporary clone and explicitly
 deletes it after preserving bounded receipts. Neither path reuses an active development checkout.
 The protected workflow continues to run every base judge before any head code, and the final
@@ -169,8 +179,9 @@ The protected workflow continues to run every base judge before any head code, a
   current protected base, and repeat the full run/attempt comparison and both same-name sweeps.
   Abort and requalify on any movement. Use the existing
   `gh pr merge --merge --match-head-commit <PR_HEAD_SHA>` only inside that reserved window, then
-  immediately verify the actual protected-main parents/tree and fresh actual-main trusted, native
-  Sonar and baseline checks before advancing to the next phase. The command pins the head but does
+  immediately verify the actual protected-main parents/tree and fresh actual-main native Sonar and
+  baseline checks before advancing to the next phase. The post-PR-3 probe above supplies the fresh
+  trusted result on that exact main. The command pins the head but does
   not atomically pin the base; coordination reduces this control-plane race and does not claim to
   eliminate an unannounced external merge. If the resulting tree differs from the reviewed one,
   freeze subsequent phases and return the combined control plane for review and repair. A local
@@ -232,9 +243,11 @@ ordering. At minimum:
     generator-record constant to the protected-base renderer and manifest validator, hold rendered
     bytes equal to `generate.generator_md(toolchain.NODE_VERSION, True)`, and prove legacy and
     alternate Node/LTS records differ without imposing moving constants on historical records;
-11. rollout probes record exact actual-main success, accepted-job behavior, missing-check blocking,
-    and the operator's ruleset readback before Step 2A; ephemeral hosted state and temporary local
-    clones are confirmed removed after bounded evidence is retained;
+11. rollout probes distinguish PR 3's old protected-workflow check from a new probe PR whose
+    `MAIN_SHA` is PR 3's actual main; verify actual-main native Sonar/baseline, the new trusted
+    command on the probe, accepted-job behavior, missing-check blocking, and the operator's
+    ruleset readback before Step 2A; ephemeral hosted state and temporary local clones are
+    confirmed removed after bounded evidence is retained;
 12. merge-procedure tests and documentation checks enforce the exclusive merge-window and
     actual-main tree readback for all three tooling-rollout PRs, identify the residual base race in
     `gh pr merge --match-head-commit`, and refuse to represent it as Step 2A seed-release authority;

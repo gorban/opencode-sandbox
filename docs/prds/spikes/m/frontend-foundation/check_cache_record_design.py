@@ -30,6 +30,11 @@ def check(document: str) -> list[str]:
             "before open_tree",
             "from the supplied protected-base Git",
         ),
+        "trusted repository is only an object source": (
+            "protected checkout's `REPO_ROOT`",
+            "Git object repository** after both full revisions",
+            "no index or worktree-content fallback",
+        ),
         "shared strict pre-seed classifier": (
             "no leaf entry",
             "exactly `apps/dashboard`",
@@ -50,6 +55,12 @@ def check(document: str) -> list[str]:
             "exclusive merge window",
             "not atomically pin the base",
             "verify the actual protected-main parents/tree",
+        ),
+        "post-cutover proof uses a new protected event": (
+            "trigger a dedicated",
+            "probe PR/event against that exact new main",
+            "A push to main alone does not",
+            "pre-merge PR 3 check cannot",
         ),
     }
     return [name for name, phrases in cases.items() if not all(phrase in document for phrase in phrases)]
