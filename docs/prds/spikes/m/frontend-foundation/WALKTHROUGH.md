@@ -645,7 +645,11 @@ procedure capture_closed_immutable_intended_checkpoint_tree(boundary_policy):
     path_manifest = close_complete_path_manifest(prior_commit, prior_tree, approved_changes)
     require_no_paths_or_changes_outside_manifest(path_manifest)
     intended_tree = freeze_complete_intended_tree(prior_commit, prior_tree, path_manifest)
-    require_exact_devtools_state(intended_tree, boundary_policy.expected_devtools_state)
+    # Before 4a regenerates the lock and stamp, validate only the newly frozen source, config,
+    # direct-dependency and manifest state. The inherited lock/stamp cannot satisfy or fail this check.
+    require_exact_devtools_source_config_direct_dependency_and_manifest_state(
+        intended_tree, boundary_policy.expected_devtools_state,
+        excluding_paths=lock_and_stamp_paths)
     return prior_commit, prior_tree, intended_tree
 
 procedure resolve_review_stamp_compare_and_seal_precommit(prior_commit, boundary_policy, intended_tree):
@@ -673,6 +677,7 @@ procedure resolve_review_stamp_compare_and_seal_precommit(prior_commit, boundary
     reviewed_tree = replace_exact_dependency_entries(intended_tree, reviewed_bundle,
                                                       allowed_paths=lock_and_stamp_paths_only)
     require_closed_tree_manifest_with_no_extra_paths(reviewed_tree)
+    # Now validate the complete resultant tree, including the regenerated lock and review stamp.
     require_exact_devtools_state(reviewed_tree, boundary_policy.expected_devtools_state)
     seal = seal_review_and_r_evidence(prior_commit, boundary_policy, reviewed_tree,
                                      reviewed_bundle, local_review, r_evidence)
