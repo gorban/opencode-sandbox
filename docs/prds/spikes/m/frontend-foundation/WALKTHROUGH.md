@@ -305,7 +305,9 @@ procedure seed_dashboard_base():
 
 After `dashboard-base` merges, land and qualify a separate Svelte docs tooling follow-up before
 any live acquisition. Egress owns confined upstream acquisition and verified handover. Wave 0
-owns the refresh and independent re-derivation consumers. Use the committed
+owns the refresh and independent re-derivation consumers. The producer-neutral verified-handover
+consumer and its still-open implementation choices are scoped in the
+[Step 2B consumer Gate 1 draft](STEP2B-CONSUMER-GATE1.md). Use the committed
 `apps/dashboard/package-lock.json` to derive the exact upstream tags for the separate
 `dashboard-docs` PR. Verify the GitHub tag ref and the tagged commit's ancestry on upstream
 `main`. Review the pinned upstream pnpm lock before the confined frozen install with scripts

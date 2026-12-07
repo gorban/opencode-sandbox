@@ -353,7 +353,13 @@ In parallel with those steps:
         after the seed merges. Egress owns acquisition and verified handover, and Wave 0 owns
         the snapshot and independent re-derivation consumers. Derive the snapshot from the
         merged seed lock and compare it offline against the exact docs PR head and the
-        independently read second-party verdict digest.
+        independently read second-party verdict digest. The
+        [Wave 0 consumer Gate 1 draft](spikes/m/frontend-foundation/STEP2B-CONSUMER-GATE1.md)
+        scopes the producer-neutral acceptance boundary without choosing a handover representation.
+        - [ ] Review the Step 2B consumer packet and landed object-custody fixtures under both
+              implementation Gate 1 reviews; resolve its API, limits, freshness windows, clock and
+              authenticated handover and retry/replay lifecycle, plus the complete package-archive
+              closure, before coding.
       - [x] **Interim path for the lockfile review (decided 2026-12-03: wait for `PRD L1a`
             Slice 1 `registries-only` proxy).** At the time, the package manager's fetch destinations
             came from third-party registry data. A dependency can be a tarball URL, a git URL or
