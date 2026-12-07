@@ -211,7 +211,9 @@ reservation explicitly in this index.
   later [hosted npm review-consumer and base-coupled release design](spikes/m/frontend-foundation/HOSTED_NPM_CONSUMER_GATE1.md)
   remains open. Its strict atomic release primitive is unsupported by documented GitHub APIs, so
   the merge-queue/post-merge-outcome, custom-App CAS and strict-defer options require an explicit
-  Gate 1 decision before implementation or qualification.
+  Gate 1 decision before implementation or qualification. Merge queue is unavailable on this
+  user-owned repository without an approved organization transfer and separate protected
+  orchestration; strict defer is the current fail-closed disposition.
   The existing direct-network `lock_review.py --online` steps and default-network npm steps in the
   PR-editable advisory workflow must be replaced or disabled before publishing the seed.
   The browser image build requires a passing confined signature audit of the inventoried local

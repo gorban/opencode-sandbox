@@ -5,6 +5,10 @@
 This is a pseudocode design for the **Wave 0 review-consumer side only** of the Step 2A confined
 lock review and hosted npm prerequisite. It does not design or assume the Egress acquisition
 producer, relay deployment, runner, approval mechanism, or cache handover implementation.
+Here `dashboard-base` is the reviewed Step 2A PR and merged source tree, not a claimed existing
+binary/container release. `artifact_targets` means only the closed, retained receipt, attestation
+and any separately authorized image records derived from that exact tree; the manifest, storage
+location and signer remain unresolved. No artifact is published by this draft.
 
 It is a focused companion to the [Wave 0 walkthrough](WALKTHROUGH.md) and the
 [Step 2A prerequisites](../../../prd_m.md#wave-0-egress-relay). This copy was composed against
@@ -38,17 +42,19 @@ consumer work.
 
 | Option | Pros | Cons | Estimate |
 |---|---|---|---|
-| **A. GitHub-native merge queue, exact merge-group qualification, then signed post-merge outcome and artifact gate (recommended workable UX)** | GitHub remains authoritative for reviews, rulesets and required checks; the queue tests the candidate on the latest target state; normal operator action is “add to queue”; a signed outcome can bind the merge-group SHA, actual merged commit/tree, rule-suite result and receipt before any dashboard artifact publication | Materially changes the strict invariant: fixed `B`/`T` become the exact queue-generated merge-group/result bindings, and a bad or missing post-merge outcome can block artifacts but cannot undo a completed merge; workflows need reviewed `merge_group` handling and exact queue/result provenance | **6–10 working days** |
+| **A. Organization-owned merge queue, exact merge-group qualification, then signed post-merge outcome and artifact gate (conditional)** | GitHub remains authoritative for reviews, rulesets and required checks; the queue tests a candidate on the latest target state; a signed outcome can bind the merge-group SHA, actual merged commit/tree, rule-suite result and receipt before any dashboard artifact publication | GitHub merge queues are unavailable for this user-owned repository. This requires a separately approved transfer to an organization, re-binding remotes, rulesets, Actions policies, environments and SonarCloud, plus `merge_group` support in the protected gate. Repository-local `merge_group` workflows run from the candidate merge-group commit and are PR-editable; any relay/signing credential or authoritative check must instead live in an organization-pinned required workflow or an external protected-base orchestrator. Fixed `B`/`T` and pre-merge atomicity change; a bad post-merge outcome blocks artifacts but cannot undo a merge | **15–25 working days after transfer approval**, plus migration/rebinding time to be scoped |
 | **B. Custom GitHub App using `updateRefs` CAS plus independently captured policy/check snapshot and signed pre/post outcome** | Can atomically bind `main`'s before/after OIDs and tailor receipt/idempotence behavior; preserves a fixed-base ref CAS | Documented APIs still do not atomically couple the PR/review/ruleset/check snapshot to the ref CAS; would need a separately approved authority/serialization model and bypass controls; substantially more credentials, code and recovery surface | **15–25 working days**, with residual feasibility risk |
 | **C. Preserve the strict invariant and defer release until a qualifying platform transaction exists** | No security-model relaxation; least implementation risk now | Step 2A cannot release; availability date is external and unbounded; requires periodic platform re-evaluation | **1–2 days** to formalize the hold and recheck procedure, plus an unbounded wait |
 
-**Recommendation:** choose Option A only through a reviewed design amendment. It is the most secure
-workable operator experience because GitHub remains the merge-policy authority and no dashboard
-artifact publishes until the exact merged outcome is signed and verified. It is not equivalent to
-the present fixed-base atomic invariant, so choosing it must explicitly replace invariants 10–12,
-the release phases, recovery table and probes. Option B is not recommended unless native merge
-queue qualification proves unusable. Option C remains the fail-closed default until the operator
-selects an option and its revised design receives security and general review.
+**Recommendation:** preserve Option C as the current fail-closed disposition. If the operator accepts
+an organization transfer, Option A is the preferred candidate for a separately reviewed amendment;
+it is unavailable on the current user-owned repository. Such an amendment must replace invariant 1
+as well as invariants 10–12, the release phases, recovery table and probes. It must prove that no
+candidate-editable `merge_group` YAML can receive relay/signing credentials or issue an
+authoritative release check, and that an organization-pinned required workflow or external
+protected-base orchestrator holds that authority. The candidate merge-group commit and its
+dynamic base cannot be represented as the fixed `B`/`T` in this draft. Option B remains a separate
+high-risk design choice. No option is selected or authorized here.
 
 No Step 2A release implementation proceeds before that review and hosted negative probes cover at
 least base/merge-group movement, stale or foreign checks, queue regrouping, missing/failed
@@ -68,11 +74,14 @@ the handover against its own request, the committed graph and the operation that
 
 ## Trust boundaries and invariants
 
-1. **Protected code, untrusted PR data.** Orchestration and all consumers come from the captured
+1. **Protected code, untrusted PR data.** Under the current strict design, orchestration and all consumers come from the captured
    protected base `B`. No executable, workflow, action, npm configuration outside the four
    committed inputs, package script, or helper from PR head `H` is run. Git replacement objects,
    repository/global attributes, hooks, filters, submodules and user/system configuration are
-   disabled. PR objects are read as data only.
+   disabled. PR objects are read as data only. A repository-local `merge_group` workflow would
+   instead execute candidate-editable YAML on the merge-group ref; it cannot inherit this invariant
+   or receive relay/signing credentials. Option A requires a separately reviewed protected-base
+   orchestrator or organization-pinned required workflow before it can replace this rule.
 2. **One exact candidate tree.** Capture an open PR targeting `main`, full lowercase head `H`, and
    current protected `main` `B`. Construct the reviewed merge of `B` and `H` with protected-base
    code and refuse conflicts or unrelated histories. Bind every later result to `H`, `B`, the
@@ -85,7 +94,12 @@ the handover against its own request, the committed graph and the operation that
    `tools/dashboard/review-policy.json` independently from `B` as `P_base` and from `T` as
    `P_candidate`. Record each path, mode, blob object ID and SHA-256. The protected-base
    `lock_review.py` and `P_base` decide what is allowed. `P_candidate` is parsed as untrusted data,
-   checked against the stamp, and must be no more permissive than `P_base` (`P_candidate <= P_base`).
+   checked against the stamp, and must be no more permissive than `P_base` (`P_candidate <= P_base`)
+   unconditionally, including key and exception changes. Runtime authority is the narrowing
+   intersection of both policies, with `P_base` alone setting the outer ceiling. Current
+   `lock_review.py` treats some candidate widenings as notices outside its `is_t` path; this
+   consumer requires a protected-base implementation change that makes such widening terminal
+   in every hosted path before qualification.
    There is no approval, stamp, receipt or reviewer exception to that ordering inside this
    consumer. A widening must first land through a separate reviewed protected-main policy change;
    the hosted proof then captures that new main as `B` and starts again. The stamp's policy digest
@@ -94,16 +108,24 @@ the handover against its own request, the committed graph and the operation that
 4. **Stamp and tool identity are part of the proof.** Validate the review stamp with the exact
    protected-base reviewer and both policy roles above. Record reviewer mode, blob object ID and
    SHA-256, pinned Node/npm versions, and every stamp binding, including lock, candidate policy,
-   reviewer, `before`, exclusions and tool versions. A stamp is evidence about the exact lock; it
+   reviewer, `before`, exclusions and tool versions. The candidate stamp cannot select Node/npm or
+   relax the policy: those versions and reviewer identity come independently from `B`; stamp
+   `policy_sha256`, `reviewer_sha256`, `node` and `npm` must equal the bound candidate policy,
+   protected reviewer and protected toolchain values exactly. The current `lock_review.py` checks
+   syntax but does not enforce all of those equalities, so this is a required implementation change.
+   A stamp is evidence about the exact lock; it
    is not network or install authority.
 5. **Relay data remains data.** The relay grants no code-execution authority. Each response must
    match a closed request kind, registry/OSV origin, package/version or advisory key, response
    limit, and content digest. Redirects, extra records, missing records, ambiguous duplicates and
    unsolicited destinations are refused. The consumer independently verifies integrity,
    signatures, key validity, graph membership and completeness. Each online phase has a separate
-   closed request plus an immutable relay session/cache/transcript identity. The transcript proves
-   the exact validated metadata or tarball bytes served for that phase; another phase's successful
-   handover or a mutable shared cache is not evidence. Relay transport success alone is not a
+   closed request plus an immutable pre-acquired Egress handover and a separately sealed
+   post-consumption transcript identity. Current `oc_egress` is a TLS splice and cannot see HTTP
+   paths or tarball SRIs inside TLS. A reviewed local replay of pre-verified immutable bytes can
+   serve confined npm with no live upstream egress; the post-consumption transcript must prove
+   exactly which validated bytes were served. A live splice alone is insufficient. Another phase's
+   successful handover or a mutable shared cache is not evidence. Relay transport success alone is not a
    review result.
 6. **Confinement is positive evidence.** Every networked operation uses only the qualified relay
    route and otherwise has no network. The offline operation has no relay socket or network path.
@@ -117,7 +139,8 @@ the handover against its own request, the committed graph and the operation that
    protected-base tooling, not package code.
 8. **The unsafe ordinary workflow is a release blocker.** Before publishing or releasing
    `dashboard-base`, the PR-editable ordinary `.github/workflows/dashboard.yml` in `T` must have its
-   current default-network npm re-resolution, install, audit and tree-check steps replaced by the
+   current direct-network `lock_review.py --online` steps (including the candidate reviewer edit
+   path) and default-network npm re-resolution, install, audit and tree-check steps replaced by the
    qualified protected confined path or disabled. The static proof binds the exact protected
    `.github/workflows/dashboard-trusted.yml` path/mode/blob/SHA-256 from `B` and a passing
    `workflow-pin` result for `H`/`B`/`T`; a same-named check or candidate workflow is insufficient.
@@ -168,10 +191,13 @@ procedure qualify_hosted_npm(pr_number):
     require(pr.base_ref == "main")
     H = require_full_commit(pr.head_sha)
     B = require_full_commit(read_protected_main())
-    require(fetch_exact_objects(H, B) is complete)
     disable_git_config_hooks_filters_replacements_attributes_and_submodules()
+    require(fetch_exact_objects(H, B, no_tags=true, no_recurse_submodules=true,
+                                transfer_fsck_objects=true, fetch_fsck_objects=true) is complete)
+    require(fetched_object_ids_and_types_match_exact_requests(H, B))
     T = protected_merge_tree(B, H)
-    require(T is conflict_free and has expected ancestry)
+    require(T is conflict_free)
+    require(reviewed_commit_ancestry_relation(B, H))
 
     inputs = extract_regular_100644_blobs(T, [
         "apps/dashboard/package.json",
@@ -187,42 +213,57 @@ procedure qualify_hosted_npm(pr_number):
     P_base = exact_blob(B, "tools/dashboard/review-policy.json")
     P_candidate = exact_blob(T, "tools/dashboard/review-policy.json")
     reviewer = exact_blob(B, "tools/dashboard/lock_review.py")
+    pinned_toolchain = read_protected_toolchain_pins(
+        exact_blob(B, "tools/dashboard/toolchain.py"),
+        exact_blob(B, "tools/dashboard/mise.toml"),
+        exact_blob(B, "tools/dashboard/mise.lock"))
     protected_workflow = exact_blob(B, ".github/workflows/dashboard-trusted.yml")
     ordinary_workflow = exact_blob(T, ".github/workflows/dashboard.yml")
     require(all_are_regular_100644_and_bound_by_mode_oid_sha256(
-        P_base, P_candidate, reviewer, protected_workflow, ordinary_workflow))
-    require(ordinary_default_network_npm_steps_replaced_or_disabled(ordinary_workflow))
+        P_base, P_candidate, reviewer, protected_workflow, ordinary_workflow,
+        pinned_toolchain.source_blobs))
+    require(ordinary_direct_network_lock_review_and_default_network_npm_steps_replaced_or_disabled(
+        ordinary_workflow))
     workflow_pin = run_protected_base_workflow_pin(B, H, T, protected_workflow)
-    # This validates the separately produced local R evidence. It is intentionally lock-only and
-    # does not satisfy hosted Phase G's installed-tree check.
-    local_r_lock_only = validate_sealed_local_r_evidence(
-        H, B, T, inputs, required_tree_check="npm ls --package-lock-only")
+    # Local R is a pre-commit operator check, sealed before H/B/T exist. It is not a hosted gate.
+    # Phase D and G independently prove re-resolution and the installed tree on this exact pair.
     static = run_protected_base_offline_judges(B, T, inputs, P_base, P_candidate)
     stamp = validate_stamp_with_base_authority_and_candidate_policy(
         reviewer, P_base, P_candidate, inputs)
-    require(workflow_pin.pass and local_r_lock_only.pass and static.pass and stamp.pass)
-    require(policy_is_no_more_permissive(P_candidate, P_base))
-    require(stamp binds exact lock, reviewer, P_candidate, before, exclusions, Node and npm)
+    require(workflow_pin.pass and static.pass and stamp.pass)
+    require(policy_is_no_more_permissive_unconditionally(P_candidate, P_base))
+    require(runtime_policy == narrowing_intersection(P_base, P_candidate))
+    require(inputs.npmrc == exact_protected_NPMRC_CONTENT(B))
+    require(stamp.lock_sha256 == sha256(inputs.package_lock))
+    require(stamp.policy_sha256 == sha256(P_candidate))
+    require(stamp.reviewer_sha256 == sha256(reviewer))
+    require(stamp.node == pinned_toolchain.node and stamp.npm == pinned_toolchain.npm)
+    require(stamp.before_and_exclusions_match_reviewed_inputs_and_policy)
+    run_job_check_identity = capture_exact_protected_run_job_check_identity(
+        protected_workflow, H, B, T)
 
     # Phase C: online review through the qualified relay handover.
     review_request = derive_closed_review_request(binding, inputs, stamp, P_base, P_candidate)
-    review_session = receive_immutable_egress_session(review_request)
+    review_session = receive_preacquired_immutable_egress_handover(review_request)
     # Handover is untrusted until every response is parsed, bounded and independently checked.
     online = protected_online_review(B, inputs, stamp, P_base, P_candidate,
                                      validated_relay_data(review_session, review_request))
     require(online.pass and online covers the exact review delta)
-    require(session_transcript_exact_complete_and_immutable(review_session, review_request))
+    require(sealed_consumption_transcript_exact_complete(review_session, review_request))
     require(review_session binds exact P_base and P_candidate blobs and digests)
 
     # Phase D: confined re-resolution. This creates no install and runs no package scripts.
+    require(validated_stamp_config_tokens(stamp.before, stamp.exclude_values,
+                                          forbid_newline_cr_equals_and_config_key_injection=true))
     resolve_request = derive_closed_reresolution_request(binding, inputs, stamp)
-    resolve_session = receive_immutable_egress_session(resolve_request)
+    resolve_session = receive_preacquired_immutable_egress_handover(resolve_request)
     rbox = fresh_confined_box(binding, network="qualified-relay-only",
                               relay_session=resolve_session,
-                              scripts="disabled", home="empty")
+                              scripts="disabled", home="empty",
+                              input_mounts="read-only", upstream_network="none")
     resolved_lock = rbox.npm_package_lock_only(
-        npm=stamp.npm,
-        node=stamp.node,
+        npm=pinned_toolchain.npm,
+        node=pinned_toolchain.node,
         package_json=inputs.package_json,
         npmrc=inputs.npmrc,
         seed_lock=inputs.package_lock,
@@ -231,21 +272,29 @@ procedure qualify_hosted_npm(pr_number):
         ignore_scripts=true,
     )
     require(rbox.confinement_attestation.pass)
+    require(inputs_unchanged(inputs))
     require(byte_equal(resolved_lock, inputs.package_lock))
-    require(session_transcript_exact_complete_and_immutable(resolve_session, resolve_request))
+    require(sealed_consumption_transcript_exact_complete(resolve_session, resolve_request))
     require(resolve_session.served_responses == validated_resolver_inputs_for(resolved_lock))
 
     # Phase E: scripts-disabled frozen install and trusted inventory.
+    platform = protected_pinned_target_platform(os="linux", cpu="x64", libc="glibc")
+    eligible_graph = classify_lock_v3_platform_reachability(
+        inputs.package_lock, platform, require_correct_mixed_positive_negative_predicates=true,
+        require_optional_only_skips_have_no_non_skipped_root_path=true)
     install_request = derive_closed_install_request_from_lock(
-        binding, inputs.package_lock, exact_expected_tarballs_and_reviewed_metadata=true)
-    install_session = receive_immutable_egress_session(install_request)
+        binding, eligible_graph, platform, exact_eligible_tarballs_only=true)
+    install_session = receive_preacquired_immutable_egress_handover(install_request)
     ibox = fresh_confined_box(binding, network="qualified-relay-only",
                               relay_session=install_session,
-                              scripts="disabled", home="empty")
+                              scripts="disabled", home="empty",
+                              node=pinned_toolchain.node,
+                              npm=pinned_toolchain.npm,
+                              input_mounts="read-only", upstream_network="none")
     installed = ibox.npm_ci(exact_inputs=inputs, ignore_scripts=true)
     require(ibox.confinement_attestation.pass)
     require(inputs_unchanged(inputs))
-    require(session_transcript_exact_complete_and_immutable(install_session, install_request))
+    require(sealed_consumption_transcript_exact_complete(install_session, install_request))
     require(each_served_response_or_tarball_matches_install_request(install_session,
                                                                     install_request))
     require(each_served_tarball_matches_one_requested_resolved_url_and_sri(
@@ -253,17 +302,23 @@ procedure qualify_hosted_npm(pr_number):
     require(no_missing_extra_or_duplicate_response_or_tarball_evidence(install_session,
                                                                         install_request))
     inventory = protected_inventory(installed, expected_graph=inputs.package_lock)
-    mapping = classify_and_biject_installed_graph(inputs.package_lock, inventory, install_session)
+    mapping = classify_and_biject_installed_graph(eligible_graph, inventory, install_session)
     require(mapping.complete and mapping.exact_set_and_count)
 
     # Phase F: audit that exact immutable inventory before any installed package code runs.
-    audit_request = derive_closed_signature_request(binding, inputs.package_lock, inventory, mapping)
-    audit_session = receive_immutable_egress_session(audit_request)
+    audit_request = derive_closed_signature_request(
+        binding, inputs.package_lock, inventory, mapping,
+        pinned_registry_keys=P_base.registry_keys,
+        candidate_narrowing_keys=P_candidate.registry_keys)
+    audit_session = receive_preacquired_immutable_egress_handover(audit_request)
     signature = protected_signature_audit(
         inputs.package_lock, inventory, mapping,
         validated_relay_data(audit_session, audit_request),
+        pinned_registry_keys=P_base.registry_keys,
+        candidate_narrowing_keys=P_candidate.registry_keys,
+        require_publish_time_key_expiry_check=true,
     )
-    require(session_transcript_exact_complete_and_immutable(audit_session, audit_request))
+    require(sealed_consumption_transcript_exact_complete(audit_session, audit_request))
     require(signature.pass and signature.inventory_digest == inventory.digest)
     require(signature.rows_biject_exactly_with(mapping.installed_rows))
     require(installed_tree_digest(installed) == inventory.tree_digest)
@@ -271,11 +326,15 @@ procedure qualify_hosted_npm(pr_number):
     # Phase G: prove the installed node_modules tree check is offline. This is distinct from the
     # local pre-commit R check, which is lock-only. The protected command form is separately
     # reviewed and MUST NOT contain --package-lock-only.
-    lbox = same_immutable_tree_or_verified_copy(installed, inventory)
+    lbox = same_immutable_tree_or_verified_copy(
+        installed, inventory, node=pinned_toolchain.node, npm=pinned_toolchain.npm,
+        home="empty", scripts="disabled", ignore_scripts=true, workspaces=false,
+        installed_mount="read-only", input_mounts="read-only", closed_environment=true)
     remove_relay_socket_and_all_network(lbox)
     ls_command = exact_separately_reviewed_protected_installed_tree_npm_ls_command()
     require("--package-lock-only" not in ls_command)
     ls = lbox.run(ls_command, inspect="node_modules", exact_inputs=inputs)
+    require(lbox.confinement_attestation.pass and inputs_unchanged(inputs))
     require(ls.exit == 0 and lbox.observed_network_attempts == 0)
     require(installed_tree_digest(lbox.tree) == inventory.tree_digest)
 
@@ -283,7 +342,7 @@ procedure qualify_hosted_npm(pr_number):
     # and cannot claim release-time authorization or result fields.
     candidate_receipt = canonical_receipt_candidate(
         schema_version, pr_number, H, B, T, inputs, reviewer, P_base, P_candidate,
-        stamp, pinned_toolchain, static, workflow_pin, local_r_lock_only, online,
+        stamp, pinned_toolchain, static, workflow_pin, online,
         protected_workflow, ordinary_workflow, rbox, resolved_lock, ibox, inventory,
         mapping, signature, lbox, ls,
         exact_session_cache_transcript_request_and_response_bindings(
@@ -299,6 +358,17 @@ procedure qualify_hosted_npm(pr_number):
     require(final_pr.state == "open" and final_pr.base_ref == "main")
     require(final_pr.head_sha == H)
     require(read_exact_protected_repository_main() == B)
+    authorization_expectations = protected_code_read_authoritative_platform_requirements(
+        EXPECTED_PROTECTED_REPOSITORY, B, protected_workflow)
+    require(authorization_expectations includes required_reviews, required_ruleset_checks,
+            accepted_app_and_workflow_identities, static_trusted_check_identity,
+            run_job_check_identity and same_head_same_name_attempt_freshness_rule)
+    require(run_job_check_identity is an accepted exact H/B/T check)
+    preflight_attempts = read_all_same_head_same_name_attempts(H)
+    require(preflight_attempts satisfies authorization_expectations.freshness_rule)
+    selected_check_ids = exact_selected_ids(
+        authorization_expectations.static_trusted_check_identity,
+        run_job_check_identity, preflight_attempts)
     # The candidate remains unpublished after this preflight read.
     keep_unpublished(candidate_receipt)
 
@@ -318,10 +388,10 @@ procedure qualify_hosted_npm(pr_number):
         expected_head=H,
         expected_candidate_tree=T,
         required_platform_authorization={
-            required_reviews,
-            required_ruleset_checks,
-            accepted_app_and_workflow_identities,
-            freshest_resolved_same_head_same_name_attempts,
+            authorization_expectations.required_reviews,
+            authorization_expectations.required_ruleset_checks,
+            authorization_expectations.accepted_app_and_workflow_identities,
+            authorization_expectations.same_head_same_name_attempt_freshness_rule,
             selected_check_ids,
         },
         unpublished_candidate_receipt_digest=candidate_receipt.digest,
@@ -330,7 +400,21 @@ procedure qualify_hosted_npm(pr_number):
     require(release.success)
     require(release.merged.parents == reviewed_merge_parents(B, H))
     require(release.merged.tree == T)
-    require(read_exact_commit(release.merged.commit).tree == T)
+    merged = read_exact_commit_from_repository(EXPECTED_PROTECTED_REPOSITORY,
+                                                release.merged.commit)
+    require(merged.tree == T and merged.parents == reviewed_merge_parents(B, H))
+    require(commit_is_on_protected_main(EXPECTED_PROTECTED_REPOSITORY, merged.commit))
+    require(release.platform_outcome.pass)
+    require(release.enforced_platform_config == authorization_expectations)
+    require(release.accepted_identities ==
+            authorization_expectations.accepted_app_and_workflow_identities)
+    require(release.attempt_snapshot contains every relevant same-head same-name attempt
+            and zero unresolved, newer, stale or foreign accepted attempts)
+    require(release.selected_check_ids includes
+            authorization_expectations.static_trusted_check_identity and
+            run_job_check_identity)
+    require(selected_check_ids == release.selected_check_ids or release records
+            independently verified fresh replacement attempts under the same protected rule)
     final_wrapper = release.authenticated_final_wrapper
     require(validate_authenticated_final_wrapper(
         final_wrapper,
@@ -344,11 +428,16 @@ procedure qualify_hosted_npm(pr_number):
         merged_commit=release.merged.commit,
         merged_tree=T,
         merged_parents=reviewed_merge_parents(B, H),
-        authoritative_ruleset_and_review_config=release.enforced_platform_config,
-        authoritative_ruleset_and_review_outcome=release.platform_outcome,
-        accepted_app_and_workflow_identities=release.accepted_identities,
-        complete_same_head_same_name_attempt_snapshot=release.attempt_snapshot,
-        selected_check_ids=release.selected_check_ids,
+        authoritative_ruleset_and_review_config=authorization_expectations,
+        authoritative_ruleset_and_review_outcome=independently_verified_platform_outcome(
+            EXPECTED_PROTECTED_REPOSITORY, merged.commit, release.platform_outcome),
+        accepted_app_and_workflow_identities=
+            authorization_expectations.accepted_app_and_workflow_identities,
+        complete_same_head_same_name_attempt_snapshot=independently_verified_attempt_snapshot(
+            H, release.attempt_snapshot, authorization_expectations.freshness_rule),
+        selected_check_ids=independently_verified_selected_check_ids(
+            release.selected_check_ids, authorization_expectations,
+            run_job_check_identity),
         artifact_targets=artifact_targets,
     ))
     require(final_wrapper.transaction_id_is_unique_and_committed_once_by_release)
@@ -372,11 +461,17 @@ procedure qualify_hosted_npm(pr_number):
     return PASS(release.merged.commit, final_wrapper.digest, publication.result_digest)
 ```
 
-The normative graph mapping partitions every reachable registry package lock entry for the pinned
-platform into exactly one `installed` or `skipped_optional_platform` row. The project root is bound
-as an input, not treated as an installed dependency. A skip is permitted only when the lock marks
-the entry optional and protected-base evaluation of its exact `os`/`cpu`/`libc` predicates proves
-it inapplicable; every skip records the lock key and reason. Every installed row has a one-to-one
+The normative graph mapping first classifies the complete lockfileVersion 3 graph for the pinned
+Linux/x64/glibc target, before requesting tarballs. It partitions every reachable registry package
+lock entry into exactly one `installed` or `skipped_optional_platform` row. The project root is bound
+as an input, not treated as an installed dependency. A skip is permitted only when the entry is
+optional and either its complete `os`/`cpu`/`libc` predicates prove it inapplicable or every path
+from the root to that optional-only transitive subtree crosses such a skipped ancestor. There must
+be zero non-skipped path to a skipped entry. Mixed positive and negated predicate arrays require
+correct full evaluation; current `gate.py:platform_skipped` is insufficient for such arrays and
+cannot be reused verbatim. Every skip records the lock key, ancestor path if applicable, and reason.
+The install request contains exactly the eligible tarballs; any unexpected metadata request from
+`npm ci` fails and requires a separately reviewed closed request amendment. Every installed row has a one-to-one
 binding among inventory path/content, lock package key, name, version, `resolved` URL and SRI,
 one exact served-tarball evidence row, and one verified registry signature/key evidence row.
 Logical reuse of identical tarball or signature bytes still produces separately bound rows for
@@ -444,13 +539,13 @@ moving branch name.
 |---|---|---|
 | `H` changes, PR closes/retargets, or protected `main` differs from `B` | Stop; discard the whole hosted qualification and receipt candidate | Capture the new exact head/base and repeat every phase, including online review and install |
 | Candidate merge conflicts, object fetch is incomplete, or an input is absent/wrong type/mode | Stop before review or npm | Correct the PR and start a fresh run; never borrow a blob from another revision |
-| Ordinary workflow retains any active default-network npm resolve/install/audit/tree-check path, protected workflow blob is wrong, or workflow-pin is not bound and passing | Block publication and release regardless of other green checks | Replace/disable the unsafe path in a separately reviewed change and rerun the exact static and operational proof |
+| Ordinary workflow retains any direct-network `lock_review.py --online` path (including the candidate-reviewer edit case) or active default-network npm resolve/install/audit/tree-check path, protected workflow blob is wrong, or workflow-pin is not bound and passing | Block publication and release regardless of other green checks | Replace/disable the unsafe paths in a separately reviewed change and rerun the exact static and operational proof |
 | `P_base`, `P_candidate`, reviewer, toolchain, stamp or four-input binding differs; candidate policy widens authority | Stop before relay access or install | Regenerate/review the committed inputs or policy through the normal lane, publish a new head, and rerun; candidate policy never overrides base authority |
 | Relay handover/session/cache/transcript is missing, mutable, malformed, too large, extra, stale, ambiguous, incomplete or mismatched to that phase's closed request | Treat the phase as failed; execute no package code | Egress repairs or repeats acquisition; Wave 0 revalidates a fresh immutable handover without weakening checks |
 | Online review, cooldown, OSV, licence, registry, integrity, key or signature rule fails | Stop before re-resolution/install | Change the dependency graph or wait for policy/cooldown resolution; no runtime override |
 | Re-resolution is not byte-identical | Stop before install | Diagnose resolver/tool/config drift, update reviewed inputs if warranted, create a new head and repeat |
 | Any evidence suggests scripts were enabled or confinement was absent | Stop and invalidate the full run, even if npm exited zero | Repair the protected consumer/runner design, return material changes to Gate 1, use a fresh environment |
-| Install mutates inputs; tarball evidence is incomplete; inventory/lock/tarball/signature rows are not a closed bijection; skip semantics fail; or tree changes later | Execute no installed package code; invalidate install and later results | Fresh frozen install, inventory, complete mapping, audit and offline tree check |
+| Install mutates inputs; eligible tarball request is incomplete or asks for unreviewed metadata; inventory/lock/tarball/signature rows are not a closed bijection; optional-subtree or mixed-predicate skip semantics fail; pinned-key/publish-time audit fails; or tree changes later | Execute no installed package code; invalidate install and later results | Correct the graph or protected parser/audit design, then fresh frozen install, inventory, complete mapping, pinned-key audit and offline tree check |
 | Hosted `npm ls` uses `--package-lock-only`, does not inspect `node_modules`, has network access/attempts, exits non-zero, or sees a different tree | Fail the operational proof | Repair and separately review the protected installed-tree command or graph, then repeat install through receipt generation |
 | Candidate receipt is published as release authority before the base-coupled transaction, final-wrapper authentication/publication fails, or logs/artifacts are missing | Candidate has no release authority; publish no dashboard-base artifact | Discard the failed result and repeat finalization while exact `H` and `B` still hold, otherwise restart the entire proof |
 | No qualified base-coupled release primitive exists | Step 2A remains blocked; a final reread or `--match-head-commit` is not a fallback | Design the primitive, return it to Gate 1, implement and qualify it before retrying release |
@@ -486,9 +581,14 @@ cancelled attempt.
   or stand in for the Egress producer.
 - Workflow/source tests prove orchestration and helpers come from `B`, the protected workflow blob
   and workflow-pin are exact, PR objects are never executed, and all npm resolve/install invocations
-  carry scripts-off controls. A negative fixture retaining one ordinary-workflow default-network npm
-  step blocks publication and release even when every named check is green.
-- Local R tests use the lock-only tree check. Hosted Phase G tests require the separately reviewed
+  carry scripts-off controls. A negative fixture retaining either one ordinary-workflow direct-network
+  `lock_review.py --online` step or one default-network npm step blocks publication and release even
+  when every named check is green. Fetch hardening precedes object acquisition and refuses hooks,
+  config, replacement, filters, tags or submodule recursion. A candidate stamp with syntactically
+  valid but wrong policy/reviewer digest or Node/npm version fails; a candidate toolchain update
+  cannot select the hosted runtime before a separately reviewed protected-base pin change.
+- Local R tests use the lock-only tree check as an operator pre-commit control; they do not feed
+  `H`, `B` or `T` into that earlier evidence and cannot substitute for hosted proof. Hosted Phase G tests require the separately reviewed
   protected command, reject `--package-lock-only`, prove `node_modules` is present and inspected,
   and prove neither a relay mount nor another network route exists. A fake lock that is coherent
   while installed `node_modules` is corrupt must pass the lock-only control and fail hosted Phase G.
@@ -498,8 +598,11 @@ cancelled attempt.
 - Inventory tests cover extra/missing/duplicate packages, nested packages, links, changed
   bytes/modes, package-lock disagreement, wrong name/version/resolved/SRI, missing or extra tarball
   rows, wrong signature/key rows, mutation after audit and audit of a different inventory. Platform
-  fixtures cover one valid optional skip and reject mandatory, unproved, duplicate or unclassified
-  skips. The positive fixture asserts exact installed/skipped/mapping counts.
+  fixtures cover direct platform skips, transitive optional-only skipped subtrees, mixed positive and
+  negated predicates, and reject mandatory, reachable by a non-skipped path, unproved, duplicate or
+  unclassified skips. Pinned `P_base`/`P_candidate` registry-key, publish-time expiry and unknown-key
+  failures are explicit; an aggregate live-key `npm audit signatures` result cannot satisfy them.
+  The positive fixture asserts exact installed/skipped/mapping counts.
 - Candidate-receipt and final-wrapper parser tests use separate closed canonical schemas and reject
   duplicates, unknown fields/status, partial operations, inconsistent cross-digests, unsafe text,
   oversized values and noncanonical encodings. Wrapper tests mutate the candidate digest,
@@ -534,7 +637,10 @@ cancelled attempt.
 - The strict release probes below remain the requirement only if a qualifying strict primitive is
   selected. Before implementing Option A, a reviewed amendment must instead prove exact
   [`merge_group`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group)
-  identity, regroup/reorder invalidation, required checks on the final group,
+  identity, organization-owned repository eligibility, no candidate-editable workflow access to
+  relay/signing credentials or authoritative check issuance, pinned required-workflow or external
+  protected-base orchestration, `gate.py` event/template updates, regroup/reorder invalidation,
+  required checks on the final group,
   merge-group-to-result tree binding, signed post-merge outcome, failed/missing outcome artifact
   refusal and crash-safe recovery. Option B must probe the policy/check-snapshot race on both sides
   of `updateRefs` and demonstrate the explicitly approved residual authority model. Option C must
@@ -568,17 +674,24 @@ All items below remain deliberately unresolved; implementation must not select o
 1. **Hosted runner and isolation primitive:** runner ownership, disposable boundary, rootless
    container/VM choice, kernel and SELinux/seccomp guarantees, resource limits and cleanup proof.
 2. **Protected orchestration and approval:** workflow/event, permission set, ruleset enrollment,
-   who may approve relay access, freshness/anti-replay semantics and cancellation behavior.
+   who may approve relay access, freshness/anti-replay semantics and cancellation behavior. Any
+   `merge_group` path requires organization ownership and a protected orchestrator that never
+   executes candidate-editable YAML with relay/signing authority. Workflow/event/job edits require
+   a preceding tools PR that synchronizes both templates and the protected `gate.py` structural
+   pins before the new event is enrolled.
 3. **Relay consumer contract:** request/response schema, authentication, custody, completeness
-   marker, per-phase immutable session/cache/transcript identities, size limits, storage lifetime,
+   marker, pre-acquired immutable handover versus sealed post-consumption transcript, local replay
+   of verified bytes with zero live upstream egress, per-phase session/cache/transcript identities, size limits, storage lifetime,
    cache reuse rules and how request- and response-bound handover digests are independently
    obtained. Egress must design the producer side.
 4. **Candidate merge identity:** exact reviewed merge algorithm and whether the receipt retains a
    synthetic merge commit ID or only the deterministically reproduced tree `T`. Either choice must
    match the protected trusted judge.
 5. **Inventory and signature mechanisms:** canonical inventory schema, content/mode/link coverage,
-   optional/platform classifier, npm audit command/API, signature/key evidence format and how the
-   required closed bijection is implemented without executing package code.
+   lockfileVersion 3 optional-graph/platform classifier, per-package signature/key evidence format
+   and the `P_base`/`P_candidate` pinned-key and publish-time expiry audit. An aggregate
+   `npm audit signatures` command that trusts live unpinned keys does not meet this rule. Close the
+   exact audit API without executing package code.
 6. **Candidate-receipt and final-wrapper authenticity, retention and anti-replay:** separate
    canonical serializations, signer/attestor, artifact or other durable store, independent digest
    readback, access control, expiry and release-time lookup; final-wrapper transaction-ID
@@ -589,15 +702,25 @@ All items below remain deliberately unresolved; implementation must not select o
    alone are none of these objects.
 7. **Static/operational check names and protection:** whether one protected job emits both results
    or separate required checks, and how repository rules bind the accepted app/workflow identity.
+   Workflow/event/job edits require a preceding tools PR that synchronizes both templates with
+   `gate.py` `WORKFLOWS_ALLOWED`, `workflow-pin`, `_check_checks_job` and
+   `trusted_workflow_structure` pins.
 8. **Network-attempt observation:** the qualified mechanism that proves the offline phase had zero
    route and detects attempted access, rather than inferring it only from npm success.
 9. **Exact npm commands and configuration normalization:** final arguments for package-lock-only
    re-resolution, frozen install and signature audit; the separately reviewed hosted installed-tree
-   `npm ls` form (which may not use `--package-lock-only`); the allowed `.npmrc` grammar; and how
-   environment/config precedence is closed while preserving the committed `.npmrc` as input.
-10. **Ordinary-workflow replacement form:** remove the old default-network npm steps, make them
+   `npm ls` form (which may not use `--package-lock-only`); the byte-exact committed `.npmrc`
+   `gate.py:NPMRC_CONTENT` (never a broadened grammar); and how validated `before`/exclusions reach
+   protected `box.py` without newlines, CR, `=` or config-key injection. Current `box.py` has no
+   `--min-release-age-exclude` CLI grammar; a reviewed extension or byte-verified ephemeral scratch
+   config must supply it without mutating committed inputs. Any Node/npm bump first lands as a
+   separately reviewed protected-base pin change before hosted qualification; an engines-only PR
+   cannot select its own runtime.
+10. **Ordinary-workflow replacement form:** remove both direct-network `lock_review.py --online`
+    paths and old default-network npm steps, make them
     inert, or replace them with a protected dispatch. The selected form must be statically
-    distinguishable from executable fallback and must preserve the release invariant above.
+    distinguishable from executable fallback and must preserve the release invariant above. Both
+    workflow templates and protected `gate.py` structural pins change in a preceding tools PR.
 11. **Release model (decision needed):** choose among Options A–C in the feasibility section. A
     selection must settle repository authentication, base or merge-group identity, authoritative
     review/ruleset/check enforcement, accepted app/workflow identities, candidate/final-outcome

@@ -134,6 +134,10 @@ steps use protected code and run with package scripts disabled.
 The current PR-editable advisory workflow invokes `lock_review.py --online` directly on the runner
 and uses default-network Docker for npm re-resolution, frozen install, signature audit and `npm ls`.
 Replace or disable both sets of direct/default-network steps before publishing `dashboard-base`.
+The hosted npm consumer's strict fixed-base release step has no documented atomic GitHub primitive.
+The merge-queue alternative requires an organization-owned repository and a protected orchestrator
+that does not execute candidate-editable workflow YAML with relay or signing authority; this remains
+an open Gate 1 decision rather than Step 2A release authority.
 Qualify protected-main online lock review, re-resolution, frozen install and signature audit under
 confinement, and run hosted `npm ls` with networking disabled. Hosted package-code execution
 requires a passing signature audit of the inventoried hosted install. Hosted runner choice and

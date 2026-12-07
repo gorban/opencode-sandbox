@@ -358,7 +358,11 @@ In parallel with those steps:
           custom-App CAS and strict-defer options in the focused design. Coordinate authoritative
           enforcement with the PRD K required-check owner; neither a prior read nor
           `--match-head-commit` binds the protected base. No implementation proceeds until the
-          selected model has security/general review and hosted negative qualification.
+          selected model has security/general review and hosted negative qualification. The
+          merge-queue option is unavailable in this user-owned repository: it requires an approved
+          organization transfer, re-binding of rulesets/Actions/SonarCloud, and protected
+          orchestration that keeps relay/signing authority away from candidate-editable
+          `merge_group` workflows. Strict defer remains the current fail-closed disposition.
         - [ ] After that handoff, resolve the open choices in, review, implement and qualify the
           focused [hosted npm review-consumer and base-coupled release design](spikes/m/frontend-foundation/HOSTED_NPM_CONSUMER_GATE1.md)
           before Step 2A release. It covers Wave 0's consumer and release evidence only and does not
