@@ -501,7 +501,7 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     #    without installing and 4b reviews and stamps that graph, performs the confined re-resolve,
     #    offline npm ls and R comparison, and seals all review and R evidence.
     promoted_boundary = define_exact_checkpoint_boundary_policy(
-        name="pre_harness_promoted", expected_devtools_state=mode,
+        name="pre_harness_promoted", expected_devtools_state=expected_devtools_tree_state(mode),
         expected_mutation_result=exact_storybook_finish_result_recorded_in_manifests(mode))
     promoted_parent, promoted_parent_tree, promoted_intended_tree = \
         capture_closed_immutable_intended_checkpoint_tree(promoted_boundary)
@@ -530,7 +530,7 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     if mode == devtools_promoted and not run_all_7_devtools_checks(promoted):
         rollback = prepare_devtools_rollback_inputs(mode)
         rollback_boundary = define_exact_checkpoint_boundary_policy(
-            name="pre_harness_devtools_rollback", expected_devtools_state="absent",
+            name="pre_harness_devtools_rollback", expected_devtools_state=devtools_absent,
             expected_mutation_result=exact_storybook_only_rollback_result(rollback))
         rollback_parent, rollback_parent_tree, rollback_intended_tree = \
             capture_closed_immutable_intended_checkpoint_tree(rollback_boundary)
@@ -560,7 +560,7 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     #    later prove an identical graph. Resolve, review, stamp, re-resolve, run offline npm ls and
     #    the R comparator, and seal the exact final package, lock, stamp, manifest and policy inputs.
     step6_boundary = define_exact_checkpoint_boundary_policy(
-        name="final_step6_candidate", expected_devtools_state=mode,
+        name="final_step6_candidate", expected_devtools_state=expected_devtools_tree_state(mode),
         expected_mutation_result=exact_step6_foundation_result(mode))
     step6_parent, step6_parent_tree, step6_intended_tree = \
         capture_closed_immutable_intended_checkpoint_tree(step6_boundary)
@@ -580,7 +580,7 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     if mode == devtools_promoted and not verify_or_rerun_all_7_devtools_checks(candidate):
         rollback = prepare_devtools_rollback_inputs(mode)
         rollback_boundary = define_exact_checkpoint_boundary_policy(
-            name="final_devtools_rollback", expected_devtools_state="absent",
+            name="final_devtools_rollback", expected_devtools_state=devtools_absent,
             expected_mutation_result=exact_final_storybook_only_rollback_result(rollback))
         rollback_parent, rollback_parent_tree, rollback_intended_tree = \
             capture_closed_immutable_intended_checkpoint_tree(rollback_boundary)
@@ -606,6 +606,13 @@ procedure define_exact_checkpoint_boundary_policy(name, expected_devtools_state,
                      "final_step6_candidate", "final_devtools_rollback"])
     return freeze_boundary_policy(name, expected_devtools_state, expected_mutation_result)
 
+procedure expected_devtools_tree_state(mode):
+    if mode in [storybook_only, devtools_rolled_back]:
+        return devtools_absent
+    if mode == devtools_promoted:
+        return exact_pinned_devtools_promoted
+    refuse_unknown_devtools_mode()
+
 procedure capture_closed_immutable_intended_checkpoint_tree(boundary_policy):
     prior_commit = read_exact_prior_commit_identity()
     prior_tree = read_exact_tree_of_commit(prior_commit)
@@ -615,6 +622,12 @@ procedure capture_closed_immutable_intended_checkpoint_tree(boundary_policy):
     approved_changes = derive_exact_allowed_path_results(boundary_policy, prior_commit, prior_tree):
         case "pre_harness_promoted":
             allow_only(storybook_output_and_config, finish_manifest_and_deviation_register)
+            if boundary_policy.expected_devtools_state == devtools_absent:
+                require_no_devtools_additions_modifications_or_residue()
+            elif boundary_policy.expected_devtools_state == exact_pinned_devtools_promoted:
+                allow_also(exact_pinned_devtools_config_import_dependency_additions)
+            else:
+                refuse_unknown_devtools_state()
         case "pre_harness_devtools_rollback":
             allow_only(devtools_config_import_dependency_tombstones,
                        storybook_only_lock_and_finish_record_reconciliation)
@@ -627,12 +640,12 @@ procedure capture_closed_immutable_intended_checkpoint_tree(boundary_policy):
         otherwise:
             refuse_unknown_boundary()
     require_exact_expected_mutation_result(approved_changes, boundary_policy.expected_mutation_result)
-    require_exact_devtools_state(approved_changes, boundary_policy.expected_devtools_state)
     # The complete manifest covers every path, byte, type and mode; removals are explicit tombstones.
     # Refuse ignored, untracked, staged or working-tree changes absent from this boundary's manifest.
     path_manifest = close_complete_path_manifest(prior_commit, prior_tree, approved_changes)
     require_no_paths_or_changes_outside_manifest(path_manifest)
     intended_tree = freeze_complete_intended_tree(prior_commit, prior_tree, path_manifest)
+    require_exact_devtools_state(intended_tree, boundary_policy.expected_devtools_state)
     return prior_commit, prior_tree, intended_tree
 
 procedure resolve_review_stamp_compare_and_seal_precommit(prior_commit, boundary_policy, intended_tree):
@@ -660,6 +673,7 @@ procedure resolve_review_stamp_compare_and_seal_precommit(prior_commit, boundary
     reviewed_tree = replace_exact_dependency_entries(intended_tree, reviewed_bundle,
                                                       allowed_paths=lock_and_stamp_paths_only)
     require_closed_tree_manifest_with_no_extra_paths(reviewed_tree)
+    require_exact_devtools_state(reviewed_tree, boundary_policy.expected_devtools_state)
     seal = seal_review_and_r_evidence(prior_commit, boundary_policy, reviewed_tree,
                                      reviewed_bundle, local_review, r_evidence)
     return reviewed_tree, reviewed_bundle, seal
