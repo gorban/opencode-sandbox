@@ -12,7 +12,9 @@ from types import MethodType
 import time
 from typing import Callable, Literal, Protocol, cast
 
-from .contracts import ProviderIntegrityError
+from .contracts import (
+    AUTH_MODES, PROVIDERS, ActiveBinding, ProviderIntegrityError, is_valid_instance_label, is_valid_model_slug,
+)
 from .ordinary_composer import (
     _BootMoment, _Composer, _DraftRender, _Owner, _Pins, _Submission,
     _check_pins, _literal, _time_in_scope, _valid_moment,
@@ -232,6 +234,84 @@ def _validate_original_body(raw: bytes, verified: VerifiedFirstWorkerRequest,
              and observed.body_start == boundary and observed.body_end == len(raw)
              and boundary < len(raw) and _digest(observed.body_sha256)
              and sha256(raw[boundary:]).hexdigest() == observed.body_sha256)
+
+
+_RegistrationProjection = tuple[str, str, str, str, str]
+_BindingProjection = tuple[str, str, str, str, str, str, str, str, str, str, str, str, str | None]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReplacementBodyReadback:
+    observation_id: str
+    observer_id: str
+    worker_transfer_commitment: str
+    advance_request_id: str
+    selection_event_id: str
+    transfer_id: str
+    binding: _BindingProjection
+    frame_sha256: str
+    body_start: int
+    body_end: int
+    body_sha256: str
+
+    def __repr__(self) -> str:
+        return "_ReplacementBodyReadback(<redacted>)"
+
+
+def _replacement_registration_projection(registration: ActiveBinding) -> _RegistrationProjection:
+    _require(type(registration) is ActiveBinding)
+    provider = registration.provider
+    registration_id = registration.registration_id
+    generation = registration.generation
+    label = registration.label
+    selection_epoch = registration.selection_epoch
+    _require(type(provider) is str and provider in PROVIDERS
+             and _opaque_id(registration_id) and _opaque_id(generation)
+             and is_valid_instance_label(label) and _opaque_id(selection_epoch))
+    return provider, registration_id, generation, label, selection_epoch
+
+
+def _replacement_binding_projections(
+    *bindings: PreparedRouteBinding, policy_length: int | None = None,
+) -> tuple[int, tuple[_BindingProjection, ...]]:
+    # Aliases share reads only within this checkpoint. Cache by identity because
+    # a live binding's equality and hashing would read its fields again.
+    registrations: list[tuple[ActiveBinding, _RegistrationProjection]] = []
+    captured: list[tuple[PreparedRouteBinding, _BindingProjection]] = []
+    projections: list[_BindingProjection] = []
+    for binding in bindings:
+        _require(type(binding) is PreparedRouteBinding)
+        projection = next((slots for source, slots in captured if source is binding), None)
+        if projection is None:
+            registration = binding.registration
+            registration_slots = next(
+                (slots for source, slots in registrations if source is registration), None,
+            )
+            if registration_slots is None:
+                registration_slots = _replacement_registration_projection(registration)
+                registrations.append((registration, registration_slots))
+            auth_mode = binding.auth_mode
+            model = binding.model
+            route_policy = binding.route_policy
+            worker_incarnation = binding.worker_incarnation
+            turn = binding.turn
+            config_digest = binding.config_digest
+            placement_digest = binding.placement_digest
+            exposure_digest = binding.exposure_digest
+            _require(type(auth_mode) is str and auth_mode in AUTH_MODES
+                     and is_valid_model_slug(model) and type(route_policy) is str
+                     and _opaque_id(worker_incarnation) and _opaque_id(turn)
+                     and _digest(config_digest) and _digest(placement_digest)
+                     and (exposure_digest is None or _digest(exposure_digest)))
+            if policy_length is None:
+                policy_length = len(route_policy)
+            _require(len(route_policy) == policy_length)
+            projection = (*registration_slots, auth_mode, model, route_policy, worker_incarnation,
+                          turn, config_digest, placement_digest, exposure_digest)
+            captured.append((binding, projection))
+        projections.append(projection)
+    _require(policy_length is not None)
+    return policy_length, tuple(projections)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -778,11 +858,75 @@ class _ReplacementSealed:
     provenance: _ReplacementProvenance
     verified: VerifiedFirstWorkerRequest
     sample: int
+    body_readback: _ReplacementBodyReadback | None
     grant: PreparedRouteGrant
     ref: PreparedRouteGrantRef
 
     def __repr__(self) -> str:
         return "_ReplacementSealed(<redacted>)"
+
+
+def _capture_replacement_body(
+    raw: bytes,
+    verified: VerifiedFirstWorkerRequest,
+    approved: ApprovedFirstWorkerTurn,
+    observed: _OriginalWorkerBodyReadback,
+) -> tuple[_ReplacementBodyReadback, int]:
+    _require(type(observed) is _OriginalWorkerBodyReadback)
+    observed_binding = observed.binding
+    observation_id = observed.observation_id
+    observer_id = observed.observer_id
+    worker_transfer_commitment = observed.worker_transfer_commitment
+    advance_request_id = observed.advance_request_id
+    selection_event_id = observed.selection_event_id
+    transfer_id = observed.transfer_id
+    frame_sha256 = observed.frame_sha256
+    body_start = observed.body_start
+    body_end = observed.body_end
+    body_sha256 = observed.body_sha256
+    request_id = verified.request_id
+    event_id = verified.event_id
+    verified_transfer_id = verified.transfer_id
+    request_sha256 = verified.request_sha256
+    verified_binding = verified.binding
+    approved_binding = approved.approval.binding
+
+    _require(_opaque_id(observation_id) and _opaque_id(observer_id)
+             and _digest(worker_transfer_commitment)
+             and _opaque_id(advance_request_id) and _opaque_id(selection_event_id)
+             and _opaque_id(transfer_id) and _digest(frame_sha256) and _digest(body_sha256)
+             and type(body_start) is int and type(body_end) is int
+             and 0 <= body_start < body_end <= len(raw))
+    _require(_opaque_id(request_id) and _opaque_id(event_id)
+             and _opaque_id(verified_transfer_id) and _digest(request_sha256))
+    policy_length, (verified_slots, approved_slots, observed_slots) = _replacement_binding_projections(
+        verified_binding, approved_binding, observed_binding,
+    )
+    _require(advance_request_id == request_id and selection_event_id == event_id
+             and transfer_id == verified_transfer_id and frame_sha256 == request_sha256
+             and observed_slots == verified_slots == approved_slots)
+    boundary = raw.find(b"\r\n\r\n") + 4
+    _require(boundary >= 4 and body_start == boundary and body_end == len(raw)
+             and sha256(raw[body_start:body_end]).hexdigest() == body_sha256)
+    return _ReplacementBodyReadback(
+        observation_id, observer_id, worker_transfer_commitment, advance_request_id,
+        selection_event_id, transfer_id, observed_slots, frame_sha256, body_start, body_end, body_sha256,
+    ), policy_length
+
+
+def _require_replacement_body_binding(
+    verified: VerifiedFirstWorkerRequest,
+    approved: ApprovedFirstWorkerTurn,
+    body_readback: _ReplacementBodyReadback,
+    policy_length: int,
+) -> PreparedRouteBinding:
+    verified_binding = verified.binding
+    approved_binding = approved.approval.binding
+    _, (verified_slots, approved_slots) = _replacement_binding_projections(
+        verified_binding, approved_binding, policy_length=policy_length,
+    )
+    _require(verified_slots == body_readback.binding == approved_slots)
+    return verified_binding
 
 
 def _validate_pins(pins: _FirstWritePins) -> None:
@@ -1268,20 +1412,32 @@ class _FirstDispatch:
                 self._state = _Sealed(ready.pins, ready.prepared, verified, sample,
                                       body_readback, ready.grant, ready.ref)
             else:
-                _require(body_readback is None)
+                replacement_body = None
+                policy_length = 0
+                if body_readback is not None:
+                    replacement_body, policy_length = _capture_replacement_body(
+                        raw, verified, ready.approved, body_readback,
+                    )
                 sample = self._replacement_current(
                     ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
                     floor=ready.sample,
                 )
-                ready.grant.require_prepared(ready.ref, verified.binding)
+                binding = (verified.binding if replacement_body is None else _require_replacement_body_binding(
+                    verified, ready.approved, replacement_body, policy_length,
+                ))
+                ready.grant.require_prepared(ready.ref, binding)
                 self._returned()
+                if replacement_body is not None:
+                    _require_replacement_body_binding(verified, ready.approved, replacement_body, policy_length)
                 sample = self._replacement_current(
                     ready.pins, ready.provenance, ready.current, _REPLACEMENT_CAPTURE, ready.prepared,
                     floor=sample,
                 )
+                if replacement_body is not None:
+                    _require_replacement_body_binding(verified, ready.approved, replacement_body, policy_length)
                 self._state = _ReplacementSealed(
                     ready.pins, ready.prepared, ready.provenance, verified, sample,
-                    ready.grant, ready.ref,
+                    replacement_body, ready.grant, ready.ref,
                 )
 
     def write_first(self, pins: _HeldFirstWrite, offer: _FirstWriteOffer,

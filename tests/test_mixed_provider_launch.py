@@ -2587,14 +2587,31 @@ class MixedProviderContractAndLifecycleTests(unittest.TestCase):
             recorder=recorder,
             before_accept_hook=before_accept,
         )
+        try_accept = broker._try_accept_nonblocking
+        saw_probe_peer = False
+        probe_batch_ended = threading.Event()
+
+        def observe_probe_batch():
+            nonlocal saw_probe_peer
+            peer = try_accept()
+            if peer is not None:
+                saw_probe_peer = True
+            elif saw_probe_peer and not probe_batch_ended.is_set():
+                # This empty result makes the accept loop leave its readiness batch.
+                probe_batch_ended.set()
+            return peer
+
+        self.enterContext(patch.object(broker, "_try_accept_nonblocking", observe_probe_batch))
         broker.start()
         self.addCleanup(broker.close)
+        self.addCleanup(release_accept.set)
 
         probe_req = _make_http_request(
             method="GET", path="/v1/models", port=8402, token=tok,
             extra_headers={_OWNER_PROBE_HEADER: gate.challenge_token},
         )
         self.assertIn(b"200 OK", _send_framed_uds(job.provider_socket, job.relay_proof, probe_req))
+        self.assertTrue(probe_batch_ended.wait(timeout=2.0))
         obs = broker.owner_probe_observations[-1]
 
         req_body = json.dumps({

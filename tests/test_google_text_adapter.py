@@ -22,8 +22,9 @@ from unittest.mock import Mock, call, patch
 from oc_google import text_adapter, text_turn
 from oc_google.text_adapter import SyntheticGooglePolicy, SyntheticGoogleProfile, SyntheticGoogleTextAdapter
 from oc_google.text_protocol import PROMPT_ID
+from oc_google.text_turn import GoogleTextBinding
 from oc_openai import session_relay
-from oc_providers.catalog import ResolvedLaunchPlan
+from oc_providers.catalog import ResolvedLaunchPlan, project_picker_rows
 from oc_providers.contracts import (
     ActiveBinding, ExposureHoldSummary, InstancePreflight, ProviderInstanceSpec, ProviderIntegrityError,
     ReadinessState, SelectionState,
@@ -435,26 +436,75 @@ class GoogleTextAdapterTests(unittest.TestCase):
         )["models"][MODEL]["capabilities"], {"tools": False, "input": ["text"], "output": ["text"]})
         selected = self._open()
         sibling = self._open(1)
-        for slot, token in ((sibling, "sibling-token"), (selected, TOKEN)):
-            self.assertEqual(self._broker_request(slot, token, None)[0], 200)
-        for slot, token, status in ((selected, "sibling-token", 401), (sibling, TOKEN, 401),
-                                     (sibling, "sibling-token", 403)):
-            self.assertEqual(self._broker_request(slot, token, _stock_body())[0], status)
-        self.assertEqual(self.opened, [])
+        self._assert_only_selected_slot_sends(
+            selected, TOKEN, sibling, "sibling-token",
+            GoogleTextBinding(SCOPED, MODEL, selected.job.incarnation, "registration-personal", "selection-1",
+                              self.policy.config_digest),
+        )
 
-        status, raw = self._broker_request(selected, TOKEN, _stock_body())
+    def test_same_model_work_row_reaches_only_its_approved_peer(self):
+        rows = [row for row in project_picker_rows(self.preflight) if row.upstream_model_id == MODEL]
+        self.assertEqual(
+            [(row.scoped_provider_id, row.kind, row.label, row.auth_mode) for row in rows],
+            [(SCOPED, "google", "personal", "subscription"), ("google--work", "google", "work", "subscription")],
+        )
+        work = next(row for row in rows if row.scoped_provider_id == "google--work")
+
+        def approve_work(binding):
+            return (binding.scoped_id, binding.model, binding.profile_generation, binding.selection_epoch,
+                    binding.config_digest, binding.placement, binding.auth_mode) == (
+                "google--work", MODEL, "registration-work", "selection-2", self.policy.config_digest,
+                "sandbox", "subscription",
+            )
+
+        self.adapter = SyntheticGoogleTextAdapter(self.profiles, replace(
+            self.policy, selected=(work.scoped_provider_id, work.upstream_model_id), launch_approved=approve_work,
+        ))
+        personal_slot = self._open()
+        work_slot = self._open(1)
+        approved = GoogleTextBinding(
+            "google--work", MODEL, work_slot.job.incarnation, "registration-work", "selection-2",
+            self.policy.config_digest,
+        )
+        self._assert_only_selected_slot_sends(work_slot, "sibling-token", personal_slot, TOKEN, approved)
+
+    def _assert_only_selected_slot_sends(self, selected, selected_token, sibling, sibling_token, approved):
+        for slot, token in ((sibling, sibling_token), (selected, selected_token)):
+            self.assertEqual(self._broker_request(slot, token, None)[0], 200)
+        for slot, token, status in ((selected, sibling_token, 401), (sibling, selected_token, 401),
+                                    (sibling, sibling_token, 403)):
+            self.assertEqual(self._broker_request(slot, token, _stock_body())[0], status)
+        self.assertEqual((self.opened, self.prompts), ([], []))
+        claim_path = self.root / "google-acp-claim.json"
+        self.assertFalse(claim_path.exists())
+
+        status, raw = self._broker_request(selected, selected_token, _stock_body())
         self.assertEqual(status, 200)
         self.assertEqual(_text_deltas(raw), [REPLY])
         self.assertEqual(list(map(json.loads, self.prompts)), [{
             "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
             "params": {"sessionId": selected.job.incarnation, "prompt": [{"type": "text", "text": PROMPT}]},
         }])
-        self.assertEqual(len(self.opened), 1)
-        self.assertNotIn(PROMPT.encode("utf-8"), (self.root / "google-acp-claim.json").read_bytes())
-        self.assertEqual(json.loads((self.root / "google-acp-handoff.json").read_text())["tools"], 0)
+        self.assertEqual(self.opened, [approved])
+        claim_bytes = claim_path.read_bytes()
+        self.assertNotIn(PROMPT.encode("utf-8"), claim_bytes)
+        claim = json.loads(claim_bytes)
+        self.assertEqual(
+            (claim["instance"], claim["model"], claim["incarnation"], claim["profile_generation"],
+             claim["selection_epoch"], claim["config_digest"]),
+            (approved.scoped_id, approved.model, approved.incarnation, approved.profile_generation,
+             approved.selection_epoch, approved.config_digest),
+        )
+        handoff_path = self.root / "google-acp-handoff.json"
+        handoff_bytes = handoff_path.read_bytes()
+        self.assertEqual(json.loads(handoff_bytes)["tools"], 0)
         self.assertEqual(list(self.root.glob("*.pending")), [])
-        self.assertEqual(self._broker_request(selected, TOKEN, _stock_body())[0], 403)
+        self.assertEqual(self._broker_request(selected, selected_token, _stock_body())[0], 403)
+        self.assertEqual(self.opened, [approved])
         self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(claim_path.read_bytes(), claim_bytes)
+        self.assertEqual(handoff_path.read_bytes(), handoff_bytes)
+        self.assertEqual(list(self.root.glob("*.pending")), [])
 
     def test_legacy_queue_is_rejected_before_strict_owner_inference(self):
         slot = self._open()
