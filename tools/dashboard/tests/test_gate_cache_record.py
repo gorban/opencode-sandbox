@@ -1,4 +1,6 @@
 """Gate 1 PR1: cache-only generator-record judge and transitional workflow shapes."""
+import ast
+from collections import Counter
 import contextlib
 import io
 import pathlib
@@ -15,6 +17,14 @@ from tools.dashboard.tests import gate_support  # noqa: E402
 from tools.dashboard.tests.gate_support import neg  # noqa: E402
 
 LANE_PATH = gate.APP + '/src/lib/contract/schema.ts'
+
+
+class CacheRecordSourceQuality(unittest.TestCase):
+    def test_command_literals_stay_below_sonar_duplicate_threshold(self):
+        source = (ROOT / gate.TOOLS_GATE_PY).read_text()
+        counts = Counter(node.value for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.Constant) and isinstance(node.value, str))
+        self.assertEqual({value: counts[value] for value in ('cache-record', 'cat-file') if counts[value] >= 3}, {})
 
 
 def protected_base(extra=None):

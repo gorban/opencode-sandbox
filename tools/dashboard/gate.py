@@ -97,6 +97,8 @@ PINS_MOUNT = '$RUNNER_TEMP/pins:/pins:ro'
 GITHUB_SHA_EXPR = '${{ github.sha }}'
 REV_MERGE_ARG = '--rev "$MERGE_SHA"'
 BASE_MERGE_ARGS = '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA"'
+CMD_CACHE_RECORD = 'cache-record'
+GIT_CAT_FILE = 'cat-file'
 
 # ---------------------------------------------------------------------------------------
 # Constants that the design pins in code (never read from the tree under judgment).
@@ -561,7 +563,7 @@ class GitTree(Tree):
         """Require this tree's explicit revision to name a commit object, not merely a tree-ish."""
         if self.rev is None or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', self.rev):
             raise CannotCheck('cache-record revisions must be explicit full lowercase commit IDs')
-        proc = self.git.run('cat-file', '-t', self.rev)
+        proc = self.git.run(GIT_CAT_FILE, '-t', self.rev)
         if proc.stdout != b'commit\n':
             raise CannotCheck('cache-record revision does not name a commit object')
 
@@ -614,7 +616,7 @@ class GitTree(Tree):
         if not blobs:
             return
         payload = ''.join(e.oid + '\n' for e in blobs).encode()
-        raw = self.git.run('cat-file', '--batch-check', input_bytes=payload).stdout.decode().splitlines()
+        raw = self.git.run(GIT_CAT_FILE, '--batch-check', input_bytes=payload).stdout.decode().splitlines()
         if len(raw) != len(blobs):
             raise CannotCheck('size query returned a short answer')
         for e, line in zip(blobs, raw):
@@ -4011,7 +4013,7 @@ TRUSTED_PATH = '.github/workflows/dashboard-trusted.yml'
 GITHUB_DIR = '.github'
 R_WF_OTHER_CHARS = rule('WF-OTHER-CHARS', 'a file under .github/ other than the two dashboard workflows (another workflow, a bot configuration, anything else) holds a byte other than printable ASCII and LF')
 JUDGES = ('agent-config', 'exact-pins', 'workflow-pin', 'register', 'svelte-docs', 'plan')
-NEXT_JUDGES = ('agent-config', 'exact-pins', 'workflow-pin', 'register', 'cache-record', 'svelte-docs', 'plan')
+NEXT_JUDGES = ('agent-config', 'exact-pins', 'workflow-pin', 'register', CMD_CACHE_RECORD, 'svelte-docs', 'plan')
 ALL_JUDGES = tuple(dict.fromkeys(JUDGES + NEXT_JUDGES))
 PR_TYPES = ['opened', 'synchronize', 'reopened', 'edited']
 SHA_MASK = '<SHA>'
@@ -4365,7 +4367,7 @@ def _check_required_result(job, rep, where):
 def judge_line(prefix, name):
     if name == 'plan':
         args = ' --repo head --base-rev "$BASE" --rev "$HEAD"'
-    elif name == 'cache-record':
+    elif name == CMD_CACHE_RECORD:
         args = ' --repo head --base-rev "$BASE" --rev "$HEAD"'
     elif name == 'svelte-docs':      # the base so the 3-day window applies only to a PR that changes the docs; the summary of reviewed pages
         args = ' --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"'
@@ -4960,7 +4962,7 @@ TRUSTED_ALL_JUDGES = tuple(dict.fromkeys(TRUSTED_JUDGES + TRUSTED_NEXT_JUDGES))
 TRUSTED_JUDGE_ARGS = {
     'agent-config': REV_MERGE_ARG, 'exact-pins': REV_MERGE_ARG, 'workflow-pin': '--rev "$MERGE_SHA" --no-tag-lookup',
     'register': REV_MERGE_ARG,
-    'cache-record': BASE_MERGE_ARGS,
+    CMD_CACHE_RECORD: BASE_MERGE_ARGS,
     'svelte-docs': BASE_MERGE_ARGS + ' --summary "$GITHUB_STEP_SUMMARY"',
     'plan': BASE_MERGE_ARGS, 'lock-review': BASE_MERGE_ARGS,
 }
@@ -6622,7 +6624,7 @@ def load_templates(current_arg, next_arg, relative):
 
 def build_parser():
     p = argparse.ArgumentParser(prog='gate.py', description=__doc__.split('\n')[0])
-    p.add_argument('command', choices=['agent-config', 'exact-pins', 'workflow-pin', 'register', 'cache-record', 'svelte-docs',
+    p.add_argument('command', choices=['agent-config', 'exact-pins', 'workflow-pin', 'register', CMD_CACHE_RECORD, 'svelte-docs',
                                        'tree-inventory', 'plan', 'workflow-template', 'lock-review', 'policy-changed', 'sonar-pins'])
     p.add_argument('--repo', help='repository whose git objects are read (default: the repository of this script)')
     p.add_argument('--rev', help='revision whose committed content is judged (default: the index)')
@@ -6778,7 +6780,7 @@ HEAD_COMMANDS = {
     'lock-review': lambda args, head, base, rep: run_lock_review(base, head, rep, args.today or utc_today()),
     'plan': _command_plan,
 }
-BASE_COMMANDS = ('cache-record', 'policy-changed', 'lock-review', 'plan')
+BASE_COMMANDS = (CMD_CACHE_RECORD, 'policy-changed', 'lock-review', 'plan')
 
 
 def _require_cache_record_args(args):
@@ -6804,7 +6806,7 @@ def _run_command(args, rep, trees):
     if cmd == 'tree-inventory':
         _command_tree_inventory(args, rep)
         return None
-    if cmd == 'cache-record':
+    if cmd == CMD_CACHE_RECORD:
         _require_cache_record_args(args)
     head = open_tree(args)
     trees.append(head)
@@ -6812,7 +6814,7 @@ def _run_command(args, rep, trees):
     if cmd in BASE_COMMANDS:
         base = open_tree(args, 'base')
         trees.append(base)
-    if cmd == 'cache-record':
+    if cmd == CMD_CACHE_RECORD:
         head.require_commit()
         base.require_commit()
     HEAD_COMMANDS[cmd](args, head, base, rep)
