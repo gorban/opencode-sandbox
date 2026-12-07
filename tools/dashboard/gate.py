@@ -169,6 +169,10 @@ APP_MD_ALLOWED = ('README.md', FILE_AGENTS_MD, 'GENERATOR.md', FILE_DEVIATIONS_M
 
 WORKFLOWS_ALLOWED = ('pr.yml', 'ci-baselines.yml', 'dashboard.yml', 'dashboard-trusted.yml', 'sonar-coverage.yml', 'sonar-analysis.yml')
 GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.github/renovate.json')
+# The manual K1 observation is temporary. Presence is optional, but the trusted
+# base judge must see the exact reviewed bytes before it can admit the workflow.
+K1_OBSERVATION_WORKFLOW = '.github/workflows/k1-placement-observation.yml'
+K1_OBSERVATION_WORKFLOW_SHA256 = '27a9a3e565b98f9ba8ab2c1f228fcc8cb4cdf17aa8135244dacfcef63bccaa85'
 
 # Renovate reads the first of its documented configuration file names that exists and stops (docs.renovatebot.com, "Configuration
 # Options", "Configuration file names"; `lib/config/app-strings.ts`, `configFilePatterns`): `renovate.json`, `renovate.jsonc`,
@@ -745,6 +749,7 @@ def positive_files():
 def allowed_dot_files():
     out = set(positive_files()) | set(BENIGN_DOT_FILES) | set(GITHUB_FILES)
     out |= {'.github/workflows/' + w for w in WORKFLOWS_ALLOWED}
+    out.add(K1_OBSERVATION_WORKFLOW)
     return out
 
 
@@ -1249,12 +1254,25 @@ def _mcp_server_problems(obj):
 
 def check_exact_content(tree, rep):
     _check_sonar_properties(tree, rep)
+    _check_k1_observation_workflow(tree, rep)
     npmrc = tree.get(APP_NPMRC)
     if npmrc is not None and npmrc.is_blob():
         check_npmrc(tree, npmrc, rep, R_NPMRC)
     elif tree.get(APP_PKG) is not None:
         rep.fail(R_NPMRC, APP_NPMRC, 'missing while package.json exists')
     _check_mcp_json(tree, rep)
+
+
+def _check_k1_observation_workflow(tree, rep):
+    entry = tree.get(K1_OBSERVATION_WORKFLOW)
+    if entry is None:
+        return
+    if entry.mode != '100644':
+        rep.fail(R_WORKFLOW, entry.path, 'K1 observation workflow must be an ordinary nonexecutable file')
+        return
+    data = _read(tree, entry, 65_536, rep, R_WORKFLOW)
+    if data is not None and hashlib.sha256(data).hexdigest() != K1_OBSERVATION_WORKFLOW_SHA256:
+        rep.fail(R_WORKFLOW, entry.path, 'K1 observation workflow differs from its reviewed bytes')
 
 
 def _check_sonar_properties(tree, rep):

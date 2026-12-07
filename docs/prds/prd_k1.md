@@ -708,6 +708,11 @@ Change this list together with the matching item in
 
 ## 5 · Restrictions on new workflows
 
+- [ ] Stage the temporary [TypeScript runner observation](#typescript-coverage-dependency-order)
+      as one optional, exact path in the trusted closed workflow judge. Verify green protected
+      main with the observation file absent before adding that file. Retire the workflow and its
+      exact admission together when the live relay supersedes it or the attempt ends.
+
 Read with GET requests only, on 2026-11-30. Recheck before the implementing PR and again at
 cutover.
 
