@@ -212,8 +212,9 @@ reservation explicitly in this index.
   The browser image build requires a passing confined signature audit of the inventoried local
   install. Step 2B needs the merged seed and a separate reviewed follow-up for confined Svelte docs
   acquisition; its Wave 0 consumer boundary is a private
-  [Gate 1 draft](spikes/m/frontend-foundation/STEP2B-CONSUMER-GATE1.md) with representation and API
-  choices still open. Steps 2 to 5 (`apps/dashboard/` shared scaffolding listed under the
+  [Gate 1 draft](spikes/m/frontend-foundation/STEP2B-CONSUMER-GATE1.md), which pairs a Git-object
+  handover with a separately bound package/OSV/live handover; representation, API and offline
+  pnpm-store preparation still require review. Steps 2 to 5 (`apps/dashboard/` shared scaffolding listed under the
   [code home](prd_m3a3.md#code-home), style guide with rule IDs & story review
   checklist, tech-stack spike, frontend foundation finish, and the typed client in
   `apps/dashboard/src/lib/client/`) are reserved here (PR `#319` merged the Gate 1

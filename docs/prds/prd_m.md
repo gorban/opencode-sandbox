@@ -355,11 +355,15 @@ In parallel with those steps:
         merged seed lock and compare it offline against the exact docs PR head and the
         independently read second-party verdict digest. The
         [Wave 0 consumer Gate 1 draft](spikes/m/frontend-foundation/STEP2B-CONSUMER-GATE1.md)
-        scopes the producer-neutral acceptance boundary without choosing a handover representation.
+        scopes a paired, authenticated Phase 1 Git handover and Phase 2 pinned
+        package/OSV/live handover without choosing a transport representation. Wave 0
+        derives Phase 2 requests from its verified Phase 1 Git tree; Egress does not
+        parse the upstream lockfile or docs Markdown.
         - [ ] Review the Step 2B consumer packet and landed object-custody fixtures under both
               implementation Gate 1 reviews; resolve its API, limits, freshness windows, clock and
-              authenticated handover and retry/replay lifecycle, plus the complete package-archive
-              closure, before coding.
+              two authenticated handovers and retry/replay lifecycle, strict pnpm v9
+              lock parser, offline store ingestion and complete package-archive closure,
+              before coding.
       - [x] **Interim path for the lockfile review (decided 2026-12-03: wait for `PRD L1a`
             Slice 1 `registries-only` proxy).** At the time, the package manager's fetch destinations
             came from third-party registry data. A dependency can be a tarball URL, a git URL or
