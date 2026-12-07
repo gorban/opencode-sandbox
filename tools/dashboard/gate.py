@@ -4937,6 +4937,7 @@ CI_IMAGES_MIRROR_TEMPLATE_PATH = 'tools/dashboard/ci-images-mirror.yml.template'
 CI_IMAGES_MIRROR_JOB = 'mirror'
 MIRROR_CODE_ENTRY = 'tools/ci_image_mirror.py'
 MIRROR_MANIFEST_PATH = 'tools/ci_images.json'
+CI_IMAGES_MIRROR_NAME = 'oc-sandbox ci-images-mirror'
 CI_IMAGES_MIRROR_PERMISSIONS = {'contents': 'read', 'packages': 'write'}
 CI_IMAGES_MIRROR_ON = {
     'push': {'branches': ['main'], 'paths': [MIRROR_MANIFEST_PATH, MIRROR_CODE_ENTRY, CI_IMAGES_MIRROR_PATH]},
@@ -4947,7 +4948,6 @@ CI_IMAGES_MIRROR_IF = "${{ github.ref == 'refs/heads/main' }}"
 CI_IMAGES_MIRROR_DOC_KEYS = frozenset({'name', 'on', 'permissions', 'concurrency', 'jobs'})
 CI_IMAGES_MIRROR_JOB_KEYS = frozenset({'name', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'steps'})
 CI_IMAGES_MIRROR_STEP_KEYS = frozenset({'name', 'uses', 'with', 'env', 'run'})
-ACTION_SEG_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 HEX_40_RE = re.compile(r'\A[0-9a-f]{40}\Z')
 
 
@@ -5093,14 +5093,11 @@ def _sonar_retry_problems(job_id, job):
     return out
 
 
-def _is_full_sha_action(uses):
+def _is_pinned_checkout_action(uses):
     if not isinstance(uses, str):
         return False
     repo, sep, ref = uses.partition('@')
-    if not sep or not HEX_40_RE.fullmatch(ref):
-        return False
-    parts = repo.split('/')
-    return len(parts) >= 2 and all(ACTION_SEG_RE.fullmatch(p) for p in parts)
+    return sep == '@' and repo == ACTIONS_CHECKOUT and bool(HEX_40_RE.fullmatch(ref))
 
 
 def _single_mirror_step_problems(step):
@@ -5109,11 +5106,18 @@ def _single_mirror_step_problems(step):
     out = []
     if not set(step) <= CI_IMAGES_MIRROR_STEP_KEYS:
         out.append('job %s: step has disallowed keys %s' % (ascii(CI_IMAGES_MIRROR_JOB), sorted(set(step) - CI_IMAGES_MIRROR_STEP_KEYS)))
-    uses = step.get('uses')
-    if uses is not None and not _is_full_sha_action(uses):
-        out.append('job %s: action %s must be pinned to a full 40-hex commit SHA' % (ascii(CI_IMAGES_MIRROR_JOB), ascii(uses)))
-    run = step.get('run')
-    if run is not None and (not isinstance(run, str) or '${{' in run):
+    has_uses, has_run = 'uses' in step, 'run' in step
+    if has_uses == has_run:
+        return out + ['job %s: every step must declare exactly one of uses or run' % ascii(CI_IMAGES_MIRROR_JOB)]
+    if has_uses:
+        if not _is_pinned_checkout_action(step['uses']):
+            out.append('job %s: action %s must be actions/checkout pinned to a 40-hex commit SHA' % (ascii(CI_IMAGES_MIRROR_JOB), ascii(step['uses'])))
+        with_map = step.get('with')
+        if not isinstance(with_map, dict) or with_map.get('persist-credentials') is not False:
+            out.append('job %s: checkout step must set with.persist-credentials: false' % ascii(CI_IMAGES_MIRROR_JOB))
+        return out
+    run = step['run']
+    if not isinstance(run, str) or '${{' in run:
         out.append('job %s: run script must be a string with no ${{ expression interpolation' % ascii(CI_IMAGES_MIRROR_JOB))
     return out
 
@@ -5127,23 +5131,15 @@ def _mirror_step_problems(steps):
     return out
 
 
-def ci_images_mirror_problems(doc):
-    """Why `doc` (the parsed ci-images-mirror.yml) is not the one shape that may hold `packages: write`; [] when it is."""
+def _mirror_job_problems(job):
     out = []
-    if not set(doc) <= CI_IMAGES_MIRROR_DOC_KEYS:
-        out.append('workflow has disallowed top-level keys %s' % sorted(set(doc) - CI_IMAGES_MIRROR_DOC_KEYS))
-    if doc.get('on') != CI_IMAGES_MIRROR_ON:
-        out.append('the trigger must be exactly push on main for the mirror files and workflow_dispatch with no inputs')
-    if doc.get('permissions') != {}:
-        out.append('the top-level permissions must be exactly {}')
-    if doc.get('concurrency') != CI_IMAGES_MIRROR_CONCURRENCY:
-        out.append('concurrency must be exactly group ci-images-mirror-main with cancel-in-progress false')
-    jobs = doc.get('jobs')
-    if not isinstance(jobs, dict) or list(jobs) != [CI_IMAGES_MIRROR_JOB] or not isinstance(jobs[CI_IMAGES_MIRROR_JOB], dict):
-        return out + ['jobs must contain only the single job %s' % ascii(CI_IMAGES_MIRROR_JOB)]
-    job = jobs[CI_IMAGES_MIRROR_JOB]
     if not set(job) <= CI_IMAGES_MIRROR_JOB_KEYS:
         out.append('job %s: has disallowed keys %s' % (ascii(CI_IMAGES_MIRROR_JOB), sorted(set(job) - CI_IMAGES_MIRROR_JOB_KEYS)))
+    if job.get('runs-on') != HOSTED_RUNNER:
+        out.append('job %s: must run on %s exactly' % (ascii(CI_IMAGES_MIRROR_JOB), HOSTED_RUNNER))
+    timeout = job.get('timeout-minutes')
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 0 < timeout <= 30:
+        out.append('job %s: needs timeout-minutes between 1 and 30' % ascii(CI_IMAGES_MIRROR_JOB))
     if job.get('permissions') != CI_IMAGES_MIRROR_PERMISSIONS:
         out.append('job %s: permissions must be exactly contents: read and packages: write' % ascii(CI_IMAGES_MIRROR_JOB))
     if job.get('if') != CI_IMAGES_MIRROR_IF:
@@ -5153,6 +5149,25 @@ def ci_images_mirror_problems(doc):
         out.append('job %s: must not declare an environment or reference secrets/environment contexts' % ascii(CI_IMAGES_MIRROR_JOB))
     out.extend(_mirror_step_problems(job.get('steps')))
     return out
+
+
+def ci_images_mirror_problems(doc):
+    """Why `doc` (the parsed ci-images-mirror.yml) is not the one shape that may hold `packages: write`; [] when it is."""
+    out = []
+    if not set(doc) <= CI_IMAGES_MIRROR_DOC_KEYS:
+        out.append('workflow has disallowed top-level keys %s' % sorted(set(doc) - CI_IMAGES_MIRROR_DOC_KEYS))
+    if doc.get('name') != CI_IMAGES_MIRROR_NAME:
+        out.append('workflow name must be exactly %s' % ascii(CI_IMAGES_MIRROR_NAME))
+    if doc.get('on') != CI_IMAGES_MIRROR_ON:
+        out.append('the trigger must be exactly push on main for the mirror files and workflow_dispatch with no inputs')
+    if doc.get('permissions') != {}:
+        out.append('the top-level permissions must be exactly {}')
+    if doc.get('concurrency') != CI_IMAGES_MIRROR_CONCURRENCY:
+        out.append('concurrency must be exactly group ci-images-mirror-main with cancel-in-progress false')
+    jobs = doc.get('jobs')
+    if not isinstance(jobs, dict) or list(jobs) != [CI_IMAGES_MIRROR_JOB] or not isinstance(jobs[CI_IMAGES_MIRROR_JOB], dict):
+        return out + ['jobs must contain only the single job %s' % ascii(CI_IMAGES_MIRROR_JOB)]
+    return out + _mirror_job_problems(jobs[CI_IMAGES_MIRROR_JOB])
 
 
 R_WF_SONAR_SCOPE = rule('WF-SECRETS', 'a workflow other than sonar-analysis.yml has an environment key, a secrets key, or an expression that names the secrets or '
@@ -5413,6 +5428,10 @@ def _table_change(mine, theirs, added, removed, other):
     return other
 
 
+def _workflow_label(path):
+    return 'the CI image mirror workflow' if path == CI_IMAGES_MIRROR_PATH else 'the Sonar consumer workflow'
+
+
 def pinned_changes(base, head):
     """(path, what, kind, meaning) for each of three files that differ between base and head: the consumer workflow (kind `workflow`) and its current
     and next pinned copies (kind `copy`). Decided by object id and mode only, never by reading. It names these three files and no others."""
@@ -5424,7 +5443,7 @@ def pinned_changes(base, head):
             b, h = base.get(where), head.get(where)
             how = _how_changed(base, head, where, b, h)
             kind = 'workflow' if where == path else 'copy'
-            out.append((where, '%s %s' % (label, how), kind, _pinned_meaning(kind, how, b, h)))
+            out.append((where, '%s %s' % (label, how), kind, _pinned_meaning(kind, how, b, h, path)))
     out.extend(_pinned_code_changes(base, head))
     return out
 
@@ -5471,7 +5490,7 @@ def _pinned_file_changes(base, head):
             meaning = ('its mode changed from %s to %s and its content did not; the required check (SA-CODE) accepts it only if main\'s table lists '
                        'this mode' % (ascii(b.mode), ascii(h.mode)))
         else:
-            owner_wf = 'the CI image mirror workflow' if path in MIRROR_CODE_PINS else 'the Sonar consumer workflow'
+            owner_wf = _workflow_label(CI_IMAGES_MIRROR_PATH if path in MIRROR_CODE_PINS else SONAR_ANALYSIS_PATH)
             meaning = ('the code that %s runs from main\'s checkout changes after merge; the required check (SA-CODE) '
                        'accepts it only if main\'s table already lists this version' % owner_wf)
         out.append((path, 'the pinned code file %s' % how, 'code', meaning))
@@ -5508,19 +5527,20 @@ def _listing_changes(listing):
     return out
 
 
-def _pinned_meaning(kind, how, b, h):
+def _pinned_meaning(kind, how, b, h, path=SONAR_ANALYSIS_PATH):
     """What the change means, from what the gate knows: a pinned file is read only as a regular file of mode 100644 (SA-PIN refuses any
     other mode or type in head), and a change of mode alone leaves the content, and so the accepted versions, as they were."""
+    wf = _workflow_label(path)
     if h is not None and h.mode != '100644':
         return ('its mode is %s: the gate refuses a pinned %s that is not a regular file of mode 100644 (SA-PIN)'
                 % (ascii(h.mode), 'workflow' if kind == 'workflow' else 'copy'))
     if how == HOW_MODE_CHANGED and b is not None and h is not None:
         return ('its mode changed from %s to %s and its content did not: %s'
                 % (ascii(b.mode), ascii(h.mode), 'the workflow is the same text' if kind == 'workflow'
-                   else 'the versions of the Sonar consumer workflow that main\'s gate will accept do not change'))
+                   else 'the versions of %s that main\'s gate will accept do not change' % wf))
     if kind == 'workflow':
-        return 'the Sonar consumer workflow changes after merge'
-    return 'the versions of the Sonar consumer workflow that main\'s gate will accept change'
+        return '%s changes after merge' % wf
+    return 'the versions of %s that main\'s gate will accept change' % wf
 
 
 def pinned_files_kept(base, head, rep):
@@ -5918,22 +5938,38 @@ def _check_independent_code_pins(head, rep, pins):
             _check_pinned_code_file(head, rep, path, entry, accepted)
 
 
+MIRROR_FORBIDDEN_STDLIB = frozenset({
+    'importlib', 'builtins', 'runpy', 'pkgutil', 'zipimport', 'pydoc',
+    'ctypes', '_ctypes', 'code', 'codeop', 'marshal', 'pickle', 'shelve',
+})
+MIRROR_FORBIDDEN_NAMES = frozenset({'__import__', 'eval', 'exec', 'compile', '__builtins__'})
+
+
 def _is_allowed_stdlib(top):
-    return top != 'importlib' and top in sys.stdlib_module_names
+    return top in sys.stdlib_module_names and top not in MIRROR_FORBIDDEN_STDLIB
 
 
-def _non_stdlib_imports(node):
+def _is_re_compile(node):
+    return node.attr == 'compile' and isinstance(node.value, ast.Name) and node.value.id == 're'
+
+
+def _mirror_node_problems(node):
     if isinstance(node, ast.Import):
-        return [alias.name.split('.', 1)[0] for alias in node.names if not _is_allowed_stdlib(alias.name.split('.', 1)[0])]
+        return ['imports non-stdlib module %s' % ascii(alias.name.split('.', 1)[0])
+                for alias in node.names if not _is_allowed_stdlib(alias.name.split('.', 1)[0])]
     if isinstance(node, ast.ImportFrom):
         top = (node.module or '').split('.', 1)[0]
         if node.level > 0 or not _is_allowed_stdlib(top):
-            return [node.module or '.']
+            return ['imports non-stdlib module %s' % ascii(node.module or '.')]
+    if isinstance(node, ast.Name) and node.id in MIRROR_FORBIDDEN_NAMES:
+        return ['uses forbidden dynamic loader %s' % ascii(node.id)]
+    if isinstance(node, ast.Attribute) and node.attr in MIRROR_FORBIDDEN_NAMES and not _is_re_compile(node):
+        return ['uses forbidden dynamic loader %s' % ascii(node.attr)]
     return []
 
 
 def mirror_stdlib_problems(head):
-    """Verify tools/ci_image_mirror.py imports Python standard library modules only (complete import closure)."""
+    """Verify tools/ci_image_mirror.py imports allowed Python standard library modules only (complete import closure)."""
     entry = head.get(MIRROR_CODE_ENTRY)
     if entry is None:
         return []
@@ -5941,10 +5977,10 @@ def mirror_stdlib_problems(head):
         return ['%s must be a regular file (mode 100644)' % MIRROR_CODE_ENTRY]
     try:
         tree = ast.parse(head.read(entry, MAX_BLOB).decode('utf-8'))
-    except (UnicodeDecodeError, SyntaxError):
+    except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
         return ['%s cannot be parsed as UTF-8 Python' % MIRROR_CODE_ENTRY]
-    return ['%s imports non-stdlib module %s' % (MIRROR_CODE_ENTRY, ascii(mod))
-            for node in ast.walk(tree) for mod in _non_stdlib_imports(node)]
+    return ['%s %s' % (MIRROR_CODE_ENTRY, msg)
+            for node in ast.walk(tree) for msg in _mirror_node_problems(node)]
 
 
 def check_pinned_code(head, rep, pins=None, mirror_pins=None):
