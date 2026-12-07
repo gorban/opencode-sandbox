@@ -47,6 +47,17 @@ def main() -> int:
         "R3 fixture gate": (
             "must be reviewed and linked as a repo-local file before Gate 1 exit",
         ),
+        "workspace links": (
+            "normalized internal `workspace:` or `link:` importer target",
+            "excluded from the Phase 2 tarball set",
+            "Test the exact selected pinned lock for these forms before Gate 1 exit",
+        ),
+        "OSV continuation": (
+            "bounded Egress OSV envelope parsing",
+            "same Phase 2 run records every raw ordered batch/continuation request",
+            "`MAL-` advisory on page two is terminal",
+            "non-null token on the final allowed page",
+        ),
     }
     failures = []
     for group, fragments in requirements.items():

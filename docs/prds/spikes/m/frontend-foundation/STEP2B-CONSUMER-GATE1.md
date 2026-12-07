@@ -152,19 +152,44 @@ After Phase 1 verification, Wave 0 alone parses the selected pristine svelte.dev
 pinned Linux x86_64 platform's optional `os`/`cpu`/`libc` selectors. The current
 `parse_pnpm_lock_packages` skips the indented resolution data and is insufficient; it must be
 replaced or supplemented by the reviewed strict parser. Reject aliases/flow forms, custom
-`tarball:`, `git:`, `directory:` or other non-registry locators, malformed integrity, ambiguous
-name/version pairs and contradictory platform reachability. No lock YAML or Svelte Markdown parser
-belongs in Egress.
+`tarball:`, `git:`, `directory:` or other external/non-registry locators, malformed integrity,
+ambiguous name/version pairs and contradictory platform reachability. The only non-registry
+exception is a normalized internal `workspace:` or `link:` importer target proven to remain in the
+verified svelte.dev tree as regular tracked content: no absolute path, `..` escape, symlink,
+gitlink, missing target or recursive/ambiguous workspace edge. Such bytes come from the verified
+Git closure and require no registry archive; they are excluded from the Phase 2 tarball set while
+retained in the complete graph and inventory comparison. Test the exact selected pinned lock for
+these forms before Gate 1 exit; do not assume either that they exist or that they are absent.
+No lock YAML or Svelte Markdown parser belongs in Egress.
 
 Wave 0 emits one canonical bounded Phase 2 request manifest, bound to the Phase 1 run/digest and
 the same outer tuple, with fresh Phase 2 nonce and SHA-256. It names exact publish-time package
 queries (four source packages, pnpm CLI, and every unique lock package), the pnpm CLI and complete
-lock dependency tarball URLs and required SHA-512 values, exact OSV batch inputs, and for
+lock dependency tarball URLs and required SHA-512 values, exact sorted OSV `(name, version)` inputs
+in `1..500`-item `/v1/querybatch` chunks, and for
 `author-refresh` only the sections and `opt2`-derived `llms.txt` live URLs. Egress checks only
 closed canonical encoding, allowed HTTPS origins/path grammar, counts/sizes and required digests,
 then acquires exactly the manifest set under `registry.npmjs.org:443` and `api.osv.dev:443`, plus
 `svelte.dev:443` only for author refresh. No redirect, fallback, extra origin or producer-side
-parser is allowed. Its terminal authenticated Phase 2 receipt binds both phase identities,
+lock/docs parser is allowed. The single narrow exception is bounded Egress OSV envelope parsing:
+for each manifest pair, Egress may extract only a strict JSON `next_page_token` from the
+`/v1/querybatch` result or a subsequent `/v1/query` page and construct a follow-up `POST
+https://api.osv.dev/v1/query` body with the immutable manifest ecosystem `npm`, package name,
+version and that exact token. It never takes an origin, package identity or `MAL-` decision from
+an OSV response. The same Phase 2 run records every raw ordered batch/continuation request and
+response; a terminal receipt is issued only after every chain ends without a token. Wave 0
+independently checks exact batch lengths, per-pair token linkage and identity, zero duplicate/cyclic
+tokens, complete terminal chains, strict vulnerability schemas and `mal == 'none'` across every
+page. A `MAL-` advisory on page two is terminal even when page one is clean.
+
+The proposed hard bounds are `<=16` continuation pages per package, `<=256` continuation calls per
+Phase 2 run, `<=4096` printable-ASCII bytes per nonempty token, `<=16 MiB` per batch response,
+`<=8 MiB` per continuation response, `<=64 MiB` total raw OSV response bytes and a monotonic
+Phase 2 deadline. HTTP `200` and identity encoding are required; reject redirects, duplicate JSON
+keys, nonfinite numbers, excessive nesting, conflicting response framing, chunk extensions and
+trailers. Reaching any cap, seeing a non-null token on the final allowed page, or receiving a
+malformed/extra/reordered response refuses Phase 2 with no partial handover. Paired Gate 1 must
+freeze exact limits and token alphabet before implementation. Its terminal authenticated Phase 2 receipt binds both phase identities,
 request-manifest SHA-256 and archive-set digest. Wave 0 independently re-derives the expected set
 from the same verified lock/tree and refuses any missing, extra, duplicate, crossed
 name/version, contradictory locator, integrity mismatch, or archive bytes under another package
@@ -189,7 +214,7 @@ Evidence is classified before acceptance. Exact windows remain open for Gate 1 r
 |---|---|---|
 | Immutable bytes | Git objects, seed-lock bytes, pnpm CLI tarball and dependency archives | Reusable only under the same cryptographic identity, repository/package/seed slot, complete reviewed lock closure, and reviewed bounds. Reuse never supplies missing freshness evidence. |
 | Resolution metadata | tag-ref and annotated-tag answers, package publish times, site signature/date/ancestry, pnpm metadata | Bound to the request/run and acquisition instant. Must satisfy the reviewed maximum age and the existing cooldown/order rules. |
-| Vulnerability evidence | complete OSV batch and continuation answers for exact pnpm-lock name/version pairs | Fresh for the declared run under a separately reviewed maximum age; partial, reordered, or mixed batches fail. `mal` must be `none`. |
+| Vulnerability evidence | complete OSV batch and bounded continuation chains for exact pnpm-lock name/version pairs | Fresh for the declared run under a separately reviewed maximum age; partial, reordered, cyclic, truncated or mixed batches/pages fail. Wave 0 independently recomputes the full chain and `mal` must be `none` on every page. |
 | Live-port evidence | status and body for experimental sections and every derived `llms.txt` slug, including `ai` before output filtering | Fresh for the declared author run only. `independent-rederive` excludes `svelte.dev` and runs `offline_port_check()` on its own verified tree; missing/non-200 author evidence fails acquisition, while content drift keeps existing advisory semantics unless separately changed and reviewed. |
 | Derived evidence | source-resolution digest, inputs digest, inventory, signature audit, manifest/report and verdict | Recomputed from the accepted tuple and bound to purpose, run and exact head. It cannot be transplanted between author and re-derivation sessions. |
 
@@ -283,8 +308,8 @@ external lookup from the consumer.
 | Identity | wrong/missing/duplicate phase request or run; wrong protected base; pre-head evidence relabelled with later head; wrong seed commit/blob/SHA-256, `sv_version` or `refresh_node`; wrong Phase 1 run/digest in Phase 2, Phase 2 manifest SHA-256 or nonce; contradictory repeated field |
 | Anti-mixing | each pairwise author/rederive or Phase 1/2 swap; metadata, OSV, live, pnpm CLI/dependency archive or one repository slot from another valid run; same valid evidence under a different purpose/base/head transition |
 | Five Git repositories | wrong repository slot or commit; non-commit tip; copied commit/root/subtree/blob ID with distinct same-length foreign bytes; collision alarm; object-format mismatch; malformed/excessive parents; parentful positive control; each selected-closure level missing; extra object; duplicate/noncanonically sorted raw tree entries, noncanonical octal mode, `.`, `..`, `.git`, NUL or separator name; `120000` target blob missing or symlink materialized; `160000` dereference/external lookup; producer shallow/metadata; alternates/promisor/replacement/graft dependency; external-only object; local-history traversal beyond reviewed bound |
-| Package archives | strict v9 lock resolution integrity, locator and optional-platform controls; wrong pnpm version, SHA-512 or CLI bytes; expected-set derivation mismatch; missing/extra/duplicate/crossed package archive; wrong name/version/integrity/lock digest; implicit cache/store or network fallback; offline store missing/incomplete or package code executed during preparation; truncated/oversized archive; path escape, duplicate path, special file, link or extraction-limit violation |
-| Freshness | stale/future resolution metadata; publish time after cutoff or site commit date; stale/partial/mixed OSV batch; MAL hit; stale/missing/non-200/mixed live evidence; clock rollback |
+| Package archives | strict v9 lock resolution integrity, locator and optional-platform controls; internal `workspace:`/`link:` positive under verified regular tree and negative for escape, symlink, gitlink, missing/recursive/ambiguous target; wrong pnpm version, SHA-512 or CLI bytes; expected-set derivation mismatch; missing/extra/duplicate/crossed package archive; wrong name/version/integrity/lock digest; implicit cache/store or network fallback; offline store missing/incomplete or package code executed during preparation; truncated/oversized archive; path escape, duplicate path, special file, link or extraction-limit violation |
+| Freshness | stale/future resolution metadata; publish time after cutoff or site commit date; stale/partial/mixed OSV batch or continuation; `MAL-` only on page two; repeated/cyclic/empty/non-string/oversized/control-token, crossed package token, truncated or extra page, page/byte/deadline cap, malformed JSON or HTTP framing; stale/missing/non-200/mixed live evidence; clock rollback |
 | Scratch/custody | producer path or repository metadata; unauthenticated/reused/unknown/revoked transfer reference; non-private `0700` scratch or non-private materialized files; symlinked destination; injected config, shallow state, hooks, credentials or proxy environment |
 | Ordering | one test per sensitive boundary proving correct phase authority, identity, current base/head/transition and freshness are rechecked first; Phase 1 refusal has zero trusted reads; Phase 2 refusal permits only verified inter-phase read/derivation; post-verification mutation before trusted read; existing post-box comparator retains verified baseline and rejects changed bytes |
 | Recovery | refused evidence cannot be supplemented or replayed; cleanup cannot escape scratch; changed head/base/seed/purpose requires a new acquisition; transient retry obeys the eventually reviewed representation, authority, freshness and lifecycle rule |
@@ -302,8 +327,10 @@ Before implementation, resolve the open choices above in pseudocode, review this
 with the proposed R3 fixtures if they have landed, and obtain both security and general reviews under
 the repository's implementation gates. Gate 1 must name the exact consumer API, limits, freshness
 windows, clock, both authenticated handovers and retry/replay lifecycle, package-archive manifest,
-strict v9 lock parser, offline pnpm store ingestion, `box.py`/`egress.py` removal of networked
+strict v9 lock parser, bounded OSV continuation envelope and its exact limits, offline pnpm store ingestion, `box.py`/`egress.py` removal of networked
 `refresh-install`, and error semantics without transferring acquisition ownership from Egress.
+The strict parser design must demonstrate the exact selected lock's internal workspace-link forms
+and their verified-tree closure, with no network archive for internal links.
 The external R3 fixture sheet must be reviewed and linked as a repo-local file before Gate 1 exit,
 or explicitly removed if superseded; its current external SHA is provenance only.
 
