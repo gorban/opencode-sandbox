@@ -193,11 +193,21 @@ reservation explicitly in this index.
      slice its own Gate 1 note.
 - [*] Frontend foundation: Wave 0 steps 1 to 5
   ([prd_m](prd_m.md#wave-0-prove-and-decide), [M3a3](prd_m3a3.md)) — **Frontend foundation Wave 0**:
-  Step 1 (`tools/dashboard/**`, toolchain pins, `.github/workflows/dashboard.yml`) is finishing
-  Gate 2 in PR `#235` (`dashboard-gates`); Steps 2 to 5 (`apps/dashboard/` shared scaffolding
-  listed under the [code home](prd_m3a3.md#code-home), style guide with rule IDs & story review
+  The dashboard tooling and Node pins merged in PR `#235` (`45059092`). The generator overlay tooling
+  merged in PR `#349` (`fab6326b`). The [trusted dashboard runbook](../../tools/dashboard/README.md#trusted-workflow-provenance)
+  merged in PR `#351` (`76197167`), with positive hosted provenance observed. The strict
+  cache-only consumer merged in PR `#358` (`2a74a60d`); its full local Step 2A qualification
+  remains open. Ruleset enrollment
+  and the accepted-job and missing-check hosted probes remain open. Step 2A also awaits the
+  [egress prerequisites](prd_m.md#wave-0-egress-relay), including a reviewed post-Slice-1B
+  tooling follow-up for confined lock review and protected-main orchestration of hosted npm.
+  The existing default-network npm steps must be replaced or disabled before publishing the seed.
+  The browser image build requires a passing confined signature audit of the inventoried local
+  install. Step 2B needs the merged seed and a separate reviewed follow-up for confined Svelte docs
+  acquisition. Steps 2 to 5 (`apps/dashboard/` shared scaffolding listed under the
+  [code home](prd_m3a3.md#code-home), style guide with rule IDs & story review
   checklist, tech-stack spike, frontend foundation finish, and the typed client in
-  `apps/dashboard/src/lib/client/`) are reserved under `wave0-frontend-reserve` (Gate 1 design
+  `apps/dashboard/src/lib/client/`) are reserved here (PR `#319` merged the Gate 1
   [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft
   [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md); operator decided on `2026-12-03` to
   wait for **PRD L1a** Slice 1 `registries-only` proxy rather than take a trusted-fetcher
@@ -227,12 +237,14 @@ reservation explicitly in this index.
   speedups, caching & test tiers** (`ci/prd-o-reserve`, then phase branches after open decisions
   and Gate 1 review). Owns `docs/prds/prd_o*.md` and PRD O CI speedup, caching, and test-tier
   changes in `.github/workflows/pr.yml`, `.github/workflows/ci-baselines.yml`, `tools/ci/run.py`,
-  `tools/ci/toolchain.py`, and `tests/test_ci*.py` (excluding `tests/test_ci_supervisor.py` while
-  PR `#235` is open; other lanes remain free to register new suites in `tools/ci/run.py` and
-  update the matching suite-inventory test in `tests/test_ci.py`). Leaves
-  `tools/ci/sonar-project.properties`, `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`,
-  `.github/workflows/dashboard.yml`, and `tools/dashboard/**` untouched while PR `#235` finishes
-  review; coordinates before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
+  `tools/ci/toolchain.py`, and `tests/test_ci*.py`. PR `#235` has merged; its temporary sequencing
+  hold no longer applies. Other lanes remain free to register
+  new suites in `tools/ci/run.py` and update the matching suite-inventory test in
+  `tests/test_ci.py`. Future edits to `tools/ci/sonar-project.properties`,
+  `tools/ci/supervisor.py`, `tests/test_ci_supervisor.py`, `.github/workflows/dashboard.yml`,
+  and `tools/dashboard/**` require coordination with the dashboard and Sonar owners under their
+  current reservations; this PRD O reservation assigns no new ownership of those paths. Coordinates
+  before touching `tools/ci/core_coverage.py`, `tools/ci/coverage_check.py`,
   `tools/ci/sonar_ci.py`, or shared `mise` pinning ([prd_f](prd_f.md)). Does not alter
   [prd_k](prd_k.md) required-check ownership or the two-workflow Sonar trust boundary.
 - [*] Pinned host tools, per-instance DNS, and local HTTPS
@@ -280,7 +292,7 @@ These gates are in addition to the [Human review gate](../../AGENTS.md#human-rev
 | [prd_j](prd_j.md) | Host configuration and bridge merge tool preferences | proposed; TOML and editor design deferred |
 | [prd_k](prd_k.md) | Contributor checks and repository layout | local CI and documentation PoCs human-approved; hosted qualification and final review open |
 | [prd_l](prd_l.md) | Composable sandbox config, host providers, comm adapters, and orchestrator config MCP | offline spike PoC slice human-approved; external secret isolation ([prd_l1](prd_l1.md)), a common egress relay and credential broker plan ([prd_l1a](prd_l1a.md), proposed 2026-12-01, decisions open), production port, and final review open |
-| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; [delivery order](prd_m.md#delivery-order) proposed, with Wave 0's networked steps (resolve, install, image builds, the generator) and so steps 2 to 5 and the UI streams waiting on the [common egress relay](prd_l1a.md) Slice 1 `registries-only` proxy (`2026-12-03` operator decision: wait for Slice 1 rather than take a trusted-fetcher exception; `oc_egress/` Slice 1A merged in `#305`, Slice 1B `box.py` wiring queued behind PR `#235`); Wave 0 Steps 2–5 Gate 1 [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md) staged; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
+| [prd_m](prd_m.md) | Model telemetry, cross-model orchestration, and a shared SvelteKit control plane | local hub and worker proof merged; Wave 0 Steps 2–5 Gate 1 [walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md) and draft [style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md) merged in `#319`; generator overlay merged in `#349`; trusted dashboard provenance runbook merged in `#351`; Step 2A awaits ruleset enrollment, hosted enforcement probes, and the [Wave 0 egress prerequisites](prd_m.md#wave-0-egress-relay); Step 2B also awaits qualified Svelte docs acquisition; [Tauri desktop](prd_m3b.md) only if its Tauri qualification passes, otherwise [loopback UI first](prd_m3a.md), and either only after the shared frontend qualification; final review open |
 | [prd_n](prd_n.md) | First-class long-running workflows (`workflow@1`), host metrics, zero-authority System-1 + blind-check supervision, non-blocking Human Inbox, and declarative `oc-ui@1` dashboard surfaces | Waves 1A (`#118`), 1B (`#126`), 1C (`#215`), 1D (`#242`), 2A (`#251`), 2B (`#263`), 2C (`#269` + hardening `#276`), and 3A (`#274`) merged on `main`; live statechart-v2 dispatch, N3 surfaces, and human review pending |
 | [prd_o](prd_o.md) | CI build & test duration trends, test-scope expansion (spikes, integration, secret-gated live inference smoke), and deterministic content-hashed GitHub Actions caching | reserved (`[*]`); empirical CI baseline measured (`9b608f43`), ShellCheck direct download landed ([prd_o1](prd_o1.md)), coverage package policy decided ([prd_o2](prd_o2.md)); open decisions, Gate 1 & human review pending |
 | [prd_p](prd_p.md) | Operator-loaded extensions: local unpacked first, discovery and cards later | requirements draft reserved; oc-sandbox target confirmed; manifest details, isolation and extension points need design and review before implementation; human review open |

@@ -218,8 +218,10 @@ In order:
 - [ ] **Step 1: production code home and toolchain pins.** Decided by the operator on
       2026-11-28: the frontend lives in `apps/dashboard/`, which holds the generated project as
       it comes, with the Tauri shell in `src-tauri/` inside it
-      ([prd_m3a3](prd_m3a3.md#code-home)). Still to do in this step: pin Node and Rust
-      ([prd_f](prd_f.md)). Where the daemon modules live is not decided here. It stays with
+      ([prd_m3a3](prd_m3a3.md#code-home)). PR `#235` merged the Node pins and dashboard tooling.
+      Land the Rust pin ([prd_f](prd_f.md)) after the Step 3 shared frontend qualification
+      passes and before the Tauri qualification starts.
+      Where the daemon modules live is not decided here. It stays with
       [prd_k](prd_k.md#later-runtime-layout) and is needed before the Wave 1 daemon port, not
       before steps 2 to 5.
 - [ ] **Step 2: seed the common base** ([prd_m3a3](prd_m3a3.md#skeleton)). Generate the stock
@@ -227,14 +229,25 @@ In order:
       installing, and with async Svelte on; record the pinned command sequence and generator
       manifest from that clean output, assert zero path collision with the already-merged
       `apps/dashboard/src/lib/{contract,fixtures}/` trees, and overlay generator-owned files into
-      `apps/dashboard/`. Resolve the base into a candidate lockfile, review that exact graph under
-      [prd_f](prd_f.md), commit it, and only then install from it. Storybook and `devtools` are
-      not in the base. Nothing is built on it yet. The resolve is a networked step: it waits for
-      the [egress relay](#wave-0-egress-relay) below.
+      `apps/dashboard/`. In Step 2A, resolve without installing, write and validate the stamp
+      under [prd_f](prd_f.md), and use its `before` and exclusions for the R checks. Seal the review,
+      R and input evidence before committing. Verify the committed manifest, `.npmrc`, lock and
+      stamp against the seal and run the protected-base offline lock judge on the committed inputs
+      before the first frozen install. Install with scripts disabled, verify the resulting tree
+      against the reviewed lock, and retain its `app-tree.manifest.json` in private tooling state.
+      Require a passing confined local signature audit bound to that inventory before building
+      the browser image or running other installed package code. Commit `playwright-image.lock`
+      with its deviation entry and run the full trusted dashboard job on the final seed head.
+      Storybook and `devtools` are excluded from the base. Step 2B starts acquisition after
+      the seed merges and its separate Svelte docs follow-up lands and qualifies. Both steps
+      depend on the [egress prerequisites](#wave-0-egress-relay).
 - [ ] **Step 3: tech-stack spike** ([prd_m3b](prd_m3b.md#tech-stack-spike)). Under
       `docs/prds/spikes/`, it reruns the generation and checks it against the manifest. It then
       builds scratch variants on a copy of the base, each with its own frozen lockfile: one for
-      each Storybook framework and one with `devtools`. It runs two sets of checks: the
+      each Storybook framework and one with `devtools`. Before any installed package code runs,
+      verify an inventory and pass the confined signature audit for the base and every distinct
+      variant graph; reuse evidence only for an exact identical graph and immutable installed-tree
+      digest. It runs two sets of checks: the
       [shared frontend qualification](prd_m3a3.md#shared-frontend-qualification), then the
       [Tauri qualification](prd_m3b.md#tauri-qualification). It feeds the
       [shell order](#control-plane-decision) and the
@@ -245,22 +258,22 @@ In order:
       for the [egress relay](#wave-0-egress-relay)), review that exact graph, and
       commit it as the production lockfile. Rerun the shared checks on the promoted project,
       and the full `devtools` isolation checks too if `devtools` was promoted. Add the test
-      harness in two browser engines and the style guide with rule IDs.
+      harness in two browser engines and the style guide with rule IDs. Establish and pass the
+      nonwaivable SG-11.7 release-versus-E2E bundle differential here; Step 5 extends and reruns
+      it over the typed client and real fixture harness.
 - [ ] **Step 5: join the client to the contract** ([prd_m3a3](prd_m3a3.md#order-of-work)). Build
       the typed client and the session-generation fence on the merged contract and fixtures.
       It needs step 4 and the Gap M3.6 merge below, whichever comes later.
 
 Who starts when:
 
-- **Critical path.** Steps 2 to 4 each resolve or install packages, which are networked steps, and
-  they wait for the dashboard slice of the [egress relay](#wave-0-egress-relay) (Slice 1A
-  `oc_egress/` merged in `#305`; Slice 1B `tools/dashboard/box.py` wiring queued behind PR `#235`;
-  operator decided on `2026-12-03` to wait for the `registries-only` slice rather than take an
-  interim trusted-fetcher exception). Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
-  are already merged on `main` (Step 2A generates `sv create` in scratch, captures
-  `GENERATOR.manifest` from clean generator output, asserts zero path collision, and overlays
-  generator-owned files into `apps/dashboard/`). Every later UI stream waits for step 4 or 5.
-  Contract, fixture, design, host, and non-networked Gate 1 / style-guide drafting work do not wait
+- **Critical path.** Networked work in Steps 2 to 4 waits for the applicable
+  [egress prerequisites](#wave-0-egress-relay). The trusted dashboard runbook merged in `#351`
+  (`76197167`), and positive hosted job provenance was observed. Step 2A still requires ruleset
+  enrollment and hosted probes that show the rule accepts the exact trusted job and blocks a PR
+  missing the check. Shared UI contract and fixtures (`apps/dashboard/src/lib/{contract,fixtures}/`)
+  are already merged on `main`. Every later UI stream waits for step 4 or 5. Contract, fixture,
+  design, host, and non-networked Gate 1 / style-guide drafting work can proceed
   ([Wave 0 Steps 2–5 Gate 1 walkthrough](spikes/m/frontend-foundation/WALKTHROUGH.md),
   [draft style guide](spikes/m/frontend-foundation/STYLE_GUIDE.md)).
 - Drafting the style guide can begin during steps 2 and 3. It is finished in step 4.
@@ -282,26 +295,50 @@ In parallel with those steps:
       switching the K1 job and deleting the temporary path.
 
 - [ ] **Common egress relay** ([prd_l1a](prd_l1a.md); operator direction, 2026-12-01). Every
-      networked step of the dashboard lane waits for it: the dependency resolves and installs in
-      steps 2 to 4, refresh-install, and image builds. The dashboard box tool (`tools/dashboard/box.py`, PR #235)
-      refuses these steps until the relay exists, and its boxes then use the relay's
-      `registries-only` policy. The relay is also the network for the opencode agent sandboxes
-      ([prd_i](prd_i.md)), so it is built once for both. It has open decisions and a first spike
-      in [prd_l1a](prd_l1a.md#decisions-and-open-items). Steps that need no network (the scaffold
-      without install, the contract, fixtures, design) do not wait.
+      networked step of the dashboard lane waits for its qualified confinement path. Slice 1B
+      landed in PR `#360` (`336d2df8`), and its recovery landed in PR `#361` (`c24a9c7d`).
+      Slice 1B covers the dashboard box tool's `registries-only` path for npm resolution, frozen
+      and refresh installs, and image builds. The relay is also the network for the opencode agent
+      sandboxes ([prd_i](prd_i.md)), so it is built once for both. It has open decisions and a
+      first spike in [prd_l1a](prd_l1a.md#decisions-and-open-items). Contract, fixture and design
+      work can proceed independently.
+      - **Generator acquisition (Step 2A prerequisite).** Egress owns the separate post-Slice-1B
+        producer and verified cache handover for both pinned tarballs.
+        Wave 0 owns the strict cache-only consumer. Its signal-custody amendment received
+        both reciprocal Gate 1 CLEAR verdicts, and Egress confirmed Wave 0's
+        ownership of the narrow signal helper. The strict cache-only consumer merged in
+        PR `#358` (`2a74a60d`). Before any live Step 2A scaffolding, even without an install,
+        qualify that consumer in the complete local route and qualify the separate producer
+        and its verified cache handover.
+      - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed
+        tools and CI follow-up after Slice 1B. Egress owns the acquisition path and verified
+        handover. Wave 0 owns the review consumers. Qualify local access to npm registry
+        metadata, keys and OSV. Only protected-main orchestration may grant relay access for hosted
+        online review and npm operations. It stages PR objects as data and binds the review to
+        the exact PR head and protected base before hosted install. Qualify hosted npm re-resolution,
+        frozen install and signature audit under confinement, and run hosted `npm ls` offline.
+        Replace or disable the ordinary workflow's default-network npm steps before publishing
+        `dashboard-base`. Runner choice and approval remain open. Use the pinned Node/npm toolchain
+        and exact committed `package.json`, `.npmrc` and `package-lock.json`. Re-resolution applies
+        the validated stamp's `before` and exclusions.
+      - **Confined Svelte docs acquisition (Step 2B).** Land a separate reviewed tooling follow-up
+        after the seed merges. Egress owns acquisition and verified handover, and Wave 0 owns
+        the snapshot and independent re-derivation consumers. Derive the snapshot from the
+        merged seed lock and compare it offline against the exact docs PR head and the
+        independently read second-party verdict digest.
       - [x] **Interim path for the lockfile review (decided 2026-12-03: wait for `PRD L1a`
-            Slice 1 `registries-only` proxy).** What is wrong with running a resolve now: a package
-            manager's own fetches are chosen by third-party registry data. A dependency can be a
-            tarball URL, a git URL or a file or link spec, so "it runs no package code" does not
+            Slice 1 `registries-only` proxy).** At the time, the package manager's fetch destinations
+            came from third-party registry data. A dependency can be a tarball URL, a git URL or
+            a file or link spec, so "it runs no package code" does not
             make the network safe. Registry data **chooses destinations**. The narrowest network
-            `box.py` uses today is none, and a resolve cannot run without network. So until the
-            relay exists it cannot run in a box at all.
-            Two options:
+            `box.py` used then was none, and a resolve could not run without network. A boxed
+            resolve had to wait for the relay.
+            The operator considered two options.
             - **Wait for the relay's `registries-only` slice (chosen 2026-12-03; recommended)** —
-              that slice is exactly the control, and the generator and the installs of steps 3 and
-              4 need it anyway. `oc_egress/` Slice 1A is merged in `#305`; Slice 1B (`box.py`
-              wiring) follows PR `#235`. Every networked step runs in a box with zero trusted-fetcher
-              exception.
+              that slice addressed the destination risk, and the generator and the installs of
+              steps 3 and 4 needed it. `oc_egress/` Slice 1A had merged in `#305`, and Slice 1B
+              (`box.py` wiring) was the remaining relay prerequisite at the time. The decision
+              required every networked step to run in a box without a trusted-fetcher exception.
             - **A trusted-fetcher exception (not chosen)**, recorded as a one-off and not a box: a
               pinned package-manager image with an **empty `HOME`** and no host `~/.npmrc` or other
               host file, the registry pinned, `--package-lock-only --ignore-scripts` (no package
@@ -319,13 +356,15 @@ In parallel with those steps:
               lockfile's tarballs so steps 3 and 4 install offline in `--network none` boxes; the
               prefetch fetches **only the lockfile's `resolved` URLs on the pinned registry host**,
               checks **every integrity hash**, and never follows a redirect off that host. It
-              unblocks the lockfile resolve and review of steps 2 and 4 and, with the prefetch, the
-              installs of steps 3 and 4. It does not unblock the generator, browser downloads or
-              image builds. Pros: starts the lockfile review now. Cons: a package manager runs with
-              network outside the relay; the refusal of non-registry specs narrows but does not
-              remove the residual; extra trusted-side code. Time: 2 to 3 days for the resolve with
-              a package manager that can refuse the specs, or 4 to 6 days with the pre-scan, plus
-              2 to 3 for the prefetch. Neither changes PR #235's refusal.
+              would have unblocked the lockfile resolve and review of steps 2 and 4 and, with the
+              prefetch, the installs of steps 3 and 4. The generator, browser downloads and image
+              builds would still have waited. The trade-off was starting the lockfile review
+              earlier while running a package manager with network outside the relay. Refusing
+              non-registry specs would have reduced the risk and left residual exposure. The
+              exception would have required extra trusted-side code. The estimate was 2 to 3 days
+              for the resolve with a package manager that could refuse the specs, or 4 to 6 days
+              with the pre-scan, plus 2 to 3 for the prefetch. PR #235's refusal applied to both
+              variants.
 - [ ] **Shared UI contract and one fixture set**
       ([Gap M3.6](prd_m3.md#concrete-gaps-and-checkboxes)). Every view stream builds against the
       fixtures and every host stream against the contract. Core contract and fixture files under
@@ -596,5 +635,9 @@ Dependencies owned elsewhere:
   at handoff, scopes managed browser takeover to the arbiter, pairs frames with observed TLS
   evidence, and reserves the full worst-case cost of the selected paid route. The new verification
   cases describe planned evidence for the PoCs and later qualifications.
+
+- Optional product-review evidence for the first visual seed can record the qualified revision
+  and explicit `--cache-only` mode used, along with the expected refusal when a pinned tarball
+  is missing.
 
 - [ ] **Human review**: checked only when the user says so
