@@ -500,16 +500,21 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     # 4. Apply §1.1 point 4 in order. Before committing, 4a resolves the exact candidate lock
     #    without installing and 4b reviews and stamps that graph, performs the confined re-resolve,
     #    offline npm ls and R comparison, and seals all review and R evidence.
-    promoted_intended_tree = capture_closed_immutable_intended_checkpoint_tree()
+    promoted_boundary = define_exact_checkpoint_boundary_policy(
+        name="pre_harness_promoted", expected_devtools_state=mode,
+        expected_mutation_result=exact_storybook_finish_result_recorded_in_manifests(mode))
+    promoted_parent, promoted_parent_tree, promoted_intended_tree = \
+        capture_closed_immutable_intended_checkpoint_tree(promoted_boundary)
     promoted_tree, promoted_bundle, promoted_seal = resolve_review_stamp_compare_and_seal_precommit(
-        promoted_intended_tree)
+        promoted_parent, promoted_boundary, promoted_intended_tree)
     #    Only then does 4c commit the complete frozen intended checkpoint tree, including all
     #    source/config/script/style additions and deletion tombstones plus the reviewed package,
-    #    lock, stamp and manifests. Match the entire Git tree and bundle to the seal, then pass the
-    #    protected-base offline lock judge while that protected base remains current.
-    promoted = commit_reviewed_checkpoint(promoted_tree, promoted_bundle, promoted_seal)
-    require_entire_committed_tree_bundle_and_seal_match(
-        promoted, promoted_tree, promoted_bundle, promoted_seal)
+    #    lock, stamp and manifests. Match the sole parent, entire Git tree and bundle to the seal,
+    #    then pass the protected-base offline lock judge while that protected base remains current.
+    promoted = commit_reviewed_checkpoint(
+        promoted_parent, promoted_boundary, promoted_tree, promoted_bundle, promoted_seal)
+    require_committed_parent_tree_bundle_and_seal_match(
+        promoted, promoted_parent, promoted_tree, promoted_bundle, promoted_seal)
     run_protected_base_offline_lock_judge_and_recheck_base(promoted)
     require_clean_disposable_checkout_of_exact_commit_and_tree(promoted)
     #    From that clean exact checkout, 4d performs the confined frozen install with scripts
@@ -524,12 +529,17 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     require_promoted_shared_checks(promoted)
     if mode == devtools_promoted and not run_all_7_devtools_checks(promoted):
         rollback = prepare_devtools_rollback_inputs(mode)
-        rollback_intended_tree = capture_closed_immutable_intended_checkpoint_tree()
+        rollback_boundary = define_exact_checkpoint_boundary_policy(
+            name="pre_harness_devtools_rollback", expected_devtools_state="absent",
+            expected_mutation_result=exact_storybook_only_rollback_result(rollback))
+        rollback_parent, rollback_parent_tree, rollback_intended_tree = \
+            capture_closed_immutable_intended_checkpoint_tree(rollback_boundary)
         rollback_tree, rollback_bundle, rollback_seal = resolve_review_stamp_compare_and_seal_precommit(
-            rollback_intended_tree)
-        promoted = commit_reviewed_checkpoint(rollback_tree, rollback_bundle, rollback_seal)
-        require_entire_committed_tree_bundle_and_seal_match(
-            promoted, rollback_tree, rollback_bundle, rollback_seal)
+            rollback_parent, rollback_boundary, rollback_intended_tree)
+        promoted = commit_reviewed_checkpoint(
+            rollback_parent, rollback_boundary, rollback_tree, rollback_bundle, rollback_seal)
+        require_committed_parent_tree_bundle_and_seal_match(
+            promoted, rollback_parent, rollback_tree, rollback_bundle, rollback_seal)
         run_protected_base_offline_lock_judge_and_recheck_base(promoted)
         require_clean_disposable_checkout_of_exact_commit_and_tree(promoted)
         install_inventory_signature_and_browser_pairing_postcommit(
@@ -549,14 +559,19 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     # 7. Step 6 changes the final graph, so repeat 4a-4b before its commit even if evidence might
     #    later prove an identical graph. Resolve, review, stamp, re-resolve, run offline npm ls and
     #    the R comparator, and seal the exact final package, lock, stamp, manifest and policy inputs.
-    step6_intended_tree = capture_closed_immutable_intended_checkpoint_tree()
+    step6_boundary = define_exact_checkpoint_boundary_policy(
+        name="final_step6_candidate", expected_devtools_state=mode,
+        expected_mutation_result=exact_step6_foundation_result(mode))
+    step6_parent, step6_parent_tree, step6_intended_tree = \
+        capture_closed_immutable_intended_checkpoint_tree(step6_boundary)
     candidate_tree, candidate_bundle, candidate_seal = resolve_review_stamp_compare_and_seal_precommit(
-        step6_intended_tree)
+        step6_parent, step6_boundary, step6_intended_tree)
     #    Apply 4c to those reviewed inputs, then bind every subsequent action to a clean disposable
     #    checkout of the exact committed candidate and tree.
-    candidate = commit_reviewed_checkpoint(candidate_tree, candidate_bundle, candidate_seal)
-    require_entire_committed_tree_bundle_and_seal_match(
-        candidate, candidate_tree, candidate_bundle, candidate_seal)
+    candidate = commit_reviewed_checkpoint(
+        step6_parent, step6_boundary, candidate_tree, candidate_bundle, candidate_seal)
+    require_committed_parent_tree_bundle_and_seal_match(
+        candidate, step6_parent, candidate_tree, candidate_bundle, candidate_seal)
     run_protected_base_offline_lock_judge_and_recheck_base(candidate)
     require_clean_disposable_checkout_of_exact_commit_and_tree(candidate)
     #    Apply 4d before any final devtools or production check.
@@ -564,12 +579,17 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
         candidate, candidate_bundle, candidate_seal)
     if mode == devtools_promoted and not verify_or_rerun_all_7_devtools_checks(candidate):
         rollback = prepare_devtools_rollback_inputs(mode)
-        rollback_intended_tree = capture_closed_immutable_intended_checkpoint_tree()
+        rollback_boundary = define_exact_checkpoint_boundary_policy(
+            name="final_devtools_rollback", expected_devtools_state="absent",
+            expected_mutation_result=exact_final_storybook_only_rollback_result(rollback))
+        rollback_parent, rollback_parent_tree, rollback_intended_tree = \
+            capture_closed_immutable_intended_checkpoint_tree(rollback_boundary)
         rollback_tree, rollback_bundle, rollback_seal = resolve_review_stamp_compare_and_seal_precommit(
-            rollback_intended_tree)
-        candidate = commit_reviewed_checkpoint(rollback_tree, rollback_bundle, rollback_seal)
-        require_entire_committed_tree_bundle_and_seal_match(
-            candidate, rollback_tree, rollback_bundle, rollback_seal)
+            rollback_parent, rollback_boundary, rollback_intended_tree)
+        candidate = commit_reviewed_checkpoint(
+            rollback_parent, rollback_boundary, rollback_tree, rollback_bundle, rollback_seal)
+        require_committed_parent_tree_bundle_and_seal_match(
+            candidate, rollback_parent, rollback_tree, rollback_bundle, rollback_seal)
         run_protected_base_offline_lock_judge_and_recheck_base(candidate)
         require_clean_disposable_checkout_of_exact_commit_and_tree(candidate)
         install_inventory_signature_and_browser_pairing_postcommit(
@@ -580,21 +600,42 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
     require_shared_checks_and_production_foundation_checks(candidate)
     require_current_base_trusted_dashboard_receipt(candidate)
 
-procedure capture_closed_immutable_intended_checkpoint_tree():
-    prior_tree = read_exact_prior_committed_tree()
-    # Close the intended source set against that complete prior tree and only the approved generator,
-    # recorded departure, Step 6 or rollback edits at this boundary. The manifest covers every path,
-    # byte, file type and mode; removed devtools or other paths are explicit tombstones. Refuse ignored,
-    # untracked, staged or working-tree additions/changes/deletions absent from that closed manifest.
-    approved_changes = enumerate_exact_approved_checkpoint_changes_including_tombstones(
-        storybook_output_and_config, devtools_config_imports_dependencies_and_deletions,
-        finish_manifest_and_deviation_register, step6_harness_and_eslint_sources,
-        build_sg_11_7_contract_scripts_and_promoted_style_sources)
-    path_manifest = close_complete_path_manifest(prior_tree, approved_changes)
-    require_no_paths_or_changes_outside_manifest(path_manifest)
-    return freeze_complete_intended_tree(prior_tree, path_manifest)
+procedure define_exact_checkpoint_boundary_policy(name, expected_devtools_state,
+                                                   expected_mutation_result):
+    require(name in ["pre_harness_promoted", "pre_harness_devtools_rollback",
+                     "final_step6_candidate", "final_devtools_rollback"])
+    return freeze_boundary_policy(name, expected_devtools_state, expected_mutation_result)
 
-procedure resolve_review_stamp_compare_and_seal_precommit(intended_tree):
+procedure capture_closed_immutable_intended_checkpoint_tree(boundary_policy):
+    prior_commit = read_exact_prior_commit_identity()
+    prior_tree = read_exact_tree_of_commit(prior_commit)
+    require_commit_has_exact_tree(prior_commit, prior_tree)
+    # Derive a closed result for this boundary only. The policy names the expected concrete mutation
+    # result and desired devtools state; it cannot authorize another boundary's change group.
+    approved_changes = derive_exact_allowed_path_results(boundary_policy, prior_commit, prior_tree):
+        case "pre_harness_promoted":
+            allow_only(storybook_output_and_config, finish_manifest_and_deviation_register)
+        case "pre_harness_devtools_rollback":
+            allow_only(devtools_config_import_dependency_tombstones,
+                       storybook_only_lock_and_finish_record_reconciliation)
+        case "final_step6_candidate":
+            allow_only(step6_harness_and_eslint_sources,
+                       build_sg_11_7_contract_scripts_and_promoted_style_sources)
+        case "final_devtools_rollback":
+            allow_only(devtools_config_import_dependency_tombstones,
+                       final_storybook_only_lock_and_finish_record_reconciliation)
+        otherwise:
+            refuse_unknown_boundary()
+    require_exact_expected_mutation_result(approved_changes, boundary_policy.expected_mutation_result)
+    require_exact_devtools_state(approved_changes, boundary_policy.expected_devtools_state)
+    # The complete manifest covers every path, byte, type and mode; removals are explicit tombstones.
+    # Refuse ignored, untracked, staged or working-tree changes absent from this boundary's manifest.
+    path_manifest = close_complete_path_manifest(prior_commit, prior_tree, approved_changes)
+    require_no_paths_or_changes_outside_manifest(path_manifest)
+    intended_tree = freeze_complete_intended_tree(prior_commit, prior_tree, path_manifest)
+    return prior_commit, prior_tree, intended_tree
+
+procedure resolve_review_stamp_compare_and_seal_precommit(prior_commit, boundary_policy, intended_tree):
     checkpoint_source_inputs = select_exact_tree_entries(intended_tree, paths=[
         "apps/dashboard/package.json", "apps/dashboard/.npmrc",
         "apps/dashboard/package-lock.json", "apps/dashboard/GENERATOR.manifest",
@@ -619,14 +660,23 @@ procedure resolve_review_stamp_compare_and_seal_precommit(intended_tree):
     reviewed_tree = replace_exact_dependency_entries(intended_tree, reviewed_bundle,
                                                       allowed_paths=lock_and_stamp_paths_only)
     require_closed_tree_manifest_with_no_extra_paths(reviewed_tree)
-    seal = seal_review_and_r_evidence(reviewed_tree, reviewed_bundle, local_review, r_evidence)
+    seal = seal_review_and_r_evidence(prior_commit, boundary_policy, reviewed_tree,
+                                     reviewed_bundle, local_review, r_evidence)
     return reviewed_tree, reviewed_bundle, seal
 
-procedure commit_reviewed_checkpoint(reviewed_tree, reviewed_bundle, seal):
+procedure commit_reviewed_checkpoint(prior_commit, boundary_policy, reviewed_tree, reviewed_bundle, seal):
     # §1.1 4c: create the commit solely from the frozen complete tree, including Storybook output,
     # devtools additions or tombstones, finish records, and every Step 6 source/config/script/style
-    # path plus the reviewed dependency bundle. Do not reread any ambient workspace path.
-    return commit_exact_checkpoint_tree(reviewed_tree, reviewed_bundle, seal)
+    # path plus the reviewed dependency bundle. Use exactly prior_commit as the sole parent and do not
+    # reread any ambient workspace path.
+    return commit_exact_checkpoint_tree(parent=prior_commit, boundary_policy=boundary_policy,
+                                        tree=reviewed_tree, bundle=reviewed_bundle, seal=seal)
+
+procedure require_committed_parent_tree_bundle_and_seal_match(checkpoint, prior_commit,
+                                                               reviewed_tree, reviewed_bundle, seal):
+    require_exact_ordered_parents(checkpoint, [prior_commit])
+    require_exact_git_tree_identity(checkpoint, reviewed_tree)
+    require_committed_bundle_matches_tree_and_seal(checkpoint, reviewed_bundle, seal)
 
 procedure install_inventory_signature_and_browser_pairing_postcommit(checkpoint, reviewed_bundle, seal):
     # §1.1 4d: consume only blobs already matched to the same bundle and seal in the verified
