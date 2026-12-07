@@ -897,7 +897,13 @@ there is **exactly one TypeScript frame parser and semantic layer**. `decode.ts`
 second JSON scanner or inline semantic rule table; every transport passes raw `Uint8Array` bytes
 (already length-capped while streaming using `$lib/contract/schema/index.json` `limits`:
 `request_bytes: 20480`, `response_bytes: 262144`, `event_bytes: 65536`; cursor cap `512` bytes) into
-`decodeFrame`:
+`decodeFrame`. The committed full schema fixes `contract` to `oc.dashboard@1`, so its guard would
+reject a different contract before the client could classify a correlated version mismatch. First
+check only the correlation envelope with the committed schema's field constraints, then correlate
+and classify the version; apply the full dispatch schema and semantic layer only to a matching
+version. This narrow shape check is not another JSON parser or payload semantic rule table.
+Every incoming response or event has a current session from `open()` or `signIn()`; its caller must
+pass that expected session. Missing caller context retires rather than skipping the echo check:
 
 ```text
 import { parseFrame } from '$lib/contract/parse';
@@ -914,26 +920,55 @@ function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, ma
         raise ProtocolError(parsedResult.code, parsedResult.reason)
     parsed = parsedResult.value
 
-    # 2. Match the expected envelope kind and resolve the dispatch ref and guard.
-    if parsed.kind != expectedKind:
+    # 2. Match the expected envelope kind and identify the pending response request.
+    if !is_plain_json_object(parsed) or parsed.kind != expectedKind:
         raise ProtocolError("FRAME_INVALID", "kind")
     requestOp = undefined
     if expectedKind == "response":
         if pendingRequest == null:
             raise ProtocolError("FRAME_INVALID", "unmatched_response")
         requestOp = pendingRequest.op
+    if expectedKind == "response" or expectedKind == "event":
+        if expectedSession == null:
+            raise MissingExpectedSession()         # current caller MUST retire() immediately
 
-    # Dispatch keys must be strings and own keys of the selected index table.
+    # 3. Validate the correlation envelope without imposing the contract-id const or
+    #    current minor pin. Reuse the committed schema field constraints: plain object;
+    #    kind; contract as a JSON string; minor as an integer in 0..99; response/request
+    #    id matching frame_id; an exact session object with a valid read_session_id and
+    #    safe positive session_generation; and a typed dispatch selector (request.op or
+    #    event.event string, response.ok boolean). Missing or malformed envelope fields,
+    #    or extra session fields, are FRAME_INVALID. Do not inspect payload yet.
+    if !valid_schema_derived_correlation_envelope(parsed, expectedKind):
+        raise ProtocolError("FRAME_INVALID", "envelope")
+
+    # 4. Correlate the strictly checked envelope before any version classification.
+    if expectedKind == "response" and parsed.id != pendingRequest.id:
+        raise ResponseIdMismatch()                 # current caller MUST retire() immediately
+    if expectedSession != null and !deep_equal(parsed.session, expectedSession):
+        raise SessionEchoMismatch()                # current caller MUST retire() immediately
+
+    # 5. Exact contract & minor pin check (no skew tolerance per DP-02). A correctly
+    #    correlated, well-shaped envelope with a different version reaches this branch
+    #    even though the full current-version schema has a fixed contract-id const.
+    if parsed.contract != schemaIndex.contract or parsed.minor != schemaIndex.minor:
+        raise ProtocolError("CONTRACT_MISMATCH", "version")
+
+    # 6. Resolve dispatch for a matching-version frame. Keys must be own keys of the
+    #    selected committed index table; unknown operations/events are FRAME_INVALID.
     # - request:  ref = schemaIndex.dispatch.requests[parsed.op],  guard = guardFor(requestGuards, parsed.op)
     # - response (ok === true):  ref = schemaIndex.dispatch.responses[requestOp], guard = guardFor(responseGuards, requestOp)
     # - response (ok === false): ref = schemaIndex.dispatch.errors,               guard = errorGuard
     # - event:    ref = schemaIndex.dispatch.events[parsed.event], guard = guardFor(eventGuards, parsed.event)
-    (ref, guard) = resolve_dispatch_and_guard(parsed, expectedKind, requestOp)
+    try:
+        (ref, guard) = resolve_dispatch_and_guard(parsed, expectedKind, requestOp)
+    except:
+        raise ProtocolError("FRAME_INVALID", "dispatch")
     if ref == null:
         raise ProtocolError("FRAME_INVALID", "dispatch")
 
-    # 3. Single schema + full semantic validation via $lib/contract/semantic.ts:validateFrame
-    #    Runs Ajv standalone guard FIRST, then the complete semantic.ts rule table.
+    # 7. Single full schema + semantic validation via $lib/contract/semantic.ts:validateFrame.
+    #    Ajv standalone guard runs first, then the complete semantic.ts rule table.
     #    Error reply validation requires the op of the caller's pending request.
     try:
         semResult = validateFrame(parsed, ref, requestOp, (_ref, frame) => guard(frame))
@@ -941,32 +976,35 @@ function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, ma
         raise ProtocolError("FRAME_INVALID", "validation")
     if !semResult.ok:
         raise ProtocolError(semResult.code, semResult.rule)
-
-    # 4. Correlate the schema-valid reply and check the session echo before classifying
-    #    any envelope version mismatch.
-    if expectedKind == "response" and parsed.id != pendingRequest.id:
-        raise ResponseIdMismatch()                 # current caller MUST retire() immediately
-    if expectedSession != null and !deep_equal(parsed.session, expectedSession):
-        raise SessionEchoMismatch()                # current caller MUST retire() immediately
-
-    # 5. Exact contract & minor pin check (no skew tolerance per DP-02), only after
-    #    request/session correlation has succeeded.
-    if parsed.contract != schemaIndex.contract or parsed.minor != schemaIndex.minor:
-        raise ProtocolError("CONTRACT_MISMATCH", "version")
     return parsed
 ```
 
 Check the captured generation before acting when any await settles, including `open()`,
 `signIn()`, a request, or a stream read, whether it yields a frame, a non-frame signal, or a
-failure. For reads also check the captured link and fetch ticket. Recheck after retry or reconnect
-waits before continuing a command attempt or reconnecting the stream. Discard superseded outcomes
+failure. The caller checks captured generation and link before invoking `decodeFrame` and before
+acting on any decoder error; a stale frame cannot retire the current session. For reads also check
+the captured link and fetch ticket. Recheck after retry or reconnect waits before continuing a
+command attempt or reconnecting the stream. Discard superseded outcomes
 before they can change state, including retirement. A current malformed view-query reply
-(including a missing or invalid ID) follows the invalid-frame rule: reject it whole, show
-"data unavailable", and fail the query as `PROTOCOL_ERROR` without retry. A current valid reply
-with a mismatched ID or session echo retires immediately. The successful `events.subscribe`
-acknowledgement is the `stream.open` event in `schemaIndex.dispatch.events`.
-After startup, a current correlated response or current event that raises `CONTRACT_MISMATCH` also
-retires the session immediately before any payload is used or another read/retry is attempted.
+(including a missing or invalid ID, malformed version field, or malformed session) follows the
+invalid-frame rule: reject it whole, show "data unavailable", and fail the query as
+`PROTOCOL_ERROR` without retry. A current valid reply
+with a mismatched ID or session echo retires immediately, even if its version also differs. A
+same-version frame with a malformed payload fails the full schema as `FRAME_INVALID`. The
+successful `events.subscribe` acknowledgement is the `stream.open` event in
+`schemaIndex.dispatch.events`.
+After startup, a current correlated response or current event with a strictly checked envelope
+that raises `CONTRACT_MISMATCH` also retires the session immediately before any payload is used
+or another read/retry is attempted. Negative controls cover a current, well-shaped
+different-contract response and a current event (`CONTRACT_MISMATCH` and retirement); a wrong-ID
+or wrong-session response that also has a different contract (correlation mismatch and retirement
+first); malformed contract, minor, ID or
+session fields (`FRAME_INVALID`); an incoming response/event without an expected session
+(fail closed and retire); a wrong-session event with an unknown but typed event selector
+(session mismatch and retirement first); a current different-version event with a newly introduced,
+typed event selector (`CONTRACT_MISMATCH` and retirement); a matching-version unknown event selector
+or malformed payload (`FRAME_INVALID`); and a stale generation/link with any of those frames (no
+current-session retirement).
 
 #### B. Shared session handshake, fence, stale-join reads, commands, and event pump (`fence.ts`, `query-cache.ts`, `client.ts`)
 
