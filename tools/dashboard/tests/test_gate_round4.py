@@ -396,6 +396,7 @@ class NoTagLookupOption(unittest.TestCase):
         (self.top / 'tree' / 'tools' / 'dashboard').mkdir(parents=True)
         (self.top / 'tree' / gate.WORKFLOW_PATH).write_text(GOOD)
         (self.top / 'tree' / gate.TRUSTED_PATH).write_text(TRUSTED)
+        (self.top / 'tree' / gate.CI_BASELINES_PATH).write_bytes(gate_support.CI_BASELINES)
         for name, text in (('d', GOOD), ('t', TRUSTED)):
             (self.top / 'tpl' / name).write_text(gate.mask_workflow(text)[0])      # base's templates
         (self.top / 'tree' / gate.TEMPLATE_PATH).write_text(gate.mask_workflow(GOOD)[0])           # head's copies equal them
