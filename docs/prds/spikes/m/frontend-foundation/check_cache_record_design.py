@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check the reviewed cache-record walkthrough's security-critical commitments.
 
-This is a documentation regression probe, not an implementation judge. Pass an old
-copy of the walkthrough with --document to show which commitments it lacked.
+This is a documentation regression probe, not an implementation judge. Pipe an old
+copy of the walkthrough with --stdin to show which commitments it lacked.
 """
 
 import argparse
@@ -68,9 +68,15 @@ def check(document: str) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--document", type=Path, default=Path(__file__).with_name("CACHE_ONLY_RECORD_JUDGE.md"))
+    parser.add_argument("--stdin", action="store_true", help="check a document supplied on standard input")
     args = parser.parse_args()
-    missing = check(args.document.read_text(encoding="utf-8"))
+    if args.stdin:
+        document = sys.stdin.read(1_048_577)
+        if len(document) > 1_048_576:
+            parser.error("document exceeds 1,048,576 characters")
+    else:
+        document = Path(__file__).with_name("CACHE_ONLY_RECORD_JUDGE.md").read_text(encoding="utf-8")
+    missing = check(document)
     for name in missing:
         print(f"missing design commitment: {name}")
     if missing:
