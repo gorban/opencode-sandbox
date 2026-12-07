@@ -33,10 +33,9 @@ In scope:
 
 Out of scope at this phase:
 
-- Moving existing Chromium launches into the app: the embedded `Browser` tab, the PiP Browser
-  Wall and the CDP arbiter ([Gap M3.4](prd_m3.md#concrete-gaps-and-checkboxes)). The shell keeps
-  a labelled, hidden-by-default slot for them so adding them later does not reflow the
-  information architecture.
+- Implementing embedded Chromium, the PiP Browser Wall and the CDP arbiter
+  ([Gap M3.4](prd_m3.md#concrete-gaps-and-checkboxes)). The design supplement places
+  Browser destinations in the canonical mockup.
 - M3.1 projection, daemon authentication and Tauri bridge implementation (other reservations).
 
 ## Users and primary jobs
@@ -201,8 +200,9 @@ Added on 2026-11-28. The [locked design](spikes/m/dashboard-design/DESIGN.md) co
 The operator treats that design as a UX mockup: the target for look and feel, not an
 implementation guide. The build matches it and follows the
 [style guide](prd_m3a3.md#style-guide) for how.
-The screens below are missing. They extend the locked system: its tokens, trust vocabulary, tiers
-and components stay as they are. This is a Wave 0 item in the
+The screens below extend the locked design system. Keep the tokens, trust vocabulary,
+security tiers, and anti-spoofing components fixed. Apply the approved shell and navigation
+changes in the council brief. This is a Wave 0 item in the
 [delivery order](prd_m.md#delivery-order).
 
 - [ ] **Workflow list.** Available workflows and active runs, with owner, status and the run
@@ -220,10 +220,12 @@ and components stay as they are. This is a Wave 0 item in the
 - [ ] **Settings.** Effective values with their source, provider instances and their state, and
       the form editor for non-secret settings, if the
       [configuration editing decision](prd_j.md#later-configuration-and-editor) chooses it.
-- [ ] **Browser view.** The observe-only view of a sandbox's browser: the confined frame, the
-      sanitised address, and the connection badge while internal HTTPS is not in place
+- [ ] **Browser views.** Show live observation and saved captures in sandbox context, with
+      the confined live frame, sanitised address, and connection badge reflecting observed TLS
       ([M3 §5](prd_m3.md#5-unified-embedded-sandbox-browser-views-opt-in-zero-separate-chrome-windows)).
-      It is a Wave 2 gate in the [delivery order](prd_m.md#wave-2-widen).
+      Show saved captures across sandboxes in a workspace Browser destination. The canonical
+      mockup includes both entry points. The live viewer is a Wave 2 gate in the
+      [delivery order](prd_m.md#wave-2-widen).
 - [ ] **Secret entry.** The operator-only surface for entering a secret, with the slot it fills,
       who asked, and the set or not-set state afterwards. It uses the security frame and is
       hidden from the agent bridge.
@@ -236,8 +238,9 @@ and components stay as they are. This is a Wave 0 item in the
 - [x] **Process for the supplement.** Decided by the operator on 2026-11-28: a council round
       for the workflow screens, and one design for the rest. Time estimates are rough.
   - **Workflow list, workflow definition and workflow run: a full council round.** Independent
-    attempts where the design is least settled. Every attempt extends the locked system and may
-    not change its tokens, trust vocabulary, tiers or components, which guards against drift.
+    attempts where the design is least settled. Every attempt preserves the locked tokens,
+    trust vocabulary, tiers and anti-spoofing components while applying the approved navigation
+    changes.
     These three screens are the ones Wave 1 needs, so this round runs first. ~4–6 days.
   - **Change review, settings, secret entry and the browser view: one detailed design extending
     the locked system**, with operator review and an audit. Their layout mostly follows from

@@ -7,10 +7,18 @@ mockup. Show other planned interactions where they fit in that same shell.
 
 ## Carry forward from V0
 
-Use the [locked dashboard](../DESIGN.md) as V0. Carry forward its shell, components, tokens and trust
-vocabulary, plus the accepted human feedback, except for the changes approved for this pass. Offer
-to serve V0 as a reference-only attempt. Give each designer the same reference and keep V0 outside
-blind scoring. Compare equivalent states using the same busy fixture before scoring. Record what
+Use the [locked dashboard](../DESIGN.md) as V0. Carry forward accepted human feedback and apply
+the approved shell and navigation changes below. Keep V0's tokens, trust vocabulary, Tier A/B/C
+separation, and anti-spoofing components fixed. Preserve authored wells (`.well`),
+bidirectional text isolation, trusted control styles, security frames (`.secframe`),
+`data-agent-hidden`, `data-agent-confirm`,
+the strict self-hosted Content Security Policy including `style-src 'self'`, and the exclusion
+of private identifiers from URLs.
+
+Offer to serve V0 as a reference-only attempt. Give each designer the same reference and keep V0
+outside blind scoring. External designers receive only the anonymized V0 copy, with synthetic
+fixtures and representative attribution in place of personal credit and real repository
+identifiers. Compare equivalent states using the same busy fixture before scoring. Record what
 changed against V0, which decision authorized it, and any requirement the attempt missed. If
 instructions collide, resolve the conflict with the operator before kickoff. Keep, merge or kill
 can select a V0 facet.
@@ -39,11 +47,14 @@ the pinned Orchestrator and project groupings visible while collapsing unmatched
 - Settings contains Extensions and operator-only Secret Entry. Use PRD P's
   [metadata and discovery design](../../../../prd_p.md#metadata-and-discovery-design) for local
   extension search, preview, registration management and the discovery specimen. Package-authored
-  metadata has provenance distinct from host-reported validation and status.
+  metadata has provenance distinct from host-reported validation and status. Extensions have no
+  secret or approval capabilities. Secret Entry uses the security frame and `data-agent-hidden`.
+  Only an operator action opens it.
 - Show live observation and saved captures inside the sandbox Browser, and saved captures across
-  sandboxes in the workspace Browser. Distinguish a live, disconnected or stopped session from an
-  artifact. Show source, stage and time for saved captures and link a handoff capture to the
-  relevant completed-step checkpoint.
+  sandboxes in the workspace Browser. The live viewer is observe-only within a confined frame,
+  with a sanitised address and a connection badge reflecting observed TLS. Distinguish a live,
+  disconnected or stopped session from an artifact. Show source, stage and time for saved
+  captures and link a handoff capture to the relevant completed-step checkpoint.
 
 ## Clickable workflow journey
 

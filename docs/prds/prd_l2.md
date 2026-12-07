@@ -110,8 +110,9 @@ workflow read subcommand. Inspection commands such as `worker list` retain
 their own `--json` option. Misplaced or invalid options, such as
 `oc-sandbox -o json workflow list` and `oc-sandbox workflow -o json list`,
 exit 2 before config or credential reads and before launching the orchestrator.
-Both formats render the same daemon-authorized, redacted data. Write JSON
-results to stdout and diagnostics to stderr.
+Both formats render the same daemon-authorized, redacted data. Write results
+to stdout and diagnostics to stderr. Escape control characters in authored
+fields so plain output cannot emit terminal control sequences.
 
 Plain text and JSON cover the current headless CLI scope. See
 [M3a](prd_m3a.md#dashboard-and-headless-cli) for dashboard collaboration and
@@ -158,7 +159,7 @@ separately reviewed release after users have a migration path.
 | `-d` without `-i` | `installation teardown`, including the host bridge and all local instances. |
 | `-d -a [-y]` | Add `--purge` and optional `--yes` to the correct removal scope. |
 | `-h` | `-h`, `--help`, or positional `help` at each command level. |
-| `-o` at the root | `oc-sandbox -o` and `oc-sandbox --orchestrator` are equivalent launch forms alongside `orchestrate`. |
+| Planned root aliases | `oc-sandbox -o` and `oc-sandbox --orchestrator` are equivalent standalone launch forms alongside `orchestrate`. |
 | Preview `openai accept` | Attended pytest scenario, outside the product grammar. |
 
 For canonical teardown, show the complete removal scope and obtain approval

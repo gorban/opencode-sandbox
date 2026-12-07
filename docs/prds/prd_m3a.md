@@ -82,7 +82,8 @@ explicit handlers.
 
 ## Dashboard and headless CLI
 
-The dashboard uses the [UI SDK plan](prd_m3a2.md) for operator and agent collaboration.
+The [UI SDK plan](prd_m3a2.md) guides dashboard collaboration between operators and agents.
+It leaves bridge and component primitive adoption subject to the Wave 0 decisions.
 Headless workflow inspection uses the [CLI's plain-text and JSON output](prd_l2.md#read-only-workflow-output),
 with the daemon authorizing the data in either format. Consider Svelte custom renderers for a
 future live, keyboard-driven terminal UI (TUI).

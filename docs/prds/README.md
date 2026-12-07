@@ -150,8 +150,9 @@ reservation explicitly in this index.
   design supplement, the locked mockup as the visual reference, and the separate frontend foundation
   and shared contract reservations. The
   [workflow design council brief](spikes/m/dashboard-design/brief/WORKFLOW_DESIGN_COUNCIL.md)
-  records the design slice. The 2026-12-01 [egress-relay additions](prd_l1a.md) still await
-  **Dashboard design** review. The **PRD M coordination** acknowledgment remains open.
+  records the design slice. The remaining Delivery planning edits to M3a, M3a2 and N3 §4,
+  and the 2026-12-01 [egress-relay additions](prd_l1a.md), still await **Dashboard design** review.
+  The **PRD M coordination** acknowledgment remains open.
   Acknowledged with challenges: **PRD N workflows & supervision** (N0 reciprocal review,
   `agy/prd-n-wave0-gate1`; commit recorded when it lands). The challenges below are for one
   paired Delivery planning change to `prd_n` and `prd_m`, and stay open until it lands. PRD N did
