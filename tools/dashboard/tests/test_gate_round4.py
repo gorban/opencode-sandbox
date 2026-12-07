@@ -30,6 +30,13 @@ GOOD = good_dashboard_yml()
 IND = '          '          # the indent of a run line inside the block scalar of both files
 
 
+def next_shape(text, trusted=False):
+    """PR1's transitional next-template shape: insert cache-record after register without changing live/current fixtures."""
+    old = gate.trusted_judge_line('register') if trusted else gate.judge_line('base', 'register')
+    new = gate.trusted_judge_line('cache-record') if trusted else gate.judge_line('base', 'cache-record')
+    return text.replace(old, old + '\n' + IND + new, 1) if text.count(old) == 1 else text
+
+
 # ---------------------------------------------------------------------------------------
 # The three routes a template and its workflow take to judgment
 # ---------------------------------------------------------------------------------------
@@ -39,7 +46,7 @@ def trusted_routes(text):
     `.next` holding the candidate (base's template and head's workflow unchanged), which is shape-judged only. `pr2`: base already
     accepts the candidate as its `.next` template and head's workflow is equal to it."""
     good_masked = gate.mask_workflow(TRUSTED)[0]
-    bad_masked = gate.mask_workflow(text)[0]
+    bad_masked = gate.mask_workflow(next_shape(text, trusted=True))[0]
     path, nxt = gate.TRUSTED_TEMPLATE_PATH, gate.TRUSTED_TEMPLATE_PATH + '.next'
     out = {}
     rep = gate.Report()
@@ -58,11 +65,12 @@ def trusted_routes(text):
 
 def dashboard_routes(text):
     good_masked = gate.mask_workflow(GOOD)[0]
-    bad_masked = gate.mask_workflow(text)[0]
+    candidate_masked = gate.mask_workflow(text)[0]
+    bad_masked = gate.mask_workflow(next_shape(text))[0]
     path, nxt = gate.TEMPLATE_PATH, gate.TEMPLATE_PATH + '.next'
     out = {}
     rep = gate.Report()
-    gate.check_workflow_pin(gate.MemTree({gate.WORKFLOW_PATH: text}), rep, bad_masked, skip_tags=True)
+    gate.check_workflow_pin(gate.MemTree({gate.WORKFLOW_PATH: text}), rep, candidate_masked, skip_tags=True)
     out['file'] = rep
     rep = gate.Report()
     gate.check_workflow_pin(gate.MemTree({gate.WORKFLOW_PATH: GOOD, path: good_masked, nxt: bad_masked}), rep,

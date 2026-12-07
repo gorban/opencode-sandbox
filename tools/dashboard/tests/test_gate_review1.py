@@ -27,6 +27,16 @@ GOOD = good_dashboard_yml()
 TRUSTED = good_trusted_yml()
 
 
+def next_dashboard(text):
+    old = gate.judge_line('base', 'register')
+    return text.replace(old, old + '\n          ' + gate.judge_line('base', 'cache-record'), 1)
+
+
+def next_trusted(text):
+    old = gate.trusted_judge_line('register')
+    return text.replace(old, old + '\n          ' + gate.trusted_judge_line('cache-record'), 1)
+
+
 def load(name):
     return json.loads((FIX / name).read_text())
 
@@ -359,7 +369,7 @@ class TemplatePins(unittest.TestCase):
         return rep
 
     def test_current_and_next_templates_are_both_accepted(self):
-        newer = GOOD.replace('timeout-minutes: 5', 'timeout-minutes: 6')
+        newer = next_dashboard(GOOD.replace('timeout-minutes: 5', 'timeout-minutes: 6'))
         templates = dash_templates(GOOD, newer)
         for text in (GOOD, newer):
             rep = gate.Report()
@@ -378,7 +388,7 @@ class TemplatePins(unittest.TestCase):
         self.assertTrue({'WF-TRIGGER', 'WF-PERMISSIONS'} <= set(rep.ids()), rep.ids())
         self.assertFalse(any(f[0] == 'WF-USES' for f in rep.findings))
         fine = gate.Report()
-        nxt = gate.mask_workflow(GOOD.replace('timeout-minutes: 5', 'timeout-minutes: 6'))[0]
+        nxt = gate.mask_workflow(next_dashboard(GOOD.replace('timeout-minutes: 5', 'timeout-minutes: 6')))[0]
         gate.check_workflow_pin(with_templates({gate.WORKFLOW_PATH: GOOD, gate.TEMPLATE_PATH + '.next': nxt}, templates), fine, templates, skip_tags=True)
         self.assertEqual(fine.findings, [])
         missing_current = gate.Report()
@@ -399,7 +409,7 @@ class TemplatePins(unittest.TestCase):
         absent = gate.Report()
         gate.check_trusted_workflow(gate.MemTree({'AGENTS.md': 'x\n'}), absent, gate.Templates(None), skip_tags=True)
         self.assertEqual(absent.findings, [])
-        nxt = TRUSTED.replace('timeout-minutes: 15', 'timeout-minutes: 16')
+        nxt = next_trusted(TRUSTED.replace('timeout-minutes: 15', 'timeout-minutes: 16'))
         self.assertEqual(wt(nxt, trusted_templates(TRUSTED, nxt)).findings, [])
         return rep
 

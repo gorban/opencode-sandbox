@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I -B
-"""Dashboard gate judges: agent-config, exact-pins, workflow-pin, register, svelte-docs,
+"""Dashboard gate judges: agent-config, exact-pins, workflow-pin, register, cache-record, svelte-docs,
 tree-inventory and plan.
 
 Run as `/usr/bin/python3 -I -B tools/dashboard/gate.py <command> ...` from the base branch.
@@ -64,6 +64,7 @@ APP = 'apps/dashboard'
 FILE_AGENTS_MD = 'AGENTS.md'
 FILE_DEVIATIONS_MD = 'DEVIATIONS.md'
 FILE_GENERATOR_MANIFEST = 'GENERATOR.manifest'
+FILE_GENERATOR_MD = 'GENERATOR.md'
 FILE_PACKAGE_JSON = 'package.json'
 FILE_PACKAGE_LOCK = 'package-lock.json'
 FILE_LOCK_STAMP = 'package-lock.review.json'
@@ -85,6 +86,7 @@ TOOLS_MISE_LOCK = 'tools/dashboard/mise.lock'
 NEXT_SUFFIX = '.next'
 HOW_MODE_CHANGED = 'mode changed'
 MSG_BLOB_TOO_LARGE = 'blob too large: '
+MSG_NOT_UTF8 = 'not valid UTF-8'
 MSG_DIFFERS_FROM_ALLOWED = 'differs from allowed name '
 MSG_NOT_ALLOWED = ' is not allowed'
 MSG_OVER_BYTES = 'over %d bytes'
@@ -94,6 +96,7 @@ EXTRA_FILES_COMMAND = '/bin/sh /pins/extra-files.sh'
 PINS_MOUNT = '$RUNNER_TEMP/pins:/pins:ro'
 GITHUB_SHA_EXPR = '${{ github.sha }}'
 REV_MERGE_ARG = '--rev "$MERGE_SHA"'
+BASE_MERGE_ARGS = '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA"'
 
 # ---------------------------------------------------------------------------------------
 # Constants that the design pins in code (never read from the tree under judgment).
@@ -553,6 +556,14 @@ class GitTree(Tree):
         if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', tree):
             raise CannotCheck('revision does not name a tree')
         return tree
+
+    def require_commit(self):
+        """Require this tree's explicit revision to name a commit object, not merely a tree-ish."""
+        if self.rev is None or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', self.rev):
+            raise CannotCheck('cache-record revisions must be explicit full lowercase commit IDs')
+        proc = self.git.run('cat-file', '-t', self.rev)
+        if proc.stdout != b'commit\n':
+            raise CannotCheck('cache-record revision does not name a commit object')
 
     def entries(self):
         if self._entries is not None:
@@ -2186,7 +2197,7 @@ R_RG_FOUNDATION = rule('RG-FOUNDATION', 'foundation path missing or without its 
 R_RG_DEPS = rule('RG-DEPENDENCY-PATH', 'a node_modules path component or a manifest below the app root under apps/dashboard (pre-seed and seeded)')
 R_RG_D8 = rule('RG-D8', 'D8 pin outside its generated range, or a lockstep pair that differs')
 
-APP_RECORDS = ('GENERATOR.md', FILE_GENERATOR_MANIFEST, FILE_DEVIATIONS_MD)
+APP_RECORDS = (FILE_GENERATOR_MD, FILE_GENERATOR_MANIFEST, FILE_DEVIATIONS_MD)
 APP_EXEMPT = APP_RECORDS + (FILE_PACKAGE_LOCK, FILE_LOCK_STAMP)
 APP_FOUNDATION_ADD = ('src/routes/+layout.ts', 'playwright-image.lock')
 APP_FOUNDATION_OPTIONAL = ('STYLE_GUIDE.md',)
@@ -2273,6 +2284,17 @@ def _manifest_entry(n, line, entries, problems, last):
     return key
 
 
+def _manifest_lines(text):
+    """Physical manifest lines without its one allowed final LF."""
+    if text.endswith('\n'):
+        return text[:-1].split('\n')
+    return text.split('\n')
+
+
+def _manifest_header(node):
+    return None if node is None else (node.group(1), node.group(2))
+
+
 def parse_manifest(text):
     """GENERATOR.manifest as strictly as generate.manifest_problems reads it (the validator S5 owns): LF text with one final newline,
     the six header lines of the generator, only before the entries, then sha256<TAB>size<TAB>mode<TAB>path lines sorted by path bytes,
@@ -2284,7 +2306,7 @@ def parse_manifest(text):
         problems.append('the manifest is not LF text with one final newline')
     headers = []
     last = None
-    for n, line in enumerate(text[:-1].split('\n') if text.endswith('\n') else text.split('\n'), 1):
+    for n, line in enumerate(_manifest_lines(text), 1):
         if line.startswith('#'):
             if entries:
                 problems.append('line %d: a header line after the entries' % n)
@@ -2301,7 +2323,21 @@ def parse_manifest(text):
         problems.extend('the manifest lacks a generated path: ' + ascii(p) for p in GENERATED_PATHS if p not in have)
         problems.extend('the manifest lists a path the generator does not write: ' + ascii(p)
                         for p in sorted(have - set(GENERATED_PATHS), key=lambda q: q.encode('utf-8', 'surrogateescape')))
-    return entries, problems
+    return ManifestParse(entries, problems, _manifest_header(node))
+
+
+class ManifestParse:
+    """The shared strict manifest result. Iteration keeps the established entries/problems API; `header` is the validated Node/LTS pair."""
+
+    __slots__ = ('entries', 'problems', 'header')
+
+    def __init__(self, entries, problems, header):
+        self.entries, self.problems = entries, problems
+        self.header = header if not problems else None
+
+    def __iter__(self):
+        yield self.entries
+        yield self.problems
 
 
 def split_cells(line):
@@ -2474,6 +2510,9 @@ def check_d8(rows, pkg_obj, rep, where):
 # else without the records (a package.json, a dot file, a path outside the lane space, a single record, a directory entry that is not a
 # file) is the seed done wrongly or half done and stays red. Once GENERATOR.manifest exists, every rule below applies unchanged.
 PRE_SEED_ABSENT = APP_RECORDS + (FILE_PACKAGE_JSON, FILE_PACKAGE_LOCK, FILE_LOCK_STAMP)
+APP_PRE_SEED = 'pre-seed'
+APP_SEEDED = 'seeded'
+APP_INVALID = 'invalid'
 
 
 def pre_seed(rel):
@@ -2483,18 +2522,35 @@ def pre_seed(rel):
     return all(rel[p].is_blob() and rel[p].mode == '100644' and lane_owned(p) and not config_or_dot(p) for p in rel)
 
 
-def register(tree, rep):
-    entries = [e for e in tree.entries() if e.path.startswith(APP + '/')]
-    if not entries:
-        return
-    rel = {e.path[len(APP) + 1:]: e for e in entries}
-    refused = False
-    for e in entries:
-        problem = app_dependency_problem(e.path)
+def classify_app_state(tree):
+    """The one strict app-state classifier shared by register and cache-record.
+
+    Returns (state, relative entries, problems). Dependency exclusions and a leaf at the
+    app path are checked before the pre-seed exemption can be considered.
+    """
+    entries = [e for e in tree.entries() if e.path == APP or e.path.startswith(APP + '/')]
+    rel = {}
+    problems = []
+    for entry in entries:
+        if entry.path == APP:
+            problems.append((entry.path, 'the app path itself is a leaf entry'))
+            continue
+        rel[entry.path[len(APP) + 1:]] = entry
+        problem = app_dependency_problem(entry.path)
         if problem is not None:
-            rep.fail(R_RG_DEPS, e.path, problem)
-            refused = True
-    if not refused and pre_seed(rel):
+            problems.append((entry.path, problem))
+    if problems:
+        return APP_INVALID, rel, problems
+    return (APP_PRE_SEED if pre_seed(rel) else APP_SEEDED), rel, []
+
+
+def register(tree, rep):
+    state, rel, problems = classify_app_state(tree)
+    if not rel and not problems:
+        return
+    for path, problem in problems:
+        rep.fail(R_RG_DEPS, path, problem)
+    if state == APP_PRE_SEED:
         rep.info.append('%s holds only lane-owned files (%d): the generator has not been seeded yet' % (APP, len(rel)))
         return
     _RegisterCheck(tree, rep, rel).run()
@@ -2643,6 +2699,224 @@ class _RegisterCheck:
             return
         if obj is not None:
             check_d8(rows, obj, self.rep, APP + '/package.json')
+
+
+# ---------------------------------------------------------------------------------------
+# cache-record: protected-base first-seed and historical generator records
+# ---------------------------------------------------------------------------------------
+
+R_CR_STATE = rule('CR-APP-STATE', 'apps/dashboard is neither the strict pre-seed state nor an admissible seeded tree')
+R_CR_RECORD = rule('CR-RECORD', 'GENERATOR.manifest or GENERATOR.md is missing, nonregular, executable or oversized')
+R_CR_MANIFEST = rule('CR-MANIFEST', 'the first-seed manifest is malformed or does not name protected-base Node/LTS')
+R_CR_CONTENT = rule('CR-CONTENT', 'the first-seed GENERATOR.md is not the exact protected-base cache-only record')
+R_CR_HISTORY = rule('CR-HISTORY', 'a seeded result changes or deletes the protected base generator records')
+R_CR_COMMAND = rule('CR-COMMAND', 'the historical GENERATOR.md command block is not exactly the cache-only command')
+R_CR_ROLLBACK = rule('CR-ROLLBACK', 'a seeded protected base returns to the pre-seed state')
+
+CACHE_RECORD_PATHS = (APP + '/' + FILE_GENERATOR_MANIFEST, APP + '/' + FILE_GENERATOR_MD)
+CACHE_RECORD_COMMAND = '/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only'
+CACHE_RECORD_HEADING = '## Recorded command sequence'
+CACHE_RECORD_ARGV_TEXT = (
+    'node gen/sv/dist/bin.mjs create apps/dashboard --template minimal --types ts --no-install --package-manager npm --add eslint '
+    'prettier vitest=usages:unit,component playwright=demo:no sveltekit-adapter=adapter:static '
+    'ai-tools=ide:claude-code+delivery:tools+tools:mcp,svelte-code-writer,svelte-core-bestpractices,svelte-file-editor'
+    '+mcpSetup:local+agentsMd:yes+optInSkills:none'
+)
+GENERATOR_RECORD_NAMES = (
+    'GENERATOR_RUN_COMMAND', 'CACHE_ONLY_OPTION', 'SV_VERSION', 'SV_SRI', 'SV_TAG', 'SV_TAG_COMMIT',
+    'UTILS_VERSION', 'UTILS_SRI', 'NODE_LTS', 'UMASK_TEXT',
+)
+GENERATOR_RECORD_KINDS = {name: str for name in GENERATOR_RECORD_NAMES}
+
+
+def _app_state_for_cache(tree, rep):
+    state, rel, problems = classify_app_state(tree)
+    for path, problem in problems:
+        rep.fail(R_CR_STATE, path, problem)
+    return state, rel
+
+
+def _cache_record_blobs(tree, rep):
+    """The two policy records as bounded ordinary blobs, or None after a policy finding."""
+    out = []
+    for path in CACHE_RECORD_PATHS:
+        entry = tree.get(path)
+        if entry is None:
+            rep.fail(R_CR_RECORD, path, 'missing')
+            continue
+        if entry.mode != '100644':
+            rep.fail(R_CR_RECORD, path, 'mode is %s, not 100644' % ascii(entry.mode))
+            continue
+        if entry.size is not None and entry.size > MAX_BLOB:
+            rep.fail(R_CR_RECORD, path, MSG_OVER_BYTES % MAX_BLOB)
+            continue
+        out.append(tree.read(entry, MAX_BLOB))
+    return tuple(out) if len(out) == len(CACHE_RECORD_PATHS) else None
+
+
+def _protected_source(tree, path):
+    """A bounded ordinary protected-base source blob. Custody failures are CANNOT-CHECK, never policy findings."""
+    entry = tree.get(path)
+    if entry is None or entry.mode != '100644' or (entry.size is not None and entry.size > MAX_BLOB):
+        raise CannotCheck('%s is not a regular 100644 source of at most %d bytes in the protected base' % (ascii(path), MAX_BLOB))
+    return tree.read(entry, MAX_BLOB)
+
+
+def _protected_record_constants(base):
+    toolchain_source = _protected_source(base, TOOLS_TOOLCHAIN_PY)
+    generator_source = _protected_source(base, 'tools/dashboard/generate.py')
+    node, node_problems = read_constants(toolchain_source, ('NODE_VERSION',), {'NODE_VERSION': str})
+    values, problems = read_constants(generator_source, GENERATOR_RECORD_NAMES, GENERATOR_RECORD_KINDS)
+    all_problems = dict(node_problems)
+    all_problems.update(problems)
+    if all_problems:
+        raise CannotCheck('protected-base generator constants are unreadable: ' + ', '.join(sorted(all_problems)))
+    values.update(node)
+    if values['GENERATOR_RUN_COMMAND'] + ' ' + values['CACHE_ONLY_OPTION'] != CACHE_RECORD_COMMAND:
+        raise CannotCheck('protected-base cache-only command constants differ from the reviewed command')
+    return values
+
+
+def cache_record_bytes(values, argv_text=None):
+    """Canonical first-seed record rendered only from bounded protected-base literal constants."""
+    if argv_text is None:
+        argv_text = CACHE_RECORD_ARGV_TEXT
+    return ('\n'.join([
+        '# Generator record',
+        '',
+        'This directory was produced by `sv create`, run by the repository generator and not by hand. Everything the generator',
+        'wrote is listed in `GENERATOR.manifest` (path, size, mode, sha256); every later change is a row of `DEVIATIONS.md`.',
+        '',
+        CACHE_RECORD_HEADING,
+        '',
+        '```',
+        CACHE_RECORD_COMMAND,
+        '```',
+        '',
+        'The generator itself (two files, both self-contained bundles with no install scripts, checked by sha512 before',
+        'extraction, run in a box with no network and an empty work directory):',
+        '',
+        '- `sv` %s, `%s`, git tag `%s` (commit `%s`)' %
+        (values['SV_VERSION'], values['SV_SRI'], values['SV_TAG'], values['SV_TAG_COMMIT']),
+        '- `@sveltejs/sv-utils` %s, `%s`' % (values['UTILS_VERSION'], values['UTILS_SRI']),
+        '- Node %s (LTS %s); %s; modes normalised to 644 or 755' %
+        (values['NODE_VERSION'], values['NODE_LTS'], values['UMASK_TEXT']),
+        '',
+        'The version of the tool is carried by these two integrity values. The generated README quotes `npx sv@%s create`;' %
+        values['SV_VERSION'],
+        'that is not what ran.',
+        '',
+        '## Argument vector',
+        '',
+        '```',
+        argv_text,
+        '```',
+        '',
+    ])).encode('utf-8')
+
+
+def _historical_argv_ok(argv_text):
+    prefix = 'node gen/sv/dist/bin.mjs create apps/dashboard '
+    if not argv_text.startswith(prefix):
+        return False
+    tokens = argv_text[len(prefix):].split(' ')
+    return bool(tokens) and tokens[0].startswith('--') and all(re.fullmatch(r'[A-Za-z0-9@+,:=./_-]+', token) for token in tokens)
+
+
+def _cache_command_problem(data):
+    """None only for one complete canonical historical record, without consulting today's generator constants."""
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return MSG_NOT_UTF8
+    if '\r' in text or not text.endswith('\n'):
+        return 'not LF text with a final newline'
+    lines = text.splitlines()
+    if len(lines) != 26:
+        return 'the historical record must contain exactly the canonical 26 lines'
+    patterns = (
+        (14, r'- `sv` ([0-9A-Za-z.+_-]+), `(sha512-[A-Za-z0-9+/]{86}==)`, git tag `([^`]+)` \(commit `([0-9a-f]{40})`\)'),
+        (15, r'- `@sveltejs/sv-utils` ([0-9A-Za-z.+_-]+), `(sha512-[A-Za-z0-9+/]{86}==)`'),
+        (16, r'- Node ([0-9A-Za-z.+_-]+) \(LTS ([A-Za-z][A-Za-z0-9 ._-]*)\); (umask [0-7]{3}); modes normalised to 644 or 755'),
+        (18, r'The version of the tool is carried by these two integrity values\. The generated README quotes `npx sv@([0-9A-Za-z.+_-]+) create`;'),
+    )
+    matched = []
+    for line_no, pattern in patterns:
+        match = re.fullmatch(pattern, lines[line_no])
+        if match is None:
+            return 'the historical record has a noncanonical metadata line'
+        matched.append(match.groups())
+    sv, sv_sri, sv_tag, sv_commit = matched[0]
+    utils, utils_sri = matched[1]
+    node, node_lts, umask = matched[2]
+    if matched[3][0] != sv:
+        return 'the historical record names different sv versions'
+    if sv_tag != 'sv@' + sv:
+        return 'the historical record tag differs from its sv version'
+    argv_text = lines[24]
+    if not _historical_argv_ok(argv_text):
+        return 'the historical argument vector has a noncanonical form'
+    historical = {
+        'SV_VERSION': sv, 'SV_SRI': sv_sri, 'SV_TAG': sv_tag, 'SV_TAG_COMMIT': sv_commit,
+        'UTILS_VERSION': utils, 'UTILS_SRI': utils_sri, 'NODE_VERSION': node, 'NODE_LTS': node_lts,
+        'UMASK_TEXT': umask,
+    }
+    if data != cache_record_bytes(historical, argv_text):
+        return 'the historical record differs from the complete canonical cache-only record'
+    return None
+
+
+def _judge_first_seed(base, result_blobs, rep):
+    """Validate the first canonical seed against constants read only from the protected base."""
+    values = _protected_record_constants(base)
+    result_manifest, result_record = result_blobs
+    try:
+        parsed = parse_manifest(result_manifest.decode('utf-8'))
+    except UnicodeDecodeError:
+        rep.fail(R_CR_MANIFEST, CACHE_RECORD_PATHS[0], MSG_NOT_UTF8)
+        return
+    if parsed.problems:
+        for problem in parsed.problems:
+            rep.fail(R_CR_MANIFEST, CACHE_RECORD_PATHS[0], problem)
+        return
+    if parsed.header != (values['NODE_VERSION'], values['NODE_LTS']):
+        rep.fail(R_CR_MANIFEST, CACHE_RECORD_PATHS[0], 'Node/LTS header differs from protected-base constants')
+    if result_record != cache_record_bytes(values):
+        rep.fail(R_CR_CONTENT, CACHE_RECORD_PATHS[1], 'does not equal the complete protected-base cache-only record')
+
+
+def _judge_historical_seed(base, result_blobs, rep):
+    """Hold both seeded records byte-for-byte and revalidate the historical command record structurally."""
+    base_blobs = _cache_record_blobs(base, rep)
+    if base_blobs is None:
+        return
+    for path, before, after in zip(CACHE_RECORD_PATHS, base_blobs, result_blobs):
+        if before != after:
+            rep.fail(R_CR_HISTORY, path, 'differs byte-for-byte from the protected base record')
+    problem = _cache_command_problem(base_blobs[1])
+    if problem is not None:
+        rep.fail(R_CR_COMMAND, CACHE_RECORD_PATHS[1], problem)
+
+
+def cache_record(base, result, rep):
+    """Judge first-seed bytes against protected base, or preserve a seeded base's historical records exactly."""
+    base_state, _ = _app_state_for_cache(base, rep)
+    result_state, _ = _app_state_for_cache(result, rep)
+    if APP_INVALID in (base_state, result_state):
+        return
+    if base_state == APP_PRE_SEED and result_state == APP_PRE_SEED:
+        rep.notice('cache record not applicable before the seed')
+        return
+    if result_state == APP_PRE_SEED:
+        rep.fail(R_CR_ROLLBACK, APP, 'the protected base is seeded but the result is pre-seed')
+        return
+    result_blobs = _cache_record_blobs(result, rep)
+    if result_blobs is None:
+        return
+    if base_state == APP_PRE_SEED:
+        _judge_first_seed(base, result_blobs, rep)
+    else:
+        _judge_historical_seed(base, result_blobs, rep)
 
 
 # ---------------------------------------------------------------------------------------
@@ -3737,6 +4011,8 @@ TRUSTED_PATH = '.github/workflows/dashboard-trusted.yml'
 GITHUB_DIR = '.github'
 R_WF_OTHER_CHARS = rule('WF-OTHER-CHARS', 'a file under .github/ other than the two dashboard workflows (another workflow, a bot configuration, anything else) holds a byte other than printable ASCII and LF')
 JUDGES = ('agent-config', 'exact-pins', 'workflow-pin', 'register', 'svelte-docs', 'plan')
+NEXT_JUDGES = ('agent-config', 'exact-pins', 'workflow-pin', 'register', 'cache-record', 'svelte-docs', 'plan')
+ALL_JUDGES = tuple(dict.fromkeys(JUDGES + NEXT_JUDGES))
 PR_TYPES = ['opened', 'synchronize', 'reopened', 'edited']
 SHA_MASK = '<SHA>'
 TAG_MASK = '<TAG>'
@@ -3968,7 +4244,7 @@ def _step_uses_problem(step, rep, where, uses_rule, checkout_rule):
         rep.fail(checkout_rule, where, 'actions/checkout without persist-credentials: false')
 
 
-def workflow_structure(doc, text, rep, where=WORKFLOW_PATH):
+def workflow_structure(doc, text, rep, where=WORKFLOW_PATH, use_next=None):
     """Shape and ordering rules for dashboard.yml (the text itself is held to the template)."""
     rules = {'forbidden': R_WF_FORBIDDEN}
     if not isinstance(doc, dict):
@@ -3994,7 +4270,7 @@ def workflow_structure(doc, text, rep, where=WORKFLOW_PATH):
     _uses_checks(doc, rep, where, R_WF_USES, R_WF_CHECKOUT)
     _job_shape_problems(jobs, rep, where)
     _needs_problems(jobs, rep, where)
-    _check_judge_order(_steps(jobs['gate']), rep, where)
+    _check_judge_order(_steps(jobs['gate']), rep, where, use_next)
     _check_checks_job(jobs['checks'], rep, where)
     _workspace_problems(jobs, rep, where)
 
@@ -4089,6 +4365,8 @@ def _check_required_result(job, rep, where):
 def judge_line(prefix, name):
     if name == 'plan':
         args = ' --repo head --base-rev "$BASE" --rev "$HEAD"'
+    elif name == 'cache-record':
+        args = ' --repo head --base-rev "$BASE" --rev "$HEAD"'
     elif name == 'svelte-docs':      # the base so the 3-day window applies only to a PR that changes the docs; the summary of reviewed pages
         args = ' --repo head --base-rev "$BASE" --rev "$HEAD" --summary "$GITHUB_STEP_SUMMARY"'
     else:
@@ -4096,7 +4374,7 @@ def judge_line(prefix, name):
     return '/usr/bin/python3 -I -B %s/tools/dashboard/gate.py %s%s' % (prefix, name, args)
 
 
-JUDGE_LINES = {judge_line('base', n): n for n in JUDGES}
+JUDGE_LINES = {judge_line('base', n): n for n in ALL_JUDGES}
 POLICY_CHANGED_LINE = '/usr/bin/python3 -I -B base/tools/dashboard/gate.py policy-changed --repo head --base-rev "$BASE" --rev "$HEAD"'
 
 
@@ -4158,23 +4436,27 @@ def _judge_order_step(i, step, rep, where, state):
         name = judge_of(line)
         if name:
             state['judge_steps'][name].append(i)
+            state['seen'].append(name)
     if re.search(r'head/tools/dashboard/gate\.py', run) and not any(l in BOOTSTRAP_HEAD_LINES for l in lines):
         rep.fail(R_WF_BOOTSTRAP, where, 'head gate.py appears outside an exact bootstrap judge line')
 
 
-def _check_judge_order(steps, rep, where):
-    state = {'first_head': None, 'first_run': None, 'judge_steps': {name: [] for name in JUDGES}}
+def _check_judge_order(steps, rep, where, use_next=None):
+    expected = NEXT_JUDGES if (where.endswith(NEXT_SUFFIX) if use_next is None else use_next) else JUDGES
+    state = {'first_head': None, 'first_run': None, 'judge_steps': {name: [] for name in ALL_JUDGES}, 'seen': []}
     for i, step in enumerate(steps):
         _judge_order_step(i, step, rep, where, state)
     first_head, first_run, judge_steps = state['first_head'], state['first_run'], state['judge_steps']
     if first_run is None or significant_lines(_run(steps[first_run])) != [MERGE_ASSERT_LINE]:
         rep.fail(R_WF_MERGE_SHA, where, 'the first run step of gate must be exactly the merge-commit assertion')
-    for name in JUDGES:
+    for name in expected:
         idx = judge_steps[name]
         if not idx:
             rep.fail(R_WF_JUDGE, where, 'job gate has no base-run %s judge with its exact option set' % name)
         elif first_head is not None and idx[0] >= first_head:
             rep.fail(R_WF_JUDGE, where, 'the %s judge runs after head code' % name)
+    if state['seen'] != list(expected):
+        rep.fail(R_WF_JUDGE, where, 'the base judges must each run once in the exact transitional sequence for this workflow path')
 
 
 def _check_checks_job(job, rep, where):
@@ -4464,6 +4746,46 @@ class Templates:
         return [t for t in (self.current, self.next) if t is not None]
 
 
+def _workflow_rollout_state(head, templates, workflow_path):
+    """One reviewed rollout state for a workflow family, `invalid`, or None when template paths are not being checked."""
+    if templates.current_path is None:
+        return None
+    live_entry = head.get(workflow_path)
+    current_entry = head.get(templates.current_path)
+    next_entry = head.get(templates.next_path) if templates.next_path is not None else None
+    live = mask_workflow(head.read(live_entry, MAX_BLOB).decode('utf-8', 'replace'))[0] if live_entry is not None else None
+    current = head.read(current_entry, MAX_BLOB).decode('utf-8', 'replace') if current_entry is not None else None
+    nxt = head.read(next_entry, MAX_BLOB).decode('utf-8', 'replace') if next_entry is not None else None
+    if templates.next is None:
+        if live == current == templates.current and nxt is None:
+            return 'old'
+        if live == current == templates.current and nxt != templates.current:
+            return 'next-staged'
+    elif (live, current, nxt) == (templates.current, templates.current, templates.next):
+        return 'next-staged'
+    elif (live, current, nxt) == (templates.next, templates.next, None):
+        return 'promoted'
+    return 'invalid'
+
+
+def _check_rollout_pair(head, rep, ordinary, trusted):
+    """Ordinary and trusted workflow/template families move through the three reviewed rollout states together."""
+    if ordinary.current is None or trusted.current is None or ordinary.current_path is None or trusted.current_path is None:
+        return
+    ordinary_state = _workflow_rollout_state(head, ordinary, WORKFLOW_PATH)
+    trusted_state = _workflow_rollout_state(head, trusted, TRUSTED_PATH)
+    if ordinary_state == 'invalid' and R_WF_TEMPLATE not in rep.ids():
+        rep.fail(R_WF_TEMPLATE, WORKFLOW_PATH, 'live, current and next templates are not one exact reviewed rollout state')
+    if trusted_state == 'invalid' and R_WT_TEMPLATE not in rep.ids():
+        rep.fail(R_WT_TEMPLATE, TRUSTED_PATH, 'live, current and next templates are not one exact reviewed rollout state')
+    if 'invalid' in (ordinary_state, trusted_state):
+        return
+    if ordinary_state != trusted_state:
+        message = 'ordinary and trusted workflow/template families are in different rollout states'
+        rep.fail(R_WF_TEMPLATE, WORKFLOW_PATH, message)
+        rep.fail(R_WT_TEMPLATE, TRUSTED_PATH, message)
+
+
 def check_pinned_workflow(head, rep, templates, workflow_path, template_rule, structure, parse_rule, uses_rule,
                           token=None, fetch=None, skip_tags=False, chars_rule=None):
     """The shared judgment of dashboard.yml and dashboard-trusted.yml: present, equal to an accepted template
@@ -4500,26 +4822,45 @@ def _check_workflow_text(raw, rep, templates, workflow_path, template_rule, stru
     for pin in pins:
         if pin != CHECKOUT_PIN:
             rep.fail(uses_rule, workflow_path, 'the checkout pin must be the one constant pair of gate.py (actions/checkout, its SHA and tag)')
-    _judge_text(text, rep, workflow_path, structure, parse_rule)
+    use_next = templates.next is not None and masked == templates.next
+    _judge_text(text, rep, workflow_path, lambda doc, body, report, where: structure(doc, body, report, where, use_next), parse_rule)
     if not skip_tags and pins and all(pin == CHECKOUT_PIN for pin in pins):
         check_pin_tags([CHECKOUT_PIN], rep, token, fetch, where=workflow_path)     # one lookup, only for a pin that passed
 
 
+def _head_template_use_next(tpath, htext, templates, rep, template_rule):
+    """Select the closed workflow shape for one changed template copy."""
+    if tpath == templates.next_path or (templates.next is not None and htext == templates.next):
+        return True
+    if htext == templates.current:
+        return False
+    rep.fail(template_rule, tpath, 'a changed current template must equal the protected accepted current or next bytes')
+    return False
+
+
+def _check_head_template(head, rep, templates, tpath, base_text, template_rule, structure, parse_rule, chars_rule):
+    """Validate one head template copy, including a newly staged `.next` copy."""
+    if tpath is None:
+        return
+    he = head.get(tpath)
+    if he is None:
+        if base_text is not None and tpath == templates.current_path:
+            rep.fail(template_rule, tpath, 'the current template is missing from head')
+        return
+    hraw = head.read(he, MAX_BLOB)
+    _check_chars(hraw, rep, chars_rule, tpath)
+    htext = hraw.decode('utf-8', 'replace')
+    if htext == base_text:
+        return
+    use_next = _head_template_use_next(tpath, htext, templates, rep, template_rule)
+    _judge_text(_unmask(htext), rep, tpath,
+                lambda doc, body, report, where: structure(doc, body, report, where, use_next), parse_rule)
+
+
 def _check_head_templates(head, rep, templates, template_rule, structure, parse_rule, chars_rule):
-    """Head's own copies of the templates: present when base has the current one, held to the same bytes, shape-judged when they changed."""
+    """Head's own copies of the templates, each delegated to the closed per-template validator."""
     for tpath, base_text in ((templates.current_path, templates.current), (templates.next_path, templates.next)):
-        if tpath is None:
-            continue
-        he = head.get(tpath)
-        if he is None:
-            if base_text is not None and tpath == templates.current_path:
-                rep.fail(template_rule, tpath, 'the current template is missing from head')
-            continue
-        hraw = head.read(he, MAX_BLOB)
-        _check_chars(hraw, rep, chars_rule, tpath)         # head's own copy, equal to base's or not
-        htext = hraw.decode('utf-8', 'replace')
-        if htext != base_text:
-            _judge_text(_unmask(htext), rep, tpath, structure, parse_rule)
+        _check_head_template(head, rep, templates, tpath, base_text, template_rule, structure, parse_rule, chars_rule)
 
 
 def _judge_text(text, rep, where, structure, parse_rule):
@@ -4611,14 +4952,17 @@ TRUSTED_RECORD_LINE = 'printf \'judged pr_head=%s base=%s\\n\' "$(git rev-parse 
 TRUSTED_OTHER_LINES = (TRUSTED_RECORD_LINE,)
 TRUSTED_RUN_LINES = TRUSTED_GIT_LINES[:3] + (TRUSTED_RECORD_LINE,) + TRUSTED_GIT_LINES[3:]      # the lines before the judges, in order
 TRUSTED_JUDGES = JUDGES + ('lock-review',)
+TRUSTED_NEXT_JUDGES = NEXT_JUDGES + ('lock-review',)
+TRUSTED_ALL_JUDGES = tuple(dict.fromkeys(TRUSTED_JUDGES + TRUSTED_NEXT_JUDGES))
 # workflow-pin takes --no-tag-lookup here and nowhere else: the trusted job holds no token (the unauthenticated tag lookup would
 # meet the 60-an-hour limit of shared runner addresses), and the lookup only ever judged main's own constant CHECKOUT_PIN, which
 # dashboard.yml's base judge (with its own token) still looks up.
 TRUSTED_JUDGE_ARGS = {
     'agent-config': REV_MERGE_ARG, 'exact-pins': REV_MERGE_ARG, 'workflow-pin': '--rev "$MERGE_SHA" --no-tag-lookup',
     'register': REV_MERGE_ARG,
-    'svelte-docs': '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA" --summary "$GITHUB_STEP_SUMMARY"',
-    'plan': '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA"', 'lock-review': '--base-rev "$MAIN_SHA" --rev "$MERGE_SHA"',
+    'cache-record': BASE_MERGE_ARGS,
+    'svelte-docs': BASE_MERGE_ARGS + ' --summary "$GITHUB_STEP_SUMMARY"',
+    'plan': BASE_MERGE_ARGS, 'lock-review': BASE_MERGE_ARGS,
 }
 # The only ${{ }} expressions of the file: the whole stripped line, and the parsed string the line makes, each exactly once. A name,
 # a comment, a run string or a second expression anywhere is not on this list.
@@ -4671,7 +5015,7 @@ def exact_line_problems(line):
     """A run line of dashboard-trusted.yml is one of a short list of exact lines; nothing else is parsed."""
     if line in TRUSTED_GIT_LINES or line in TRUSTED_OTHER_LINES:
         return [], None
-    for name in TRUSTED_JUDGES:
+    for name in TRUSTED_ALL_JUDGES:
         if line == trusted_judge_line(name):
             return [], name
     problems = [(R_WT_RUN, 'run line %s is not one of the exact lines' % ascii(line[:80]))]
@@ -4682,7 +5026,7 @@ def exact_line_problems(line):
     return problems, None
 
 
-def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
+def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH, use_next=None):
     if not isinstance(doc, dict):
         rep.fail(R_WT_PARSE, where, 'top level is not a mapping')
         return
@@ -4693,7 +5037,7 @@ def trusted_workflow_structure(doc, text, rep, where=TRUSTED_PATH):
         return
     job = jobs['required']
     _trusted_job_problems(job, rep, where)
-    _trusted_job_body(job, rep, where)
+    _trusted_job_body(job, rep, where, use_next)
 
 
 def _trusted_top_problems(doc, text, rep, where):
@@ -4740,7 +5084,7 @@ def _trusted_job_problems(job, rep, where):
         rep.fail(R_WT_PARSE, where, 'the job must run on %s exactly' % HOSTED_RUNNER)
 
 
-def _trusted_job_body(job, rep, where):
+def _trusted_job_body(job, rep, where, use_next=None):
     """The environment, the two steps and the exact run lines of the one job. The merge variables live in one shell, so
     the job is the checkout of main followed by exactly one run step holding every line."""
     env_job = job.get('env') if isinstance(job.get('env'), dict) else {}
@@ -4757,7 +5101,7 @@ def _trusted_job_body(job, rep, where):
     state = {'seen': [], 'git_seen': [], 'record_seen': [], 'order': []}
     for step in steps:
         _trusted_step(step, rep, where, state)
-    _trusted_order_problems(state, rep, where)
+    _trusted_order_problems(state, rep, where, use_next)
 
 
 def _trusted_step(step, rep, where, state):
@@ -4821,7 +5165,7 @@ def _trusted_run_step(step, rep, where, state):
             state['order'].append('judge')
 
 
-def _trusted_order_problems(state, rep, where):
+def _trusted_order_problems(state, rep, where, use_next=None):
     """The record line, the five git lines and the seven judges, each once and in order."""
     seen, git_seen, record_seen, order = state['seen'], state['git_seen'], state['record_seen'], state['order']
     if record_seen != [TRUSTED_RECORD_LINE] or tuple(order[:4]) != ('git',) * 3 + ('record',):
@@ -4830,8 +5174,9 @@ def _trusted_order_problems(state, rep, where):
     if git_seen != list(TRUSTED_GIT_LINES) or (first_judge is not None and 'git' in order[first_judge:]):
         rep.fail(R_WT_GIT, where, 'the five exact git lines (the checkout is MAIN_SHA, fetch of the head, check against PR_HEAD_SHA, '
                                   'merge-tree, commit-tree) are required, once each, in order, before the first judge')
-    if seen != list(TRUSTED_JUDGES):
-        rep.fail(R_WT_JUDGE, where, 'the seven judges must each run once, in order, as exact lines of the job required')
+    expected = TRUSTED_NEXT_JUDGES if (where.endswith(NEXT_SUFFIX) if use_next is None else use_next) else TRUSTED_JUDGES
+    if seen != list(expected):
+        rep.fail(R_WT_JUDGE, where, 'the judges must each run once in the exact transitional sequence for this trusted workflow path')
 
 
 def _check_closed_env(field, value, rep, where):
@@ -6277,13 +6622,13 @@ def load_templates(current_arg, next_arg, relative):
 
 def build_parser():
     p = argparse.ArgumentParser(prog='gate.py', description=__doc__.split('\n')[0])
-    p.add_argument('command', choices=['agent-config', 'exact-pins', 'workflow-pin', 'register', 'svelte-docs',
+    p.add_argument('command', choices=['agent-config', 'exact-pins', 'workflow-pin', 'register', 'cache-record', 'svelte-docs',
                                        'tree-inventory', 'plan', 'workflow-template', 'lock-review', 'policy-changed', 'sonar-pins'])
     p.add_argument('--repo', help='repository whose git objects are read (default: the repository of this script)')
     p.add_argument('--rev', help='revision whose committed content is judged (default: the index)')
     p.add_argument('--dir', help='judge a directory instead of git objects')
-    p.add_argument('--base-rev', help='base revision (plan)')
-    p.add_argument('--base-dir', help='base directory (plan)')
+    p.add_argument('--base-rev', help='base revision (two-tree judges)')
+    p.add_argument('--base-dir', help='base directory (two-tree judges except cache-record)')
     p.add_argument('--template', help='dashboard.yml template (default: tools/dashboard/dashboard.yml.template of this script)')
     p.add_argument('--template-next', help='the next dashboard.yml template (default: the current one plus .next)')
     p.add_argument('--trusted-template', help='dashboard-trusted.yml template (default: tools/dashboard/dashboard-trusted.yml.template)')
@@ -6393,11 +6738,12 @@ def _command_tree_inventory(args, rep):
 
 def _command_workflow_pin(args, head, base, rep):
     token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+    ordinary = load_templates(args.template, args.template_next, TEMPLATE_PATH)
     trusted = load_templates(args.trusted_template, args.trusted_template_next, TRUSTED_TEMPLATE_PATH)
     check_name_spoofing(head, rep, trusted)
-    check_workflow_pin(head, rep, load_templates(args.template, args.template_next, TEMPLATE_PATH), token=token,
-                       skip_tags=args.no_tag_lookup)
+    check_workflow_pin(head, rep, ordinary, token=token, skip_tags=args.no_tag_lookup)
     check_trusted_workflow(head, rep, trusted, token=token, skip_tags=args.no_tag_lookup)
+    _check_rollout_pair(head, rep, ordinary, trusted)
 
 
 def _command_sonar_pins(args, head, base, rep):
@@ -6423,6 +6769,7 @@ HEAD_COMMANDS = {
     'agent-config': lambda args, head, base, rep: agent_config(head, rep),
     'exact-pins': lambda args, head, base, rep: exact_pins(head, rep),
     'register': lambda args, head, base, rep: register(head, rep),
+    'cache-record': lambda args, head, base, rep: cache_record(base, head, rep),
     'workflow-pin': _command_workflow_pin,
     'svelte-docs': lambda args, head, base, rep: run_svelte_docs(head, rep, str(args.repo or REPO_ROOT), args.rev, args.today or utc_today(),
                                                                  args.summary, args.base_rev),
@@ -6431,7 +6778,14 @@ HEAD_COMMANDS = {
     'lock-review': lambda args, head, base, rep: run_lock_review(base, head, rep, args.today or utc_today()),
     'plan': _command_plan,
 }
-BASE_COMMANDS = ('policy-changed', 'lock-review', 'plan')
+BASE_COMMANDS = ('cache-record', 'policy-changed', 'lock-review', 'plan')
+
+
+def _require_cache_record_args(args):
+    if args.dir or args.base_dir:
+        raise CannotCheck('cache-record refuses --dir and --base-dir')
+    if not args.rev or not args.base_rev:
+        raise CannotCheck('cache-record requires --base-rev and --rev')
 
 
 def _run_command(args, rep, trees):
@@ -6450,12 +6804,17 @@ def _run_command(args, rep, trees):
     if cmd == 'tree-inventory':
         _command_tree_inventory(args, rep)
         return None
+    if cmd == 'cache-record':
+        _require_cache_record_args(args)
     head = open_tree(args)
     trees.append(head)
     base = None
     if cmd in BASE_COMMANDS:
         base = open_tree(args, 'base')
         trees.append(base)
+    if cmd == 'cache-record':
+        head.require_commit()
+        base.require_commit()
     HEAD_COMMANDS[cmd](args, head, base, rep)
     return None
 
