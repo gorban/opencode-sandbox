@@ -302,24 +302,31 @@ def _check_ancestor_dir(cur: Path, owner_uid: int, private_owner: bool) -> bool:
     return private_owner or (st.st_uid == owner_uid and (mode & 0o077) == 0)
 
 
-def _resolve_root_owned_home(owner_home: Path, owner_uid: int) -> Path:
-    if not owner_home.is_absolute() or ".." in owner_home.parts:
-        raise UpstreamAuthError(f"invalid owner home path: {owner_home}")
+def _resolve_root_owned_path(path: Path) -> Path:
+    if not path.is_absolute() or ".." in path.parts:
+        raise UpstreamAuthError(f"invalid path: {path}")
     cur = Path("/")
-    parts = owner_home.parts[1:]
+    parts = path.parts[1:]
     last_idx = len(parts) - 1
     for idx, part in enumerate(parts):
         nxt = cur / part
-        st = os.lstat(nxt)
+        try:
+            st = os.lstat(nxt)
+        except OSError as exc:
+            raise UpstreamAuthError(f"cannot stat path component {nxt}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
             cur_st = os.lstat(cur)
             if idx == last_idx or st.st_uid != 0 or cur_st.st_uid != 0 or (cur_st.st_mode & 0o022) != 0:
-                raise UpstreamAuthError(f"unsafe symlink in owner home path: {nxt}")
+                raise UpstreamAuthError(f"unsafe symlink in path: {nxt}")
             target = Path(os.readlink(nxt))
-            cur = target if target.is_absolute() else (cur / target)
+            cur = Path(os.path.normpath(str(target if target.is_absolute() else (cur / target))))
             continue
         cur = nxt
-    resolved = Path(os.path.normpath(str(cur)))
+    return Path(os.path.normpath(str(cur)))
+
+
+def _resolve_root_owned_home(owner_home: Path, owner_uid: int) -> Path:
+    resolved = _resolve_root_owned_path(owner_home)
     private_owner = False
     anc = Path("/")
     for part in resolved.parts[1:]:
@@ -394,15 +401,22 @@ class ResponderCache:
         with self._lock:
             cur = self._cur
             if cur is not None and cur.pid == sender_pid and _pidfd_is_alive(cur.pidfd):
-                return cur
+                return CachedResponder(pid=cur.pid, starttime=cur.starttime, pidfd=-1)
             return None
 
     def update(self, verified: CachedResponder) -> None:
+        if verified.pidfd < 0:
+            return
         with self._lock:
             prev = self._cur
             if prev is verified:
                 return
-            if prev is None or (prev.pid == verified.pid and _pidfd_is_alive(prev.pidfd)):
+            prev_alive = prev is not None and _pidfd_is_alive(prev.pidfd)
+            if (
+                prev is None
+                or not _pidfd_is_alive(verified.pidfd)
+                or (prev_alive and (prev.pid == verified.pid or verified.starttime < prev.starttime))
+            ):
                 os.close(verified.pidfd)
                 return
             self._cur = verified
@@ -504,19 +518,22 @@ def verify_responder_pid(
         _verify_trusted_python_exe(pdir, exe_target, expected_uid=python_exe_uid)
         owner_home = resolve_owner_home(cfg.owner_uid, cfg.owner_home)
         real_home = _verify_trusted_script(owner_home, cfg.owner_uid, owner_home / "opencode-sandbox")
-        allowed_scripts = {
-            str(owner_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
-            str(real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
-        }
+        expected_script = real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
         cmdline = read_proc_cmdline(pdir / "cmdline")
-        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"] or cmdline[2] not in allowed_scripts:
+        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"]:
+            raise UpstreamAuthError(f"responder cmdline mismatch: {cmdline!r}")
+        if _resolve_root_owned_path(Path(cmdline[2])) != expected_script:
             raise UpstreamAuthError(f"responder cmdline mismatch: {cmdline!r}")
         if not _pidfd_is_alive(pidfd):
             raise UpstreamAuthError("responder exited during verification")
     except BaseException:
         os.close(pidfd)
         raise
-    return CachedResponder(pid=sender_pid, starttime=starttime, pidfd=pidfd)
+    fresh = CachedResponder(pid=sender_pid, starttime=starttime, pidfd=pidfd)
+    if isinstance(cache, ResponderCache):
+        cache.update(fresh)
+        return CachedResponder(pid=sender_pid, starttime=starttime, pidfd=-1)
+    return fresh
 
 
 def open_pinned_upstream_sock_path_fd(
@@ -814,6 +831,8 @@ def wait_for_verified_upstream(
             reply, verified = exchange_fn(query, cfg, mgr_pid)
             if reply is not None and len(reply) >= MIN_DNS_PACKET and reply[:2] == b"\x42\x42":
                 return verified
+            if verified.pidfd >= 0:
+                os.close(verified.pidfd)
             last_err = RouteError("invalid self-check reply from oc-dns")
         except (OSError, RouteError) as exc:
             last_err = exc
@@ -983,11 +1002,10 @@ def _run_relay_loop(
 
     def exchange(payload: bytes) -> bytes | None:
         try:
-            reply, verified = connect_and_exchange_upstream(payload, cfg, mgr_pid, cache=responder_cache)
+            reply, _verified = connect_and_exchange_upstream(payload, cfg, mgr_pid, cache=responder_cache)
         except UpstreamAuthError:
             _signal_stop_fd(handles.stop_w)
             raise
-        responder_cache.update(verified)
         return reply
 
     sems = (threading.BoundedSemaphore(MAX_UDP_WORKERS), threading.BoundedSemaphore(MAX_TCP_WORKERS))

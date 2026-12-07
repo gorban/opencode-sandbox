@@ -410,6 +410,11 @@ if (( ALL && !DELETE )); then die "-a only makes sense with -d"; fi
 if (( DELETE || EXEC || LIST || LISTKEYS )) && { (( PG || DIND || ${#PORT_ARGS[@]} )) || [[ -n $CWD_ARG$WT_ARG ]]; }; then
   die "-p, -D, -P, -C and -W only apply when setting up or starting an instance"
 fi
+DNS_MODE=${OC_DNS_MODE-host}
+case $DNS_MODE in
+  host|isolated) ;;
+  *) die "OC_DNS_MODE must be host or isolated" ;;
+esac
 
 detect_managed_mode() {  # 0 if managed mode required, 1 if confirmed absent in both account and caller homes
   (( PROVIDER_SET || UI_MODE_SET )) && return 0
@@ -2064,6 +2069,9 @@ remove_chromium_policy() {
   fi
 }
 remove_dns_route() {
+  if [[ $DNS_MODE == isolated ]]; then
+    return 0
+  fi
   if ! oc_dns_run teardown-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" >/dev/null; then
     echo "error: could not remove split-DNS route or user DNS responder" >&2
     return 1
@@ -2745,15 +2753,18 @@ install_bridge() (
 install_bridge || die "could not install the host bridge"
 
 install_dns() {
-  local dns_src route_src
+  local dns_src route_src unit_status
   dns_src=$(oc_dns_helper) || return 1
   route_src=$(oc_dns_route_helper) || return 1
-  oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" --state-dir "$STATE" || return 1
+  unit_status=$(oc_dns_run install-user-units --home "$HOME" --sandbox-home "$SB" --script-src "$dns_src" --state-dir "$STATE") || return 1
   sc daemon-reload >/dev/null || return 1
   sc reset-failed oc-dns.socket oc-dns.service >/dev/null 2>&1 || true
   sc enable --now oc-dns.socket >/dev/null || return 1
-  if sc is-active --quiet oc-dns.service 2>/dev/null; then
+  if [[ $unit_status != unchanged ]] && sc is-active --quiet oc-dns.service 2>/dev/null; then
     sc restart oc-dns.service >/dev/null || return 1
+  fi
+  if [[ $DNS_MODE == isolated ]]; then
+    return 0
   fi
   oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" >/dev/null || return 1
 }

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -20,7 +21,6 @@ import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
@@ -113,6 +113,7 @@ _KEY_OPERATION = "operation"
 _KEY_OWNER_UID = "owner_uid"
 _KEY_BIND_ADDR = "bind_addr"
 _KEY_BIND_PORT = "bind_port"
+_KEY_BIND_CHANGED = "bind_changed"
 _KEY_PREV_BIND_ADDR = "previous_bind_addr"
 _KEY_PREV_BIND_PORT = "previous_bind_port"
 _KEY_LINK_NAME = "link_name"
@@ -807,21 +808,31 @@ def _resolve_root_owned_ancestors(path: Path) -> Path:
             if idx == last_idx or st.st_uid != 0 or cur_st.st_uid != 0 or (cur_st.st_mode & 0o022) != 0:
                 raise RouteTransactionError(f"unsafe symlink in path: {nxt}")
             target = Path(os.readlink(nxt))
-            cur = target if target.is_absolute() else (cur / target)
+            cur = Path(os.path.normpath(str(target if target.is_absolute() else (cur / target))))
         else:
             cur = nxt
     return Path(os.path.normpath(str(cur)))
 
 
+def _create_pinned_temp(parent_fd: int, leaf_name: str, mode: int) -> tuple[int, str]:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    for _ in range(16):
+        tmp_base = f".{leaf_name}.{secrets.token_hex(8)}"
+        try:
+            fd = os.open(tmp_base, flags, mode, dir_fd=parent_fd)
+            return fd, tmp_base
+        except FileExistsError:
+            continue
+    raise RouteTransactionError(f"could not create staging file for {leaf_name}")
+
+
 def _write_and_replace_pinned(
     parent_fd: int,
-    resolved_parent: Path,
     leaf_name: str,
     data: bytes,
     mode: int,
 ) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{leaf_name}.", dir=str(resolved_parent))
-    tmp_base = Path(tmp_name).name
+    fd, tmp_base = _create_pinned_temp(parent_fd, leaf_name, mode)
     try:
         os.fchmod(fd, mode)
         view = memoryview(data)
@@ -843,6 +854,41 @@ def _write_and_replace_pinned(
     os.fsync(parent_fd)
 
 
+def _check_pinned_ancestor(st: os.stat_result, cur_path: Path, expected_uids: tuple[int, ...]) -> None:
+    if st.st_uid in (0, 65534) and bool(st.st_mode & stat.S_ISVTX):
+        return
+    if st.st_uid not in (0, *expected_uids) or (st.st_mode & 0o022) != 0:
+        raise RouteTransactionError(f"unsafe directory ancestor: {cur_path}")
+
+
+def _open_pinned_dir_step(cur_fd: int, part: str, *, create: bool, mkdir_mode: int) -> int:
+    if create:
+        try:
+            os.mkdir(part, mkdir_mode, dir_fd=cur_fd)
+        except FileExistsError:
+            pass
+    return os.open(
+        part,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=cur_fd,
+    )
+
+
+def _validate_pinned_final_dir(
+    cur_fd: int,
+    directory: Path,
+    mode: int | None,
+    expected_uids: tuple[int, ...],
+) -> None:
+    st = os.fstat(cur_fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in expected_uids:
+        raise RouteTransactionError(f"unsafe directory owner: {directory}")
+    if mode is not None:
+        os.fchmod(cur_fd, mode)
+    elif (st.st_mode & 0o022) != 0:
+        raise RouteTransactionError(f"unsafe writable directory: {directory}")
+
+
 def _open_pinned_dir_fd(
     directory: Path,
     *,
@@ -852,25 +898,19 @@ def _open_pinned_dir_fd(
 ) -> tuple[int, Path]:
     resolved = _resolve_root_owned_ancestors(directory)
     cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    parts = resolved.parts[1:]
+    last_idx = len(parts) - 1
+    mkdir_mode = 0o700 if mode is None else mode
+    cur_path = Path("/")
     try:
-        for part in resolved.parts[1:]:
-            if create:
-                try:
-                    os.mkdir(part, 0o700 if mode is None else mode, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-            nxt_fd = os.open(
-                part,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=cur_fd,
-            )
+        for idx, part in enumerate(parts):
+            cur_path = cur_path / part
+            nxt_fd = _open_pinned_dir_step(cur_fd, part, create=create, mkdir_mode=mkdir_mode)
             os.close(cur_fd)
             cur_fd = nxt_fd
-        st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in expected_uids:
-            raise RouteTransactionError(f"unsafe directory owner: {directory}")
-        if mode is not None:
-            os.fchmod(cur_fd, mode)
+            if idx < last_idx:
+                _check_pinned_ancestor(os.fstat(cur_fd), cur_path, expected_uids)
+        _validate_pinned_final_dir(cur_fd, directory, mode, expected_uids)
         return cur_fd, resolved
     except BaseException:
         os.close(cur_fd)
@@ -941,7 +981,7 @@ def _atomic_write_file(path: Path, data: bytes, mode: int, sandbox_home: Path) -
             or st.st_nlink != 1
         ):
             raise RouteTransactionError(f"refusing non-regular or unsafe target file: {path}")
-        _write_and_replace_pinned(parent_fd, resolved_parent, path.name, data, mode)
+        _write_and_replace_pinned(parent_fd, path.name, data, mode)
     finally:
         os.close(parent_fd)
 
@@ -1033,7 +1073,7 @@ def install_user_units(
     script_src: Path,
     *,
     state_dir: Path | None = None,
-) -> None:
+) -> bool:
     _ensure_outside_sandbox(home, sandbox_home)
     _ensure_outside_sandbox(script_src, sandbox_home)
     script_bytes = _read_bounded_regular_nofollow(script_src)
@@ -1045,12 +1085,15 @@ def install_user_units(
     }
     urec_path = _user_receipt_path(home, state_dir)
     prior = _load_user_units_receipt(urec_path, sandbox_home)
+    changed = False
     for key in USER_UNIT_KEYS:
         exists, cur_sha, _ = _check_regular_file_sha(targets[key])
         if exists and (prior is None or cur_sha not in prior[key]):
             raise RouteTransactionError(
                 f"refusing to overwrite unowned preexisting user DNS file: {targets[key]}"
             )
+        if not exists or cur_sha != sha256_bytes(payloads[key][0]):
+            changed = True
     in_flight = {
         key: (set(prior[key]) if prior is not None else set()) | {sha256_bytes(payloads[key][0])}
         for key in USER_UNIT_KEYS
@@ -1061,6 +1104,7 @@ def install_user_units(
         _atomic_write_file(targets[key], data, mode, sandbox_home)
     final_owned = {key: {sha256_bytes(payloads[key][0])} for key in USER_UNIT_KEYS}
     _save_user_units_receipt(urec_path, final_owned, sandbox_home)
+    return changed
 
 
 # ---- Unprivileged pre-routing self-check (O_PATH + SO_PASSCRED SCM_CREDENTIALS) ----
@@ -1200,13 +1244,12 @@ def _verify_selfcheck_responder_proc(
             raise RouteTransactionError(f"untrusted self-check responder exe: {exe_path}")
         _verify_selfcheck_exe_inode(pdir, exe_path, cfg.python_exe_uid)
         real_home = _verify_trusted_oc_dns_script(cfg.home, cfg.owner_uid, cfg.sandbox_home)
-        allowed_scripts = {
-            str(cfg.home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
-            str(real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
-        }
+        expected_script = real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
         raw_cmd = (pdir / "cmdline").read_bytes()
         cmdline = [part.decode(_ENC_UTF8, "surrogateescape") for part in raw_cmd.rstrip(b"\x00").split(b"\x00")]
-        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"] or cmdline[2] not in allowed_scripts:
+        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"]:
+            raise RouteTransactionError(f"self-check responder cmdline mismatch: {cmdline!r}")
+        if _resolve_root_owned_ancestors(Path(cmdline[2])) != expected_script:
             raise RouteTransactionError(f"self-check responder cmdline mismatch: {cmdline!r}")
         if not _pidfd_alive(pidfd):
             raise RouteTransactionError("self-check responder exited during verification")
@@ -1807,7 +1850,7 @@ def _priv_atomic_write(
     if allowed_paths is not None:
         _require_allowed_target_path(str(path), allowed_paths, "write")
     try:
-        parent_fd, resolved_parent = _open_pinned_dir_fd(
+        parent_fd, _resolved_parent = _open_pinned_dir_fd(
             path.parent, create=False, mode=None, expected_uids=(0, os.geteuid())
         )
     except OSError as exc:
@@ -1823,7 +1866,7 @@ def _priv_atomic_write(
             existing_bytes = _read_bounded_regular_nofollow(path, dir_fd=parent_fd)
             if sha256_bytes(existing_bytes) not in allowed_hashes:
                 raise RouteTransactionError(f"refusing to overwrite unowned file: {path}")
-        _write_and_replace_pinned(parent_fd, resolved_parent, path.name, data, mode)
+        _write_and_replace_pinned(parent_fd, path.name, data, mode)
     finally:
         os.close(parent_fd)
 
@@ -1923,7 +1966,7 @@ def _priv_rollback_apply(
         _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
         _priv_reload_nm_if_active(runner)
         return
-    _priv_stop_and_clear_fdstore(runner, clear_fdstore=False)
+    _priv_stop_and_clear_fdstore(runner, clear_fdstore=bool(payload.get(_KEY_BIND_CHANGED)))
     for key in ARTIFACT_KEYS:
         _priv_restore_one_artifact(
             key,
@@ -1957,6 +2000,15 @@ def _validate_apply_payload(
     return allowed_map, intended, prev, owned_map
 
 
+def _decode_verified_target(targets_b64: Any, intended: dict[str, Any], key: str) -> bytes:
+    if not isinstance(targets_b64, dict) or not isinstance(targets_b64.get(key), str):
+        raise RouteTransactionError(f"missing target bytes for {key}")
+    raw = base64.b64decode(targets_b64[key])
+    if sha256_bytes(raw) != intended[key][_KEY_SHA256]:
+        raise RouteTransactionError(f"target digest mismatch for {key}")
+    return raw
+
+
 def privileged_apply_payload(
     payload: dict[str, Any],
     *,
@@ -1964,12 +2016,12 @@ def privileged_apply_payload(
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> None:
     allowed_map, intended, prev, owned_map = _validate_apply_payload(payload, route_paths)
-    targets_b64 = payload["targets_b64"]
+    targets_b64 = payload.get("targets_b64")
     bind_addr = payload[_KEY_BIND_ADDR]
     bind_port = int(payload[_KEY_BIND_PORT])
     try:
         if intended[_KEY_NM_CONF][_KEY_PATH] is not None:
-            nm_bytes = base64.b64decode(targets_b64[_KEY_NM_CONF])
+            nm_bytes = _decode_verified_target(targets_b64, intended, _KEY_NM_CONF)
             _priv_atomic_write(
                 Path(intended[_KEY_NM_CONF][_KEY_PATH]),
                 nm_bytes,
@@ -1978,8 +2030,8 @@ def privileged_apply_payload(
                 allowed_paths={allowed_map[_KEY_NM_CONF]},
             )
             _priv_reload_nm_if_active(runner)
-        helper_bytes = base64.b64decode(targets_b64[_KEY_HELPER])
-        unit_bytes = base64.b64decode(targets_b64[_KEY_UNIT])
+        helper_bytes = _decode_verified_target(targets_b64, intended, _KEY_HELPER)
+        unit_bytes = _decode_verified_target(targets_b64, intended, _KEY_UNIT)
         _priv_atomic_write(
             Path(intended[_KEY_HELPER][_KEY_PATH]),
             helper_bytes,
@@ -1998,7 +2050,7 @@ def privileged_apply_payload(
         if dr.returncode != 0:
             raise RouteTransactionError("systemctl daemon-reload failed")
         if prev is not None:
-            _priv_stop_and_clear_fdstore(runner, clear_fdstore=bool(payload.get("bind_changed")))
+            _priv_stop_and_clear_fdstore(runner, clear_fdstore=bool(payload.get(_KEY_BIND_CHANGED)))
         en = _run_cmd([SYSTEMCTL_BIN, "enable", _SC_NOW, UNIT_NAME], runner=runner)
         if en.returncode != 0:
             raise RouteTransactionError(f"systemctl enable --now {UNIT_NAME} failed")
@@ -2157,12 +2209,18 @@ def _run_elevated_cmd(
     stdin_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     prefixes = [list(elevator)] if elevator is not None else _select_elevators()
-    last_res = subprocess.CompletedProcess(list(argv), 1, b"", b"")
-    for prefix in prefixes:
-        res = _run_cmd([*prefix, *argv], runner=runner, timeout=_ELEVATED_TIMEOUT, stdin_bytes=stdin_bytes)
-        if res.returncode == 0:
-            return res
+    last_res = subprocess.CompletedProcess(list(argv), 127, b"", b"")
+    for idx, prefix in enumerate(prefixes):
+        has_fallback = idx + 1 < len(prefixes)
+        try:
+            res = _run_cmd([*prefix, *argv], runner=runner, timeout=_ELEVATED_TIMEOUT, stdin_bytes=stdin_bytes)
+        except RouteTransactionError as exc:
+            if has_fallback and prefix == [PKEXEC_BIN] and isinstance(exc.__cause__, FileNotFoundError):
+                continue
+            raise
         last_res = res
+        if res.returncode == 0 or prefix != [PKEXEC_BIN] or res.returncode != 127:
+            return res
     return last_res
 
 
@@ -2244,10 +2302,8 @@ def ensure_route(
         runner=runner,
     )
     prev = pending[_KEY_PREV_ARTIFACTS]
-    bind_changed = existing is not None and (
-        existing.get(_KEY_BIND_ADDR) != options.bind_addr
-        or existing.get(_KEY_BIND_PORT) != options.bind_port
-    )
+    prev_bind = _extract_prev_bind(existing) if existing is not None else None
+    bind_changed = prev_bind is not None and prev_bind != (options.bind_addr, options.bind_port)
     payload = {
         _KEY_PREV_ARTIFACTS: prev,
         _KEY_INTENDED_ARTIFACTS: pending[_KEY_INTENDED_ARTIFACTS],
@@ -2256,7 +2312,7 @@ def ensure_route(
         "backups_b64": _load_verified_backups(prev, backup_dir),
         _KEY_BIND_ADDR: options.bind_addr,
         _KEY_BIND_PORT: options.bind_port,
-        "bind_changed": bind_changed,
+        _KEY_BIND_CHANGED: bind_changed,
     }
     run_priv = (
         (lambda act, pl: _run_elevated_python(act, pl, runner=runner))
@@ -2492,7 +2548,8 @@ def _cmd_manage(cmd: str, rest: Sequence[str]) -> int:
     sandbox_home = Path(opts["--sandbox-home"])
     if cmd == "install-user-units":
         opt_state = Path(opts[_FLAG_STATE_DIR]) if _FLAG_STATE_DIR in opts else None
-        install_user_units(home, sandbox_home, Path(opts["--script-src"]), state_dir=opt_state)
+        changed = install_user_units(home, sandbox_home, Path(opts["--script-src"]), state_dir=opt_state)
+        print("changed" if changed else "unchanged")
         return 0
     if cmd == "verify-user-responder":
         cfg = UserVerifyConfig(owner_uid=os.geteuid(), home=home, sandbox_home=sandbox_home)

@@ -3136,35 +3136,59 @@ out=$(pathrun "HOME=$dns_h" -- -l)
 check "validate_host_state refuses non-0600 file in dns/pending-backup" grep -q 'unsafe host state' <<<"$out"
 chmod 600 "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
 
-# 1b. install_dns restarts active oc-dns.service on upgrade and skips restart when inactive
+# 1b. install_dns restarts active oc-dns.service only when units changed, and respects DNS_MODE
 dns_restart_log=$(bash -c '
   set -euo pipefail
-  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=host
   log=$(mktemp)
   trap "rm -f \"\$log\"" EXIT
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { :; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
   sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
   '"$(fn install_dns)"'
   install_dns
   cat "$log"
 ')
-check "install_dns restarts active oc-dns.service on upgrade" grep -q '^sc restart oc-dns.service$' <<<"$dns_restart_log"
-dns_no_restart_log=$(bash -c '
+check "install_dns restarts active oc-dns.service when units changed" grep -q '^sc restart oc-dns.service$' <<<"$dns_restart_log"
+check "install_dns invokes ensure-route in host DNS_MODE" grep -q '^dns ensure-route$' <<<"$dns_restart_log"
+dns_unchanged_log=$(bash -c '
   set -euo pipefail
-  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=host
   log=$(mktemp)
   trap "rm -f \"\$log\"" EXIT
   oc_dns_helper() { echo /tmp/oc_dns.py; }
   oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
-  oc_dns_run() { :; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo unchanged; return 0; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+  cat "$log"
+')
+check "install_dns skips restart when active oc-dns.service units are unchanged" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_unchanged_log"
+dns_no_restart_log=$(bash -c '
+  set -euo pipefail
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st DNS_MODE=isolated
+  log=$(mktemp)
+  trap "rm -f \"\$log\"" EXIT
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { printf "dns %s\n" "$1" >> "$log"; [[ $1 == install-user-units ]] && echo changed; return 0; }
   sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 3; return 0; }
   '"$(fn install_dns)"'
   install_dns
   cat "$log"
 ')
 check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_no_restart_log"
+check "install_dns skips ensure-route in isolated DNS_MODE" bash -c '! grep -q "^dns ensure-route$" <<<"$1"' _ "$dns_no_restart_log"
+out=$(pathrun "HOME=$dns_h" "OC_DNS_MODE=bogus" -- -l)
+check "OC_DNS_MODE rejects unknown mode fail-closed" grep -q 'OC_DNS_MODE must be host or isolated' <<<"$out"
+fix_rc=0
+/usr/bin/bash "$REPO/tests/bridge-manager-fixture.sh" is-active -q oc-sandbox-dns-route.service >/dev/null 2>&1 || fix_rc=$?
+check "bridge-manager-fixture does not false-pass system is-active" [ "$fix_rc" -eq 3 ]
+par_rc=0
+OC_PTEST_ISOLATED=1 OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" >/dev/null 2>&1 || par_rc=$?
+check "parallel.sh refuses conflicting isolated and host-dns modes" [ "$par_rc" -eq 2 ]
 
 # 2. Sandbox-linked tools/oc_dns.py and tools/oc_dns_route.py refused
 DNS_REPO=$(mktemp -d /tmp/oc-dns-sec.XXXXXX) || exit 2

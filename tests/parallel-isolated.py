@@ -50,7 +50,14 @@ def run_host(args, *, timeout=15, capture=False):
 
 
 def preflight():
-    for name in ('oc-sandbox', 'tests/parallel.sh', 'oc-bridge.py'):
+    for name in (
+        'oc-sandbox',
+        'tests/parallel.sh',
+        'oc-bridge.py',
+        'tools/oc_net.py',
+        'tools/oc_dns.py',
+        'tools/oc_dns_route.py',
+    ):
         if not (REPO / name).is_file():
             die('missing required source: ' + name)
     content = (REPO / 'oc-sandbox').read_text()
@@ -120,7 +127,7 @@ def check_receipt(path, receipt):
 
 
 def prepare(base, runtime_base, pol, wayland):
-    for dirname in ('bin', 'home', 'home/opencode-sandbox', 'store', 'source', 'source/tests'):
+    for dirname in ('bin', 'home', 'home/opencode-sandbox', 'store', 'source', 'source/tests', 'source/tools'):
         (base / dirname).mkdir(mode=0o700)
     for dirname in ('xdg', 'runroot', 'tmp'):
         (runtime_base / dirname).mkdir(mode=0o700)
@@ -134,6 +141,12 @@ def prepare(base, runtime_base, pol, wayland):
             shutil.copy2(f, source / f.name)
             if hashlib.sha256(f.read_bytes()).digest() != hashlib.sha256((source / f.name).read_bytes()).digest():
                 die('runtime copy changed during preparation: ' + f.name)
+    for rel in ('tools/oc_net.py', 'tools/oc_dns.py', 'tools/oc_dns_route.py'):
+        src_file = REPO / rel
+        dst_file = source / rel
+        shutil.copy2(src_file, dst_file)
+        if hashlib.sha256(src_file.read_bytes()).digest() != hashlib.sha256(dst_file.read_bytes()).digest():
+            die('runtime copy changed during preparation: ' + rel)
     shutil.copy2(REPO / 'README.md', source / 'README.md')
     print('Runtime script SHA-256:', hashlib.sha256((source / 'oc-sandbox').read_bytes()).hexdigest(), flush=True)
     suite = (REPO / 'tests/parallel.sh').read_text()
@@ -183,7 +196,8 @@ def prepare(base, runtime_base, pol, wayland):
     env = {k: os.environ[k] for k in ('CONTAINER_ID', 'LANG', 'TERM') if k in os.environ}
     env.update(HOME=home, XDG_RUNTIME_DIR=runtime, XDG_DATA_HOME=home + '/.local/share',
                XDG_CONFIG_HOME=home + '/.config', TMPDIR=str(runtime_base / 'tmp'),
-               PATH=str(base / 'bin') + ':/usr/local/bin:/usr/bin:/bin', OC_PTEST_ISOLATED='1')
+               PATH=str(base / 'bin') + ':/usr/local/bin:/usr/bin:/bin',
+               OC_PTEST_ISOLATED='1', OC_DNS_MODE='isolated')
     env['OC_CHROMIUM_MODE'] = 'headless' if wayland is None else 'wayland'
     if wayland is not None:
         env['WAYLAND_DISPLAY'] = wayland.name
