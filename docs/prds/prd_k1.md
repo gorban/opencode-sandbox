@@ -734,7 +734,7 @@ cutover.
   - **The `dashboard-gates` lane, not yet on `main`.** Its `tools/dashboard/gate.py` judges every
     PR from the base commit. Its judges allow workflow files only from a closed list (`pr.yml`,
     `ci-baselines.yml`, `dashboard.yml`, `dashboard-trusted.yml`, `sonar-coverage.yml`,
-    `sonar-analysis.yml`). `sonar-analysis.yml` is held byte for byte to the pinned copy
+    `sonar-analysis.yml`, `ci-images-mirror.yml`). `sonar-analysis.yml` is held byte for byte to the pinned copy
     `tools/dashboard/sonar-analysis.yml.template`, so a change to it takes two pull requests (the
     template first, then the workflow). It alone is admitted with `workflow_run`, the name
     `oc-sandbox sonar coverage` is reserved for `sonar-coverage.yml`, and a `workflow_run` trigger

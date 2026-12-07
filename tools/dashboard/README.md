@@ -24,6 +24,7 @@ guard against an easy mistake, not a control.
 | `gate.py` | The seven judges of a pull request (`agent-config`, `exact-pins`, `workflow-pin`, `register`, `svelte-docs`, `plan`, `lock-review`) plus `tree-inventory`, `workflow-template` and `plan --toolchain-changed`. |
 | `dashboard.yml.template`, `dashboard-trusted.yml.template` | The two workflows with the action SHA and version comment masked (`gate.py workflow-template --source FILE --out FILE`). `gate.py workflow-pin` holds each workflow to its template; a change to a workflow lands as a tools change to the template first. |
 | `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. |
+| `ci-images-mirror.yml.template` | The pinned copy of the CI image mirror workflow `.github/workflows/ci-images-mirror.yml`, kept equal to it. |
 | `tests/` | `unittest` suites, one file per module. `tests/run.py` runs them all. |
 
 `register` also accepts one explicit state before the generator has been seeded: `apps/dashboard/` holds only regular files that a lane owns (`src-tauri/`, and

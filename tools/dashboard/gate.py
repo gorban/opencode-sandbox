@@ -166,7 +166,7 @@ SKILLS = ('svelte-code-writer', 'svelte-core-bestpractices')
 AGENT_FILE = 'svelte-file-editor'
 APP_MD_ALLOWED = ('README.md', FILE_AGENTS_MD, 'GENERATOR.md', FILE_DEVIATIONS_MD, 'STYLE_GUIDE.md')
 
-WORKFLOWS_ALLOWED = ('pr.yml', 'ci-baselines.yml', 'dashboard.yml', 'dashboard-trusted.yml', 'sonar-coverage.yml', 'sonar-analysis.yml')
+WORKFLOWS_ALLOWED = ('pr.yml', 'ci-baselines.yml', 'dashboard.yml', 'dashboard-trusted.yml', 'sonar-coverage.yml', 'sonar-analysis.yml', 'ci-images-mirror.yml')
 GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.github/renovate.json')
 
 # Renovate reads the first of its documented configuration file names that exists and stops (docs.renovatebot.com, "Configuration
@@ -4932,6 +4932,24 @@ SONAR_RETRY_PERMISSIONS = {'actions': 'write', 'pull-requests': 'read'}
 # list of refused forms cannot be closed. `gate.py sonar-pins --dir DIR` prints this line with the two tables.
 SONAR_RETRY_JOB_HASHES = ('ddce57d7fae2daf5e01e59ece679a275164b83450a242486fa295183d9a20e57', None)
 
+CI_IMAGES_MIRROR_PATH = '.github/workflows/ci-images-mirror.yml'
+CI_IMAGES_MIRROR_TEMPLATE_PATH = 'tools/dashboard/ci-images-mirror.yml.template'
+CI_IMAGES_MIRROR_JOB = 'mirror'
+MIRROR_CODE_ENTRY = 'tools/ci_image_mirror.py'
+MIRROR_MANIFEST_PATH = 'tools/ci_images.json'
+CI_IMAGES_MIRROR_PERMISSIONS = {'contents': 'read', 'packages': 'write'}
+CI_IMAGES_MIRROR_ON = {
+    'push': {'branches': ['main'], 'paths': [MIRROR_MANIFEST_PATH, MIRROR_CODE_ENTRY, CI_IMAGES_MIRROR_PATH]},
+    'workflow_dispatch': {},
+}
+CI_IMAGES_MIRROR_CONCURRENCY = {'group': 'ci-images-mirror-main', 'cancel-in-progress': False}
+CI_IMAGES_MIRROR_IF = "${{ github.ref == 'refs/heads/main' }}"
+CI_IMAGES_MIRROR_DOC_KEYS = frozenset({'name', 'on', 'permissions', 'concurrency', 'jobs'})
+CI_IMAGES_MIRROR_JOB_KEYS = frozenset({'name', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'steps'})
+CI_IMAGES_MIRROR_STEP_KEYS = frozenset({'name', 'uses', 'with', 'env', 'run'})
+ACTION_SEG_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
+HEX_40_RE = re.compile(r'\A[0-9a-f]{40}\Z')
+
 
 def _fold(text):
     return unicodedata.normalize('NFKC', str(text)).casefold()
@@ -5075,6 +5093,68 @@ def _sonar_retry_problems(job_id, job):
     return out
 
 
+def _is_full_sha_action(uses):
+    if not isinstance(uses, str):
+        return False
+    repo, sep, ref = uses.partition('@')
+    if not sep or not HEX_40_RE.fullmatch(ref):
+        return False
+    parts = repo.split('/')
+    return len(parts) >= 2 and all(ACTION_SEG_RE.fullmatch(p) for p in parts)
+
+
+def _single_mirror_step_problems(step):
+    if not isinstance(step, dict):
+        return ['job %s: every step must be a mapping' % ascii(CI_IMAGES_MIRROR_JOB)]
+    out = []
+    if not set(step) <= CI_IMAGES_MIRROR_STEP_KEYS:
+        out.append('job %s: step has disallowed keys %s' % (ascii(CI_IMAGES_MIRROR_JOB), sorted(set(step) - CI_IMAGES_MIRROR_STEP_KEYS)))
+    uses = step.get('uses')
+    if uses is not None and not _is_full_sha_action(uses):
+        out.append('job %s: action %s must be pinned to a full 40-hex commit SHA' % (ascii(CI_IMAGES_MIRROR_JOB), ascii(uses)))
+    run = step.get('run')
+    if run is not None and (not isinstance(run, str) or '${{' in run):
+        out.append('job %s: run script must be a string with no ${{ expression interpolation' % ascii(CI_IMAGES_MIRROR_JOB))
+    return out
+
+
+def _mirror_step_problems(steps):
+    if not isinstance(steps, list) or not steps:
+        return ['job %s: steps must be a non-empty list' % ascii(CI_IMAGES_MIRROR_JOB)]
+    out = []
+    for step in steps:
+        out.extend(_single_mirror_step_problems(step))
+    return out
+
+
+def ci_images_mirror_problems(doc):
+    """Why `doc` (the parsed ci-images-mirror.yml) is not the one shape that may hold `packages: write`; [] when it is."""
+    out = []
+    if not set(doc) <= CI_IMAGES_MIRROR_DOC_KEYS:
+        out.append('workflow has disallowed top-level keys %s' % sorted(set(doc) - CI_IMAGES_MIRROR_DOC_KEYS))
+    if doc.get('on') != CI_IMAGES_MIRROR_ON:
+        out.append('the trigger must be exactly push on main for the mirror files and workflow_dispatch with no inputs')
+    if doc.get('permissions') != {}:
+        out.append('the top-level permissions must be exactly {}')
+    if doc.get('concurrency') != CI_IMAGES_MIRROR_CONCURRENCY:
+        out.append('concurrency must be exactly group ci-images-mirror-main with cancel-in-progress false')
+    jobs = doc.get('jobs')
+    if not isinstance(jobs, dict) or list(jobs) != [CI_IMAGES_MIRROR_JOB] or not isinstance(jobs[CI_IMAGES_MIRROR_JOB], dict):
+        return out + ['jobs must contain only the single job %s' % ascii(CI_IMAGES_MIRROR_JOB)]
+    job = jobs[CI_IMAGES_MIRROR_JOB]
+    if not set(job) <= CI_IMAGES_MIRROR_JOB_KEYS:
+        out.append('job %s: has disallowed keys %s' % (ascii(CI_IMAGES_MIRROR_JOB), sorted(set(job) - CI_IMAGES_MIRROR_JOB_KEYS)))
+    if job.get('permissions') != CI_IMAGES_MIRROR_PERMISSIONS:
+        out.append('job %s: permissions must be exactly contents: read and packages: write' % ascii(CI_IMAGES_MIRROR_JOB))
+    if job.get('if') != CI_IMAGES_MIRROR_IF:
+        out.append('job %s: must guard execution with if: %s' % (ascii(CI_IMAGES_MIRROR_JOB), ascii(CI_IMAGES_MIRROR_IF)))
+    keys, bare_ifs = _job_keys_and_ifs(job)
+    if any(folded in ('environment', 'secrets') for _d, _k, folded in keys) or _context_bodies(job, bare_ifs):
+        out.append('job %s: must not declare an environment or reference secrets/environment contexts' % ascii(CI_IMAGES_MIRROR_JOB))
+    out.extend(_mirror_step_problems(job.get('steps')))
+    return out
+
+
 R_WF_SONAR_SCOPE = rule('WF-SECRETS', 'a workflow other than sonar-analysis.yml has an environment key, a secrets key, or an expression that names the secrets or '
                                   'environment context (the Sonar environment and token belong to sonar-analysis.yml alone)')
 CONTEXT_RE = re.compile(r'(?<![A-Za-z0-9_])(secrets|environment)(?![A-Za-z0-9_])')
@@ -5190,7 +5270,11 @@ def _on_triggers(doc):
 # Job-level permissions of every editable workflow are `read` or `none`, except the (workflow, job, permission) triples listed here. main's
 # workflows have exactly one write: the CodeQL job uploads its results (checked against main on 2026-12-01). The pull request that adds a
 # write adds it here first, in a tools change.
-JOB_WRITE_ALLOWED = (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'), (SONAR_ANALYSIS_PATH, SONAR_RETRY_JOB, 'actions'))
+JOB_WRITE_ALLOWED = (
+    ('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'),
+    (CI_IMAGES_MIRROR_PATH, CI_IMAGES_MIRROR_JOB, 'packages'),
+    (SONAR_ANALYSIS_PATH, SONAR_RETRY_JOB, 'actions'),
+)
 
 
 def _job_permission_problems(path, job_id, perms):
@@ -5242,7 +5326,14 @@ R_SA_PIN = rule('SA-PIN', 'sonar-analysis.yml differs from the accepted pinned c
 # two pull requests: the tools change that adds the new copy as `.next` (reviewed as plain text, and shape-judged below), then the workflow
 # change that equals it. The pinned files are a table, so another workflow can be pinned by one more line and one more copy.
 SONAR_ANALYSIS_TEMPLATE_PATH = 'tools/dashboard/sonar-analysis.yml.template'
-PINNED_WORKFLOWS = ((SONAR_ANALYSIS_PATH, SONAR_ANALYSIS_TEMPLATE_PATH),)
+PINNED_WORKFLOWS = (
+    (SONAR_ANALYSIS_PATH, SONAR_ANALYSIS_TEMPLATE_PATH),
+    (CI_IMAGES_MIRROR_PATH, CI_IMAGES_MIRROR_TEMPLATE_PATH),
+)
+PINNED_WORKFLOW_VALIDATORS = {
+    SONAR_ANALYSIS_PATH: sonar_analysis_problems,
+    CI_IMAGES_MIRROR_PATH: ci_images_mirror_problems,
+}
 
 
 def check_pinned_files(head, rep, templates_of=None):
@@ -5294,7 +5385,8 @@ def _check_pinned_copy(head, rep, path, template_path, tpath, base_text):
     except YamlError:
         rep.fail(R_SA_PIN, tpath, 'the new pinned copy cannot be read by the restricted YAML reader')
         return
-    for problem in (sonar_analysis_problems(doc) if isinstance(doc, dict) else ['the new pinned copy is not a mapping']):
+    validator = PINNED_WORKFLOW_VALIDATORS[path]
+    for problem in (validator(doc) if isinstance(doc, dict) else ['the new pinned copy is not a mapping']):
         rep.fail(R_SA_PIN, tpath, 'the new pinned copy: ' + problem)
 
 
@@ -5358,13 +5450,19 @@ def _pinned_code_changes(base, head):
                                                                                             'read from head\'s gate.py as one dict literal, so which paths main will admit cannot be compared'))
         return out + retry
     out.extend(_listing_changes(listing))
+    mirror_table = read_pin_table(source, 'MIRROR_CODE_PINS')
+    if mirror_table is None:
+        out.append((TOOLS_GATE_PY, 'the mirror pin table', 'table', 'the table of pinned CI mirror files cannot be read from head\'s gate.py as one '
+                                                                    'dict literal, so which versions main will accept cannot be compared'))
+        return out + retry
+    out.extend(_pin_table_changes(mirror_table, MIRROR_CODE_PINS))
     return out + retry
 
 
 def _pinned_file_changes(base, head):
     """One row for every pinned code file that differs between base and head."""
     out = []
-    for path in sorted(SONAR_CODE_PINS):
+    for path in sorted(set(SONAR_CODE_PINS) | set(MIRROR_CODE_PINS)):
         if not changed_files(base, head, exact=(path,)):
             continue
         b, h = base.get(path), head.get(path)
@@ -5373,8 +5471,9 @@ def _pinned_file_changes(base, head):
             meaning = ('its mode changed from %s to %s and its content did not; the required check (SA-CODE) accepts it only if main\'s table lists '
                        'this mode' % (ascii(b.mode), ascii(h.mode)))
         else:
-            meaning = ('the code that the Sonar consumer workflow runs from main\'s checkout changes after merge; the required check (SA-CODE) '
-                       'accepts it only if main\'s table already lists this version')
+            owner_wf = 'the CI image mirror workflow' if path in MIRROR_CODE_PINS else 'the Sonar consumer workflow'
+            meaning = ('the code that %s runs from main\'s checkout changes after merge; the required check (SA-CODE) '
+                       'accepts it only if main\'s table already lists this version' % owner_wf)
         out.append((path, 'the pinned code file %s' % how, 'code', meaning))
     return out
 
@@ -5386,11 +5485,12 @@ def _norm_versions(pin):
     return tuple(None if v is None else (tuple(v) if isinstance(v, (list, tuple)) else v) for v in pin)
 
 
-def _pin_table_changes(table):
-    """One row for every path whose accepted versions differ between main's SONAR_CODE_PINS and head's table."""
+def _pin_table_changes(table, base_pins=None):
+    """One row for every path whose accepted versions differ between main's pin table and head's table."""
+    pins = SONAR_CODE_PINS if base_pins is None else base_pins
     out = []
-    for path in sorted(set(SONAR_CODE_PINS) | set(table)):
-        mine, theirs = SONAR_CODE_PINS.get(path), table.get(path)
+    for path in sorted(set(pins) | set(table)):
+        mine, theirs = pins.get(path), table.get(path)
         if _norm_versions(mine) != _norm_versions(theirs):
             what = 'the pin table: the pinned code file %s' % _table_change(mine, theirs, 'added to the table', 'removed from the table', 'has other accepted versions')
             out.append((path, what, 'table', 'the versions of this file that main\'s gate will accept change'))
@@ -5445,7 +5545,10 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 # Staging a successor for the entry also stages a complete code bundle. The entry selects the current or successor column for every path.
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'), None),
+    'tools/ci/core_coverage.py': (
+        ('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'),
+        ('4cff351cd1ca7cd82c2fa7a755a37e6737f0888cd399e5e34003423717a29e4e', '100644'),
+    ),
     'tools/ci/sonar-project.properties': (('b9f2c1930bb0d7a6ace6ce4689b1211c7a4b2627c1a745b90d4f397dfa6e8217', '100644'), None),
     'tools/ci/sonar_c.py': (('c20b4b1bfb47076897dd93f384622a034b2bd963e4094ac638ed771518463797', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
@@ -5463,6 +5566,10 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_r5_stage.py': (('f116a53797f19f566c6b9397f1aefa69eae2c3c7255b6bfe61df8b51fdafb78f', '100644'), None),
     'tools/ci/sonar_sandbox.py': (('aef827c1547a74b1b5d3ddace220158e515664305684344187c3db02d8a8f37c', '100644'), None),
     'tools/ci/sonar_state.py': (('eac284548590435f79357117d1e63b6efc85e4bb26e4e43b122f8748e58c9ea8', '100644'), None),
+}
+MIRROR_CODE_PINS = {
+    'tools/ci_image_mirror.py': (None, ('69730d31636fbce75304ddb2a5cff8126813784aef1ec84df3cf3837771f3895', '100644')),
+    'tools/ci_images.json': (None, ('5a012438db7f3d20a6ccb512465405046e1f408f349cf47bf677f5ad3d109684', '100644')),
 }
 # String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar
 # workflows (the consumer by SA-PIN, the producer by nothing), .sonarcloud.properties (agent-config) and the two measured root cores. A staleness
@@ -5811,15 +5918,48 @@ def _check_independent_code_pins(head, rep, pins):
             _check_pinned_code_file(head, rep, path, entry, accepted)
 
 
-def check_pinned_code(head, rep, pins=None):
+def _is_allowed_stdlib(top):
+    return top != 'importlib' and top in sys.stdlib_module_names
+
+
+def _non_stdlib_imports(node):
+    if isinstance(node, ast.Import):
+        return [alias.name.split('.', 1)[0] for alias in node.names if not _is_allowed_stdlib(alias.name.split('.', 1)[0])]
+    if isinstance(node, ast.ImportFrom):
+        top = (node.module or '').split('.', 1)[0]
+        if node.level > 0 or not _is_allowed_stdlib(top):
+            return [node.module or '.']
+    return []
+
+
+def mirror_stdlib_problems(head):
+    """Verify tools/ci_image_mirror.py imports Python standard library modules only (complete import closure)."""
+    entry = head.get(MIRROR_CODE_ENTRY)
+    if entry is None:
+        return []
+    if entry.mode != '100644':
+        return ['%s must be a regular file (mode 100644)' % MIRROR_CODE_ENTRY]
+    try:
+        tree = ast.parse(head.read(entry, MAX_BLOB).decode('utf-8'))
+    except (UnicodeDecodeError, SyntaxError):
+        return ['%s cannot be parsed as UTF-8 Python' % MIRROR_CODE_ENTRY]
+    return ['%s imports non-stdlib module %s' % (MIRROR_CODE_ENTRY, ascii(mod))
+            for node in ast.walk(tree) for mod in _non_stdlib_imports(node)]
+
+
+def check_pinned_code(head, rep, pins=None, mirror_pins=None):
     """Check exact code pins and the entry's import closure. A staged entry selects one complete bundle. Otherwise pins may advance
     individually, and plan (pinned_code_kept) checks that a pinned file that base has is also in head."""
     pins = SONAR_CODE_PINS if pins is None else pins
+    mirror_pins = MIRROR_CODE_PINS if mirror_pins is None else mirror_pins
     bundle = _staged_code_pins(head, pins)
     if bundle is None:
         _check_independent_code_pins(head, rep, pins)
     else:
         _check_staged_code_files(head, rep, bundle)
+    _check_independent_code_pins(head, rep, mirror_pins)
+    for problem in mirror_stdlib_problems(head):
+        rep.fail(R_SA_CODE, MIRROR_CODE_ENTRY, problem)
     if head.get(SONAR_CODE_ENTRY) is not None:
         paths, _other, problems = sonar_code_closure(head)
         for problem in problems:
@@ -5829,12 +5969,23 @@ def check_pinned_code(head, rep, pins=None):
                 rep.fail(R_SA_CODE, path, 'is reached from %s (imported, or named by a string literal) and main\'s table does not pin it' % SONAR_CODE_ENTRY)
 
 
-def pinned_code_kept(base, head, rep, pins=None):
+def pinned_code_kept(base, head, rep, pins=None, mirror_pins=None):
     """A pinned file that base has must be in head (a deletion or a rename is red; the old path is gone)."""
     pins = SONAR_CODE_PINS if pins is None else pins
-    for path in sorted(pins):
-        if _accepted(pins[path]) and base.get(path) is not None and head.get(path) is None:
-            rep.fail(R_SA_CODE, path, 'the pinned file is in base and missing from head (deleted or renamed)')
+    mirror_pins = MIRROR_CODE_PINS if mirror_pins is None else mirror_pins
+    for table in (pins, mirror_pins):
+        for path in sorted(table):
+            if _accepted(table[path]) and base.get(path) is not None and head.get(path) is None:
+                rep.fail(R_SA_CODE, path, 'the pinned file is in base and missing from head (deleted or renamed)')
+
+
+def _templates_lookup(sonar_templates):
+    if sonar_templates is None:
+        return None
+    by_path = dict(PINNED_WORKFLOWS)
+    if isinstance(sonar_templates, dict):
+        return lambda path: sonar_templates.get(path) or load_templates(None, None, by_path[path])
+    return lambda path: sonar_templates if path == SONAR_ANALYSIS_PATH else load_templates(None, None, by_path[path])
 
 
 def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None):
@@ -5857,7 +6008,7 @@ def check_name_spoofing(head, rep, trusted_templates=None, sonar_templates=None)
     workflows that a PR may edit (pr.yml and ci-baselines.yml; agent-config refuses any other name) already run head code with a read-only
     token, so a hidden step adds nothing there; the two sonar workflows are held to the closed list of agent-config and to this function (the analysis file to its one shape); and
     dashboard-trusted.yml is held to its template, which uses no local action."""
-    check_pinned_files(head, rep, None if sonar_templates is None else (lambda path: sonar_templates))
+    check_pinned_files(head, rep, _templates_lookup(sonar_templates))
     check_pinned_code(head, rep)
     check_ci_listing(head, rep)
     refused = _other_chars_refused(head, rep)
@@ -5897,10 +6048,10 @@ def _spoof_workflow(head, e, rep):
         return
     _spoof_permissions(doc, e.path, rep)
     sonar_shape = e.path == SONAR_ANALYSIS_PATH       # this file is held to its one shape whatever its trigger
-    if sonar_shape:
-        for problem in sonar_analysis_problems(doc):
+    if e.path in PINNED_WORKFLOW_VALIDATORS:
+        for problem in PINNED_WORKFLOW_VALIDATORS[e.path](doc):
             rep.fail(R_WF_SPOOF, e.path, problem)
-    if e.path != SONAR_ANALYSIS_PATH:
+    if not sonar_shape:
         for problem in scope_problems(doc, text):
             rep.fail(R_WF_SONAR_SCOPE, e.path, problem)
     _spoof_triggers(doc, e.path, sonar_shape, rep)

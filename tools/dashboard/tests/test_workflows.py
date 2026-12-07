@@ -1738,6 +1738,7 @@ class Readme(unittest.TestCase):
         for gone in ('exact shape', 'only in the shape of main\'s file', 'this file in any other shape', 'The gate\'s closed list of workflow files also holds'):
             self.assertNotIn(gone, flat, gone)
         self.assertIn('| `sonar-analysis.yml.template` | The pinned copy of the consumer workflow `.github/workflows/sonar-analysis.yml`, kept equal to it. | '
+                      '| `ci-images-mirror.yml.template` | The pinned copy of the CI image mirror workflow `.github/workflows/ci-images-mirror.yml`, kept equal to it. | '
                       '| `tests/` |', flat)
         # the properties it states are the ones the gate holds
         self.assertEqual(gate.SONAR_ANALYSIS_ON['workflow_run'], {'workflows': ['oc-sandbox sonar coverage'], 'types': ['completed']})      # round 28: the dispatch trigger joined it

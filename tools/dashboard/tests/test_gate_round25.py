@@ -363,7 +363,14 @@ class JobLevelWrites(unittest.TestCase):
     (workflow, job, permission) triples; today main has one, the CodeQL upload."""
 
     def test_the_allowlist_is_main_s_one_write(self):
-        self.assertEqual(gate.JOB_WRITE_ALLOWED, (('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'), ('.github/workflows/sonar-analysis.yml', 'retry', 'actions')))
+        self.assertEqual(
+            gate.JOB_WRITE_ALLOWED,
+            (
+                ('.github/workflows/ci-baselines.yml', 'codeql', 'security-events'),
+                ('.github/workflows/ci-images-mirror.yml', 'mirror', 'packages'),
+                ('.github/workflows/sonar-analysis.yml', 'retry', 'actions'),
+            ),
+        )
 
     def test_the_writes_of_main_s_workflows_are_exactly_the_allowlist(self):
         found = set()
@@ -374,6 +381,15 @@ class JobLevelWrites(unittest.TestCase):
                 for key, value in (perms.items() if isinstance(perms, dict) else ()):
                     if value not in ('read', 'none'):
                         found.add(('.github/workflows/' + path.name, job_id, key))
+        # Include staged pinned templates whose live workflow lands in the follow-up PR.
+        for wf_path, tpl_path in gate.PINNED_WORKFLOWS:
+            if not (ROOT / wf_path).exists() and (ROOT / tpl_path).exists():
+                doc = gate.parse_yaml((ROOT / tpl_path).read_text())
+                for job_id, job in (doc.get('jobs') or {}).items():
+                    perms = job.get('permissions') if isinstance(job, dict) else None
+                    for key, value in (perms.items() if isinstance(perms, dict) else ()):
+                        if value not in ('read', 'none'):
+                            found.add((wf_path, job_id, key))
         self.assertEqual(found, set(gate.JOB_WRITE_ALLOWED))
 
     def test_the_real_tree_stays_green(self):

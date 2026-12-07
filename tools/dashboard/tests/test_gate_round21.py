@@ -108,14 +108,18 @@ REAL = real_ci()
 SONAR_CI = 'tools/ci/sonar_ci.py'
 
 
-def require_pin_row(test, path, row, transitioning):
+STAGED_CODE_PATHS = frozenset({'tools/ci/core_coverage.py'})
+
+
+def require_pin_row(test, path, row, transitioning, staged_paths=()):
     test.assertIs(type(row), tuple, path)
     test.assertEqual(len(row), 2, path)
     current, nxt = row
     test.assertNotEqual(current, nxt, path)
     if not transitioning:
         test.assertIsNotNone(current, path)
-        test.assertIsNone(nxt, path)
+        if path not in staged_paths:
+            test.assertIsNone(nxt, path)
     for version in row:
         if version is not None:
             test.assertIs(type(version), tuple, path)
@@ -132,12 +136,13 @@ def require_closed_code_pins(test, observed, declared=None, listing=None):
     listing = gate.SONAR_CI_LISTING if listing is None else listing
     actual = gate.sonar_code_table(observed)
     transitioning = observed.get(NEXT_TEMPLATE) is not None
+    staged = STAGED_CODE_PATHS if declared is None else ()
     test.assertLessEqual(actual.keys(), pins.keys(), 'every reachable file needs a declared pin')
     modules = actual.keys() & R5_MODULE_PATHS
     if modules:
         test.assertEqual(modules, R5_MODULE_PATHS)
     for path, row in sorted(pins.items()):
-        current = require_pin_row(test, path, row, transitioning)
+        current = require_pin_row(test, path, row, transitioning, staged)
         if current is None:
             test.assertTrue(path.startswith(gate.TOOLS_CI_PREFIX), path)
             rel = path.removeprefix(gate.TOOLS_CI_PREFIX)

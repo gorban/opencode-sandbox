@@ -1,0 +1,40 @@
+name: oc-sandbox ci-images-mirror
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/ci_images.json
+      - tools/ci_image_mirror.py
+      - .github/workflows/ci-images-mirror.yml
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: ci-images-mirror-main
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror pinned CI images to GHCR
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out revision matches GITHUB_SHA
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Verify skopeo and mirror pinned CI images to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/skopeo --version
+          python3 -IB tools/ci_image_mirror.py check
+          exec python3 -IB tools/ci_image_mirror.py mirror
