@@ -162,8 +162,15 @@ item below and that slice passes Gate 1 walkthrough review:
     attempt 1 (`4263040f`) completed in `3m 02s` (`tests` `2m 52s` overlapped with `quality`
     `17s`). Sustained p50/p90 duration and failure-rate measurements remain open until `>= 20`
     consecutive runs are collected.
-  - [ ] `(decision needed)` Choose the `mise` 403 rate-limit remediation + verified toolchain
-    caching strategy ([prd_o1](prd_o1.md#option-o1-b-eliminate-mise-403-rate-limit-failures),
+  - [x] Approve public GHCR mirroring for digest-pinned CI/measurement container images
+    ([prd_o3](prd_o3.md#cache-scoping-and-seeding-options)). **Decided by the owner on 2026-12-04:
+    Option 2A — Public GHCR mirror (`ghcr.io/gorban/opencode-sandbox/ci-mirror`)**, preserving exact
+    upstream `@sha256:` digests via `skopeo copy --all --preserve-digests` in a `main`-only
+    workflow (zero suites removed; 100% coverage intact); Gate 1 walkthrough in
+    [PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md).
+  - [ ] `(decision needed)` Decide whether to add verified `actions/cache` seeding for
+    toolchain/wheel artifacts and Option `O1-D` (`push` to `main` + `$GITHUB_STEP_SUMMARY` suite
+    timings) ([prd_o1](prd_o1.md#option-o1-b-eliminate-mise-403-rate-limit-failures),
     [prd_o3](prd_o3.md#cache-scoping-and-seeding-options)).
 - **Phase O-B (Expanded offline PR test scope + package caching — 1–2 days):**
   - [ ] `(decision needed)` Choose how the 30 offline Python spike test modules and the
