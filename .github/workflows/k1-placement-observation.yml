@@ -1,0 +1,642 @@
+name: Observe K1 hosted runner placement
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  observe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Observe read-only runner facts
+        shell: /usr/bin/bash --noprofile --norc -p {0}
+        run: |
+          set +x
+          set -euo pipefail
+          readonly LC_ALL=C
+          vars=(LANG=C LC_ALL=C)
+          for name in ImageOS ImageVersion RUNNER_OS RUNNER_ARCH; do
+              value="${!name-}"
+              if [[ -z $value ]]; then
+                  continue
+              fi
+              if (( ${#value} > 64 )); then
+                  printf '%s\n' 'invalid runner label length' >&2
+                  exit 2
+              fi
+              vars+=("$name=$value")
+          done
+          exec /usr/bin/env -i -- "${vars[@]}" /usr/bin/python3 -I -B - <<'OC_K1_HA_OBSERVATION_PYTHON'
+          """Read-only H-A placement metadata. A result conveys no placement authorization."""
+          import ctypes
+          import errno
+          import json
+          import os
+          import re
+          import selectors
+          import signal
+          import stat
+          import sys
+          import time
+          from contextlib import ExitStack, contextmanager
+          from dataclasses import dataclass
+          from typing import Callable
+
+          ENV_NAMES = ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH")
+          LAUNCH_ENV = {"LC_ALL": "C", "LANG": "C"}
+          VERSION_CAP = 4096
+          CONFIG_CAP = 65536
+          FRAME_CAP = 16384
+          U32 = (1 << 32) - 1
+          MAX_ROWS = 16
+          TOOLS = {
+              "podman": ("/usr/bin/podman", r"podman version "),
+              "crun": ("/usr/bin/crun", r"crun version "),
+              "pasta": ("/usr/bin/pasta", r"(?:pasta|passt) (?:version )?"),
+          }
+          APPARMOR_ENABLED_PATH = "/sys/module/apparmor/parameters/enabled"
+          SYS = {
+              "apparmor_enabled": (APPARMOR_ENABLED_PATH, {"Y": True, "N": False}),
+              "apparmor_restrict_unprivileged_userns": ("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", None),
+              "unprivileged_userns_clone": ("/proc/sys/kernel/unprivileged_userns_clone", None),
+              "max_user_namespaces": ("/proc/sys/user/max_user_namespaces", None),
+          }
+
+
+          def require(condition):
+              if not condition:
+                  raise ValueError("invalid observation")
+
+
+          def plain(data):
+              value = data.decode("ascii")
+              require(all(c in "\n\t" or " " <= c <= "~" for c in value))
+              return value
+
+
+          def token(pattern, value):
+              require(isinstance(value, str) and re.fullmatch(pattern, value, flags=re.ASCII))
+              return value
+
+
+          def number(value, low=0, high=U32):
+              if isinstance(value, str):
+                  require(re.fullmatch(r"0|[1-9][0-9]{0,9}", value, flags=re.ASCII))
+                  value = int(value)
+              require(type(value) is int and low <= value <= high)
+              return value
+
+
+          def observe(function, *args):
+              try:
+                  return {"state": "observed", "value": function(*args)}
+              except FileNotFoundError:
+                  state = "unavailable"
+              except (OSError, TimeoutError):
+                  state = "unreadable"
+              except (ValueError, KeyError):
+                  state = "invalid"
+              return {"state": state, "value": None}
+
+
+          def stable_stat(info):
+              return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                      info.st_nlink, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+          DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+          LEAF_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+          PROC_MAGIC = 0x9FA0
+          SYS_MAGIC = 0x62656572
+
+
+          @dataclass(frozen=True)
+          class KernelLeaf:
+              magic: int
+              uid: int
+              mode: int
+              process: str = ""
+
+
+          class LinuxStatfsStorage(ctypes.Structure):
+              # f_type is the first C long in the 64-bit Linux ABI. Reserve aligned
+              # storage for the entire native structure and examine only that field.
+              _fields_ = [("f_type", ctypes.c_long), ("storage", ctypes.c_long * 31)]
+
+
+          def filesystem_magic(fd):
+              require(sys.platform == "linux" and ctypes.sizeof(ctypes.c_long) == 8)
+              libc_statfs = ctypes.CDLL(None, use_errno=True).fstatfs
+              libc_statfs.argtypes = (ctypes.c_int, ctypes.POINTER(LinuxStatfsStorage))
+              libc_statfs.restype = ctypes.c_int
+              result = LinuxStatfsStorage()
+              if libc_statfs(fd, ctypes.byref(result)) != 0:
+                  raise OSError(ctypes.get_errno(), "cannot verify filesystem type")
+              return result.f_type
+
+
+          def components(path):
+              parts = path.split("/")
+              require(parts[0] == "" and len(parts) > 1)
+              require(all(part not in ("", ".", "..") and re.fullmatch(r"[A-Za-z0-9_.-]+", part)
+                          for part in parts[1:]))
+              return parts[1:]
+
+
+          def kernel_leaf(path):
+              if path == APPARMOR_ENABLED_PATH:
+                  return KernelLeaf(SYS_MAGIC, 0, 0o444)
+              if any(path == item[0] for item in SYS.values()):
+                  return KernelLeaf(PROC_MAGIC, 0, 0o644)
+              if not path.startswith(("/proc/", "/sys/")):
+                  return None
+              prefix = "/proc/" + str(os.getpid())
+              user_mode = {"/uid_map": 0o644, "/gid_map": 0o644, "/attr/current": 0o666}
+              require(path.startswith(prefix + "/") and path[len(prefix):] in user_mode)
+              return KernelLeaf(PROC_MAGIC, os.geteuid(), user_mode[path[len(prefix):]], prefix)
+
+
+          def directory_signature(info):
+              # Adjacent entries on procfs and system paths can legitimately churn.
+              return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode)
+
+
+          def named_stat(fd, name):
+              return os.stat(name, dir_fd=fd, follow_symlinks=False)
+
+
+          @dataclass(frozen=True)
+          class HeldDirectory:
+              fd: int
+              parent: int | None
+              name: str
+              signature: tuple
+              magic: int | None
+
+              def recheck(self):
+                  held = os.fstat(self.fd)
+                  named = named_stat(self.parent, self.name)
+                  require(directory_signature(held) == self.signature == directory_signature(named))
+                  require(self.magic is None or filesystem_magic(self.fd) == self.magic)
+
+
+          def hold_directory(stack, parent, name, owner, magic=None):
+              fd = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+              stack.callback(os.close, fd)
+              info = os.fstat(fd)
+              require(stat.S_ISDIR(info.st_mode) and info.st_uid == owner and not info.st_mode & 0o022)
+              held = HeldDirectory(fd, parent, name, directory_signature(info), magic)
+              held.recheck()
+              return held
+
+
+          @contextmanager
+          def held_parent(path, kernel=None):
+              parts = components(path)
+              require(parts[0] not in ("proc", "sys") or kernel is not None)
+              with ExitStack() as stack:
+                  held = [hold_directory(stack, None, "/", 0)]
+                  for depth, part in enumerate(parts[:-1]):
+                      prefix = "/" + "/".join(parts[:depth + 1])
+                      owns_process = kernel and kernel.process and (
+                          prefix == kernel.process or prefix.startswith(kernel.process + "/"))
+                      user = kernel.uid if owns_process else 0
+                      current = hold_directory(stack, held[-1].fd, part, user, kernel.magic if kernel else None)
+                      held.append(current)
+                  try:
+                      yield held[-1].fd, parts[-1]
+                  finally:
+                      for directory in reversed(held):
+                          directory.recheck()
+
+
+          def check_regular(fd, info, kernel, owner):
+              require(stat.S_ISREG(info.st_mode))
+              if kernel is None:
+                  require(info.st_uid == 0 and 0 in owner and not info.st_mode & 0o022)
+                  return
+              require(filesystem_magic(fd) == kernel.magic)
+              require(info.st_uid == kernel.uid and kernel.uid in owner and stat.S_IMODE(info.st_mode) == kernel.mode)
+
+
+          @contextmanager
+          def held_regular(path, owner):
+              kernel = kernel_leaf(path)
+              with held_parent(path, kernel) as (parent, name):
+                  fd = os.open(name, LEAF_FLAGS, dir_fd=parent)
+                  try:
+                      before = os.fstat(fd)
+                      check_regular(fd, before, kernel, owner)
+                      require(stable_stat(named_stat(parent, name)) == stable_stat(before))
+                      try:
+                          yield fd, before
+                      finally:
+                          after = os.fstat(fd)
+                          check_regular(fd, after, kernel, owner)
+                          require(stable_stat(after) == stable_stat(before) == stable_stat(named_stat(parent, name)))
+                  finally:
+                      os.close(fd)
+
+
+          def read_leaf(path, limit, owner):
+              with held_regular(path, owner) as (fd, info):
+                  # Only the verified sysfs attribute uses PAGE_SIZE metadata.
+                  if path != APPARMOR_ENABLED_PATH:
+                      require(info.st_size <= limit)
+                  chunks = bytearray()
+                  while len(chunks) <= limit:
+                      block = os.read(fd, min(8192, limit + 1 - len(chunks)))
+                      if not block:
+                          return bytes(chunks)
+                      chunks.extend(block)
+                  raise ValueError("input exceeds bound")
+
+
+          def decode_env(env):
+              patterns = {
+                  "ImageOS": r"ubuntu[0-9]{2,4}",
+                  "ImageVersion": r"[0-9]{8}\.[0-9]{1,5}\.[0-9]{1,5}",
+                  "RUNNER_OS": r"Linux|Windows|macOS",
+                  "RUNNER_ARCH": r"X64|X86|ARM|ARM64",
+              }
+
+              def selected(key):
+                  if key not in env or env[key] == "":
+                      raise FileNotFoundError
+                  return token(patterns[key], env[key])
+
+              return {key: observe(selected, key) for key in ENV_NAMES}
+
+
+          def distro(raw):
+              values = {}
+              for line in plain(raw).splitlines():
+                  key, sep, value = line.partition("=")
+                  if key not in ("ID", "VERSION_ID"):
+                      continue
+                  require(sep and key not in values)
+                  if value.startswith('"') and value.endswith('"'):
+                      value = value[1:-1]
+                  pattern = r"[a-z][a-z0-9_-]{0,23}" if key == "ID" else r"[0-9]{1,4}(?:\.[0-9]{1,4}){0,3}"
+                  values[key] = token(pattern, value)
+              require(values.keys() == {"ID", "VERSION_ID"})
+              return {"distro": values["ID"], "release": values["VERSION_ID"]}
+
+
+          def platform(uts):
+              return {"kernel": token(r"[0-9][0-9A-Za-z.+_-]{0,127}", uts.release),
+                      "machine": token(r"x86_64|aarch64|i[3-6]86|armv[5-8]l|riscv64", uts.machine)}
+
+
+          def version(label, output):
+              stdout, stderr = map(plain, output)
+              require(bool(stdout) != bool(stderr))
+              first = (stdout or stderr).splitlines()[0]
+              grammar = TOOLS[label][1] + r"(v?[0-9][0-9A-Za-z.+~_-]{0,63})"
+              matched = re.fullmatch(grammar, first, flags=re.ASCII)
+              require(matched is not None)
+              return matched.group(1)
+
+
+          def sys_value(raw, choices, high=None):
+              value = plain(raw).removesuffix("\n")
+              return choices[value] if choices is not None else number(value, high=high)
+
+
+          def profile_mode(raw):
+              line = plain(raw).removesuffix("\n")
+              if line == "unconfined":
+                  return "unconfined"
+              mode = re.fullmatch(r"[ -~]{1,253} \((enforce|complain|kill|mixed|unconfined)\)", line)
+              require(mode is not None)
+              return mode.group(1)
+
+
+          def ids(user):
+              uid, euid, gid, egid = (number(value, 1, U32 - 1) for value in user)
+              require(uid == euid and gid == egid)
+              return {"uid": uid, "euid": euid, "gid": gid, "egid": egid}
+
+
+          def ranges(entries):
+              require(len(entries) <= MAX_ROWS)
+              ordered = sorted(entries)
+              end = 0
+              for start, count in ordered:
+                  require(end <= start and start + count <= U32)
+                  end = start + count
+              return ordered
+
+
+          def map_rows(raw):
+              rows = []
+              for line in plain(raw).splitlines():
+                  bits = line.split()
+                  require(len(bits) == 3)
+                  inside, outside = (number(value, high=U32 - 1) for value in bits[:2])
+                  rows.append([inside, outside, number(bits[2], low=1)])
+              require(rows)
+              ranges([(row[0], row[2]) for row in rows])
+              ranges([(row[1], row[2]) for row in rows])
+              return rows
+
+
+          def matching_login(raw, uid):
+              found = []
+              text = raw.decode("utf-8")
+              require("\x00" not in text and "\r" not in text)
+              for line in text.removesuffix("\n").split("\n"):
+                  pieces = line.split(":")
+                  require(len(pieces) == 7)
+                  login = token(r"[A-Za-z_][A-Za-z0-9_.-]{0,30}\$?", pieces[0])
+                  if number(pieces[2], high=U32 - 1) == uid:
+                      found.append(login)
+              require(len(found) == 1)
+              return found[0]
+
+
+          def subordinate(raw, login, euid):
+              rows = []
+              for line in plain(raw).splitlines():
+                  bits = line.split(":")
+                  require(len(bits) == 3)
+                  if bits[0] in (login, str(euid)):
+                      rows.append((number(bits[1], high=U32 - 1), number(bits[2], low=1)))
+              return [list(entry) for entry in ranges(rows)]
+
+
+          def helper(path):
+              with held_regular(path, {0}) as (fd, info):
+                  require(info.st_mode & 0o111)
+                  try:
+                      raw = os.getxattr(fd, "security.capability")
+                  except OSError as error:
+                      if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                          raise
+                      return {"setuid": bool(info.st_mode & stat.S_ISUID),
+                              "file_capability_present": False if error.errno == errno.ENODATA else None}
+                  require(0 < len(raw) <= 32)
+                  return {"setuid": bool(info.st_mode & stat.S_ISUID), "file_capability_present": True}
+
+
+          @contextmanager
+          def held_pasta_alias(parent, name, before):
+              fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+              try:
+                  target = os.readlink("", dir_fd=fd)
+                  require(stable_stat(os.fstat(fd)) == stable_stat(before))
+                  require(target in ("passt", "/usr/bin/passt"))
+                  try:
+                      yield "/usr/bin/passt"
+                  finally:
+                      require(stable_stat(os.fstat(fd)) == stable_stat(before))
+                      require(os.readlink("", dir_fd=fd) == target)
+              finally:
+                  os.close(fd)
+
+
+          @contextmanager
+          def version_executable(label):
+              path = TOOLS[label][0]
+              with held_parent(path) as (parent, name):
+                  before = named_stat(parent, name)
+                  require(before.st_uid == 0)
+                  try:
+                      if label == "pasta" and stat.S_ISLNK(before.st_mode):
+                          with held_pasta_alias(parent, name, before) as target:
+                              yield target
+                      else:
+                          require(stat.S_ISREG(before.st_mode) and not before.st_mode & 0o022)
+                          yield path
+                  finally:
+                      require(stable_stat(named_stat(parent, name)) == stable_stat(before))
+
+
+          def drain(outputs, deadline):
+              buffers = [bytearray(), bytearray()]
+              with selectors.DefaultSelector() as selection:
+                  for slot, pipe in enumerate(outputs):
+                      selection.register(pipe, selectors.EVENT_READ, slot)
+                  while selection.get_map():
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          raise TimeoutError
+                      for key, _ in selection.select(remaining):
+                          target = buffers[key.data]
+                          data = os.read(key.fd, VERSION_CAP + 1 - len(target))
+                          if not data:
+                              selection.unregister(key.fileobj)
+                          target.extend(data)
+                          require(len(target) <= VERSION_CAP)
+              return tuple(map(bytes, buffers))
+
+
+          @contextmanager
+          def tool_directory():
+              with held_parent("/usr/bin/observed-tool") as (parent, _):
+                  yield parent
+
+
+          def tool_output(label):
+              with tool_directory(), version_executable(label) as path:
+                  return trusted_version(label, path)
+
+
+          def version_exit_status(pid, deadline):
+              """Observe terminal status without consuming the owned child PID."""
+              pidfd = os.pidfd_open(pid)
+              try:
+                  with selectors.DefaultSelector() as ready:
+                      ready.register(pidfd, selectors.EVENT_READ)
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0 or not ready.select(remaining):
+                          raise TimeoutError
+                  result = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                  require(result is not None and result.si_pid == pid)
+                  return result
+              finally:
+                  os.close(pidfd)
+
+
+          def kill_version_target(kill, identity):
+              try:
+                  kill(identity, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+
+
+          def end_version_group(pid):
+              try:
+                  kill_version_target(os.killpg, pid)
+              finally:
+                  return_pid, _status = os.waitpid(pid, os.WNOHANG)
+              require(return_pid == pid)
+
+
+          def retire_version_group(pid):
+              """Quiesce the child before the final group signal, then reap its PID."""
+              try:
+                  kill_version_target(os.kill, pid)
+                  try:
+                      version_exit_status(pid, time.monotonic() + 1)
+                  except TimeoutError:
+                      end_version_group(pid)
+                      raise
+                  end_version_group(pid)
+              except (OSError, ValueError) as error:
+                  raise RuntimeError("version group did not retire") from error
+
+
+          @contextmanager
+          def version_alarm_boundary():
+              """Deliver the outer alarm only after the parent has retired its child."""
+              original = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+              try:
+                  yield original
+              finally:
+                  signal.pthread_sigmask(signal.SIG_SETMASK, original)
+
+
+          def probe_pipe(readers, writers):
+              source, sink = os.pipe2(os.O_CLOEXEC)
+              readers.callback(os.close, source)
+              writers.callback(os.close, sink)
+              require(source > 2 and sink > 2)
+              return source, sink
+
+
+          def exec_version_child(label, path, outputs, inherited_mask):
+              try:
+                  os.setsid()
+                  os.chdir("/")
+                  null = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+                  os.dup2(null, 0)
+                  for descriptor, destination in zip(outputs, (1, 2), strict=True):
+                      os.dup2(descriptor, destination)
+                  os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+                  signal.pthread_sigmask(signal.SIG_SETMASK, inherited_mask)
+                  os.execve(path, [TOOLS[label][0], "--version"], LAUNCH_ENV)
+              finally:
+                  os._exit(127)
+
+
+          def spawn_version(label, path, outputs, inherited_mask):
+              """Return the kernel child PID without waiting for its exec to complete."""
+              require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
+              pid = os.fork()
+              if pid == 0:
+                  exec_version_child(label, path, outputs, inherited_mask)
+              return pid
+
+
+          def capture_version(label, path):
+              with version_alarm_boundary() as inherited_mask, ExitStack() as readers:
+                  pid = None
+                  deadline = time.monotonic() + 3
+                  try:
+                      with ExitStack() as writers:
+                          stdout, out = probe_pipe(readers, writers)
+                          stderr, err = probe_pipe(readers, writers)
+                          pid = spawn_version(label, path, (out, err), inherited_mask)
+                      output = drain((stdout, stderr), deadline)
+                      result = version_exit_status(pid, deadline)
+                      if result.si_code != os.CLD_EXITED or result.si_status != 0:
+                          raise OSError("tool version unavailable")
+                      return output
+                  finally:
+                      if pid is not None:
+                          retire_version_group(pid)
+
+
+          def trusted_version(label, path):
+              with held_regular(path, {0}) as (fd, info):
+                  require(info.st_mode & 0o111 and not info.st_mode & (stat.S_ISUID | stat.S_ISGID))
+                  require(os.read(fd, 4) == b"\x7fELF")
+                  return capture_version(label, path)
+
+
+          @dataclass
+          class Inputs:
+              env: dict
+              user: tuple
+              uts: object
+              pid: int
+              read: Callable = read_leaf
+              run: Callable = tool_output
+              helper_facts: Callable = helper
+
+              def file(self, path, limit=CONFIG_CAP, own_proc=False):
+                  return self.read(path, limit, {0, self.user[1]} if own_proc else {0})
+
+              def process(self, leaf):
+                  return self.file("/proc/" + str(number(self.pid, 1)) + "/" + leaf, 4096, True)
+
+
+          def read_platform(inputs):
+              platform_facts = decode_env(inputs.env)
+              platform_facts["uts"] = observe(platform, inputs.uts)
+              platform_facts["distribution"] = observe(lambda: distro(inputs.file("/usr/lib/os-release", 16384)))
+              return platform_facts
+
+
+          def read_limits(inputs):
+              def sysctl(key):
+                  path, choices = SYS[key]
+                  bound = U32 if key == "max_user_namespaces" else 1
+                  return sys_value(inputs.file(path, 128), choices, bound)
+
+              limits = {key: observe(sysctl, key) for key in SYS}
+              limits["apparmor_current_mode"] = observe(lambda: profile_mode(inputs.process("attr/current")))
+              return limits
+
+
+          def read_account(inputs):
+              state = {"identity": observe(ids, inputs.user)}
+              for kind in ("uid", "gid"):
+                  state["process_" + kind + "_map"] = observe(lambda: map_rows(inputs.process(kind + "_map")))
+                  state["sub" + kind] = observe(lambda: subordinate(
+                      inputs.file("/etc/sub" + kind), matching_login(inputs.file("/etc/passwd"), inputs.user[1]), inputs.user[1]))
+                  state["new" + kind + "map"] = observe(inputs.helper_facts, "/usr/bin/new" + kind + "map")
+              return state
+
+
+          def collect(inputs):
+              return {"schema": 1, "kind": "k1-ha-placement-observation", "authority": "observation-only",
+                      "platform": read_platform(inputs), "limits": read_limits(inputs), "account": read_account(inputs),
+                      "tools": {name: observe(lambda key: version(key, inputs.run(key)), name) for name in TOOLS}}
+
+
+          def frame(receipt):
+              data = (json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+              require(len(data) <= FRAME_CAP)
+              return data
+
+
+          def run():
+              require(sys.flags.isolated and sys.dont_write_bytecode and len(sys.argv) == 1)
+              require(set(os.environ) <= {*ENV_NAMES, *LAUNCH_ENV} and all(os.environ.get(k) == v for k, v in LAUNCH_ENV.items()))
+              env = {key: os.environ[key] for key in ENV_NAMES if key in os.environ}
+              user = os.getuid(), os.geteuid(), os.getgid(), os.getegid()
+              ids(user)
+              record = collect(Inputs(env, user, os.uname(), os.getpid()))
+              sys.stdout.buffer.write(frame(record))
+              sys.stdout.buffer.flush()
+
+
+          if __name__ == "__main__":
+              def deadline(_, __):
+                  raise RuntimeError("placement observation deadline")
+
+              signal.signal(signal.SIGALRM, deadline)
+              signal.alarm(15)
+              try:
+                  run()
+              except (RuntimeError, OSError, ValueError):
+                  sys.stderr.write("placement observation refused\n")
+                  sys.exit(2)
+              finally:
+                  signal.alarm(0)
+          OC_K1_HA_OBSERVATION_PYTHON

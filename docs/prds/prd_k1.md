@@ -693,6 +693,19 @@ Change this list together with the matching item in
 
 ### TypeScript coverage dependency order
 
+- [ ] If the final relay has no qualified hosted placement and no reviewed equivalent runner
+      observation is available, land the exact trusted admission before adding the temporary
+      manual K1 observation workflow. In the assigned TypeScript window, dispatch it from the
+      verified protected main on the reviewed ubuntu-24.04 runner. The credential-free workflow
+      collects bounded placement facts without checking out analyzed code or fetching packages.
+      Verify the run, job, workflow, runner and observation externally before using those facts
+      to qualify the relay.
+- [ ] K1 coverage owns the two retirement steps once a reviewed live placement check supersedes
+      the observation or the attempt is retired. Remove the workflow, verify green protected
+      main, then remove the exact admission in a separate PR. The
+      [Slice 1 migration](prd_l1a.md#ordering-and-cross-links) owns any separate temporary fetch
+      cleanup. An already qualified relay skips the temporary fetch and any duplicate placement
+      observation.
 - [ ] Use the [Slice 1 `registries-only` relay route](prd_l1a.md#ordering-and-cross-links) when it
       is qualified for the token-free coverage runner. If qualified before the temporary fetch
       lands, ship coverage using the relay and skip the fetch exception.
@@ -737,7 +750,7 @@ cutover.
     with the same name cannot satisfy those checks. The ruleset also has a CodeQL code scanning
     rule.
   - **`tests/test_ci.py`** pins the triggers, permissions and action SHAs of `ci-baselines.yml`.
-  - **The `dashboard-gates` lane, not yet on `main`.** Its `tools/dashboard/gate.py` judges every
+  - **The `dashboard-gates` lane is now on `main`.** Its `tools/dashboard/gate.py` judges every
     PR from the base commit. Its judges allow workflow files only from a closed list (`pr.yml`,
     `ci-baselines.yml`, `dashboard.yml`, `dashboard-trusted.yml`, `sonar-coverage.yml`,
     `sonar-analysis.yml`). `sonar-analysis.yml` is held byte for byte to the pinned copy
@@ -748,11 +761,11 @@ cutover.
     way, and so is the listing of `tools/ci/`: a new path there is a two-pull-request change too.
     They also reject any other workflow that can write `checks` or `statuses`, or whose text
     holds the dashboard control names.
-    K1 can temporarily add the optional exact path `.github/workflows/k1-placement-observation.yml`
-    with its reviewed mode and bytes pinned by the trusted judge.
-- [x] Before the implementing PR, add `sonar-coverage.yml` and `sonar-analysis.yml` to the
-  `dashboard-gates` closed list, if that lane is on `main` by then. Its judges run from the base
-  commit, so the list must change on `main` before the PR that adds the files. Neither K1-A
+    The exact admission for `.github/workflows/k1-placement-observation.yml` is already on
+    `main` (#373). The trusted judge pins the optional workflow by mode and bytes.
+- [x] The `dashboard-gates` lane added `sonar-coverage.yml` and `sonar-analysis.yml` to the
+  closed list on `main` before the implementing PR. Its judges run from the base commit,
+  so future entries must land on `main` before the PR that adds the files. Neither K1-A
   workflow needs `checks` or `statuses` write. Option (c), the merge-time verifier, would need
   `statuses: write` and conflicts with that judge. This is one more reason for (b). Done on branch
   `dashboard-gates`, together with the mirror of its `.sonarcloud.properties` changes in

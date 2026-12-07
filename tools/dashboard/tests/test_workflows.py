@@ -1777,7 +1777,13 @@ class Readme(unittest.TestCase):
                       '`tools/dashboard/sonar-analysis.yml.template`, so a change to it takes two pull requests (the template first, then the workflow). It alone is '
                       'admitted with `workflow_run`, the name `oc-sandbox sonar coverage` is reserved for `sonar-coverage.yml`, and a `workflow_run` trigger in any '
                       'other workflow is red.' % names, flat)
-        self.assertNotIn('exact shape', flat.split('The `dashboard-gates` lane, not yet on `main`.', 1)[1].split('Before the implementing PR', 1)[0])
+        gate_status = 'The `dashboard-gates` lane is now on `main`.'
+        admission_order = 'The `dashboard-gates` lane added `sonar-coverage.yml` and `sonar-analysis.yml` to the closed list on `main` before the implementing PR.'
+        self.assertIn(gate_status, flat)
+        self.assertIn(admission_order, flat)
+        gate_note = flat.split(gate_status, 1)[1].split(admission_order, 1)[0]
+        self.assertNotIn('exact shape', gate_note)
+        self.assertIn('future entries must land on `main` before the PR that adds the files.', flat)
         self.assertNotIn('`dashboard-trusted.yml`). They also reject', flat)
         # round 25: ordering item 1 names no commit of this branch (hashes change before review)
         item = flat.split(' 1. Done on branch `dashboard-gates`.', 1)[1].split(' 2. The owner decides', 1)[0]
@@ -1788,7 +1794,8 @@ class Readme(unittest.TestCase):
     def test_the_k1_prd_tracks_exact_temporary_observer_admission_and_retirement(self):
         flat = ' '.join((ROOT / 'docs' / 'prds' / 'prd_k1.md').read_text().split())
         path = gate.K1_OBSERVATION_WORKFLOW
-        self.assertIn(f'optional exact path `{path}` with its reviewed mode and bytes pinned by the trusted judge.', flat)
+        self.assertIn(f'The exact admission for `{path}` is already on `main` (#373).', flat)
+        self.assertIn('The trusted judge pins the optional workflow by mode and bytes.', flat)
         self.assertIn('then add the exact workflow in a separate PR.', flat)
         self.assertIn('remove the workflow file first.', flat)
         self.assertIn('then remove the exact admission in a separate PR.', flat)
