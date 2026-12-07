@@ -56,10 +56,11 @@ protected-base orchestrator holds that authority. The candidate merge-group comm
 dynamic base cannot be represented as the fixed `B`/`T` in this draft. Option B remains a separate
 high-risk design choice. No option is selected or authorized here.
 
-No Step 2A release implementation proceeds before that review and hosted negative probes cover at
-least base/merge-group movement, stale or foreign checks, queue regrouping, missing/failed
-post-merge outcome, artifact-publication refusal and crash recovery. This document claims no
-current production release mechanism.
+The release sequence is: select a model, obtain security/general review of its Gate 1 amendment,
+implement the reviewed model, then run hosted positive and negative qualification before considering
+Step 2A release. Negative probes must cover at least base/merge-group movement, stale or foreign
+checks, queue regrouping, missing/failed post-merge outcome, artifact-publication refusal and crash
+recovery. This document claims no current production release mechanism.
 
 Wave 0 owns:
 
@@ -547,11 +548,11 @@ moving branch name.
 | Any evidence suggests scripts were enabled or confinement was absent | Stop and invalidate the full run, even if npm exited zero | Repair the protected consumer/runner design, return material changes to Gate 1, use a fresh environment |
 | Install mutates inputs; eligible tarball request is incomplete or asks for unreviewed metadata; inventory/lock/tarball/signature rows are not a closed bijection; optional-subtree or mixed-predicate skip semantics fail; pinned-key/publish-time audit fails; or tree changes later | Execute no installed package code; invalidate install and later results | Correct the graph or protected parser/audit design, then fresh frozen install, inventory, complete mapping, pinned-key audit and offline tree check |
 | Hosted `npm ls` uses `--package-lock-only`, does not inspect `node_modules`, has network access/attempts, exits non-zero, or sees a different tree | Fail the operational proof | Repair and separately review the protected installed-tree command or graph, then repeat install through receipt generation |
-| Candidate receipt is published as release authority before the base-coupled transaction, final-wrapper authentication/publication fails, or logs/artifacts are missing | Candidate has no release authority; publish no dashboard-base artifact | Discard the failed result and repeat finalization while exact `H` and `B` still hold, otherwise restart the entire proof |
+| Before atomic release, a candidate receipt is presented as release authority or its evidence is incomplete | Candidate has no release authority; make no ref change and publish no dashboard-base artifact | Discard the unpublished candidate; repeat the full hosted proof and final preflight on the current exact `H`/`B` pair before another release attempt |
 | No qualified base-coupled release primitive exists | Step 2A remains blocked; a final reread or `--match-head-commit` is not a fallback | Design the primitive, return it to Gate 1, implement and qualify it before retrying release |
 | A required review or ruleset check is absent, pending or failed; a same-name run/attempt is newer or unresolved; an accepted app/workflow identity does not match; or the platform cannot enforce that state atomically | The release primitive publishes no final wrapper or artifact and makes no ref change | Resolve the authoritative platform state, then repeat the complete exact-head/base qualification; never substitute candidate-receipt claims or a consumer-side green result |
 | Protected `main` advances after final preflight but before the atomic release operation, or PR `H`/tree `T` changes | The compare-and-swap fails with no final wrapper, dashboard-base artifact or ref publication | Discard the unpublished candidate and completely requalify the new exact head/base/tree |
-| Final wrapper has the wrong candidate digest, repository, transaction ID, commit/tree/parents, platform configuration/outcome, accepted identities, attempt snapshot or selected check IDs | Publish no dashboard-base artifacts and treat release as failed security evidence | Stop for investigation; repair through a separately reviewed design and fully requalify |
+| After atomic release, the final wrapper has the wrong candidate digest, repository, transaction ID, commit/tree/parents, platform configuration/outcome, accepted identities, attempt snapshot or selected check IDs | Publish no dashboard-base artifacts and treat release as failed security evidence; the merge has already happened | Stop for investigation and recover only from an authenticated post-merge record that binds the actual commit; never repeat finalization against `B` or describe this as an unmerged candidate |
 | Crash or runner loss after merge and before/during artifact publication | Preserve the authenticated wrapper and durable per-target state; create no different artifact or second publication | Resume with the exact commit/tree/candidate digest/wrapper digest/target manifest, verify any externally written target, finish missing durable completion writes, or return the stored already-published result; do not require an open PR or `main == B` |
 | Publication retry changes either state-key component, commit, tree, candidate digest, stored wrapper digest or target manifest; or requests a distinct second publication | Reject without changing durable state or artifacts; the original transaction gains no broader authority | Use the exact recorded request for recovery, or investigate and qualify a genuinely new release rather than reusing the wrapper |
 | Before atomic release, the consumer cannot repeat repository/open/target/head/base/workflow-pin/ordinary-workflow checks | No release; an earlier valid candidate receipt cannot clear current mutable state | Restore complete evidence or repeat the hosted proof on the current exact pair |

@@ -357,8 +357,9 @@ In parallel with those steps:
           and the signed release outcome. Evaluate the native merge-queue/post-merge-outcome,
           custom-App CAS and strict-defer options in the focused design. Coordinate authoritative
           enforcement with the PRD K required-check owner; neither a prior read nor
-          `--match-head-commit` binds the protected base. No implementation proceeds until the
-          selected model has security/general review and hosted negative qualification. The
+          `--match-head-commit` binds the protected base. Select the model, review its Gate 1
+          amendment, implement it, then run hosted positive and negative qualification before
+          considering Step 2A release. The
           merge-queue option is unavailable in this user-owned repository: it requires an approved
           organization transfer, re-binding of rulesets/Actions/SonarCloud, and protected
           orchestration that keeps relay/signing authority away from candidate-editable

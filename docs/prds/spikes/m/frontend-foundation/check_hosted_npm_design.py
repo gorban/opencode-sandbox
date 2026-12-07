@@ -67,6 +67,13 @@ def main() -> int:
             "`artifact_targets` means only the closed, retained receipt",
             "run_job_check_identity = capture_exact_protected_run_job_check_identity",
         ),
+        "release order and phase-specific recovery": (
+            "select a model, obtain security/general review of its Gate 1 amendment, implement the reviewed model, then run hosted positive and negative qualification",
+            "Before atomic release, a candidate receipt is presented as release authority",
+            "After atomic release, the final wrapper has the wrong candidate digest",
+            "recover only from an authenticated post-merge record that binds the actual commit",
+            "never repeat finalization against `B`",
+        ),
     }
     failures = []
     for group, fragments in groups.items():
@@ -77,6 +84,8 @@ def main() -> int:
         failures.append("local R: stale hosted-gate variable")
     if "strict defer remains the current fail-closed disposition" not in prd.lower():
         failures.append("PRD M: release hold is not explicit")
+    if "review its Gate 1 amendment, implement it, then run hosted positive and negative qualification" not in prd:
+        failures.append("PRD M: release order is not explicit")
     for failure in failures:
         print(failure, file=sys.stderr)
     return 1 if failures else 0
