@@ -24,7 +24,7 @@
 
 | Step | Branch / PR(s) | Owned files | Prerequisite(s) |
 |---|---|---|---|
-| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PRs `#235`, `#349` and `#351` merged; L1a Slice 1B and recovery merged; qualified generator producer and merged, qualified cache-only consumer; post-Slice-1B lock-review and hosted npm follow-up landed and qualified; trusted check enrolled and enforcement probed |
+| **Step 2A** | `dashboard-base` | Generated `apps/dashboard/` skeleton, `GENERATOR.md`, `GENERATOR.manifest`, `DEVIATIONS.md`, `package-lock.json`, `package-lock.review.json`, `playwright-image.lock`, PRD/README progress updates | PRs `#235`, `#349` and `#351` merged; L1a Slice 1B and recovery merged; qualified generator producer and merged, qualified cache-only consumer; protected-main canonical cache-only `GENERATOR.md` judge qualified; post-Slice-1B lock-review and hosted npm follow-up landed and qualified; trusted check enrolled and enforcement probed. The exact-final-head/current-base operational receipt is a final merge/release gate after seed publication, not a prerequisite to begin Step 2A |
 | **Step 2B** | `dashboard-docs` | `apps/dashboard/svelte-docs/` (lock, manifest, `sections.json`, pages) verified via second-party re-derivation and `svelte_docs.py compare` | Step 2A (`dashboard-base`) merged, then separate Svelte docs acquisition and independent re-derivation follow-up landed and qualified |
 | **Step 3** | `wave0-tech-stack-spike` (throwaway spike; retained findings & probes in docs PR) | `docs/prds/spikes/m/tech-stack/` only (never edits `apps/dashboard/`); records Shared Frontend Qualification + `devtools` Qualification + feeds UI SDK decision + Tauri Qualification handoff | Step 2A merged (plus Rust toolchain pin under `prd_f` before Tauri half runs) |
 | **Step 4** | `dashboard-foundation-finish` | Promoted Storybook framework (and `devtools` only if every Step 3 & Step 4 check passes), `GENERATOR.finish.manifest`, updated production `package-lock.json` + review stamp, two-engine Chromium + WebKit test harness, ESLint rules (`apps/dashboard/eslint-rules/`), fixture-exclusion checks, `apps/dashboard/STYLE_GUIDE.md` | Step 3 Shared Frontend Qualification must-pass checks green |
@@ -128,9 +128,10 @@ and hosted npm operations. It stages PR Git objects as data and binds the hosted
 of the graph and stamp to the exact PR head and protected base before hosted install. Relay-backed
 steps use protected code and run with package scripts disabled.
 
-The current PR-editable advisory workflow uses default-network Docker for npm re-resolution,
-frozen install, signature audit and `npm ls`. Replace or disable those steps before publishing
-`dashboard-base`. Qualify protected-main re-resolution, frozen install and signature audit under
+The current PR-editable advisory workflow invokes `lock_review.py --online` directly on the runner
+and uses default-network Docker for npm re-resolution, frozen install, signature audit and `npm ls`.
+Replace or disable both sets of direct/default-network steps before publishing `dashboard-base`.
+Qualify protected-main online lock review, re-resolution, frozen install and signature audit under
 confinement, and run hosted `npm ls` with networking disabled. Hosted package-code execution
 requires a passing signature audit of the inventoried hosted install. Hosted runner choice and
 approval remain open.
@@ -178,11 +179,12 @@ procedure seed_dashboard_base():
     assert checkout_includes_merged_qualified_cache_only_consumer()
     assert generator_producer_and_verified_cache_handover_qualified()
 
-    # 1. Once artifact acquisition and cache-only launch are qualified, generate the stock
-    #    skeleton twice in clean scratch directories without installing. From the intended
-    #    checkout, both runs MUST invoke the exact `/usr/bin/python3 -I -B
-    #    tools/dashboard/generate.py run --cache-only` command; handle any `--repo` identity
-    #    assertion separately. Legacy mode or an implicit/default launch is not acceptable.
+    # 1. Once artifact acquisition and cache-only launch are qualified, invoke the host driver
+    #    once for first-run publication from the intended checkout with exact
+    #    `/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only`; handle any
+    #    `--repo` identity assertion separately. Legacy mode or an implicit/default launch is
+    #    not acceptable. On that first run, the host driver launches two internal confined-box
+    #    `sv create` runs in clean scratch directories without installing and compares the trees.
     #    - Exact pinned tool: sv@<pinned_exact_version> (e.g., 1.7.1, subject to 7-day cooldown)
     #    - Template: minimal, TypeScript
     #    - Base add-ons ONLY: eslint, prettier, vitest (unit+component), playwright,
@@ -191,10 +193,12 @@ procedure seed_dashboard_base():
     #    - Explicitly OMITTED from base: storybook, devtools, tailwindcss, drizzle,
     #      better-auth, mdsvex, paraglide, enhanced-img
     #    - Flags: non-interactive (all answers on CLI) + --no-install
-    # 2. The host driver runs that exact cache-only command twice in confined boxes, compares
-    #    the outputs, captures the generated manifest, and publishes only generated paths after
-    #    checking for collisions. It writes GENERATOR.md and GENERATOR.manifest before manual
-    #    edits; the final committed GENERATOR.md MUST record the exact system-interpreter command.
+    # 2. Each internal box runs `/opt/node/bin/node /opt/gen/launch.mjs ...`; `generate.py` stays
+    #    on the host. After comparing the outputs, the driver captures the generated manifest and
+    #    publishes only generated paths after checking for collisions. It writes GENERATOR.md and
+    #    GENERATOR.manifest before manual edits; the final committed GENERATOR.md MUST record the
+    #    exact system-interpreter command. A later reproducibility rerun, including Step 3, invokes
+    #    the same host command again and follows the driver's existing-publication verification path.
     # Recompare every tracked seed path's working-tree bytes, type and mode to the
     # pinned base Git blob/entry. Separately compare the staged tree (git write-tree)
     # or committed tree IDs to the same base. Neither tree check substitutes for the
@@ -263,13 +267,22 @@ procedure seed_dashboard_base():
         final_head,
         exact_mode="/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only",
     )
-    assert_default_network_hosted_npm_steps_replaced_or_disabled()
+    assert_pr_editable_direct_online_review_and_default_network_npm_replaced_or_disabled()
     current_protected_base = read_current_protected_main()
     publish_seed_for_hosted_checks(final_head)
     # A separate tools/CI follow-up must provide this protected-main trusted judge before
-    # Step 2A. On the published exact final head, it rejects a legacy-mode GENERATOR.md before
-    # the final seed merge or release; recording this does not claim that gate is implemented.
-    require_protected_main_cache_only_record_judge(final_head, current_protected_base)
+    # Step 2A. Derive Node and LTS pins from protected-main tools/dashboard/toolchain.py and
+    # generator policy; require the manifest header to match those pins. On the published exact
+    # final head, require Git mode 100644 and an exact byte match to
+    # generator_md(<protected_main_pinned_node_version>, cache_only=True). Reject the legacy record,
+    # symlinks, gitlinks and every other non-canonical record before final seed merge or release;
+    # recording this does not claim that gate is implemented.
+    require_protected_main_cache_only_record_judge(
+        final_head, current_protected_base,
+        mode="100644",
+        manifest_node_version="<protected_main_pinned_node_version>",
+        exact_bytes="generator_md(<protected_main_pinned_node_version>, cache_only=True)",
+    )
     require_protected_main_online_review_before_hosted_install(final_head, current_protected_base)
     require_full_trusted_dashboard_job(final_head, current_protected_base)
     # Before release, retain an exact final-head operational receipt bound to the current
@@ -321,8 +334,10 @@ fresh second-party verdict if the PR head changes.
 | Generator emits disallowed agent file (e.g. `.opencode/`, `.claude/settings.json` enabling self-updating plugin, or `npx` in `.mcp.json`) | `gate.py agent-config` fails PR | Fix generator CLI answers / apply recorded departure; re-run generation through the qualified cache-only path and re-run `gate.py` |
 | Online review, R evidence, committed inputs or offline lock judgment fails | Stop before the first install | Recover the affected path and repeat the evidence checks against exact inputs |
 | Local inventory verification or signature audit fails, or the installed tree changes after audit | Stop before the browser build and other installed package-code execution | Verify a fresh install against the reviewed lock and rerun the confined audit against its inventory |
-| Protected-main orchestration is unqualified or default-network hosted npm is still active | Stop before publishing the seed | Land and qualify the hosted replacements first |
+| Protected-main orchestration is unqualified, direct-network `lock_review.py --online` remains active, or default-network hosted npm is still active | Stop before publishing the seed | Land and qualify the hosted replacements first |
+| Protected-main `GENERATOR.md` judge is absent, the manifest Node/LTS header differs from protected-main pins, or the final record is legacy, non-`100644`, or differs from exact `generator_md(<protected_main_pinned_node_version>, cache_only=True)` bytes | Block final seed merge or release | Land and qualify the exact allowlist judge, then repeat it against the published exact final head |
 | Final trusted job or protected-main online review is missing, stale or mismatched | Stop hosted install if its review is missing or stale, and block merge | Repeat the affected checks on the exact final head and current protected base |
+| Final-head hosted npm operational receipt is missing, stale, bound to different package-input blobs, or names incomplete operations | Block final seed merge or release; the static trusted judge cannot substitute | Repeat confined hosted re-resolution, scripts-disabled frozen install, inventory-bound signature audit and offline `npm ls` for the exact final head and current protected base, then retain the bound receipt |
 | Confined Svelte docs acquisition or independent re-derivation is unavailable | Stop Step 2B acquisition | Resume after the seed merges and the docs path qualifies |
 | Step 2B's pnpm graph or a Step 3 base, variant, or initializer graph lacks current inventory-bound signature-audit evidence | Stop before executing any installed tool, initializer, build, test, docs sync or probe from that graph | Reinstall from the reviewed graph, inventory the installed tree, and rerun the confined signature audit; reuse only exact graph-and-tree matches held immutable |
 | Candidate lockfile fails 7-day `--before` cooldown, OSV advisory, licence check, or non-registry spec | `lock_review.py` fails; zero packages installed | Pick newest version passing `--before` or wait for cooldown; never bypass with unreviewed override |
@@ -497,8 +512,11 @@ Before running any promoted-tree checks or installed package code, apply
 review the exact lock under PRD F, seal the review and R evidence, match the committed blobs, and
 pass the protected-base offline lock judge. Use the approved confined frozen install with scripts
 disabled. Verify the installed tree, retain its inventory in private tooling state, and pass the
-confined signature audit bound to that inventory before running installed code. Verify the
-Playwright/browser pairing before browser checks and requalify a changed pairing. Verify the pinned
+confined signature audit bound to that inventory before running installed code. Step 4 keeps the
+Step 2A Playwright/browser pairing invariant: verify it before browser checks and fail closed on any
+drift. A changed pairing returns to the Step 2A/Step 3 qualification path and restarts Step 4 from
+the resulting reviewed main commit; Step 4 never rewrites the pairing records after committing a
+checkpoint. Verify the pinned
 Storybook initializer's separate executable graph through the approved reviewer with its own
 package, lock, stamp and policy inputs, or verify identical inputs and the retained Step 3 review
 and install evidence. Run the initializer only from a confined frozen install with a passing
@@ -620,11 +638,31 @@ procedure finish_frontend_foundation(winning_sb_framework, recorded_step3_devtoo
         require_clean_disposable_checkout_of_exact_commit_and_tree(candidate)
         install_inventory_signature_and_browser_pairing_postcommit(
             candidate, rollback_bundle, rollback_seal)
+        candidate_bundle = rollback_bundle
+        candidate_seal = rollback_seal
         mode = finalize_devtools_rollback(rollback)
     if mode != devtools_promoted:
         require_no_devtools_config_imports_or_dependency_residue(candidate)
     require_shared_checks_and_production_foundation_checks(candidate)
-    require_current_base_trusted_dashboard_receipt(candidate)
+    # Publish the exact final candidate before asking protected-main orchestration for hosted
+    # evidence. These are required follow-up gates, not a claim that their tooling exists already.
+    publish_final_candidate_for_hosted_checks(candidate)
+    repeat:
+        current_protected_base = read_current_protected_main()
+        # The static trusted judge is necessary but cannot replace final-head operational evidence.
+        require_protected_main_online_lock_review(candidate, current_protected_base,
+                                                  candidate_bundle, candidate_seal)
+        require_final_head_confined_hosted_npm_operational_receipt(
+            candidate, current_protected_base,
+            committed_paths=["apps/dashboard/package.json", "apps/dashboard/.npmrc",
+                             "apps/dashboard/package-lock.json",
+                             "apps/dashboard/package-lock.review.json"],
+            required_stages=["confined-reresolve", "frozen-install-no-scripts",
+                             "inventory-bound-signature-audit", "offline-npm-ls"])
+        require_current_base_trusted_dashboard_receipt(candidate, current_protected_base)
+        # If main moved while any hosted proof ran, discard the stale-base receipts and run the
+        # complete exact-head/base sequence again. Exit only on the immediate pre-merge recheck.
+    until protected_main_still_current(current_protected_base)
 
 procedure define_exact_checkpoint_boundary_policy(name, expected_devtools_state,
                                                    expected_mutation_result):
@@ -733,7 +771,10 @@ procedure install_inventory_signature_and_browser_pairing_postcommit(checkpoint,
                                                  private_state_file="app-tree.manifest.json")
     require_confined_local_signature_audit(installed_tree, inventory, seal)
     require_installed_tree_still_matches_inventory(installed_tree, inventory)
-    verify_or_requalify_browser_pairing(checkpoint, installed_tree, inventory)
+    # The committed Step 2A pairing is immutable throughout Step 4. Do not update
+    # playwright-image.lock or DEVIATIONS.md after checkpoint was sealed and committed.
+    if not exact_step2a_browser_pairing_matches(checkpoint, installed_tree, inventory):
+        fail_closed_and_return_to_step2a_step3_qualification()
 
 procedure prepare_devtools_rollback_inputs(mode):
     require(mode == devtools_promoted)
@@ -774,10 +815,20 @@ Record the exact candidate commit and tree with the finish manifest, deviation r
 inputs, lock and stamp, private inventory digest and browser pairing. Carry forward individual
 results only when their recorded inputs are identical on that candidate. A dependency change repeats
 point 4 before installed code runs. Repeat checks affected by source, config, script or environment
-changes. Before merge, apply the [trusted workflow provenance
+changes. Step 4 does not requalify or rewrite a changed Playwright/browser pairing after a checkpoint
+commit: drift fails closed and returns the new pairing to Step 2A/Step 3 qualification before Step 4
+restarts from the resulting reviewed main commit.
+
+Before merge, protected-main orchestration must perform the qualified online lock review and produce
+the final-head confined hosted npm operational receipt. Bind both to the exact candidate, current
+protected base, and committed `package.json`, `.npmrc`, `package-lock.json`, and
+`package-lock.review.json`. The operational receipt must record successful `confined-reresolve`,
+`frozen-install-no-scripts`, `inventory-bound-signature-audit`, and `offline-npm-ls` stages. A static
+judge alone does not substitute for this receipt. Then apply the [trusted workflow provenance
 procedure](../../../../../tools/dashboard/README.md#trusted-workflow-provenance) to the required
 `oc-sandbox dashboard-trusted / required` job. Bind its successful receipt to the exact final PR
-head and current protected base. Refresh it when either changes.
+head and current protected base. Refresh all affected receipts when either changes, and immediately
+before merge recheck that the protected base is still the bound base.
 
 ### Exact lint rules and build checks installed in Step 4
 
@@ -798,6 +849,7 @@ with ESLint `RuleTester` in Vitest):
 | `oc/no-devtools-auth-bypass` | Static check rejecting disabled `devtools` auth, static tokens, remote docks, or auth-disable env vars in committed files | `SG-11.6` |
 | Rollup `ocFixtureExclusionPlugin` | Fails any release build if `moduleParsed` sees any id under `src/lib/fixtures/` or `transport-fixture`, or if `VITE_OC_TRANSPORT=fixture` or `EXPECTED_HOST !== 'daemon'` in release mode | `SG-01.8`, `SG-11.7` |
 | Post-build check + positive control | Greps `build/` & sourcemaps for fixture marker and `fx6c1d` canary prefix; checks `static/` has no unexpected files; runs positive-control probe build importing 1 fixture frame to prove both build-graph and grep checks fail; confirms the release uses `EXPECTED_HOST=daemon` | `SG-01.8`, `SG-11.7` |
+| Release-vs-E2E bundle differential | Builds one foundation-controlled probe entry twice from the same exact committed source and reviewed audited install; permits only the compile-time `EXPECTED_HOST` value to differ, requires `EXPECTED_HOST=daemon` in release, and fails on every other emitted-byte difference | `SG-11.7` |
 
 ---
 
@@ -890,15 +942,17 @@ function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, ma
     if !semResult.ok:
         raise ProtocolError(semResult.code, semResult.rule)
 
-    # 4. Exact contract & minor pin check (no skew tolerance per DP-02)
-    if parsed.contract != schemaIndex.contract or parsed.minor != schemaIndex.minor:
-        raise ProtocolError("CONTRACT_MISMATCH", "version")
-
-    # 5. Correlate the validated reply and check the session echo.
+    # 4. Correlate the schema-valid reply and check the session echo before classifying
+    #    any envelope version mismatch.
     if expectedKind == "response" and parsed.id != pendingRequest.id:
         raise ResponseIdMismatch()                 # current caller MUST retire() immediately
     if expectedSession != null and !deep_equal(parsed.session, expectedSession):
         raise SessionEchoMismatch()                # current caller MUST retire() immediately
+
+    # 5. Exact contract & minor pin check (no skew tolerance per DP-02), only after
+    #    request/session correlation has succeeded.
+    if parsed.contract != schemaIndex.contract or parsed.minor != schemaIndex.minor:
+        raise ProtocolError("CONTRACT_MISMATCH", "version")
     return parsed
 ```
 
@@ -911,6 +965,8 @@ before they can change state, including retirement. A current malformed view-que
 "data unavailable", and fail the query as `PROTOCOL_ERROR` without retry. A current valid reply
 with a mismatched ID or session echo retires immediately. The successful `events.subscribe`
 acknowledgement is the `stream.open` event in `schemaIndex.dispatch.events`.
+After startup, a current correlated response or current event that raises `CONTRACT_MISMATCH` also
+retires the session immediately before any payload is used or another read/retry is attempted.
 
 #### B. Shared session handshake, fence, stale-join reads, commands, and event pump (`fence.ts`, `query-cache.ts`, `client.ts`)
 

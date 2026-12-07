@@ -237,7 +237,10 @@ In order:
       against the reviewed lock, and retain its `app-tree.manifest.json` in private tooling state.
       Require a passing confined local signature audit bound to that inventory before building
       the browser image or running other installed package code. Commit `playwright-image.lock`
-      with its deviation entry and run the full trusted dashboard job on the final seed head.
+      with its deviation entry and run the full trusted dashboard job on the final seed head. Before
+      release, require the protected-main judge to accept the exact canonical cache-only
+      `GENERATOR.md`, and retain the final-head/current-base hosted npm operational receipt bound to
+      the committed package inputs; the static trusted job does not substitute for that receipt.
       Storybook and `devtools` are excluded from the base. Step 2B starts acquisition after
       the seed merges and its separate Svelte docs follow-up lands and qualifies. Both steps
       depend on the [egress prerequisites](#wave-0-egress-relay).
@@ -260,7 +263,10 @@ In order:
       and the full `devtools` isolation checks too if `devtools` was promoted. Add the test
       harness in two browser engines and the style guide with rule IDs. Establish and pass the
       nonwaivable SG-11.7 release-versus-E2E bundle differential here; Step 5 extends and reruns
-      it over the typed client and real fixture harness.
+      it over the typed client and real fixture harness. Before the final Step 4 merge, require
+      protected-main online review and a confined hosted npm operational receipt for the exact
+      final head, current protected base and committed package inputs, then recheck that base
+      immediately before merge. A static trusted dashboard receipt does not replace those runs.
 - [ ] **Step 5: join the client to the contract** ([prd_m3a3](prd_m3a3.md#order-of-work)). Build
       the typed client and the session-generation fence on the merged contract and fixtures.
       It needs step 4 and the Gap M3.6 merge below, whichever comes later.
@@ -309,14 +315,21 @@ In parallel with those steps:
         ownership of the narrow signal helper. The strict cache-only consumer merged in
         PR `#358` (`2a74a60d`). Before any live Step 2A scaffolding, even without an install,
         qualify that consumer in the complete local route and qualify the separate producer
-        and its verified cache handover. From the intended checkout, both reproducibility runs
-        must use exact `/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only`
-        (with any `--repo` identity assertion handled separately), and the final committed
-        `GENERATOR.md` must record that system-interpreter command. A separate tools/CI follow-up
-        must qualify a protected-main trusted judge that rejects a legacy-mode record on the
-        exact final head after its PR branch is published but before the final seed merge or
-        release; this remains
-        a prerequisite, not an implemented gate.
+        and its verified cache handover. From the intended checkout, invoke the host driver with
+        exact `/usr/bin/python3 -I -B tools/dashboard/generate.py run --cache-only` (with any
+        `--repo` identity assertion handled separately). On first-run publication that single host
+        invocation launches the two internal confined-box `sv create` runs, compares their trees,
+        and publishes the records. Any later reproducibility rerun, including Step 3, invokes the
+        same host command again and follows its verification path; `generate.py` itself does not run
+        inside either confined box. The final committed `GENERATOR.md` must record that
+        system-interpreter command. A separate tools/CI follow-up must qualify a protected-main
+        trusted judge that derives the expected Node version from protected-main
+        `tools/dashboard/toolchain.py`, requires the manifest Node/LTS header to match protected
+        pins, then requires Git mode `100644` and an exact byte match to
+        `generator_md(<protected_main_pinned_node_version>, cache_only=True)` on the exact final head after its PR
+        branch is published but before final seed merge or release. It rejects the legacy record,
+        symlinks, gitlinks and every other non-canonical record; this remains a prerequisite, not an
+        implemented gate.
       - **Confined lock review and hosted npm (Step 2A prerequisites).** Land a separate reviewed
         tools and CI follow-up after Slice 1B. Egress owns the acquisition path and verified
         handover. Wave 0 owns the review consumers. Qualify local access to npm registry
@@ -331,7 +344,8 @@ In parallel with those steps:
         the trusted static judge does not substitute for that receipt. Recheck the protected base
         immediately before final Step 2A merge or release; if it changed while hosted jobs ran,
         repeat the exact-head/base hosted proofs and receipt.
-        Replace or disable the ordinary workflow's default-network npm steps before publishing
+        Replace or disable the ordinary PR-editable workflow's direct-network
+        `lock_review.py --online` steps and default-network Docker npm steps before publishing
         `dashboard-base`. Runner choice and approval remain open. Use the pinned Node/npm toolchain
         and exact committed `package.json`, `.npmrc` and `package-lock.json`. Re-resolution applies
         the validated stamp's `before` and exclusions.

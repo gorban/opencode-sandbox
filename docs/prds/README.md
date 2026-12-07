@@ -207,7 +207,8 @@ reservation explicitly in this index.
   and the accepted-job and missing-check hosted probes remain open. Step 2A also awaits the
   [egress prerequisites](prd_m.md#wave-0-egress-relay), including a reviewed post-Slice-1B
   tooling follow-up for confined lock review and protected-main orchestration of hosted npm.
-  The existing default-network npm steps must be replaced or disabled before publishing the seed.
+  The existing direct-network `lock_review.py --online` steps and default-network npm steps in the
+  PR-editable advisory workflow must be replaced or disabled before publishing the seed.
   The browser image build requires a passing confined signature audit of the inventoried local
   install. Step 2B needs the merged seed and a separate reviewed follow-up for confined Svelte docs
   acquisition. Steps 2 to 5 (`apps/dashboard/` shared scaffolding listed under the
