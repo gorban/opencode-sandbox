@@ -244,7 +244,12 @@ Wave 1 kernel, inbox and restart items. The pre-implementation Wave 1 Gate 1 wal
 (minimal statechart schema delta, crew pipeline and skill, Human Inbox resolve path, Option A
 restart path, and settled `oc_workflow/` module home + `oc_controller.py` follow-up exception) is
 in [WAVE1_GATE1_WALKTHROUGH.md](spikes/n/WAVE1_GATE1_WALKTHROUGH.md) (external security & PR-style
-review cleared at `beaae65`).
+review cleared at `beaae65`). Subsequent Wave 1D–3A Gate 1 walkthroughs are recorded under
+`docs/prds/spikes/n/`, and the Wave 2D Gate 1 walkthrough (live `WorkflowEngine` statechart-v2
+dispatch-loop integration, Option B `orchestrator_pick_from_pool`, and
+[prd_l3.md#workflow-integration-and-review](prd_l3.md#workflow-integration-and-review) workflow-layer
+overrides & named skill sets under `semantics_version = "wave2-statechart-v2"`) is staged in
+[WAVE2D_GATE1_WALKTHROUGH.md](spikes/n/WAVE2D_GATE1_WALKTHROUGH.md).
 
 Wave 1 of the [delivery order](#delivery-order) is a local, synthetic slice. From the list above
 it needs the production ports of the daemon core and local worker transport, and Trusted Host
