@@ -80,7 +80,10 @@ def probes():
 class TheRealTree(unittest.TestCase):
     def test_the_workflow_matches_an_exact_shaped_template(self):
         assert_template_state(self, gate.DirTree(ROOT))
-        self.assertEqual(gate.PINNED_WORKFLOWS, ((ANALYSIS_PATH, TEMPLATE_PATH),))
+        self.assertEqual(
+            gate.PINNED_WORKFLOWS,
+            ((ANALYSIS_PATH, TEMPLATE_PATH), (gate.CI_IMAGES_MIRROR_PATH, gate.CI_IMAGES_MIRROR_TEMPLATE_PATH)),
+        )
 
     def test_retired_template_refuses_the_old_workflow_and_malformed_staging(self):
         previous = edit_job_timeout(ANALYSIS, 'validate', 75)
@@ -163,7 +166,7 @@ class Probes(unittest.TestCase):
         variant = edit(COVERAGE, 'retention-days: 1\n', 'retention-days: 2\n')
         rep = spoof(real_files(**{COVERAGE_PATH: variant}))
         self.assertEqual(rep.findings, [])
-        self.assertEqual([p for p, _t in gate.PINNED_WORKFLOWS], [ANALYSIS_PATH])
+        self.assertEqual([p for p, _t in gate.PINNED_WORKFLOWS], [ANALYSIS_PATH, gate.CI_IMAGES_MIRROR_PATH])
 
 
 class ThePinChangeIsTheWayIn(unittest.TestCase):
