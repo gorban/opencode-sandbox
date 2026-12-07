@@ -155,8 +155,17 @@ GitHub Actions caches are **untrusted acceleration storage**, never a security b
 
 - [x] Verified current repository GitHub Actions cache usage (`0` entries, `0` bytes) and mapped all
   current and upcoming CI dependency pulls.
+- [x] Select public GHCR image mirroring vs OCI `actions/cache` for digest-pinned CI/measurement
+  container images. **Decided by the owner on 2026-12-04: Option 2A — Public GHCR mirror**
+  (`ghcr.io/gorban/opencode-sandbox/ci-mirror`, preserving exact upstream `@sha256:` digests via
+  `skopeo copy --all --preserve-digests`; Gate 1 walkthrough in
+  [PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md](spikes/o/PHASE_OA2_GHCR_MIRROR_GATE1_WALKTHROUGH.md)).
+- [ ] Implement Option 2A public GHCR mirror after Gate 1 walkthrough review (Stage 2A-1a `gate.py`
+  admission + Stage 2A-1b mirror tool/workflow + one-time owner Public visibility flip + Stage
+  2A-2a/2A-2b `sonar_sandbox.py` cutover).
 - [ ] `(decision needed)` Select Option O3-A (`main`-seeded warm cache + read-only PR restore),
-  Option O3-B (read+write per PR branch), or Option O3-C (digest-pinned GHCR CI toolchain image).
+  Option O3-B (read+write per PR branch), or Option O3-C (digest-pinned GHCR CI toolchain image)
+  for non-OCI toolchain/wheel/npm artifacts.
 - [ ] `(decision needed)` Confirm the canonical manifest-hashed key format
   (`oc-cache-v1-<os>-<arch>-<scope>-<manifest-sha256>`) with exact-key-only restore (no
   `restore-keys` fallback) and mandatory post-restore per-payload cryptographic verification
