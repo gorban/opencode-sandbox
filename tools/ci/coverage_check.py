@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure coverage as the K1-A consumer does, and require 100% on every measured Python file.
+"""Measure coverage as the K1-A consumer does, and require 100% on every measured file.
 
 `ci-baselines.yml` runs this on each pull request, with no token. It uses the consumer's own
 measurement container, image, harness and report checks, so a pull request learns before it
@@ -14,7 +14,6 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))  # `-I` leaves the script's own directory off the path.
 
 import core_coverage as wheel  # noqa: E402
-import sonar_cloud as cloud  # noqa: E402
 import sonar_coverage as coverage  # noqa: E402
 import sonar_sandbox as sandbox  # noqa: E402
 from sonar_exec import PublishError  # noqa: E402
@@ -30,13 +29,12 @@ def incomplete(metrics):
 
 def measure(root, scratch):
     measured = wheel.measured_files(root)
-    tooling = scratch / 'tooling'
-    tooling.mkdir(mode=0o700)
-    sandbox.measurement_inputs(tooling, wheel, cloud.download(wheel.WHEEL, 300_000, mode='wheel'))
-    with sandbox.private_store(scratch / 'store') as store:
-        raw = sandbox.measure(store, root, tooling, wheel)
-        report = coverage.canonical_report(raw, root, measured, wheel.CORES)
-        return coverage.with_generic(report, root, store)
+    assets = coverage.checkout_generic_assets(root) if coverage.GENERIC_COHORTS else None
+    if assets is not None:
+        config = (TOOLS / 'sonar-project.properties').read_bytes()
+        return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured,
+                                        assets=assets, trusted_settings=config, allow_git_worktree=True)
+    return sandbox.measure_checkout(root, scratch / 'tooling', scratch / 'store', measured, assets=assets)
 
 
 def main():

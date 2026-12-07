@@ -253,7 +253,7 @@ class OriginNoticeTests(Scratch):
         self.assertTrue(lines[0].startswith('NOTICE origin: tools/ci/toolchain.py'))
 
     @unittest.skipUnless(shutil.which('git'), 'git is needed for the one-time comparison with the origin commit')
-    def test_copied_helpers_equal_the_origin_commit_apart_from_the_three_allowed_differences(self):
+    def test_copied_helpers_equal_the_origin_commit_apart_from_the_allowed_differences(self):
         argv, env = box.git_argv(ROOT, ['cat-file', 'blob', f"{tc.ORIGIN_COMMIT}:tools/ci/toolchain.py"])
         shown = box.run_program(argv, capture_output=True, check=False, env=env)
         if shown.returncode != 0:
@@ -279,11 +279,28 @@ class OriginNoticeTests(Scratch):
             return {node.targets[0].id: ast.dump(node.value) for node in tree.body
                     if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
 
+        left, right = assignments(original), assignments(mine)
+        protocol = ast.dump(ast.Constant(value='=https'))
+        self.assertEqual(right['HTTPS_PROTOCOL'], protocol)
+        self.assertEqual(tc.HTTPS_PROTOCOL, '=https')
+
+        # Model only the documented substitutions in the origin's bootstrap curl command.
+        bootstrap = next(node for node in original.body
+                         if isinstance(node, ast.FunctionDef) and node.name == 'bootstrap_mise')
+        command = next(node.value for node in bootstrap.body if isinstance(node, ast.Assign)
+                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'command')
+        for option in ('--proto', '--proto-redir'):
+            arguments = [index + 1 for index, node in enumerate(command.elts)
+                         if isinstance(node, ast.Constant) and node.value == option]
+            self.assertEqual(len(arguments), 1, option)
+            index = arguments[0]
+            self.assertEqual(ast.dump(command.elts[index]), protocol, option)
+            command.elts[index] = ast.Name(id='HTTPS_PROTOCOL', ctx=ast.Load())
+
         theirs, ours = functions(original), functions(mine)
         for name in ('bounded_regular', 'extract_mise', 'bootstrap_mise', 'mise_environment', 'unique_json_object'):
             with self.subTest(name):
                 self.assertEqual(theirs[name], ours[name])
-        left, right = assignments(original), assignments(mine)
         for name in ('MISE_DIRS', 'FILE_LIMITED_EXEC', *tc.CI_MISE_NAMES, 'ARCHIVE_LIMIT', 'SYSTEM_PYTHON'):
             with self.subTest(name):
                 self.assertEqual(left[name], right[name])

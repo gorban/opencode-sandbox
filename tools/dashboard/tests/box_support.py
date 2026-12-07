@@ -5,6 +5,7 @@ are scripts in a scratch directory; box.py is pointed at them through its module
 environment (box.py reads no override from the environment).
 """
 
+import collections
 import contextlib
 import faulthandler
 import hashlib
@@ -104,7 +105,7 @@ def inspect_doc(c):
     network = c['network'][0].split('=', 1)[1] if c['network'] else 'bridge'
     base = os.path.dirname(STATE)
     doc = {
-        'Id': c['id'], 'Name': c['name'], 'Path': c['command'][0], 'Args': c['command'][1:], 'OCIRuntime': 'crun',
+        'Id': c['id'], 'Image': c['image'], 'Name': c['name'], 'Path': c['command'][0], 'Args': c['command'][1:], 'OCIRuntime': 'crun',
         'StaticDir': base + '/oci/' + c['id'] + '/userdata', 'OCIConfigPath': base + '/oci/' + c['id'] + '/userdata/config.json',
         'ConmonPidFile': base + '/ocirun/' + c['id'] + '/userdata/conmon.pid',
         'ProcessLabel': 'system_u:system_r:container_t:s0:c1,c2', 'MountLabel': 'system_u:object_r:container_file_t:s0:c1,c2',
@@ -206,6 +207,11 @@ if command == 'build':
 if command == 'info':
     sys.stdout.write(conf.get('info_output', 'true false /usr/bin/crun /usr/bin/conmon') + '\\n')
     sys.exit(conf.get('info_status', 0))
+if command == 'unshare' and args[-1:] == ['placement']:
+    st = os.stat('/proc/self/ns/net')
+    default_out = json.dumps({'dev': st.st_dev, 'ino': st.st_ino, 'uid': os.getuid()})
+    sys.stdout.write(conf.get('host_probe_output', default_out) + '\\n')
+    sys.exit(conf.get('host_probe_status', 0))
 if command == 'init':
     if conf.get('init_fail'):
         sys.stderr.write('Error: init failed\\n')
@@ -601,6 +607,7 @@ class Scratch:
         toolchain.node_identity = lambda path: scratch.node_identity(path)
         images = types.ModuleType('tools.dashboard.images')
         images.CheckError = CheckError
+        images.BuildEgress = collections.namedtuple('BuildEgress', 'network proxy_args canary', defaults=('--network=none', (), False))
         images.verified = []
 
         def local_record(kind, **kwargs):
@@ -617,11 +624,13 @@ class Scratch:
         images.verify = verify
         svelte_docs = types.ModuleType('tools.dashboard.svelte_docs')
         svelte_docs.calls = []
+        svelte_docs.main_calls = []
 
         def gate_check(repo_root, **kwargs):
             svelte_docs.calls.append((repo_root, kwargs))
             return list(scratch.docs_problems)
         svelte_docs.gate_check = gate_check
+        svelte_docs.main = lambda argv=None: svelte_docs.main_calls.append(list(argv or ())) or 0
         mcp_filter = types.ModuleType('tools.dashboard.mcp_filter')
         mcp_filter.relay = passthrough_relay
         self.node_error = node_error

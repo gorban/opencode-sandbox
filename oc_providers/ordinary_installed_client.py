@@ -19,6 +19,7 @@ from .ordinary_parent_entry import (
     OrdinaryParentEntryTransferUncertain,
     _EntryApproval,
     _EntryTransferReceipt,
+    _InstalledDataRetirement,
     _ProtectedParentEntryAttempt,
     _validate_approval,
 )
@@ -62,6 +63,7 @@ class _InstalledEntryScope:
     boot_id: str
     resume_epoch: str
     invocation_sha256: str
+    data_retirement: _InstalledDataRetirement | None = None
 
     def __repr__(self) -> str:
         return "_InstalledEntryScope(<redacted>)"
@@ -89,6 +91,8 @@ class _TerminalCompletion:
 class _InstalledEntryOwner(Protocol):
     def require_current(self, approval: _EntryApproval, /) -> None: ...
 
+    def confirm_transfer(self, approval: _EntryApproval, receipt: _EntryTransferReceipt, /) -> None: ...
+
     def observe_terminal(
         self, receipt: _EntryTransferReceipt, /, *, invocation_sha256: str,
     ) -> _TerminalCompletion: ...
@@ -105,6 +109,7 @@ class _Phase(Enum):
     FRESH = auto()
     PREPARED = auto()
     TRANSFERRING = auto()
+    CONFIRMING_TRANSFER = auto()
     OBSERVING = auto()
     CONFIRMING = auto()
     RETIRING = auto()
@@ -217,7 +222,7 @@ class _InstalledOrdinaryClient:
         try:
             _validate_scope_shape(scope)
             _require(all(callable(getattr(owner, name, None)) for name in (
-                "require_current", "observe_terminal", "confirm_terminal",
+                "require_current", "confirm_transfer", "observe_terminal", "confirm_terminal",
             )))
         except Exception:
             raise OrdinaryInstalledClientRefused() from None
@@ -294,11 +299,19 @@ class _InstalledOrdinaryClient:
         self._phase = _Phase.PREPARED
         return before, intent
 
-    def _observe(self, receipt: _EntryTransferReceipt, before: int) -> tuple[_TerminalCompletion, int]:
-        self._require_live(_Phase.TRANSFERRING)
+    def _confirm_transfer(self, receipt: _EntryTransferReceipt) -> None:
+        self._require_creator()
+        _require(self._phase is _Phase.TRANSFERRING)
+        self._phase = _Phase.CONFIRMING_TRANSFER
+        self._require_live(_Phase.CONFIRMING_TRANSFER)
         _require(type(receipt) is _EntryTransferReceipt)
         _require((receipt.attempt_id, receipt.approval_sha256)
                  == (self._scope.expected_attempt_id, self._scope.approval.approval_sha256))
+        _require(self._call("confirm_transfer", self._scope.approval, receipt) is None)
+        self._require_live(_Phase.CONFIRMING_TRANSFER)
+
+    def _observe(self, receipt: _EntryTransferReceipt, before: int) -> tuple[_TerminalCompletion, int]:
+        self._require_live(_Phase.CONFIRMING_TRANSFER)
         self._phase = _Phase.OBSERVING
         completion = self._call("observe_terminal", receipt, invocation_sha256=self._scope.invocation_sha256)
         self._require_live(_Phase.OBSERVING)
@@ -317,10 +330,20 @@ class _InstalledOrdinaryClient:
         self._require_live(_Phase.CONFIRMING)
         self._phase = _Phase.RETIRING
 
+    def _data_closed(self) -> bool:
+        scope = self._scope
+        if not self._same_owner() or scope is None:
+            return False
+        retirement = scope.data_retirement
+        if retirement is not None and (
+            retirement.socket_closed(scope.connection) is not True or not self._same_owner()
+        ):
+            return False
+        return scope.connection.fileno() == -1 and self._same_owner()
+
     def _known_closed(self) -> bool:
         try:
-            return (self._same_owner() and self._scope is not None
-                    and self._scope.connection.fileno() == -1)
+            return self._data_closed()
         except Exception:
             return False
         except BaseException as interruption:
@@ -336,7 +359,7 @@ class _InstalledOrdinaryClient:
     def _require_final_closed(self) -> None:
         self._require_creator()
         try:
-            closed = self._scope.connection.fileno() == -1
+            closed = self._data_closed()
         except Exception:
             if not self._same_owner():
                 raise OrdinaryInstalledClientRefused() from None
@@ -354,16 +377,18 @@ class _InstalledOrdinaryClient:
 
     def _ordinary_failure(self, error: Exception):
         phase = self._phase
-        if (phase is _Phase.QUARANTINED
-                or isinstance(error, (OrdinaryParentEntryCloseUncertain,
-                                      OrdinaryInstalledClientCloseUncertain))
-                or not self._known_closed()):
+        close_uncertain = phase is _Phase.QUARANTINED or isinstance(
+            error, (OrdinaryParentEntryCloseUncertain, OrdinaryInstalledClientCloseUncertain),
+        )
+        known_closed = not close_uncertain and self._known_closed()
+        self._require_creator()
+        if not known_closed:
             self._phase = _Phase.QUARANTINED
             raise OrdinaryInstalledClientCloseUncertain() from None
         self._commit_closed()
         if isinstance(error, OrdinaryParentEntryRefused) and phase is _Phase.TRANSFERRING:
             raise OrdinaryInstalledClientRefused() from None
-        if phase is _Phase.TRANSFERRING:
+        if phase in (_Phase.TRANSFERRING, _Phase.CONFIRMING_TRANSFER):
             raise OrdinaryInstalledClientTransferUncertain() from None
         raise OrdinaryInstalledClientTerminalUncertain() from None
 
@@ -386,7 +411,7 @@ class _InstalledOrdinaryClient:
             # A second interruption during corroboration must preserve the one being unwound.
             with suppress(BaseException):
                 closed = self._known_closed()
-            if closed:
+            if closed and self._same_owner():
                 self._commit_closed()
 
     def run(self, argv: tuple[str, ...], /) -> _InstalledOutcome:
@@ -394,20 +419,26 @@ class _InstalledOrdinaryClient:
         parent_constructed = False
         try:
             before, _ = self._prepare(argv)
+            retirement = self._scope.data_retirement
+            options = {} if retirement is None else {"data_retirement": retirement}
             attempt = _ProtectedParentEntryAttempt(
                 self._scope.connection, approval=self._scope.approval,
                 expected_attempt_id=self._scope.expected_attempt_id, stop=self._scope.stop,
-                require_current=self._guarded_require_current,
+                require_current=self._guarded_require_current, **options,
             )
             parent_constructed = True
             self._phase = _Phase.TRANSFERRING
             with attempt.transfer(argv) as receipt:
+                self._confirm_transfer(receipt)
                 completion, observed = self._observe(receipt, before)
                 self._confirm(completion, observed)
             _require(self._phase is _Phase.RETIRING and not self._poisoned)
             self._require_creator()
             self._require_final_closed()
             self._require_live(_Phase.RETIRING)
+            if retirement is not None:
+                _require(retirement.normally_retired(self._scope.connection) is True)
+                self._require_live(_Phase.RETIRING)
             outcome = (_InstalledOutcome.COMPLETED if completion.status == "completed"
                        else _InstalledOutcome.REFUSED)
             self._commit_closed()

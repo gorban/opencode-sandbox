@@ -182,7 +182,7 @@ class LauncherOptionTests(unittest.TestCase):
                 self.assertIn(line, self.source)
 
     def test_postgres_and_docker_in_docker_use_the_profile_and_no_core_dumps(self):
-        for start in ('pm run -d --name "$PGC"', 'pm run -d "${pull[@]}" --name "$DINDC"'):
+        for start in ('pm_pod run -d --name "$PGC"', 'pm_pod run -d "${pull[@]}" --name "$DINDC"'):
             with self.subTest(start=start):
                 text = self.block(start)
                 self.assertIn('--security-opt "seccomp=$SECCOMP"', text)
@@ -210,6 +210,7 @@ class DockerInDockerReuseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             log = Path(scratch) / "pm.log"
             script = f"""set -euo pipefail
+pm_pod() {{ pm "$@"; }}
 pm() {{ printf '%s\\n' "$*" >> {log}
   case "$1 ${{2:-}}" in
     "container inspect") printf '%s\\n' "$FAKE_LABEL" ;;

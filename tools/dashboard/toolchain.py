@@ -225,19 +225,19 @@ FRESH_CONTAINERS = frozenset({'dict', 'list', 'set'})
 READABLE_ATTRIBUTES = frozenset('''
 AREGTYPE ArgumentParser Assign AsyncFunctionDef Attribute BoxError BytesIO Call CheckError ClassDef Constant Del Dict DictComp ExceptHandler
 FunctionDef Global HTTPRedirectHandler Import ImportFrom LOCK_EX LOCK_NB Lambda List ListComp Load M MatchAs MatchClass MatchMapping MatchStar Module Mount
-NODE_VERSION Name Nonlocal O_CLOEXEC O_CREAT O_DIRECTORY O_EXCL O_NOFOLLOW O_NONBLOCK O_RDONLY O_RDWR O_WRONLY Path ProxyHandler REGTYPE ROOT
+NODE_VERSION Name Nonlocal O_CLOEXEC O_CREAT O_DIRECTORY O_EXCL O_NOFOLLOW O_NONBLOCK O_RDONLY O_RDWR O_WRONLY Path ProxyHandler REGTYPE ROOT R_OK
 Request RunSpec SHELLCHECK_VERSION STEPS SUPPRESS SYSTEM_PATH S_IFDIR S_IFLNK S_IFMT S_IFREG S_IMODE S_ISDIR S_ISLNK S_ISREG S_ISVTX Session
 Set SetComp Store Subscript TOMLDecodeError TOOL_TIMEOUT TarError TemporaryFile X_OK __name__ __notes__ abspath access add
 add_argument add_mutually_exclusive_group add_note add_parser add_subparsers app append arg asname attr avoids_symlink_attacks b64encode
-body build_opener cache check_interrupted chmod ci_pin_notice close command count ctx decode default_persistent detect_encoding digest
+body build_opener cache cache_only check_interrupted chmod ci_pin_notice close command count ctx decode default_persistent detect_encoding digest
 dirname drained dump dumps encode endswith env environ escape execute exists exit expected_env extend extractfile fchmod fdopen fetch file_digest
-fileno finish finish_session flock flush fsdecode fsencode fstat fsync fullmatch func get getcwd getmembers getpid getpwuid getuid git_command
+fileno finish finish_session flock flush fsdecode fsencode fstat fsync fullmatch func generator_cache_signal_mask get getcwd getmembers getpid getpwuid getuid git_command
 git_subject github_path glob group hexdigest hosted hostname id image_id into is_absolute is_dir is_file is_relative_to is_symlink isdir
 isfile islink isreg issparse items iter_child_nodes join keyring keys keyword kwd_attrs level lexists listdir ljust loads local_record
 lookup lstat lstrip machine makedirs match mkdir mkdtemp module name names new_scratch node node_dir node_opts node_version normpath open parent
-parents parse parse_args partition parts path pending persistent pop port prepare_work pw_dir query quick read read_bytes read_text readline
+parents parse parse_args partition parts path pending persistent persistent_dir pop port prepare_work pw_dir query quick read read_bytes read_text readline
 readlink realpath refuse_in_sandbox relative_to remove_scratch removeprefix replace repo repo_root request resolve rest rev rmdir rmtree rsplit
-run run_box run_command run_supervised runner scheme scratch_parent search seek session sha1 sha256 sha512 size sort sparse split splitlines
+run run_box run_command run_supervised runner scandir scheme scratch_parent search seek session sha1 sha256 sha512 size sort sparse split splitlines
 st_dev st_ino st_mode st_mtime_ns st_nlink st_size st_uid start startswith stat status stdout strerror strip sub suite_environment
 suite_scratch supervise supervised_start symlink system targets touch type unlink update urlsplit username value values verify_node_root
 walk which with_name write write_bytes

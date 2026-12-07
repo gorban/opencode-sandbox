@@ -5,11 +5,16 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import stat
 import sys
 import tempfile
+import time
 
+import core_coverage as coverage_wheel
+import sonar_cloud as cloud
+import sonar_coverage as coverage
 from sonar_coverage import REPORT_LIMIT, merge_reports
 from sonar_exec import PublishError, capture
 from sonar_state import owner_directory
@@ -95,6 +100,13 @@ def podman_environment(root, runtime):
 
 
 PIN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+MEASURE_STORE = 'measure-store'
+MEASUREMENT_SCRATCH = 'measurement'
+SCAN_STORE = 'scan-store'
+PYTHON_COPY = 'python-copy'
+CHILD_STORES = {'go': 'measure-go-store', 'js': 'measure-js-store'}
+STORE_LEAVES = (MEASURE_STORE, *CHILD_STORES.values(), SCAN_STORE, PYTHON_COPY)
+EMPTY_STORE_TIMEOUT = 30
 
 
 class Store:
@@ -106,6 +118,8 @@ class Store:
         # Hold both directories open from now on. An open descriptor pins the inode, so the
         # cleanup check cannot be satisfied by a different directory that reused its number.
         self.pins = {}
+        self.pin_failure = None
+        self.retired = False
         try:
             for path in (root / 'graph', runtime):
                 self.pins[path] = os.open(path, PIN_FLAGS)
@@ -124,12 +138,17 @@ class Store:
         return stat.S_ISDIR(info.st_mode) and os.path.samestat(os.fstat(self.pins[path]), info)
 
     def check_pins(self):
-        # Podman is given the paths, not the descriptors, so this runs right before each
-        # destructive call. A swap then has only one engine start-up to land in.
-        if not self.pinned(self.root / 'graph'):
-            raise PublishError('Private Podman store identity changed')
-        if not self.pinned(self.runtime):
-            raise PublishError('Private Podman runtime identity changed')
+        if self.pin_failure:
+            raise PublishError(self.pin_failure)
+        for name, path in (('store', self.root / 'graph'), ('runtime', self.runtime)):
+            try:
+                stable = self.pinned(path)
+            except OSError as error:
+                self.pin_failure = f'Could not verify private Podman {name} identity'
+                raise PublishError(self.pin_failure) from error
+            if not stable:
+                self.pin_failure = f'Private Podman {name} identity changed'
+                raise PublishError(self.pin_failure)
 
     def release(self):
         # Detach first: a release interrupted midway, then called again, never closes a number twice.
@@ -139,6 +158,7 @@ class Store:
                 os.close(fd)
 
     def invoke(self, *args, **limits):
+        self.check_pins()
         return capture([*self.flags, *args], env=self.env, cwd=self.root, **limits)
 
     def require(self, *args, **limits):
@@ -155,24 +175,34 @@ class Store:
 
     def cleanup(self):
         try:
-            # --all below acts on whatever store these paths name, so each removal is checked.
-            self.check_pins()
+            # Each engine command rechecks the held paths through invoke.
             self.require('rm', '--force', '--all', timeout=45)
             if self.require('ps', '--all', '--quiet').strip():
                 raise PublishError('A container remains in the private Podman store')
-            self.check_pins()
             self.require('rmi', '--force', '--all', timeout=45)
             if self.require('images', '--quiet').strip():
                 raise PublishError('An image remains in the private Podman store')
-            self.check_pins()
             self.require('unshare', '/usr/bin/rm', '-rf', '--', str(self.root / 'graph'), timeout=45)
             shutil.rmtree(self.runtime)
             shutil.rmtree(self.root)
+            for path in (self.runtime, self.root):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                raise PublishError('Private Podman path remains after store cleanup')
+            self.retired = True
         finally:
             self.release()
 
+    def remove_container(self):
+        # Also removes a container whose client timed out or whose pipe was closed.
+        self.require('rm', '--force', '--ignore', 'sonar-publisher', timeout=45)
+        if self.require('ps', '--all', '--quiet').strip():
+            raise PublishError('Podman did not confirm that the container was removed')
+
     def run(self, image, args, entry, *, limit, timeout, payload=None, user='0'):
-        try:
+        with preserve_failure(self.remove_container, 'Private container removal failed'):
             options = ['run', '--rm', '--pull=never', '--name=sonar-publisher', f'--user={user}',
                        '--pid=private', '--ipc=private', '--uts=private', '--cgroupns=private',
                        '--cap-drop=all', '--security-opt=no-new-privileges', '--log-driver=none',
@@ -181,15 +211,28 @@ class Store:
             if payload is not None:
                 options.append('--interactive')
             return self.invoke(*options, *args, image, *entry, limit=limit, timeout=timeout, payload=payload)
-        finally:
-            # Also removes a container whose client timed out or whose pipe was closed.
-            self.require('rm', '--force', '--ignore', 'sonar-publisher', timeout=45)
-            if self.require('ps', '--all', '--quiet').strip():
-                raise PublishError('Podman did not confirm that the container was removed')
 
 
 @contextmanager
-def private_store(root):
+def preserve_failure(cleanup, note):
+    """Retire an owned resource while retaining any primary failure or interruption."""
+    try:
+        yield
+    except BaseException as primary:
+        # Only the secondary failure is suppressed. Preserve the original traceback and cause.
+        with suppress(BaseException):
+            try:
+                cleanup()
+            except BaseException as secondary:
+                primary.add_note(f'{note} ({type(secondary).__name__})')
+                raise
+        raise
+    else:
+        cleanup()
+
+
+@contextmanager
+def private_store(root, *, generic_measurement=False):
     root.mkdir(mode=0o700)
     runtime = store = None
     try:
@@ -198,11 +241,15 @@ def private_store(root):
         # pasta must open its namespace under the host session runtime directory.
         runtime = Path(tempfile.mkdtemp(prefix='oc-sonar-runtime-', dir=session))
         store = Store(root, runtime)
+        if generic_measurement:
+            measurement_mounts(store)
         store.verify()
     except BaseException as failure:
         # No containers or images have been created. Never ask an unverified engine to clean up.
         if store is not None:
             store.release()
+            if isinstance(store.pin_failure, str):
+                raise
         for directory in (runtime, root):
             if directory is None:
                 continue
@@ -214,10 +261,60 @@ def private_store(root):
                 with suppress(OSError):
                     print(note, file=sys.stderr)
         raise
-    try:
+    with preserve_failure(store.cleanup, f'Private Podman store cleanup failed at {root}'):
         yield store
-    finally:
-        store.cleanup()
+
+
+@contextmanager
+def generic_child_store(root, role):
+    """Open one fixed token-free child and configure it after empty-inventory checks."""
+    with private_store(root / CHILD_STORES[role]) as store:
+        deadline = time.monotonic() + EMPTY_STORE_TIMEOUT
+        for command in (('images', '--quiet'), ('ps', '--all', '--quiet')):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PublishError('Generic Podman store inventory timed out')
+            if store.require(*command, timeout=remaining).strip():
+                raise PublishError('Generic Podman store is not empty')
+        if time.monotonic() >= deadline:
+            raise PublishError('Generic Podman store inventory timed out')
+        store.check_pins()
+        try:
+            measurement_mounts(store)
+        except OSError as error:
+            raise PublishError('Could not configure private generic measurement mounts') from error
+        yield store
+
+
+def retained_store(root):
+    """Keep the scratch whenever a role or source copy survives or cannot be checked."""
+    for name in STORE_LEAVES:
+        try:
+            (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def measurement_mounts(store):
+    """Disable implicit rootless secret mounts in a fresh generic measurement store."""
+    config_roots = (Path(store.env['HOME']) / '.config', Path(store.env['XDG_CONFIG_HOME']))
+    for config in dict.fromkeys(config_roots):
+        config.mkdir(mode=0o700, exist_ok=True)
+        owner_directory(config, private=True)
+        directory = config / 'containers'
+        directory.mkdir(mode=0o700)
+        owner_directory(directory, private=True)
+        parent = os.open(directory, PIN_FLAGS)
+        try:
+            descriptor = os.open('mounts.conf', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=parent)
+            os.close(descriptor)
+        finally:
+            os.close(parent)
 
 
 def mounts(source, inputs, scratch, tmpdir=None):
@@ -225,7 +322,46 @@ def mounts(source, inputs, scratch, tmpdir=None):
             f'--env=HOME={scratch}/home', f'--env=TMPDIR={tmpdir or scratch}']
 
 
-def measure(store, source, tooling, wheel):
+def prepare_tooling(tooling):
+    tooling.mkdir(mode=0o700)
+    wheel_data = cloud.download(coverage_wheel.WHEEL, 300_000, mode='wheel')
+    measurement_inputs(tooling, coverage_wheel, wheel_data)
+
+
+def measure_checkout(source, tooling, store_path, measured, *, assets=None, trusted_settings=None,
+                     scanner_inputs=(), allow_git_worktree=False):
+    """Measure and canonicalize one checkout using the common token-free harness."""
+    if coverage.GENERIC_COHORTS:
+        owners = coverage.generic_paths()
+        if owners & (measured[0] | measured[1]):
+            raise PublishError('Generic coverage overlaps Python coverage')
+        return measure_with_native(source, tooling, store_path.parent, measured, owners, assets, trusted_settings,
+                                   scanner_inputs, allow_git_worktree)
+    prepare_tooling(tooling)
+    with private_store(store_path) as store:
+        raw = measure(store, source, tooling, coverage_wheel)
+        return coverage.canonical_report(raw, source, measured, coverage_wheel.CORES)
+
+
+def measure_with_native(source, tooling, scratch, measured, owners, assets, settings, scanner_inputs, allow_git_worktree):
+    from sonar_r5_python_copy import python_copy_slot
+    from sonar_r5_roles import collect_roles, coverage_scope
+
+    asset_snapshot = coverage.bound_generic_assets(assets, coverage.generic_asset_digests())
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+    def python_report(parent, mount_source):
+        raw = measure(parent, source, tooling, coverage_wheel, mount_source=mount_source)
+        return coverage.canonical_report(raw, source, measured, coverage_wheel.CORES)
+
+    with coverage_scope(source, settings, owners) as held:
+        prepare_tooling(tooling)
+        slot = python_copy_slot(held, scratch, scanner_inputs=scanner_inputs,
+                                sandbox_home=home / 'opencode-sandbox', allow_git_worktree=allow_git_worktree)
+        return collect_roles(held, scratch, python_report, asset_snapshot, slot)
+
+
+def measure(store, source, tooling, wheel, *, mount_source=None):
     """The report of the measurement: one container for the root suites, one more for a package's own.
 
     The root suites run on PYTHON and the own suites, when the tree has any, on PYTHON_OWN with
@@ -274,7 +410,7 @@ cat /measure/coverage.xml
                f'--tmpfs={CONTAINER_TMP}:rw,nosuid,nodev,size=256m,mode=1777',
                '--tmpfs=/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
                '--env=COVERAGE_RCFILE=/inputs/coverage.ini', '--env=COVERAGE_FILE=/measure/.coverage',
-               *mounts(source, tooling, '/measure', CONTAINER_TMP)]
+               *mounts(source if mount_source is None else mount_source, tooling, '/measure', CONTAINER_TMP)]
     try:
         jobs = wheel.suite_jobs(source)
     except (OSError, ValueError) as error:
@@ -312,6 +448,74 @@ def scanner(store, source, inputs, properties, token):
                     23: 'Scanner did not confirm its task quality gate'}
         raise PublishError(messages.get(status, f'Scanner container failed (exit {status})'))
     return output.decode('ascii').splitlines()
+
+
+def scanner_properties(revision, service, *, generic=False):
+    args = [f'sonar.host.url={service.SONAR}', f'sonar.organization={service.ORGANIZATION}',
+            f'sonar.projectKey={service.PROJECT}', 'project.settings=/inputs/sonar-project.properties',
+            f'sonar.scm.revision={revision.head}', 'sonar.scm.provider=git',
+            'sonar.python.coverage.reportPaths=/inputs/coverage.xml',
+            'sonar.working.directory=/scan/scanner', 'sonar.qualitygate.wait=true',
+            'sonar.qualitygate.timeout=120', 'sonar.scanner.skipJreProvisioning=true']
+    if revision.number is not None:
+        args += [f'sonar.pullrequest.key={revision.number}', f'sonar.pullrequest.branch={revision.branch}',
+                 'sonar.pullrequest.base=main']
+    if generic:
+        args.append(f'sonar.coverageReportPaths=/inputs/{coverage.GENERIC_REPORT}')
+    return args
+
+
+def coverage_identity(key, revision, config):
+    """Bind both publishers to the same tools and settings, keeping their revision keys distinct."""
+    result = {key: revision, 'scanner': SCANNER, 'python': PYTHON, 'python_own': PYTHON_OWN,
+              'wheel': coverage_wheel.WHEEL_HASH, 'properties': sha256(config).hexdigest(),
+              'cores': sorted(coverage_wheel.INCLUDE)}
+    if coverage.GENERIC_COHORTS:
+        result['generic'] = [{'paths': sorted(cohort.paths), 'pins': list(cohort.pins),
+                              'assets': dict(cohort.assets)} for cohort in coverage.GENERIC_COHORTS]
+    return result
+
+
+def scanner_inputs(directory, expected_hashes):
+    """Attest exact staged scanner inputs without reading any report syntax."""
+    try:
+        handle = os.open(directory, PIN_FLAGS)
+        try:
+            first = os.fstat(handle)
+            if not os.path.samestat(first, owner_directory(directory, private=True)):
+                raise PublishError('The scanner input directory changed')
+            if set(os.listdir(handle)) != expected_hashes.keys():
+                raise PublishError('The scanner has unexpected or missing input files')
+            files = {name: scanner_input(handle, name, digest) for name, digest in expected_hashes.items()}
+            if (input_stamp(first) != input_stamp(os.fstat(handle))
+                    or input_stamp(first) != input_stamp(directory.lstat())
+                    or set(os.listdir(handle)) != expected_hashes.keys()):
+                raise PublishError('The scanner input directory changed')
+        finally:
+            os.close(handle)
+    except OSError as error:
+        raise PublishError('Could not verify the scanner inputs') from error
+    return {'directory': input_stamp(first), 'files': files}
+
+
+def scanner_input(parent, name, digest):
+    limit = 65_536 if name == 'sonar-project.properties' else REPORT_LIMIT
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as stream:
+        first = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(first.st_mode) or first.st_uid != os.getuid() or first.st_mode & 0o022
+                or first.st_nlink != 1 or not 0 < first.st_size <= limit):
+            raise PublishError('The scanner input is not a bounded single-link regular file')
+        data = stream.read(limit + 1)
+        if (len(data) != first.st_size or sha256(data).hexdigest() != digest
+                or input_stamp(first) != input_stamp(os.fstat(stream.fileno()))
+                or input_stamp(first) != input_stamp(os.stat(name, dir_fd=parent, follow_symlinks=False))):
+            raise PublishError('A staged scanner input changed or does not match its digest')
+    return input_stamp(first)
+
+
+def input_stamp(info):
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns]
 
 
 def measurement_inputs(tooling, wheel_module, wheel_data):

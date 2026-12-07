@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_PATH = '/usr/bin:/bin'
 CI_LOCALE = 'C.UTF-8'
 SUITE_TIMEOUT = 120
-SECURITY_SUITE_TIMEOUT = 240
+SECURITY_SUITE_TIMEOUT = 360
 TOOL_TIMEOUT = 30
 SHELLCHECK_VERSION = '0.9.0'
 MAX_LOG_BYTES = 1024 * 1024
@@ -372,6 +372,8 @@ PYTHON_FILES = (
     'oc_providers/contracts.py',
     'oc_providers/exposure_accounting.py',
     'oc_providers/ordinary_active_turn.py',
+    'oc_providers/ordinary_charge_publication.py',
+    'oc_providers/ordinary_charged_candidate.py',
     'oc_providers/ordinary_composer.py',
     'oc_providers/ordinary_discovery_config.py',
     'oc_providers/ordinary_discovery_reader.py',
@@ -380,12 +382,15 @@ PYTHON_FILES = (
     'oc_providers/ordinary_entry_transport.py',
     'oc_providers/ordinary_exposure_reservation.py',
     'oc_providers/ordinary_first_dispatch.py',
+    'oc_providers/ordinary_first_read_capture.py',
     'oc_providers/ordinary_first_request.py',
     'oc_providers/ordinary_gemini_tool_ingress.py',
     'oc_providers/ordinary_generation_switch.py',
+    'oc_providers/ordinary_installed_acquisition.py',
     'oc_providers/ordinary_installed_client.py',
     'oc_providers/ordinary_parent_entry.py',
     'oc_providers/ordinary_selected_route.py',
+    'oc_providers/ordinary_text_result.py',
     'oc_providers/prepared_route.py',
     'oc_providers/registry.py',
     'oc_providers/relay_launch_identity.py',
@@ -626,16 +631,24 @@ PYTHON_FILES = (
     'tools/host_tools.py',
     'tools/lockcmp.py',
     'tools/nss_trust.py',
+    'tools/oc_net.py',
     'tools/ci/core_coverage.py',
     'tools/ci/coverage_check.py',
     'tools/ci/run.py',
+    'tools/ci/sonar_c.py',
     'tools/ci/sonar_checkout.py',
     'tools/ci/sonar_ci.py',
     'tools/ci/sonar_cloud.py',
     'tools/ci/sonar_http.py',
     'tools/ci/sonar_coverage.py',
     'tools/ci/sonar_exec.py',
+    'tools/ci/sonar_go.py',
+    'tools/ci/sonar_js.py',
     'tools/ci/sonar_publish.py',
+    'tools/ci/sonar_r5_python_copy.py',
+    'tools/ci/sonar_r5_roles.py',
+    'tools/ci/sonar_r5_source.py',
+    'tools/ci/sonar_r5_stage.py',
     'tools/ci/sonar_sandbox.py',
     'tools/ci/sonar_state.py',
     'tools/ci/supervisor.py',

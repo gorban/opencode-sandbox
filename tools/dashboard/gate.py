@@ -5443,22 +5443,26 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # a file it names elsewhere in the repository is not followed or pinned here, see below). A change to a pinned
 # file is two pull requests: a tools change that adds the new (sha256, mode) as `next` here, then the change to the file; a later tools change
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
+# Staging a successor for the entry also stages a complete code bundle. The entry selects the current or successor column for every path.
 SONAR_CODE_PINS = {
     'tools/ci/core_coverage.py': (('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'), None),
-    'tools/ci/sonar-project.properties': (('af207e9861bd155345253f6f94239f8e19bdfb9f1df5b3311e9d5936e5349092', '100644'), None),
+    'tools/ci/sonar-project.properties': (('b9f2c1930bb0d7a6ace6ce4689b1211c7a4b2627c1a745b90d4f397dfa6e8217', '100644'), None),
+    'tools/ci/sonar_c.py': (('c20b4b1bfb47076897dd93f384622a034b2bd963e4094ac638ed771518463797', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
-    'tools/ci/sonar_ci.py': (('3adf40c249d6c325a75ac920aa83631b57eb6143d224fe861a11e7581d0f610a', '100644'),
-                              ('5d9f528cc412c2716d11a31b576113ea056f5c22169f48131ff9032fc7d313ae', '100644')),
+    'tools/ci/sonar_ci.py': (('27d2a152451cd09fb811f0bbf0d519e5d8bea95d891bd4f86e1968a68e76e6fc', '100644'), None),
     'tools/ci/sonar_cloud.py': (('d4131a8f98df7928f6f1659f5ac62932d1ddf76e536a2ec9fbe8df1e2643c753', '100644'), None),
-    'tools/ci/sonar_coverage.py': (('b6f89e2939099257ff722131871d185e96209f86b5702bece62877b77f3bf3fb', '100644'),
-                                    ('68f99e50d786f87449c136f77271d59029ee5a296e69541d82aa9e61000b619c', '100644')),
+    'tools/ci/sonar_coverage.py': (('bff63bf273c1d2dc4ec84e477938afc703c99574c3af757afdc36456a5aa7d2f', '100644'), None),
     'tools/ci/sonar_exec.py': (('1e5c9bb017aeb8b6aa90ad2edb363c896ae93ebd79ac0ee9cde1837d411d0561', '100644'), None),
+    'tools/ci/sonar_go.py': (('985f42bf0135384a15b4deb35f0d2749500485939988250783dd9aaa19dac6d0', '100644'), None),
     'tools/ci/sonar_http.py': (('18b04a1f68fba0f9e8923b6240c33b9aaeb923457242c904cfd4660a62bbce49', '100644'), None),
-    'tools/ci/sonar_publish.py': (('c7478e86e469aafed7a6c7865ebda46d34b6220ef7e03d1cb825af3874e64924', '100644'),
-                                   ('a08dc6c11bc5e9713bde8c5aff304fdad68aa9f2031b65f73911bc0fe39ed6c6', '100644')),
-    'tools/ci/sonar_sandbox.py': (('97c9835e7b1cc047df436b3136beb4a148b38c38d826706af60234d0795e7e3d', '100644'),
-                                   ('f280b70c673a9173bc1c41e79208ee92dd8ec1a93cf1a8865fc27f163441aced', '100644')),
-    'tools/ci/sonar_state.py': (('33f8758f5de81dad12e96b6886c79e15d905d5b779c4680e18dc7095a3e6e418', '100644'), None),
+    'tools/ci/sonar_js.py': (('5e784402ebb0695c2ecd18dca362cf49fd86e5512bccff8511dbe9b32c73b479', '100644'), None),
+    'tools/ci/sonar_publish.py': (('60bece07ae52d6115f7416676d554a54b8ccd50edcded7ae4f87f01166ac5eab', '100644'), None),
+    'tools/ci/sonar_r5_python_copy.py': (('b35bf48f098a94812e1ae6e961112e4f57aef00e9a7f79c418e2c48df569dafd', '100644'), None),
+    'tools/ci/sonar_r5_roles.py': (('d37747174121a2b1013eba48ba44e1e92f41fe16bf9dd5ad778ec3f038002f2b', '100644'), None),
+    'tools/ci/sonar_r5_source.py': (('fd51aaea1d563adfd924fad9c197eecfb52443de124852f6b6c4385e628a0cd1', '100644'), None),
+    'tools/ci/sonar_r5_stage.py': (('f116a53797f19f566c6b9397f1aefa69eae2c3c7255b6bfe61df8b51fdafb78f', '100644'), None),
+    'tools/ci/sonar_sandbox.py': (('aef827c1547a74b1b5d3ddace220158e515664305684344187c3db02d8a8f37c', '100644'), None),
+    'tools/ci/sonar_state.py': (('eac284548590435f79357117d1e63b6efc85e4bb26e4e43b122f8748e58c9ea8', '100644'), None),
 }
 # String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar
 # workflows (the consumer by SA-PIN, the producer by nothing), .sonarcloud.properties (agent-config) and the two measured root cores. A staleness
@@ -5480,13 +5484,20 @@ SONAR_CI_LISTING = {
     'mise.toml': ('file', None),
     'run.py': ('file', None),
     'sonar-project.properties': ('file', None),
+    'sonar_c.py': ('file', None),
     'sonar_checkout.py': ('file', None),
     'sonar_ci.py': ('file', None),
     'sonar_cloud.py': ('file', None),
     'sonar_coverage.py': ('file', None),
     'sonar_exec.py': ('file', None),
+    'sonar_go.py': ('file', None),
     'sonar_http.py': ('file', None),
+    'sonar_js.py': ('file', None),
     'sonar_publish.py': ('file', None),
+    'sonar_r5_python_copy.py': ('file', None),
+    'sonar_r5_roles.py': ('file', None),
+    'sonar_r5_source.py': ('file', None),
+    'sonar_r5_stage.py': ('file', None),
     'sonar_sandbox.py': ('file', None),
     'sonar_state.py': ('file', None),
     'supervisor.py': ('file', None),
@@ -5752,26 +5763,63 @@ def _accepted(pin):
     return [v for v in pin if v is not None]
 
 
-def _check_pinned_code_file(head, rep, path, entry, accepted):
+def _pinned_code_version(head, entry):
+    return hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode
+
+
+def _check_pinned_code_file(head, rep, path, entry, accepted, *, bundled=False):
     if not entry.is_blob():
         rep.fail(R_SA_CODE, path, 'the pinned file must be a regular file, not mode %s' % ascii(entry.mode))
         return
-    version = (hashlib.sha256(head.read(entry, MAX_BLOB)).hexdigest(), entry.mode)
-    if tuple(version) not in [tuple(a) for a in accepted]:
-        rep.fail(R_SA_CODE, path, 'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
-                 'tools pull request first, then this file in a later one')
+    if _pinned_code_version(head, entry) not in [tuple(a) for a in accepted]:
+        reason = ('differs from the versions main accepts for the bundle selected by the Sonar entry (sha256 and mode)' if bundled else
+                  'differs from the versions main accepts (current and next: sha256 and mode): change the table in gate.py in a '
+                  'tools pull request first, then this file in a later one')
+        rep.fail(R_SA_CODE, path, reason)
 
 
-def check_pinned_code(head, rep, pins=None):
-    """Every pinned file in head has (sha256, mode) equal to the current or next version of main's table (a symlink, a submodule, another
-    mode and any other byte are red), and the closure of the entry in head (files under tools/ci/ only) reaches no file that the table does not pin. A file that base has
-    and head lacks is judged by plan (pinned_code_kept)."""
-    pins = SONAR_CODE_PINS if pins is None else pins
-    for path in sorted(pins):
-        accepted = _accepted(pins[path])
+def _staged_code_pins(head, pins):
+    current, successor = pins.get(SONAR_CODE_ENTRY, (None, None))
+    entry = head.get(SONAR_CODE_ENTRY)
+    if successor is None or entry is None or not entry.is_blob():
+        return None
+    observed = _pinned_code_version(head, entry)
+    if observed not in (current, successor):
+        return None
+    if observed == successor:
+        return {path: nxt or old for path, (old, nxt) in pins.items()}
+    return {path: old for path, (old, _nxt) in pins.items()}
+
+
+def _check_staged_code_files(head, rep, versions):
+    for path, version in sorted(versions.items()):
+        entry = head.get(path)
+        if entry is None:
+            if version is not None:
+                rep.fail(R_SA_CODE, path, 'is missing from the code bundle selected by the Sonar entry')
+        elif version is None:
+            rep.fail(R_SA_CODE, path, 'must be absent in the code bundle selected by the Sonar entry')
+        else:
+            _check_pinned_code_file(head, rep, path, entry, (version,), bundled=True)
+
+
+def _check_independent_code_pins(head, rep, pins):
+    for path, versions in sorted(pins.items()):
+        accepted = _accepted(versions)
         entry = head.get(path)
         if entry is not None and accepted:
             _check_pinned_code_file(head, rep, path, entry, accepted)
+
+
+def check_pinned_code(head, rep, pins=None):
+    """Check exact code pins and the entry's import closure. A staged entry selects one complete bundle. Otherwise pins may advance
+    individually, and plan (pinned_code_kept) checks that a pinned file that base has is also in head."""
+    pins = SONAR_CODE_PINS if pins is None else pins
+    bundle = _staged_code_pins(head, pins)
+    if bundle is None:
+        _check_independent_code_pins(head, rep, pins)
+    else:
+        _check_staged_code_files(head, rep, bundle)
     if head.get(SONAR_CODE_ENTRY) is not None:
         paths, _other, problems = sonar_code_closure(head)
         for problem in problems:
