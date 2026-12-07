@@ -11146,11 +11146,16 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         collected, held, selection, approval = self.make_case(kind)
         replacement = _SwitchCase(collected, held, selection, approval)
         replacement.begin()
-        release = replacement.finish()
+        return self.make_replacement(replacement, approval, replacement.finish())
+
+    def make_replacement(self, replacement, approval, release, *, offset=0, original=None):
+        collected = replacement.composer.collected
+        held = replacement.composer.held
+        selection = replacement.composer.selection
         submission = replacement.consumed.submission
         pins = first_dispatch._FirstWritePins(
             "successor-owner", replacement.pins.workspace, selection, submission.pins,
-            replace(submission.submitted_at, nanoseconds=100),
+            replace(submission.submitted_at, nanoseconds=100 + offset),
         )
         replacement_pins = first_dispatch._ReplacementPins(
             "successor-handoff", release.transaction, replacement.pins.foreground,
@@ -11159,10 +11164,10 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         claimed = first_dispatch._ClaimedReplacement(
             replacement_pins.handoff_id, pins.owner_instance, replacement_pins.foreground,
             replacement_pins.workspace, replacement_pins.attempt, replacement.consumed,
-            release, replace(submission.submitted_at, nanoseconds=20),
-            replace(submission.submitted_at, nanoseconds=30),
+            release, replace(submission.submitted_at, nanoseconds=20 + offset),
+            replace(submission.submitted_at, nanoseconds=30 + offset),
         )
-        samples = iter((40, 70, 80, 90, 95))
+        samples = iter(sample + offset for sample in (40, 70, 80, 90, 95))
         current = Mock(side_effect=lambda evidence, phase, prepared: first_dispatch._ReplacementReadback(
             evidence, phase, prepared, replace(submission.submitted_at, nanoseconds=next(samples)),
             True, True, False, True,
@@ -11173,7 +11178,7 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
             approval.request_id, approval.event_id, selection.context.placement_digest,
             release.switcher.release_id, release.switcher.receipt_digest,
             approval.prepared_placement_digest, approval.binding.worker_incarnation, "f" * 64,
-            release.switcher.custody_released, replace(submission.submitted_at, nanoseconds=60),
+            release.switcher.custody_released, replace(submission.submitted_at, nanoseconds=60 + offset),
         )
         grant_current = Mock(return_value=approval.binding)
         grant = PreparedRouteGrant(
@@ -11181,10 +11186,14 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
             deadline=time.monotonic() + 30,
         )
         grant.retire = Mock(wraps=grant.retire)
-        raw = self.wire(self.request_body("private prompt"))
-        target = self.make_worker_target()
+        if original is None:
+            raw = self.wire(self.request_body("private prompt"))
+            target = self.make_worker_target()
+            transfer_id = "transfer-a"
+        else:
+            raw, target, transfer_id = original
         observed = ObservedFirstWorkerRequest(
-            approval.request_id, approval.event_id, approval.binding, "transfer-a", sha256(raw).hexdigest(),
+            approval.request_id, approval.event_id, approval.binding, transfer_id, sha256(raw).hexdigest(),
         )
         return SimpleNamespace(
             collected=collected, held=held, selection=selection, approval=approval,
@@ -11234,6 +11243,518 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         )
         values.update(changes)
         return first_dispatch._ReplacementReadback(**values)
+
+    retention_vectors = (
+        ("google--personal", "claude--work",
+         "4900f78c34603c097ea56ffcde8ff81b55527782e1ca50e414de1c6aa0fc99af",
+         "5885a108ce5e9ec1e7d3e5da4b61f200d9e5c19f33db0c5b908ccefb73a6fc83"),
+        ("claude--work", "google--work",
+         "d2c28e48132ec3368dd5944b89568f6b7c606e84c21295a5ab7b3e6903b21eac",
+         "070b2a1a6f5b8067f2e865016d659ae708d89afa3a078f844b9ca9b64b65f53d"),
+        ("google--personal", "google--work",
+         "e43fbd101bce9190b76507dbcb314d442a82e70af636df65d61b4a8eb8b77c5d",
+         "0aa1e783590efa94207f99bead93022c975623ad660642135bb48464db53ca03"),
+        ("google--work", "google--personal",
+         "a180f226ca4f449ddeba0e16c5c4c5f7dcce4eac178d2eb89ac89987af14d515",
+         "3aac34010166131c6a9fd22d366c6e2725e050a274743524ec84e38e247da1b9"),
+    )
+    witness_slots = (
+        "observation_id", "observer_id", "worker_transfer_commitment", "advance_request_id",
+        "selection_event_id", "transfer_id", "frame_sha256", "body_start", "body_end", "body_sha256",
+    )
+    registration_slots = ("provider", "registration_id", "generation", "label", "selection_epoch")
+    prepared_slots = (
+        "auth_mode", "model", "route_policy", "worker_incarnation", "turn", "config_digest",
+        "placement_digest", "exposure_digest",
+    )
+
+    def retention_selection(self, scope, stage, placement, worker_placement):
+        kind, label = scope.split("--")
+        preflights = (ready("google", "personal", ("shared",)), ready("google", "work", ("shared",)),
+                      ready("claude", "work", ("shared",)))
+        targets = tuple(DiscoveryTarget(row.spec.kind, row.spec.label, "shared") for row in preflights)
+        target = DiscoveryTarget(kind, label, "shared")
+        catalog = DiscoveryCatalog(
+            tuple(DiscoveryRow(row, scoped_provider_id(row.kind, row.label), f"shared - {row.kind}/{row.label}",
+                               DiscoveryBilling.NO_CHARGE, DiscoveryBilling.NO_CHARGE) for row in targets),
+            (), None, DiscoverySuggestionStatus.ABSENT,
+        )
+        collected = StockDiscoveryConfig(_encode_config(catalog), catalog)
+        context = OrdinarySelectionContext(
+            f"request-{stage}", sha256(collected.config_bytes).hexdigest(),
+            DiscoveryPlacement(DiscoveryUiMode.FULL, "foreground"), placement,
+        )
+        held = HeldOrdinaryDiscovery(context, collected, catalog)
+        selection = OrdinarySelection(context, f"event-{stage}", target)
+        binding = PreparedRouteBinding(
+            ActiveBinding(kind, f"fixture-{scope}", f"generation-{scope}", label, f"epoch-{stage}"),
+            "subscription", "shared", "synthetic", f"worker-{stage}", f"turn-{stage}",
+            "a" * 64, worker_placement, None,
+        )
+        plan = ResolvedLaunchPlan(preflights, (), {}, scope, "shared", "full", "fixture")
+        approval = PreparedSelectionApproval(context.request_id, selection.event_id, target, worker_placement,
+                                             plan, binding)
+        return collected, held, selection, approval
+
+    @contextmanager
+    def expect_retention_decoder(self, scope):
+        with (
+            patch.object(ordinary_first_request, "lower_text_request",
+                         wraps=ordinary_first_request.lower_text_request) as google,
+            patch.object(ordinary_first_request, "lower_stock_request",
+                         wraps=ordinary_first_request.lower_stock_request) as claude,
+        ):
+            yield
+        expected, other = (google, claude) if scope.startswith("google--") else (claude, google)
+        expected.assert_called_once()
+        other.assert_not_called()
+
+    def stage_retention(self, vector=None):
+        predecessor, successor, frame_digest, commitment = self.retention_vectors[0] if vector is None else vector
+        collected, held, selection, approval = self.retention_selection(predecessor, "initial", "b" * 64, "c" * 64)
+        composed = _ComposerCase(collected, held, selection)
+        composed.arm()
+        composed.replace_prompt(self.prompt.encode())
+        entered = composed.enter_event()
+        composed.session.enter(composed.owner, entered)
+        original = _FirstDispatchCase(composed, approval, entered.observation.moment, self.make_worker_target(),
+                                      self.wire(self.request_body()))
+        original.pins = replace(original.pins, workspace="workspace")
+        self.addCleanup(original.dispatch.close)
+        original.start()
+        original.ready()
+        with self.expect_retention_decoder(predecessor):
+            original.capture()
+        parked = original.dispatch._state
+        self.assertIs(type(parked), first_dispatch._Sealed)
+        self.assertEqual(parked.verified.binding.scoped_id, predecessor)
+        original.dispatch.close()
+        original.grant.retire.assert_called_once_with()
+
+        selected = self.retention_selection(successor, "switch", "d" * 64, "e" * 64)
+        replacement = _SwitchCase(*selected, submit=False)
+        _, _, selection, approval = selected
+        switcher = replacement.composer
+        switcher.now = replace(switcher.now, nanoseconds=410)
+        switcher.pins = replace(switcher.pins, cutoff=replace(switcher.now, nanoseconds=600))
+        switcher.opening = composer._Opening(composer._Observation(selection, switcher.pins, switcher.now))
+        switcher.arm()
+        switcher.replace_prompt(b"second inert text")
+        switcher.session.enter(switcher.owner, switcher.enter_event())
+        submission = switcher.session.take_submission(switcher.owner)
+        replacement.consumed = switch._Consumed("owner-consumed-transaction", submission)
+        self.assertLess(parked.sample, submission.submitted_at.nanoseconds)
+        replacement.now = replace(switcher.now, nanoseconds=420)
+        replacement.pins = replace(
+            replacement.pins, cutoff=replace(replacement.now, nanoseconds=500),
+            parked=replace(replacement.pins.parked, process=parked.verified.binding.worker_incarnation,
+                           placement_digest=parked.verified.binding.placement_digest),
+        )
+        replacement.barrier = replacement.new_barrier()
+        replacement.barrier.begin_replacement(replacement.owner, replacement.consumed)
+        replacement.parked = replacement.retirement(replacement.pins.parked, 425)
+        replacement.discovery = replacement.retirement(replacement.pins.switcher, 421)
+        replacement.now = replace(replacement.now, nanoseconds=430)
+        replacement.ledger.remap_alias(predecessor, "8" * 64)
+        replacement.ledger.remap_alias(successor, "9" * 64)
+        replacement.ledger.hold_for_alias(predecessor)
+        release = replacement.finish()
+        self.assertIs(release.parked, replacement.parked)
+        self.assertIs(release.switcher, replacement.discovery)
+        self.assertEqual(release.parked.generation.placement_digest, parked.verified.binding.placement_digest)
+        self.assertEqual(release.parked.generation.process, parked.verified.binding.worker_incarnation)
+        self.assertEqual(release.switcher.generation.placement_digest, selection.context.placement_digest)
+        self.assertNotEqual(release.parked.release_id, release.switcher.release_id)
+        self.assertEqual(release.pins.workspace, original.pins.workspace)
+        self.assertEqual(release.successor.generation.placement_digest, approval.binding.placement_digest)
+        self.assertEqual(release.successor.binding.scoped_id, successor)
+        self.assertEqual(release.successor.binding.model, parked.verified.binding.model)
+        self.assertNotEqual(release.successor.binding.registration, parked.verified.binding.registration)
+
+        # Test-owned original frame and transfer. Establish these before verifier or capture reads.
+        direction = f"{predecessor}-to-{successor}"
+        transfer_id = f"transfer-{direction}"
+        target = replace(self.make_worker_target(), worker_token=f"fixture-{direction}")
+        raw = self.wire(self.request_body("second inert text"), token=target.worker_token.encode("ascii"))
+        body_start = raw.index(b"\r\n\r\n") + 4
+        self.assertEqual(sha256(raw).hexdigest(), frame_digest)
+        self.assertEqual(sha256(b"r3-test-only-transfer-v1\0" + transfer_id.encode("ascii") + b"\0" + raw).hexdigest(),
+                         commitment)
+        body_digest = "626c416229dc54c860b8ad1e4cc0344e66112829ec6795766de68e6fb2ba6a9f"
+        self.assertEqual(sha256(raw[body_start:]).hexdigest(), body_digest)
+        witness_binding = replace(approval.binding, registration=replace(approval.binding.registration))
+        witness = first_dispatch._OriginalWorkerBodyReadback(
+            f"body-{transfer_id}", "inert-independent-fixture", commitment, "request-switch", "event-switch",
+            transfer_id, witness_binding, frame_digest, body_start, len(raw), body_digest,
+        )
+        case = self.make_replacement(replacement, approval, release, offset=400, original=(raw, target, transfer_id))
+        case.witness = witness
+        case.parked_binding = parked.verified.binding
+        kind, label = successor.split("--")
+        case.expected_binding = (
+            kind, f"fixture-{successor}", f"generation-{successor}", label, "epoch-switch",
+            "subscription", "shared", "synthetic", "worker-switch", "turn-switch", "a" * 64, "e" * 64, None,
+        )
+        case.expected_witness = (
+            f"body-{transfer_id}", "inert-independent-fixture", commitment, "request-switch", "event-switch",
+            transfer_id, frame_digest, body_start, len(raw), body_digest,
+        )
+        self.addCleanup(case.dispatch.close)
+        self.start(case)
+        self.ready(case)
+        ready_state = case.dispatch._state
+        with self.expect_retention_decoder(successor):
+            case.verified = verify_ordinary_first_request(
+                raw, submission=ready_state.submission, approved=ready_state.approved, observed=case.observed,
+            )
+        self.assertIs(case.verified.binding, approval.binding)
+        first_dispatch._validate_original_body(raw, case.verified, witness)
+        case.current.reset_mock()
+        return case
+
+    @staticmethod
+    def capture_retention(case, witness):
+        case.dispatch.capture(case.raw, observed=case.observed, body_readback=witness)
+        return case.dispatch._state
+
+    def assert_retained_witness(self, case, sealed):
+        self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
+        self.assertIs(sealed.provenance.release, case.release)
+        snapshot = sealed.body_readback
+        self.assertIsNot(snapshot, case.witness)
+        self.assertIs(type(snapshot.binding), tuple)
+        self.assertEqual(snapshot.binding, case.expected_binding)
+        self.assertEqual(tuple(getattr(snapshot, field) for field in self.witness_slots), case.expected_witness)
+        self.assertEqual(set(snapshot.__slots__), {*self.witness_slots, "binding"})
+        self.assertEqual(repr(snapshot), "_ReplacementBodyReadback(<redacted>)")
+        with self.assertRaises(AttributeError):
+            snapshot.body_start = 0
+
+    def assert_no_replacement_write(self, case, sealed):
+        with (
+            patch.object(first_dispatch, "_validate_first_write_scope") as writer_entry,
+            patch.object(first_dispatch._FirstDispatch, "_record_first_write") as reservation_write,
+            patch.object(first_dispatch._FirstDispatch, "_sink_first_write") as sink,
+            patch.object(PreparedRouteGrant, "dispatch_once") as provider,
+        ):
+            self.assert_fixed_refusal(case.dispatch.write_first, None, None, None)
+        for effect in (writer_entry, reservation_write, sink, provider):
+            effect.assert_not_called()
+        self.assertIs(case.dispatch._state, sealed)
+        case.dispatch.close()
+        case.dispatch.close()
+        case.grant.retire.assert_called_once_with()
+
+    def test_r3_retains_valid_witness_for_all_four_exact_directions(self):
+        for vector in self.retention_vectors:
+            with self.subTest(predecessor=vector[0], successor=vector[1]):
+                case = self.stage_retention(vector)
+                sealed = self.capture_retention(case, case.witness)
+                self.assert_retained_witness(case, sealed)
+                self.assertEqual([record.args[1] for record in case.current.call_args_list],
+                                 ["replacement_capture", "replacement_capture"])
+                self.assert_no_replacement_write(case, sealed)
+
+    def test_r3_preserves_no_witness_capture_for_all_four_exact_directions(self):
+        for vector in self.retention_vectors:
+            with self.subTest(predecessor=vector[0], successor=vector[1]):
+                case = self.stage_retention(vector)
+                sealed = self.capture_retention(case, None)
+                self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
+                self.assertIsNone(sealed.body_readback)
+                self.assertEqual([record.args[1] for record in case.current.call_args_list],
+                                 ["replacement_capture", "replacement_capture"])
+                self.assert_no_replacement_write(case, sealed)
+
+    def assert_pre_callback_refusal(self, case, witness):
+        with patch.object(case.grant, "require_prepared", wraps=case.grant.require_prepared) as prepared:
+            self.assert_fixed_refusal(self.capture_retention, case, witness)
+        case.current.assert_not_called()
+        prepared.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        case.dispatch.close()
+        case.grant.retire.assert_called_once_with()
+
+    def test_r3_rejects_only_the_retiring_google_registration_in_both_directions(self):
+        for vector in self.retention_vectors[2:]:
+            with self.subTest(predecessor=vector[0], successor=vector[1]):
+                case = self.stage_retention(vector)
+                crossed = replace(case.witness, binding=replace(case.witness.binding,
+                                                               registration=case.parked_binding.registration))
+                self.assertEqual(replace(crossed.binding, registration=case.witness.binding.registration),
+                                 case.witness.binding)
+                self.assertEqual(replace(crossed, binding=case.witness.binding), case.witness)
+                control = self.stage_retention(vector)
+                self.assert_retained_witness(control, self.capture_retention(control, control.witness))
+                self.assert_pre_callback_refusal(case, crossed)
+
+    @contextmanager
+    def track_retention_reads(self, tracked):
+        # Track only the selected physical evidence objects, not traffic from the existing verifier or grant.
+        entries = {id(value): (tuple(names), {}) for value, names in tracked}
+        with ExitStack() as stack:
+            for cls in {type(value) for value, _ in tracked}:
+                attribute = cls.__getattribute__
+                equal = cls.__eq__
+
+                def get(instance, name, original=attribute):
+                    entry = entries.get(id(instance))
+                    if entry is not None:
+                        names, counts = entry
+                        if name in {"__dict__", "private_fixture_value"}:
+                            self.fail(f"read unapproved evidence attribute {name}")
+                        if name in names:
+                            counts[name] = counts.get(name, 0) + 1
+                            if counts[name] != 1:
+                                self.fail(f"re-read evidence attribute {name}")
+                    return original(instance, name)
+
+                def reject_equality(instance, other, original=equal):
+                    if id(instance) in entries or id(other) in entries:
+                        self.fail("whole evidence object equality")
+                    return original(instance, other)
+
+                stack.enter_context(patch.object(cls, "__getattribute__", get))
+                stack.enter_context(patch.object(cls, "__eq__", reject_equality))
+            yield
+        for names, counts in entries.values():
+            self.assertEqual(counts, dict.fromkeys(names, 1))
+
+    def test_r3_reads_witness_and_nested_slots_only_once_during_real_capture(self):
+        case = self.stage_retention()
+        witness = case.witness
+        binding = witness.binding
+        registration = binding.registration
+        object.__setattr__(registration, "private_fixture_value", object())
+        with self.track_retention_reads((
+            (witness, (*self.witness_slots, "binding")),
+            (binding, (*self.prepared_slots, "registration")),
+            (registration, self.registration_slots),
+        )):
+            sealed = self.capture_retention(case, witness)
+        self.assert_retained_witness(case, sealed)
+
+    def test_r3_projects_each_physical_authority_slot_once_per_checkpoint(self):
+        case = self.stage_retention()
+        binding = case.verified.binding
+        registration = binding.registration
+        entries = ((binding, (*self.prepared_slots, "registration")), (registration, self.registration_slots))
+        project = first_dispatch._replacement_binding_projections
+        for shared in (False, True):
+            with self.subTest(shared_registration=shared):
+                other_registration = registration if shared else replace(registration)
+                other = replace(binding, registration=other_registration)
+                bindings = (*entries, (other, (*self.prepared_slots, "registration")),
+                            (other_registration, self.registration_slots))
+                with self.track_retention_reads(bindings):
+                    length, projections = project(binding, other)
+                self.assertEqual(length, len("synthetic"))
+                self.assertEqual(projections, (case.expected_binding, case.expected_binding))
+
+        checkpoints = []
+
+        def project_live(*refs, **keywords):
+            self.assertIs(refs[0], binding)
+            self.assertIs(refs[1], binding)
+            checkpoints.append(len(refs))
+            with self.track_retention_reads(entries):
+                return project(*refs, **keywords)
+
+        with patch.object(first_dispatch, "_replacement_binding_projections", side_effect=project_live):
+            sealed = self.capture_retention(case, case.witness)
+        self.assertEqual(checkpoints, [3, 2, 2, 2])
+        self.assert_retained_witness(case, sealed)
+
+    def test_r3_retained_witness_isolated_from_final_callback_and_later_source_mutation(self):
+        case = self.stage_retention()
+        observed = case.witness
+        registration = observed.binding.registration
+        current = case.current.side_effect
+
+        def mutate_on_final_currentness(*args):
+            returned = current(*args)
+            if case.current.call_count == 2:
+                object.__setattr__(observed, "body_sha256", "6" * 64)
+                object.__setattr__(registration, "selection_epoch", "changed-at-final-currentness")
+            return returned
+
+        case.current.side_effect = mutate_on_final_currentness
+        sealed = self.capture_retention(case, observed)
+        self.assertEqual(observed.body_sha256, "6" * 64)
+        self.assertEqual(registration.selection_epoch, "changed-at-final-currentness")
+        self.assert_retained_witness(case, sealed)
+        object.__setattr__(observed, "body_sha256", "7" * 64)
+        object.__setattr__(registration, "selection_epoch", "changed-after-return")
+        self.assert_retained_witness(case, sealed)
+
+    def test_r3_checks_authority_drift_after_each_capture_callback(self):
+        for boundary, calls, grant_calls in (("first", 1, 0), ("grant", 1, 1), ("last", 2, 1)):
+            for target in ("shared binding", "shared registration", "verifier only", "approval only"):
+                with self.subTest(boundary=boundary, target=target):
+                    case = self.stage_retention()
+                    approved = case.dispatch._state.approved.approval
+                    held_binding = approved.binding
+                    registration = held_binding.registration
+                    current = case.current.side_effect
+                    require = case.grant.require_prepared
+                    witness = case.witness
+                    if target == "shared binding":
+                        witness = replace(witness, binding=held_binding)
+                    elif target == "shared registration":
+                        witness = replace(witness, binding=replace(held_binding))
+                    isolated = target in ("verifier only", "approval only")
+                    verified = None
+
+                    def verify_capture(*args, **kwargs):
+                        nonlocal verified
+                        verified = verify_ordinary_first_request(*args, **kwargs)
+                        self.assertIs(verified.binding, held_binding)
+                        if isolated:
+                            independent = replace(held_binding, registration=replace(registration))
+                            verified = replace(verified, binding=independent)
+                            self.assertEqual(verified.binding, approved.binding)
+                            self.assertIsNot(verified.binding, approved.binding)
+                            self.assertIsNot(verified.binding.registration, approved.binding.registration)
+                        return verified
+
+                    def drift():
+                        if not isolated:
+                            object.__setattr__(registration, "selection_epoch", "shared-drift")
+                            return
+                        owner = verified if target == "verifier only" else approved
+                        unaffected = approved if target == "verifier only" else verified
+                        unchanged = unaffected.binding
+                        changed = replace(owner.binding, registration=replace(
+                            owner.binding.registration, selection_epoch="isolated-drift",
+                        ))
+                        object.__setattr__(owner, "binding", changed)
+                        self.assertIs(unaffected.binding, unchanged)
+                        self.assertEqual(unchanged.registration.selection_epoch, "epoch-switch")
+
+                    def current_with_drift(*args):
+                        result = current(*args)
+                        if boundary == "first" and case.current.call_count == 1 or (
+                            boundary == "last" and case.current.call_count == 2
+                        ):
+                            drift()
+                        return result
+
+                    def grant_with_drift(*args):
+                        result = require(*args)
+                        if boundary == "grant":
+                            drift()
+                        return result
+
+                    case.current.side_effect = current_with_drift
+                    with (
+                        patch.object(first_dispatch, "verify_ordinary_first_request", side_effect=verify_capture),
+                        patch.object(case.grant, "require_prepared", side_effect=grant_with_drift) as checked,
+                    ):
+                        self.assert_fixed_refusal(self.capture_retention, case, witness)
+                    self.assertEqual(case.current.call_count, calls)
+                    self.assertEqual(checked.call_count, grant_calls)
+                    self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+                    case.dispatch.close()
+                    case.grant.retire.assert_called_once_with()
+
+    def test_r3_final_currentness_refusal_does_not_publish_snapshot(self):
+        case = self.stage_retention()
+        current = case.current.side_effect
+
+        def stop_last(*args):
+            result = current(*args)
+            return replace(result, stopped=True) if case.current.call_count == 2 else result
+
+        case.current.side_effect = stop_last
+        with patch.object(case.grant, "require_prepared", wraps=case.grant.require_prepared) as prepared:
+            self.assert_fixed_refusal(self.capture_retention, case, case.witness)
+        self.assertEqual(case.current.call_count, 2)
+        prepared.assert_called_once()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+        case.dispatch.close()
+        case.grant.retire.assert_called_once_with()
+
+    def test_r3_rejects_independently_crossed_correspondence_before_callbacks(self):
+        for name, change in (
+            ("request", lambda w: replace(w, advance_request_id="other-request")),
+            ("event", lambda w: replace(w, selection_event_id="other-event")),
+            ("transfer", lambda w: replace(w, transfer_id="other-transfer")),
+            ("frame", lambda w: replace(w, frame_sha256="0" * 64)),
+            ("body", lambda w: replace(w, body_sha256="1" * 64)),
+        ):
+            with self.subTest(field=name):
+                case = self.stage_retention()
+                self.assert_pre_callback_refusal(case, change(case.witness))
+        for name, replacement in (
+            ("provider", "google"), ("registration_id", "other-registration"),
+            ("generation", "other-generation"), ("label", "other"),
+            ("selection_epoch", "other-epoch"), ("auth_mode", "api_key"), ("model", "other"),
+            ("route_policy", "different"), ("worker_incarnation", "other-worker"), ("turn", "other-turn"),
+            ("config_digest", "2" * 64), ("placement_digest", "3" * 64), ("exposure_digest", "4" * 64),
+        ):
+            with self.subTest(binding_field=name):
+                case = self.stage_retention()
+                binding = case.witness.binding
+                if name in self.registration_slots:
+                    binding = replace(binding, registration=replace(binding.registration, **{name: replacement}))
+                else:
+                    binding = replace(binding, **{name: replacement})
+                self.assert_pre_callback_refusal(case, replace(case.witness, binding=binding))
+
+    def test_r3_rejects_wrong_body_bounds_even_with_digest_of_that_span(self):
+        for start_offset, end_offset in ((1, 0), (0, -1)):
+            with self.subTest(start_offset=start_offset, end_offset=end_offset):
+                case = self.stage_retention()
+                witness = case.witness
+                body_start = witness.body_start + start_offset
+                body_end = witness.body_end + end_offset
+                body_sha256 = sha256(case.raw[body_start:body_end]).hexdigest()
+                self.assertLess(body_start, body_end)
+                self.assertNotEqual(body_sha256, witness.body_sha256)
+                crossed = replace(witness, body_start=body_start, body_end=body_end, body_sha256=body_sha256)
+                self.assert_pre_callback_refusal(case, crossed)
+
+    def test_r3_rejects_malformed_evidence_before_object_comparison(self):
+        def missing(value, name):
+            object.__delattr__(value, name)
+            return value
+
+        def missing_registration_type(binding):
+            object.__setattr__(binding, "registration", object())
+            return binding
+
+        def missing_registration_slot(value):
+            missing(value.binding.registration, "selection_epoch")
+            return value
+
+        def copy_with_bad_policy(value, policy):
+            binding = replace(value.binding)
+            object.__setattr__(binding, "route_policy", policy)
+            return replace(value, binding=binding)
+
+        class Malformed:
+            __eq__ = Mock(side_effect=AssertionError("compared malformed primitive"))
+
+        invalid = Malformed()
+        for label, change in (
+            ("wrong witness DTO", lambda w: SimpleNamespace(binding=w.binding)),
+            ("wrong binding DTO", lambda w: replace(w, binding=object())),
+            ("wrong nested DTO", lambda w: replace(w, binding=missing_registration_type(w.binding))),
+            ("missing witness slot", lambda w: missing(w, "observer_id")),
+            ("missing binding slot", lambda w: replace(w, binding=missing(w.binding, "turn"))),
+            ("missing registration slot", lambda w: missing_registration_slot(w)),
+            ("malformed ID", lambda w: replace(w, observation_id="invalid id")),
+            ("malformed transfer commitment", lambda w: replace(w, worker_transfer_commitment="not-digest")),
+            ("malformed digest", lambda w: replace(w, frame_sha256="not-digest")),
+            ("bool body start", lambda w: replace(w, body_start=True)),
+            ("bool body end", lambda w: replace(w, body_end=False)),
+            ("custom request", lambda w: replace(w, advance_request_id=invalid)),
+            ("custom policy", lambda w: copy_with_bad_policy(w, invalid)),
+        ):
+            with self.subTest(evidence=label):
+                case = self.stage_retention()
+                self.assert_pre_callback_refusal(case, change(case.witness))
+        Malformed.__eq__.assert_not_called()
 
     def test_google_and_claude_replacements_seal_without_initial_take_or_write(self):
         for kind in ("google", "claude"):
@@ -11689,7 +12210,7 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         self.assertIs(type(sealed), first_dispatch._ReplacementSealed)
         self.assertFalse(isinstance(sealed, first_dispatch._Sealed))
         self.assertEqual(set(sealed.__slots__), {
-            "pins", "prepared", "provenance", "verified", "sample", "grant", "ref",
+            "pins", "prepared", "provenance", "verified", "sample", "grant", "ref", "body_readback",
         })
         self.assertFalse(hasattr(sealed, "submission"))
         self.assertFalse(hasattr(sealed, "current"))
