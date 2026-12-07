@@ -1143,6 +1143,11 @@ gives options with pros, cons and a rough time, including cons of the recommende
 - [ ] Credential adapters in the order the recommendation gives.
 - [ ] Live host transport and SELinux qualification of the whole path, on Linux and macOS
       (merges with the open item in [prd_l1](prd_l1.md#open-implementation--qualification-checkboxes)).
+      If K1 uses its temporary credential-free runner observation before live placement is
+      qualified, [K1 coverage](prd_k1.md#typescript-coverage-dependency-order) owns removing the
+      workflow once the replacement is reviewed or the attempt ends. After green protected main
+      verifies the removal, K1 closes the exact workflow admission in a separate PR. The
+      observation supplies host facts. The relay qualification records its own runtime and cleanup.
 
 ## Ordering and cross-links
 

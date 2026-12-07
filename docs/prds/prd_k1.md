@@ -693,6 +693,19 @@ Change this list together with the matching item in
 
 ### TypeScript coverage dependency order
 
+- [ ] If the final relay has no qualified hosted placement and no reviewed equivalent runner
+      observation is available, land the exact trusted admission before adding the temporary
+      manual K1 observation workflow. In the assigned TypeScript window, dispatch it from the
+      verified protected main on the reviewed ubuntu-24.04 runner. The credential-free workflow
+      collects bounded placement facts without checking out analyzed code or fetching packages.
+      Verify the run, job, workflow, runner and observation externally before using those facts
+      to qualify the relay.
+- [ ] K1 coverage owns the two retirement steps once a reviewed live placement check supersedes
+      the observation or the attempt is retired. Remove the workflow, verify green protected
+      main, then remove the exact admission in a separate PR. The
+      [Slice 1 migration](prd_l1a.md#ordering-and-cross-links) owns any separate temporary fetch
+      cleanup. An already qualified relay skips the temporary fetch and any duplicate placement
+      observation.
 - [ ] Use the [Slice 1 `registries-only` relay route](prd_l1a.md#ordering-and-cross-links) when it
       is qualified for the token-free coverage runner. If qualified before the temporary fetch
       lands, ship coverage using the relay and skip the fetch exception.
