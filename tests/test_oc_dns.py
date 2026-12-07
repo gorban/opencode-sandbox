@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -307,8 +310,8 @@ class TestDnsProtocolAndInventory(unittest.TestCase):
         inv3 = oc_dns.PodInventory(lambda: {}, clock=lambda: 0.0, cache_ttl=10.0, min_refresh_interval=10.0)
         inv3._last_fetch = 0.0
         inv3._entries = None
-        with self.assertRaises(oc_dns.InventoryError):
-            with mock.patch.object(inv3, "_refresh_locked", lambda _now: None):
+        with mock.patch.object(inv3, "_refresh_locked", lambda _now: None):
+            with self.assertRaises(oc_dns.InventoryError):
                 inv3.lookup("default")
 
 
@@ -408,18 +411,16 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                     raise
                 # Wrong path
                 dup_fd2 = os.dup(srv.fileno())
+                wrong_p = Path("/wrong/path")
+                listen_env = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
                 with mock.patch("socket.socket", return_value=socket.socket(fileno=dup_fd2)):
                     with self.assertRaises(oc_dns.DnsError):
-                        oc_dns.adopt_unix_listen_socket(
-                            Path("/wrong/path"), env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
-                        )
+                        oc_dns.adopt_unix_listen_socket(wrong_p, env=listen_env)
                 # Wrong family
                 tcp_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 with mock.patch("socket.socket", return_value=tcp_s):
                     with self.assertRaises(oc_dns.DnsError):
-                        oc_dns.adopt_unix_listen_socket(
-                            sock_path, env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
-                        )
+                        oc_dns.adopt_unix_listen_socket(sock_path, env=listen_env)
             finally:
                 srv.close()
 
@@ -566,8 +567,9 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                 active_runner = lambda *a, **k: _cp(b"active\n")
                 oc_dns.verify_user_responder(cfg, runner=active_runner)
                 # Inactive socket refused
+                inactive_runner = lambda *a, **k: _cp(b"inactive\n", rc=3)
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns.verify_user_responder(cfg, runner=lambda *a, **k: _cp(b"inactive\n", rc=3))
+                    oc_dns.verify_user_responder(cfg, runner=inactive_runner)
                 # Bad socket perms refused
                 os.chmod(sock_path, 0o644)
                 with self.assertRaises(oc_dns.RouteTransactionError):
@@ -582,63 +584,88 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                     oc_dns.verify_user_responder(cfg, runner=active_runner)
                 os.chmod(rt, 0o700)
                 # Responder verification failure paths
+                self_pid = os.getpid()
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns._verify_selfcheck_responder_proc(1, cfg)
                 bad_proc = root / "bad_proc"
-                _make_fake_proc(bad_proc, os.getpid(), euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)])
+                _make_fake_proc(bad_proc, self_pid, euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)])
+                bad_cfg1 = oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc)
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_selfcheck_responder_proc(os.getpid(), oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc))
+                    oc_dns._verify_selfcheck_responder_proc(self_pid, bad_cfg1)
                 bad_proc2 = root / "bad_proc2"
-                _make_fake_proc(bad_proc2, os.getpid(), euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe="/bin/sh", cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)])
+                _make_fake_proc(bad_proc2, self_pid, euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe="/bin/sh", cmdline=[oc_dns.PYTHON_BIN, "-I", str(bin_p)])
+                bad_cfg2 = oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc2)
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_selfcheck_responder_proc(os.getpid(), oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc2))
+                    oc_dns._verify_selfcheck_responder_proc(self_pid, bad_cfg2)
+                bad_cfg_uid = oc_dns.UserVerifyConfig(uid, home, sb, run_root, proc_root, python_exe_uid=99999)
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_selfcheck_responder_proc(os.getpid(), oc_dns.UserVerifyConfig(uid, home, sb, run_root, proc_root, python_exe_uid=99999))
+                    oc_dns._verify_selfcheck_responder_proc(self_pid, bad_cfg_uid)
                 bad_proc3 = root / "bad_proc3"
-                _make_fake_proc(bad_proc3, os.getpid(), euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=["/usr/bin/python3", "/tmp/evil.py"])
+                _make_fake_proc(bad_proc3, self_pid, euid=uid, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=["/usr/bin/python3", "/tmp/evil.py"])
+                bad_cfg3 = oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc3)
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_selfcheck_responder_proc(os.getpid(), oc_dns.UserVerifyConfig(uid, home, sb, run_root, bad_proc3))
+                    oc_dns._verify_selfcheck_responder_proc(self_pid, bad_cfg3)
                 # Exited pidfd
                 r_fd, w_fd = os.pipe()
                 os.write(w_fd, b"x")
                 os.close(w_fd)
+                exited_opener = lambda _p, _f: r_fd
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_selfcheck_responder_proc(os.getpid(), cfg, pidfd_opener=lambda _p, _f: r_fd)
+                    oc_dns._verify_selfcheck_responder_proc(self_pid, cfg, pidfd_opener=exited_opener)
                 # OSError in proc read
+                missing_cfg = oc_dns.UserVerifyConfig(uid, home, sb, run_root, root / "missing_proc")
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_selfcheck_responder_proc(os.getpid(), oc_dns.UserVerifyConfig(uid, home, sb, run_root, root / "missing_proc"))
+                    oc_dns._verify_selfcheck_responder_proc(self_pid, missing_cfg)
                 # Trusted home ancestor checks
+                rel_p = Path("relative")
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._verify_trusted_oc_dns_script(Path("relative"), uid, sb)
+                    oc_dns._verify_trusted_oc_dns_script(rel_p, uid, sb)
                 user_lnk = root / "user_lnk"
                 os.symlink(home, user_lnk)
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns._verify_trusted_oc_dns_script(user_lnk, uid, sb)
-                # Root-owned symlink (mocked lstat uid=0)
+                # Root-owned OS ancestor symlink (OSTree /home -> /var/home model)
+                var_root = root / "var_home"
+                var_root.mkdir(mode=0o755)
+                os.chmod(var_root, 0o755)
+                var_user = var_root / "u"
+                var_user.mkdir(mode=0o700)
+                oc_dns.install_user_units(var_user, sb, src)
+                abs_parent_lnk = root / "abs_home"
+                os.symlink(var_root, abs_parent_lnk)
+                rel_parent_lnk = root / "rel_home"
+                os.symlink("var_home", rel_parent_lnk)
                 orig_lstat = os.lstat
 
-                def _root_symlink_lstat(p: os.PathLike[str] | str) -> os.stat_result:
+                def _ostree_lstat(p: os.PathLike[str] | str) -> os.stat_result:
                     st = orig_lstat(p)
-                    if Path(p) == user_lnk:
+                    pp = Path(p)
+                    if pp in (root, abs_parent_lnk, rel_parent_lnk):
                         vals = list(st)
                         vals[4] = 0
+                        if pp == root:
+                            vals[0] = (vals[0] & ~0o777) | 0o755
                         return os.stat_result(vals)
                     return st
 
-                with mock.patch("os.lstat", side_effect=_root_symlink_lstat):
-                    oc_dns._verify_trusted_oc_dns_script(user_lnk, uid, sb)
-                # Relative root-owned symlink
-                rel_lnk = root / "rel_lnk"
-                os.symlink("home", rel_lnk)
-                with mock.patch("os.lstat", side_effect=lambda p: os.stat_result([*list(orig_lstat(p))[:4], 0, *list(orig_lstat(p))[5:]]) if Path(p) == rel_lnk else orig_lstat(p)):
-                    oc_dns._verify_trusted_oc_dns_script(rel_lnk, uid, sb)
+                with mock.patch("os.lstat", side_effect=_ostree_lstat):
+                    self.assertEqual(
+                        oc_dns._verify_trusted_oc_dns_script(abs_parent_lnk / "u", uid, sb),
+                        var_user,
+                    )
+                    self.assertEqual(
+                        oc_dns._verify_trusted_oc_dns_script(rel_parent_lnk / "u", uid, sb),
+                        var_user,
+                    )
                 # Ancestor checks: non-dir, bad owner, world-writable
                 f_anc = root / "not_a_dir"
                 f_anc.write_text("x")
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns._check_home_ancestor(f_anc, uid, False)
-                with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns._check_home_ancestor(home, 99999, False)
+                bad_owner_st = os.stat_result([*list(orig_lstat(home))[:4], 88888, *list(orig_lstat(home))[5:]])
+                with mock.patch("os.lstat", return_value=bad_owner_st):
+                    with self.assertRaises(oc_dns.RouteTransactionError):
+                        oc_dns._check_home_ancestor(home, 99999, False)
                 ww = root / "ww"
                 ww.mkdir(mode=0o777)
                 os.chmod(ww, 0o777)
@@ -655,7 +682,7 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                 srv.close()
             # Self-check socket edge cases (connect fail, bad reply len, txid mismatch, closed stream, missing/bad cred)
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns.verify_user_responder(cfg, runner=lambda *a, **k: _cp(b"active\n"))
+                oc_dns.verify_user_responder(cfg, runner=active_runner)
             with self.assertRaises(oc_dns.RouteTransactionError):
                 oc_dns._extract_cred([(0, 0, b"")])
             fake_sock = mock.MagicMock()
@@ -684,7 +711,7 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
                 th = threading.Thread(target=_once, daemon=True)
                 th.start()
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns.verify_user_responder(cfg, runner=lambda *a, **k: _cp(b"active\n"))
+                    oc_dns.verify_user_responder(cfg, runner=active_runner)
                 th.join(timeout=2.0)
                 s2.close()
             # OSError during sendall
@@ -695,7 +722,7 @@ class TestDnsServersAndSelfCheck(unittest.TestCase):
             s3.listen(1)
             with mock.patch("socket.socket.sendall", side_effect=OSError("broken")):
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns.verify_user_responder(cfg, runner=lambda *a, **k: _cp(b"active\n"))
+                    oc_dns.verify_user_responder(cfg, runner=active_runner)
             s3.close()
 
 
@@ -792,9 +819,9 @@ class TestDnsRouteTransactions(unittest.TestCase):
 
             def _elevate(action: str, payload: dict[str, object]) -> None:
                 if action == "apply":
-                    oc_dns.privileged_apply_payload(payload, runner=runner)
+                    oc_dns.privileged_apply_payload(payload, route_paths=rpaths, runner=runner)
                 else:
-                    oc_dns.privileged_teardown_payload(payload, runner=runner)
+                    oc_dns.privileged_teardown_payload(payload, route_paths=rpaths, runner=runner)
 
             with mock.patch.object(oc_dns, "verify_user_responder", return_value=None):
                 # 1. Fresh install
@@ -803,7 +830,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
                 receipt_p = state / "dns" / oc_dns.RECEIPT_FILENAME
                 backup_d = state / "dns" / oc_dns.BACKUP_DIRNAME
                 self.assertFalse(backup_d.exists())
-                rec = oc_dns.load_receipt(receipt_p, sb)
+                rec = oc_dns.load_receipt(receipt_p, sb, route_paths=rpaths)
                 self.assertEqual(rec["state"], "installed")
                 self.assertTrue(rpaths.helper_path.is_file())
                 # 2. Fast-path already-active
@@ -833,7 +860,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
                     oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=_elevate)
                 st["resolvectl_fail"] = False
                 self.assertEqual(rpaths.helper_path.read_bytes(), v1_bytes)
-                self.assertEqual(oc_dns.load_receipt(receipt_p, sb)["state"], "installed")
+                self.assertEqual(oc_dns.load_receipt(receipt_p, sb, route_paths=rpaths)["state"], "installed")
                 self.assertFalse(backup_d.exists())
                 # 5. Mid-stage crash (A -> B crash leaving mixed files -> C retry succeeds)
                 def _crash_halfway(_act: str, pl: dict[str, object]) -> None:
@@ -842,7 +869,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
 
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=_crash_halfway)
-                pend = oc_dns.load_receipt(receipt_p, sb)
+                pend = oc_dns.load_receipt(receipt_p, sb, route_paths=rpaths)
                 self.assertEqual(pend["state"], "pending")
                 self.assertTrue((backup_d / "helper").is_file())
                 # Now retry with v3 (A -> B -> C) and succeed!
@@ -860,7 +887,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
                 self.assertTrue(receipt_p.is_file())
                 # Restore valid bytes and complete teardown
                 rpaths.unit_path.write_bytes(oc_dns.render_system_unit(uid, helper_path=rpaths.helper_path))
-                oc_dns.install_user_units(home, sb, Path(oc_dns.__file__).resolve())
+                oc_dns.install_user_units(home, sb, Path(oc_dns.__file__).resolve(), state_dir=state)
                 self.assertEqual(
                     oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=runner, elevate_fn=_elevate),
                     "removed",
@@ -885,16 +912,27 @@ class TestDnsRouteTransactions(unittest.TestCase):
             opts = oc_dns.RouteOptions(route_paths=rpaths)
             st: dict[str, object] = {"active": False, "fdstore": 0, "link_present": False, "nm_active": False}
             runner = self._make_runner(st)
-            elevate = lambda act, pl: oc_dns.privileged_apply_payload(pl, runner=runner) if act == "apply" else oc_dns.privileged_teardown_payload(pl, runner=runner)
+            elevate = (
+                lambda act, pl: oc_dns.privileged_apply_payload(pl, route_paths=rpaths, runner=runner)
+                if act == "apply"
+                else oc_dns.privileged_teardown_payload(pl, route_paths=rpaths, runner=runner)
+            )
             with mock.patch.object(oc_dns, "verify_user_responder", return_value=None):
                 self.assertEqual(oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=elevate), "installed")
                 # Fast-path with nm_conf path=None
                 self.assertEqual(oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=elevate), "already-active")
-                rec = oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb)
+                rec = oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb, route_paths=rpaths)
                 self.assertIsNone(rec["artifacts"]["nm_conf"]["path"])
                 self.assertEqual(oc_dns.owned_hashes_for_key(rec, "nm_conf"), set())
                 # Fresh install rollback when nm_conf is None + update rollback when both prev & intended nm_conf are None
-                oc_dns._priv_restore_one_artifact("nm_conf", {"path": None, "sha256": None, "existed": False}, {"path": None}, set(), {})
+                oc_dns._priv_restore_one_artifact(
+                    "nm_conf",
+                    {"path": None, "sha256": None, "existed": False},
+                    {"path": None},
+                    set(),
+                    {},
+                    allowed_paths={str(rpaths.nm_conf_dir / oc_dns.NM_CONF_FILENAME)},
+                )
                 int_no_nm, bm_no_nm = oc_dns.compute_intended_artifacts(uid, helper_src.read_bytes(), route_paths=rpaths)
                 oc_dns._priv_rollback_apply(
                     {
@@ -904,6 +942,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
                         "backups_b64": {},
                     },
                     runner,
+                    route_paths=rpaths,
                 )
                 # Re-install fresh after rollback so rest of test continues cleanly
                 (state / "dns" / oc_dns.RECEIPT_FILENAME).unlink()
@@ -924,7 +963,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
 
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=_write_nm_and_crash)
-                self.assertEqual(oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb)["state"], "pending")
+                self.assertEqual(oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb, route_paths=rpaths)["state"], "pending")
                 # Retry with v3 and fail in Stage 3 -> rollback deletes newly created nm_conf and restores v1!
                 helper_src.write_bytes(b"#!/usr/bin/env python3\n# v3\n")
                 st["enable_fail"] = True
@@ -932,7 +971,7 @@ class TestDnsRouteTransactions(unittest.TestCase):
                     oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=elevate)
                 st["enable_fail"] = False
                 self.assertFalse(nm_file.exists())
-                self.assertEqual(oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb)["state"], "installed")
+                self.assertEqual(oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb, route_paths=rpaths)["state"], "installed")
                 # Teardown on pending receipt works too
                 with self.assertRaises(oc_dns.RouteTransactionError):
                     oc_dns.ensure_route(state, cfg, helper_src, options=opts, runner=runner, elevate_fn=_write_nm_and_crash)
@@ -974,18 +1013,19 @@ class TestDnsRouteTransactions(unittest.TestCase):
             rec_p.unlink()
             # Fresh install refusals: pre-existing file & pre-existing link
             intended, byte_map = oc_dns.compute_intended_artifacts(uid, helper_src.read_bytes(), route_paths=rpaths)
+            opts = oc_dns.RouteOptions(route_paths=rpaths)
             rpaths.helper_path.write_bytes(b"pre")
             st: dict[str, object] = {"active": False, "fdstore": 0, "link_present": False}
             runner = self._make_runner(st)
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, runner=runner)
+                oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=runner)
             rpaths.helper_path.unlink()
             st["link_present"] = True
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, runner=runner)
+                oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=runner)
             st["link_present"] = False
             # Fresh install failure + clean rollback vs retained pending
-            pend = oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, runner=runner)
+            pend = oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=runner)
             self.assertTrue(oc_dns.reconcile_failed_transaction(rec_p, bak_d, pend, sb, runner=runner))
             self.assertFalse(rec_p.exists())
             # Unlink when receipt already gone
@@ -999,10 +1039,10 @@ class TestDnsRouteTransactions(unittest.TestCase):
             # Pending resume with external tamper refused
             rpaths.unit_path.write_bytes(b"foreign")
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, runner=runner)
+                oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=runner)
             rpaths.unit_path.unlink()
             # Pending resume fresh install succeeds
-            oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, runner=runner)
+            oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=runner)
             rec_p.unlink()
             # _snapshot_one_backup error branches
             bad_prev = {
@@ -1035,30 +1075,34 @@ class TestDnsRouteTransactions(unittest.TestCase):
             with self.assertRaises(oc_dns.RouteTransactionError):
                 oc_dns._check_regular_file_sha(sym)
             # _priv_atomic_write / _priv_remove_owned error branches
+            no_hashes: set[str] = set()
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._priv_atomic_write(sym, b"x", 0o644, set())
+                oc_dns._priv_atomic_write(sym, b"x", 0o644, no_hashes)
             reg = root / "reg_f"
             reg.write_bytes(b"foreign")
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._priv_atomic_write(reg, b"x", 0o644, set())
+                oc_dns._priv_atomic_write(reg, b"x", 0o644, no_hashes)
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._priv_remove_owned(sym, set())
+                oc_dns._priv_remove_owned(sym, no_hashes)
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._priv_remove_owned(reg, set())
-            oc_dns._priv_remove_owned(root / "missing_f", set())
+                oc_dns._priv_remove_owned(reg, no_hashes)
+            oc_dns._priv_remove_owned(root / "missing_f", no_hashes)
+            wfail = root / "wfail"
             with mock.patch("os.replace", side_effect=OSError("r")), mock.patch("os.unlink", side_effect=OSError("u")):
                 with self.assertRaises(OSError):
-                    oc_dns._priv_atomic_write(root / "wfail", b"x", 0o644, set())
+                    oc_dns._priv_atomic_write(wfail, b"x", 0o644, no_hashes)
+            wfail2 = root / "wfail2"
             with mock.patch("os.write", side_effect=OSError("w")):
                 with self.assertRaises(OSError):
-                    oc_dns._priv_atomic_write(root / "wfail2", b"x", 0o644, set())
+                    oc_dns._priv_atomic_write(wfail2, b"x", 0o644, no_hashes)
             # _priv_stop_and_clear_fdstore & stage4 & ip/fdstore errors
             st["ip_error"] = True
             with self.assertRaises(oc_dns.RouteTransactionError):
                 oc_dns._inspect_link_absent(runner)
             st["ip_error"] = False
             st["fdstore_rc_err"] = True
-            self.assertEqual(oc_dns._get_fdstore_count(runner), 0)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._get_fdstore_count(runner)
             st["fdstore_rc_err"] = False
             st["active"] = True
             st["fdstore"] = 1
@@ -1086,10 +1130,14 @@ class TestDnsRouteTransactions(unittest.TestCase):
             oc_dns._priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
             st["fdstore_stuck"] = False
             # _priv_restore_one_artifact missing backup & digest mismatch
+            h_entry = {"path": "/h", "sha256": "a" * 64, "existed": True}
+            h_i = {"path": "/h"}
+            bad_bak = {"helper": base64.b64encode(b"bad").decode()}
+            empty_set: set[str] = set()
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._priv_restore_one_artifact("helper", {"path": "/h", "sha256": "a" * 64, "existed": True}, {"path": "/h"}, set(), {})
+                oc_dns._priv_restore_one_artifact("helper", h_entry, h_i, empty_set, {}, allowed_paths={"/h"})
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._priv_restore_one_artifact("helper", {"path": "/h", "sha256": "a" * 64, "existed": True}, {"path": "/h"}, set(), {"helper": base64.b64encode(b"bad").decode()})
+                oc_dns._priv_restore_one_artifact("helper", h_entry, h_i, empty_set, bad_bak, allowed_paths={"/h"})
             # privileged_apply_payload daemon-reload fail & non-RouteTransactionError wrap & fresh rollback
             pl_fresh = {
                 "previous_artifacts": None,
@@ -1103,12 +1151,12 @@ class TestDnsRouteTransactions(unittest.TestCase):
             }
             st["daemon_reload_fail"] = True
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns.privileged_apply_payload(pl_fresh, runner=runner)
+                oc_dns.privileged_apply_payload(pl_fresh, route_paths=rpaths, runner=runner)
             st["daemon_reload_fail"] = False
             # Non-RouteTransactionError + rollback exception swallowed
             with mock.patch.object(oc_dns, "_priv_atomic_write", side_effect=OSError("io")), mock.patch.object(oc_dns, "_priv_rollback_apply", side_effect=OSError("rb")):
                 with self.assertRaises(oc_dns.RouteTransactionError):
-                    oc_dns.privileged_apply_payload(pl_fresh, runner=runner)
+                    oc_dns.privileged_apply_payload(pl_fresh, route_paths=rpaths, runner=runner)
             # _one_artifact_matches_prev & _installed_matches_intended false branches
             f_prev = root / "prev_f"
             f_prev.write_bytes(b"v1")
@@ -1132,8 +1180,9 @@ class TestDnsRouteTransactions(unittest.TestCase):
                 oc_dns._run_elevated_python("teardown", {}, runner=runner, elevator=[oc_dns.PKEXEC_BIN])
             st["elevated_fail"] = False
             # _run_cmd OSError
+            oserr_runner = lambda *a, **k: (_ for _ in ()).throw(OSError("no"))
             with self.assertRaises(oc_dns.RouteTransactionError):
-                oc_dns._run_cmd(["/nope"], runner=lambda *a, **k: (_ for _ in ()).throw(OSError("no")))
+                oc_dns._run_cmd(["/nope"], runner=oserr_runner)
             # teardown absent errors
             rpaths.helper_path.write_bytes(b"untracked")
             with self.assertRaises(oc_dns.RouteTransactionError):
@@ -1156,10 +1205,11 @@ class TestDnsRouteTransactions(unittest.TestCase):
             # Unlink FileNotFoundError inside teardown_route + default elevate_fn path
             with mock.patch.object(oc_dns, "_run_elevated_python", side_effect=lambda _a, _p, runner=None: rec_p.unlink()):
                 self.assertEqual(oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=runner), "removed")
-            # Also cover default elevate_fn path inside ensure_route & _remove_user_dns_units symlink skip
+            # Also cover default elevate_fn path inside ensure_route & _remove_user_dns_units untracked symlink refusal
             (home / ".local/bin").mkdir(parents=True, exist_ok=True)
             os.symlink("/bin/true", home / ".local/bin/oc-dns")
-            oc_dns._remove_user_dns_units(home, sb, runner=runner)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._remove_user_dns_units(state, home, sb, runner=runner)
             (home / ".local/bin/oc-dns").unlink()
             cfg = oc_dns.UserVerifyConfig(owner_uid=uid, home=home, sandbox_home=sb)
             opts = oc_dns.RouteOptions(route_paths=rpaths)
@@ -1183,7 +1233,8 @@ class TestDnsRouteTransactions(unittest.TestCase):
                     "previous_artifacts": None,
                     "intended_artifacts": {k: {"path": intended[k]["path"], "sha256": intended[k]["sha256"], "existed_before": False} for k in oc_dns.ARTIFACT_KEYS},
                     "retained_hashes": {k: [] for k in oc_dns.ARTIFACT_KEYS},
-                }
+                },
+                route_paths=rpaths,
             )
             self.assertEqual(len(rems_fresh), 3)
             ret_none = oc_dns._verify_resume_disk_state(
@@ -1206,7 +1257,8 @@ class TestDnsRouteTransactions(unittest.TestCase):
                     "previous_artifacts": {k: {"path": None, "sha256": None, "existed": False} for k in oc_dns.ARTIFACT_KEYS},
                     "intended_artifacts": {k: {"path": intended[k]["path"], "sha256": intended[k]["sha256"], "existed_before": False} for k in oc_dns.ARTIFACT_KEYS},
                     "retained_hashes": {k: [] for k in oc_dns.ARTIFACT_KEYS},
-                }
+                },
+                route_paths=rpaths,
             )
             self.assertEqual(len(rems), 3)
 
@@ -1256,26 +1308,32 @@ class TestDnsRouteHelper(unittest.TestCase):
     def test_link_json_notify_and_fdstore_release(self) -> None:
         # inspect_link_json & verify_managed_link_json
         self.assertIsNone(oc_dns_route.inspect_link_json(runner=lambda *a, **k: _cp(stderr=b"Device does not exist\n", rc=1)))
+        r_perm = lambda *a, **k: _cp(stderr=b"perm denied\n", rc=2)
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.inspect_link_json(runner=lambda *a, **k: _cp(stderr=b"perm denied\n", rc=2))
+            oc_dns_route.inspect_link_json(runner=r_perm)
+        r_badjson = lambda *a, **k: _cp(b"not-json")
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.inspect_link_json(runner=lambda *a, **k: _cp(b"not-json"))
+            oc_dns_route.inspect_link_json(runner=r_badjson)
+        r_notlist = lambda *a, **k: _cp(b'{"a":1}')
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.inspect_link_json(runner=lambda *a, **k: _cp(b'{"a":1}'))
+            oc_dns_route.inspect_link_json(runner=r_notlist)
+        r_oserr = lambda *a, **k: (_ for _ in ()).throw(OSError("no"))
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route._run_cmd(["/x"], runner=lambda *a, **k: (_ for _ in ()).throw(OSError("no")))
+            oc_dns_route._run_cmd(["/x"], runner=r_oserr)
         valid = json.loads(_managed_link_json().decode())
         oc_dns_route.verify_managed_link_json(valid)
         with self.assertRaises(oc_dns_route.RouteError):
             oc_dns_route.verify_managed_link_json([])
         with self.assertRaises(oc_dns_route.RouteError):
             oc_dns_route.verify_managed_link_json([{"ifname": "oc-dns0", "ifalias": "other", "linkinfo": {"info_kind": "dummy"}}])
+        r_present = lambda *a, **k: _cp(_managed_link_json())
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.ensure_link_absent(runner=lambda *a, **k: _cp(_managed_link_json()))
+            oc_dns_route.ensure_link_absent(runner=r_present)
         # cleanup_link: absent, delete fail, delete succeeds
         oc_dns_route.cleanup_link(runner=lambda *a, **k: _cp(stderr=b"cannot find device\n", rc=1))
+        r_eperm = lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(stderr=b"eperm", rc=1)
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.cleanup_link(runner=lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(stderr=b"eperm", rc=1))
+            oc_dns_route.cleanup_link(runner=r_eperm)
         deleted = [False]
 
         def _del_runner(argv: list[str], **k: object) -> subprocess.CompletedProcess[bytes]:
@@ -1289,40 +1347,41 @@ class TestDnsRouteHelper(unittest.TestCase):
         # Real NOTIFY_SOCKET + BARRIER=1 + FDSTOREREMOVE=1
         with tempfile.TemporaryDirectory() as td:
             npath = Path(td) / "notify.sock"
+            npath_s = str(npath)
             nsrv = _MockNotifyServer(npath)
             try:
                 oc_dns_route.send_sd_notify(None, "READY=1\n")
                 oc_dns_route.send_sd_barrier(None)
                 self.assertEqual(oc_dns_route._notify_addr("@abs"), b"\x00abs")
                 deleted[0] = False
-                oc_dns_route.release_fdstore_if_link_absent(str(npath), runner=_del_runner)
+                oc_dns_route.release_fdstore_if_link_absent(npath_s, runner=_del_runner)
                 texts = [m for m, _ in nsrv.messages]
                 self.assertTrue(any("FDSTOREREMOVE=1\nFDNAME=oc-dns-udp\n" == t for t in texts))
                 self.assertTrue(any("FDSTOREREMOVE=1\nFDNAME=oc-dns-tcp\n" == t for t in texts))
                 self.assertTrue(any("BARRIER=1\n" == t for t in texts))
                 # Refusal: unrecognized oc-dns0 NEVER sends FDSTOREREMOVE=1!
                 before_cnt = len(nsrv.messages)
+                r_foreign = lambda *a, **k: _cp(_managed_link_json(alias="foreign"))
                 with self.assertRaises(oc_dns_route.RouteError):
-                    oc_dns_route.release_fdstore_if_link_absent(
-                        str(npath),
-                        runner=lambda *a, **k: _cp(_managed_link_json(alias="foreign")),
-                    )
+                    oc_dns_route.release_fdstore_if_link_absent(npath_s, runner=r_foreign)
                 self.assertEqual(len(nsrv.messages), before_cnt)
             finally:
                 nsrv.close()
             # Timeout waiting for BARRIER=1 & notify send OSError
             npath2 = Path(td) / "notify_hang.sock"
+            npath2_s = str(npath2)
             nsrv2 = _MockNotifyServer(npath2, answer_barrier=False)
             try:
                 with self.assertRaises(oc_dns_route.RouteError):
-                    oc_dns_route.send_sd_barrier(str(npath2), timeout=0.05)
+                    oc_dns_route.send_sd_barrier(npath2_s, timeout=0.05)
             finally:
                 nsrv2.close()
+            missing_sock_s = str(Path(td) / "missing.sock")
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.send_sd_notify(str(Path(td) / "missing.sock"), "READY=1\n")
+                oc_dns_route.send_sd_notify(missing_sock_s, "READY=1\n")
             with mock.patch.object(oc_dns_route, "send_sd_notify", side_effect=oc_dns_route.RouteError("fail")):
                 with self.assertRaises(oc_dns_route.RouteError):
-                    oc_dns_route.send_sd_barrier(str(npath))
+                    oc_dns_route.send_sd_barrier(npath_s)
 
     def test_proc_parsers_user_manager_and_responder_verification(self) -> None:
         uid = os.geteuid()
@@ -1367,34 +1426,48 @@ class TestDnsRouteHelper(unittest.TestCase):
 
             # verify_user_manager
             pid = os.getpid()
-            _make_fake_proc(proc_root, pid, euid=uid, cgroup=f"0::/user@{uid}.service/init.scope", exe=oc_dns_route.SYSTEMD_EXE)
-            mpid, mfd = oc_dns_route.verify_user_manager(uid, proc_root=proc_root, runner=lambda *a, **k: _cp(f"{pid}\n".encode()))
+            systemd_exe = (
+                oc_dns_route.SYSTEMD_EXE
+                if Path(oc_dns_route.SYSTEMD_EXE).exists()
+                else real_py
+            )
+            _make_fake_proc(proc_root, pid, euid=uid, cgroup=f"0::/user@{uid}.service/init.scope", exe=systemd_exe)
+            pid_runner = lambda *a, **k: _cp(f"{pid}\n".encode())
+            mpid, mfd = oc_dns_route.verify_user_manager(
+                uid,
+                proc_root=proc_root,
+                expected_exe=systemd_exe,
+                runner=pid_runner,
+            )
             self.assertEqual(mpid, pid)
             os.close(mfd)
+            rc1_runner = lambda *a, **k: _cp(rc=1)
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, runner=lambda *a, **k: _cp(rc=1))
+                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, expected_exe=systemd_exe, runner=rc1_runner)
+            zero_runner = lambda *a, **k: _cp(b"0\n")
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, runner=lambda *a, **k: _cp(b"0\n"))
+                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, expected_exe=systemd_exe, runner=zero_runner)
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, runner=lambda *a, **k: _cp(f"{pid}\n".encode()), expected_exe="/other")
+                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, runner=pid_runner, expected_exe="/other")
             # Wrong euid, wrong cgroup, missing exe, exited pidfd
             p2 = root / "proc2"
-            _make_fake_proc(p2, pid, euid=uid + 1, cgroup=f"0::/user@{uid}.service/init.scope", exe=oc_dns_route.SYSTEMD_EXE)
+            _make_fake_proc(p2, pid, euid=uid + 1, cgroup=f"0::/user@{uid}.service/init.scope", exe=systemd_exe)
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=p2, runner=lambda *a, **k: _cp(f"{pid}\n".encode()))
+                oc_dns_route.verify_user_manager(uid, proc_root=p2, expected_exe=systemd_exe, runner=pid_runner)
             p3 = root / "proc3"
-            _make_fake_proc(p3, pid, euid=uid, cgroup="0::/bad", exe=oc_dns_route.SYSTEMD_EXE)
+            _make_fake_proc(p3, pid, euid=uid, cgroup="0::/bad", exe=systemd_exe)
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=p3, runner=lambda *a, **k: _cp(f"{pid}\n".encode()))
+                oc_dns_route.verify_user_manager(uid, proc_root=p3, expected_exe=systemd_exe, runner=pid_runner)
             (p3 / str(pid) / "cgroup").write_text(f"0::/user@{uid}.service/init.scope\n")
             (p3 / str(pid) / "exe").unlink()
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=p3, runner=lambda *a, **k: _cp(f"{pid}\n".encode()))
+                oc_dns_route.verify_user_manager(uid, proc_root=p3, expected_exe=systemd_exe, runner=pid_runner)
             r_fd, w_fd = os.pipe()
             os.write(w_fd, b"x")
             os.close(w_fd)
+            exited_mgr_opener = lambda _p, _f: r_fd
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, runner=lambda *a, **k: _cp(f"{pid}\n".encode()), pidfd_opener=lambda _p, _f: r_fd)
+                oc_dns_route.verify_user_manager(uid, proc_root=proc_root, expected_exe=systemd_exe, runner=pid_runner, pidfd_opener=exited_mgr_opener)
 
             # verify_responder_pid (fresh + cache hit + all failure paths)
             rproc = root / "rproc"
@@ -1406,49 +1479,72 @@ class TestDnsRouteHelper(unittest.TestCase):
             os.close(c1.pidfd)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route.verify_responder_pid(1, uid, cfg)
+            esrch_opener = lambda _p, _f: (_ for _ in ()).throw(OSError("esrch"))
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, cfg, pidfd_opener=lambda _p, _f: (_ for _ in ()).throw(OSError("esrch")))
+                oc_dns_route.verify_responder_pid(pid, uid, cfg, pidfd_opener=esrch_opener)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route.verify_responder_pid(pid, uid, cfg, python_exe_uid=99999)
             rproc_euid = root / "rproc_euid"
             _make_fake_proc(rproc_euid, pid, euid=uid + 1, cgroup=f"0::/user@{uid}.service/oc-dns.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-I", str(script)])
+            cfg_euid = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_euid, owner_home=home)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_euid, owner_home=home))
+                oc_dns_route.verify_responder_pid(pid, uid, cfg_euid)
             rproc_cg = root / "rproc_cg"
             _make_fake_proc(rproc_cg, pid, euid=uid, cgroup="0::/bad.service", exe=real_py, cmdline=[oc_dns_route.PYTHON_BIN, "-I", str(script)])
+            cfg_cg = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_cg, owner_home=home)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_cg, owner_home=home))
+                oc_dns_route.verify_responder_pid(pid, uid, cfg_cg)
             (rproc_cg / str(pid) / "cgroup").write_text(f"0::/user@{uid}.service/oc-dns.service\n")
             (rproc_cg / str(pid) / "exe").unlink()
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_cg, owner_home=home))
+                oc_dns_route.verify_responder_pid(pid, uid, cfg_cg)
             os.symlink("/bin/sh", rproc_cg / str(pid) / "exe")
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_cg, owner_home=home))
+                oc_dns_route.verify_responder_pid(pid, uid, cfg_cg)
             (rproc_cg / str(pid) / "exe").unlink()
             os.symlink(real_py, rproc_cg / str(pid) / "exe")
             (rproc_cg / str(pid) / "cmdline").write_bytes(b"/usr/bin/python3\x00/tmp/bad\x00")
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, oc_dns_route.RouteConfig(owner_uid=uid, proc_root=rproc_cg, owner_home=home))
+                oc_dns_route.verify_responder_pid(pid, uid, cfg_cg)
             r_fd2, w_fd2 = os.pipe()
             os.write(w_fd2, b"x")
             os.close(w_fd2)
+            exited_resp_opener = lambda _p, _f: r_fd2
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route.verify_responder_pid(pid, uid, cfg, pidfd_opener=lambda _p, _f: r_fd2)
+                oc_dns_route.verify_responder_pid(pid, uid, cfg, pidfd_opener=exited_resp_opener)
             # _resolve_root_owned_home & _verify_trusted_script branches
+            rel_home = Path("rel")
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route._resolve_root_owned_home(Path("rel"), uid)
+                oc_dns_route._resolve_root_owned_home(rel_home, uid)
             ulnk = root / "ulnk"
             os.symlink(home, ulnk)
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route._resolve_root_owned_home(ulnk, uid)
+            var_h = root / "var_h"
+            var_h.mkdir(mode=0o755)
+            os.chmod(var_h, 0o755)
+            var_u = var_h / "u"
+            var_u.mkdir(mode=0o700)
+            abs_h_lnk = root / "abs_h_lnk"
+            os.symlink(var_h, abs_h_lnk)
+            rel_h_lnk = root / "rel_h_lnk"
+            os.symlink("var_h", rel_h_lnk)
             orig_lstat = os.lstat
-            with mock.patch("os.lstat", side_effect=lambda p: os.stat_result([*list(orig_lstat(p))[:4], 0, *list(orig_lstat(p))[5:]]) if Path(p) == ulnk else orig_lstat(p)):
-                self.assertEqual(oc_dns_route._resolve_root_owned_home(ulnk, uid), home)
-            rlnk = root / "rlnk"
-            os.symlink("home", rlnk)
-            with mock.patch("os.lstat", side_effect=lambda p: os.stat_result([*list(orig_lstat(p))[:4], 0, *list(orig_lstat(p))[5:]]) if Path(p) == rlnk else orig_lstat(p)):
-                self.assertEqual(oc_dns_route._resolve_root_owned_home(rlnk, uid), home)
+
+            def _ostree_route_lstat(p: os.PathLike[str] | str) -> os.stat_result:
+                st = orig_lstat(p)
+                pp = Path(p)
+                if pp in (root, abs_h_lnk, rel_h_lnk):
+                    vals = list(st)
+                    vals[4] = 0
+                    if pp == root:
+                        vals[0] = (vals[0] & ~0o777) | 0o755
+                    return os.stat_result(vals)
+                return st
+
+            with mock.patch("os.lstat", side_effect=_ostree_route_lstat):
+                self.assertEqual(oc_dns_route._resolve_root_owned_home(abs_h_lnk / "u", uid), var_u)
+                self.assertEqual(oc_dns_route._resolve_root_owned_home(rel_h_lnk / "u", uid), var_u)
             # Sandbox collision, non-dir ancestor, bad owner, world-writable ancestor, bad leaf
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route._verify_trusted_script(home, uid, home)
@@ -1456,8 +1552,10 @@ class TestDnsRouteHelper(unittest.TestCase):
             nf.write_text("x")
             with self.assertRaises(oc_dns_route.UpstreamAuthError):
                 oc_dns_route._check_ancestor_dir(nf, uid, False)
-            with self.assertRaises(oc_dns_route.UpstreamAuthError):
-                oc_dns_route._check_ancestor_dir(home, uid + 1, False)
+            bad_owner_st2 = os.stat_result([*list(orig_lstat(home))[:4], 88888, *list(orig_lstat(home))[5:]])
+            with mock.patch("os.lstat", return_value=bad_owner_st2):
+                with self.assertRaises(oc_dns_route.UpstreamAuthError):
+                    oc_dns_route._check_ancestor_dir(home, uid + 1, False)
             ww = root / "ww"
             ww.mkdir(mode=0o777)
             os.chmod(ww, 0o777)
@@ -1545,11 +1643,16 @@ class TestDnsRouteHelper(unittest.TestCase):
                 npath = root / "notify.sock"
                 nsrv = _MockNotifyServer(npath)
                 port = _free_loopback_port()
+                systemd_exe = (
+                    oc_dns_route.SYSTEMD_EXE
+                    if Path(oc_dns_route.SYSTEMD_EXE).exists()
+                    else real_py
+                )
                 mgr_pid = pid + 100000
-                _make_fake_proc(proc_root, mgr_pid, euid=uid, cgroup=f"0::/user@{uid}.service/init.scope", exe=oc_dns_route.SYSTEMD_EXE)
+                _make_fake_proc(proc_root, mgr_pid, euid=uid, cgroup=f"0::/user@{uid}.service/init.scope", exe=systemd_exe)
                 # Use our own pid as mgr_pid in separate proc root so SO_PEERCRED matches os.getpid()
                 svc_proc = root / "svc_proc"
-                _make_fake_proc(svc_proc, pid, euid=uid, cgroup=f"0::/user@{uid}.service/init.scope", exe=oc_dns_route.SYSTEMD_EXE)
+                _make_fake_proc(svc_proc, pid, euid=uid, cgroup=f"0::/user@{uid}.service/init.scope", exe=systemd_exe)
                 svc_cfg = oc_dns_route.RouteConfig(
                     owner_uid=uid,
                     bind_addr="127.0.0.1",
@@ -1584,6 +1687,7 @@ class TestDnsRouteHelper(unittest.TestCase):
                 orig_vum = oc_dns_route.verify_user_manager
 
                 def _vum_and_switch(*a: object, **k: object) -> tuple[int, int]:
+                    k.setdefault("expected_exe", systemd_exe)
                     res = orig_vum(*a, **k)
                     (svc_proc / str(pid) / "cgroup").write_text(f"0::/user@{uid}.service/oc-dns.service\n")
                     (svc_proc / str(pid) / "exe").unlink()
@@ -1668,8 +1772,10 @@ class TestDnsRouteHelper(unittest.TestCase):
             os.chmod(sp, 0o600)
             s.close()  # dead socket -> connect fails
             cfg = oc_dns_route.RouteConfig(owner_uid=uid, run_user_root=root)
+            sample_q = _build_query("oc-sandbox.internal")
+            my_pid = os.getpid()
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.connect_and_exchange_upstream(_build_query("oc-sandbox.internal"), cfg, os.getpid())
+                oc_dns_route.connect_and_exchange_upstream(sample_q, cfg, my_pid)
             sp.unlink()
             s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s2.bind(str(sp))
@@ -1685,7 +1791,7 @@ class TestDnsRouteHelper(unittest.TestCase):
             th = threading.Thread(target=_bad_len, daemon=True)
             th.start()
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.connect_and_exchange_upstream(_build_query("oc-sandbox.internal"), cfg, os.getpid())
+                oc_dns_route.connect_and_exchange_upstream(sample_q, cfg, my_pid)
             th.join(timeout=2.0)
             s2.close()
         # acquire_or_bind_sockets inherited + errors
@@ -1696,45 +1802,43 @@ class TestDnsRouteHelper(unittest.TestCase):
         with self.assertRaises(oc_dns_route.RouteError):
             oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port, env={})
         # Inherited bad count / bad names / bad family / bad addr / bad SO_REUSEPORT / valid inherit
+        env_bad_cnt = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
+        env_bad_names = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "2", "LISTEN_FDNAMES": "a:b"}
+        env_ok = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "2", "LISTEN_FDNAMES": "oc-dns-udp:oc-dns-tcp"}
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port, env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"})
+            oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port, env=env_bad_cnt)
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port, env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "2", "LISTEN_FDNAMES": "a:b"})
+            oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port, env=env_bad_names)
         u_dup, t_dup = os.dup(udp.fileno()), os.dup(tcp.fileno())
         with mock.patch("socket.socket", side_effect=[socket.socket(fileno=u_dup), socket.socket(fileno=t_dup)]):
-            au, at, is_ad = oc_dns_route.acquire_or_bind_sockets(
-                "127.0.0.1",
-                port,
-                env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "2", "LISTEN_FDNAMES": "oc-dns-udp:oc-dns-tcp"},
-            )
+            au, at, is_ad = oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port, env=env_ok)
             self.assertTrue(is_ad)
             au.close()
             at.close()
         u_dup2, t_dup2 = os.dup(udp.fileno()), os.dup(tcp.fileno())
         with mock.patch("socket.socket", side_effect=[socket.socket(fileno=u_dup2), socket.socket(fileno=t_dup2)]):
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.acquire_or_bind_sockets(
-                    "127.0.0.1",
-                    port + 1,
-                    env={"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "2", "LISTEN_FDNAMES": "oc-dns-udp:oc-dns-tcp"},
-                )
+                oc_dns_route.acquire_or_bind_sockets("127.0.0.1", port + 1, env=env_ok)
         with self.assertRaises(oc_dns_route.RouteError):
             oc_dns_route._validate_bound_socket(udp, "127.0.0.1", port, socket.SOCK_STREAM)
         rp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         rp_sock.bind(("127.0.0.1", 0))
+        rp_port = rp_sock.getsockname()[1]
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route._validate_bound_socket(rp_sock, "127.0.0.1", rp_sock.getsockname()[1], socket.SOCK_DGRAM)
+            oc_dns_route._validate_bound_socket(rp_sock, "127.0.0.1", rp_port, socket.SOCK_DGRAM)
         rp_sock.close()
         # store_sockets_in_fdstore errors
         with self.assertRaises(oc_dns_route.RouteError):
             oc_dns_route.store_sockets_in_fdstore(udp, tcp, None)
         with tempfile.TemporaryDirectory() as td:
             np = Path(td) / "n.sock"
+            np_s = str(np)
             ns = _MockNotifyServer(np)
+            one_fd_runner = lambda *a, **k: _cp(b"1\n")
             try:
                 with self.assertRaises(oc_dns_route.RouteError):
-                    oc_dns_route.store_sockets_in_fdstore(udp, tcp, str(np), runner=lambda *a, **k: _cp(b"1\n"))
+                    oc_dns_route.store_sockets_in_fdstore(udp, tcp, np_s, runner=one_fd_runner)
             finally:
                 ns.close()
         udp.close()
@@ -1746,12 +1850,15 @@ class TestDnsRouteHelper(unittest.TestCase):
             15353,
             runner=lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(b"Default Route: no\n~oc-sandbox.internal\n127.0.0.1:15353\n"),
         )
+        r_cfg_fail1 = lambda argv, **k: _cp(stderr=b"does not exist\n", rc=1) if "show" in argv else _cp(rc=1)
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.configure_route_link("127.0.0.1", 15353, runner=lambda argv, **k: _cp(stderr=b"does not exist\n", rc=1) if "show" in argv else _cp(rc=1))
+            oc_dns_route.configure_route_link("127.0.0.1", 15353, runner=r_cfg_fail1)
+        r_cfg_fail2 = lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(rc=1)
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.configure_route_link("127.0.0.1", 15353, runner=lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(rc=1))
+            oc_dns_route.configure_route_link("127.0.0.1", 15353, runner=r_cfg_fail2)
+        r_cfg_bad = lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(b"bad")
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.configure_route_link("127.0.0.1", 15353, runner=lambda argv, **k: _cp(_managed_link_json()) if "show" in argv else _cp(b"bad"))
+            oc_dns_route.configure_route_link("127.0.0.1", 15353, runner=r_cfg_bad)
 
         # TCP/UDP relay edge handlers
         c1, c2 = socket.socketpair()
@@ -1853,13 +1960,15 @@ class TestDnsRouteHelper(unittest.TestCase):
         t_s.close()
         # run_service early failure (mgr_pidfd == -1 in finally)
         p_lo_early = _free_loopback_port()
+        cfg_early = oc_dns_route.RouteConfig(owner_uid=uid, bind_port=p_lo_early, notify_socket="")
         with self.assertRaises(oc_dns_route.RouteError):
-            oc_dns_route.run_service(oc_dns_route.RouteConfig(owner_uid=uid, bind_port=p_lo_early, notify_socket=""))
+            oc_dns_route.run_service(cfg_early)
         # run_service configure_route_link exception closes cached pidfd & adopted skips store
         p_lo2 = _free_loopback_port()
         u2, t2, _ = oc_dns_route.acquire_or_bind_sockets("127.0.0.1", p_lo2, env={})
         c_r, c_w = os.pipe2(os.O_CLOEXEC)
         m_r, m_w = os.pipe2(os.O_CLOEXEC)
+        cfg_lo2 = oc_dns_route.RouteConfig(owner_uid=uid, bind_port=p_lo2)
         with (
             mock.patch.object(oc_dns_route, "acquire_or_bind_sockets", return_value=(u2, t2, True)),
             mock.patch.object(oc_dns_route, "verify_user_manager", return_value=(os.getpid(), m_r)),
@@ -1867,7 +1976,7 @@ class TestDnsRouteHelper(unittest.TestCase):
             mock.patch.object(oc_dns_route, "configure_route_link", side_effect=oc_dns_route.RouteError("cfg fail")),
         ):
             with self.assertRaises(oc_dns_route.RouteError):
-                oc_dns_route.run_service(oc_dns_route.RouteConfig(owner_uid=uid, bind_port=p_lo2))
+                oc_dns_route.run_service(cfg_lo2)
         os.close(c_w)
         os.close(m_w)
         # Also cover concurrent exchange race branch (prev is not cur -> close verified.pidfd)
@@ -1943,6 +2052,732 @@ class TestDnsRouteHelper(unittest.TestCase):
         ):
             with self.assertRaises(oc_dns_route.RouteError):
                 oc_dns_route._parse_run_args(bad_args)
+
+
+class TestDnsHardeningRegressions(unittest.TestCase):
+    def test_responder_cache_thread_safety_and_lifecycle(self) -> None:
+        r1, w1 = os.pipe()
+        r2, w2 = os.pipe()
+        r3, w3 = os.pipe()
+        r4, w4 = os.pipe()
+        try:
+            c1 = oc_dns_route.CachedResponder(100, 1, r1)
+            cache = oc_dns_route.ResponderCache(c1)
+            self.assertIs(cache.matches_alive(100), c1)
+            self.assertIsNone(cache.matches_alive(999))
+            # Updating with the exact same instance is a no-op
+            cache.update(c1)
+            self.assertIs(cache.matches_alive(100), c1)
+            # Duplicate live PID closes the redundant pidfd cleanly
+            c_dup = oc_dns_route.CachedResponder(100, 1, r2)
+            cache.update(c_dup)
+            with self.assertRaises(OSError):
+                os.fstat(r2)
+            self.assertIs(cache.matches_alive(100), c1)
+            # Concurrent swap to a new PID closes the previous pidfd safely under lock
+            c_new = oc_dns_route.CachedResponder(200, 2, r3)
+            errors: list[BaseException] = []
+
+            def _poller() -> None:
+                try:
+                    for _ in range(50):
+                        cache.matches_alive(100)
+                        cache.matches_alive(200)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_poller) for _ in range(4)]
+            for th in threads:
+                th.start()
+            cache.update(c_new)
+            for th in threads:
+                th.join(timeout=3.0)
+            self.assertEqual(errors, [])
+            with self.assertRaises(OSError):
+                os.fstat(r1)
+            self.assertIs(cache.matches_alive(200), c_new)
+            # Closing twice is idempotent and late updates after close do not leak fds
+            cache.close()
+            cache.close()
+            self.assertIsNone(cache.matches_alive(200))
+            c_late = oc_dns_route.CachedResponder(300, 3, r4)
+            cache.update(c_late)
+            with self.assertRaises(OSError):
+                os.fstat(r4)
+        finally:
+            for fd in (w1, w2, w3, w4):
+                os.close(fd)
+
+    def test_privileged_path_allowlist_and_digest_validation(self) -> None:
+        allowed = {"/etc/systemd/system/oc-sandbox-dns-route.service"}
+        for bad_path in (123, "relative/path", "/etc/../etc/shadow"):
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._require_allowed_target_path(bad_path, allowed, "test")
+        with self.assertRaises(oc_dns.RouteTransactionError):
+            oc_dns._require_allowed_target_path("/etc/shadow", allowed, "test")
+
+        with self.assertRaises(oc_dns.RouteTransactionError):
+            oc_dns._require_valid_hex_digests("not-a-list", "test")
+        for bad_digest in (123, "short", "A" * 64, "a" * 63 + "\u0660"):
+            bad_list = [bad_digest]
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._require_valid_hex_digests(bad_list, "test")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            valid_intended = {
+                "nm_conf": {"path": None, "sha256": None, "existed_before": False},
+                "helper": {"path": str(rpaths.helper_path), "sha256": "a" * 64, "existed_before": False},
+                "unit": {"path": str(rpaths.unit_path), "sha256": "b" * 64, "existed_before": False},
+            }
+            rec_p = root / "dns" / oc_dns.RECEIPT_FILENAME
+            bad_ret_type = json.dumps({
+                "version": 2,
+                "state": "pending",
+                "operation": "install",
+                "previous_artifacts": None,
+                "intended_artifacts": valid_intended,
+                "retained_hashes": [],
+            }).encode("utf-8")
+            oc_dns._atomic_write_file(rec_p, bad_ret_type, 0o600, sb)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_receipt(rec_p, sb, route_paths=rpaths)
+            bad_ret_key = json.dumps({
+                "version": 2,
+                "state": "pending",
+                "operation": "install",
+                "previous_artifacts": None,
+                "intended_artifacts": valid_intended,
+                "retained_hashes": {"bogus": []},
+            }).encode("utf-8")
+            oc_dns._atomic_write_file(rec_p, bad_ret_key, 0o600, sb)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.load_receipt(rec_p, sb, route_paths=rpaths)
+
+            # privileged_apply_payload & privileged_teardown_payload schema/allowlist rejections
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.privileged_apply_payload("not-a-dict", route_paths=rpaths)  # type: ignore[arg-type]
+            bad_owned_payload = {
+                "intended_artifacts": valid_intended,
+                "previous_artifacts": None,
+                "owned_hashes": {"nm_conf": []},
+            }
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.privileged_apply_payload(bad_owned_payload, route_paths=rpaths)
+            evil_apply = {
+                "intended_artifacts": {
+                    "nm_conf": {"path": None, "sha256": None, "existed_before": False},
+                    "helper": {"path": "/etc/shadow", "sha256": "a" * 64, "existed_before": False},
+                    "unit": {"path": str(rpaths.unit_path), "sha256": "b" * 64, "existed_before": False},
+                },
+                "previous_artifacts": None,
+                "owned_hashes": {"nm_conf": [], "helper": [], "unit": []},
+            }
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.privileged_apply_payload(evil_apply, route_paths=rpaths)
+
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.privileged_teardown_payload("not-a-dict", route_paths=rpaths)  # type: ignore[arg-type]
+            bad_td_entry = {"removals": ["not-a-dict"]}
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.privileged_teardown_payload(bad_td_entry, route_paths=rpaths)
+            evil_td = {"removals": [{"path": "/etc/shadow", "owned_hashes": ["a" * 64]}]}
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.privileged_teardown_payload(evil_td, route_paths=rpaths)
+
+            # _priv_atomic_write / _priv_remove_owned unsafe or missing parent dir
+            not_dir = root / "not_a_dir"
+            not_dir.write_bytes(b"file")
+            bad_child = not_dir / "child"
+            empty_set: set[str] = set()
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._priv_atomic_write(bad_child, b"x", 0o644, empty_set)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._priv_remove_owned(bad_child, empty_set)
+            # Missing parent dir on _priv_remove_owned returns cleanly
+            oc_dns._priv_remove_owned(root / "nonexistent_dir" / "file", empty_set)
+
+    def test_proc_exe_inode_verification_and_ostree_alias(self) -> None:
+        uid = os.geteuid()
+        pid = os.getpid()
+        real_py = Path(os.path.realpath(oc_dns.PYTHON_BIN))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pdir = root / "proc" / str(pid)
+            pdir.mkdir(parents=True)
+            # Missing /proc/<pid>/exe triggers OSError path in _verify_proc_exe_inode
+            with self.assertRaises(oc_dns_route.UpstreamAuthError):
+                oc_dns_route._verify_proc_exe_inode(pdir, real_py)
+            # Different regular file inode triggers inode mismatch in both modules
+            fake_exe = root / "fake_python3"
+            fake_exe.write_bytes(b"#!/bin/sh\n")
+            os.chmod(fake_exe, 0o755)
+            os.symlink(fake_exe, pdir / "exe")
+            real_st = os.stat(real_py)
+            fake_st = os.stat(fake_exe)
+            # Match uid=0/mode=0755 on fake_st while keeping distinct st_ino so mismatch check runs
+            fake_root_st = os.stat_result([
+                real_st.st_mode,
+                fake_st.st_ino,
+                fake_st.st_dev,
+                fake_st.st_nlink,
+                0,
+                0,
+                fake_st.st_size,
+                fake_st.st_atime,
+                fake_st.st_mtime,
+                fake_st.st_ctime,
+            ])
+            orig_stat = os.stat
+
+            def _inode_mismatch_stat(p: os.PathLike[str] | str, *a: object, **k: object) -> os.stat_result:
+                if Path(p) == pdir / "exe":
+                    return fake_root_st
+                return orig_stat(p, *a, **k)
+
+            with mock.patch("os.stat", side_effect=_inode_mismatch_stat):
+                with self.assertRaises(oc_dns_route.UpstreamAuthError):
+                    oc_dns_route._verify_proc_exe_inode(pdir, real_py)
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns._verify_selfcheck_exe_inode(pdir, real_py, expected_uid=0)
+
+            # OSTree /home -> /var/home cmdline alias accepted in both selfcheck and route helper
+            var_home = root / "var_home"
+            var_home.mkdir(mode=0o755)
+            os.chmod(var_home, 0o755)
+            var_user = var_home / "u"
+            var_user.mkdir(mode=0o700)
+            sb = var_user / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            oc_dns.install_user_units(var_user, sb, Path(oc_dns.__file__).resolve())
+            alias_parent = root / "home_alias"
+            os.symlink(var_home, alias_parent)
+            alias_home = alias_parent / "u"
+            alias_script = alias_home / ".local" / "bin" / "oc-dns"
+            ostree_proc = root / "ostree_proc"
+            _make_fake_proc(
+                ostree_proc,
+                pid,
+                euid=uid,
+                cgroup=f"0::/user@{uid}.service/app.slice/oc-dns.service",
+                exe=str(real_py),
+                cmdline=[oc_dns.PYTHON_BIN, "-I", str(alias_script)],
+            )
+            orig_lstat = os.lstat
+
+            def _ostree_lstat(p: os.PathLike[str] | str) -> os.stat_result:
+                st = orig_lstat(p)
+                pp = Path(p)
+                if pp in (root, alias_parent):
+                    vals = list(st)
+                    vals[4] = 0
+                    if pp == root:
+                        vals[0] = (vals[0] & ~0o777) | 0o755
+                    return os.stat_result(vals)
+                return st
+
+            with mock.patch("os.lstat", side_effect=_ostree_lstat):
+                cfg_sc = oc_dns.UserVerifyConfig(uid, alias_home, sb, root / "run", ostree_proc)
+                oc_dns._verify_selfcheck_responder_proc(pid, cfg_sc)
+                cfg_rt = oc_dns_route.RouteConfig(owner_uid=uid, proc_root=ostree_proc, owner_home=alias_home)
+                cached = oc_dns_route.verify_responder_pid(pid, uid, cfg_rt)
+                os.close(cached.pidfd)
+
+    def test_nonblocking_socket_oserror_and_throttled_upstream_poll(self) -> None:
+        # oc_dns._dispatch_loopback_udp / _dispatch_loopback_tcp survive OSError
+        class _ErrSock:
+            def recvfrom(self, _n: int) -> tuple[bytes, object]:
+                raise BlockingIOError("EAGAIN")
+
+            def accept(self) -> tuple[object, object]:
+                raise ConnectionAbortedError("ECONNABORTED")
+
+        sem = threading.BoundedSemaphore(1)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            oc_dns._dispatch_loopback_udp(_ErrSock(), sem, pool, lambda _d, _p: None)  # type: ignore[arg-type]
+            oc_dns._dispatch_loopback_tcp(_ErrSock(), sem, pool, lambda _c: None)  # type: ignore[arg-type]
+
+        # oc_dns.serve_unix_socket survives transient accept() OSError
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sp = root / "err.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sp))
+            srv.listen(4)
+            stop = threading.Event()
+            accept_calls = [0]
+
+            class _FlakyAcceptSock:
+                def fileno(self) -> int:
+                    return srv.fileno()
+
+                def setblocking(self, flag: bool) -> None:
+                    srv.setblocking(flag)
+
+                def accept(self):
+                    accept_calls[0] += 1
+                    stop.set()
+                    raise ConnectionAbortedError("transient")
+
+            def _poke() -> None:
+                time.sleep(0.05)
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                        cli.connect(str(sp))
+                except OSError:
+                    pass
+
+            pt = threading.Thread(target=_poke, daemon=True)
+            pt.start()
+            try:
+                oc_dns.serve_unix_socket(_FlakyAcceptSock(), root / "state", stop_event=stop)  # type: ignore[arg-type]
+            finally:
+                pt.join(timeout=2.0)
+                srv.close()
+            self.assertGreaterEqual(accept_calls[0], 1)
+
+            # oc_dns_route._try_accept_udp / _try_accept_tcp survive OSError
+            h_err = oc_dns_route._RelayHandles(
+                udp=_ErrSock(),  # type: ignore[arg-type]
+                tcp=_ErrSock(),  # type: ignore[arg-type]
+                mgr_pidfd=-1,
+                stop_r=-1,
+                stop_w=-1,
+            )
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                oc_dns_route._try_accept_udp(h_err, pool, sem, lambda _b: None)
+                oc_dns_route._try_accept_tcp(h_err, pool, sem, lambda _b: None)
+
+            # _check_upstream_socket_present returns True on valid pinned socket and False when missing
+            uid = os.geteuid()
+            run_root = root / "run_user"
+            sub = run_root / str(uid) / "oc-sandbox"
+            sub.mkdir(parents=True, mode=0o700)
+            os.chmod(run_root / str(uid), 0o700)
+            os.chmod(sub, 0o700)
+            up_sock_path = sub / "oc-dns.sock"
+            up_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            up_srv.bind(str(up_sock_path))
+            os.chmod(up_sock_path, 0o600)
+            cfg_up = oc_dns_route.RouteConfig(owner_uid=uid, run_user_root=run_root)
+            try:
+                self.assertTrue(oc_dns_route._check_upstream_socket_present(cfg_up))
+            finally:
+                up_srv.close()
+            up_sock_path.unlink()
+            self.assertFalse(oc_dns_route._check_upstream_socket_present(cfg_up))
+
+            # Throttled upstream poll inside _run_relay_loop skips poll until POLL_INTERVAL_SEC elapses
+            r_m, w_m = os.pipe()
+            r_s, w_s = os.pipe()
+            r_i, w_i = os.pipe()
+            p_lo = _free_loopback_port()
+            u_sock, t_sock, _ = oc_dns_route.acquire_or_bind_sockets("127.0.0.1", p_lo, env={})
+            h_thr = oc_dns_route._RelayHandles(udp=u_sock, tcp=t_sock, mgr_pidfd=r_m, stop_r=r_s, stop_w=w_s)
+            check_calls = [0]
+            mono_vals = iter([10.0, 10.01, 10.02, 20.0])
+
+            def _counted_check(_cfg: object) -> bool:
+                check_calls[0] += 1
+                os.write(w_s, b"x")
+                return True
+
+            with (
+                mock.patch.object(oc_dns_route.time, "monotonic", side_effect=lambda: next(mono_vals, 20.0)),
+                mock.patch.object(oc_dns_route, "_check_upstream_socket_present", side_effect=_counted_check),
+            ):
+                oc_dns_route._run_relay_loop(h_thr, cfg_up, os.getpid(), oc_dns_route.CachedResponder(10, 1, r_i))
+            self.assertEqual(check_calls[0], 1)
+            for fd in (r_m, w_m, r_s, w_s, w_i):
+                os.close(fd)
+            u_sock.close()
+            t_sock.close()
+
+    def test_pinned_dir_fd_and_bounded_nofollow_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sb = root / "sb"
+            sb.mkdir(mode=0o700)
+            # Unsafe directory owner rejected by _open_pinned_dir_fd
+            sub = root / "sub"
+            sub.mkdir(mode=0o700)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._open_pinned_dir_fd(sub, create=False, mode=None, expected_uids=(99999,))
+            # _read_bounded_regular_nofollow: missing, oversized stat, and oversized stream read
+            missing_f = root / "missing.txt"
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._read_bounded_regular_nofollow(missing_f)
+            big_f = root / "big.txt"
+            big_f.write_bytes(b"x" * 16)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._read_bounded_regular_nofollow(big_f, max_bytes=8)
+            orig_fstat = os.fstat
+            zero_st = os.stat_result([*list(orig_fstat(0))[:6], 0, *list(orig_fstat(0))[7:]])
+            with mock.patch("os.fstat", side_effect=lambda fd: os.stat_result([orig_fstat(fd).st_mode, *list(zero_st)[1:]])):
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns._read_bounded_regular_nofollow(big_f, max_bytes=8)
+            # _ensure_trusted_dir / _atomic_write_file / _unlink_regular_pinned handle NotADirectoryError
+            blocker = root / "blocker"
+            blocker.write_bytes(b"x")
+            under_blocker = blocker / "child"
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._ensure_trusted_dir(under_blocker, sb)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._atomic_write_file(under_blocker, b"x", 0o600, sb)
+            no_hashes: set[str] = set()
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._unlink_owned_regular_pinned(under_blocker, no_hashes, sb)
+
+    def test_elevated_subcommand_real_subprocess_and_elevator_fallback(self) -> None:
+        script = str(Path(oc_dns.__file__).resolve())
+        # Real non-mocked subprocess test proving --internal-priv-apply / --internal-priv-teardown dispatch
+        evil_apply_json = json.dumps({
+            "intended_artifacts": {
+                "nm_conf": {"path": None, "sha256": None, "existed_before": False},
+                "helper": {"path": "/etc/shadow", "sha256": "a" * 64, "existed_before": False},
+                "unit": {"path": str(oc_dns.RoutePaths().unit_path), "sha256": "b" * 64, "existed_before": False},
+            },
+            "previous_artifacts": None,
+            "owned_hashes": {"nm_conf": [], "helper": [], "unit": []},
+        }).encode("utf-8")
+        proc_apply = subprocess.run(
+            [sys.executable, "-I", script, oc_dns._CMD_PRIV_APPLY],
+            input=evil_apply_json,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc_apply.returncode, 1)
+        self.assertIn(b"corrupt receipt path/hash", proc_apply.stderr)
+
+        evil_td_json = json.dumps({
+            "removals": [{"path": "/etc/shadow", "owned_hashes": ["a" * 64]}]
+        }).encode("utf-8")
+        proc_td = subprocess.run(
+            [sys.executable, "-I", script, oc_dns._CMD_PRIV_TEARDOWN],
+            input=evil_td_json,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc_td.returncode, 1)
+        self.assertIn(b"refusing disallowed route target path", proc_td.stderr)
+
+        # In-process main() dispatch & stdin size cap coverage
+        self.assertEqual(oc_dns.main([oc_dns._CMD_PRIV_APPLY, "--extra"]), 1)
+        with (
+            mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}"))),
+            mock.patch.object(oc_dns, "privileged_apply_payload") as m_apply,
+        ):
+            self.assertEqual(oc_dns.main([oc_dns._CMD_PRIV_APPLY]), 0)
+            m_apply.assert_called_once_with({})
+        with (
+            mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}"))),
+            mock.patch.object(oc_dns, "privileged_teardown_payload") as m_td,
+        ):
+            self.assertEqual(oc_dns.main([oc_dns._CMD_PRIV_TEARDOWN]), 0)
+            m_td.assert_called_once_with({})
+        oversized = b"x" * (oc_dns._MAX_SOURCE_BYTES + 1)
+        with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(oversized))):
+            self.assertEqual(oc_dns.main([oc_dns._CMD_PRIV_APPLY]), 1)
+
+        # _select_elevators all branches + pkexec->sudo fallback in _run_elevated_python
+        with mock.patch.object(Path, "is_file", side_effect=[True, True]):
+            self.assertEqual(oc_dns._select_elevators(), [[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]])
+        with mock.patch.object(Path, "is_file", side_effect=[True, False]):
+            self.assertEqual(oc_dns._select_elevators(), [[oc_dns.PKEXEC_BIN]])
+        with mock.patch.object(Path, "is_file", side_effect=[False, False]):
+            self.assertEqual(oc_dns._select_elevators(), [[oc_dns.SUDO_BIN]])
+
+        seen_cmds: list[list[str]] = []
+
+        def _fallback_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            seen_cmds.append(list(argv))
+            if argv[0] == oc_dns.PKEXEC_BIN:
+                return _cp(stderr=b"no polkit agent\n", rc=127)
+            return _cp(rc=0)
+
+        with mock.patch.object(oc_dns, "_select_elevators", return_value=[[oc_dns.PKEXEC_BIN], [oc_dns.SUDO_BIN]]):
+            oc_dns._run_elevated_python("apply", {"ok": True}, runner=_fallback_runner)
+        self.assertEqual([c[0] for c in seen_cmds], [oc_dns.PKEXEC_BIN, oc_dns.SUDO_BIN])
+        self.assertEqual(seen_cmds[1][-1], oc_dns._CMD_PRIV_APPLY)
+
+    def test_port_change_rollback_and_bind_preservation(self) -> None:
+        self.assertIsNone(oc_dns._extract_prev_bind({"state": "installed"}))
+        self.assertIsNone(oc_dns._extract_prev_bind({"state": "pending"}))
+        self.assertEqual(
+            oc_dns._extract_prev_bind({"state": "pending", "previous_bind_addr": "127.0.0.1", "previous_bind_port": 15353}),
+            ("127.0.0.1", 15353),
+        )
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            helper_src = root / "helper_src.py"
+            helper_src.write_bytes(b"#!/usr/bin/env python3\n# v1\n")
+            st: dict[str, object] = {"active": False, "fdstore": 0, "link_present": False, "enable_fail": False}
+
+            def _runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if argv[0] == oc_dns.SYSTEMCTL_BIN:
+                    if "is-active" in argv:
+                        return _cp(b"active\n" if st["active"] else b"inactive\n", rc=0 if st["active"] else 3)
+                    if "show" in argv:
+                        return _cp(f"{st['fdstore']}\n".encode())
+                    if "enable" in argv:
+                        if st["enable_fail"]:
+                            return _cp(stderr=b"enable fail\n", rc=1)
+                        st["active"] = True
+                        st["fdstore"] = 2
+                        st["link_present"] = True
+                        return _cp()
+                    if "stop" in argv or "clean" in argv:
+                        st["active"] = False
+                        st["fdstore"] = 0
+                        st["link_present"] = False
+                        return _cp()
+                    return _cp()
+                if argv[0] == oc_dns.IP_BIN:
+                    return _cp(_managed_link_json()) if st["link_present"] else _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.RESOLVECTL_BIN:
+                    return _cp(b"Default Route: no\n~oc-sandbox.internal\n127.0.0.1:15353\n")
+                return _cp()
+
+            def _elevate(act: str, pl: dict[str, object]) -> None:
+                if act == "apply":
+                    oc_dns.privileged_apply_payload(pl, route_paths=rpaths, runner=_runner)
+                else:
+                    oc_dns.privileged_teardown_payload(pl, route_paths=rpaths, runner=_runner)
+
+            cfg = oc_dns.UserVerifyConfig(uid, home, sb, root / "run", root / "proc")
+            with mock.patch.object(oc_dns, "verify_user_responder", return_value=None):
+                opts1 = oc_dns.RouteOptions(bind_addr="127.0.0.1", bind_port=15353, route_paths=rpaths)
+                self.assertEqual(
+                    oc_dns.ensure_route(state, cfg, helper_src, options=opts1, runner=_runner, elevate_fn=_elevate),
+                    "installed",
+                )
+                # Port-changing update fails in Stage 3 -> rollback restores 15353 in committed receipt
+                st["enable_fail"] = True
+                opts2 = oc_dns.RouteOptions(bind_addr="127.0.0.1", bind_port=15354, route_paths=rpaths)
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns.ensure_route(state, cfg, helper_src, options=opts2, runner=_runner, elevate_fn=_elevate)
+                rec = oc_dns.load_receipt(state / "dns" / oc_dns.RECEIPT_FILENAME, sb, route_paths=rpaths)
+                if rec is None:
+                    self.fail("expected installed receipt after rollback")
+                self.assertEqual(rec["state"], "installed")
+                self.assertEqual(rec["bind_port"], 15353)
+
+    def test_fdstore_inspection_failure_retains_receipt_and_blocks_teardown(self) -> None:
+        uid = os.geteuid()
+        # Non-zero exit or malformed/non-ASCII-digit stdout fails closed
+        rc_fail = lambda *a, **k: _cp(stderr=b"bus error\n", rc=1)
+        with self.assertRaises(oc_dns.RouteTransactionError):
+            oc_dns._get_fdstore_count(rc_fail)
+        for bad_out in (b"", b"not-a-number\n", b"-1\n", "0\u0660\n".encode("utf-8")):
+            bad_runner = lambda *a, _b=bad_out, **k: _cp(_b, rc=0)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._get_fdstore_count(bad_runner)
+        # Stage 4 treats fdstore inspection error as verification failure (False)
+        stage4_bad = lambda argv, **k: _cp(b"active\n") if "is-active" in argv else _cp(b"bad\n", rc=1)
+        self.assertFalse(oc_dns._verify_live_route_stage4("127.0.0.1", 15353, runner=stage4_bad))
+        # Teardown & rollback retain pending/installed receipt when fdstore inspection fails
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            helper_src = root / "helper.py"
+            helper_src.write_bytes(b"#!/usr/bin/env python3\n# v1\n")
+            intended, _ = oc_dns.compute_intended_artifacts(uid, helper_src.read_bytes(), route_paths=rpaths)
+            rec_p = state / "dns" / oc_dns.RECEIPT_FILENAME
+            bak_d = state / "dns" / oc_dns.BACKUP_DIRNAME
+            absent_runner = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1) if argv[0] == oc_dns.IP_BIN else _cp(b"0\n")
+            )
+            opts = oc_dns.RouteOptions(route_paths=rpaths)
+            pend = oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=absent_runner)
+            fdstore_broken = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (_cp(stderr=b"dbus down\n", rc=1) if "NFileDescriptorStore" in argv else _cp())
+            )
+            # Rollback reconciliation MUST NOT unlink pending receipt on unreadable fdstore!
+            self.assertFalse(oc_dns.reconcile_failed_transaction(rec_p, bak_d, pend, sb, runner=fdstore_broken))
+            self.assertTrue(rec_p.is_file())
+            # Teardown with receipt MUST fail and retain receipt when fdstore count is unreadable!
+            noop_elevate = lambda _a, _p: None
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=fdstore_broken, elevate_fn=noop_elevate)
+            self.assertTrue(rec_p.is_file())
+            # Absent-receipt teardown MUST also refuse when fdstore count is unreadable!
+            rec_p.unlink()
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=fdstore_broken, elevate_fn=noop_elevate)
+
+    def test_user_unit_ownership_foreign_file_and_teardown_order(self) -> None:
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            script_src = Path(oc_dns.__file__).resolve()
+            # 1. Preexisting foreign ~/.local/bin/oc-dns refused by install_user_units and absent teardown!
+            bin_p = home / ".local" / "bin" / "oc-dns"
+            bin_p.parent.mkdir(parents=True, mode=0o700)
+            bin_p.write_bytes(b"#!/bin/sh\necho user-tool\n")
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.install_user_units(home, sb, script_src, state_dir=state)
+            self.assertEqual(bin_p.read_bytes(), b"#!/bin/sh\necho user-tool\n")
+            absent_runner = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1) if argv[0] == oc_dns.IP_BIN else _cp(b"0\n")
+            )
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=absent_runner)
+            self.assertEqual(bin_p.read_bytes(), b"#!/bin/sh\necho user-tool\n")
+            bin_p.unlink()
+
+            # 2. Corrupt user-units.json receipts refused
+            urec = state / "dns" / oc_dns.USER_RECEIPT_FILENAME
+            for bad_raw in (
+                b"{bad",
+                b"[]",
+                json.dumps({"version": 1, "files": {}}).encode("utf-8"),
+                json.dumps({"version": 2, "files": {"bin": ["a" * 64]}}).encode("utf-8"),
+                json.dumps({"version": 2, "files": {"bin": [], "socket": ["a" * 64], "service": ["a" * 64]}}).encode("utf-8"),
+            ):
+                oc_dns._atomic_write_file(urec, bad_raw, 0o600, sb)
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns._load_user_units_receipt(urec, sb)
+            urec.unlink()
+
+            # 3. Clean install records user-units.json and allows idempotent upgrade
+            oc_dns.install_user_units(home, sb, script_src, state_dir=state)
+            self.assertTrue(urec.is_file())
+            oc_dns.install_user_units(home, sb, script_src, state_dir=state)
+
+            # 4. External modification of installed user file blocks teardown & retains route receipt!
+            rec_p = state / "dns" / oc_dns.RECEIPT_FILENAME
+            helper_src = root / "helper.py"
+            helper_src.write_bytes(b"#!/usr/bin/env python3\n# v1\n")
+            intended, _ = oc_dns.compute_intended_artifacts(uid, helper_src.read_bytes(), route_paths=rpaths)
+            bak_d = state / "dns" / oc_dns.BACKUP_DIRNAME
+            opts = oc_dns.RouteOptions(route_paths=rpaths)
+            oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=absent_runner)
+            orig_bin = bin_p.read_bytes()
+            bin_p.write_bytes(b"user modified")
+            noop_elevate = lambda _a, _p: None
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=absent_runner, elevate_fn=noop_elevate)
+            self.assertTrue(rec_p.is_file())
+            self.assertTrue(urec.is_file())
+            self.assertEqual(bin_p.read_bytes(), b"user modified")
+
+            # 5. _unlink_owned_regular_pinned direct edge checks (missing parent, missing leaf, symlink, hash mismatch)
+            owned_bin = {oc_dns.sha256_bytes(orig_bin)}
+            oc_dns._unlink_owned_regular_pinned(root / "no_parent" / "x", owned_bin, sb)
+            oc_dns._unlink_owned_regular_pinned(home / ".local" / "bin" / "no_leaf", owned_bin, sb)
+            sym_u = home / ".local" / "bin" / "sym_u"
+            os.symlink("/etc/hosts", sym_u)
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._unlink_owned_regular_pinned(sym_u, owned_bin, sb)
+            sym_u.unlink()
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns._unlink_owned_regular_pinned(bin_p, owned_bin, sb)
+
+            # 6. Failing systemctl --user stop/disable/daemon-reload retains route receipt!
+            bin_p.write_bytes(orig_bin)
+            sc_fail = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (_cp(stderr=b"bus failed\n", rc=1) if "--user" in argv else _cp(b"0\n"))
+            )
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=sc_fail, elevate_fn=noop_elevate)
+            self.assertTrue(rec_p.is_file())
+            self.assertTrue(urec.is_file())
+            # Not-loaded / does-not-exist on disable/stop is tolerated, but daemon-reload failure still fails
+            reload_fail = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (
+                    _cp(stderr=b"Unit does not exist\n", rc=1)
+                    if ("--user" in argv and ("disable" in argv or "stop" in argv))
+                    else (_cp(stderr=b"reload err\n", rc=1) if ("--user" in argv and "daemon-reload" in argv) else _cp(b"0\n"))
+                )
+            )
+            with self.assertRaises(oc_dns.RouteTransactionError):
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=reload_fail, elevate_fn=noop_elevate)
+            self.assertTrue(rec_p.is_file())
+            self.assertTrue(urec.is_file())
+
+            # 7. Succeeds cleanly once systemctl --user succeeds, removing user units, user receipt, and route receipt
+            self.assertEqual(
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=absent_runner, elevate_fn=noop_elevate),
+                "removed",
+            )
+            self.assertFalse(rec_p.exists())
+            self.assertFalse(urec.exists())
+            # Teardown when only user-units.json exists (no route receipt) cleans owned user units and returns "removed"
+            oc_dns.install_user_units(home, sb, script_src, state_dir=state)
+            self.assertEqual(
+                oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=absent_runner, elevate_fn=noop_elevate),
+                "removed",
+            )
+            self.assertFalse(urec.exists())
+            self.assertFalse(bin_p.exists())
+            # Unlink-missing branch on urec_path
+            oc_dns.install_user_units(home, sb, script_src, state_dir=state)
+            orig_unlink = Path.unlink
+
+            def _vanish_urec(p: Path, *a: object, **k: object) -> None:
+                if p == urec:
+                    orig_unlink(p, *a, **k)
+                    raise FileNotFoundError("already unlinked")
+                orig_unlink(p, *a, **k)
+
+            with mock.patch.object(Path, "unlink", _vanish_urec):
+                self.assertTrue(oc_dns._remove_user_dns_units(state, home, sb, runner=absent_runner))
 
 
 if __name__ == "__main__":

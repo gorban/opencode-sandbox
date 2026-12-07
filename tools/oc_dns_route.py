@@ -53,6 +53,8 @@ TCP_CLIENT_TIMEOUT = 2.0
 _ENC_ASCII = "ascii"
 _ENC_UTF8 = "utf-8"
 _ERR_REPLACE = "replace"
+_DIR_LOCAL = ".local"
+_BIN_OC_DNS = "oc-dns"
 _DEFAULT_BIND_ADDR = "127.0.0.1"
 _PROC_STATUS = "status"
 _USER_SVC_PREFIX = "user@"
@@ -304,12 +306,15 @@ def _resolve_root_owned_home(owner_home: Path, owner_uid: int) -> Path:
     if not owner_home.is_absolute() or ".." in owner_home.parts:
         raise UpstreamAuthError(f"invalid owner home path: {owner_home}")
     cur = Path("/")
-    for part in owner_home.parts[1:]:
+    parts = owner_home.parts[1:]
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
         nxt = cur / part
         st = os.lstat(nxt)
         if stat.S_ISLNK(st.st_mode):
-            if st.st_uid != 0:
-                raise UpstreamAuthError(f"non-root symlink in owner home path: {nxt}")
+            cur_st = os.lstat(cur)
+            if idx == last_idx or st.st_uid != 0 or cur_st.st_uid != 0 or (cur_st.st_mode & 0o022) != 0:
+                raise UpstreamAuthError(f"unsafe symlink in owner home path: {nxt}")
             target = Path(os.readlink(nxt))
             cur = target if target.is_absolute() else (cur / target)
             continue
@@ -323,9 +328,9 @@ def _resolve_root_owned_home(owner_home: Path, owner_uid: int) -> Path:
     return resolved
 
 
-def _verify_trusted_script(owner_home: Path, owner_uid: int, sandbox_home: Path) -> None:
+def _verify_trusted_script(owner_home: Path, owner_uid: int, sandbox_home: Path) -> Path:
     real_home = _resolve_root_owned_home(owner_home, owner_uid)
-    script_path = real_home / ".local" / "bin" / "oc-dns"
+    script_path = real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
     sb_roots = (Path(os.path.abspath(str(sandbox_home))), Path(os.path.realpath(str(sandbox_home))))
     for sb_root in sb_roots:
         if script_path == sb_root or sb_root in script_path.parents:
@@ -343,21 +348,72 @@ def _verify_trusted_script(owner_home: Path, owner_uid: int, sandbox_home: Path)
         or (leaf_st.st_mode & 0o022) != 0
     ):
         raise UpstreamAuthError(f"unsafe oc-dns script file: {script_path}")
+    return real_home
 
 
-def _verify_trusted_python_exe(exe_path: Path, *, expected_uid: int = 0) -> None:
+def _verify_proc_exe_inode(
+    pdir: Path,
+    host_path: Path,
+    *,
+    expected_uid: int = 0,
+    error_cls: type[RouteError] = UpstreamAuthError,
+) -> None:
+    try:
+        proc_st = os.stat(pdir / "exe")
+        host_st = os.stat(host_path)
+    except OSError as exc:
+        raise error_cls(f"cannot stat exe inode for {host_path}: {exc}") from exc
+    for label, st in (("process", proc_st), ("host", host_st)):
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_uid or (st.st_mode & 0o022) != 0:
+            raise error_cls(f"unsafe {label} exe binary permissions: {host_path}")
+    if (proc_st.st_dev, proc_st.st_ino) != (host_st.st_dev, host_st.st_ino):
+        raise error_cls(f"process exe inode mismatch against host {host_path}")
+
+
+def _verify_trusted_python_exe(pdir: Path, exe_path: Path, *, expected_uid: int = 0) -> None:
     name = exe_path.name
     if exe_path.parent != Path("/usr/bin") or not name.startswith("python3"):
         raise UpstreamAuthError(f"untrusted responder python executable: {exe_path}")
-    st = os.stat(exe_path)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_uid or (st.st_mode & 0o022) != 0:
-        raise UpstreamAuthError(f"unsafe responder python binary permissions: {exe_path}")
+    _verify_proc_exe_inode(pdir, exe_path, expected_uid=expected_uid, error_cls=UpstreamAuthError)
 
 
 def _pidfd_is_alive(pidfd: int) -> bool:
     poller = select.poll()
     poller.register(pidfd, select.POLLIN)
     return not bool(poller.poll(0))
+
+
+class ResponderCache:
+    """Thread-safe holder for a verified responder pidfd (guards poll against close/reuse)."""
+
+    def __init__(self, initial: CachedResponder) -> None:
+        self._lock = threading.Lock()
+        self._cur: CachedResponder | None = initial
+
+    def matches_alive(self, sender_pid: int) -> CachedResponder | None:
+        with self._lock:
+            cur = self._cur
+            if cur is not None and cur.pid == sender_pid and _pidfd_is_alive(cur.pidfd):
+                return cur
+            return None
+
+    def update(self, verified: CachedResponder) -> None:
+        with self._lock:
+            prev = self._cur
+            if prev is verified:
+                return
+            if prev is None or (prev.pid == verified.pid and _pidfd_is_alive(prev.pidfd)):
+                os.close(verified.pidfd)
+                return
+            self._cur = verified
+            os.close(prev.pidfd)
+
+    def close(self) -> None:
+        with self._lock:
+            prev = self._cur
+            self._cur = None
+            if prev is not None:
+                os.close(prev.pidfd)
 
 
 def verify_user_manager(
@@ -367,6 +423,7 @@ def verify_user_manager(
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     pidfd_opener: Callable[[int, int], int] = os.pidfd_open,
     expected_exe: str = SYSTEMD_EXE,
+    expected_exe_uid: int = 0,
 ) -> tuple[int, int]:
     user_unit = f"{_USER_SVC_PREFIX}{owner_uid}.service"
     res = _run_cmd(
@@ -393,6 +450,7 @@ def verify_user_manager(
             raise RouteError(f"cannot read user manager exe: {exc}") from exc
         if exe != expected_exe:
             raise RouteError(f"unexpected user manager exe: {exe!r}")
+        _verify_proc_exe_inode(pdir, Path(expected_exe), expected_uid=expected_exe_uid, error_cls=RouteError)
         if not _pidfd_is_alive(pidfd):
             raise RouteError("user manager exited during verification")
     except BaseException:
@@ -401,19 +459,31 @@ def verify_user_manager(
     return mgr_pid, pidfd
 
 
+def _lookup_cached_responder(
+    cache: CachedResponder | ResponderCache | None,
+    sender_pid: int,
+) -> CachedResponder | None:
+    if isinstance(cache, ResponderCache):
+        return cache.matches_alive(sender_pid)
+    if cache is not None and cache.pid == sender_pid and _pidfd_is_alive(cache.pidfd):
+        return cache
+    return None
+
+
 def verify_responder_pid(
     sender_pid: int,
     sender_uid: int,
     cfg: RouteConfig,
     *,
-    cache: CachedResponder | None = None,
+    cache: CachedResponder | ResponderCache | None = None,
     pidfd_opener: Callable[[int, int], int] = os.pidfd_open,
     python_exe_uid: int = 0,
 ) -> CachedResponder:
     if sender_uid != cfg.owner_uid or sender_pid <= 1:
         raise UpstreamAuthError(f"untrusted responder credentials: pid={sender_pid} uid={sender_uid}")
-    if cache is not None and cache.pid == sender_pid and _pidfd_is_alive(cache.pidfd):
-        return cache
+    cached_hit = _lookup_cached_responder(cache, sender_pid)
+    if cached_hit is not None:
+        return cached_hit
     pdir = cfg.proc_root / str(sender_pid)
     try:
         pidfd = pidfd_opener(sender_pid, 0)
@@ -431,13 +501,16 @@ def verify_responder_pid(
             exe_target = Path(os.readlink(pdir / "exe"))
         except OSError as exc:
             raise UpstreamAuthError(f"cannot read responder exe: {exc}") from exc
-        _verify_trusted_python_exe(exe_target, expected_uid=python_exe_uid)
+        _verify_trusted_python_exe(pdir, exe_target, expected_uid=python_exe_uid)
         owner_home = resolve_owner_home(cfg.owner_uid, cfg.owner_home)
-        expected_script = owner_home / ".local" / "bin" / "oc-dns"
+        real_home = _verify_trusted_script(owner_home, cfg.owner_uid, owner_home / "opencode-sandbox")
+        allowed_scripts = {
+            str(owner_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
+            str(real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
+        }
         cmdline = read_proc_cmdline(pdir / "cmdline")
-        if cmdline != [PYTHON_BIN, "-I", str(expected_script)]:
+        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"] or cmdline[2] not in allowed_scripts:
             raise UpstreamAuthError(f"responder cmdline mismatch: {cmdline!r}")
-        _verify_trusted_script(owner_home, cfg.owner_uid, owner_home / "opencode-sandbox")
         if not _pidfd_is_alive(pidfd):
             raise UpstreamAuthError("responder exited during verification")
     except BaseException:
@@ -525,7 +598,7 @@ def connect_and_exchange_upstream(
     cfg: RouteConfig,
     mgr_pid: int,
     *,
-    cache: CachedResponder | None = None,
+    cache: CachedResponder | ResponderCache | None = None,
     pidfd_opener: Callable[[int, int], int] = os.pidfd_open,
     python_exe_uid: int = 0,
     timeout: float = UPSTREAM_TIMEOUT,
@@ -626,6 +699,8 @@ def acquire_or_bind_sockets(
         try:
             _validate_bound_socket(udp, bind_addr, bind_port, socket.SOCK_DGRAM)
             _validate_bound_socket(tcp, bind_addr, bind_port, socket.SOCK_STREAM)
+            udp.setblocking(False)
+            tcp.setblocking(False)
         except BaseException:
             udp.close()
             tcp.close()
@@ -642,6 +717,8 @@ def acquire_or_bind_sockets(
         udp.bind((bind_addr, bind_port))
         tcp.bind((bind_addr, bind_port))
         tcp.listen(32)
+        udp.setblocking(False)
+        tcp.setblocking(False)
     except OSError as exc:
         udp.close()
         tcp.close()
@@ -827,6 +904,36 @@ class _RelayHandles:
     stop_w: int
 
 
+def _try_accept_udp(
+    handles: _RelayHandles,
+    udp_pool: ThreadPoolExecutor,
+    udp_sem: threading.BoundedSemaphore,
+    exchange: Callable[[bytes], bytes | None],
+) -> None:
+    try:
+        raw, peer = handles.udp.recvfrom(MAX_DNS_PACKET + 1)
+    except OSError:
+        return
+    if udp_sem.acquire(blocking=False):
+        udp_pool.submit(_run_bounded_udp, handles.udp, raw, peer, exchange, udp_sem)
+
+
+def _try_accept_tcp(
+    handles: _RelayHandles,
+    tcp_pool: ThreadPoolExecutor,
+    tcp_sem: threading.BoundedSemaphore,
+    exchange: Callable[[bytes], bytes | None],
+) -> None:
+    try:
+        client, _peer = handles.tcp.accept()
+    except OSError:
+        return
+    if tcp_sem.acquire(blocking=False):
+        tcp_pool.submit(_run_bounded_tcp, client, exchange, tcp_sem)
+    else:
+        client.close()
+
+
 def _dispatch_relay_events(
     fds: set[int],
     handles: _RelayHandles,
@@ -837,15 +944,9 @@ def _dispatch_relay_events(
 ) -> None:
     udp_sem, tcp_sem = sems
     if handles.udp.fileno() in fds:
-        raw, peer = handles.udp.recvfrom(MAX_DNS_PACKET + 1)
-        if udp_sem.acquire(blocking=False):
-            udp_pool.submit(_run_bounded_udp, handles.udp, raw, peer, exchange, udp_sem)
+        _try_accept_udp(handles, udp_pool, udp_sem, exchange)
     if handles.tcp.fileno() in fds:
-        client, _peer = handles.tcp.accept()
-        if tcp_sem.acquire(blocking=False):
-            tcp_pool.submit(_run_bounded_tcp, client, exchange, tcp_sem)
-        else:
-            client.close()
+        _try_accept_tcp(handles, tcp_pool, tcp_sem, exchange)
 
 
 def _run_bounded_udp(
@@ -878,31 +979,22 @@ def _run_relay_loop(
     mgr_pid: int,
     initial_cache: CachedResponder,
 ) -> None:
-    cache_lock = threading.Lock()
-    cache_holder = [initial_cache]
+    responder_cache = ResponderCache(initial_cache)
 
     def exchange(payload: bytes) -> bytes | None:
-        with cache_lock:
-            cur = cache_holder[0]
         try:
-            reply, verified = connect_and_exchange_upstream(payload, cfg, mgr_pid, cache=cur)
+            reply, verified = connect_and_exchange_upstream(payload, cfg, mgr_pid, cache=responder_cache)
         except UpstreamAuthError:
             _signal_stop_fd(handles.stop_w)
             raise
-        if verified is not cur:
-            with cache_lock:
-                prev = cache_holder[0]
-                if prev is cur:
-                    cache_holder[0] = verified
-                    os.close(prev.pidfd)
-                else:
-                    os.close(verified.pidfd)
+        responder_cache.update(verified)
         return reply
 
     sems = (threading.BoundedSemaphore(MAX_UDP_WORKERS), threading.BoundedSemaphore(MAX_TCP_WORKERS))
     poller = select.poll()
     for fd in (handles.udp.fileno(), handles.tcp.fileno(), handles.mgr_pidfd, handles.stop_r):
         poller.register(fd, select.POLLIN)
+    next_upstream_check = time.monotonic() + POLL_INTERVAL_SEC
     try:
         with (
             ThreadPoolExecutor(max_workers=MAX_UDP_WORKERS) as udp_pool,
@@ -913,11 +1005,13 @@ def _run_relay_loop(
                 if handles.mgr_pidfd in fds or handles.stop_r in fds:
                     break
                 _dispatch_relay_events(fds, handles, udp_pool, tcp_pool, sems, exchange)
-                if not _check_upstream_socket_present(cfg):
-                    break
+                now = time.monotonic()
+                if now >= next_upstream_check:
+                    next_upstream_check = now + POLL_INTERVAL_SEC
+                    if not _check_upstream_socket_present(cfg):
+                        break
     finally:
-        with cache_lock:
-            os.close(cache_holder[0].pidfd)
+        responder_cache.close()
 
 
 def run_service(

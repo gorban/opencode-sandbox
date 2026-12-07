@@ -93,6 +93,14 @@ LOOPBACK_ADDR_RE = re.compile(
 
 CLEAN_ENV_KEYS = ("HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
 ARTIFACT_KEYS = ("nm_conf", "helper", "unit")
+USER_RECEIPT_FILENAME = "user-units.json"
+_KEY_BIN = "bin"
+_KEY_SOCKET = "socket"
+_KEY_SERVICE = "service"
+_FLAG_STATE_DIR = "--state-dir"
+USER_UNIT_KEYS = (_KEY_BIN, _KEY_SOCKET, _KEY_SERVICE)
+_ASCII_DIGITS_RE = re.compile(r"^\d+$", re.ASCII)
+_KEY_FILES = "files"
 
 _INST_DEFAULT = "default"
 _STATE_INSTALLED = "installed"
@@ -105,6 +113,8 @@ _KEY_OPERATION = "operation"
 _KEY_OWNER_UID = "owner_uid"
 _KEY_BIND_ADDR = "bind_addr"
 _KEY_BIND_PORT = "bind_port"
+_KEY_PREV_BIND_ADDR = "previous_bind_addr"
+_KEY_PREV_BIND_PORT = "previous_bind_port"
 _KEY_LINK_NAME = "link_name"
 _KEY_LINK_ALIAS = "link_alias"
 _KEY_PATH = "path"
@@ -116,6 +126,7 @@ _KEY_PREV_ARTIFACTS = "previous_artifacts"
 _KEY_INTENDED_ARTIFACTS = "intended_artifacts"
 _KEY_RETAINED_HASHES = "retained_hashes"
 _KEY_OWNED_HASHES = "owned_hashes"
+_KEY_REMOVALS = "removals"
 _KEY_NM_CONF = "nm_conf"
 _KEY_HELPER = "helper"
 _KEY_UNIT = "unit"
@@ -132,6 +143,11 @@ _DIR_SYSTEMD = "systemd"
 _ENC_UTF8 = "utf-8"
 _ENC_ASCII = "ascii"
 _ERR_REPLACE = "replace"
+_CMD_PRIV_APPLY = "--internal-priv-apply"
+_CMD_PRIV_TEARDOWN = "--internal-priv-teardown"
+_MAX_SOURCE_BYTES = 1_048_576
+_ELEVATED_TIMEOUT = 120.0
+_SHA256_HEX_RE = re.compile(r"^[a-f\d]{64}$", re.ASCII)
 _SO_PEERCRED_FMT = "3i"
 _SO_PEERCRED_SIZE = struct.calcsize(_SO_PEERCRED_FMT)
 _CMSG_CRED_SPACE = socket.CMSG_SPACE(_SO_PEERCRED_SIZE)
@@ -624,11 +640,15 @@ def serve_unix_socket(
         finally:
             sem.release()
 
+    listen_sock.setblocking(False)
     with ThreadPoolExecutor(max_workers=MAX_TCP_WORKERS) as pool:
         while stop_event is None or not stop_event.is_set():
             if not poller.poll(200):
                 continue
-            client, _ = listen_sock.accept()
+            try:
+                client, _ = listen_sock.accept()
+            except OSError:
+                continue
             if sem.acquire(blocking=False):
                 pool.submit(_worker, client)
             else:
@@ -647,11 +667,43 @@ def _bind_loopback_sockets(bind_host: str, bind_port: int) -> tuple[socket.socke
         udp.bind((bind_host, bind_port))
         tcp.bind((bind_host, bind_port))
         tcp.listen(32)
+        udp.setblocking(False)
+        tcp.setblocking(False)
     except OSError as exc:
         udp.close()
         tcp.close()
         raise DnsError(f"failed to bind {bind_host}:{bind_port}: {exc}") from exc
     return udp, tcp
+
+
+def _dispatch_loopback_udp(
+    udp: socket.socket,
+    udp_sem: threading.BoundedSemaphore,
+    udp_pool: ThreadPoolExecutor,
+    worker: Callable[[bytes, tuple[str, int]], None],
+) -> None:
+    try:
+        data, peer = udp.recvfrom(MAX_DNS_PACKET + 1)
+    except OSError:
+        return
+    if udp_sem.acquire(blocking=False):
+        udp_pool.submit(worker, data, peer)
+
+
+def _dispatch_loopback_tcp(
+    tcp: socket.socket,
+    tcp_sem: threading.BoundedSemaphore,
+    tcp_pool: ThreadPoolExecutor,
+    worker: Callable[[socket.socket], None],
+) -> None:
+    try:
+        client, _ = tcp.accept()
+    except OSError:
+        return
+    if tcp_sem.acquire(blocking=False):
+        tcp_pool.submit(worker, client)
+    else:
+        client.close()
 
 
 def serve_loopback(
@@ -690,18 +742,11 @@ def serve_loopback(
             ThreadPoolExecutor(max_workers=MAX_TCP_WORKERS) as tcp_pool,
         ):
             while stop_event is None or not stop_event.is_set():
-                events = poller.poll(200)
-                fds = {fd for fd, _ in events}
+                fds = {fd for fd, _ in poller.poll(200)}
                 if udp.fileno() in fds:
-                    data, peer = udp.recvfrom(MAX_DNS_PACKET + 1)
-                    if udp_sem.acquire(blocking=False):
-                        udp_pool.submit(_udp_worker, data, peer)
+                    _dispatch_loopback_udp(udp, udp_sem, udp_pool, _udp_worker)
                 if tcp.fileno() in fds:
-                    client, _ = tcp.accept()
-                    if tcp_sem.acquire(blocking=False):
-                        tcp_pool.submit(_tcp_worker, client)
-                    else:
-                        client.close()
+                    _dispatch_loopback_tcp(tcp, tcp_sem, tcp_pool, _tcp_worker)
     finally:
         udp.close()
         tcp.close()
@@ -744,25 +789,39 @@ def _ensure_outside_sandbox(path: Path, sandbox_home: Path) -> None:
                 raise RouteTransactionError(f"path resolves inside sandbox: {path}")
 
 
-def _ensure_trusted_dir(directory: Path, sandbox_home: Path, mode: int = 0o700) -> None:
-    _ensure_outside_sandbox(directory, sandbox_home)
-    directory.mkdir(parents=True, exist_ok=True)
-    st = os.lstat(directory)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise RouteTransactionError(f"not a trusted directory: {directory}")
-    os.chmod(directory, mode)
+def _resolve_root_owned_ancestors(path: Path) -> Path:
+    if not path.is_absolute() or ".." in path.parts:
+        raise RouteTransactionError(f"invalid absolute path: {path}")
+    cur = Path("/")
+    parts = path.parts[1:]
+    last_idx = len(parts) - 1
+    for idx, part in enumerate(parts):
+        nxt = cur / part
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            cur = cur.joinpath(*parts[idx:])
+            break
+        if stat.S_ISLNK(st.st_mode):
+            cur_st = os.lstat(cur)
+            if idx == last_idx or st.st_uid != 0 or cur_st.st_uid != 0 or (cur_st.st_mode & 0o022) != 0:
+                raise RouteTransactionError(f"unsafe symlink in path: {nxt}")
+            target = Path(os.readlink(nxt))
+            cur = target if target.is_absolute() else (cur / target)
+        else:
+            cur = nxt
+    return Path(os.path.normpath(str(cur)))
 
 
-def _atomic_write_file(path: Path, data: bytes, mode: int, sandbox_home: Path) -> None:
-    _ensure_outside_sandbox(path, sandbox_home)
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    _ensure_outside_sandbox(parent, sandbox_home)
-    if path.exists() or path.is_symlink():
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RouteTransactionError(f"refusing non-regular target file: {path}")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
+def _write_and_replace_pinned(
+    parent_fd: int,
+    resolved_parent: Path,
+    leaf_name: str,
+    data: bytes,
+    mode: int,
+) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{leaf_name}.", dir=str(resolved_parent))
+    tmp_base = Path(tmp_name).name
     try:
         os.fchmod(fd, mode)
         view = memoryview(data)
@@ -772,20 +831,119 @@ def _atomic_write_file(path: Path, data: bytes, mode: int, sandbox_home: Path) -
         os.fsync(fd)
         os.close(fd)
         fd = -1
-        os.replace(tmp_name, path)
+        os.replace(tmp_base, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
     except BaseException:
         if fd >= 0:
             os.close(fd)
         try:
-            os.unlink(tmp_name)
+            os.unlink(tmp_base, dir_fd=parent_fd)
         except OSError:
             pass
         raise
-    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    os.fsync(parent_fd)
+
+
+def _open_pinned_dir_fd(
+    directory: Path,
+    *,
+    create: bool,
+    mode: int | None,
+    expected_uids: tuple[int, ...],
+) -> tuple[int, Path]:
+    resolved = _resolve_root_owned_ancestors(directory)
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        os.fsync(dir_fd)
+        for part in resolved.parts[1:]:
+            if create:
+                try:
+                    os.mkdir(part, 0o700 if mode is None else mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            nxt_fd = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=cur_fd,
+            )
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in expected_uids:
+            raise RouteTransactionError(f"unsafe directory owner: {directory}")
+        if mode is not None:
+            os.fchmod(cur_fd, mode)
+        return cur_fd, resolved
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _read_bounded_regular_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_SOURCE_BYTES,
+    dir_fd: int | None = None,
+) -> bytes:
+    target = path.name if dir_fd is not None else str(path)
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        raise RouteTransactionError(f"cannot open regular file {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise RouteTransactionError(f"invalid or oversized regular file: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RouteTransactionError(f"file exceeded byte limit while reading: {path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
     finally:
-        os.close(dir_fd)
+        os.close(fd)
+
+
+def _ensure_trusted_dir(directory: Path, sandbox_home: Path, mode: int = 0o700) -> None:
+    _ensure_outside_sandbox(directory, sandbox_home)
+    try:
+        dir_fd, resolved = _open_pinned_dir_fd(
+            directory, create=True, mode=mode, expected_uids=(os.geteuid(),)
+        )
+    except OSError as exc:
+        raise RouteTransactionError(f"not a trusted directory: {directory} ({exc})") from exc
+    os.close(dir_fd)
+    _ensure_outside_sandbox(resolved, sandbox_home)
+
+
+def _atomic_write_file(path: Path, data: bytes, mode: int, sandbox_home: Path) -> None:
+    _ensure_outside_sandbox(path, sandbox_home)
+    euid = os.geteuid()
+    try:
+        parent_fd, resolved_parent = _open_pinned_dir_fd(
+            path.parent, create=True, mode=None, expected_uids=(0, euid)
+        )
+    except OSError as exc:
+        raise RouteTransactionError(f"unsafe parent directory for {path}: {exc}") from exc
+    try:
+        _ensure_outside_sandbox(resolved_parent, sandbox_home)
+        try:
+            st = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None and (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_uid != euid
+            or st.st_nlink != 1
+        ):
+            raise RouteTransactionError(f"refusing non-regular or unsafe target file: {path}")
+        _write_and_replace_pinned(parent_fd, resolved_parent, path.name, data, mode)
+    finally:
+        os.close(parent_fd)
 
 
 def render_user_socket_unit() -> str:
@@ -820,25 +978,89 @@ def render_user_service_unit() -> str:
     )
 
 
-def install_user_units(home: Path, sandbox_home: Path, script_src: Path) -> None:
+def _user_unit_targets(home: Path) -> dict[str, Path]:
+    unit_dir = home / _DIR_CONFIG / _DIR_SYSTEMD / "user"
+    return {
+        _KEY_BIN: home / _DIR_LOCAL / _KEY_BIN / _BIN_OC_DNS,
+        _KEY_SOCKET: unit_dir / USER_SOCKET_NAME,
+        _KEY_SERVICE: unit_dir / USER_SERVICE_NAME,
+    }
+
+
+def _user_receipt_path(home: Path, state_dir: Path | None) -> Path:
+    base = (home / _DIR_LOCAL / "share" / OC_DNS_DIR) if state_dir is None else state_dir
+    return base / "dns" / USER_RECEIPT_FILENAME
+
+
+def _load_user_units_receipt(receipt_path: Path, sandbox_home: Path) -> dict[str, set[str]] | None:
+    if not (receipt_path.exists() or receipt_path.is_symlink()):
+        return None
+    _ensure_outside_sandbox(receipt_path, sandbox_home)
+    try:
+        raw = _read_bounded_regular_nofollow(receipt_path, max_bytes=RECEIPT_LIMIT)
+        parsed = unique_json_loads(raw.decode(_ENC_UTF8))
+    except (OSError, ValueError) as exc:
+        raise RouteTransactionError(f"corrupt user DNS unit receipt JSON: {exc}") from exc
+    if not isinstance(parsed, dict) or parsed.get(_KEY_VERSION) != RECEIPT_VERSION:
+        raise RouteTransactionError("corrupt or unsupported user DNS unit receipt")
+    files = parsed.get(_KEY_FILES)
+    if not isinstance(files, dict) or set(files.keys()) != set(USER_UNIT_KEYS):
+        raise RouteTransactionError("corrupt user DNS unit receipt files map")
+    out: dict[str, set[str]] = {}
+    for key in USER_UNIT_KEYS:
+        digests = _require_valid_hex_digests(files[key], f"user_units.{key}")
+        if not digests:
+            raise RouteTransactionError(f"empty owned digest list for user DNS unit: {key}")
+        out[key] = digests
+    return out
+
+
+def _save_user_units_receipt(
+    receipt_path: Path,
+    owned: Mapping[str, set[str]],
+    sandbox_home: Path,
+) -> None:
+    record = {
+        _KEY_VERSION: RECEIPT_VERSION,
+        _KEY_FILES: {key: sorted(owned[key]) for key in USER_UNIT_KEYS},
+    }
+    save_receipt(receipt_path, record, sandbox_home)
+
+
+def install_user_units(
+    home: Path,
+    sandbox_home: Path,
+    script_src: Path,
+    *,
+    state_dir: Path | None = None,
+) -> None:
     _ensure_outside_sandbox(home, sandbox_home)
     _ensure_outside_sandbox(script_src, sandbox_home)
-    script_bytes = script_src.read_bytes()
-    bin_path = home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
-    unit_dir = home / _DIR_CONFIG / _DIR_SYSTEMD / "user"
-    _atomic_write_file(bin_path, script_bytes, 0o755, sandbox_home)
-    _atomic_write_file(
-        unit_dir / USER_SOCKET_NAME,
-        render_user_socket_unit().encode(_ENC_UTF8),
-        0o644,
-        sandbox_home,
-    )
-    _atomic_write_file(
-        unit_dir / USER_SERVICE_NAME,
-        render_user_service_unit().encode(_ENC_UTF8),
-        0o644,
-        sandbox_home,
-    )
+    script_bytes = _read_bounded_regular_nofollow(script_src)
+    targets = _user_unit_targets(home)
+    payloads: dict[str, tuple[bytes, int]] = {
+        _KEY_BIN: (script_bytes, 0o755),
+        _KEY_SOCKET: (render_user_socket_unit().encode(_ENC_UTF8), 0o644),
+        _KEY_SERVICE: (render_user_service_unit().encode(_ENC_UTF8), 0o644),
+    }
+    urec_path = _user_receipt_path(home, state_dir)
+    prior = _load_user_units_receipt(urec_path, sandbox_home)
+    for key in USER_UNIT_KEYS:
+        exists, cur_sha, _ = _check_regular_file_sha(targets[key])
+        if exists and (prior is None or cur_sha not in prior[key]):
+            raise RouteTransactionError(
+                f"refusing to overwrite unowned preexisting user DNS file: {targets[key]}"
+            )
+    in_flight = {
+        key: (set(prior[key]) if prior is not None else set()) | {sha256_bytes(payloads[key][0])}
+        for key in USER_UNIT_KEYS
+    }
+    _save_user_units_receipt(urec_path, in_flight, sandbox_home)
+    for key in USER_UNIT_KEYS:
+        data, mode = payloads[key]
+        _atomic_write_file(targets[key], data, mode, sandbox_home)
+    final_owned = {key: {sha256_bytes(payloads[key][0])} for key in USER_UNIT_KEYS}
+    _save_user_units_receipt(urec_path, final_owned, sandbox_home)
 
 
 # ---- Unprivileged pre-routing self-check (O_PATH + SO_PASSCRED SCM_CREDENTIALS) ----
@@ -929,21 +1151,8 @@ def _check_home_ancestor(cur: Path, owner_uid: int, private_owner: bool) -> bool
     return private_owner or (st.st_uid == owner_uid and (mode & 0o077) == 0)
 
 
-def _verify_trusted_oc_dns_script(home: Path, owner_uid: int, sandbox_home: Path) -> None:
-    if not home.is_absolute() or ".." in home.parts:
-        raise RouteTransactionError(f"invalid owner home: {home}")
-    cur = Path("/")
-    for part in home.parts[1:]:
-        nxt = cur / part
-        st = os.lstat(nxt)
-        if stat.S_ISLNK(st.st_mode):
-            if st.st_uid != 0:
-                raise RouteTransactionError(f"non-root symlink in home path: {nxt}")
-            target = Path(os.readlink(nxt))
-            cur = target if target.is_absolute() else (cur / target)
-            continue
-        cur = nxt
-    real_home = Path(os.path.normpath(str(cur)))
+def _verify_trusted_oc_dns_script(home: Path, owner_uid: int, sandbox_home: Path) -> Path:
+    real_home = _resolve_root_owned_ancestors(home)
     script_path = real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
     _ensure_outside_sandbox(script_path, sandbox_home)
     private_owner = False
@@ -959,6 +1168,17 @@ def _verify_trusted_oc_dns_script(home: Path, owner_uid: int, sandbox_home: Path
         or (st.st_mode & 0o022) != 0
     ):
         raise RouteTransactionError(f"unsafe oc-dns script: {script_path}")
+    return real_home
+
+
+def _verify_selfcheck_exe_inode(pdir: Path, exe_path: Path, expected_uid: int) -> None:
+    proc_st = os.stat(pdir / "exe")
+    host_st = os.stat(exe_path)
+    for label, st in (("process", proc_st), ("host", host_st)):
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_uid or (st.st_mode & 0o022) != 0:
+            raise RouteTransactionError(f"unsafe self-check {label} python binary: {exe_path}")
+    if (proc_st.st_dev, proc_st.st_ino) != (host_st.st_dev, host_st.st_ino):
+        raise RouteTransactionError(f"self-check responder exe inode mismatch: {exe_path}")
 
 
 def _verify_selfcheck_responder_proc(
@@ -978,15 +1198,16 @@ def _verify_selfcheck_responder_proc(
         exe_path = Path(os.readlink(pdir / "exe"))
         if exe_path.parent != Path("/usr/bin") or not exe_path.name.startswith("python3"):
             raise RouteTransactionError(f"untrusted self-check responder exe: {exe_path}")
-        exe_st = os.stat(exe_path)
-        if not stat.S_ISREG(exe_st.st_mode) or exe_st.st_uid != cfg.python_exe_uid or (exe_st.st_mode & 0o022) != 0:
-            raise RouteTransactionError(f"unsafe self-check python binary: {exe_path}")
+        _verify_selfcheck_exe_inode(pdir, exe_path, cfg.python_exe_uid)
+        real_home = _verify_trusted_oc_dns_script(cfg.home, cfg.owner_uid, cfg.sandbox_home)
+        allowed_scripts = {
+            str(cfg.home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
+            str(real_home / _DIR_LOCAL / "bin" / _BIN_OC_DNS),
+        }
         raw_cmd = (pdir / "cmdline").read_bytes()
         cmdline = [part.decode(_ENC_UTF8, "surrogateescape") for part in raw_cmd.rstrip(b"\x00").split(b"\x00")]
-        expected_script = cfg.home / _DIR_LOCAL / "bin" / _BIN_OC_DNS
-        if cmdline != [PYTHON_BIN, "-I", str(expected_script)]:
+        if len(cmdline) != 3 or cmdline[:2] != [PYTHON_BIN, "-I"] or cmdline[2] not in allowed_scripts:
             raise RouteTransactionError(f"self-check responder cmdline mismatch: {cmdline!r}")
-        _verify_trusted_oc_dns_script(cfg.home, cfg.owner_uid, cfg.sandbox_home)
         if not _pidfd_alive(pidfd):
             raise RouteTransactionError("self-check responder exited during verification")
     except OSError as exc:
@@ -1080,6 +1301,33 @@ def render_system_unit(
     ).encode(_ENC_UTF8)
 
 
+def _allowed_artifact_paths(route_paths: RoutePaths) -> dict[str, str]:
+    return {
+        _KEY_NM_CONF: str(route_paths.nm_conf_dir / NM_CONF_FILENAME),
+        _KEY_HELPER: str(route_paths.helper_path),
+        _KEY_UNIT: str(route_paths.unit_path),
+    }
+
+
+def _require_allowed_target_path(path_str: Any, allowed_paths: set[str], label: str) -> Path:
+    if not isinstance(path_str, str) or not path_str.startswith("/") or ".." in Path(path_str).parts:
+        raise RouteTransactionError(f"refusing invalid route target path for {label}: {path_str!r}")
+    if path_str not in allowed_paths:
+        raise RouteTransactionError(f"refusing disallowed route target path for {label}: {path_str}")
+    return Path(path_str)
+
+
+def _require_valid_hex_digests(digests: Any, label: str) -> set[str]:
+    if not isinstance(digests, (list, tuple, set)):
+        raise RouteTransactionError(f"corrupt digest list for {label}")
+    out: set[str] = set()
+    for item in digests:
+        if not isinstance(item, str) or not _SHA256_HEX_RE.fullmatch(item):
+            raise RouteTransactionError(f"invalid SHA-256 hex digest for {label}: {item!r}")
+        out.add(item)
+    return out
+
+
 def _check_regular_file_sha(path: Path) -> tuple[bool, str | None, bytes | None]:
     try:
         st = os.lstat(path)
@@ -1087,11 +1335,17 @@ def _check_regular_file_sha(path: Path) -> tuple[bool, str | None, bytes | None]
         return False, None, None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RouteTransactionError(f"refusing non-regular or symlinked file: {path}")
-    data = path.read_bytes()
+    data = _read_bounded_regular_nofollow(path)
     return True, sha256_bytes(data), data
 
 
-def _validate_artifact_entry(entry: Any, key: str, *, allow_existed_before: bool) -> None:
+def _validate_artifact_entry(
+    entry: Any,
+    key: str,
+    *,
+    allow_existed_before: bool,
+    allowed_paths: Mapping[str, str],
+) -> None:
     if not isinstance(entry, dict):
         raise RouteTransactionError(f"corrupt receipt artifact entry: {key}")
     path = entry.get(_KEY_PATH)
@@ -1102,23 +1356,47 @@ def _validate_artifact_entry(entry: Any, key: str, *, allow_existed_before: bool
         raise RouteTransactionError(f"corrupt receipt boolean for {key}")
     if key == _KEY_NM_CONF and path is None and digest is None:
         return
-    if not isinstance(path, str) or not path.startswith("/") or not isinstance(digest, str) or len(digest) != 64:
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or ".." in Path(path).parts
+        or path != allowed_paths[key]
+        or not isinstance(digest, str)
+        or not _SHA256_HEX_RE.fullmatch(digest)
+    ):
         raise RouteTransactionError(f"corrupt receipt path/hash for {key}")
 
 
-def _validate_artifact_map(mapping: Any, label: str, *, allow_existed_before: bool) -> None:
+def _validate_artifact_map(
+    mapping: Any,
+    label: str,
+    *,
+    allow_existed_before: bool,
+    allowed_paths: Mapping[str, str],
+) -> None:
     if not isinstance(mapping, dict) or set(mapping.keys()) != set(ARTIFACT_KEYS):
         raise RouteTransactionError(f"corrupt receipt {label}")
     for key in ARTIFACT_KEYS:
-        _validate_artifact_entry(mapping[key], key, allow_existed_before=allow_existed_before)
+        _validate_artifact_entry(
+            mapping[key],
+            key,
+            allow_existed_before=allow_existed_before,
+            allowed_paths=allowed_paths,
+        )
 
 
-def _validate_receipt_schema(data: Any) -> dict[str, Any]:
+def _validate_receipt_schema(data: Any, *, route_paths: RoutePaths = RoutePaths()) -> dict[str, Any]:
     if not isinstance(data, dict) or data.get(_KEY_VERSION) != RECEIPT_VERSION:
         raise RouteTransactionError("corrupt or unsupported DNS route receipt")
+    allowed_paths = _allowed_artifact_paths(route_paths)
     state = data.get(_KEY_STATE)
     if state == _STATE_INSTALLED:
-        _validate_artifact_map(data.get(_KEY_ARTIFACTS), _KEY_ARTIFACTS, allow_existed_before=False)
+        _validate_artifact_map(
+            data.get(_KEY_ARTIFACTS),
+            _KEY_ARTIFACTS,
+            allow_existed_before=False,
+            allowed_paths=allowed_paths,
+        )
         return data
     if state != _STATE_PENDING:
         raise RouteTransactionError(f"unknown DNS route receipt state: {state!r}")
@@ -1126,16 +1404,34 @@ def _validate_receipt_schema(data: Any) -> dict[str, Any]:
         raise RouteTransactionError("corrupt pending receipt operation")
     prev = data.get(_KEY_PREV_ARTIFACTS)
     if prev is not None:
-        _validate_artifact_map(prev, _KEY_PREV_ARTIFACTS, allow_existed_before=False)
+        _validate_artifact_map(
+            prev,
+            _KEY_PREV_ARTIFACTS,
+            allow_existed_before=False,
+            allowed_paths=allowed_paths,
+        )
     _validate_artifact_map(
-        data.get(_KEY_INTENDED_ARTIFACTS), _KEY_INTENDED_ARTIFACTS, allow_existed_before=True
+        data.get(_KEY_INTENDED_ARTIFACTS),
+        _KEY_INTENDED_ARTIFACTS,
+        allow_existed_before=True,
+        allowed_paths=allowed_paths,
     )
-    if not isinstance(data.get(_KEY_RETAINED_HASHES), dict):
+    retained = data.get(_KEY_RETAINED_HASHES)
+    if not isinstance(retained, dict):
         raise RouteTransactionError("corrupt pending retained_hashes")
+    for key, values in retained.items():
+        if key not in ARTIFACT_KEYS:
+            raise RouteTransactionError(f"unknown retained_hashes key: {key!r}")
+        _require_valid_hex_digests(values, f"retained_hashes.{key}")
     return data
 
 
-def load_receipt(receipt_path: Path, sandbox_home: Path) -> dict[str, Any] | None:
+def load_receipt(
+    receipt_path: Path,
+    sandbox_home: Path,
+    *,
+    route_paths: RoutePaths = RoutePaths(),
+) -> dict[str, Any] | None:
     _ensure_outside_sandbox(receipt_path, sandbox_home)
     try:
         st = os.lstat(receipt_path)
@@ -1144,10 +1440,11 @@ def load_receipt(receipt_path: Path, sandbox_home: Path) -> dict[str, Any] | Non
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > RECEIPT_LIMIT:
         raise RouteTransactionError(f"invalid DNS route receipt file: {receipt_path}")
     try:
-        parsed = unique_json_loads(receipt_path.read_text(encoding=_ENC_UTF8))
+        raw = _read_bounded_regular_nofollow(receipt_path, max_bytes=RECEIPT_LIMIT)
+        parsed = unique_json_loads(raw.decode(_ENC_UTF8))
     except (OSError, ValueError) as exc:
         raise RouteTransactionError(f"corrupt DNS route receipt JSON: {exc}") from exc
-    return _validate_receipt_schema(parsed)
+    return _validate_receipt_schema(parsed, route_paths=route_paths)
 
 
 def save_receipt(receipt_path: Path, receipt: dict[str, Any], sandbox_home: Path) -> None:
@@ -1238,9 +1535,12 @@ def _get_fdstore_count(runner: Callable[..., subprocess.CompletedProcess[bytes]]
         runner=runner,
     )
     if res.returncode != 0:
-        return 0
+        err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
+        raise RouteTransactionError(f"cannot inspect {UNIT_NAME} NFileDescriptorStore (rc={res.returncode}): {err}")
     raw = res.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip()
-    return int(raw) if raw.isdigit() else 0
+    if not _ASCII_DIGITS_RE.fullmatch(raw):
+        raise RouteTransactionError(f"malformed {UNIT_NAME} NFileDescriptorStore output: {raw!r}")
+    return int(raw)
 
 
 def _verify_live_route_stage4(
@@ -1252,7 +1552,11 @@ def _verify_live_route_stage4(
     act = _run_cmd([SYSTEMCTL_BIN, _SC_IS_ACTIVE, UNIT_NAME], runner=runner)
     if act.returncode != 0 or act.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip() != _SC_ACTIVE:
         return False
-    if _get_fdstore_count(runner) != 2:
+    try:
+        fdstore_count = _get_fdstore_count(runner)
+    except RouteTransactionError:
+        return False
+    if fdstore_count != 2:
         return False
     link_res = _run_cmd([IP_BIN, "-j", "-d", "link", "show", "dev", LINK_NAME], runner=runner)
     if link_res.returncode != 0:
@@ -1356,8 +1660,10 @@ def _build_pending_record(
     prev: dict[str, dict[str, Any]] | None,
     intended: dict[str, dict[str, Any]],
     retained: dict[str, list[str]],
+    *,
+    prev_bind: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
-    return {
+    record: dict[str, Any] = {
         _KEY_VERSION: RECEIPT_VERSION,
         _KEY_STATE: _STATE_PENDING,
         _KEY_OPERATION: operation,
@@ -1370,6 +1676,10 @@ def _build_pending_record(
         _KEY_INTENDED_ARTIFACTS: intended,
         _KEY_RETAINED_HASHES: retained,
     }
+    if prev_bind is not None:
+        record[_KEY_PREV_BIND_ADDR] = prev_bind[0]
+        record[_KEY_PREV_BIND_PORT] = prev_bind[1]
+    return record
 
 
 def _check_fresh_targets_absent(
@@ -1408,6 +1718,20 @@ def _check_new_update_targets(
             raise RouteTransactionError(f"refusing update over untracked {intended[key][_KEY_PATH]}")
 
 
+def _extract_prev_bind(existing: dict[str, Any]) -> tuple[str, int] | None:
+    if existing[_KEY_STATE] == _STATE_INSTALLED:
+        addr = existing.get(_KEY_BIND_ADDR)
+        port = existing.get(_KEY_BIND_PORT)
+        if isinstance(addr, str) and isinstance(port, int) and not isinstance(port, bool):
+            return addr, port
+        return None
+    addr = existing.get(_KEY_PREV_BIND_ADDR)
+    port = existing.get(_KEY_PREV_BIND_PORT)
+    if isinstance(addr, str) and isinstance(port, int) and not isinstance(port, bool):
+        return addr, port
+    return None
+
+
 def prepare_pending_transaction(
     receipt_path: Path,
     backup_dir: Path,
@@ -1418,7 +1742,7 @@ def prepare_pending_transaction(
     options: RouteOptions = RouteOptions(),
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> dict[str, Any]:
-    existing = load_receipt(receipt_path, sandbox_home)
+    existing = load_receipt(receipt_path, sandbox_home, route_paths=options.route_paths)
     empty_retained = {key: [] for key in ARTIFACT_KEYS}
     if existing is None:
         _check_fresh_targets_absent(intended, runner)
@@ -1427,7 +1751,15 @@ def prepare_pending_transaction(
         prev = existing[_KEY_ARTIFACTS]
         _snapshot_prior_backups(prev, backup_dir, sandbox_home)
         _check_new_update_targets(prev, intended)
-        pending = _build_pending_record(_OP_UPDATE, owner_uid, options, prev, intended, empty_retained)
+        pending = _build_pending_record(
+            _OP_UPDATE,
+            owner_uid,
+            options,
+            prev,
+            intended,
+            empty_retained,
+            prev_bind=_extract_prev_bind(existing),
+        )
     else:
         retained = _verify_resume_disk_state(existing, intended)
         norm_intended = _normalize_resumed_intended(existing[_KEY_PREV_ARTIFACTS], intended)
@@ -1438,6 +1770,7 @@ def prepare_pending_transaction(
             existing[_KEY_PREV_ARTIFACTS],
             norm_intended,
             retained,
+            prev_bind=_extract_prev_bind(existing),
         )
     save_receipt(receipt_path, pending, sandbox_home)
     return pending
@@ -1457,53 +1790,74 @@ def _load_verified_backups(
         bpath = backup_dir / key
         if not bpath.is_file() or bpath.is_symlink():
             continue
-        data = bpath.read_bytes()
+        data = _read_bounded_regular_nofollow(bpath)
         if sha256_bytes(data) == entry[_KEY_SHA256]:
             out[key] = base64.b64encode(data).decode(_ENC_ASCII)
     return out
 
 
-def _priv_atomic_write(path: Path, data: bytes, mode: int, allowed_hashes: set[str]) -> None:
+def _priv_atomic_write(
+    path: Path,
+    data: bytes,
+    mode: int,
+    allowed_hashes: set[str],
+    *,
+    allowed_paths: set[str] | None = None,
+) -> None:
+    if allowed_paths is not None:
+        _require_allowed_target_path(str(path), allowed_paths, "write")
     try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        st = None
-    if st is not None:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RouteTransactionError(f"refusing non-regular target: {path}")
-        if sha256_bytes(path.read_bytes()) not in allowed_hashes:
-            raise RouteTransactionError(f"refusing to overwrite unowned file: {path}")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        parent_fd, resolved_parent = _open_pinned_dir_fd(
+            path.parent, create=False, mode=None, expected_uids=(0, os.geteuid())
+        )
+    except OSError as exc:
+        raise RouteTransactionError(f"unsafe privileged parent directory for {path}: {exc}") from exc
     try:
-        os.fchmod(fd, mode)
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.replace(tmp_name, path)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            st = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RouteTransactionError(f"refusing non-regular target: {path}")
+            existing_bytes = _read_bounded_regular_nofollow(path, dir_fd=parent_fd)
+            if sha256_bytes(existing_bytes) not in allowed_hashes:
+                raise RouteTransactionError(f"refusing to overwrite unowned file: {path}")
+        _write_and_replace_pinned(parent_fd, resolved_parent, path.name, data, mode)
+    finally:
+        os.close(parent_fd)
 
 
-def _priv_remove_owned(path: Path, allowed_hashes: set[str]) -> None:
+def _priv_remove_owned(
+    path: Path,
+    allowed_hashes: set[str],
+    *,
+    allowed_paths: set[str] | None = None,
+) -> None:
+    if allowed_paths is not None:
+        _require_allowed_target_path(str(path), allowed_paths, "remove")
     try:
-        st = os.lstat(path)
+        parent_fd, _resolved_parent = _open_pinned_dir_fd(
+            path.parent, create=False, mode=None, expected_uids=(0, os.geteuid())
+        )
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise RouteTransactionError(f"refusing to remove non-regular file: {path}")
-    if sha256_bytes(path.read_bytes()) not in allowed_hashes:
-        raise RouteTransactionError(f"refusing to remove externally modified file: {path}")
-    path.unlink()
+    except OSError as exc:
+        raise RouteTransactionError(f"unsafe privileged parent directory for {path}: {exc}") from exc
+    try:
+        try:
+            st = os.lstat(path.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise RouteTransactionError(f"refusing to remove non-regular file: {path}")
+        existing_bytes = _read_bounded_regular_nofollow(path, dir_fd=parent_fd)
+        if sha256_bytes(existing_bytes) not in allowed_hashes:
+            raise RouteTransactionError(f"refusing to remove externally modified file: {path}")
+        os.unlink(path.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def _priv_reload_nm_if_active(runner: Callable[..., subprocess.CompletedProcess[bytes]]) -> None:
@@ -1532,6 +1886,8 @@ def _priv_restore_one_artifact(
     i_entry: dict[str, Any],
     allowed: set[str],
     backups: Mapping[str, Any],
+    *,
+    allowed_paths: set[str],
 ) -> None:
     mode = 0o755 if key == _KEY_HELPER else 0o644
     if p_entry[_KEY_EXISTED] and p_entry[_KEY_PATH] is not None:
@@ -1541,57 +1897,103 @@ def _priv_restore_one_artifact(
         raw = base64.b64decode(b64)
         if sha256_bytes(raw) != p_entry[_KEY_SHA256]:
             raise RouteTransactionError(f"backup digest mismatch during rollback of {key}")
-        _priv_atomic_write(Path(p_entry[_KEY_PATH]), raw, mode, allowed)
+        _priv_atomic_write(Path(p_entry[_KEY_PATH]), raw, mode, allowed, allowed_paths=allowed_paths)
         return
     if i_entry[_KEY_PATH] is not None:
-        _priv_remove_owned(Path(i_entry[_KEY_PATH]), allowed)
+        _priv_remove_owned(Path(i_entry[_KEY_PATH]), allowed, allowed_paths=allowed_paths)
 
 
 def _priv_rollback_apply(
     payload: dict[str, Any],
     runner: Callable[..., subprocess.CompletedProcess[bytes]],
+    *,
+    route_paths: RoutePaths = RoutePaths(),
 ) -> None:
+    allowed_map = _allowed_artifact_paths(route_paths)
     prev = payload[_KEY_PREV_ARTIFACTS]
     intended = payload[_KEY_INTENDED_ARTIFACTS]
-    owned_map = {k: set(v) for k, v in payload[_KEY_OWNED_HASHES].items()}
+    owned_map = {k: _require_valid_hex_digests(v, f"rollback.{k}") for k, v in payload[_KEY_OWNED_HASHES].items()}
     backups = payload["backups_b64"]
     if prev is None:
         _priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
         for key in ARTIFACT_KEYS:
             path_str = intended[key][_KEY_PATH]
             if path_str is not None:
-                _priv_remove_owned(Path(path_str), owned_map[key])
+                _priv_remove_owned(Path(path_str), owned_map[key], allowed_paths={allowed_map[key]})
         _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
         _priv_reload_nm_if_active(runner)
         return
     _priv_stop_and_clear_fdstore(runner, clear_fdstore=False)
     for key in ARTIFACT_KEYS:
-        _priv_restore_one_artifact(key, prev[key], intended[key], owned_map[key], backups)
+        _priv_restore_one_artifact(
+            key,
+            prev[key],
+            intended[key],
+            owned_map[key],
+            backups,
+            allowed_paths={allowed_map[key]},
+        )
     _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
     _priv_reload_nm_if_active(runner)
     _run_cmd([SYSTEMCTL_BIN, "enable", _SC_NOW, UNIT_NAME], runner=runner)
 
 
+def _validate_apply_payload(
+    payload: Any,
+    route_paths: RoutePaths,
+) -> tuple[dict[str, str], dict[str, Any], dict[str, Any] | None, dict[str, set[str]]]:
+    if not isinstance(payload, dict):
+        raise RouteTransactionError("corrupt privileged apply payload")
+    allowed_map = _allowed_artifact_paths(route_paths)
+    intended = payload.get(_KEY_INTENDED_ARTIFACTS)
+    _validate_artifact_map(intended, _KEY_INTENDED_ARTIFACTS, allow_existed_before=True, allowed_paths=allowed_map)
+    prev = payload.get(_KEY_PREV_ARTIFACTS)
+    if prev is not None:
+        _validate_artifact_map(prev, _KEY_PREV_ARTIFACTS, allow_existed_before=False, allowed_paths=allowed_map)
+    raw_owned = payload.get(_KEY_OWNED_HASHES)
+    if not isinstance(raw_owned, dict) or set(raw_owned.keys()) != set(ARTIFACT_KEYS):
+        raise RouteTransactionError("corrupt privileged owned_hashes")
+    owned_map = {k: _require_valid_hex_digests(raw_owned[k], f"apply.{k}") for k in ARTIFACT_KEYS}
+    return allowed_map, intended, prev, owned_map
+
+
 def privileged_apply_payload(
     payload: dict[str, Any],
     *,
+    route_paths: RoutePaths = RoutePaths(),
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> None:
-    intended = payload[_KEY_INTENDED_ARTIFACTS]
-    prev = payload[_KEY_PREV_ARTIFACTS]
-    owned_map = {k: set(v) for k, v in payload[_KEY_OWNED_HASHES].items()}
+    allowed_map, intended, prev, owned_map = _validate_apply_payload(payload, route_paths)
     targets_b64 = payload["targets_b64"]
     bind_addr = payload[_KEY_BIND_ADDR]
     bind_port = int(payload[_KEY_BIND_PORT])
     try:
         if intended[_KEY_NM_CONF][_KEY_PATH] is not None:
             nm_bytes = base64.b64decode(targets_b64[_KEY_NM_CONF])
-            _priv_atomic_write(Path(intended[_KEY_NM_CONF][_KEY_PATH]), nm_bytes, 0o644, owned_map[_KEY_NM_CONF])
+            _priv_atomic_write(
+                Path(intended[_KEY_NM_CONF][_KEY_PATH]),
+                nm_bytes,
+                0o644,
+                owned_map[_KEY_NM_CONF],
+                allowed_paths={allowed_map[_KEY_NM_CONF]},
+            )
             _priv_reload_nm_if_active(runner)
         helper_bytes = base64.b64decode(targets_b64[_KEY_HELPER])
         unit_bytes = base64.b64decode(targets_b64[_KEY_UNIT])
-        _priv_atomic_write(Path(intended[_KEY_HELPER][_KEY_PATH]), helper_bytes, 0o755, owned_map[_KEY_HELPER])
-        _priv_atomic_write(Path(intended[_KEY_UNIT][_KEY_PATH]), unit_bytes, 0o644, owned_map[_KEY_UNIT])
+        _priv_atomic_write(
+            Path(intended[_KEY_HELPER][_KEY_PATH]),
+            helper_bytes,
+            0o755,
+            owned_map[_KEY_HELPER],
+            allowed_paths={allowed_map[_KEY_HELPER]},
+        )
+        _priv_atomic_write(
+            Path(intended[_KEY_UNIT][_KEY_PATH]),
+            unit_bytes,
+            0o644,
+            owned_map[_KEY_UNIT],
+            allowed_paths={allowed_map[_KEY_UNIT]},
+        )
         dr = _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
         if dr.returncode != 0:
             raise RouteTransactionError("systemctl daemon-reload failed")
@@ -1604,7 +2006,7 @@ def privileged_apply_payload(
             raise RouteTransactionError("Stage 4 verification failed for split-DNS route")
     except Exception as exc:
         try:
-            _priv_rollback_apply(payload, runner)
+            _priv_rollback_apply(payload, runner, route_paths=route_paths)
         except Exception:
             pass
         if isinstance(exc, RouteTransactionError):
@@ -1615,12 +2017,23 @@ def privileged_apply_payload(
 def privileged_teardown_payload(
     payload: dict[str, Any],
     *,
+    route_paths: RoutePaths = RoutePaths(),
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
 ) -> None:
+    if not isinstance(payload, dict) or not isinstance(payload.get(_KEY_REMOVALS), list):
+        raise RouteTransactionError("corrupt privileged teardown payload")
+    allowed_set = set(_allowed_artifact_paths(route_paths).values())
+    validated: list[tuple[Path, set[str]]] = []
+    for item in payload[_KEY_REMOVALS]:
+        if not isinstance(item, dict):
+            raise RouteTransactionError("corrupt privileged teardown entry")
+        target = _require_allowed_target_path(item.get(_KEY_PATH), allowed_set, "teardown")
+        hashes = _require_valid_hex_digests(item.get(_KEY_OWNED_HASHES), f"teardown.{target.name}")
+        validated.append((target, hashes))
     _priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
     _run_cmd([SYSTEMCTL_BIN, "disable", UNIT_NAME], runner=runner)
-    for item in payload["removals"]:
-        _priv_remove_owned(Path(item[_KEY_PATH]), set(item[_KEY_OWNED_HASHES]))
+    for target, hashes in validated:
+        _priv_remove_owned(target, hashes, allowed_paths=allowed_set)
     _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
     _priv_reload_nm_if_active(runner)
 
@@ -1650,13 +2063,20 @@ def _matches_previous_state(pending: dict[str, Any]) -> bool:
     return all(_one_artifact_matches_prev(prev[key], intended[key]) for key in ARTIFACT_KEYS)
 
 
-def _build_installed_record(pending: dict[str, Any], artifacts: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _build_installed_record(
+    pending: dict[str, Any],
+    artifacts: dict[str, dict[str, Any]],
+    *,
+    use_previous_bind: bool = False,
+) -> dict[str, Any]:
+    bind_addr = pending.get(_KEY_PREV_BIND_ADDR, pending[_KEY_BIND_ADDR]) if use_previous_bind else pending[_KEY_BIND_ADDR]
+    bind_port = pending.get(_KEY_PREV_BIND_PORT, pending[_KEY_BIND_PORT]) if use_previous_bind else pending[_KEY_BIND_PORT]
     return {
         _KEY_VERSION: RECEIPT_VERSION,
         _KEY_STATE: _STATE_INSTALLED,
         _KEY_OWNER_UID: pending[_KEY_OWNER_UID],
-        _KEY_BIND_ADDR: pending[_KEY_BIND_ADDR],
-        _KEY_BIND_PORT: pending[_KEY_BIND_PORT],
+        _KEY_BIND_ADDR: bind_addr,
+        _KEY_BIND_PORT: bind_port,
         _KEY_LINK_NAME: pending[_KEY_LINK_NAME],
         _KEY_LINK_ALIAS: pending[_KEY_LINK_ALIAS],
         _KEY_ARTIFACTS: artifacts,
@@ -1674,7 +2094,15 @@ def reconcile_failed_transaction(
     """Reconcile failed apply/update; return True if cleanly rolled back, False if pending retained."""
     prev = pending[_KEY_PREV_ARTIFACTS]
     if prev is None:
-        if _matches_previous_state(pending) and _inspect_link_absent(runner) and _get_fdstore_count(runner) == 0:
+        try:
+            clean_rollback = (
+                _matches_previous_state(pending)
+                and _inspect_link_absent(runner)
+                and _get_fdstore_count(runner) == 0
+            )
+        except RouteTransactionError:
+            return False
+        if clean_rollback:
             try:
                 receipt_path.unlink()
             except FileNotFoundError:
@@ -1682,7 +2110,7 @@ def reconcile_failed_transaction(
             return True
         return False
     if _matches_previous_state(pending):
-        save_receipt(receipt_path, _build_installed_record(pending, prev), sandbox_home)
+        save_receipt(receipt_path, _build_installed_record(pending, prev, use_previous_bind=True), sandbox_home)
         shutil.rmtree(backup_dir, ignore_errors=True)
         return True
     return False
@@ -1708,10 +2136,34 @@ def commit_installed_transaction(
     return installed
 
 
-def _select_elevator() -> list[str]:
+def _select_elevators() -> list[list[str]]:
+    elevators: list[list[str]] = []
     if Path(PKEXEC_BIN).is_file():
-        return [PKEXEC_BIN]
-    return [SUDO_BIN]
+        elevators.append([PKEXEC_BIN])
+    if Path(SUDO_BIN).is_file() or not elevators:
+        elevators.append([SUDO_BIN])
+    return elevators
+
+
+def _select_elevator() -> list[str]:
+    return _select_elevators()[0]
+
+
+def _run_elevated_cmd(
+    argv: Sequence[str],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    elevator: Sequence[str] | None = None,
+    stdin_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    prefixes = [list(elevator)] if elevator is not None else _select_elevators()
+    last_res = subprocess.CompletedProcess(list(argv), 1, b"", b"")
+    for prefix in prefixes:
+        res = _run_cmd([*prefix, *argv], runner=runner, timeout=_ELEVATED_TIMEOUT, stdin_bytes=stdin_bytes)
+        if res.returncode == 0:
+            return res
+        last_res = res
+    return last_res
 
 
 def _run_elevated_python(
@@ -1720,17 +2172,17 @@ def _run_elevated_python(
     *,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     elevator: Sequence[str] | None = None,
+    script_path: Path | None = None,
 ) -> None:
-    self_src = Path(__file__).read_text(encoding=_ENC_UTF8)
-    encoded = base64.b64encode(json.dumps(payload).encode(_ENC_UTF8)).decode(_ENC_ASCII)
-    fn_name = "privileged_apply_payload" if action == "apply" else "privileged_teardown_payload"
-    script = (
-        f"{self_src}\n"
-        f"_OC_PAYLOAD = json.loads(base64.b64decode({encoded!r}).decode('utf-8'))\n"
-        f"{fn_name}(_OC_PAYLOAD)\n"
-    ).encode(_ENC_UTF8)
-    prefix = list(_select_elevator() if elevator is None else elevator)
-    res = _run_cmd([*prefix, PYTHON_BIN, "-I", "-"], runner=runner, timeout=30.0, stdin_bytes=script)
+    subcmd = _CMD_PRIV_APPLY if action == "apply" else _CMD_PRIV_TEARDOWN
+    target_script = Path(__file__).resolve() if script_path is None else script_path
+    payload_bytes = json.dumps(payload).encode(_ENC_UTF8)
+    res = _run_elevated_cmd(
+        [PYTHON_BIN, "-I", str(target_script), subcmd],
+        runner=runner,
+        elevator=elevator,
+        stdin_bytes=payload_bytes,
+    )
     if res.returncode != 0:
         err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
         raise RouteTransactionError(f"privileged {action} failed (rc={res.returncode}): {err}")
@@ -1763,7 +2215,7 @@ def ensure_route(
 ) -> str:
     verify_user_responder(verify_cfg, runner=runner, pidfd_opener=pidfd_opener)
     _ensure_outside_sandbox(helper_src, verify_cfg.sandbox_home)
-    helper_bytes = helper_src.read_bytes()
+    helper_bytes = _read_bounded_regular_nofollow(helper_src)
     dns_dir = state_dir / "dns"
     receipt_path = dns_dir / RECEIPT_FILENAME
     backup_dir = dns_dir / BACKUP_DIRNAME
@@ -1774,12 +2226,11 @@ def ensure_route(
         bind_port=options.bind_port,
         route_paths=options.route_paths,
     )
-    existing = load_receipt(receipt_path, verify_cfg.sandbox_home)
+    existing = load_receipt(receipt_path, verify_cfg.sandbox_home, route_paths=options.route_paths)
     if existing is not None and _installed_matches_intended(existing, intended):
         if _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner):
             return "already-active"
-        prefix = _select_elevator()
-        res = _run_cmd([*prefix, SYSTEMCTL_BIN, "start", UNIT_NAME], runner=runner, timeout=30.0)
+        res = _run_elevated_cmd([SYSTEMCTL_BIN, "start", UNIT_NAME], runner=runner)
         if res.returncode != 0 or not _verify_live_route_stage4(options.bind_addr, options.bind_port, runner=runner):
             raise RouteTransactionError(f"failed to reactivate {UNIT_NAME}")
         return "reactivated"
@@ -1799,7 +2250,7 @@ def ensure_route(
     )
     payload = {
         _KEY_PREV_ARTIFACTS: prev,
-        _KEY_INTENDED_ARTIFACTS: intended,
+        _KEY_INTENDED_ARTIFACTS: pending[_KEY_INTENDED_ARTIFACTS],
         _KEY_OWNED_HASHES: {k: sorted(owned_hashes_for_key(pending, k)) for k in ARTIFACT_KEYS},
         "targets_b64": {k: base64.b64encode(v).decode(_ENC_ASCII) for k, v in byte_map.items()},
         "backups_b64": _load_verified_backups(prev, backup_dir),
@@ -1821,22 +2272,32 @@ def ensure_route(
     return _STATE_INSTALLED
 
 
-def _collect_teardown_removals(receipt: dict[str, Any]) -> list[dict[str, Any]]:
+def _receipt_artifact_sources(receipt: dict[str, Any]) -> list[dict[str, Any]]:
+    if receipt[_KEY_STATE] == _STATE_INSTALLED:
+        return [receipt[_KEY_ARTIFACTS]]
+    sources: list[dict[str, Any]] = []
+    if receipt[_KEY_PREV_ARTIFACTS] is not None:
+        sources.append(receipt[_KEY_PREV_ARTIFACTS])
+    sources.append(receipt[_KEY_INTENDED_ARTIFACTS])
+    return sources
+
+
+def _collect_teardown_removals(
+    receipt: dict[str, Any],
+    *,
+    route_paths: RoutePaths = RoutePaths(),
+) -> list[dict[str, Any]]:
+    allowed_map = _allowed_artifact_paths(route_paths)
     removals: list[dict[str, Any]] = []
     seen: set[str] = set()
-    sources: list[dict[str, Any]] = []
-    if receipt[_KEY_STATE] == _STATE_INSTALLED:
-        sources.append(receipt[_KEY_ARTIFACTS])
-    else:
-        if receipt[_KEY_PREV_ARTIFACTS] is not None:
-            sources.append(receipt[_KEY_PREV_ARTIFACTS])
-        sources.append(receipt[_KEY_INTENDED_ARTIFACTS])
+    sources = _receipt_artifact_sources(receipt)
     for key in ARTIFACT_KEYS:
         allowed = owned_hashes_for_key(receipt, key)
         for src in sources:
             path_str = src[key][_KEY_PATH]
             if path_str is None or path_str in seen:
                 continue
+            _require_allowed_target_path(path_str, {allowed_map[key]}, f"teardown.{key}")
             seen.add(path_str)
             exists, digest, _ = _check_regular_file_sha(Path(path_str))
             if exists and digest not in allowed:
@@ -1847,27 +2308,83 @@ def _collect_teardown_removals(receipt: dict[str, Any]) -> list[dict[str, Any]]:
     return removals
 
 
+def _unlink_owned_regular_pinned(target: Path, owned_hashes: set[str], sandbox_home: Path) -> None:
+    _ensure_outside_sandbox(target, sandbox_home)
+    euid = os.geteuid()
+    try:
+        parent_fd, resolved_parent = _open_pinned_dir_fd(
+            target.parent, create=False, mode=None, expected_uids=(0, euid)
+        )
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RouteTransactionError(f"unsafe user parent directory for {target}: {exc}") from exc
+    try:
+        _ensure_outside_sandbox(resolved_parent, sandbox_home)
+        try:
+            st = os.lstat(target.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != euid:
+            raise RouteTransactionError(f"refusing to remove unsafe user DNS file: {target}")
+        existing = _read_bounded_regular_nofollow(target, dir_fd=parent_fd)
+        if sha256_bytes(existing) not in owned_hashes:
+            raise RouteTransactionError(f"refusing to remove externally modified user DNS file: {target}")
+        os.unlink(target.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _systemctl_user_cleanup(
+    args: Sequence[str],
+    *,
+    allow_absent: bool,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> None:
+    res = _run_cmd([SYSTEMCTL_BIN, _SC_USER, *args], runner=runner)
+    if res.returncode == 0:
+        return
+    err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
+    low = err.lower()
+    if allow_absent and ("does not exist" in low or "not loaded" in low or "no such file" in low):
+        return
+    raise RouteTransactionError(f"systemctl --user {' '.join(args)} failed (rc={res.returncode}): {err}")
+
+
 def _remove_user_dns_units(
+    state_dir: Path,
     home: Path,
     sandbox_home: Path,
     *,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
-) -> None:
-    _run_cmd([SYSTEMCTL_BIN, _SC_USER, "disable", _SC_NOW, USER_SOCKET_NAME], runner=runner)
-    _run_cmd([SYSTEMCTL_BIN, _SC_USER, "stop", USER_SERVICE_NAME], runner=runner)
-    for target in (
-        home / _DIR_CONFIG / _DIR_SYSTEMD / "user" / USER_SOCKET_NAME,
-        home / _DIR_CONFIG / _DIR_SYSTEMD / "user" / USER_SERVICE_NAME,
-        home / _DIR_LOCAL / "bin" / _BIN_OC_DNS,
-    ):
-        _ensure_outside_sandbox(target, sandbox_home)
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            target.unlink()
-    _run_cmd([SYSTEMCTL_BIN, _SC_USER, _SC_DAEMON_RELOAD], runner=runner)
+) -> bool:
+    targets = _user_unit_targets(home)
+    urec_path = _user_receipt_path(home, state_dir)
+    owned = _load_user_units_receipt(urec_path, sandbox_home)
+    if owned is None:
+        for key in USER_UNIT_KEYS:
+            if _path_present(str(targets[key])):
+                raise RouteTransactionError(
+                    f"untracked user DNS file present without ownership receipt: {targets[key]}"
+                )
+        return False
+    for key in USER_UNIT_KEYS:
+        exists, cur_sha, _ = _check_regular_file_sha(targets[key])
+        if exists and cur_sha not in owned[key]:
+            raise RouteTransactionError(
+                f"refusing teardown: user DNS file was modified externally: {targets[key]}"
+            )
+    _systemctl_user_cleanup(["disable", _SC_NOW, USER_SOCKET_NAME], allow_absent=True, runner=runner)
+    _systemctl_user_cleanup(["stop", USER_SERVICE_NAME], allow_absent=True, runner=runner)
+    for key in (_KEY_SOCKET, _KEY_SERVICE, _KEY_BIN):
+        _unlink_owned_regular_pinned(targets[key], owned[key], sandbox_home)
+    _systemctl_user_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)
+    try:
+        urec_path.unlink()
+    except FileNotFoundError:
+        pass
+    return True
 
 
 def _verify_all_absent_without_receipt(
@@ -1893,33 +2410,45 @@ def teardown_route(
     dns_dir = state_dir / "dns"
     receipt_path = dns_dir / RECEIPT_FILENAME
     backup_dir = dns_dir / BACKUP_DIRNAME
-    receipt = load_receipt(receipt_path, sandbox_home)
+    receipt = load_receipt(receipt_path, sandbox_home, route_paths=route_paths)
     if receipt is None:
         _verify_all_absent_without_receipt(route_paths, runner)
-        _remove_user_dns_units(home, sandbox_home, runner=runner)
-        return "absent"
-    removals = _collect_teardown_removals(receipt)
+        removed_user = _remove_user_dns_units(state_dir, home, sandbox_home, runner=runner)
+        return "removed" if removed_user else "absent"
+    removals = _collect_teardown_removals(receipt, route_paths=route_paths)
     run_priv = (
         (lambda act, pl: _run_elevated_python(act, pl, runner=runner))
         if elevate_fn is None
         else elevate_fn
     )
-    run_priv("teardown", {"removals": removals})
+    run_priv("teardown", {_KEY_REMOVALS: removals})
     for item in removals:
         if _path_present(item[_KEY_PATH]):
             raise RouteTransactionError(f"artifact still present after teardown: {item[_KEY_PATH]}")
     if not _inspect_link_absent(runner) or _get_fdstore_count(runner) != 0:
         raise RouteTransactionError("DNS link or fdstore still present after teardown")
+    _remove_user_dns_units(state_dir, home, sandbox_home, runner=runner)
     try:
         receipt_path.unlink()
     except FileNotFoundError:
         pass
     shutil.rmtree(backup_dir, ignore_errors=True)
-    _remove_user_dns_units(home, sandbox_home, runner=runner)
     return "removed"
 
 
 # ---- CLI entrypoint ----
+
+
+def _cmd_internal_priv(cmd: str) -> int:
+    raw = sys.stdin.buffer.read(_MAX_SOURCE_BYTES + 1)
+    if len(raw) > _MAX_SOURCE_BYTES:
+        raise RouteTransactionError("privileged payload exceeded byte limit")
+    payload = unique_json_loads(raw.decode(_ENC_UTF8))
+    if cmd == _CMD_PRIV_APPLY:
+        privileged_apply_payload(payload)
+        return 0
+    privileged_teardown_payload(payload)
+    return 0
 
 
 def _parse_kv_args(args: Sequence[str]) -> dict[str, str]:
@@ -1962,13 +2491,14 @@ def _cmd_manage(cmd: str, rest: Sequence[str]) -> int:
     home = Path(opts["--home"])
     sandbox_home = Path(opts["--sandbox-home"])
     if cmd == "install-user-units":
-        install_user_units(home, sandbox_home, Path(opts["--script-src"]))
+        opt_state = Path(opts[_FLAG_STATE_DIR]) if _FLAG_STATE_DIR in opts else None
+        install_user_units(home, sandbox_home, Path(opts["--script-src"]), state_dir=opt_state)
         return 0
     if cmd == "verify-user-responder":
         cfg = UserVerifyConfig(owner_uid=os.geteuid(), home=home, sandbox_home=sandbox_home)
         verify_user_responder(cfg)
         return 0
-    state_dir = Path(opts["--state-dir"])
+    state_dir = Path(opts[_FLAG_STATE_DIR])
     if cmd == "ensure-route":
         cfg = UserVerifyConfig(owner_uid=os.geteuid(), home=home, sandbox_home=sandbox_home)
         result = ensure_route(state_dir, cfg, Path(opts["--helper-src"]))
@@ -1986,6 +2516,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if not args or args[0] == "serve":
             return _cmd_serve(args[1:] if args else ())
+        if args[0] in (_CMD_PRIV_APPLY, _CMD_PRIV_TEARDOWN):
+            if len(args) != 1:
+                raise DnsError(f"unexpected arguments for {args[0]}")
+            return _cmd_internal_priv(args[0])
         return _cmd_manage(args[0], args[1:])
     except (DnsError, KeyError, ValueError, OSError) as exc:
         print(f"oc-dns: {exc}", file=sys.stderr)

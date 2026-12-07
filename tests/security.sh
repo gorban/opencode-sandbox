@@ -3119,6 +3119,52 @@ chmod 644 "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
 out=$(pathrun "HOME=$dns_h" -- -l)
 check "validate_host_state refuses non-0600 route-installed.json" grep -q 'unsafe host state' <<<"$out"
 chmod 600 "$dns_h/.local/share/oc-sandbox/dns/route-installed.json"
+printf '{}\n' > "$dns_h/.local/share/oc-sandbox/dns/user-units.json"
+chmod 644 "$dns_h/.local/share/oc-sandbox/dns/user-units.json"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses non-0600 user-units.json" grep -q 'unsafe host state' <<<"$out"
+chmod 600 "$dns_h/.local/share/oc-sandbox/dns/user-units.json"
+ln -s /tmp "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses symlinked dns/pending-backup" grep -q 'unsafe host state' <<<"$out"
+rm -f "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+mkdir -p "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+chmod 700 "$dns_h/.local/share/oc-sandbox/dns/pending-backup"
+printf 'bak\n' > "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
+chmod 644 "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
+out=$(pathrun "HOME=$dns_h" -- -l)
+check "validate_host_state refuses non-0600 file in dns/pending-backup" grep -q 'unsafe host state' <<<"$out"
+chmod 600 "$dns_h/.local/share/oc-sandbox/dns/pending-backup/unit"
+
+# 1b. install_dns restarts active oc-dns.service on upgrade and skips restart when inactive
+dns_restart_log=$(bash -c '
+  set -euo pipefail
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st
+  log=$(mktemp)
+  trap "rm -f \"\$log\"" EXIT
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { :; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 0; return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+  cat "$log"
+')
+check "install_dns restarts active oc-dns.service on upgrade" grep -q '^sc restart oc-dns.service$' <<<"$dns_restart_log"
+dns_no_restart_log=$(bash -c '
+  set -euo pipefail
+  HOME=/tmp/h SB=/tmp/sb STATE=/tmp/st
+  log=$(mktemp)
+  trap "rm -f \"\$log\"" EXIT
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { :; }
+  sc() { printf "sc %s\n" "$*" >> "$log"; [[ ${1:-} == is-active ]] && return 3; return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+  cat "$log"
+')
+check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_no_restart_log"
 
 # 2. Sandbox-linked tools/oc_dns.py and tools/oc_dns_route.py refused
 DNS_REPO=$(mktemp -d /tmp/oc-dns-sec.XXXXXX) || exit 2
