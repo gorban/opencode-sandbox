@@ -1,4 +1,5 @@
 """gate.py agent-config: paths, closed lists, content rules, exact-content files, snapshot closed set."""
+import hashlib
 import os
 import shutil
 import json
@@ -139,6 +140,27 @@ class PathRules(unittest.TestCase):
                      '.github/workflows/sub/x.yml'):
             self.assertIn('AC-WORKFLOW', paths_only({path: 'x'}).ids(), path)
         return paths_only({'.github/workflows/copilot-setup-steps.yml': 'x'})
+
+    def test_k1_observation_workflow_is_optional_and_pinned_to_reviewed_bytes(self):
+        path = '.github/workflows/k1-placement-observation.yml'
+        data = b'name: Fixed observation fixture\n'
+        digest = hashlib.sha256(data).hexdigest()
+        with mock.patch.object(gate, 'K1_OBSERVATION_WORKFLOW_SHA256', digest):
+            self.assertEqual(agent({}).findings, [])
+            self.assertEqual(agent({path: data}).findings, [])
+            for candidate, reason in (
+                (data + b'\n', 'differs from its reviewed bytes'),
+                (('100755', data), 'must be an ordinary nonexecutable file'),
+                (('120000', data), 'must be an ordinary nonexecutable file'),
+                (b'x' * 65_537, 'over 65536 bytes'),
+            ):
+                with self.subTest(candidate_type=type(candidate), reason=reason):
+                    rep = agent({path: candidate})
+                    self.assertTrue(any(rule == 'AC-WORKFLOW' and leaf == path and reason in message
+                                        for rule, leaf, message in rep.findings), rep.findings)
+        variant = path.replace('k1-placement', 'K1-placement')
+        self.assertIn('AC-PATH-SPELLING', paths_only({variant: data}).ids())
+
 
     @neg('AC-INSTR-MD')
     def test_instruction_markdown(self):

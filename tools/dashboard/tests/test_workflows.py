@@ -1785,6 +1785,14 @@ class Readme(unittest.TestCase):
         self.assertIsNone(re.search(r'\b[0-9a-f]{7,40}\b', item), item)
         self.assertNotIn('rebased (onto', flat)
 
+    def test_the_k1_prd_tracks_exact_temporary_observer_admission_and_retirement(self):
+        flat = ' '.join((ROOT / 'docs' / 'prds' / 'prd_k1.md').read_text().split())
+        path = gate.K1_OBSERVATION_WORKFLOW
+        self.assertIn(f'optional exact path `{path}` with its reviewed mode and bytes pinned by the trusted judge.', flat)
+        self.assertIn('then add the exact workflow in a separate PR.', flat)
+        self.assertIn('remove the workflow file first.', flat)
+        self.assertIn('then remove the exact admission in a separate PR.', flat)
+
     def test_the_sonar_code_pin_paragraph_and_the_ci_listing_are_the_ones_s4_sent_in_rounds_21_and_22_and_the_prd_says_the_same(self):
         """Rounds 29 and 30: S4's paragraph (requests.md, `S4 -> S7 (round 21, 2026-12-01)`), word for word (line breaks are free), directly after the
         paragraph on `sonar-analysis.yml`, followed by S4's round 22 text on the pinned listing of `tools/ci/` with the combined regeneration sentence (it replaces

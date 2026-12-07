@@ -708,6 +708,12 @@ Change this list together with the matching item in
 
 ## 5 · Restrictions on new workflows
 
+- [ ] Stage temporary [TypeScript runner observation](#typescript-coverage-dependency-order)
+      admission in the trusted judge first. Verify green protected main with the workflow file
+      absent, then add the exact workflow in a separate PR. When the live relay supersedes the
+      observation or the attempt ends, remove the workflow file first. Verify green protected
+      main without it, then remove the exact admission in a separate PR.
+
 Read with GET requests only, on 2026-11-30. Recheck before the implementing PR and again at
 cutover.
 
@@ -742,6 +748,8 @@ cutover.
     way, and so is the listing of `tools/ci/`: a new path there is a two-pull-request change too.
     They also reject any other workflow that can write `checks` or `statuses`, or whose text
     holds the dashboard control names.
+    K1 can temporarily add the optional exact path `.github/workflows/k1-placement-observation.yml`
+    with its reviewed mode and bytes pinned by the trusted judge.
 - [x] Before the implementing PR, add `sonar-coverage.yml` and `sonar-analysis.yml` to the
   `dashboard-gates` closed list, if that lane is on `main` by then. Its judges run from the base
   commit, so the list must change on `main` before the PR that adds the files. Neither K1-A
