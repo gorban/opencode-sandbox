@@ -912,6 +912,12 @@ import { validateFrame } from '$lib/contract/semantic';
 import schemaIndex from '$lib/contract/schema/index.json';
 
 function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, maxBytes):
+    # 0. Every incoming response/event needs the caller's current session. Check this
+    #    before parsing or any frame-dependent exit, so another malformed field cannot
+    #    mask missing trusted caller context. The caller already checked its generation/link.
+    if (expectedKind == "response" or expectedKind == "event") and expectedSession == null:
+        raise MissingExpectedSession()             # current caller MUST retire() immediately
+
     # 1. Exact single strict parse profile (stage order fixed in parse.ts:
     #    size -> encoding -> depth -> scan -> build; rejects empty, oversize, BOM,
     #    invalid UTF-8, depth > 16, duplicate keys, floats, unsafe ints, lone surrogates)
@@ -928,9 +934,6 @@ function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, ma
         if pendingRequest == null:
             raise ProtocolError("FRAME_INVALID", "unmatched_response")
         requestOp = pendingRequest.op
-    if expectedKind == "response" or expectedKind == "event":
-        if expectedSession == null:
-            raise MissingExpectedSession()         # current caller MUST retire() immediately
 
     # 3. Validate the correlation envelope without imposing the contract-id const or
     #    current minor pin. Reuse the committed schema field constraints: plain object;
@@ -976,6 +979,10 @@ function decodeFrame(rawBytes, expectedKind, pendingRequest, expectedSession, ma
         raise ProtocolError("FRAME_INVALID", "validation")
     if !semResult.ok:
         raise ProtocolError(semResult.code, semResult.rule)
+    # A valid, correlated wire error is as terminal as the local envelope mismatch,
+    # including after ready. No caller may use its payload or issue another read.
+    if expectedKind == "response" and parsed.ok == false and parsed.error.code == "CONTRACT_MISMATCH":
+        raise ProtocolError("CONTRACT_MISMATCH", "wire") # current caller MUST retire() immediately
     return parsed
 ```
 
@@ -994,16 +1001,19 @@ same-version frame with a malformed payload fails the full schema as `FRAME_INVA
 successful `events.subscribe` acknowledgement is the `stream.open` event in
 `schemaIndex.dispatch.events`.
 After startup, a current correlated response or current event with a strictly checked envelope
-that raises `CONTRACT_MISMATCH` also retires the session immediately before any payload is used
+that raises local `CONTRACT_MISMATCH`, or a valid correlated response whose wire `error.code` is
+`CONTRACT_MISMATCH`, retires the session immediately before any payload is used
 or another read/retry is attempted. Negative controls cover a current, well-shaped
 different-contract response and a current event (`CONTRACT_MISMATCH` and retirement); a wrong-ID
 or wrong-session response that also has a different contract (correlation mismatch and retirement
 first); malformed contract, minor, ID or
-session fields (`FRAME_INVALID`); an incoming response/event without an expected session
-(fail closed and retire); a wrong-session event with an unknown but typed event selector
+session fields (`FRAME_INVALID`); an incoming response/event without an expected session, even
+when the kind or body is also malformed (fail closed and retire); a wrong-session event with an
+unknown but typed event selector
 (session mismatch and retirement first); a current different-version event with a newly introduced,
 typed event selector (`CONTRACT_MISMATCH` and retirement); a matching-version unknown event selector
-or malformed payload (`FRAME_INVALID`); and a stale generation/link with any of those frames (no
+or malformed payload (`FRAME_INVALID`); a valid correlated post-ready wire error reply with
+`CONTRACT_MISMATCH` (retire); and a stale generation/link with any of those frames (no
 current-session retirement).
 
 #### B. Shared session handshake, fence, stale-join reads, commands, and event pump (`fence.ts`, `query-cache.ts`, `client.ts`)
