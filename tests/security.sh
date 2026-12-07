@@ -3181,14 +3181,165 @@ dns_no_restart_log=$(bash -c '
 ')
 check "install_dns skips restart when oc-dns.service is inactive" bash -c '! grep -q "^sc restart oc-dns.service$" <<<"$1"' _ "$dns_no_restart_log"
 check "install_dns skips ensure-route in isolated DNS_MODE" bash -c '! grep -q "^dns ensure-route$" <<<"$1"' _ "$dns_no_restart_log"
+dns_iso_rec_rc=0
+bash -c '
+  set -euo pipefail
+  td=$(mktemp -d)
+  trap "rm -rf \"\$td\"" EXIT
+  HOME=$td/h SB=$td/sb STATE=$td/st DNS_MODE=isolated
+  mkdir -p "$STATE/dns"
+  printf "{}\n" > "$STATE/dns/route-installed.json"
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { echo changed; return 0; }
+  sc() { return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+' >/dev/null 2>&1 || dns_iso_rec_rc=$?
+check "install_dns refuses isolated DNS_MODE when route-installed.json exists" [ "$dns_iso_rec_rc" -ne 0 ]
+dns_iso_home_rc=0
+bash -c '
+  set -euo pipefail
+  acct=$(/usr/bin/getent passwd "$EUID" | cut -d: -f6)
+  HOME=$acct SB=/tmp/sb STATE=/tmp/st-no-route DNS_MODE=isolated
+  oc_dns_helper() { echo /tmp/oc_dns.py; }
+  oc_dns_route_helper() { echo /tmp/oc_dns_route.py; }
+  oc_dns_run() { echo changed; return 0; }
+  sc() { return 0; }
+  '"$(fn install_dns)"'
+  install_dns
+' >/dev/null 2>&1 || dns_iso_home_rc=$?
+check "install_dns refuses isolated DNS_MODE on real account HOME" [ "$dns_iso_home_rc" -ne 0 ]
 out=$(pathrun "HOME=$dns_h" "OC_DNS_MODE=bogus" -- -l)
 check "OC_DNS_MODE rejects unknown mode fail-closed" grep -q 'OC_DNS_MODE must be host or isolated' <<<"$out"
+# Inert contract test: global teardown (-d -a -y) under OC_DNS_MODE=isolated MUST fail and retain receipts/binding!
+mkdir -p "$dns_h/.config/systemd/user/.oc-sandbox"
+printf 'binding-sentinel\n' > "$dns_h/.config/systemd/user/.oc-sandbox/binding"
+chmod 600 "$dns_h/.config/systemd/user/.oc-sandbox/binding"
+iso_del_rc=0
+iso_del_out=$(env -u CONTAINER_ID -u XDG_DATA_HOME -u XDG_CONFIG_HOME HOME="$dns_h" PATH="$T/stub:$PATH" \
+  OC_DNS_MODE=isolated "$SCRIPT" -d -a -y 2>&1 </dev/null) || iso_del_rc=$?
+check "OC_DNS_MODE=isolated refuses global teardown (-d -a)" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "cannot be used with global teardown" <<<"$2"' _ "$iso_del_rc" "$iso_del_out"
+check "OC_DNS_MODE=isolated global teardown refusal retains route-installed.json" \
+  [ -f "$dns_h/.local/share/oc-sandbox/dns/route-installed.json" ]
+check "OC_DNS_MODE=isolated global teardown refusal retains installation binding" \
+  [ -f "$dns_h/.config/systemd/user/.oc-sandbox/binding" ]
 fix_rc=0
 /usr/bin/bash "$REPO/tests/bridge-manager-fixture.sh" is-active -q oc-sandbox-dns-route.service >/dev/null 2>&1 || fix_rc=$?
 check "bridge-manager-fixture does not false-pass system is-active" [ "$fix_rc" -eq 3 ]
 par_rc=0
 OC_PTEST_ISOLATED=1 OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" >/dev/null 2>&1 || par_rc=$?
 check "parallel.sh refuses conflicting isolated and host-dns modes" [ "$par_rc" -eq 2 ]
+par_stub=$T/par-stub
+mkdir -p "$par_stub"
+cat > "$par_stub/podman" <<'SH'
+#!/usr/bin/bash
+if [[ ${1:-} == pod && ${2:-} == exists && ${3:-} == oc-dnsprobe1 ]]; then exit 0; fi
+exit 1
+SH
+chmod +x "$par_stub/podman"
+par_way_rc=0
+par_way_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:/bin" \
+  OC_PTEST_HOST_DNS=1 OC_CHROMIUM_MODE=wayland /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_way_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 with OC_CHROMIUM_MODE=wayland hits dnsprobe guard (not Wayland ptest1)" \
+  bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing pod oc-dnsprobe1" <<<"$2" && ! grep -q "Wayland smoke" <<<"$2"' _ "$par_way_rc" "$par_way_out"
+cat > "$par_stub/podman" <<'SH'
+#!/usr/bin/bash
+if [[ ${1:-} == volume && ${2:-} == exists && ${3:-} == oc-dnsprobe1-chrome ]]; then exit 0; fi
+exit 1
+SH
+chmod +x "$par_stub/podman"
+par_vol_rc=0
+par_vol_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED PATH="$par_stub:/usr/bin:/bin" \
+  OC_PTEST_HOST_DNS=1 /usr/bin/bash "$REPO/tests/parallel.sh" 2>&1) || par_vol_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 refuses pre-existing oc-dnsprobe1-chrome volume" \
+  bash -c '[ "$1" -eq 2 ] && grep -q "refusing to overwrite existing volume oc-dnsprobe1-chrome" <<<"$2"' _ "$par_vol_rc" "$par_vol_out"
+# Inert stubbed real-host acceptance cleanup-failure test: passing DNS checks + leftover pod MUST fail!
+par_clean_dir=$T/par-clean-harness
+mkdir -p "$par_clean_dir/tests" "$par_clean_dir/bin" "$par_clean_dir/state"
+cp "$REPO/tests/parallel.sh" "$par_clean_dir/tests/parallel.sh"
+chmod +x "$par_clean_dir/tests/parallel.sh"
+cat > "$par_clean_dir/oc-sandbox" <<'SH'
+#!/usr/bin/bash
+st=$PAR_STUB_STATE
+if [[ $1 == -n && $2 == -K && $3 == -i ]]; then
+  touch "$st/pod-oc-$4" "$st/vol-oc-$4-chrome" "$st/up-$4"
+  exit 0
+fi
+if [[ $1 == -d && $2 == -i ]]; then
+  if [[ $3 == dnsprobe2 && ${PAR_FAIL_CLEANUP_2:-0} == 1 ]]; then
+    exit 1
+  fi
+  rm -f "$st/pod-oc-$3" "$st/vol-oc-$3-chrome" "$st/up-$3" "$st/ctr-$3-echo"
+  exit 0
+fi
+exit 0
+SH
+chmod +x "$par_clean_dir/oc-sandbox"
+cat > "$par_clean_dir/bin/podman" <<'SH'
+#!/usr/bin/bash
+st=$PAR_STUB_STATE
+case "${1:-}:${2:-}" in
+  pod:exists) [[ -f "$st/pod-$3" ]]; exit ;;
+  volume:exists) [[ -f "$st/vol-$3" ]]; exit ;;
+  container:exists) [[ -f "$st/ctr-$3" ]]; exit ;;
+  pod:inspect)
+    if [[ $3 == oc-dnsprobe1 ]]; then echo 127.0.1.21; else echo 127.0.1.22; fi ;;
+  pod:stop)
+    name=${!#}
+    rm -f "$st/up-${name#oc-}" ;;
+  run:*)
+    for a in "$@"; do
+      case $a in dnsprobe1-echo|dnsprobe2-echo) touch "$st/ctr-$a" ;; esac
+    done ;;
+esac
+exit 0
+SH
+cat > "$par_clean_dir/bin/systemctl" <<'SH'
+#!/usr/bin/bash
+exit 0
+SH
+cat > "$par_clean_dir/bin/resolvectl" <<'SH'
+#!/usr/bin/bash
+printf 'Default Route: no\n~oc-sandbox.internal\n'
+SH
+cat > "$par_clean_dir/bin/getent" <<'SH'
+#!/usr/bin/bash
+st=$PAR_STUB_STATE
+case "${2:-}" in
+  dnsprobe1.oc-sandbox.internal) [[ -f "$st/up-dnsprobe1" ]] && echo "127.0.1.21 STREAM" || exit 2 ;;
+  dnsprobe2.oc-sandbox.internal)
+    [[ ${PAR_FAIL_DNS2:-0} == 1 ]] && exit 2
+    [[ -f "$st/up-dnsprobe2" ]] && echo "127.0.1.22 STREAM" || exit 2 ;;
+  *) exit 2 ;;
+esac
+SH
+cat > "$par_clean_dir/bin/curl" <<'SH'
+#!/usr/bin/bash
+case "${!#}" in
+  *dnsprobe1*) echo dnsprobe1 ;;
+  *dnsprobe2*) echo dnsprobe2 ;;
+esac
+SH
+cat > "$par_clean_dir/bin/sleep" <<'SH'
+#!/usr/bin/bash
+exit 0
+SH
+chmod +x "$par_clean_dir/bin"/*
+par_cf_rc=0
+par_cf_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PATH="$par_clean_dir/bin:/usr/bin:/bin" \
+  PAR_STUB_STATE="$par_clean_dir/state" PAR_FAIL_CLEANUP_2=1 OC_PTEST_HOST_DNS=1 \
+  /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_cf_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 fails when dnsprobe2 cleanup leaves pod behind" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "cleanup: pod oc-dnsprobe2 still exists" <<<"$2" && grep -q "FAIL  real-host split-DNS probe cleanup verified complete" <<<"$2"' _ "$par_cf_rc" "$par_cf_out"
+rm -f "$par_clean_dir/state"/*
+par_both_rc=0
+par_both_out=$(env -u CONTAINER_ID -u OC_PTEST_ISOLATED HOME="$par_clean_dir" PATH="$par_clean_dir/bin:/usr/bin:/bin" \
+  PAR_STUB_STATE="$par_clean_dir/state" PAR_FAIL_DNS2=1 PAR_FAIL_CLEANUP_2=1 OC_PTEST_HOST_DNS=1 \
+  /usr/bin/bash "$par_clean_dir/tests/parallel.sh" 2>&1) || par_both_rc=$?
+check "parallel.sh OC_PTEST_HOST_DNS=1 preserves both DNS failure and cleanup failure" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "FAIL  host DNS resolves dnsprobe2" <<<"$2" && grep -q "FAIL  real-host split-DNS probe cleanup verified complete" <<<"$2"' _ "$par_both_rc" "$par_both_out"
 
 # 2. Sandbox-linked tools/oc_dns.py and tools/oc_dns_route.py refused
 DNS_REPO=$(mktemp -d /tmp/oc-dns-sec.XXXXXX) || exit 2

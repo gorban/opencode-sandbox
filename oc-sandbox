@@ -415,6 +415,9 @@ case $DNS_MODE in
   host|isolated) ;;
   *) die "OC_DNS_MODE must be host or isolated" ;;
 esac
+if [[ $DNS_MODE == isolated ]] && (( DELETE && !INST_SET && ALL )); then
+  die "OC_DNS_MODE=isolated cannot be used with global teardown (-d -a)"
+fi
 
 detect_managed_mode() {  # 0 if managed mode required, 1 if confirmed absent in both account and caller homes
   (( PROVIDER_SET || UI_MODE_SET )) && return 0
@@ -2069,9 +2072,6 @@ remove_chromium_policy() {
   fi
 }
 remove_dns_route() {
-  if [[ $DNS_MODE == isolated ]]; then
-    return 0
-  fi
   if ! oc_dns_run teardown-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" >/dev/null; then
     echo "error: could not remove split-DNS route or user DNS responder" >&2
     return 1
@@ -2764,6 +2764,20 @@ install_dns() {
     sc restart oc-dns.service >/dev/null || return 1
   fi
   if [[ $DNS_MODE == isolated ]]; then
+    local acct_entry acct_uid acct_home acct_real home_real
+    if [[ -e $STATE/dns/route-installed.json || -L $STATE/dns/route-installed.json ]]; then
+      echo "error: refusing OC_DNS_MODE=isolated while host DNS route receipt exists" >&2
+      return 1
+    fi
+    acct_entry=$(/usr/bin/getent passwd "$EUID") || return 1
+    IFS=: read -r _ _ acct_uid _ _ acct_home _ <<<"$acct_entry"
+    [[ $acct_uid == "$EUID" && $acct_home == /* ]] || return 1
+    acct_real=$(/usr/bin/realpath -m -- "$acct_home") || return 1
+    home_real=$(/usr/bin/realpath -m -- "$HOME") || return 1
+    if [[ $home_real == "$acct_real" ]]; then
+      echo "error: OC_DNS_MODE=isolated requires a private test HOME distinct from the account home" >&2
+      return 1
+    fi
     return 0
   fi
   oc_dns_run ensure-route --state-dir "$STATE" --home "$HOME" --sandbox-home "$SB" --helper-src "$route_src" >/dev/null || return 1

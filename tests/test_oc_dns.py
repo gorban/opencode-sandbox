@@ -779,6 +779,8 @@ class TestDnsRouteTransactions(unittest.TestCase):
                     return _cp(b"active\n" if st.get("nm_active", True) else b"inactive\n")
                 if "is-active" in cmd:
                     return _cp(b"active\n" if st.get("active") else b"inactive\n", rc=0 if st.get("active") else 3)
+                if "is-enabled" in cmd:
+                    return _cp(b"enabled\n", rc=0) if st.get("enabled") else _cp(b"not-found\n", rc=4)
                 if "NFileDescriptorStore" in cmd:
                     return _cp(f"{st.get('fdstore', 0)}\n".encode("ascii")) if not st.get("fdstore_rc_err") else _cp(rc=1)
                 if "daemon-reload" in cmd:
@@ -787,8 +789,12 @@ class TestDnsRouteTransactions(unittest.TestCase):
                     if st.get("enable_fail"):
                         return _cp(rc=1)
                     st["active"] = True
+                    st["enabled"] = True
                     st["fdstore"] = 2
                     st["link_present"] = True
+                    return _cp()
+                if "disable" in cmd:
+                    st["enabled"] = False
                     return _cp()
                 if "stop" in cmd:
                     st["active"] = False
@@ -2704,7 +2710,9 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             rec_p = state / "dns" / oc_dns.RECEIPT_FILENAME
             bak_d = state / "dns" / oc_dns.BACKUP_DIRNAME
             absent_runner = lambda argv, **k: (
-                _cp(stderr=b"does not exist\n", rc=1) if argv[0] == oc_dns.IP_BIN else _cp(b"0\n")
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (_cp(b"not-found\n", rc=4) if "is-enabled" in argv else _cp(b"0\n"))
             )
             opts = oc_dns.RouteOptions(route_paths=rpaths)
             pend = oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=absent_runner)
@@ -2752,7 +2760,9 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 oc_dns.install_user_units(home, sb, script_src, state_dir=state)
             self.assertEqual(bin_p.read_bytes(), b"#!/bin/sh\necho user-tool\n")
             absent_runner = lambda argv, **k: (
-                _cp(stderr=b"does not exist\n", rc=1) if argv[0] == oc_dns.IP_BIN else _cp(b"0\n")
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (_cp(b"not-found\n", rc=4) if "is-enabled" in argv else _cp(b"0\n"))
             )
             with self.assertRaises(oc_dns.RouteTransactionError):
                 oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=absent_runner)
@@ -2812,7 +2822,11 @@ class TestDnsHardeningRegressions(unittest.TestCase):
             sc_fail = lambda argv, **k: (
                 _cp(stderr=b"does not exist\n", rc=1)
                 if argv[0] == oc_dns.IP_BIN
-                else (_cp(stderr=b"bus failed\n", rc=1) if "--user" in argv else _cp(b"0\n"))
+                else (
+                    _cp(b"not-found\n", rc=4)
+                    if "is-enabled" in argv
+                    else (_cp(stderr=b"bus failed\n", rc=1) if "--user" in argv else _cp(b"0\n"))
+                )
             )
             with self.assertRaises(oc_dns.RouteTransactionError):
                 oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=sc_fail, elevate_fn=noop_elevate)
@@ -2823,9 +2837,13 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 _cp(stderr=b"does not exist\n", rc=1)
                 if argv[0] == oc_dns.IP_BIN
                 else (
-                    _cp(stderr=b"Unit does not exist\n", rc=1)
-                    if ("--user" in argv and ("disable" in argv or "stop" in argv))
-                    else (_cp(stderr=b"reload err\n", rc=1) if ("--user" in argv and "daemon-reload" in argv) else _cp(b"0\n"))
+                    _cp(b"not-found\n", rc=4)
+                    if "is-enabled" in argv
+                    else (
+                        _cp(stderr=b"Unit does not exist\n", rc=1)
+                        if ("--user" in argv and ("disable" in argv or "stop" in argv))
+                        else (_cp(stderr=b"reload err\n", rc=1) if ("--user" in argv and "daemon-reload" in argv) else _cp(b"0\n"))
+                    )
                 )
             )
             with self.assertRaises(oc_dns.RouteTransactionError):
@@ -3066,6 +3084,128 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                     oc_dns.ensure_route(state, cfg, helper_src, options=opts2, runner=_runner, elevate_fn=_capturing_elevate)
                 self.assertTrue(seen_payloads[-1]["bind_changed"])
                 self.assertEqual(st["clean_count"], 2)
+                # Resuming an interrupted port change (15353 -> 15354) back to prev_bind (15353) MUST also set bind_changed=True!
+                oc_dns.prepare_pending_transaction(
+                    state / "dns" / oc_dns.RECEIPT_FILENAME,
+                    state / "dns" / oc_dns.BACKUP_DIRNAME,
+                    intended2,
+                    uid,
+                    sb,
+                    options=opts2,
+                    runner=_runner,
+                )
+                st["fdstore"] = 2
+                st["clean_count"] = 0
+                self.assertEqual(
+                    oc_dns.ensure_route(state, cfg, helper_src, options=opts1, runner=_runner, elevate_fn=_capturing_elevate),
+                    "installed",
+                )
+                self.assertTrue(seen_payloads[-1]["bind_changed"])
+                self.assertEqual(st["clean_count"], 1)
+
+    def test_privileged_teardown_checks_command_exit_and_disabled_state(self) -> None:
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            helper_bytes = b"#!/usr/bin/env python3\n# h1\n"
+            intended, byte_map = oc_dns.compute_intended_artifacts(uid, helper_bytes, route_paths=rpaths)
+            rec_p = state / "dns" / oc_dns.RECEIPT_FILENAME
+            installed_rec = {
+                "version": 2,
+                "state": "installed",
+                "owner_uid": uid,
+                "bind_addr": "127.0.0.1",
+                "bind_port": 15353,
+                "link_name": "oc-dns0",
+                "link_alias": "oc-sandbox-dns",
+                "artifacts": {
+                    k: {"path": intended[k]["path"], "sha256": intended[k]["sha256"], "existed": intended[k]["path"] is not None}
+                    for k in oc_dns.ARTIFACT_KEYS
+                },
+            }
+            # Every failure mode below reports link & fdstore absent, yet teardown MUST fail and retain receipt!
+            for fail_mode in ("stop", "disable", "daemon-reload", "nm-reload", "still-enabled", "is-enabled-err"):
+                oc_dns.save_receipt(rec_p, installed_rec, sb)
+                rpaths.helper_path.write_bytes(byte_map["helper"])
+                rpaths.unit_path.write_bytes(byte_map["unit"])
+
+                def _fail_runner(
+                    argv: list[str], _mode: str = fail_mode, **kwargs: object
+                ) -> subprocess.CompletedProcess[bytes]:
+                    if argv[0] == oc_dns.IP_BIN:
+                        return _cp(stderr=b"does not exist\n", rc=1)
+                    if "NFileDescriptorStore" in argv:
+                        return _cp(b"0\n")
+                    if "is-active" in argv and "NetworkManager.service" in argv:
+                        return _cp(b"active\n", rc=0)
+                    if "reload" in argv and "NetworkManager.service" in argv:
+                        return _cp(stderr=b"nm reload failed\n", rc=1) if _mode == "nm-reload" else _cp()
+                    if "stop" in argv:
+                        return _cp(stderr=b"bus error\n", rc=1) if _mode == "stop" else _cp()
+                    if "disable" in argv:
+                        return _cp(stderr=b"bus error\n", rc=1) if _mode == "disable" else _cp()
+                    if "daemon-reload" in argv:
+                        return _cp(stderr=b"reload failed\n", rc=1) if _mode == "daemon-reload" else _cp()
+                    if "is-enabled" in argv:
+                        if _mode == "still-enabled":
+                            return _cp(b"enabled\n", rc=0)
+                        if _mode == "is-enabled-err":
+                            return _cp(stderr=b"dbus refused\n", rc=1)
+                        return _cp(b"disabled\n", rc=1)
+                    return _cp()
+
+                def _priv_elev(act: str, pl: dict[str, object], _r: object = _fail_runner) -> None:
+                    oc_dns.privileged_teardown_payload(pl, route_paths=rpaths, runner=_r)  # type: ignore[arg-type]
+
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=_fail_runner, elevate_fn=_priv_elev)
+                self.assertTrue(rec_p.is_file(), f"receipt deleted despite {fail_mode} failure")
+
+            # Absent-unit stop/disable errors + not-found is-enabled stderr are tolerated cleanly
+            oc_dns.save_receipt(rec_p, installed_rec, sb)
+            rpaths.helper_path.write_bytes(byte_map["helper"])
+            rpaths.unit_path.write_bytes(byte_map["unit"])
+
+            def _absent_ok_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+                if argv[0] == oc_dns.IP_BIN:
+                    return _cp(stderr=b"does not exist\n", rc=1)
+                if "NFileDescriptorStore" in argv:
+                    return _cp(b"0\n")
+                if "is-active" in argv and "NetworkManager.service" in argv:
+                    return _cp(b"inactive\n", rc=3)
+                if "stop" in argv or "disable" in argv:
+                    return _cp(stderr=b"Unit oc-sandbox-dns-route.service not loaded.\n", rc=5)
+                if "is-enabled" in argv:
+                    return _cp(stderr=b"Failed to get unit file state: No such file or directory\n", rc=1)
+                return _cp()
+
+            self.assertEqual(
+                oc_dns.teardown_route(
+                    state,
+                    home,
+                    sb,
+                    route_paths=rpaths,
+                    runner=_absent_ok_runner,
+                    elevate_fn=lambda _a, pl: oc_dns.privileged_teardown_payload(
+                        pl, route_paths=rpaths, runner=_absent_ok_runner
+                    ),
+                ),
+                "removed",
+            )
+            self.assertFalse(rec_p.exists())
 
 
 if __name__ == "__main__":

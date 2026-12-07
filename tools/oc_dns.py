@@ -1903,10 +1903,45 @@ def _priv_remove_owned(
         os.close(parent_fd)
 
 
+def _is_absent_unit_error(err: str) -> bool:
+    low = err.lower()
+    return "does not exist" in low or "not loaded" in low or "no such file" in low or "not found" in low
+
+
+def _systemctl_cleanup(
+    args: Sequence[str],
+    *,
+    allow_absent: bool,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> None:
+    res = _run_cmd([SYSTEMCTL_BIN, *args], runner=runner)
+    if res.returncode == 0:
+        return
+    err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
+    if allow_absent and _is_absent_unit_error(err):
+        return
+    raise RouteTransactionError(f"systemctl {' '.join(args)} failed (rc={res.returncode}): {err}")
+
+
+def _verify_unit_disabled_or_absent(
+    runner: Callable[..., subprocess.CompletedProcess[bytes]],
+) -> None:
+    res = _run_cmd([SYSTEMCTL_BIN, "is-enabled", UNIT_NAME], runner=runner)
+    state = res.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip()
+    err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
+    if res.returncode == 0:
+        raise RouteTransactionError(f"{UNIT_NAME} is still enabled after teardown ({state})")
+    if state in ("disabled", "not-found", "masked", "static") or _is_absent_unit_error(err):
+        return
+    raise RouteTransactionError(
+        f"cannot verify {UNIT_NAME} disabled state (rc={res.returncode}): {err or state}"
+    )
+
+
 def _priv_reload_nm_if_active(runner: Callable[..., subprocess.CompletedProcess[bytes]]) -> None:
     act = _run_cmd([SYSTEMCTL_BIN, _SC_IS_ACTIVE, "NetworkManager.service"], runner=runner)
     if act.returncode == 0 and act.stdout.decode(_ENC_ASCII, _ERR_REPLACE).strip() == _SC_ACTIVE:
-        _run_cmd([SYSTEMCTL_BIN, "reload", "NetworkManager.service"], runner=runner)
+        _systemctl_cleanup(["reload", "NetworkManager.service"], allow_absent=False, runner=runner)
 
 
 def _priv_stop_and_clear_fdstore(
@@ -1914,7 +1949,7 @@ def _priv_stop_and_clear_fdstore(
     *,
     clear_fdstore: bool,
 ) -> None:
-    _run_cmd([SYSTEMCTL_BIN, "stop", UNIT_NAME], runner=runner)
+    _systemctl_cleanup(["stop", UNIT_NAME], allow_absent=True, runner=runner)
     if not _inspect_link_absent(runner):
         raise RouteTransactionError(f"{LINK_NAME} still present after stopping {UNIT_NAME}")
     if clear_fdstore and _get_fdstore_count(runner) > 0:
@@ -2083,11 +2118,12 @@ def privileged_teardown_payload(
         hashes = _require_valid_hex_digests(item.get(_KEY_OWNED_HASHES), f"teardown.{target.name}")
         validated.append((target, hashes))
     _priv_stop_and_clear_fdstore(runner, clear_fdstore=True)
-    _run_cmd([SYSTEMCTL_BIN, "disable", UNIT_NAME], runner=runner)
+    _systemctl_cleanup(["disable", UNIT_NAME], allow_absent=True, runner=runner)
     for target, hashes in validated:
         _priv_remove_owned(target, hashes, allowed_paths=allowed_set)
-    _run_cmd([SYSTEMCTL_BIN, _SC_DAEMON_RELOAD], runner=runner)
+    _systemctl_cleanup([_SC_DAEMON_RELOAD], allow_absent=False, runner=runner)
     _priv_reload_nm_if_active(runner)
+    _verify_unit_disabled_or_absent(runner)
 
 
 def _path_present(path_str: str | None) -> bool:
@@ -2261,6 +2297,18 @@ def _installed_matches_intended(existing: dict[str, Any], intended: dict[str, di
     return True
 
 
+def _is_bind_changed(existing: dict[str, Any] | None, target: tuple[str, int]) -> bool:
+    if existing is None:
+        return False
+    prev_bind = _extract_prev_bind(existing)
+    if prev_bind is not None and prev_bind != target:
+        return True
+    return existing.get(_KEY_STATE) == _STATE_PENDING and (
+        existing.get(_KEY_BIND_ADDR),
+        existing.get(_KEY_BIND_PORT),
+    ) != target
+
+
 def ensure_route(
     state_dir: Path,
     verify_cfg: UserVerifyConfig,
@@ -2302,8 +2350,7 @@ def ensure_route(
         runner=runner,
     )
     prev = pending[_KEY_PREV_ARTIFACTS]
-    prev_bind = _extract_prev_bind(existing) if existing is not None else None
-    bind_changed = prev_bind is not None and prev_bind != (options.bind_addr, options.bind_port)
+    bind_changed = _is_bind_changed(existing, (options.bind_addr, options.bind_port))
     payload = {
         _KEY_PREV_ARTIFACTS: prev,
         _KEY_INTENDED_ARTIFACTS: pending[_KEY_INTENDED_ARTIFACTS],
@@ -2398,14 +2445,7 @@ def _systemctl_user_cleanup(
     allow_absent: bool,
     runner: Callable[..., subprocess.CompletedProcess[bytes]],
 ) -> None:
-    res = _run_cmd([SYSTEMCTL_BIN, _SC_USER, *args], runner=runner)
-    if res.returncode == 0:
-        return
-    err = res.stderr.decode(_ENC_UTF8, _ERR_REPLACE).strip()
-    low = err.lower()
-    if allow_absent and ("does not exist" in low or "not loaded" in low or "no such file" in low):
-        return
-    raise RouteTransactionError(f"systemctl --user {' '.join(args)} failed (rc={res.returncode}): {err}")
+    _systemctl_cleanup([_SC_USER, *args], allow_absent=allow_absent, runner=runner)
 
 
 def _remove_user_dns_units(
@@ -2483,6 +2523,7 @@ def teardown_route(
             raise RouteTransactionError(f"artifact still present after teardown: {item[_KEY_PATH]}")
     if not _inspect_link_absent(runner) or _get_fdstore_count(runner) != 0:
         raise RouteTransactionError("DNS link or fdstore still present after teardown")
+    _verify_unit_disabled_or_absent(runner)
     _remove_user_dns_units(state_dir, home, sandbox_home, runner=runner)
     try:
         receipt_path.unlink()

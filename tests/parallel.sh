@@ -37,7 +37,11 @@ inbox() {  # run a fixed command in a throwaway container that sees only $SB (ne
 export OC_PG_IMAGE=${OC_PTEST_PG_IMAGE:-docker.io/library/postgres:17} OC_PG_USER=ptest OC_PG_PASSWORD=ptest-pw \
        OC_PG_DB=ptest OC_PG_INIT_DIR=/nonexistent
 cleanup() {
-  echo "stopping acceptance-test jobs; private store cleanup follows"
+  if [[ ${OC_PTEST_ISOLATED:-} == 1 ]]; then
+    echo "stopping acceptance-test jobs; private store cleanup follows"
+  else
+    echo "stopping real-host split-DNS probe jobs; probe cleanup follows"
+  fi
   local pid
   for pid in $(jobs -p); do kill "$pid" 2>/dev/null || true; done
   for pid in $(jobs -p); do wait "$pid" 2>/dev/null || true; done
@@ -45,22 +49,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ${OC_CHROMIUM_MODE:-} == wayland ]]; then
-  echo "Wayland smoke: one visible Chromium window"
-  "$OCS" -n -K -i ptest1 > "$T/wayland.log" 2>&1 || {
-    tail -n 80 "$T/wayland.log"; exit 1;
-  }
-  for _ in $(seq 1 15); do
-    if host_podman exec oc-ptest1-chromium curl -sf --max-time 2 http://127.0.0.1:9222/json/list \
-        | grep -F '"title": "oc ptest1"' >/dev/null; then
-      echo "Wayland Chromium and its named DevTools tab verified."
-      exit 0
-    fi
-    sleep 1
-  done
-  echo "Wayland Chromium's expected DevTools tab did not appear" >&2
-  exit 1
-fi
 if [[ ${OC_PTEST_HOST_DNS:-} == 1 ]]; then
   echo "real-host split-DNS acceptance (default user Podman store; instances dnsprobe1/dnsprobe2)"
   for p in oc-dnsprobe1 oc-dnsprobe2; do
@@ -69,10 +57,48 @@ if [[ ${OC_PTEST_HOST_DNS:-} == 1 ]]; then
       exit 2
     fi
   done
+  for v in oc-dnsprobe1-chrome oc-dnsprobe2-chrome; do
+    if host_podman volume exists "$v" >/dev/null 2>&1; then
+      echo "refusing to overwrite existing volume $v" >&2
+      exit 2
+    fi
+  done
+  export OC_CHROMIUM_MODE=headless
+  host_dns_cleanup_done=0
+  host_dns_teardown_and_verify() {
+    local cfail=0 i
+    for i in dnsprobe1 dnsprobe2; do
+      if host_podman pod exists "oc-$i" >/dev/null 2>&1 || host_podman volume exists "oc-$i-chrome" >/dev/null 2>&1; then
+        if ! "$OCS" -d -i "$i" -a -y >/dev/null 2>&1; then
+          echo "FAIL  cleanup: $OCS -d -i $i -a -y failed" >&2
+          cfail=1
+        fi
+      fi
+      if host_podman pod exists "oc-$i" >/dev/null 2>&1; then
+        echo "FAIL  cleanup: pod oc-$i still exists" >&2
+        cfail=1
+      fi
+      if host_podman container exists "$i-echo" >/dev/null 2>&1; then
+        echo "FAIL  cleanup: container $i-echo still exists" >&2
+        cfail=1
+      fi
+      if host_podman volume exists "oc-$i-chrome" >/dev/null 2>&1; then
+        echo "FAIL  cleanup: volume oc-$i-chrome still exists" >&2
+        cfail=1
+      fi
+    done
+    host_dns_cleanup_done=1
+    return "$cfail"
+  }
   host_dns_cleanup() {
-    "$OCS" -d -i dnsprobe1 >/dev/null 2>&1 || true
-    "$OCS" -d -i dnsprobe2 >/dev/null 2>&1 || true
+    local orig_rc=$? clean_rc=0
+    if (( ! host_dns_cleanup_done )); then
+      host_dns_teardown_and_verify || clean_rc=$?
+    fi
     cleanup
+    if (( orig_rc == 0 && clean_rc != 0 )); then
+      exit 1
+    fi
   }
   trap host_dns_cleanup EXIT
   "$OCS" -n -K -i dnsprobe1 > "$T/dnsprobe1.log" 2>&1 || { tail -n 80 "$T/dnsprobe1.log"; exit 1; }
@@ -116,15 +142,39 @@ socketserver.TCPServer(('127.0.0.1', 3000), H).serve_forever()" >/dev/null 2>&1 
   sleep 2
   check "...and restores host DNS for dnsprobe2.oc-sandbox.internal" \
     sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
-  "$OCS" -d -i dnsprobe1 >/dev/null 2>&1
+  "$OCS" -d -i dnsprobe1 -a -y >/dev/null 2>&1
   sleep 2
   check "removed dnsprobe1.oc-sandbox.internal stops resolving" \
     ! "${H[@]}" getent ahostsv4 dnsprobe1.oc-sandbox.internal
   check "dnsprobe2.oc-sandbox.internal still resolves after dnsprobe1 removal" \
     sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  cleanup_rc=0
+  host_dns_teardown_and_verify || cleanup_rc=$?
+  if (( cleanup_rc != 0 )); then
+    bad "real-host split-DNS probe cleanup verified complete"
+  else
+    ok "real-host split-DNS probe cleanup verified complete"
+  fi
   echo; echo "$pass passed, $fail failed"
-  (( fail == 0 ))
+  (( fail == 0 && cleanup_rc == 0 ))
   exit
+fi
+
+if [[ ${OC_PTEST_ISOLATED:-} == 1 && ${OC_CHROMIUM_MODE:-} == wayland ]]; then
+  echo "Wayland smoke: one visible Chromium window"
+  "$OCS" -n -K -i ptest1 > "$T/wayland.log" 2>&1 || {
+    tail -n 80 "$T/wayland.log"; exit 1;
+  }
+  for _ in $(seq 1 15); do
+    if host_podman exec oc-ptest1-chromium curl -sf --max-time 2 http://127.0.0.1:9222/json/list \
+        | grep -F '"title": "oc ptest1"' >/dev/null; then
+      echo "Wayland Chromium and its named DevTools tab verified."
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "Wayland Chromium's expected DevTools tab did not appear" >&2
+  exit 1
 fi
 
 [[ ${OC_CHROMIUM_MODE:-} == headless ]] || { echo "Missing isolated Chromium mode" >&2; exit 2; }
