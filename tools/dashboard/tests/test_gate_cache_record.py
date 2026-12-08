@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -67,19 +68,21 @@ def add_next_cache_line(text, trusted=False):
 def command_workflow_pin(head, ordinary, trusted, ordinary_next=None, trusted_next=None):
     """Run the complete ordinary/trusted transitional validator against protected template bytes."""
     rep = gate.Report()
-    with tempfile.TemporaryDirectory() as tmp:
-        root = pathlib.Path(tmp)
-        ordinary_path = root / 'ordinary'
-        trusted_path = root / 'trusted'
-        ordinary_path.write_text(ordinary)
-        trusted_path.write_text(trusted)
-        if ordinary_next is not None:
-            pathlib.Path(str(ordinary_path) + gate.NEXT_SUFFIX).write_text(ordinary_next)
-        if trusted_next is not None:
-            pathlib.Path(str(trusted_path) + gate.NEXT_SUFFIX).write_text(trusted_next)
-        args = gate.build_parser().parse_args([
-            'workflow-pin', '--no-tag-lookup', '--template', str(ordinary_path), '--trusted-template', str(trusted_path),
-        ])
+    templates = {
+        gate.TEMPLATE_PATH: gate.Templates(ordinary, ordinary_next, gate.TEMPLATE_PATH,
+                                           gate.TEMPLATE_PATH + gate.NEXT_SUFFIX),
+        gate.TRUSTED_TEMPLATE_PATH: gate.Templates(trusted, trusted_next, gate.TRUSTED_TEMPLATE_PATH,
+                                                   gate.TRUSTED_TEMPLATE_PATH + gate.NEXT_SUFFIX),
+    }
+    args = gate.build_parser().parse_args([
+        'workflow-pin', '--no-tag-lookup', '--template', 'ordinary', '--trusted-template', 'trusted',
+    ])
+    real_load_templates = gate.load_templates
+
+    def load_templates(current, nxt, relative):
+        return templates.get(relative) or real_load_templates(current, nxt, relative)
+
+    with mock.patch.object(gate, 'load_templates', side_effect=load_templates):
         gate._command_workflow_pin(args, head, None, rep)
     return rep
 
@@ -390,6 +393,27 @@ class CacheRecordCommand(unittest.TestCase):
 
 
 class TransitionalWorkflowShapes(unittest.TestCase):
+    def test_workflow_command_fixtures_remain_in_memory(self):
+        ordinary = gate.mask_workflow(gate_support.good_dashboard_yml())[0]
+        trusted = gate.mask_workflow(gate_support.good_trusted_yml())[0]
+        head = gate.MemTree({
+            gate.WORKFLOW_PATH: gate_support.good_dashboard_yml(), gate.TEMPLATE_PATH: ordinary,
+            gate.TRUSTED_PATH: gate_support.good_trusted_yml(), gate.TRUSTED_TEMPLATE_PATH: trusted,
+            gate.CI_BASELINES_PATH: gate_support.CI_BASELINES,
+        })
+        with mock.patch.object(pathlib.Path, 'write_text', side_effect=AssertionError('workflow fixture reached disk')), \
+                mock.patch.object(gate, 'check_workflow_pin', wraps=gate.check_workflow_pin) as ordinary_check, \
+                mock.patch.object(gate, 'check_trusted_workflow', wraps=gate.check_trusted_workflow) as trusted_check:
+            self.assertEqual(command_workflow_pin(head, ordinary, trusted).findings, [])
+        ordinary_templates = ordinary_check.call_args.args[2]
+        trusted_templates = trusted_check.call_args.args[2]
+        self.assertEqual((ordinary_templates.current, ordinary_templates.next,
+                          ordinary_templates.current_path, ordinary_templates.next_path),
+                         (ordinary, None, gate.TEMPLATE_PATH, gate.TEMPLATE_PATH + gate.NEXT_SUFFIX))
+        self.assertEqual((trusted_templates.current, trusted_templates.next,
+                          trusted_templates.current_path, trusted_templates.next_path),
+                         (trusted, None, gate.TRUSTED_TEMPLATE_PATH, gate.TRUSTED_TEMPLATE_PATH + gate.NEXT_SUFFIX))
+
     def test_pr2_stages_only_new_shaped_next_templates_in_both_families(self):
         ordinary_old = gate.mask_workflow(gate_support.good_dashboard_yml())[0]
         trusted_old = gate.mask_workflow(gate_support.good_trusted_yml())[0]
@@ -534,20 +558,18 @@ class TransitionalWorkflowShapes(unittest.TestCase):
             gate.TRUSTED_TEMPLATE_PATH: trusted.next,
         })
         rep = gate.Report()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            paths = {}
-            for name, value in (
-                    ('ordinary', ordinary.current), ('ordinary-next', ordinary.next),
-                    ('trusted', trusted.current), ('trusted-next', trusted.next)):
-                path = root / name
-                path.write_text(value)
-                paths[name] = str(path)
-            args = gate.build_parser().parse_args([
-                'workflow-pin', '--no-tag-lookup',
-                '--template', paths['ordinary'], '--template-next', paths['ordinary-next'],
-                '--trusted-template', paths['trusted'], '--trusted-template-next', paths['trusted-next'],
-            ])
+        templates = {gate.TEMPLATE_PATH: ordinary, gate.TRUSTED_TEMPLATE_PATH: trusted}
+        args = gate.build_parser().parse_args([
+            'workflow-pin', '--no-tag-lookup',
+            '--template', 'ordinary', '--template-next', 'ordinary-next',
+            '--trusted-template', 'trusted', '--trusted-template-next', 'trusted-next',
+        ])
+        real_load_templates = gate.load_templates
+
+        def load_templates(current, nxt, relative):
+            return templates.get(relative) or real_load_templates(current, nxt, relative)
+
+        with mock.patch.object(gate, 'load_templates', side_effect=load_templates):
             gate._command_workflow_pin(args, head, None, rep)
         self.assertTrue({gate.R_WF_TEMPLATE, gate.R_WT_TEMPLATE} <= set(rep.ids()))
 
