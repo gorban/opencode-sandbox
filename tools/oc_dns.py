@@ -2638,16 +2638,15 @@ def teardown_route(
 # ---- CLI entrypoint ----
 
 
-def _cmd_internal_priv(cmd: str) -> int:
+def _cmd_internal_priv(cmd: str) -> None:
     raw = sys.stdin.buffer.read(_MAX_SOURCE_BYTES + 1)
     if len(raw) > _MAX_SOURCE_BYTES:
         raise RouteTransactionError("privileged payload exceeded byte limit")
     payload = unique_json_loads(raw.decode(_ENC_UTF8))
     if cmd == _CMD_PRIV_APPLY:
         privileged_apply_payload(payload)
-        return 0
-    privileged_teardown_payload(payload)
-    return 0
+    else:
+        privileged_teardown_payload(payload)
 
 
 def _parse_kv_args(args: Sequence[str]) -> dict[str, str]:
@@ -2662,7 +2661,7 @@ def _parse_kv_args(args: Sequence[str]) -> dict[str, str]:
     return out
 
 
-def _cmd_serve(rest: Sequence[str]) -> int:
+def _cmd_serve(rest: Sequence[str]) -> None:
     inventory = PodInventory()
     stop_event = threading.Event()
 
@@ -2677,15 +2676,14 @@ def _cmd_serve(rest: Sequence[str]) -> int:
             serve_unix_socket(sock, inventory, stop_event=stop_event)
         finally:
             sock.close()
-        return 0
+        return
     opts = _parse_kv_args(rest)
     bind_host = opts.get("--bind", DEFAULT_BIND_HOST)
     bind_port = int(opts.get("--port", str(DEFAULT_BIND_PORT)))
     serve_loopback(bind_host, bind_port, inventory, stop_event=stop_event)
-    return 0
 
 
-def _cmd_manage(cmd: str, rest: Sequence[str]) -> int:
+def _cmd_manage(cmd: str, rest: Sequence[str]) -> None:
     opts = _parse_kv_args(rest)
     home = Path(opts["--home"])
     sandbox_home = Path(opts["--sandbox-home"])
@@ -2693,21 +2691,21 @@ def _cmd_manage(cmd: str, rest: Sequence[str]) -> int:
         opt_state = Path(opts[_FLAG_STATE_DIR]) if _FLAG_STATE_DIR in opts else None
         changed = install_user_units(home, sandbox_home, Path(opts["--script-src"]), state_dir=opt_state)
         print("changed" if changed else "unchanged")
-        return 0
+        return
     if cmd == "verify-user-responder":
         cfg = UserVerifyConfig(owner_uid=os.geteuid(), home=home, sandbox_home=sandbox_home)
         verify_user_responder(cfg)
-        return 0
+        return
     state_dir = Path(opts[_FLAG_STATE_DIR])
     if cmd == "ensure-route":
         cfg = UserVerifyConfig(owner_uid=os.geteuid(), home=home, sandbox_home=sandbox_home)
         result = ensure_route(state_dir, cfg, Path(opts["--helper-src"]))
         print(result)
-        return 0
+        return
     if cmd == "teardown-route":
         result = teardown_route(state_dir, home, sandbox_home)
         print(result)
-        return 0
+        return
     raise DnsError(f"unknown subcommand: {cmd!r}")
 
 
@@ -2715,12 +2713,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         if not args or args[0] == "serve":
-            return _cmd_serve(args[1:] if args else ())
-        if args[0] in (_CMD_PRIV_APPLY, _CMD_PRIV_TEARDOWN):
+            _cmd_serve(args[1:] if args else ())
+        elif args[0] in (_CMD_PRIV_APPLY, _CMD_PRIV_TEARDOWN):
             if len(args) != 1:
                 raise DnsError(f"unexpected arguments for {args[0]}")
-            return _cmd_internal_priv(args[0])
-        return _cmd_manage(args[0], args[1:])
+            _cmd_internal_priv(args[0])
+        else:
+            _cmd_manage(args[0], args[1:])
+        return 0
     except (DnsError, KeyError, ValueError, OSError) as exc:
         print(f"oc-dns: {exc}", file=sys.stderr)
         return 1

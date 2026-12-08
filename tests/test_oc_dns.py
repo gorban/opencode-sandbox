@@ -1317,8 +1317,10 @@ class TestDnsRouteTransactions(unittest.TestCase):
 
             with mock.patch.object(oc_dns, "adopt_unix_listen_socket", return_value=fake_sock), mock.patch.object(oc_dns, "serve_unix_socket", side_effect=_fire_sig):
                 self.assertEqual(oc_dns.main([]), 0)
+                self.assertIsNone(oc_dns._cmd_serve(()))
             with mock.patch.object(oc_dns, "serve_loopback", return_value=None):
                 self.assertEqual(oc_dns.main(["serve", "--bind", "127.0.0.1", "--port", "15353"]), 0)
+                self.assertIsNone(oc_dns._cmd_serve(["--bind", "127.0.0.1", "--port", "15353"]))
 
 
 class TestDnsRouteHelper(unittest.TestCase):

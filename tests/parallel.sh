@@ -111,8 +111,8 @@ if [[ ${OC_PTEST_HOST_DNS:-} == 1 ]]; then
   "$OCS" -n -K -i dnsprobe2 > "$T/dnsprobe2.log" 2>&1 || { tail -n 80 "$T/dnsprobe2.log"; exit 1; }
   addr1=$(host_podman pod inspect oc-dnsprobe1 --format '{{index .Labels "oc.addr"}}')
   addr2=$(host_podman pod inspect oc-dnsprobe2 --format '{{index .Labels "oc.addr"}}')
-  check "dnsprobe1 assigned 127.0.1.N ($addr1)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
-  check "dnsprobe2 assigned distinct 127.0.1.N ($addr2)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
+  check "dnsprobe1 assigned 127.0.1.N ($addr1)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
+  check "dnsprobe2 assigned distinct 127.0.1.N ($addr2)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
   for i in dnsprobe1 dnsprobe2; do
     host_podman run -d --rm --pod "oc-$i" --name "$i-echo" --entrypoint python3 oc-agent -c "
 import http.server, socketserver
@@ -258,8 +258,8 @@ check "instance name in agent env"       [ "$(agent_shell ptest2 'echo $OC_INSTA
 echo "same app, same port, both instances"
 addr1=$(host_podman pod inspect oc-ptest1 --format '{{index .Labels "oc.addr"}}')
 addr2=$(host_podman pod inspect oc-ptest2 --format '{{index .Labels "oc.addr"}}')
-check "ptest1 assigned 127.0.1.N ($addr1)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
-check "ptest2 assigned distinct 127.0.1.N ($addr2)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
+check "ptest1 assigned 127.0.1.N ($addr1)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
+check "ptest2 assigned distinct 127.0.1.N ($addr2)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
 for i in ptest1 ptest2; do agent_shell $i "cd /sandbox/wt/$i && nohup python3 echo.py >/dev/null 2>&1 &"; done; sleep 2
 check "ptest1 agent sees its own app"    [ "$(agent_shell ptest1 'curl -s 127.0.0.1:3000' | sed 's|.*>||')" = ptest1 ]
 check "ptest2 agent sees its own app"    [ "$(agent_shell ptest2 'curl -s 127.0.0.1:3000' | sed 's|.*>||')" = ptest2 ]
