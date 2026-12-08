@@ -365,8 +365,8 @@ capability gates keep the project-scoped overlay decision below open).
       [Wave 1 walkthrough §3.6](spikes/n/WAVE1_GATE1_WALKTHROUGH.md#6-maintainer-rulings-2026-11-29-inbox-item-authority-digests--replacement-identity-wave-1c)
       (implemented in PR #215).
 - [ ] Expose per-record-authorized `workflow_*`, `metrics_*`, `fleet_bearings_snapshot`, `inbox_*`,
-      `dashboard_*`, and `calibration_*` MCP tools on `-o`'s private `0o700` UDS server via
-      `oc_workflow/mcp_tools.py` (`config_*` remains owned by [prd_l](prd_l.md)'s `oc_config_mcp.py`;
+      `dashboard_*`, and `calibration_*` MCP tools over `-o`'s private `0o700` UDS server via
+      `oc_workflow/mcp_server.py` and `oc_workflow/mcp_tools.py` (`config_*` stays under [prd_l](prd_l.md);
       see [N3_SURFACES_MCP_GATE1_WALKTHROUGH.md](spikes/n/N3_SURFACES_MCP_GATE1_WALKTHROUGH.md)).
 - [ ] Build Trusted Host Chrome views in the shell the
       [control-plane decision](prd_m.md#control-plane-decision) selects: the
