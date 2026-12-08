@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Gate unit tests for ci-images-mirror.yml admission, shape validation, and MIRROR_CODE_PINS."""
 
+import ast
+from collections import Counter
 import copy
 import hashlib
 from pathlib import Path
@@ -257,6 +259,12 @@ class MirrorCodePinsTests(unittest.TestCase):
         self.assertEqual(len(mode_rows), 1)
         self.assertIn('the CI image mirror workflow', mode_rows[0][3])
         self.assertNotIn('Sonar', mode_rows[0][3])
+
+    def test_cancel_in_progress_literal_stays_below_sonar_duplicate_threshold(self):
+        source = (ROOT / gate.TOOLS_GATE_PY).read_text(encoding='utf-8')
+        counts = Counter(node.value for node in ast.walk(ast.parse(source))
+                         if isinstance(node, ast.Constant) and isinstance(node.value, str))
+        self.assertEqual(counts[gate.CANCEL_IN_PROGRESS], 1)
 
 
 if __name__ == '__main__':

@@ -4906,6 +4906,7 @@ R_WT_EXPR = rule('WT-EXPRESSION', 'a ${{ }} expression of dashboard-trusted.yml 
 
 TRUSTED_TEMPLATE_PATH = 'tools/dashboard/dashboard-trusted.yml.template'
 TRUSTED_CONCURRENCY_GROUP = 'oc-sandbox-dashboard-trusted-${{ github.event.pull_request.number }}'
+CANCEL_IN_PROGRESS = 'cancel-in-progress'
 # The judge is main's code at the commit the event ran for: for pull_request_target github.sha is the current tip of
 # the base branch. The pull request is never checked out; its merge into that commit is built as git objects only.
 TRUSTED_CHECKOUT_REFS = (GITHUB_SHA_EXPR,)
@@ -5084,7 +5085,7 @@ def _trusted_job_problems(job, rep, where):
     group = conc.get('group') if isinstance(conc, dict) else None
     if group != TRUSTED_CONCURRENCY_GROUP:
         rep.fail(R_WT_CONCURRENCY, where, 'the concurrency group must be exactly ' + TRUSTED_CONCURRENCY_GROUP)
-    elif set(conc) != {'group', 'cancel-in-progress'} or conc.get('cancel-in-progress') is not False:
+    elif set(conc) != {'group', CANCEL_IN_PROGRESS} or conc.get(CANCEL_IN_PROGRESS) is not False:
         rep.fail(R_WT_CONCURRENCY, where, 'concurrency must be exactly the group and cancel-in-progress: false (an edit queues the required run)')
     if job.get('runs-on') != HOSTED_RUNNER:
         rep.fail(R_WT_PARSE, where, 'the job must run on %s exactly' % HOSTED_RUNNER)
@@ -5339,7 +5340,7 @@ CI_IMAGES_MIRROR_ON = {
     'push': {'branches': ['main'], 'paths': [MIRROR_MANIFEST_PATH, MIRROR_CODE_ENTRY, CI_IMAGES_MIRROR_PATH]},
     'workflow_dispatch': {},
 }
-CI_IMAGES_MIRROR_CONCURRENCY = {'group': 'ci-images-mirror-main', 'cancel-in-progress': False}
+CI_IMAGES_MIRROR_CONCURRENCY = {'group': 'ci-images-mirror-main', CANCEL_IN_PROGRESS: False}
 CI_IMAGES_MIRROR_IF = "${{ github.ref == 'refs/heads/main' }}"
 CI_IMAGES_MIRROR_DOC_KEYS = frozenset({'name', 'on', 'permissions', 'concurrency', 'jobs'})
 CI_IMAGES_MIRROR_JOB_KEYS = frozenset({'name', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'steps'})
