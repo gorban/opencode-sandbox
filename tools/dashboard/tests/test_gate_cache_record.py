@@ -282,6 +282,39 @@ class CacheRecordNegativeRules(unittest.TestCase):
                 with self.assertRaises(gate.CannotCheck):
                     judge(base, seed)
 
+    def test_protected_cache_command_constants_must_still_form_the_reviewed_command(self):
+        source = (ROOT / 'tools/dashboard/generate.py').read_bytes().replace(
+            b"CACHE_ONLY_OPTION = '--cache-only'", b"CACHE_ONLY_OPTION = '--cache-only-changed'", 1)
+        base = protected_base({'tools/dashboard/generate.py': source})
+        with self.assertRaisesRegex(gate.CannotCheck, 'cache-only command constants differ'):
+            gate._protected_record_constants(base)
+
+    def test_historical_command_parser_reports_each_structural_boundary(self):
+        good = generate.generator_md(toolchain.NODE_VERSION, True).encode()
+        cases = (
+            (b'\xff' + good, gate.MSG_NOT_UTF8),
+            (good.replace(b'\n', b'\r\n'), 'not LF text with a final newline'),
+            (good[:-1], 'not LF text with a final newline'),
+            (good.replace(b'quotes `npx sv@1.7.1 create`', b'quotes `npx sv@1.7.2 create`'),
+             'different sv versions'),
+            (good.replace(b'git tag `sv@1.7.1`', b'git tag `sv@wrong`'),
+             'tag differs from its sv version'),
+            (good.replace(b'# Generator record', b'# generator record'),
+             'differs from the complete canonical cache-only record'),
+        )
+        for data, problem in cases:
+            with self.subTest(problem=problem):
+                self.assertIn(problem, gate._cache_command_problem(data))
+        self.assertFalse(gate._historical_argv_ok('python gen/sv/dist/bin.mjs create apps/dashboard --template minimal'))
+
+    def test_historical_judge_stops_when_protected_records_are_incomplete(self):
+        base = canonical_seed()
+        del base._files[gate.CACHE_RECORD_PATHS[0]]
+        rep = gate.Report()
+        gate._judge_historical_seed(base, (manifest(), generate.generator_md(
+            toolchain.NODE_VERSION, True).encode()), rep)
+        self.assertEqual(rep.ids(), [gate.R_CR_RECORD])
+
 
 class CacheRecordCommand(unittest.TestCase):
     def setUp(self):
@@ -393,6 +426,13 @@ class CacheRecordCommand(unittest.TestCase):
 
 
 class TransitionalWorkflowShapes(unittest.TestCase):
+    def test_rollout_helpers_cover_unbound_and_exact_current_templates(self):
+        templates = gate.Templates('current')
+        self.assertIsNone(gate._workflow_rollout_state(gate.MemTree({}), templates, gate.WORKFLOW_PATH))
+        rep = gate.Report()
+        self.assertFalse(gate._head_template_use_next('current-path', 'current', templates, rep, gate.R_WF_TEMPLATE))
+        self.assertEqual(rep.findings, [])
+
     def test_workflow_command_fixtures_remain_in_memory(self):
         ordinary = gate.mask_workflow(gate_support.good_dashboard_yml())[0]
         trusted = gate.mask_workflow(gate_support.good_trusted_yml())[0]

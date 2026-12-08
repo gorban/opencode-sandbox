@@ -2728,7 +2728,7 @@ GENERATOR_RECORD_NAMES = (
     'GENERATOR_RUN_COMMAND', 'CACHE_ONLY_OPTION', 'SV_VERSION', 'SV_SRI', 'SV_TAG', 'SV_TAG_COMMIT',
     'UTILS_VERSION', 'UTILS_SRI', 'NODE_LTS', 'UMASK_TEXT',
 )
-GENERATOR_RECORD_KINDS = {name: str for name in GENERATOR_RECORD_NAMES}
+GENERATOR_RECORD_KINDS = dict.fromkeys(GENERATOR_RECORD_NAMES, str)
 
 
 def _app_state_for_cache(tree, rep):
@@ -4444,7 +4444,9 @@ def _judge_order_step(i, step, rep, where, state):
 
 
 def _check_judge_order(steps, rep, where, use_next=None):
-    expected = NEXT_JUDGES if (where.endswith(NEXT_SUFFIX) if use_next is None else use_next) else JUDGES
+    if use_next is None:
+        use_next = where.endswith(NEXT_SUFFIX)
+    expected = NEXT_JUDGES if use_next else JUDGES
     state = {'first_head': None, 'first_run': None, 'judge_steps': {name: [] for name in ALL_JUDGES}, 'seen': []}
     for i, step in enumerate(steps):
         _judge_order_step(i, step, rep, where, state)
@@ -5176,7 +5178,9 @@ def _trusted_order_problems(state, rep, where, use_next=None):
     if git_seen != list(TRUSTED_GIT_LINES) or (first_judge is not None and 'git' in order[first_judge:]):
         rep.fail(R_WT_GIT, where, 'the five exact git lines (the checkout is MAIN_SHA, fetch of the head, check against PR_HEAD_SHA, '
                                   'merge-tree, commit-tree) are required, once each, in order, before the first judge')
-    expected = TRUSTED_NEXT_JUDGES if (where.endswith(NEXT_SUFFIX) if use_next is None else use_next) else TRUSTED_JUDGES
+    if use_next is None:
+        use_next = where.endswith(NEXT_SUFFIX)
+    expected = TRUSTED_NEXT_JUDGES if use_next else TRUSTED_JUDGES
     if seen != list(expected):
         rep.fail(R_WT_JUDGE, where, 'the judges must each run once in the exact transitional sequence for this trusted workflow path')
 
