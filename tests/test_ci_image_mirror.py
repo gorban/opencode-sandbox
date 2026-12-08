@@ -4,13 +4,11 @@
 import base64
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
-import http.client
 import io
 import json
 import os
 from pathlib import Path
 import runpy
-import signal
 import socket
 import ssl
 import stat
@@ -92,6 +90,21 @@ class CountingSocket:
         self._raw.close()
 
 
+def _handle_loopback_conn(conn, seen_requests, handler):
+    try:
+        conn.settimeout(2.0)
+        req = conn.recv(8192)
+        seen_requests.append(req)
+        handler(conn, req)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 @contextmanager
 def loopback_server(handler):
     """Run a single-connection local TCP server for deterministic HTTP framing tests."""
@@ -112,18 +125,7 @@ def loopback_server(handler):
                 continue
             except OSError:
                 break
-            try:
-                conn.settimeout(2.0)
-                req = conn.recv(8192)
-                seen_requests.append(req)
-                handler(conn, req)
-            except OSError:
-                pass
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+            _handle_loopback_conn(conn, seen_requests, handler)
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -133,6 +135,11 @@ def loopback_server(handler):
         stop_flag.set()
         srv.close()
         thread.join(timeout=2.0)
+
+
+def _enter_scratch(token):
+    with mirror.mirror_scratch(token):
+        pass
 
 
 def run_ghcr_get_against_port(port, path, headers, status_limits, *, initial_limit=None, timeout=2.0):
@@ -162,8 +169,8 @@ def run_ghcr_get_against_port(port, path, headers, status_limits, *, initial_lim
             result = mirror._ghcr_get(path, headers, status_limits)
             return result, sockets[-1]
         except Exception:
-            if sockets:
-                assert sockets[-1].fileno() == -1
+            if sockets and sockets[-1].fileno() != -1:
+                raise AssertionError(f'expected closed socket fd, got {sockets[-1].fileno()}')
             raise
 
 
@@ -194,9 +201,8 @@ class ManifestAndParityTests(unittest.TestCase):
             with self.assertRaises(mirror.MirrorError):
                 mirror.load_manifest(big)
             fake_stat = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 10, 0, 0, 0))
-            with mock.patch.object(mirror.os, 'fstat', return_value=fake_stat):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror.load_manifest(big)
+            with mock.patch.object(mirror.os, 'fstat', return_value=fake_stat), self.assertRaises(mirror.MirrorError):
+                mirror.load_manifest(big)
 
             # Invalid UTF-8, invalid JSON, duplicate keys
             bad_utf8 = base / 'bad_utf8.json'
@@ -273,15 +279,9 @@ class ManifestAndParityTests(unittest.TestCase):
 
 class ScratchAndSubprocessTests(unittest.TestCase):
     def test_mirror_scratch_authfile_permissions_wipe_and_scrubbed_env(self):
-        with self.assertRaises(mirror.MirrorError):
-            with mirror.mirror_scratch(''):
-                pass
-        with self.assertRaises(mirror.MirrorError):
-            with mirror.mirror_scratch('bad token'):
-                pass
-        with self.assertRaises(mirror.MirrorError):
-            with mirror.mirror_scratch('bad\ntoken'):
-                pass
+        for bad_tok in ('', 'bad token', 'bad\ntoken'):
+            with self.assertRaises(mirror.MirrorError):
+                _enter_scratch(bad_tok)
 
         with mirror.mirror_scratch(None) as (env, authfile):
             self.assertIsNone(authfile)
@@ -338,28 +338,25 @@ class ScratchAndSubprocessTests(unittest.TestCase):
             )
 
         # Timeout while polling pipes + SIGTERM ignored -> SIGKILL path
-        with mock.patch.object(mirror, 'STOP_GRACE', 0.1):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.run_bounded(
-                    [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],
-                    env,
-                    0.15,
-                )
+        with mock.patch.object(mirror, 'STOP_GRACE', 0.1), self.assertRaises(mirror.MirrorError):
+            mirror.run_bounded(
+                [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],
+                env,
+                0.15,
+            )
 
         # Timeout after both pipes hit EOF during proc.wait()
-        with mock.patch.object(mirror, 'STOP_GRACE', 0.1):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.run_bounded(
-                    [sys.executable, '-c', 'import os, time; os.close(1); os.close(2); time.sleep(10)'],
-                    env,
-                    0.15,
-                )
+        with mock.patch.object(mirror, 'STOP_GRACE', 0.1), self.assertRaises(mirror.MirrorError):
+            mirror.run_bounded(
+                [sys.executable, '-c', 'import os, time; os.close(1); os.close(2); time.sleep(10)'],
+                env,
+                0.15,
+            )
 
         # Expired deadline right after pipes reach EOF (remaining <= 0 before proc.wait)
         times = iter([100.0, 100.0, 200.0])
-        with mock.patch.object(mirror.time, 'monotonic', side_effect=lambda: next(times, 200.0)):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.run_bounded([sys.executable, '-c', 'pass'], env, 1.0)
+        with mock.patch.object(mirror.time, 'monotonic', side_effect=lambda: next(times, 200.0)), self.assertRaises(mirror.MirrorError):
+            mirror.run_bounded([sys.executable, '-c', 'pass'], env, 1.0)
 
         # _stop_process_group is a no-op when proc already exited
         done = subprocess.Popen([sys.executable, '-c', 'pass'])
@@ -419,15 +416,15 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             observed.append(cs)
             return cs
 
-        with loopback_server(lambda c, _: c.sendall(over_wire)) as (port_over, _):
-            with (
-                mock.patch.object(mirror.socket, 'getaddrinfo', side_effect=fake_getaddrinfo),
-                mock.patch.object(mirror, '_open_ghcr_tls', side_effect=fake_open),
-                mock.patch.object(mirror, 'INITIAL_WIRE_LIMIT', limit),
-                mock.patch.object(mirror, 'INSPECT_TIMEOUT', 2.0),
-            ):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror._ghcr_get('/token', {}, {200: 1024})
+        with (
+            loopback_server(lambda c, _: c.sendall(over_wire)) as (port_over, _),
+            mock.patch.object(mirror.socket, 'getaddrinfo', side_effect=fake_getaddrinfo),
+            mock.patch.object(mirror, '_open_ghcr_tls', side_effect=fake_open),
+            mock.patch.object(mirror, 'INITIAL_WIRE_LIMIT', limit),
+            mock.patch.object(mirror, 'INSPECT_TIMEOUT', 2.0),
+            self.assertRaises(mirror.MirrorError),
+        ):
+            mirror._ghcr_get('/token', {}, {200: 1024})
         self.assertEqual(observed[-1].bytes_received, limit + 1)
         self.assertEqual(observed[-1].fileno(), -1)
 
@@ -478,17 +475,15 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             return cs
 
         with loopback_server(lambda c, _: send_split(c, headers, bomb_rest)) as (port_b, _):
+            bomb_addr = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port_b))]
             with (
-                mock.patch.object(
-                    mirror.socket, 'getaddrinfo',
-                    return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port_b))],
-                ),
+                mock.patch.object(mirror.socket, 'getaddrinfo', return_value=bomb_addr),
                 mock.patch.object(mirror, '_open_ghcr_tls', side_effect=fake_open_bomb),
                 mock.patch.object(mirror, 'INITIAL_WIRE_LIMIT', init_limit),
                 mock.patch.object(mirror, 'INSPECT_TIMEOUT', 2.0),
+                self.assertRaises(mirror.MirrorError),
             ):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror._ghcr_get('/v2/m', {}, {200: body_limit})
+                mirror._ghcr_get('/v2/m', {}, {200: body_limit})
         self.assertEqual(observed[-1].bytes_received, expanded_cap + 1)
         self.assertEqual(observed[-1].fileno(), -1)
 
@@ -531,16 +526,14 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             return cs
 
         with loopback_server(lambda c, _: send_split(c, err_hdr, over_404_rest)) as (port_404o, _):
+            addr_404 = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port_404o))]
             with (
-                mock.patch.object(
-                    mirror.socket, 'getaddrinfo',
-                    return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port_404o))],
-                ),
+                mock.patch.object(mirror.socket, 'getaddrinfo', return_value=addr_404),
                 mock.patch.object(mirror, '_open_ghcr_tls', side_effect=fake_open_404),
                 mock.patch.object(mirror, 'INSPECT_TIMEOUT', 2.0),
+                self.assertRaises(mirror.MirrorError),
             ):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror._ghcr_get('/v2/m', {}, {200: mirror.RAW_MANIFEST_LIMIT, 404: mirror.ERROR_BODY_LIMIT})
+                mirror._ghcr_get('/v2/m', {}, {200: mirror.RAW_MANIFEST_LIMIT, 404: mirror.ERROR_BODY_LIMIT})
         self.assertEqual(observed_404[-1].bytes_received, err_cap + 1)
         self.assertEqual(observed_404[-1].fileno(), -1)
 
@@ -586,17 +579,15 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             return cs
 
         with loopback_server(lambda c, _: c.sendall(over_500)) as (port_ov, _):
+            addr_ov = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port_ov))]
             with (
-                mock.patch.object(
-                    mirror.socket, 'getaddrinfo',
-                    return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', port_ov))],
-                ),
+                mock.patch.object(mirror.socket, 'getaddrinfo', return_value=addr_ov),
                 mock.patch.object(mirror, '_open_ghcr_tls', side_effect=fake_open_500),
                 mock.patch.object(mirror, 'INITIAL_WIRE_LIMIT', limit),
                 mock.patch.object(mirror, 'INSPECT_TIMEOUT', 2.0),
+                self.assertRaises(mirror.MirrorError),
             ):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror._ghcr_get('/v2/m', {}, {200: 1024, 404: 256})
+                mirror._ghcr_get('/v2/m', {}, {200: 1024, 404: 256})
         self.assertEqual(observed[-1].bytes_received, limit + 1)
         self.assertEqual(observed[-1].fileno(), -1)
 
@@ -606,9 +597,8 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             b'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',
             b'HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',
         ):
-            with loopback_server(lambda c, _, raw=interim: c.sendall(raw)) as (port, _):
-                with self.assertRaises(mirror.MirrorError):
-                    run_ghcr_get_against_port(port, '/v2/m', {}, {200: 1024})
+            with loopback_server(lambda c, _, raw=interim: c.sendall(raw)) as (port, _), self.assertRaises(mirror.MirrorError):
+                run_ghcr_get_against_port(port, '/v2/m', {}, {200: 1024})
 
         # Non-identity Content-Encoding, unframed close-delimited, oversized Content-Length,
         # oversized chunked decoded body, truncated Content-Length, truncated chunked
@@ -621,9 +611,8 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhi',
         ]
         for raw_resp in bad_responses:
-            with loopback_server(lambda c, _, raw=raw_resp: c.sendall(raw)) as (port, _):
-                with self.assertRaises(mirror.MirrorError):
-                    run_ghcr_get_against_port(port, '/v2/m', {}, {200: 32})
+            with loopback_server(lambda c, _, raw=raw_resp: c.sendall(raw)) as (port, _), self.assertRaises(mirror.MirrorError):
+                run_ghcr_get_against_port(port, '/v2/m', {}, {200: 32})
 
         # Post-DNS slow-trickle headers killed at wall-clock deadline
         def trickle_headers(conn, _):
@@ -632,9 +621,8 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
                 conn.sendall(f'X-T-{idx}: v\r\n'.encode('ascii'))
                 time.sleep(0.04)
 
-        with loopback_server(trickle_headers) as (port, _):
-            with self.assertRaises(mirror.MirrorError):
-                run_ghcr_get_against_port(port, '/v2/m', {}, {200: 1024}, timeout=0.2)
+        with loopback_server(trickle_headers) as (port, _), self.assertRaises(mirror.MirrorError):
+            run_ghcr_get_against_port(port, '/v2/m', {}, {200: 1024}, timeout=0.2)
 
         # Post-DNS slow-trickle chunk framing killed at wall-clock deadline
         def trickle_chunks(conn, _):
@@ -643,14 +631,12 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
                 conn.sendall(b'1\r\na\r\n')
                 time.sleep(0.04)
 
-        with loopback_server(trickle_chunks) as (port, _):
-            with self.assertRaises(mirror.MirrorError):
-                run_ghcr_get_against_port(port, '/v2/m', {}, {200: 1024}, timeout=0.2)
+        with loopback_server(trickle_chunks) as (port, _), self.assertRaises(mirror.MirrorError):
+            run_ghcr_get_against_port(port, '/v2/m', {}, {200: 1024}, timeout=0.2)
 
         # getaddrinfo OSError fails closed
-        with mock.patch.object(mirror.socket, 'getaddrinfo', side_effect=socket.gaierror('dns down')):
-            with self.assertRaises(mirror.MirrorError):
-                mirror._ghcr_get('/token', {}, {200: 1024})
+        with mock.patch.object(mirror.socket, 'getaddrinfo', side_effect=socket.gaierror('dns down')), self.assertRaises(mirror.MirrorError):
+            mirror._ghcr_get('/token', {}, {200: 1024})
 
     def test_bounded_socket_unit_edges_and_tls_open_handshake(self):
         # Exercise direct recv/send/sendall/set_wire_limit/post-overflow budget/_decref edges
@@ -668,8 +654,9 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             # Trigger overflow via recv, then confirm subsequent recv_into/recv stays fail-closed
             with self.assertRaises(mirror.MirrorError):
                 wrapper.recv(10)
+            recv_buf = bytearray(4)
             with self.assertRaises(mirror.MirrorError):
-                wrapper.recv_into(bytearray(4))
+                wrapper.recv_into(recv_buf)
             # Zero-byte send raises OSError
             zero_sock = mock.Mock()
             zero_sock.send.return_value = 0
@@ -712,26 +699,26 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
         fake_tls.setblocking.assert_any_call(True)
 
         # Handshake WantRead timeout, WantWrite timeout, and already-expired deadline
+        future_deadline = time.monotonic() + 5.0
+        past_deadline = time.monotonic() - 1.0
         fake_tls.do_handshake.side_effect = ssl.SSLWantReadError()
-        with mock.patch.object(mirror.select, 'select', return_value=([], [], [])):
-            with self.assertRaises(TimeoutError):
-                mirror._handshake_with_deadline(fake_tls, time.monotonic() + 5.0)
+        with mock.patch.object(mirror.select, 'select', return_value=([], [], [])), self.assertRaises(TimeoutError):
+            mirror._handshake_with_deadline(fake_tls, future_deadline)
         fake_tls.do_handshake.side_effect = ssl.SSLWantWriteError()
-        with mock.patch.object(mirror.select, 'select', return_value=([], [], [])):
-            with self.assertRaises(TimeoutError):
-                mirror._handshake_with_deadline(fake_tls, time.monotonic() + 5.0)
+        with mock.patch.object(mirror.select, 'select', return_value=([], [], [])), self.assertRaises(TimeoutError):
+            mirror._handshake_with_deadline(fake_tls, future_deadline)
         with self.assertRaises(TimeoutError):
-            mirror._handshake_with_deadline(fake_tls, time.monotonic() - 1.0)
+            mirror._handshake_with_deadline(fake_tls, past_deadline)
 
         # _open_ghcr_tls: empty addrs, expired deadline, OSError fallback -> success, TimeoutError, KeyboardInterrupt
         with self.assertRaises(OSError):
-            mirror._open_ghcr_tls([], time.monotonic() + 5.0)
+            mirror._open_ghcr_tls([], future_deadline)
         addrs = [
             (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 1)),
             (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 2)),
         ]
         with self.assertRaises(TimeoutError):
-            mirror._open_ghcr_tls(addrs, time.monotonic() - 1.0)
+            mirror._open_ghcr_tls(addrs, past_deadline)
 
         s1, s2, wrapped = mock.Mock(), mock.Mock(), mock.Mock()
         s1.connect.side_effect = ConnectionRefusedError('refused')
@@ -742,7 +729,7 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
             mock.patch.object(mirror.socket, 'socket', side_effect=[s1, s2]),
             mock.patch.object(mirror, '_handshake_with_deadline'),
         ):
-            self.assertIs(mirror._open_ghcr_tls(addrs, time.monotonic() + 5.0), wrapped)
+            self.assertIs(mirror._open_ghcr_tls(addrs, future_deadline), wrapped)
         s1.close.assert_called_once()
 
         s_to = mock.Mock()
@@ -750,9 +737,9 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
         with (
             mock.patch.object(mirror.ssl, 'create_default_context', return_value=fake_ctx),
             mock.patch.object(mirror.socket, 'socket', return_value=s_to),
+            self.assertRaises(TimeoutError),
         ):
-            with self.assertRaises(TimeoutError):
-                mirror._open_ghcr_tls(addrs, time.monotonic() + 5.0)
+            mirror._open_ghcr_tls(addrs, future_deadline)
         s_to.close.assert_called_once()
 
         s_kb = mock.Mock()
@@ -760,9 +747,9 @@ class HttpTransportAndBoundaryTests(unittest.TestCase):
         with (
             mock.patch.object(mirror.ssl, 'create_default_context', return_value=fake_ctx),
             mock.patch.object(mirror.socket, 'socket', return_value=s_kb),
+            self.assertRaises(KeyboardInterrupt),
         ):
-            with self.assertRaises(KeyboardInterrupt):
-                mirror._open_ghcr_tls(addrs, time.monotonic() + 5.0)
+            mirror._open_ghcr_tls(addrs, future_deadline)
         s_kb.close.assert_called_once()
 
 
@@ -797,27 +784,29 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
             (200, 'application/json', None, b'["not-dict"]'),
             (200, 'application/json', None, b'{"token":""}'),
         ):
-            with mock.patch.object(mirror, '_ghcr_get', return_value=resp):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror._fetch_ghcr_token(None)
+            with mock.patch.object(mirror, '_ghcr_get', return_value=resp), self.assertRaises(mirror.MirrorError):
+                mirror._fetch_ghcr_token(None)
 
         # Manifest 200 failure cases: bad content-type, header/body mismatch, requested digest mismatch
         with mock.patch.object(mirror, '_fetch_ghcr_token', return_value='tok'):
-            with mock.patch.object(mirror, '_ghcr_get', return_value=(200, 'text/html', None, b'<html/>')):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
-            with mock.patch.object(
-                mirror, '_ghcr_get',
-                return_value=(200, 'application/vnd.oci.image.index.v1+json', f'sha256:{"0" * 64}', b'{}'),
+            with mock.patch.object(mirror, '_ghcr_get', return_value=(200, 'text/html', None, b'<html/>')), self.assertRaises(mirror.MirrorError):
+                mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
+            with (
+                mock.patch.object(
+                    mirror, '_ghcr_get',
+                    return_value=(200, 'application/vnd.oci.image.index.v1+json', f'sha256:{"0" * 64}', b'{}'),
+                ),
+                self.assertRaises(mirror.MirrorError),
             ):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
-            with mock.patch.object(
-                mirror, '_ghcr_get',
-                return_value=(200, 'application/vnd.oci.image.index.v1+json', None, b'{}'),
+                mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
+            with (
+                mock.patch.object(
+                    mirror, '_ghcr_get',
+                    return_value=(200, 'application/vnd.oci.image.index.v1+json', None, b'{}'),
+                ),
+                self.assertRaises(mirror.MirrorError),
             ):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror.inspect_digest(f'sha256:{DIGEST_A}', None)
+                mirror.inspect_digest(f'sha256:{DIGEST_A}', None)
 
             # 404 valid MANIFEST_UNKNOWN and NAME_UNKNOWN -> None
             for code in ('MANIFEST_UNKNOWN', 'NAME_UNKNOWN'):
@@ -834,15 +823,13 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
                 (404, 'application/json', None, b'{"errors":[{"code":"UNAUTHORIZED"}]}'),
             ]
             for resp in bad_404s:
-                with mock.patch.object(mirror, '_ghcr_get', return_value=resp):
-                    with self.assertRaises(mirror.MirrorError):
-                        mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
+                with mock.patch.object(mirror, '_ghcr_get', return_value=resp), self.assertRaises(mirror.MirrorError):
+                    mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
 
             # Every non-200/non-404 status fails closed
             for st in (204, 302, 400, 401, 403, 429, 500, 501, 502, 503):
-                with mock.patch.object(mirror, '_ghcr_get', return_value=(st, '', None, b'')):
-                    with self.assertRaises(mirror.MirrorError):
-                        mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
+                with mock.patch.object(mirror, '_ghcr_get', return_value=(st, '', None, b'')), self.assertRaises(mirror.MirrorError):
+                    mirror.inspect_digest(f'tag-{DIGEST_A[:12]}', None)
 
     def test_mirror_entry_verify_and_cli_flows(self):
         entry = mirror.ImageEntry(
@@ -853,6 +840,8 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
             digest=f'sha256:{DIGEST_A}',
         )
         manifest = mirror.MirrorManifest(schema=1, mirror_repo=mirror.MIRROR_REPO, images=(entry,))
+        mock_env = {'TMPDIR': 'mock-tmp'}
+        mock_auth = Path('mock-auth.json')
 
         # Already mirrored idempotent skip
         with (
@@ -860,13 +849,12 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
             mock.patch.object(mirror, 'run_bounded') as run_mock,
             redirect_stdout(io.StringIO()),
         ):
-            mirror.mirror_entry(entry, mirror.MIRROR_REPO, {'TMPDIR': '/tmp'}, Path('/tmp/a'), 'tok')
+            mirror.mirror_entry(entry, mirror.MIRROR_REPO, mock_env, mock_auth, 'tok')
             run_mock.assert_not_called()
 
         # Refuse to overwrite existing tag pointing to different digest
-        with mock.patch.object(mirror, 'inspect_digest', return_value=DIGEST_B):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.mirror_entry(entry, mirror.MIRROR_REPO, {'TMPDIR': '/tmp'}, Path('/tmp/a'), 'tok')
+        with mock.patch.object(mirror, 'inspect_digest', return_value=DIGEST_B), self.assertRaises(mirror.MirrorError):
+            mirror.mirror_entry(entry, mirror.MIRROR_REPO, mock_env, mock_auth, 'tok')
 
         # Missing tag -> copy + post-push readback succeeds
         with (
@@ -874,7 +862,7 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
             mock.patch.object(mirror, 'run_bounded', return_value=(0, b'', b'')) as run_mock,
             redirect_stdout(io.StringIO()),
         ):
-            mirror.mirror_entry(entry, mirror.MIRROR_REPO, {'TMPDIR': '/tmp'}, Path('/tmp/auth.json'), 'tok')
+            mirror.mirror_entry(entry, mirror.MIRROR_REPO, mock_env, mock_auth, 'tok')
             cmd = run_mock.call_args[0][0]
             self.assertIn('--src-no-creds', cmd)
             self.assertIn('--quiet', cmd)
@@ -885,21 +873,21 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
         with (
             mock.patch.object(mirror, 'inspect_digest', return_value=None),
             mock.patch.object(mirror, 'run_bounded', return_value=(1, b'', b'err')),
+            self.assertRaises(mirror.MirrorError),
         ):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.mirror_entry(entry, mirror.MIRROR_REPO, {'TMPDIR': '/tmp'}, Path('/tmp/a'), 'tok')
+            mirror.mirror_entry(entry, mirror.MIRROR_REPO, mock_env, mock_auth, 'tok')
         with (
             mock.patch.object(mirror, 'inspect_digest', side_effect=[None, DIGEST_B]),
             mock.patch.object(mirror, 'run_bounded', return_value=(0, b'', b'')),
+            self.assertRaises(mirror.MirrorError),
         ):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.mirror_entry(entry, mirror.MIRROR_REPO, {'TMPDIR': '/tmp'}, Path('/tmp/a'), 'tok')
+            mirror.mirror_entry(entry, mirror.MIRROR_REPO, mock_env, mock_auth, 'tok')
         with (
             mock.patch.object(mirror, 'inspect_digest', side_effect=[None, DIGEST_A, DIGEST_B]),
             mock.patch.object(mirror, 'run_bounded', return_value=(0, b'', b'')),
+            self.assertRaises(mirror.MirrorError),
         ):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.mirror_entry(entry, mirror.MIRROR_REPO, {'TMPDIR': '/tmp'}, Path('/tmp/a'), 'tok')
+            mirror.mirror_entry(entry, mirror.MIRROR_REPO, mock_env, mock_auth, 'tok')
 
         # verify_public_pull success and failure
         with tempfile.TemporaryDirectory() as tmp:
@@ -909,9 +897,8 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
                 cmd = run_mock.call_args[0][0]
                 self.assertEqual(cmd[:5], [mirror.SKOPEO, '--override-os=linux', '--override-arch=amd64', 'copy', '--quiet'])
                 self.assertIn('--src-no-creds', cmd)
-            with mock.patch.object(mirror, 'run_bounded', return_value=(2, b'', b'fail')):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror.verify_public_pull(entry, mirror.MIRROR_REPO, env)
+            with mock.patch.object(mirror, 'run_bounded', return_value=(2, b'', b'fail')), self.assertRaises(mirror.MirrorError):
+                mirror.verify_public_pull(entry, mirror.MIRROR_REPO, env)
 
         # verify_manifest_entries: public success, non-public success, digest fail, tag fail
         with (
@@ -928,12 +915,10 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
         ):
             mirror.verify_manifest_entries(manifest, public=False, token='tok')
             pull_mock.assert_not_called()
-        with mock.patch.object(mirror, 'inspect_digest', return_value=DIGEST_B):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.verify_manifest_entries(manifest, public=False, token=None)
-        with mock.patch.object(mirror, 'inspect_digest', side_effect=[DIGEST_A, DIGEST_B]):
-            with self.assertRaises(mirror.MirrorError):
-                mirror.verify_manifest_entries(manifest, public=False, token=None)
+        with mock.patch.object(mirror, 'inspect_digest', return_value=DIGEST_B), self.assertRaises(mirror.MirrorError):
+            mirror.verify_manifest_entries(manifest, public=False, token=None)
+        with mock.patch.object(mirror, 'inspect_digest', side_effect=[DIGEST_A, DIGEST_B]), self.assertRaises(mirror.MirrorError):
+            mirror.verify_manifest_entries(manifest, public=False, token=None)
 
         # mirror_manifest_entries
         with mock.patch.object(mirror, 'mirror_entry') as me_mock:
@@ -957,13 +942,14 @@ class InspectMirrorVerifyCliTests(unittest.TestCase):
             self.assertEqual(mirror.main(['--manifest', '/nonexistent/ci_images.json', 'check']), 1)
 
         # Cover `if __name__ == '__main__':`
+        script_path = str(ROOT / 'tools' / 'ci_image_mirror.py')
         with (
-            mock.patch.object(sys, 'argv', [str(ROOT / 'tools' / 'ci_image_mirror.py'), 'check']),
+            mock.patch.object(sys, 'argv', [script_path, 'check']),
             redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit) as cm,
         ):
-            with self.assertRaises(SystemExit) as cm:
-                runpy.run_path(str(ROOT / 'tools' / 'ci_image_mirror.py'), run_name='__main__')
-            self.assertEqual(cm.exception.code, 0)
+            runpy.run_path(script_path, run_name='__main__')
+        self.assertEqual(cm.exception.code, 0)
 
 
 if __name__ == '__main__':
