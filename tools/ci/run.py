@@ -42,6 +42,7 @@ PIPE_READ_CHUNK = 65536
 WORKER_STOP_GRACE = 4.0
 WORKER_TIMEOUT_SLACK = 30
 WORKER_POLL_INTERVAL = 0.025
+PLAN_PHASE = 'plan-tests'
 PLAN_TIMEOUT = 15
 PLAN_OUTPUT_LIMIT = 128 * 1024
 PLAN_PATH_LIMIT = 1024
@@ -1393,7 +1394,7 @@ def _plan_preview(git, args):
     revisions = (args.base, args.head, args.merge)
     if len(set(revisions)) != len(revisions):
         raise PlanError()
-    objects = {oid: 'commit' for oid in revisions}
+    objects = dict.fromkeys(revisions, 'commit')
     _plan_objects(git, objects)
     header, separator, _ = git('cat-file', 'commit', args.merge).partition(b'\n\n')
     lines = header.split(b'\n')
@@ -1541,12 +1542,11 @@ def _run_plan(args):
 
 def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == 'plan-tests':
-        plan = argparse.ArgumentParser(prog=Path(sys.argv[0]).name + ' plan-tests',
-                                       allow_abbrev=False)
+    if argv and argv[0] == PLAN_PHASE:
+        plan = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} {PLAN_PHASE}', allow_abbrev=False)
         for flag in ('base', 'head', 'merge'):
             plan.add_argument('--' + flag, type=_plan_sha, action=_OncePlanOption, required=True)
-        return plan.parse_args(argv[1:], namespace=argparse.Namespace(phase='plan-tests'))
+        return plan.parse_args(argv[1:], namespace=argparse.Namespace(phase=PLAN_PHASE))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('tests', 'quality'))
     parser.add_argument('--jobs', type=positive_jobs, default=None,
@@ -1565,7 +1565,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    if args.phase == 'plan-tests':
+    if args.phase == PLAN_PHASE:
         return _run_plan(args)
     if args.phase == 'quality':
         return run_supervised(quality)
