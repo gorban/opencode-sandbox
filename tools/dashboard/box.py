@@ -3192,7 +3192,9 @@ SHELL_PINS = types.MappingProxyType({
     'e4053b2c201cb811aa0a6f5b87406a999b51428f42c18d30c9c649578a0a1fa2': 'tests/test_box_hardening.py: a shell that starts `sleep 30` and writes its pid to $0',
     'b6c8b2317b3e9edb447ec302f54dbe3846bb2bb2464c1dbd854e1dc544c780b6': 'tests/test_workflows.py: the two host commands of the dashboard workflow that make the tree manifest',
     '42d0e9b098a3b34a2a92914f6b43b9ea878df4101393ad9d9e818c04acd7946e': 'tests/test_workflows.py: the README merge-checklist chain behind a fake gh function',
-    '25bd0a9ac0ceeafa3ebad9e4c0d47aa5b2077878c21a63aa16d95cea03d1948a': 'tests/test_workflows.py: the extra-files script of the dashboard workflow'})
+    '25bd0a9ac0ceeafa3ebad9e4c0d47aa5b2077878c21a63aa16d95cea03d1948a': 'tests/test_workflows.py: the extra-files script of the dashboard workflow',
+    'bc83ccd9a7207773d9f2310af4b249838bdb09ffd03e29e05d99da4e5a84c010':
+        'tests/test_gate_cache_record.py: the trusted Git checks and exact judged receipt line in a scratch repository'})
 MISE_BINARY_SHA256 = 'ccfe12d7a62c6fb9def2a20db1f210f13a51de881f21fd8c85db4b6312405d07'          # toolchain.MISE_BINARY_SHA (a test compares)
 
 

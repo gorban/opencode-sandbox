@@ -677,4 +677,15 @@ Dependencies owned elsewhere:
   and explicit `--cache-only` mode used, along with the expected refusal when a pinned tarball
   is missing.
 
+- Cache-only record judge implementation PR 1 is based on protected main
+  `9e24215efe50aedddccb0f702a0e7926ae8c4e96`; the earlier `adcc0c13` identifier in the Gate 1
+  walkthrough remains the reviewed design-composition origin, not the implementation base.
+- [ ] **Cache-record P3 follow-up — hosted document custody:** the local Gate 1 probe now uses its
+      fixed sibling or `--stdin`; before any future hosted reuse, keep stdin byte-bounded and strict
+      UTF-8, and require `O_NOFOLLOW`, a regular file and a byte cap for any file-input route. This is
+      deferred hardening, not a PR 1 or Step 2A blocker under the reviewed local-only scope.
+- [ ] **Cache-record P3 follow-up — renderer drift:** when a non-Node generator-record constant
+      changes, update the protected renderer and its full-byte drift test in the same reviewed
+      change, or move that literal to the protected-base bounded source reader.
+
 - [ ] **Human review**: checked only when the user says so

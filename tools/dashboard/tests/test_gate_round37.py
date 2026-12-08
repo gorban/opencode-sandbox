@@ -90,7 +90,7 @@ class NoOtherJudgeCallsTheNetwork(unittest.TestCase):
         functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
         table = next(n.value for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, 'id', '') == 'HEAD_COMMANDS' for t in n.targets))
         handlers = {k.value: v for k, v in zip(table.keys, table.values)}
-        self.assertEqual(sorted(handlers), sorted(('agent-config', 'exact-pins', 'register', 'svelte-docs', 'plan', 'lock-review', 'policy-changed',
+        self.assertEqual(sorted(handlers), sorted(('agent-config', 'exact-pins', 'register', 'cache-record', 'svelte-docs', 'plan', 'lock-review', 'policy-changed',
                                                    'sonar-pins', 'workflow-pin')))
         for command, handler in handlers.items():
             if command == 'workflow-pin':
