@@ -59,10 +59,19 @@ def judge(base, result):
 
 def add_next_cache_line(text, trusted=False):
     old = gate.trusted_judge_line('register') if trusted else gate.judge_line('base', 'register')
-    new = gate.trusted_judge_line('cache-record') if trusted else gate.judge_line('base', 'cache-record')
     if text.count(old) != 1:
         raise ValueError('the workflow fixture must contain exactly one register judge line')
-    return text.replace(old, old + '\n          ' + new)
+    if trusted:
+        return text.replace(old, old + '\n          ' + gate.trusted_judge_line('cache-record'))
+    step = ('      - name: Judge register from base\n'
+            "        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}\n"
+            '        run: ' + old)
+    if step in text:
+        cache_step = ('      - name: Judge cache-record from base\n'
+                      "        if: ${{ hashFiles('base/.github/workflows/dashboard.yml') != '' }}\n"
+                      '        run: ' + gate.judge_line('base', 'cache-record'))
+        return text.replace(step, step + '\n' + cache_step)
+    return text.replace(old, old + '\n          ' + gate.judge_line('base', 'cache-record'))
 
 
 def command_workflow_pin(head, ordinary, trusted, ordinary_next=None, trusted_next=None):
@@ -426,6 +435,30 @@ class CacheRecordCommand(unittest.TestCase):
 
 
 class TransitionalWorkflowShapes(unittest.TestCase):
+    def test_pr2_commits_only_the_exact_new_shaped_next_templates(self):
+        ordinary_current = (ROOT / gate.TEMPLATE_PATH).read_text()
+        ordinary_next = (ROOT / (gate.TEMPLATE_PATH + gate.NEXT_SUFFIX)).read_text()
+        trusted_current = (ROOT / gate.TRUSTED_TEMPLATE_PATH).read_text()
+        trusted_next = (ROOT / (gate.TRUSTED_TEMPLATE_PATH + gate.NEXT_SUFFIX)).read_text()
+
+        self.assertEqual(ordinary_next, add_next_cache_line(ordinary_current))
+        self.assertEqual(trusted_next, add_next_cache_line(trusted_current, trusted=True))
+        ordinary_live = (ROOT / gate.WORKFLOW_PATH).read_text()
+        trusted_live = (ROOT / gate.TRUSTED_PATH).read_text()
+        self.assertEqual(gate.mask_workflow(ordinary_live)[0], ordinary_current)
+        self.assertEqual(gate.mask_workflow(trusted_live)[0], trusted_current)
+        self.assertNotIn(gate.bootstrap_judge_line('cache-record'), ordinary_next)
+
+        rep = gate.Report()
+        gate._judge_text(add_next_cache_line(ordinary_live), rep, gate.TEMPLATE_PATH + gate.NEXT_SUFFIX,
+                         gate.workflow_structure, gate.R_WF_PARSE)
+        self.assertEqual(rep.findings, [])
+        rep = gate.Report()
+        gate._judge_text(add_next_cache_line(trusted_live, trusted=True), rep,
+                         gate.TRUSTED_TEMPLATE_PATH + gate.NEXT_SUFFIX,
+                         gate.trusted_workflow_structure, gate.R_WT_PARSE)
+        self.assertEqual(rep.findings, [])
+
     def test_rollout_helpers_cover_unbound_and_exact_current_templates(self):
         templates = gate.Templates('current')
         self.assertIsNone(gate._workflow_rollout_state(gate.MemTree({}), templates, gate.WORKFLOW_PATH))
