@@ -144,10 +144,15 @@ class PathRules(unittest.TestCase):
     def test_k1_observation_workflow_is_optional_and_pinned_to_reviewed_bytes(self):
         path = '.github/workflows/k1-placement-observation.yml'
         data = b'name: Fixed observation fixture\n'
+        next_data = b'name: Exact successor observation fixture\n'
         digest = hashlib.sha256(data).hexdigest()
-        with mock.patch.object(gate, 'K1_OBSERVATION_WORKFLOW_SHA256', digest):
+        next_digest = hashlib.sha256(next_data).hexdigest()
+        with (mock.patch.object(gate, 'K1_OBSERVATION_WORKFLOW_SHA256', digest),
+              mock.patch.object(gate, 'K1_OBSERVATION_WORKFLOW_NEXT_SHA256', next_digest, create=True)):
             self.assertEqual(agent({}).findings, [])
-            self.assertEqual(agent({path: data}).findings, [])
+            for approved in (data, next_data):
+                with self.subTest(approved=approved):
+                    self.assertEqual(agent({path: approved}).findings, [])
             for candidate, reason in (
                 (data + b'\n', 'differs from its reviewed bytes'),
                 (('100755', data), 'must be an ordinary nonexecutable file'),
@@ -158,6 +163,12 @@ class PathRules(unittest.TestCase):
                     rep = agent({path: candidate})
                     self.assertTrue(any(rule == 'AC-WORKFLOW' and leaf == path and reason in message
                                         for rule, leaf, message in rep.findings), rep.findings)
+        # The judge's installed slot controls admission even if the head declares its own pin.
+        head_gate = f'K1_OBSERVATION_WORKFLOW_NEXT_SHA256 = {next_digest!r}\n'
+        with mock.patch.object(gate, 'K1_OBSERVATION_WORKFLOW_NEXT_SHA256', None, create=True):
+            rep = agent({path: next_data, 'tools/dashboard/gate.py': head_gate})
+            self.assertIn(('AC-WORKFLOW', path, 'K1 observation workflow differs from its reviewed bytes'),
+                          rep.findings)
         variant = path.replace('k1-placement', 'K1-placement')
         self.assertIn('AC-PATH-SPELLING', paths_only({variant: data}).ids())
 

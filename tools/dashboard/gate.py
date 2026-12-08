@@ -178,6 +178,7 @@ GITHUB_FILES = ('.github/VULNERABILITY_REPORT.yml', '.github/dependabot.yml', '.
 # base judge must see the exact reviewed bytes before it can admit the workflow.
 K1_OBSERVATION_WORKFLOW = '.github/workflows/k1-placement-observation.yml'
 K1_OBSERVATION_WORKFLOW_SHA256 = '27a9a3e565b98f9ba8ab2c1f228fcc8cb4cdf17aa8135244dacfcef63bccaa85'
+K1_OBSERVATION_WORKFLOW_NEXT_SHA256 = 'e4f12608487970c9c99f7ea4bd1211e2bd313d1f7a605ef392df7b41b9807004'
 
 # Renovate reads the first of its documented configuration file names that exists and stops (docs.renovatebot.com, "Configuration
 # Options", "Configuration file names"; `lib/config/app-strings.ts`, `configFilePatterns`): `renovate.json`, `renovate.jsonc`,
@@ -1284,7 +1285,8 @@ def _check_k1_observation_workflow(tree, rep):
         rep.fail(R_WORKFLOW, entry.path, 'K1 observation workflow must be an ordinary nonexecutable file')
         return
     data = _read(tree, entry, 65_536, rep, R_WORKFLOW)
-    if data is not None and hashlib.sha256(data).hexdigest() != K1_OBSERVATION_WORKFLOW_SHA256:
+    if data is not None and hashlib.sha256(data).hexdigest() not in (
+            K1_OBSERVATION_WORKFLOW_SHA256, K1_OBSERVATION_WORKFLOW_NEXT_SHA256):
         rep.fail(R_WORKFLOW, entry.path, 'K1 observation workflow differs from its reviewed bytes')
 
 
