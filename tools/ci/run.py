@@ -1346,9 +1346,11 @@ def _plan_clean_tree(git):
         expected[path] = entry.groups()
     if not expected:
         raise PlanError()
-    with _plan_open(ROOT / 'tools', os.O_RDONLY | os.O_DIRECTORY) as tools:
-        with _plan_open('ci', os.O_RDONLY | os.O_DIRECTORY, tools) as directory:
-            _plan_compare_checkout(git, directory, expected)
+    with (
+        _plan_open(ROOT / 'tools', os.O_RDONLY | os.O_DIRECTORY) as tools,
+        _plan_open('ci', os.O_RDONLY | os.O_DIRECTORY, tools) as directory,
+    ):
+        _plan_compare_checkout(git, directory, expected)
 
 
 def _plan_compare_checkout(git, directory, expected):
