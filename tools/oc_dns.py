@@ -1915,6 +1915,8 @@ def _is_bus_error(err: str) -> bool:
         "failed to connect to" in low
         or "system has not been booted" in low
         or "transport" in low
+        or "org.freedesktop.dbus" in low
+        or "dbus-" in low
         or bool(_BUS_WORD_RE.search(low))
     )
 
@@ -1935,7 +1937,7 @@ def _is_absent_unit_error(err: str, unit: str) -> bool:
         f"failed to disable unit: unit file {u} does not exist",
         f"failed to get unit file state for {u}: no such file or directory",
     )
-    return any(low == p or low.startswith(p + ".") for p in exact_prefixes)
+    return any(low in (p, p + ".") for p in exact_prefixes)
 
 
 def _systemctl_cleanup(
@@ -2272,6 +2274,7 @@ def reconcile_failed_transaction(
                 and _get_fdstore_count(runner) == 0
             )
             if clean_rollback:
+                _verify_unit_inactive_or_absent(runner, unit=UNIT_NAME)
                 _verify_unit_disabled_or_absent(runner)
         except RouteTransactionError:
             return False
@@ -2284,7 +2287,13 @@ def reconcile_failed_transaction(
         return False
     prev_addr = pending.get(_KEY_PREV_BIND_ADDR, pending[_KEY_BIND_ADDR])
     prev_port = int(pending.get(_KEY_PREV_BIND_PORT, pending[_KEY_BIND_PORT]))
-    if _matches_previous_state(pending) and _verify_live_route_stage4(prev_addr, prev_port, runner=runner):
+    try:
+        restored = _matches_previous_state(pending) and _verify_live_route_stage4(
+            prev_addr, prev_port, runner=runner
+        )
+    except RouteTransactionError:
+        return False
+    if restored:
         save_receipt(receipt_path, _build_installed_record(pending, prev, use_previous_bind=True), sandbox_home)
         shutil.rmtree(backup_dir, ignore_errors=True)
         return True
@@ -2582,6 +2591,8 @@ def _verify_all_absent_without_receipt(
             raise RouteTransactionError(f"untracked DNS route artifact present without receipt: {path}")
     if not _inspect_link_absent(runner) or _get_fdstore_count(runner) != 0:
         raise RouteTransactionError("active DNS route or fdstore present without receipt")
+    _verify_unit_inactive_or_absent(runner, unit=UNIT_NAME)
+    _verify_unit_disabled_or_absent(runner)
 
 
 def teardown_route(
@@ -2613,6 +2624,7 @@ def teardown_route(
             raise RouteTransactionError(f"artifact still present after teardown: {item[_KEY_PATH]}")
     if not _inspect_link_absent(runner) or _get_fdstore_count(runner) != 0:
         raise RouteTransactionError("DNS link or fdstore still present after teardown")
+    _verify_unit_inactive_or_absent(runner, unit=UNIT_NAME)
     _verify_unit_disabled_or_absent(runner)
     _remove_user_dns_units(state_dir, home, sandbox_home, runner=runner)
     try:

@@ -3517,6 +3517,110 @@ class TestDnsHardeningRegressions(unittest.TestCase):
                 self.assertTrue((home / ".config" / "systemd" / "user" / "oc-dns.service").is_file(), stuck_case)
                 self.assertTrue((state / "dns" / oc_dns.USER_RECEIPT_FILENAME).is_file(), stuck_case)
 
+    def test_reconcile_and_teardown_require_inactive_unit_and_exact_errors(self) -> None:
+        uid = os.geteuid()
+        # 1. Exact absence line matching (no trailing text after period) + dotted/hyphenated dbus detection
+        self.assertFalse(
+            oc_dns._is_absent_unit_error("Unit oc-dns.socket not loaded. extra error", oc_dns.USER_SOCKET_NAME)
+        )
+        self.assertTrue(oc_dns._is_bus_error("org.freedesktop.DBus.Error.NoReply: timeout"))
+        self.assertTrue(oc_dns._is_bus_error("dbus-broker unavailable"))
+        self.assertFalse(oc_dns._is_bus_error("Unit oc-bus-test.service not loaded."))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            sb = home / "opencode-sandbox"
+            sb.mkdir(mode=0o700)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            (root / "libexec").mkdir(mode=0o755)
+            (root / "etc_systemd").mkdir(mode=0o755)
+            rpaths = oc_dns.RoutePaths(
+                nm_conf_dir=root / "etc_nm",
+                helper_path=root / "libexec" / "oc-sandbox-dns-route",
+                unit_path=root / "etc_systemd" / oc_dns.UNIT_NAME,
+            )
+            helper_bytes = b"#!/usr/bin/env python3\n# h1\n"
+            intended, _ = oc_dns.compute_intended_artifacts(uid, helper_bytes, route_paths=rpaths)
+            rec_p = state / "dns" / oc_dns.RECEIPT_FILENAME
+            bak_d = state / "dns" / oc_dns.BACKUP_DIRNAME
+            opts = oc_dns.RouteOptions(route_paths=rpaths)
+            clean_absent = lambda argv, **k: (
+                _cp(stderr=b"does not exist\n", rc=1)
+                if argv[0] == oc_dns.IP_BIN
+                else (
+                    _cp(b"disabled\n", rc=1)
+                    if "is-enabled" in argv
+                    else (_cp(b"inactive\n", rc=3) if "is-active" in argv else _cp(b"0\n"))
+                )
+            )
+            pend = oc_dns.prepare_pending_transaction(rec_p, bak_d, intended, uid, sb, options=opts, runner=clean_absent)
+
+            # 2. Files/link/fdstore absent + disabled, yet is-active reports active or bus error:
+            # fresh-install reconciliation MUST retain pending receipt, and teardown (with or without receipt) MUST refuse!
+            for active_res in (
+                _cp(b"active\n", rc=0),
+                _cp(stderr=b"Failed to connect to bus: No such file or directory\n", rc=1),
+            ):
+                active_disabled = lambda argv, _ar=active_res, **k: (
+                    _cp(stderr=b"does not exist\n", rc=1)
+                    if argv[0] == oc_dns.IP_BIN
+                    else (
+                        _cp(b"disabled\n", rc=1)
+                        if "is-enabled" in argv
+                        else (_ar if "is-active" in argv else _cp(b"0\n"))
+                    )
+                )
+                self.assertFalse(oc_dns.reconcile_failed_transaction(rec_p, bak_d, pend, sb, runner=active_disabled))
+                self.assertTrue(rec_p.is_file())
+                noop_elev = lambda _a, _p: None
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=active_disabled, elevate_fn=noop_elev)
+                self.assertTrue(rec_p.is_file())
+
+            # No-receipt teardown MUST also refuse "absent" when unit is still active or bus fails!
+            rec_p.unlink()
+            for active_res in (
+                _cp(b"active\n", rc=0),
+                _cp(stderr=b"Failed to connect to bus: No such file or directory\n", rc=1),
+            ):
+                active_disabled = lambda argv, _ar=active_res, **k: (
+                    _cp(stderr=b"does not exist\n", rc=1)
+                    if argv[0] == oc_dns.IP_BIN
+                    else (
+                        _cp(b"disabled\n", rc=1)
+                        if "is-enabled" in argv
+                        else (_ar if "is-active" in argv else _cp(b"0\n"))
+                    )
+                )
+                with self.assertRaises(oc_dns.RouteTransactionError):
+                    oc_dns.teardown_route(state, home, sb, route_paths=rpaths, runner=active_disabled)
+
+            # 3. Update-rollback reconciliation catches RouteTransactionError from Stage 4 probe and returns False
+            # without masking the original failure or deleting pending/backups.
+            update_pend = dict(pend)
+            update_pend["operation"] = "update"
+            update_pend["previous_artifacts"] = {
+                k: {"path": intended[k]["path"], "sha256": intended[k]["sha256"], "existed": intended[k]["path"] is not None}
+                for k in oc_dns.ARTIFACT_KEYS
+            }
+            update_pend["intended_artifacts"] = {
+                k: dict(intended[k], existed_before=intended[k]["path"] is not None)
+                for k in oc_dns.ARTIFACT_KEYS
+            }
+            oc_dns.save_receipt(rec_p, update_pend, sb)
+            bak_d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            (bak_d / "helper").write_bytes(helper_bytes)
+            rpaths.helper_path.write_bytes(helper_bytes)
+            rpaths.unit_path.write_bytes(oc_dns.render_system_unit(uid, helper_path=rpaths.helper_path))
+            self.assertTrue(oc_dns._matches_previous_state(update_pend))
+            oserr_runner = lambda *a, **k: (_ for _ in ()).throw(OSError("probe timeout"))
+            self.assertFalse(oc_dns.reconcile_failed_transaction(rec_p, bak_d, update_pend, sb, runner=oserr_runner))
+            self.assertTrue(rec_p.is_file())
+            self.assertTrue((bak_d / "helper").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
