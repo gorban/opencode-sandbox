@@ -2,9 +2,17 @@
 # Acceptance test for parallel instances, port mapping, per-instance Postgres, docker-in-docker and
 # worktrees, against the real host (Podman, SELinux and headless Chromium).
 # Creates instances ptest1/ptest2 and $SB/.oc-ptest-repo, and removes them again (also on failure).
-# Run through tests/parallel-isolated.py; direct execution is refused.
+# Run through tests/parallel-isolated.py (isolated private store) or with
+# OC_PTEST_HOST_DNS=1 (real-host split-DNS acceptance); direct execution is refused.
 set -uo pipefail
-[[ ${OC_PTEST_ISOLATED:-} == 1 ]] || { echo "Use tests/parallel-isolated.py; direct execution is unsafe" >&2; exit 2; }
+if [[ ${OC_PTEST_ISOLATED:-} != 1 && ${OC_PTEST_HOST_DNS:-} != 1 ]]; then
+  echo "Use tests/parallel-isolated.py --run or OC_PTEST_HOST_DNS=1 tests/parallel.sh; direct execution is unsafe" >&2
+  exit 2
+fi
+if [[ ${OC_PTEST_ISOLATED:-} == 1 && ${OC_PTEST_HOST_DNS:-} == 1 ]]; then
+  echo "OC_PTEST_ISOLATED and OC_PTEST_HOST_DNS are mutually exclusive" >&2
+  exit 2
+fi
 REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 OCS=$REPO/oc-sandbox SB=$HOME/opencode-sandbox
 if [[ -n ${CONTAINER_ID:-} ]] && command -v distrobox-host-exec >/dev/null; then H=(distrobox-host-exec); else H=(); fi
@@ -29,7 +37,11 @@ inbox() {  # run a fixed command in a throwaway container that sees only $SB (ne
 export OC_PG_IMAGE=${OC_PTEST_PG_IMAGE:-docker.io/library/postgres:17} OC_PG_USER=ptest OC_PG_PASSWORD=ptest-pw \
        OC_PG_DB=ptest OC_PG_INIT_DIR=/nonexistent
 cleanup() {
-  echo "stopping acceptance-test jobs; private store cleanup follows"
+  if [[ ${OC_PTEST_ISOLATED:-} == 1 ]]; then
+    echo "stopping acceptance-test jobs; private store cleanup follows"
+  else
+    echo "stopping real-host split-DNS probe jobs; probe cleanup follows"
+  fi
   local pid
   for pid in $(jobs -p); do kill "$pid" 2>/dev/null || true; done
   for pid in $(jobs -p); do wait "$pid" 2>/dev/null || true; done
@@ -37,7 +49,137 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ${OC_CHROMIUM_MODE:-} == wayland ]]; then
+if [[ ${OC_PTEST_HOST_DNS:-} == 1 ]]; then
+  echo "real-host split-DNS acceptance (default user Podman store; instances dnsprobe1/dnsprobe2)"
+  for p in oc-dnsprobe1 oc-dnsprobe2; do
+    if host_podman pod exists "$p" >/dev/null 2>&1; then
+      echo "refusing to overwrite existing pod $p" >&2
+      exit 2
+    fi
+  done
+  for v in oc-dnsprobe1-chrome oc-dnsprobe2-chrome; do
+    if host_podman volume exists "$v" >/dev/null 2>&1; then
+      echo "refusing to overwrite existing volume $v" >&2
+      exit 2
+    fi
+  done
+  for c in dnsprobe1-echo dnsprobe2-echo; do
+    if host_podman container exists "$c" >/dev/null 2>&1; then
+      echo "refusing to overwrite existing container $c" >&2
+      exit 2
+    fi
+  done
+  export OC_CHROMIUM_MODE=headless OC_DNS_MODE=host
+  host_dns_cleanup_done=0
+  host_dns_teardown_and_verify() {
+    local cfail=0 i
+    for i in dnsprobe1 dnsprobe2; do
+      if host_podman pod exists "oc-$i" >/dev/null 2>&1 || host_podman volume exists "oc-$i-chrome" >/dev/null 2>&1; then
+        if ! "$OCS" -d -i "$i" -a -y >/dev/null 2>&1; then
+          echo "FAIL  cleanup: $OCS -d -i $i -a -y failed" >&2
+          cfail=1
+        fi
+      fi
+      if host_podman pod exists "oc-$i" >/dev/null 2>&1; then
+        echo "FAIL  cleanup: pod oc-$i still exists" >&2
+        cfail=1
+      fi
+      if host_podman container exists "$i-echo" >/dev/null 2>&1; then
+        echo "FAIL  cleanup: container $i-echo still exists" >&2
+        cfail=1
+      fi
+      if host_podman volume exists "oc-$i-chrome" >/dev/null 2>&1; then
+        echo "FAIL  cleanup: volume oc-$i-chrome still exists" >&2
+        cfail=1
+      fi
+    done
+    host_dns_cleanup_done=1
+    return "$cfail"
+  }
+  host_dns_cleanup() {
+    local orig_rc=$? clean_rc=0
+    if (( ! host_dns_cleanup_done )); then
+      host_dns_teardown_and_verify || clean_rc=$?
+    fi
+    cleanup
+    if (( orig_rc == 0 && clean_rc != 0 )); then
+      exit 1
+    fi
+  }
+  trap host_dns_cleanup EXIT
+  "$OCS" -n -K -i dnsprobe1 > "$T/dnsprobe1.log" 2>&1 || { tail -n 80 "$T/dnsprobe1.log"; exit 1; }
+  "$OCS" -n -K -i dnsprobe2 > "$T/dnsprobe2.log" 2>&1 || { tail -n 80 "$T/dnsprobe2.log"; exit 1; }
+  addr1=$(host_podman pod inspect oc-dnsprobe1 --format '{{index .Labels "oc.addr"}}')
+  addr2=$(host_podman pod inspect oc-dnsprobe2 --format '{{index .Labels "oc.addr"}}')
+  check "dnsprobe1 assigned 127.0.1.N ($addr1)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
+  check "dnsprobe2 assigned distinct 127.0.1.N ($addr2)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
+  for i in dnsprobe1 dnsprobe2; do
+    host_podman run -d --rm --pod "oc-$i" --name "$i-echo" --entrypoint python3 oc-agent -c "
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'$i')
+    def log_message(self, *a): pass
+socketserver.TCPServer(('127.0.0.1', 3000), H).serve_forever()" >/dev/null 2>&1 || true
+  done
+  sleep 2
+  check "oc-sandbox-dns-route.service is active" "${H[@]}" systemctl is-active -q oc-sandbox-dns-route.service
+  check "oc-dns.socket is active" "${H[@]}" systemctl --user is-active -q oc-dns.socket
+  check "oc-dns0 has Default Route: no and ~oc-sandbox.internal" \
+    sh -c "${H[*]} resolvectl status oc-dns0 | grep -q 'Default Route: no' && ${H[*]} resolvectl status oc-dns0 | grep -q '~oc-sandbox.internal'"
+  check "host DNS resolves dnsprobe1.oc-sandbox.internal -> $addr1" \
+    sh -c "${H[*]} getent ahostsv4 dnsprobe1.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr1'"
+  check "host DNS resolves dnsprobe2.oc-sandbox.internal -> $addr2" \
+    sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  check "host curl reaches http://dnsprobe1.oc-sandbox.internal:3000" \
+    [ "$("${H[@]}" curl -s -m 3 "http://dnsprobe1.oc-sandbox.internal:3000")" = dnsprobe1 ]
+  check "host curl reaches http://dnsprobe2.oc-sandbox.internal:3000" \
+    [ "$("${H[@]}" curl -s -m 3 "http://dnsprobe2.oc-sandbox.internal:3000")" = dnsprobe2 ]
+  check "unknown name under oc-sandbox.internal fails resolution" \
+    ! "${H[@]}" getent ahostsv4 nonexistent-dnsprobe.oc-sandbox.internal
+  host_podman pod stop -t 2 oc-dnsprobe2 >/dev/null 2>&1 || true
+  sleep 2
+  check "stopped dnsprobe2.oc-sandbox.internal stops resolving" \
+    ! "${H[@]}" getent ahostsv4 dnsprobe2.oc-sandbox.internal
+  "$OCS" -n -K -i dnsprobe2 > "$T/dnsprobe2.recover.log" 2>&1
+  rec_rc=$?
+  check "restarted dnsprobe2 succeeds" [ "$rec_rc" -eq 0 ]
+  check "...preserves dnsprobe2 address ($addr2)" \
+    [ "$(host_podman pod inspect oc-dnsprobe2 --format '{{index .Labels "oc.addr"}}')" = "$addr2" ]
+  sleep 2
+  check "...and restores host DNS for dnsprobe2.oc-sandbox.internal" \
+    sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  host_podman pod kill oc-dnsprobe2 >/dev/null 2>&1 || true
+  sleep 2
+  check "killed dnsprobe2.oc-sandbox.internal stops resolving" \
+    ! "${H[@]}" getent ahostsv4 dnsprobe2.oc-sandbox.internal
+  "$OCS" -n -K -i dnsprobe2 > "$T/dnsprobe2.kill-recover.log" 2>&1
+  kill_rec_rc=$?
+  check "restarted dnsprobe2 after SIGKILL succeeds" [ "$kill_rec_rc" -eq 0 ]
+  check "...preserves dnsprobe2 address after SIGKILL ($addr2)" \
+    [ "$(host_podman pod inspect oc-dnsprobe2 --format '{{index .Labels "oc.addr"}}')" = "$addr2" ]
+  sleep 2
+  check "...and restores host DNS after SIGKILL for dnsprobe2.oc-sandbox.internal" \
+    sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  "$OCS" -d -i dnsprobe1 -a -y >/dev/null 2>&1
+  sleep 2
+  check "removed dnsprobe1.oc-sandbox.internal stops resolving" \
+    ! "${H[@]}" getent ahostsv4 dnsprobe1.oc-sandbox.internal
+  check "dnsprobe2.oc-sandbox.internal still resolves after dnsprobe1 removal" \
+    sh -c "${H[*]} getent ahostsv4 dnsprobe2.oc-sandbox.internal | awk '{print \$1}' | grep -qx '$addr2'"
+  cleanup_rc=0
+  host_dns_teardown_and_verify || cleanup_rc=$?
+  if (( cleanup_rc != 0 )); then
+    bad "real-host split-DNS probe cleanup verified complete"
+  else
+    ok "real-host split-DNS probe cleanup verified complete"
+  fi
+  echo "note: probe cleanup removes only dnsprobe1/dnsprobe2 (-d -i); global DNS route remains active (use -d -a separately to verify global teardown)"
+  echo; echo "$pass passed, $fail failed"
+  (( fail == 0 && cleanup_rc == 0 ))
+  exit
+fi
+
+if [[ ${OC_PTEST_ISOLATED:-} == 1 && ${OC_CHROMIUM_MODE:-} == wayland ]]; then
   echo "Wayland smoke: one visible Chromium window"
   "$OCS" -n -K -i ptest1 > "$T/wayland.log" 2>&1 || {
     tail -n 80 "$T/wayland.log"; exit 1;
@@ -53,6 +195,7 @@ if [[ ${OC_CHROMIUM_MODE:-} == wayland ]]; then
   echo "Wayland Chromium's expected DevTools tab did not appear" >&2
   exit 1
 fi
+
 [[ ${OC_CHROMIUM_MODE:-} == headless ]] || { echo "Missing isolated Chromium mode" >&2; exit 2; }
 
 echo "prepare: test repository inside the sandbox (with a hook that must NOT run)"
@@ -115,8 +258,8 @@ check "instance name in agent env"       [ "$(agent_shell ptest2 'echo $OC_INSTA
 echo "same app, same port, both instances"
 addr1=$(host_podman pod inspect oc-ptest1 --format '{{index .Labels "oc.addr"}}')
 addr2=$(host_podman pod inspect oc-ptest2 --format '{{index .Labels "oc.addr"}}')
-check "ptest1 assigned 127.0.1.N ($addr1)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
-check "ptest2 assigned distinct 127.0.1.N ($addr2)" sh -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
+check "ptest1 assigned 127.0.1.N ($addr1)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]]' _ "$addr1"
+check "ptest2 assigned distinct 127.0.1.N ($addr2)" bash -c '[[ $1 =~ ^127\.0\.1\.([2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ && $1 != "$2" ]]' _ "$addr2" "$addr1"
 for i in ptest1 ptest2; do agent_shell $i "cd /sandbox/wt/$i && nohup python3 echo.py >/dev/null 2>&1 &"; done; sleep 2
 check "ptest1 agent sees its own app"    [ "$(agent_shell ptest1 'curl -s 127.0.0.1:3000' | sed 's|.*>||')" = ptest1 ]
 check "ptest2 agent sees its own app"    [ "$(agent_shell ptest2 'curl -s 127.0.0.1:3000' | sed 's|.*>||')" = ptest2 ]
@@ -124,6 +267,9 @@ check "ptest1 --add-host works in pod"   [ "$(agent_shell ptest1 'curl -s http:/
 check "ptest2 --add-host works in pod"   [ "$(agent_shell ptest2 'curl -s http://ptest2.oc-sandbox.internal:3000' | sed 's|.*>||')" = ptest2 ]
 check "host $addr1:3000 -> ptest1 (no -P)" [ "$("${H[@]}" curl -s -m 3 "http://$addr1:3000" | sed 's|.*>||')" = ptest1 ]
 check "host $addr2:3000 -> ptest2 (no -P)" [ "$("${H[@]}" curl -s -m 3 "http://$addr2:3000" | sed 's|.*>||')" = ptest2 ]
+check "isolated user DNS units and receipt staged" \
+  sh -c '[ -f "$HOME/.local/bin/oc-dns" ] && [ -f "$HOME/.config/systemd/user/oc-dns.socket" ] && [ -f "$HOME/.config/systemd/user/oc-dns.service" ] && [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox/dns/user-units.json" ]'
+check "isolated systemctl fixture reports route inactive" ! "${H[@]}" systemctl is-active -q oc-sandbox-dns-route.service
 check "in-pod sibling $addr2:3000 rejected from ptest1 (no self-redirect)" ! agent_shell ptest1 "curl -s -m 2 http://$addr2:3000"
 check "host :18181 -> ptest1"            [ "$("${H[@]}" curl -s -m 3 127.0.0.1:18181 | sed 's|.*>||')" = ptest1 ]
 check "host :18182 -> ptest2"            [ "$("${H[@]}" curl -s -m 3 127.0.0.1:18182 | sed 's|.*>||')" = ptest2 ]
@@ -174,10 +320,10 @@ raise SystemExit(0 if valid else 1)
 }
 for i in ptest1 ptest2; do
   check "$i Chromium has no display or hardware device exposure" headless_configuration "oc-$i-chromium"
-  host_podman exec "oc-$i-chromium" curl -s -X PUT "http://127.0.0.1:9222/json/new?http://127.0.0.1:3000/" >/dev/null
+  host_podman exec "oc-$i-chromium" curl -s -X PUT "http://127.0.0.1:9222/json/new?http://${i}.oc-sandbox.internal:3000/" >/dev/null
 done; sleep 3
-check "ptest1 Chromium loads its own app" sh -c "${H[*]} podman exec oc-ptest1-chromium curl -s 127.0.0.1:9222/json/list | grep -q '\"title\": \"instance ptest1\"'"
-check "ptest2 Chromium loads its own app" sh -c "${H[*]} podman exec oc-ptest2-chromium curl -s 127.0.0.1:9222/json/list | grep -q '\"title\": \"instance ptest2\"'"
+check "ptest1 Chromium loads its own app by hostname" sh -c "${H[*]} podman exec oc-ptest1-chromium curl -s 127.0.0.1:9222/json/list | grep -q '\"title\": \"instance ptest1\"'"
+check "ptest2 Chromium loads its own app by hostname" sh -c "${H[*]} podman exec oc-ptest2-chromium curl -s 127.0.0.1:9222/json/list | grep -q '\"title\": \"instance ptest2\"'"
 check "port 80 in pod (ptest2, no extra capability)" agent_shell ptest2 'python3 -c "import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 80))"'
 
 echo "Postgres data is per instance"
@@ -247,5 +393,6 @@ check "-d -i removes only that instance" sh -c "! ${H[*]} podman pod exists oc-p
 check "...and cleans ptest1 pasta override" [ ! -e "${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox/net/pasta-oc-ptest1.conf" ]
 check "...and keeps its volumes"         host_podman volume exists oc-ptest1-pg
 
+echo "note: real-host split-DNS acceptance requires the default user Podman store (run OC_PTEST_HOST_DNS=1 bash tests/parallel.sh)"
 echo; echo "$pass passed, $fail failed"
 (( fail == 0 ))

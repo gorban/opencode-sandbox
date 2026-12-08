@@ -660,6 +660,8 @@ PYTHON_FILES = (
     'tools/host_tools.py',
     'tools/lockcmp.py',
     'tools/nss_trust.py',
+    'tools/oc_dns.py',
+    'tools/oc_dns_route.py',
     'tools/oc_net.py',
     'tools/ci/core_coverage.py',
     'tools/ci/coverage_check.py',

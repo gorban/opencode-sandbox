@@ -1,7 +1,12 @@
 #!/usr/bin/bash
 # Synthetic manager receipts for launcher tests. This fixture never calls systemctl.
 set -eu
-command=${2:-}
+scope=system
+command=${1:-}
+if [[ ${1:-} == --user ]]; then
+  scope=user
+  command=${2:-}
+fi
 unit=${!#}
 units=$HOME/.config/systemd/user
 stage=${XDG_DATA_HOME:-$HOME/.local/share}/oc-sandbox/bridge-stage
@@ -14,6 +19,18 @@ case $command in
     ;;
   stop)
     [[ -z ${STUB_BRIDGE_STAYS_ACTIVE:-} ]]
+    ;;
+  is-active)
+    quiet=0
+    for arg in "$@"; do
+      if [[ $arg == -q || $arg == --quiet ]]; then quiet=1; fi
+    done
+    if [[ $scope == user && " ${STUB_BRIDGE_ACTIVE_UNITS:-} " == *" $unit "* ]]; then
+      (( quiet )) || printf 'active\n'
+      exit 0
+    fi
+    (( quiet )) || printf 'inactive\n'
+    exit 3
     ;;
   is-enabled)
     if [[ $unit == "${STUB_BRIDGE_STILL_ENABLED:-}" ]]; then

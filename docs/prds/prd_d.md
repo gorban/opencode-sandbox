@@ -23,7 +23,8 @@ up on the next start.
 - [x] Spike: per-instance loopback address with automatic forwarding of listening ports, including apps
       bound to `127.0.0.1` ([prd_d1](prd_d1.md); `spike-d1` at `41f58da`). Implementation remains open.
 - [ ] Name resolution on the host for `*.<suffix>`, driven by the live pod list ([prd_d2](prd_d2.md)):
-      systemd-resolved routing domain + user DNS responder, `NAME.oc-sandbox.internal`.
+      systemd-resolved routing domain + user DNS responder, `NAME.oc-sandbox.internal` (implemented on
+      branch `prd-d3-dns`; live host split-DNS acceptance pending `OC_PTEST_HOST_DNS=1 bash tests/parallel.sh`).
 - [x] The same name inside the pod: `--add-host feat-a.<suffix>:127.0.0.1` on pod creation, so the pod
       and the host use an identical URL (branch `prd-d2-net`).
 - [ ] Logical source names for brokered data sources (for example `sql-auth.feat-a.<suffix>`,
@@ -40,7 +41,7 @@ up on the next start.
 - [x] `-l` shows each instance's address and name; `-P` stays for explicit host ports (branch `prd-d2-net`).
 - [ ] Tests in `tests/parallel.sh`: two instances on the same internal port, reached by name from the
       host and from each pod's Chromium; the name is gone after `-d`, and a stale entry is removed after
-      a killed pod.
+      a killed pod (`OC_PTEST_HOST_DNS=1` acceptance path added in `prd-d3-dns`; live host run pending active route).
 
 Estimated time: 3–5 days (after the 0.5-day spike).
 

@@ -2915,6 +2915,10 @@ esac
             encoding="utf-8",
         )
         oc_net_p.chmod(0o644)
+        for fname, body in (("oc_dns.py", "print('already-active')\n"), ("oc_dns_route.py", "# stub\n")):
+            p = relay_checkout / "tools" / fname
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o644)
         podman_log.write_text("", encoding="utf-8")
         _, env3 = _prepare_home("relay_busy_home")
         env3["OC_OPENCODE_VERSION"] = "keep"
@@ -2973,6 +2977,10 @@ esac
             encoding="utf-8",
         )
         oc_net_stub.chmod(0o644)
+        for name, body in (("oc_dns.py", "print('already-active')\n"), ("oc_dns_route.py", "# stub\n")):
+            stub_p = checkout / "tools" / name
+            stub_p.write_text(body, encoding="utf-8")
+            stub_p.chmod(0o644)
         fake_podman = self.root / "stubs" / "podman"
         pin = f"\ndef _trusted_podman():\n    return {str(fake_podman)!r}\n\n"
         recovery.write_text(recovery.read_text().replace(

@@ -415,6 +415,10 @@ sys.exit(0)
             encoding="utf-8",
         )
         (tools_dst / "oc_net.py").chmod(0o644)
+        (tools_dst / "oc_dns.py").write_text("import sys\nprint('already-active')\n", encoding="utf-8")
+        (tools_dst / "oc_dns.py").chmod(0o644)
+        (tools_dst / "oc_dns_route.py").write_text("# stub\n", encoding="utf-8")
+        (tools_dst / "oc_dns_route.py").chmod(0o644)
         launcher_text = (ROOT / "oc-sandbox").read_text(encoding="utf-8")
         needle = "account_home = pwd.getpwuid(os.geteuid()).pw_dir"
         self.assertIn(needle, launcher_text)

@@ -38,6 +38,30 @@ for named instances). Run `oc-sandbox -l` to see each instance's `ADDRESS` and `
   - Every forwarded port on `127.0.1.N` is reachable by all local host users, and the app inside
     the pod sees `127.0.0.1` as the client address.
 
+### Host DNS (`oc-sandbox.internal`)
+
+On first setup (with an administrator prompt via `pkexec` or `sudo`, similar to the Chromium SELinux
+module), `oc-sandbox` installs a split-DNS route for `~oc-sandbox.internal` so your host browser and
+CLI tools can reach running instances by name (`http://oc-sandbox.internal:<port>` for the default
+instance, `http://<instance>.oc-sandbox.internal:<port>` for named instances):
+
+- **Unprivileged user responder (`oc-dns.socket` / `oc-dns.service`):** runs as your user on a
+  private `0700`/`0600` Unix stream socket (`$XDG_RUNTIME_DIR/oc-sandbox/oc-dns.sock`) and answers
+  only `oc-sandbox.internal` queries from live running Podman pods (1-second inventory cache,
+  `TTL=1`, `AA=1`, `RA=0`). There are no durable per-instance DNS records; stopped, killed, or
+  removed pods return `NXDOMAIN` once the 1-second cache expires, and out-of-zone queries return
+  `REFUSED`.
+- **Fail-closed split-DNS route (`oc-sandbox-dns-route.service`):** binds `127.0.0.1:15353` into
+  systemd PID 1's persistent fdstore (`FileDescriptorStorePreserve=yes`), authenticates every
+  upstream request with fd-pinned `O_PATH` + `SO_PEERCRED` + `SO_PASSCRED` (`SCM_CREDENTIALS`), and
+  creates a dedicated unmanaged dummy link `oc-dns0` with `DefaultRoute=no`, `DNSSEC=no`,
+  `LLMNR=no`, `MulticastDNS=no`, and `Domains=~oc-sandbox.internal` so general internet DNS is
+  never touched.
+- **Teardown:** plain `oc-sandbox -d` keeps the shared route and user socket active (removed pods
+  return `NXDOMAIN` once the 1-second inventory cache expires). Global `oc-sandbox -d -a` stops
+  `oc-sandbox-dns-route.service`, verifies `oc-dns0` and its fdstore sockets are gone, removes only
+  receipt-verified system files, and then removes the user DNS units and `~/.local/bin/oc-dns`.
+
 ## Port mapping (`-P`)
 
 ```bash
