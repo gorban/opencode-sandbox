@@ -5969,10 +5969,7 @@ SONAR_CODE_ENTRY = 'tools/ci/sonar_ci.py'
 # promotes `next` to `current`. `gate.py sonar-pins --dir DIR` prints this table for a tree (see tests/test_gate_sonar_pins_print.py).
 # Staging a successor for the entry also stages a complete code bundle. The entry selects the current or successor column for every path.
 SONAR_CODE_PINS = {
-    'tools/ci/core_coverage.py': (
-        ('2c9b4ca9acce749d1908e9168d2a0c67ff8824147a7e0117b07fb7a463943f70', '100644'),
-        ('4cff351cd1ca7cd82c2fa7a755a37e6737f0888cd399e5e34003423717a29e4e', '100644'),
-    ),
+    'tools/ci/core_coverage.py': (('4cff351cd1ca7cd82c2fa7a755a37e6737f0888cd399e5e34003423717a29e4e', '100644'), None),
     'tools/ci/sonar-project.properties': (('b9f2c1930bb0d7a6ace6ce4689b1211c7a4b2627c1a745b90d4f397dfa6e8217', '100644'), None),
     'tools/ci/sonar_c.py': (('c20b4b1bfb47076897dd93f384622a034b2bd963e4094ac638ed771518463797', '100644'), None),
     'tools/ci/sonar_checkout.py': (('c3bddf5dfaebbe95384d879bcd52bd10085ce1a0e6305a99ed8d083a1ab3480b', '100644'), None),
@@ -5992,8 +5989,8 @@ SONAR_CODE_PINS = {
     'tools/ci/sonar_state.py': (('eac284548590435f79357117d1e63b6efc85e4bb26e4e43b122f8748e58c9ea8', '100644'), None),
 }
 MIRROR_CODE_PINS = {
-    'tools/ci_image_mirror.py': (None, ('69730d31636fbce75304ddb2a5cff8126813784aef1ec84df3cf3837771f3895', '100644')),
-    'tools/ci_images.json': (None, ('5a012438db7f3d20a6ccb512465405046e1f408f349cf47bf677f5ad3d109684', '100644')),
+    'tools/ci_image_mirror.py': (('69730d31636fbce75304ddb2a5cff8126813784aef1ec84df3cf3837771f3895', '100644'), None),
+    'tools/ci_images.json': (('5a012438db7f3d20a6ccb512465405046e1f408f349cf47bf677f5ad3d109684', '100644'), None),
 }
 # String literals of the closure that name a repository file outside tools/ci/ are neither followed nor pinned by this table: the two Sonar
 # workflows (the consumer by SA-PIN, the producer by nothing), .sonarcloud.properties (agent-config) and the two measured root cores. A staleness

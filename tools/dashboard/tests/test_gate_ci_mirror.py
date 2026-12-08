@@ -143,8 +143,10 @@ class MirrorCodePinsTests(unittest.TestCase):
                 accepted.add(digest)
             self.assertTrue(accepted, f'{path} has no admitted digest')
             disk_path = ROOT / path
-            if disk_path.exists():
-                self.assertIn(sha(disk_path.read_bytes()), accepted, path)
+            self.assertTrue(disk_path.is_file(), path)
+            self.assertIn(sha(disk_path.read_bytes()), accepted, path)
+        self.assertEqual(gate.mirror_stdlib_problems(gate.DirTree(ROOT)), [])
+        self.assertEqual((ROOT / WORKFLOW_PATH).read_bytes(), (ROOT / TEMPLATE_PATH).read_bytes())
 
     def test_mirror_code_pins_enforce_exact_hash_mode_deletion_and_stdlib_only(self):
         good_py = 'import json\nimport re\nfrom pathlib import Path\nPAT = re.compile(r"ok")\n'
@@ -222,7 +224,7 @@ class MirrorCodePinsTests(unittest.TestCase):
     def test_mirror_code_pins_and_workflow_changes_reported_as_sa_changed(self):
         base = gate.MemTree({gate.TOOLS_GATE_PY: ('100644', GATE_SOURCE)})
         text = GATE_SOURCE.decode('utf-8')
-        old_hash = gate.MIRROR_CODE_PINS['tools/ci_images.json'][1][0]
+        old_hash = gate.MIRROR_CODE_PINS['tools/ci_images.json'][0][0]
         changed = text.replace(old_hash, 'f' * 64, 1)
         head = gate.MemTree({gate.TOOLS_GATE_PY: ('100644', changed.encode('utf-8'))})
         rows = gate._pinned_code_changes(base, head)

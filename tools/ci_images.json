@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "mirror_repo": "ghcr.io/gorban/opencode-sandbox/ci-mirror",
+  "images": [
+    {
+      "name": "python",
+      "upstream_repo": "docker.io/library/python",
+      "upstream_tag": "3.12-bookworm",
+      "mirror_tag": "python-3.12-bookworm-5f0cc9bc924d",
+      "digest": "sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6"
+    },
+    {
+      "name": "python_own",
+      "upstream_repo": "docker.io/library/python",
+      "upstream_tag": "3.14.9-bookworm",
+      "mirror_tag": "python-3.14.9-bookworm-7742c7daca5b",
+      "digest": "sha256:7742c7daca5b166a5a81795531dee9701c032bc0ea00027740e5e9eabfed17c6"
+    },
+    {
+      "name": "scanner",
+      "upstream_repo": "docker.io/sonarsource/sonar-scanner-cli",
+      "upstream_tag": "latest",
+      "mirror_tag": "sonar-scanner-cli-6e6eca4d5526",
+      "digest": "sha256:6e6eca4d552695a98fb7dab84f0c1bd0885ebbfe272654d1552e24bd7f452d51"
+    }
+  ]
+}

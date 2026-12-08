@@ -165,6 +165,7 @@ PACKAGES = {
         'test_oc_egress_seccomp_launcher.py',
     ),
     'tools': (
+        'test_ci_image_mirror.py',
         'test_ci_module_edges.py',
         'test_ci.py',
         'test_ci_supervisor.py',

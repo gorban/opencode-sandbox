@@ -753,7 +753,7 @@ REACH_ALLOWED = frozenset((
 # A computed-name exception is valid only for the reviewed file that contains it. An edit to any
 # of these files requires checking the receivers and their bindings before updating its digest.
 REACH_FILE_HASHES = {
-    'tests/test_gate_round25.py': 'a88a0235ee61d672ce862dc1e4c1e87743d6075afde0c24ba811888b22becd71',
+    'tests/test_gate_round25.py': '5d124c58bb975f6f67535535b177752cb8d85fba434d8b59565228da88546ca4',
     'tests/test_gate_round6.py': '47fbea3f3d5cf5e76dd4ff61579b6e9f398d2992e31940d99abc4f65c033fd12',
     'tests/test_gate_zmeta.py': '3f9386a2c2c313a3bbf6db4c3f1eca60c3b61165fff3f25ed05d5fabdf835be3',
     'tests/test_lock_review_zmeta.py': 'c9ac9876f486b0e688005bb7d31a250340acb412b158b0805428fbd0dd40a8f9',

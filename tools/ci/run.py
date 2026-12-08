@@ -303,6 +303,7 @@ SUITES = (
     discover('Host tools direct certutil NSS trust management', 'test_nss_trust.py'),
     discover('Per-instance loopback address and netfilter verification', 'test_oc_net.py'),
     discover('Loopback DNS responder and split-DNS routing', 'test_oc_dns.py'),
+    discover('GHCR CI image mirror manifest and sync logic', 'test_ci_image_mirror.py'),
 )
 
 SHELL_FILES = (
@@ -537,6 +538,7 @@ PYTHON_FILES = (
     'tests/test_launch_recovery_and_opencode_run.py',
     'tests/managed-launch-podman-fixture.py',
     'tests/test_ci.py',
+    'tests/test_ci_image_mirror.py',
     'tests/test_ci_module_edges.py',
     'tests/test_ci_supervisor.py',
     'tests/test_ci_toolchain.py',
@@ -657,6 +659,7 @@ PYTHON_FILES = (
     'tests/worktree_state_regressions.py',
     'tests/test_opencode_supervisor.py',
     'tests/test_opencode_update.py',
+    'tools/ci_image_mirror.py',
     'tools/host_tools.py',
     'tools/lockcmp.py',
     'tools/nss_trust.py',
