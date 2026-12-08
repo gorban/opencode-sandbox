@@ -2112,6 +2112,538 @@ def _spawn_raw(suite, root, env, supervisor, index):
     return ci.ActiveWorker(index, suite, proc, read_fd, bytearray(), ci.time.monotonic() + 10)
 
 
+class PlanTests(unittest.TestCase):
+    LEAF = 'tests/test_google_text_adapter.py'
+    HELPER = 'tests/test_mixed_provider_launch.py'
+    ROUTE = 'tests/test_prepared_provider_route.py'
+
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix='oc-ci-plan-'))
+        self.root = Path(temporary) / 'repo'
+        self.root.mkdir()
+        self.home = Path(temporary) / 'home'
+        self.home.mkdir(mode=0o700)
+        self.git_env = {
+            'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8',
+            'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+            'GIT_AUTHOR_NAME': 'CI Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
+            'GIT_COMMITTER_NAME': 'CI Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.invalid',
+            'GIT_AUTHOR_DATE': '2001-01-01T00:00:00+00:00',
+            'GIT_COMMITTER_DATE': '2001-01-01T00:00:00+00:00',
+        }
+        self.git('init', '--quiet', '--initial-branch=main', '--object-format=sha1', '--template=')
+        self.git('config', 'core.filemode', 'true')
+        (self.root / 'tests').mkdir()
+        for name, data in ((self.LEAF, 'base\n'), (self.HELPER, 'helper\n'), (self.ROUTE, 'route\n')):
+            (self.root / name).write_text(data)
+        (self.root / 'tools/ci').mkdir(parents=True)
+        for name in ('run.py', 'supervisor.py'):
+            shutil.copyfile(Path(ci.__file__).with_name(name), self.root / 'tools/ci' / name)
+        self.git('add', '--all')
+        self.git('commit', '--quiet', '-m', 'Fixture base')
+        self.base = self.git('rev-parse', 'HEAD')
+        self.head = self.branch(self.base, {self.LEAF: 'head\n'})
+        self.merge = self.preview(self.base, self.head)
+
+    def git(self, *args, input=None, directory=None):
+        result = subprocess.run(('/usr/bin/git', *args), cwd=directory or self.root, input=input,
+                                env=self.git_env, check=True, capture_output=True, timeout=10)
+        return result.stdout.decode().strip()
+
+    def branch(self, parent, files, *, message='Fixture head'):
+        self.git('checkout', '--quiet', '--detach', parent)
+        for name, data in files.items():
+            target = self.root / name
+            if data is None:
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(data)
+        return self.commit(message)
+
+    def commit(self, message):
+        self.git('add', '--all')
+        self.git('commit', '--quiet', '--allow-empty', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def preview(self, base, head, *, tree=None, parents=None):
+        if tree is None:
+            tree = self.git('merge-tree', '--write-tree', base, head)
+        args = [item for parent in (parents if parents is not None else (base, head))
+                for item in ('-p', parent)]
+        return self.git('commit-tree', tree, *args, '-m', 'Fixture synthetic preview')
+
+    def argv(self, *, base=None, head=None, merge=None):
+        return ['plan-tests', '--base', self.base if base is None else base,
+                '--head', self.head if head is None else head,
+                '--merge', self.merge if merge is None else merge]
+
+    def invoke(self, argv=None, *, root=None):
+        argv = self.argv() if argv is None else argv
+        with patch.object(ci, 'ROOT', self.root if root is None else root), \
+                patch.object(sys, 'argv', ['run.py', *argv]), \
+                redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            status = ci.main()
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def plan(self, **pins):
+        status, stdout, stderr = self.invoke(self.argv(**pins))
+        self.assertEqual((status, stderr), (0, ''))
+        self.assertTrue(stdout.endswith('\n'))
+        self.assertEqual(stdout.count('\n'), 1)
+        return json.loads(stdout)
+
+    def no_plan(self, argv=None, *, root=None):
+        status, stdout, stderr = self.invoke(argv, root=root)
+        self.assertEqual((status, stdout), (1, ''))
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertNotIn('fixture-private-detail', stderr)
+        return stderr
+
+    def full(self, paths, reasons, **pins):
+        data = self.plan(**pins)
+        self.assertEqual(data['mode'], 'full')
+        self.assertEqual(data['changed_paths'], sorted(paths))
+        self.assertEqual(data['reasons'], sorted(reasons))
+        self.assertEqual(data['selected_suites'], [])
+        self.assertEqual(data['registered_suite_count'], len(ci.SUITES))
+
+    def test_exact_preview_shadow_is_deterministic_and_not_the_checked_out_commit(self):
+        tree = self.git('rev-parse', self.merge + '^{tree}')
+        self.assertNotEqual(self.git('rev-parse', 'HEAD'), self.merge)
+        expected = {
+            'schema': 1, 'base': self.base, 'head': self.head, 'merge': self.merge,
+            'merge_base': self.base, 'tree': tree, 'changed_paths': [self.LEAF],
+            'mode': 'shadow', 'reasons': [],
+            'selected_suites': [index for index, suite in enumerate(ci.SUITES)
+                                if suite.path in {self.LEAF, self.HELPER, self.ROUTE}],
+            'registered_suite_count': len(ci.SUITES),
+        }
+        self.assertEqual(len(expected['selected_suites']), 3)
+        self.assertEqual(self.plan(), expected)
+        result = subprocess.run((sys.executable, '-B', str(self.root / 'tools/ci/run.py'), *self.argv()),
+                                env=self.git_env, check=True, capture_output=True, timeout=20)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(json.loads(result.stdout), expected)
+        canonical = json.dumps(expected, sort_keys=True, separators=(',', ':')) + '\n'
+        self.assertEqual(result.stdout, canonical.encode())
+        self.assertEqual(self.invoke()[1], canonical)
+
+    def test_usage_errors_do_not_produce_a_plan(self):
+        variants = [
+            self.argv()[:-2], self.argv() + ['--jobs', '1'], self.argv() + ['--suite', '0'],
+            self.argv() + ['--base', self.base], self.argv() + ['--head', self.head],
+            self.argv() + ['--merge', self.merge], self.argv(base='a' * 39),
+            self.argv(head='A' * 40), self.argv(merge='--path'), ['tests', '--head', self.head],
+            ['quality', '--merge', self.merge], self.argv() + ['--unknown'], ['plan-tests', '--bas', self.base],
+        ]
+        for argv in variants:
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as error, patch.object(sys, 'argv', ['run.py', *argv]), \
+                        redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                    ci.main()
+                self.assertEqual((error.exception.code, stdout.getvalue()), (2, ''))
+                self.assertIn('usage:', stderr.getvalue())
+
+    def test_distinct_base_and_head_compares_both_ranges(self):
+        moved = self.branch(self.base, {'README': 'base moved\n'}, message='Advance base independently')
+        current_preview = self.preview(moved, self.head)
+        plan = self.plan(base=moved, merge=current_preview)
+        self.assertEqual((plan['base'], plan['merge_base'], plan['changed_paths']),
+                         (moved, self.base, [self.LEAF]))
+        self.assertEqual(plan['mode'], 'shadow')
+        self.no_plan(self.argv(base=moved))
+        # A structurally correct pair can still carry extra changes in the preview tree.
+        modified_preview = self.branch(current_preview, {'only-in-preview': 'extra\n'})
+        tree = self.git('rev-parse', modified_preview + '^{tree}')
+        with_extra = self.preview(moved, self.head, tree=tree)
+        self.full([self.LEAF, 'only-in-preview'], ['non_body_change', 'unmapped_path'],
+                  base=moved, merge=with_extra)
+        # A path present only in the head comparison must still govern classification.
+        unusual_head = self.branch(self.base, {self.HELPER: 'changed helper\n'})
+        base_tree = self.git('rev-parse', moved + '^{tree}')
+        omitted_helper = self.preview(moved, unusual_head, tree=base_tree)
+        self.full([self.HELPER], ['unmapped_path'],
+                  base=moved, head=unusual_head, merge=omitted_helper)
+
+    def test_helper_source_docs_and_unusual_names_keep_authoritative_full_command(self):
+        for files in ({self.HELPER: 'changed\n'}, {self.HELPER: 'changed\n', self.LEAF: 'new leaf\n'},
+                      {'README with spaces\tand\nnewline.md': 'doc\n'},
+                      {'oc_google/text_adapter.py': 'source\n'}):
+            with self.subTest(files=list(files)):
+                head = self.branch(self.base, files)
+                expected = ['unmapped_path']
+                if not set(files) <= {self.HELPER, self.LEAF}:
+                    expected.append('non_body_change')
+                self.full(files, expected, head=head, merge=self.preview(self.base, head))
+
+    def test_no_changes_and_non_body_changes_keep_authoritative_full_command(self):
+        empty = self.branch(self.base, {})
+        self.full([], ['no_changes'], head=empty, merge=self.preview(self.base, empty))
+        self.git('checkout', '--quiet', '--detach', self.base)
+        (self.root / self.LEAF).chmod(0o755)
+        mode = self.commit('Executable bit')
+        self.full([self.LEAF], ['non_body_change'], head=mode, merge=self.preview(self.base, mode))
+        body_tree = self.git('rev-parse', self.head + '^{tree}')
+        partial = self.preview(self.base, mode, tree=body_tree)
+        self.full([self.LEAF], ['non_body_change'], head=mode, merge=partial)
+
+        self.git('checkout', '--quiet', '--detach', self.base)
+        target = self.root / self.LEAF
+        target.unlink()
+        target.symlink_to('missing-target')
+        link = self.commit('Change file to symbolic link')
+        self.full([self.LEAF], ['non_body_change'], head=link, merge=self.preview(self.base, link))
+
+        deleted = self.branch(self.base, {self.LEAF: None})
+        self.full([self.LEAF], ['non_body_change'], head=deleted, merge=self.preview(self.base, deleted))
+        renamed = self.branch(self.base, {self.LEAF: None, 'tests/renamed.py': 'base\n'})
+        self.full([self.LEAF, 'tests/renamed.py'], ['non_body_change', 'unmapped_path'],
+                  head=renamed, merge=self.preview(self.base, renamed))
+
+    def test_non_utf8_path_never_returns_a_plan(self):
+        path = os.fsencode(self.root) + b'/tests/a\xff.py'
+        with open(path, 'wb') as stream:
+            stream.write(b'fixture\n')
+        head = self.commit('Non-UTF-8 path')
+        self.no_plan(self.argv(head=head, merge=self.preview(self.base, head)))
+
+    def test_commit_and_parent_structure_refusals(self):
+        tree = self.git('rev-parse', self.head + '^{tree}')
+        blob = self.git('rev-parse', self.head + ':' + self.LEAF)
+        moved = self.branch(self.base, {'unrelated': 'base\n'}, message='Unrelated third parent')
+        for argv in (self.argv(base=tree), self.argv(head=blob), self.argv(merge='0' * 40),
+                     self.argv(merge=self.head),
+                     self.argv(merge=self.preview(self.base, self.head, parents=(self.head, self.base))),
+                     self.argv(merge=self.preview(self.base, self.head, parents=(self.base, self.head, moved))),
+                     self.argv(merge=self.preview(self.base, self.head, parents=()))):
+            with self.subTest(argv=argv):
+                self.no_plan(argv)
+        original = self.plan()
+        self.git('replace', self.head, moved)
+        self.assertEqual(self.plan(), original)
+
+    def test_multiple_merge_bases_are_not_collapsed_to_one(self):
+        side = self.branch(self.base, {'independent-path': 'separate\n'}, message='Alternate ancestor')
+        tree = self.git('rev-parse', self.head + '^{tree}')
+        left = self.preview(self.head, side, tree=tree)
+        right = self.preview(side, self.head, tree=tree)
+        self.assertEqual(set(self.git('merge-base', '--all', left, right).splitlines()), {self.head, side})
+        merge = self.preview(left, right, tree=tree)
+        self.no_plan(self.argv(base=left, head=right, merge=merge))
+
+    def test_dirty_planner_and_backing_store_refusals(self):
+        status = self.no_plan(root=self.root / 'tools')
+        for name, content in (
+                ('tools/ci/run.py', b'# fixture-private-detail\n'),
+                ('tools/ci/untracked.py', b'# fixture-private-detail\n'),
+                ('.git/shallow', (self.base + '\n').encode()),
+                ('.git/info/grafts', (self.head + '\n').encode()),
+                ('.git/objects/info/alternates', b'/fixture-private-detail\n'),
+                ('.git/objects/pack/pack-test.promisor', b'fixture-private-detail\n')):
+            with self.subTest(name=name):
+                path = self.root / name
+                old = path.read_bytes() if path.exists() else None
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                try:
+                    self.assertEqual(self.no_plan(), status)
+                finally:
+                    if old is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(old)
+        bare = self.root.parent / 'bare'
+        bare.mkdir()
+        self.git('init', '--quiet', '--bare', '--template=', directory=bare)
+        self.assertEqual(self.no_plan(root=bare), status)
+
+    def test_linked_trusted_worktree_and_hidden_dirty_planner(self):
+        linked = self.root.parent / 'linked'
+        self.git('worktree', 'add', '--quiet', '--detach', str(linked), self.base)
+        expected = self.invoke()
+        self.assertEqual(self.invoke(root=linked), expected)
+        self.git('config', 'extensions.worktreeConfig', 'true')
+        self.git('config', '--worktree', 'fixture.enabled', 'true', directory=linked)
+        self.assertEqual(self.invoke(root=linked), expected)
+        self.git('update-index', '--assume-unchanged', 'tools/ci/run.py', directory=linked)
+        (linked / 'tools/ci/run.py').write_text('# fixture-private-detail\n')
+        self.no_plan(root=linked)
+
+    def test_ignored_file_in_planner_directory_is_still_dirty(self):
+        self.branch(self.base, {'tools/ci/.gitignore': 'ignored_fixture.py\n'})
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        (self.root / 'tools/ci/ignored_fixture.py').write_text('# fixture-private-detail\n')
+        self.no_plan()
+
+    def test_local_config_indirections_are_refused(self):
+        for key in ('include.path', 'includeIf.gitdir:/test/.path', 'extensions.partialClone',
+                    'remote.origin.promisor', 'remote.origin.partialCloneFilter'):
+            with self.subTest(key=key):
+                self.git('config', key, '/fixture-private-detail')
+                try:
+                    self.no_plan()
+                finally:
+                    self.git('config', '--unset-all', key)
+
+    def test_stage_mode_and_directory_custody(self):
+        path = 'tools/ci/nested/worker.py'
+        self.branch(self.base, {path: 'fixture\n'})
+        target = self.root / path
+        target.chmod(0o755)
+        self.commit('Trusted executable')
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        original = target.read_bytes()
+        target.write_bytes(b'fixture-private-detail\n')
+        self.git('add', '--', path)
+        self.no_plan()
+        self.git('restore', '--staged', '--', path)
+        target.write_bytes(original)
+        extra_dir = self.root / 'tools/ci/unused'
+        extra_dir.mkdir()
+        self.no_plan()
+        extra_dir.rmdir()
+        target.unlink()
+        self.no_plan()
+        target.parent.rmdir()
+        target.parent.symlink_to(self.home, target_is_directory=True)
+        self.no_plan()
+
+    def test_malformed_preview_commit_is_not_accepted_by_object_type_alone(self):
+        tree = self.git('rev-parse', self.merge + '^{tree}')
+        parents = f'parent {self.base}\nparent {self.head}\n'
+        variants = (f'not-tree {tree}\n{parents}\nmessage',
+                    f'tree {"0" * 40}\n{parents}\nmessage',
+                    f'tree {tree}\n{parents.rstrip()}')
+        for raw in variants:
+            with self.subTest(raw=raw.partition('\n')[0]):
+                commit = self.git('hash-object', '--literally', '-t', 'commit', '-w', '--stdin',
+                                  input=raw.encode())
+                self.no_plan(self.argv(merge=commit))
+        self.no_plan(self.argv(head=self.base))
+
+    def test_missing_changed_blob_refuses_instead_of_using_worktree_bytes(self):
+        blob = self.git('rev-parse', self.head + ':' + self.LEAF)
+        (self.root / '.git' / 'objects' / blob[:2] / blob[2:]).unlink()
+        self.assertEqual((self.root / self.LEAF).read_text(), 'head\n')
+        self.no_plan()
+
+    def test_missing_unchanged_selected_blobs_refuse_shadow_even_with_worktree_bytes(self):
+        full_head = self.branch(self.base, {'README': 'unmapped\n'})
+        full_merge = self.preview(self.base, full_head)
+        self.git('checkout', '--quiet', '--detach', self.head)
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        for selected in (self.HELPER, self.ROUTE):
+            with self.subTest(selected=selected):
+                blob = self.git('rev-parse', f'{self.merge}:{selected}')
+                self.assertEqual(self.git('rev-parse', f'{self.base}:{selected}'), blob)
+                self.assertEqual(self.git('rev-parse', f'{self.head}:{selected}'), blob)
+                target = self.root / '.git' / 'objects' / blob[:2] / blob[2:]
+                original = target.read_bytes()
+                working = (self.root / selected).read_bytes()
+                target.unlink()
+                try:
+                    self.assertEqual((self.root / selected).read_bytes(), working)
+                    self.no_plan()
+                    self.full(['README'], ['non_body_change', 'unmapped_path'],
+                              head=full_head, merge=full_merge)
+                finally:
+                    target.write_bytes(original)
+        self.assertEqual(self.plan()['mode'], 'shadow')
+
+    def test_selected_preview_path_must_exist_as_a_regular_file(self):
+        missing = self.branch(self.base, {self.ROUTE: None})
+        self.git('checkout', '--quiet', '--detach', missing)
+        (self.root / self.ROUTE).symlink_to(Path(self.LEAF).name)
+        symlinked = self.commit('Selected route is a symlink')
+        for base in (missing, symlinked):
+            with self.subTest(base=base):
+                head = self.branch(base, {self.LEAF: 'body edit\n'})
+                merge = self.preview(base, head)
+                self.no_plan(self.argv(base=base, head=head, merge=merge))
+
+    def test_planner_failures_emit_only_the_fixed_message(self):
+        with patch.object(ci, 'PLAN_TIMEOUT', 0):
+            timeout = self.no_plan()
+        with patch.object(ci, 'PLAN_OUTPUT_LIMIT', 1):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, 'PLAN_GIT', ('/fixture-private-detail',)):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, 'PLAN_GIT', (sys.executable, '-IB', '-c', 'raise SystemExit(4)')):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, '_plan_tests', side_effect=OSError('fixture-private-detail')):
+            self.assertEqual(self.no_plan(), timeout)
+        with patch.object(ci, '_plan_tests', return_value={'mock': 'a' * 99}), \
+                patch.object(ci, 'PLAN_OUTPUT_LIMIT', 16):
+            self.assertEqual(self.no_plan(), timeout)
+        self.assertEqual(timeout, 'FAIL test planning unavailable\n')
+
+    def test_caller_git_configuration_cannot_change_the_object_database(self):
+        expected = self.plan()
+        with patch.dict(os.environ, {
+            'PATH': '/fixture-private-detail', 'GIT_DIR': '/fixture-private-detail',
+            'GIT_OBJECT_DIRECTORY': '/fixture-private-detail', 'GIT_WORK_TREE': '/fixture-private-detail',
+            'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.hooksPath',
+            'GIT_CONFIG_VALUE_0': '/fixture-private-detail', 'GIT_CONFIG_GLOBAL': '/fixture-private-detail',
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES': '/fixture-private-detail',
+            'GIT_CONFIG_SYSTEM': '/fixture-private-detail', 'GIT_REPLACE_REF_BASE': 'refs/other',
+            'GIT_EXTERNAL_DIFF': '/fixture-private-detail',
+        }):
+            self.assertEqual(self.plan(), expected)
+
+    def test_registry_identity_is_unique_and_required(self):
+        self.assertEqual(self.plan()['mode'], 'shadow')
+        leaf = next(suite for suite in ci.SUITES if suite.path == self.LEAF)
+        for suites in (tuple(suite for suite in ci.SUITES if suite is not leaf), (*ci.SUITES, leaf)):
+            with self.subTest(length=len(suites)), patch.object(ci, 'SUITES', suites):
+                self.no_plan()
+
+
+class PlanBoundaryTests(unittest.TestCase):
+    BEFORE = b'1' * 40
+    AFTER = b'2' * 40
+    NIL = b'0' * 40
+
+    @staticmethod
+    def diff(path, old_mode, new_mode, old_oid, new_oid, status):
+        return b':' + b' '.join((old_mode, new_mode, old_oid, new_oid, status)) + b'\0' + path + b'\0'
+
+    def row(self, path=b'tests/row.py'):
+        return self.diff(path, b'100644', b'100644', self.BEFORE, self.AFTER, b'M')
+
+    def test_raw_diff_rejects_bad_framing_rows_paths_and_object_modes(self):
+        row = self.row()
+        cases = {
+            'no final NUL': row[:-1],
+            'unpaired descriptor': row.split(b'\0')[0] + b'\0',
+            'bad descriptor': b':raw\0path\0',
+            'unexpected rename': row.replace(b' M\0', b' R100\0'),
+            'duplicate path': row * 2,
+            'relative traversal': self.row(b'tests/../row.py'),
+            'invalid bytes': self.row(b'tests/\xff.py'),
+            'long UTF-8 path': self.row(('é' * (ci.PLAN_PATH_BYTES // 2 + 1)).encode()),
+            'null ID on file': self.diff(b'file', b'100644', b'100644', self.NIL, self.AFTER, b'M'),
+            'non-null ID on absence': self.diff(b'file', b'000000', b'100644', self.BEFORE, self.AFTER, b'A'),
+            'same input and output': self.diff(b'file', b'100644', b'100644', self.BEFORE, self.BEFORE, b'M'),
+            'invalid status and mode pair': self.diff(b'file', b'100644', b'100644', self.BEFORE, self.AFTER, b'D'),
+            'incorrect type status': self.diff(b'file', b'100644', b'120000', self.BEFORE, self.AFTER, b'M'),
+        }
+        for label, raw in cases.items():
+            with self.subTest(label=label), self.assertRaises((ci.PlanError, UnicodeError)):
+                ci._parse_plan_diff(raw)
+        gitlink = self.diff(b'path', b'000000', b'160000', self.NIL, self.AFTER, b'A')
+        self.assertEqual(ci._parse_plan_diff(gitlink), ({'path': False}, {}))
+
+    def test_raw_and_combined_path_counts_are_bounded(self):
+        raw = self.row(b'first') + self.row(b'second')
+        args = ci.parse_args(['plan-tests', '--base', 'a' * 40, '--head', 'b' * 40, '--merge', 'c' * 40])
+        with patch.object(ci, 'PLAN_PATH_LIMIT', 1):
+            with self.assertRaises(ci.PlanError):
+                ci._parse_plan_diff(raw)
+            git = Mock(side_effect=[self.row(b'first'), self.row(b'second')])
+            with self.assertRaises(ci.PlanError):
+                ci._plan_changes(git, args, args.base)
+            self.assertEqual(git.call_count, 2)
+
+    def test_malformed_git_store_locations_fail_before_open(self):
+        for raw in (b'relative\n', b'/absolute', b'/one\n/two\n'):
+            with self.subTest(raw=raw):
+                git = Mock(return_value=raw)
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_git_directory(git, '--git-common-dir')
+                git.assert_called_once_with('rev-parse', '--path-format=absolute', '--git-common-dir')
+
+    def test_malformed_trusted_tree_listing_refuses(self):
+        metadata = b'100644 blob ' + self.BEFORE + b'\t'
+        variants = (b'bad\0', metadata + b'elsewhere/file\0',
+                    (metadata + b'tools/ci/file\0') * 2, b'')
+        for tree in variants:
+            with self.subTest(tree=tree), patch.object(ci, '_plan_open') as opened:
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_clean_tree(Mock(side_effect=[b'', tree]))
+                opened.assert_not_called()
+
+    def test_selected_tree_listing_requires_exact_distinct_regular_paths_and_blob_types(self):
+        tree = 'a' * 40
+        paths = sorted((PlanTests.LEAF, PlanTests.HELPER, PlanTests.ROUTE))
+
+        def row(path, *, mode=b'100644', kind=b'blob', oid=self.BEFORE):
+            return b' '.join((mode, kind, oid)) + b'\t' + path.encode() + b'\0'
+
+        rows = [row(paths[0]), row(paths[1], mode=b'100755'), row(paths[2], oid=self.AFTER)]
+        argv = ('ls-tree', '-r', '-z', '--full-tree', tree, '--', *paths)
+        for label, output in (
+                ('absent', b''.join(rows[:-1])),
+                ('duplicate', b''.join(rows + rows[:1])),
+                ('unexpected', b''.join(rows + [row('tests/extra.py')])),
+                ('symlink', b''.join(rows[:-1] + [row(paths[-1], mode=b'120000')])),
+                ('directory', b''.join(rows[:-1] + [row(paths[-1] + '/entry.py')])),
+                ('truncated', b''.join(rows)[:-1]),
+                ('null object', b''.join(rows[:-1] + [row(paths[-1], oid=self.NIL)]))):
+            with self.subTest(label=label):
+                git = Mock(return_value=output)
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_shadow_suites(git, tree)
+                git.assert_called_once_with(*argv)
+        expected_types = self.BEFORE + b' blob\n' + self.AFTER + b' blob\n'
+        # Distinct selected paths may share the same exact blob.
+        git = Mock(side_effect=[b''.join(rows), expected_types])
+        self.assertIsNone(ci._plan_shadow_suites(git, tree))
+        self.assertEqual(git.call_args_list[0].args, argv)
+        git.assert_called_with('cat-file', '--batch-check=%(objectname) %(objecttype)',
+                               payload=self.BEFORE + b'\n' + self.AFTER + b'\n')
+        for wrong_type in (b'tree', b'commit', b'missing'):
+            with self.subTest(wrong_type=wrong_type):
+                git = Mock(side_effect=[b''.join(rows), expected_types.replace(b'blob', wrong_type, 1)])
+                with self.assertRaises(ci.PlanError):
+                    ci._plan_shadow_suites(git, tree)
+
+    def test_owned_file_custody_refuses_unexpected_sizes_and_types(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'body'
+            path.write_bytes(b'x')
+            with patch.object(ci, 'PLAN_FILE_LIMIT', 0), self.assertRaises(ci.PlanError):
+                ci._plan_file_identity(path, None)
+            with patch.object(ci.os, 'fdopen', return_value=io.BytesIO()), self.assertRaises(ci.PlanError):
+                ci._plan_file_identity(path, None)
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaises(ci.PlanError):
+                ci._plan_file_identity(path, None)
+
+    def test_streaming_git_cumulatively_counts_stdout_and_stderr(self):
+        # Only a synthetic child runs here. It has no Git/host arguments or inherited environment.
+        command = (sys.executable, '-IB', '-c',
+                   "import os; os.write(2, b'EF'); os.write(1, b'AB')")
+        with patch.object(ci, 'PLAN_GIT', command), patch.object(ci, 'PLAN_OUTPUT_LIMIT', 7), \
+                ci.supervise() as supervisor:
+            git = ci._PlanGit(supervisor)
+            self.assertEqual(git(), b'AB')
+            self.assertTrue(supervisor.drained)
+            with self.assertRaises(ci.PlanError):
+                git()
+            self.assertTrue(supervisor.drained)
+
+    def test_wait_accepts_only_confirmed_retirement_and_checks_cancellation(self):
+        supervisor = Mock()
+        process = Mock(returncode=None)
+        git = ci._PlanGit(supervisor)
+        supervisor.reap.side_effect = [ci.Children.LIVE, ci.Children.DRAINED]
+        with patch.object(ci.time, 'sleep') as sleep:
+            git._wait(process)
+        sleep.assert_called_once()
+
+        process.returncode = 0
+        supervisor.reap.side_effect = None
+        supervisor.reap.return_value = ci.Children.LIVE
+        with self.assertRaises(ci.PlanError):
+            git._wait(process)
+
+        supervisor.check_interrupted.side_effect = ci.CheckError('synthetic cancellation')
+        with self.assertRaisesRegex(ci.CheckError, 'synthetic cancellation'):
+            git.remaining()
+
+
 class QualityTests(unittest.TestCase):
     def test_scope_and_shellcheck_invocation(self):
         def fake_tools(command, env, timeout, supervisor, *, scratch, print_output=True):

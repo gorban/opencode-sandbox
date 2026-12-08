@@ -5,10 +5,13 @@ import argparse
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import select
+import selectors
 import shutil
 import signal
 import stat
@@ -39,6 +42,31 @@ PIPE_READ_CHUNK = 65536
 WORKER_STOP_GRACE = 4.0
 WORKER_TIMEOUT_SLACK = 30
 WORKER_POLL_INTERVAL = 0.025
+PLAN_TIMEOUT = 15
+PLAN_OUTPUT_LIMIT = 128 * 1024
+PLAN_PATH_LIMIT = 1024
+PLAN_PATH_BYTES = 4096
+PLAN_FILE_LIMIT = 4 * 1024 * 1024
+PLAN_SHA = re.compile(rb'[0-9a-f]{40}')
+PLAN_NULL_ID = b'0' * 40
+PLAN_TREE_ROW = re.compile(rb'(100644|100755) blob ([0-9a-f]{40})')
+PLAN_MODE = rb'(000000|100644|100755|120000|160000)'
+PLAN_DIFF_ROW = re.compile(rb':' + PLAN_MODE + b' ' + PLAN_MODE + rb' ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])')
+PLAN_ELIGIBLE_PATH = 'tests/test_google_text_adapter.py'
+PLAN_SUITE_PATHS = frozenset({
+    PLAN_ELIGIBLE_PATH, 'tests/test_prepared_provider_route.py', 'tests/test_mixed_provider_launch.py',
+})
+PLAN_GIT = (
+    '/usr/bin/git', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=false',
+    '-c', 'core.attributesFile=/dev/null', '-c', 'diff.renames=false', '-c', 'protocol.allow=never',
+)
+PLAN_GIT_ENV = {
+    'PATH': SYSTEM_PATH, 'LC_ALL': CI_LOCALE, 'GIT_CONFIG_NOSYSTEM': '1',
+    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_NO_LAZY_FETCH': '1', 'GIT_ATTR_NOSYSTEM': '1',
+    'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
+    'GIT_PROTOCOL_FROM_USER': '0',
+}
 ORDINARY_DUAL_PROVIDER_SPIKE = 'docs/prds/spikes/i4f/ordinary-dual-provider'
 
 
@@ -1135,7 +1163,390 @@ def suite_index(value):
     return index
 
 
+class PlanError(RuntimeError):
+    pass
+
+
+class _OncePlanOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f'{option_string} may only be set once')
+        setattr(namespace, self.dest, values)
+
+
+def _plan_sha(value):
+    if not PLAN_SHA.fullmatch(value.encode('utf-8', 'surrogatepass')):
+        raise argparse.ArgumentTypeError('expected a lowercase 40-character commit ID')
+    return value
+
+
+class _PlanGit:
+    def __init__(self, supervisor):
+        self.supervisor = supervisor
+        self.deadline = time.monotonic() + PLAN_TIMEOUT
+        self.budget = PLAN_OUTPUT_LIMIT
+
+    def remaining(self):
+        self.supervisor.check_interrupted()
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise PlanError()
+        return remaining
+
+    def __call__(self, *args, payload=b''):
+        self.remaining()
+        with tempfile.TemporaryFile(dir='/tmp') as source:
+            source.write(payload)
+            source.seek(0)
+            return self._execute(args, source)
+
+    def _execute(self, args, source):
+        process = None
+        self.supervisor.drained = False
+        try:
+            process = subprocess.Popen(
+                (*PLAN_GIT, *args), cwd=ROOT, env=PLAN_GIT_ENV, stdin=source,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+            )
+            output = self._collect(process)
+            self._wait(process)
+            if process.returncode != 0:
+                raise PlanError()
+            return output
+        finally:
+            try:
+                if process is not None:
+                    try:
+                        process.stdout.close()
+                    finally:
+                        process.stderr.close()
+            finally:
+                if not self.supervisor.drained:
+                    self.supervisor.drain(process)
+
+    def _collect(self, process):
+        output = bytearray()
+        with selectors.DefaultSelector() as poller:
+            poller.register(process.stdout, selectors.EVENT_READ, output)
+            poller.register(process.stderr, selectors.EVENT_READ)
+            while poller.get_map():
+                for key, _ in poller.select(min(self.remaining(), WORKER_POLL_INTERVAL)):
+                    chunk = os.read(key.fd, min(PIPE_READ_CHUNK, self.budget + 1))
+                    if not chunk:
+                        poller.unregister(key.fileobj)
+                        continue
+                    self.budget -= len(chunk)
+                    if self.budget < 0:
+                        raise PlanError()
+                    if key.data is not None:
+                        key.data.extend(chunk)
+        return bytes(output)
+
+    def _wait(self, process):
+        signalled = set()
+        while True:
+            remaining = self.remaining()
+            state = self.supervisor.reap(process, signalled)
+            if state is Children.DRAINED:
+                return
+            if state is Children.LIVE and process.returncode is not None:
+                raise PlanError()
+            time.sleep(min(remaining, WORKER_POLL_INTERVAL))
+
+
+def _plan_records(raw, width=1):
+    if not raw:
+        return ()
+    records = raw.split(b'\0')
+    if records.pop() or len(records) % width or len(records) > width * PLAN_PATH_LIMIT:
+        raise PlanError()
+    return records
+
+
+def _plan_path(raw):
+    path = raw.decode('utf-8', 'strict')
+    if len(raw) > PLAN_PATH_BYTES or any(part in ('', '.', '..') for part in path.split('/')):
+        raise PlanError()
+    return path
+
+
+def _plan_unsafe_config(key):
+    return key.startswith((b'include.', b'includeif.', b'extensions.partialclone')) or (
+        key.startswith(b'remote.') and key.endswith((b'.promisor', b'.partialclonefilter'))
+    )
+
+
+def _plan_exists(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _plan_repository(git):
+    metadata = git('rev-parse', '--show-object-format', '--is-shallow-repository', '--show-toplevel')
+    if metadata != b'sha1\nfalse\n' + os.fsencode(ROOT) + b'\n':
+        raise PlanError()
+    _plan_config(git, '--local')
+    git_dir = _plan_git_directory(git, '--absolute-git-dir')
+    if _plan_exists(git_dir / 'config.worktree'):
+        _plan_config(git, '--worktree')
+    _plan_object_store(_plan_git_directory(git, '--git-common-dir'))
+
+
+def _plan_config(git, location):
+    config = git('config', location, '--no-includes', '--name-only', '-z', '--list')
+    if any(_plan_unsafe_config(key.lower()) for key in _plan_records(config)):
+        raise PlanError()
+
+
+def _plan_git_directory(git, option):
+    raw = git('rev-parse', '--path-format=absolute', option)
+    if not raw.startswith(b'/') or raw.count(b'\n') != 1 or not raw.endswith(b'\n'):
+        raise PlanError()
+    return Path(os.fsdecode(raw[:-1]))
+
+
+def _plan_object_store(common):
+    unsafe = ('info/grafts', 'objects/info/alternates', 'objects/info/http-alternates')
+    if any(_plan_exists(common / name) for name in unsafe):
+        raise PlanError()
+    with os.scandir(common / 'objects' / 'pack') as entries:
+        if any(entry.name.endswith('.promisor') for entry in entries):
+            raise PlanError()
+
+
+@contextmanager
+def _plan_open(path, flags, dir_fd=None):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _plan_clean_tree(git):
+    scope = Path('tools', 'ci').as_posix()
+    # Compare the index and held working bytes separately. Git status can hide ignored
+    # files and tracked modifications marked assume-unchanged.
+    if git('diff-index', '--cached', '--raw', '-z', 'HEAD', '--', scope):
+        raise PlanError()
+    expected = {}
+    tree = git('ls-tree', '-r', '-z', '--full-tree', 'HEAD', '--', scope)
+    for record in _plan_records(tree):
+        metadata, _, raw_path = record.partition(b'\t')
+        entry = PLAN_TREE_ROW.fullmatch(metadata)
+        if not entry or not raw_path.startswith(os.fsencode(scope) + b'/'):
+            raise PlanError()
+        path = _plan_path(raw_path)[len(scope) + 1:]
+        if path in expected:
+            raise PlanError()
+        expected[path] = entry.groups()
+    if not expected:
+        raise PlanError()
+    with _plan_open(ROOT / 'tools', os.O_RDONLY | os.O_DIRECTORY) as tools:
+        with _plan_open('ci', os.O_RDONLY | os.O_DIRECTORY, tools) as directory:
+            _plan_compare_checkout(git, directory, expected)
+
+
+def _plan_compare_checkout(git, directory, expected):
+    parents = set()
+    for name in expected:
+        parents.update(str(parent) for parent in Path(name).parents)
+    for root, directories, files, dir_fd in os.fwalk('.', dir_fd=directory):
+        for name in directories:
+            rel = str(Path(root, name))
+            if rel not in parents or not stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                raise PlanError()
+        for name in files:
+            git.remaining()
+            entry = expected.pop(str(Path(root, name)), None)
+            if entry is None or _plan_file_identity(name, dir_fd) != entry:
+                raise PlanError()
+    if expected:
+        raise PlanError()
+
+
+def _plan_file_identity(name, directory):
+    with _plan_open(name, os.O_RDONLY | os.O_NONBLOCK, directory) as fd:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > PLAN_FILE_LIMIT:
+            raise PlanError()
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            data = source.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise PlanError()
+    blob = b'blob ' + str(len(data)).encode('ascii') + b'\0'
+    digest = hashlib.sha1(blob + data, usedforsecurity=False).hexdigest().encode('ascii')
+    mode = b'100755' if info.st_mode & stat.S_IXUSR else b'100644'
+    return mode, digest
+
+
+def _plan_object_id(raw):
+    if not PLAN_SHA.fullmatch(raw) or raw == PLAN_NULL_ID:
+        raise PlanError()
+    return raw.decode('ascii')
+
+
+def _plan_preview(git, args):
+    revisions = (args.base, args.head, args.merge)
+    if len(set(revisions)) != len(revisions):
+        raise PlanError()
+    objects = {oid: 'commit' for oid in revisions}
+    _plan_objects(git, objects)
+    header, separator, _ = git('cat-file', 'commit', args.merge).partition(b'\n\n')
+    lines = header.split(b'\n')
+    parents = [line[7:] for line in lines if line.startswith(b'parent ')]
+    if not separator or parents != [args.base.encode('ascii'), args.head.encode('ascii')]:
+        raise PlanError()
+    if not lines[0].startswith(b'tree '):
+        raise PlanError()
+    tree = _plan_object_id(lines[0][5:])
+    _plan_objects(git, {tree: 'tree'})
+    merge_base = _plan_object_id(git('merge-base', '--all', args.base, args.head).removesuffix(b'\n'))
+    return tree, merge_base
+
+
+def _plan_objects(git, objects):
+    if not objects:
+        return
+    payload = ''.join(f'{oid}\n' for oid in objects).encode('ascii')
+    expected = ''.join(f'{oid} {kind}\n' for oid, kind in objects.items()).encode('ascii')
+    if git('cat-file', '--batch-check=%(objectname) %(objecttype)', payload=payload) != expected:
+        raise PlanError()
+
+
+def _plan_record_objects(objects, sides):
+    for mode, oid in sides:
+        if (mode == b'000000') != (oid == PLAN_NULL_ID):
+            raise PlanError()
+        # A gitlink refers to a commit in another store. It already forces the full plan.
+        if mode not in (b'000000', b'160000'):
+            objects[oid.decode('ascii')] = 'blob'
+
+
+def _plan_body(status, before, after):
+    if status == b'A' and before[0] == b'000000' and after[0] != b'000000':
+        return False
+    if status == b'D' and after[0] == b'000000' and before[0] != b'000000':
+        return False
+    if status not in (b'M', b'T') or b'000000' in (before[0], after[0]) or before == after:
+        raise PlanError()
+    same_type = before[0][:3] == after[0][:3]
+    if same_type != (status == b'M'):
+        raise PlanError()
+    return same_type and before[0] == after[0] == b'100644'
+
+
+def _parse_plan_diff(raw):
+    entries = _plan_records(raw, width=2)
+    changes = {}
+    objects = {}
+    for descriptor, raw_path in zip(entries[::2], entries[1::2]):
+        matched = PLAN_DIFF_ROW.fullmatch(descriptor)
+        if not matched:
+            raise PlanError()
+        old_mode, new_mode, old_oid, new_oid, status = matched.groups()
+        before, after = (old_mode, old_oid), (new_mode, new_oid)
+        path = _plan_path(raw_path)
+        if path in changes:
+            raise PlanError()
+        changes[path] = _plan_body(status, before, after)
+        _plan_record_objects(objects, (before, after))
+    return changes, objects
+
+
+def _plan_changes(git, args, merge_base):
+    changes = {}
+    objects = {}
+    for left, right in ((merge_base, args.head), (args.base, args.merge)):
+        raw = git('diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff',
+                  '--no-textconv', '--no-relative', '--ignore-submodules=none', left, right, '--')
+        paths, blobs = _parse_plan_diff(raw)
+        objects.update(blobs)
+        for path, body in paths.items():
+            changes[path] = changes.get(path, True) and body
+    if len(changes) > PLAN_PATH_LIMIT:
+        raise PlanError()
+    _plan_objects(git, objects)
+    return changes
+
+
+def _plan_suite_indices():
+    indices = [index for index, suite in enumerate(SUITES) if suite.path in PLAN_SUITE_PATHS]
+    paths = {SUITES[index].path for index in indices}
+    if len(indices) != len(PLAN_SUITE_PATHS) or paths != PLAN_SUITE_PATHS:
+        raise PlanError()
+    return indices
+
+
+def _plan_shadow_suites(git, tree):
+    remaining = set(PLAN_SUITE_PATHS)
+    objects = {}
+    raw = git('ls-tree', '-r', '-z', '--full-tree', tree, '--', *sorted(remaining))
+    for record in _plan_records(raw):
+        metadata, _, raw_path = record.partition(b'\t')
+        entry = PLAN_TREE_ROW.fullmatch(metadata)
+        path = _plan_path(raw_path)
+        if entry is None or path not in remaining:
+            raise PlanError()
+        remaining.remove(path)
+        objects[_plan_object_id(entry[2])] = 'blob'
+    if remaining:
+        raise PlanError()
+    _plan_objects(git, objects)
+
+
+def _plan_tests(git, args):
+    indices = _plan_suite_indices()
+    _plan_repository(git)
+    _plan_clean_tree(git)
+    tree, merge_base = _plan_preview(git, args)
+    changes = _plan_changes(git, args, merge_base)
+    reasons = []
+    if not changes:
+        reasons.append('no_changes')
+    if not all(changes.values()):
+        reasons.append('non_body_change')
+    if changes.keys() - {PLAN_ELIGIBLE_PATH}:
+        reasons.append('unmapped_path')
+    if not reasons:
+        # Unchanged selected paths may not appear in either raw diff.
+        _plan_shadow_suites(git, tree)
+    return {
+        'schema': 1, 'base': args.base, 'head': args.head, 'merge': args.merge,
+        'merge_base': merge_base, 'tree': tree, 'changed_paths': sorted(changes),
+        'mode': 'full' if reasons else 'shadow', 'reasons': reasons,
+        'selected_suites': [] if reasons else indices, 'registered_suite_count': len(SUITES),
+    }
+
+
+def _run_plan(args):
+    try:
+        with supervise() as supervisor:
+            git = _PlanGit(supervisor)
+            result = _plan_tests(git, args)
+            output = json.dumps(result, sort_keys=True, separators=(',', ':')) + '\n'
+            if len(output) > PLAN_OUTPUT_LIMIT:
+                raise PlanError()
+            git.remaining()
+        supervisor.check_interrupted()
+    except (PlanError, CheckError, OSError, ValueError, subprocess.SubprocessError):
+        print('FAIL test planning unavailable', file=sys.stderr)
+        return 1
+    print(output, end='')
+    return 0
+
+
 def parse_args(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == 'plan-tests':
+        plan = argparse.ArgumentParser(prog=Path(sys.argv[0]).name + ' plan-tests',
+                                       allow_abbrev=False)
+        for flag in ('base', 'head', 'merge'):
+            plan.add_argument('--' + flag, type=_plan_sha, action=_OncePlanOption, required=True)
+        return plan.parse_args(argv[1:], namespace=argparse.Namespace(phase='plan-tests'))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('tests', 'quality'))
     parser.add_argument('--jobs', type=positive_jobs, default=None,
@@ -1154,6 +1565,8 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    if args.phase == 'plan-tests':
+        return _run_plan(args)
     if args.phase == 'quality':
         return run_supervised(quality)
     if args.suite is not None:
