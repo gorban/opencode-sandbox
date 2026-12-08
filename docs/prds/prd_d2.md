@@ -36,8 +36,11 @@ doesn't exist yet. No `mkcert`/`certutil` on the host; `openssl` and `trust` are
 
 - [x] Choose the suffix and resolver (see Decision).
 - [x] Inside pods: `--add-host` for the instance's own name (see [prd_d](prd_d.md); PR #362).
-- [x] Cleanup: with the responder, nothing persists. With `/etc/hosts`, mark lines and sweep the ones
-      not matching a live pod on every start and on `-d` (branch `prd-d3-dns`).
+- [x] Per-instance DNS answer cleanup: the responder answers dynamically from live running pods, so
+      no per-instance DNS entries persist after stopping, killing, or removing an instance (ordinary
+      `oc-sandbox -d` drops that instance's answer to `NXDOMAIN` while keeping the persistent
+      split-DNS route and user socket active for other instances; global `-d -a` tears down the
+      route and user units as tracked below; branch `prd-d3-dns`).
 - [ ] `-d -a` removes the NetworkManager unmanaged-device file, managed dummy link (`oc-dns0`),
       split-DNS route unit (`oc-sandbox-dns-route.service`), fdstore sockets, and user DNS units
       (with an admin prompt, like the SELinux module; implemented on branch `prd-d3-dns`, live host
