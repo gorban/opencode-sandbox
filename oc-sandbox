@@ -43,7 +43,7 @@ RELAY_IMG=oc-openai-relay
 # inherits them). The role label is informational only.
 IMAGE_LOG="$STATE/built-images"
 OWNER_LABEL=io.github.gorban.opencode-sandbox.image
-DIND_IMG=${OC_DIND_IMAGE:-quay.io/podman/stable:v6.2.0@sha256:6fc7e3c47e3f9f9552f8ae47467297f6e97b3cbb6149cea62b67a5dc65ca15da}
+DIND_IMG=${OC_DIND_IMAGE:-quay.io/podman/stable:v6.2.1@sha256:966df7727c709f03bf0bada23dd3cb18789c910439f6363183253230b8dbfb59}
 OHMYZSH_URL=https://github.com/ohmyzsh/ohmyzsh
 OHMYZSH_COMMIT=abfce729ab56543b976b08ef34a54b3dc57601a4
 ZSH_VI_MODE_URL=https://github.com/jeffreytse/zsh-vi-mode
