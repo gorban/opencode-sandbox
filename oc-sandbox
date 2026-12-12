@@ -2391,7 +2391,7 @@ atomic_host_file "$BUILD/opencode-sandbox.json" 0644 <<'EOF'
 EOF
 
 atomic_host_file "$BUILD/Containerfile.chromium" 0644 <<'EOF'
-FROM registry.fedoraproject.org/fedora:45@sha256:1bd80cd53c142fe07d25dac925494e02fa7aec33534ea30440e74f85014359a1
+FROM registry.fedoraproject.org/fedora:45@sha256:880882b72a8a2cb0ea385a00e5082b19b3310777157c335e3817c31ac9ae76e3
 RUN dnf install -y chromium curl && dnf clean all
 # Hide the "unsupported command-line flag: --no-sandbox" bar (the container is the sandbox here).
 # This policy only affects that warning; it does not turn the Chromium sandbox back on.
