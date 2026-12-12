@@ -13,8 +13,9 @@ if [[ ${E1_OWNERSHIP_CASE:-all} != replacement && ${E1_OWNERSHIP_CASE:-all} != b
 OC_E1_NOMAIN=1 bash -c '
  source "$PROBE"
  pm() {
-   [[ $2 == exists ]] && return 0
-   [[ $2 == inspect ]] && { printf "%s\n" "$OWNER"; return 0; }
+   local action=$2
+   [[ $action == exists ]] && return 0
+   [[ $action == inspect ]] && { printf "%s\n" "$OWNER"; return 0; }
    printf "%s\n" "$*" >> "$T/actions"
  }
  IMGS_BUILT=("$P-alpine")
@@ -33,8 +34,9 @@ OC_E1_NOMAIN=1 bash -c '
  printf "%064d" 2 > "$W/ids/ctr-srv"
  printf "sha256:%064d" 3 > "$W/ids/img-alpine"
  pm() {
-   [[ $2 == exists ]] && return 0
-   if [[ $2 == inspect ]]; then printf "%s\n" "$OWNER"; return 0; fi
+   local action=$2
+   [[ $action == exists ]] && return 0
+   if [[ $action == inspect ]]; then printf "%s\n" "$OWNER"; return 0; fi
    printf "%s\n" "$*" >> "$T/actions"
  }
  IMGS_BUILT=("$P-alpine")
@@ -53,11 +55,20 @@ fi
 OC_E1_NOMAIN=1 bash -c '
  source "$PROBE"
  pm() {
-   [[ $1 == image && $2 == exists ]] && return 1
-   if [[ $1 == build ]]; then
+   local command=$1
+   if [[ $command == image ]]; then
+     local action=$2
+     [[ $action == exists ]] && return 1
+   fi
+   if [[ $command == build ]]; then
      printf "%s\n" "$*" >> "$T/actions"
      while [[ $# -gt 0 ]]; do
-       if [[ $1 == --iidfile ]]; then printf "sha256:%064d" 3 > "$2"; break; fi
+       local option=$1
+       if [[ $option == --iidfile ]]; then
+         local id_file=$2
+         printf "sha256:%064d" 3 > "$id_file"
+         break
+       fi
        shift
      done
      return 0
@@ -84,8 +95,9 @@ OC_E1_NOMAIN=1 bash -c '
  observed_owner=$OWNER
  pm() {
    printf "%s\n" "$*" >> "$trace"
-   if [[ $2 == exists ]]; then return "$exists_status"; fi
-   if [[ $2 == inspect ]]; then printf "%s\n" "$observed_owner"; fi
+   local action=$2
+   if [[ $action == exists ]]; then return "$exists_status"; fi
+   if [[ $action == inspect ]]; then printf "%s\n" "$observed_owner"; fi
  }
  : > "$trace"
  remove_id container "$receipt" || exit 86
