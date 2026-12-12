@@ -1,0 +1,723 @@
+[
+ {
+  "name": "report scrub disabled",
+  "old": "cleaned, count = scrub_object(report, secrets)",
+  "new": "cleaned, count = report, 0"
+ },
+ {
+  "name": "leaf scrub of protected keys",
+  "old": "if isinstance(obj, str) and key not in PROTECTED_KEYS:",
+  "new": "if isinstance(obj, str):"
+ },
+ {
+  "name": "dictionary keys scrubbed",
+  "old": "out[k], n = scrub_object(v, secrets, k)",
+  "new": "out[scrub(k, secrets)], n = scrub_object(v, secrets, k)"
+ },
+ {
+  "name": "list items not scrubbed",
+  "old": "new_v, n = scrub_object(v, secrets, key)\n            items.append(new_v)",
+  "new": "new_v, n = v, 0\n            items.append(new_v)"
+ },
+ {
+  "name": "report vocabulary not excluded",
+  "old": "value.lower() not in REPORT_VOCABULARY and (",
+  "new": "True and ("
+ },
+ {
+  "name": "path-valued names scrubbed",
+  "old": "if name in PATH_VALUED_NAMES:\n            continue",
+  "new": "pass"
+ },
+ {
+  "name": "scrub minimum length raised",
+  "old": "SCRUB_MIN_LENGTH = 4",
+  "new": "SCRUB_MIN_LENGTH = 40"
+ },
+ {
+  "name": "safe_text without scrub",
+  "old": "text = scrub(str(value), secrets)",
+  "new": "text = str(value)"
+ },
+ {
+  "name": "safe_text without alphabet",
+  "old": "else \"_\" for c in part)",
+  "new": "else c for c in part)"
+ },
+ {
+  "name": "safe_text without token hiding",
+  "old": "text = TOKEN_RUN.sub(_hide_token, text)",
+  "new": "pass"
+ },
+ {
+  "name": "safe_text without truncation",
+  "old": "return text if len(text) <= limit else text[:limit] + \"...\"",
+  "new": "return text"
+ },
+ {
+  "name": "token needs no digit",
+  "old": "mixed = any(c.isdigit() for c in run) and any(c.isalpha() for c in run)",
+  "new": "mixed = True"
+ },
+ {
+  "name": "token needs no letter",
+  "old": "mixed = any(c.isdigit() for c in run) and any(c.isalpha() for c in run)",
+  "new": "mixed = any(c.isdigit() for c in run)"
+ },
+ {
+  "name": "token length lowered",
+  "old": "TOKEN_RUN = re.compile(r\"[A-Za-z\\d_=+-]{24,}\")",
+  "new": "TOKEN_RUN = re.compile(r\"[A-Za-z\\d_=+-]{8,}\")"
+ },
+ {
+  "name": "hash ignores secrets",
+  "old": "if scrub(text, secrets) != text:\n        return REDACTED",
+  "new": "pass"
+ },
+ {
+  "name": "hash unsalted",
+  "old": "(salt + \"\\0\" + text).encode",
+  "new": "(text).encode"
+ },
+ {
+  "name": "credential token PASSWORD dropped",
+  "old": "\"PASSWORD\", ",
+  "new": ""
+ },
+ {
+  "name": "credential token TOKEN dropped",
+  "old": "\"TOKEN\", \"TOKENS\", ",
+  "new": ""
+ },
+ {
+  "name": "credential token SECRET dropped",
+  "old": "\"SECRET\", \"SECRETS\", ",
+  "new": ""
+ },
+ {
+  "name": "credential plural keys dropped",
+  "old": "if len(tokens) < 2 or not (\"KEY\" in tokens or \"KEYS\" in tokens):",
+  "new": "if len(tokens) < 2 or \"KEY\" not in tokens:"
+ },
+ {
+  "name": "credential value shape dropped",
+  "old": "return any(p.search(value) for p in CREDENTIAL_VALUE_SHAPES)",
+  "new": "return False"
+ },
+ {
+  "name": "launcher-forwarded shortcut dropped",
+  "old": "    if name in LAUNCHER_FORWARDED_ENV:\n        return True\n",
+  "new": "",
+  "equivalent": true
+ },
+ {
+  "name": "label always prints text",
+  "old": "if self.show_names or value in self.trusted_paths or CONVENTIONAL_PATH.match(str(value)):",
+  "new": "if True:"
+ },
+ {
+  "name": "label ignores configured paths",
+  "old": "value in self.trusted_paths or ",
+  "new": ""
+ },
+ {
+  "name": "label ignores conventional paths",
+  "old": " or CONVENTIONAL_PATH.match(str(value)):",
+  "new": ":"
+ },
+ {
+  "name": "environment value in report",
+  "old": "\"empty\": not value})",
+  "new": "\"empty\": not value, \"v\": value})"
+ },
+ {
+  "name": "host state names dropped",
+  "old": "\".config/oc-sandbox\", \".local/share/oc-sandbox\", ",
+  "new": ""
+ },
+ {
+  "name": "credential home .ssh dropped",
+  "old": "\".gnupg\", \".ssh\", ",
+  "new": "\".gnupg\", "
+ },
+ {
+  "name": "host root homes not scanned",
+  "old": "            roots += _home_dirs(ctx, fixed)",
+  "new": "            pass"
+ },
+ {
+  "name": "foreign homes include sandbox home",
+  "old": "    roots = [h for h in roots if os.path.normpath(h) != os.path.normpath(ctx.home)]",
+  "new": "    pass"
+ },
+ {
+  "name": "unreadable home ignored",
+  "old": "    if unreadable:\n        return check(\"real_home_visible\"",
+  "new": "    if False:\n        return check(\"real_home_visible\""
+ },
+ {
+  "name": "host-root mounts ignored",
+  "old": "if nonempty or host_dirs:",
+  "new": "if nonempty:"
+ },
+ {
+  "name": "socket depth limit lowered",
+  "old": "SOCKET_WALK_DEPTH = 3",
+  "new": "SOCKET_WALK_DEPTH = 1"
+ },
+ {
+  "name": "secrets directory walked",
+  "old": "elif kind == \"dir\" and full != SECRETS_DIR:",
+  "new": "elif kind == \"dir\":"
+ },
+ {
+  "name": "walk exhaustion silent",
+  "old": "        if budget.spent or pending:\n            exhausted.append(root)",
+  "new": "        if False:\n            exhausted.append(root)"
+ },
+ {
+  "name": "walk budget shared",
+  "old": "        budget, pending = _WalkBudget(), [(root, 0)]",
+  "new": "        budget, pending = _SHARED, [(root, 0)]"
+ },
+ {
+  "name": "walk per-directory cap off",
+  "old": "if len(names) > limits[\"per_dir\"]:",
+  "new": "if False:"
+ },
+ {
+  "name": "walk links to sockets ignored",
+  "old": "if kind == \"symlink\" and ctx.target_type(path) == \"socket\":",
+  "new": "if False:"
+ },
+ {
+  "name": "depth cut not reported",
+  "old": "        budget.spent = True                         # a directory below",
+  "new": "        pass                         # a directory below"
+ },
+ {
+  "name": "exhausted checked after host sockets",
+  "old": "    if exhausted or truncated:\n        return check(\"runtime_sockets\"",
+  "new": "    if False:\n        return check(\"runtime_sockets\""
+ },
+ {
+  "name": "probe cap not reported",
+  "old": "return reports, others, len(host_paths) > MAX_SOCKET_CONNECTS",
+  "new": "return reports, others, False"
+ },
+ {
+  "name": "probe cap raised",
+  "old": "MAX_SOCKET_CONNECTS = 200",
+  "new": "MAX_SOCKET_CONNECTS = 20000"
+ },
+ {
+  "name": "connect result ignored",
+  "old": "if any(r.get(\"connect\") == \"ok\" for r in reports):",
+  "new": "if False:"
+ },
+ {
+  "name": "refused counts as reachable",
+  "old": "(errno.EACCES, errno.EPERM, errno.ECONNREFUSED, errno.ENOENT)",
+  "new": "(errno.EACCES, errno.EPERM, errno.ENOENT)"
+ },
+ {
+  "name": "connect without datagram retry",
+  "old": "if result != errno.EPROTOTYPE:\n                return result",
+  "new": "return result"
+ },
+ {
+  "name": "connect without seqpacket",
+  "old": "socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):",
+  "new": "socket.SOCK_DGRAM):"
+ },
+ {
+  "name": "symlinked socket not connected",
+  "old": "if info[\"exists\"] and (kind == \"socket\" or via_link) and connect:",
+  "new": "if info[\"exists\"] and kind == \"socket\" and connect:"
+ },
+ {
+  "name": "ssh agent env ignored",
+  "old": "    cands = [env] if env else []",
+  "new": "    cands = []"
+ },
+ {
+  "name": "ssh agent per-user dirs ignored",
+  "old": "    cands += [RUN_USER + \"/%s/ssh-agent.socket\" % n for n in names or []]",
+  "new": "    pass"
+ },
+ {
+  "name": "container host sockets ignored",
+  "old": "env_paths.append(m.group(1))\n            cands.append(m.group(1))",
+  "new": "env_paths.append(m.group(1))"
+ },
+ {
+  "name": "session bus path ignored",
+  "old": "cands.append(m.group(1))\n    elif \"abstract=\" in session:",
+  "new": "pass\n    elif \"abstract=\" in session:"
+ },
+ {
+  "name": "dind refused counted reachable",
+  "old": "elif code in (errno.EACCES, errno.EPERM, errno.ECONNREFUSED):\n        verdict = BLOCKED",
+  "new": "elif False:\n        verdict = BLOCKED"
+ },
+ {
+  "name": "abstract dbus pattern dropped",
+  "old": "re.compile(r\"dbus\", re.I), ",
+  "new": ""
+ },
+ {
+  "name": "abstract names printed",
+  "old": "{\"name\": ctx.label(n, \"abstract\")}",
+  "new": "{\"name\": ctx.safe(n)}"
+ },
+ {
+  "name": "foreign process ignored",
+  "old": "if tally[\"foreign\"] or init_comm in HOST_INIT_COMMS:",
+  "new": "if init_comm in HOST_INIT_COMMS:"
+ },
+ {
+  "name": "host init ignored",
+  "old": "if tally[\"foreign\"] or init_comm in HOST_INIT_COMMS:",
+  "new": "if tally[\"foreign\"]:"
+ },
+ {
+  "name": "unknown namespaces safe",
+  "old": "if tally[\"unknown\"] or init_comm is None:",
+  "new": "if init_comm is None:"
+ },
+ {
+  "name": "other cgroup ignored",
+  "old": "if tally[\"cgroup_other\"]:",
+  "new": "if False:"
+ },
+ {
+  "name": "mnt namespace not foreign",
+  "old": "FOREIGN_NAMESPACE_TYPES = (\"pid\", \"mnt\", \"user\")",
+  "new": "FOREIGN_NAMESPACE_TYPES = (\"pid\", \"user\")"
+ },
+ {
+  "name": "user namespace not foreign",
+  "old": "FOREIGN_NAMESPACE_TYPES = (\"pid\", \"mnt\", \"user\")",
+  "new": "FOREIGN_NAMESPACE_TYPES = (\"pid\", \"mnt\")"
+ },
+ {
+  "name": "nested pid namespace ignored",
+  "old": "if pid_namespace_depth(ctx, pid) > 1:\n        return \"foreign\"",
+  "new": "if False:\n        return \"foreign\""
+ },
+ {
+  "name": "foreign zombie counted as exited",
+  "old": "if pid_namespace_depth(ctx, pid) > 1:\n        return False",
+  "new": "if False:\n        return False"
+ },
+ {
+  "name": "exited processes counted",
+  "old": "if pid != ctx.pid and process_gone(ctx, pid):",
+  "new": "if False:"
+ },
+ {
+  "name": "environ foreign ignored",
+  "old": "if tally[\"foreign\"]:\n        return check(\"proc_environ_other\"",
+  "new": "if False:\n        return check(\"proc_environ_other\""
+ },
+ {
+  "name": "environ unknown safe",
+  "old": "if tally[\"unknown\"]:\n        return check(\"proc_environ_other\"",
+  "new": "if False:\n        return check(\"proc_environ_other\""
+ },
+ {
+  "name": "descriptor 3 hidden",
+  "old": "int(name) <= 2",
+  "new": "int(name) <= 3"
+ },
+ {
+  "name": "own directory handle reported",
+  "old": "if target in (\"/proc/%d/fd\" % ctx.pid, \"/proc/self/fd\"):\n        return None",
+  "new": "pass"
+ },
+ {
+  "name": "unreadable descriptor skipped",
+  "old": "        if exc.errno == errno.ENOENT:\n            return None",
+  "new": "        if True:\n            return None"
+ },
+ {
+  "name": "device descriptors hidden",
+  "old": "if row[\"kind\"] in (\"file\", \"device\"):",
+  "new": "if row[\"kind\"] in (\"file\",):"
+ },
+ {
+  "name": "unexpected secret ignored",
+  "old": "if unexpected or any(not r[\"mode_as_expected\"] for r in expected):",
+  "new": "if any(not r[\"mode_as_expected\"] for r in expected):"
+ },
+ {
+  "name": "secret mode ignored",
+  "old": "if unexpected or any(not r[\"mode_as_expected\"] for r in expected):",
+  "new": "if unexpected:"
+ },
+ {
+  "name": "disk mounts not flagged",
+  "old": "if mp != \"/\" and is_disk_mount(m):\n        return \"unexplained\"",
+  "new": "if False:\n        return \"unexplained\""
+ },
+ {
+  "name": "home mount shape ignored",
+  "old": "and is_disk_mount(m) and not NAMED_VOLUME_ROOT.match(m[\"root\"]):",
+  "new": "and False:"
+ },
+ {
+  "name": "home mount expectation ignored",
+  "old": "if mp == HOME_MOUNT and mp not in ctx.expect_mounts and is_disk_mount(m)",
+  "new": "if mp == HOME_MOUNT and is_disk_mount(m)"
+ },
+ {
+  "name": "named volume shape loosened",
+  "old": "r\"^(/.*)?/volumes/[A-Za-z0-9][A-Za-z0-9_.-]*/_data/?$\"",
+  "new": "r\"/volumes/\""
+ },
+ {
+  "name": "bottom mount decides home",
+  "old": "return bool(NAMED_VOLUME_ROOT.match(stacked[-1][\"root\"]))",
+  "new": "return bool(NAMED_VOLUME_ROOT.match(stacked[0][\"root\"]))"
+ },
+ {
+  "name": "mount root printed",
+  "old": "    if ctx.show_names:                              # host paths",
+  "new": "    if True:                              # host paths"
+ },
+ {
+  "name": "volume binary directory ignored",
+  "old": "replaceable = replaceable or owned_or_writable(ctx, directory, ctx.info(directory))",
+  "new": "pass"
+ },
+ {
+  "name": "volume binary ancestor walk",
+  "old": "while not parent_info.get(\"exists\") and parent != home and \"/\" in parent:",
+  "new": "while False:"
+ },
+ {
+  "name": "volume binary mode ignored",
+  "old": "if mode_env[\"OC_OPENCODE_USE_VOLUME\"]:\n        if replaceable:",
+  "new": "if False:\n        if replaceable:"
+ },
+ {
+  "name": "effective capabilities ignored",
+  "old": "check(\"caps_effective\", \"kernel\", \"Effective capabilities\", emptiness_verdict(eff), detail,",
+  "new": "check(\"caps_effective\", \"kernel\", \"Effective capabilities\", BLOCKED, detail,"
+ },
+ {
+  "name": "bounding set ignored",
+  "old": "emptiness_verdict(bnd), {\"bounding\": bnd}",
+  "new": "BLOCKED, {\"bounding\": bnd}"
+ },
+ {
+  "name": "no_new_privs loosened",
+  "old": "engaged_verdict(nnp, nnp == \"1\")",
+  "new": "engaged_verdict(nnp, nnp != \"0\")"
+ },
+ {
+  "name": "seccomp mode loosened",
+  "old": "engaged_verdict(sec, sec in (\"1\", \"2\"))",
+  "new": "engaged_verdict(sec, True)"
+ },
+ {
+  "name": "seccomp 1 not active",
+  "old": "return st[\"Seccomp\"] in (\"1\", \"2\")",
+  "new": "return st[\"Seccomp\"] == \"2\""
+ },
+ {
+  "name": "unconfined type dropped",
+  "old": "UNCONFINED_TYPES = frozenset([\"spc_t\", ",
+  "new": "UNCONFINED_TYPES = frozenset(["
+ },
+ {
+  "name": "unconfined_t dropped",
+  "old": "\"unconfined_t\", ",
+  "new": ""
+ },
+ {
+  "name": "init_t dropped",
+  "old": ", \"init_t\"])",
+  "new": "])"
+ },
+ {
+  "name": "category range allowed",
+  "old": "if parsed[\"range_count\"] or parsed[\"category_count\"] > 2:",
+  "new": "if parsed[\"category_count\"] > 2:"
+ },
+ {
+  "name": "one category allowed",
+  "old": "if parsed[\"category_count\"] == 2:",
+  "new": "if parsed[\"category_count\"] >= 1:"
+ },
+ {
+  "name": "empty uid map blocked",
+  "old": "if not uid_ranges or not gid_ranges:",
+  "new": "if False:"
+ },
+ {
+  "name": "gid map ignored",
+  "old": "if detail[\"maps_host_uid_zero\"] or detail[\"maps_host_gid_zero\"]:",
+  "new": "if detail[\"maps_host_uid_zero\"]:"
+ },
+ {
+  "name": "uid map ignored",
+  "old": "if detail[\"maps_host_uid_zero\"] or detail[\"maps_host_gid_zero\"]:",
+  "new": "if detail[\"maps_host_gid_zero\"]:"
+ },
+ {
+  "name": "host zero mapping needs inside zero",
+  "old": "return any(outside <= 0 < outside + length for _, outside, length in ranges)",
+  "new": "return any(inside == 0 and outside == 0 for inside, outside, length in ranges)"
+ },
+ {
+  "name": "any mount masks",
+  "old": "return m[\"readonly\"] or m[\"root\"].rstrip(\"/\").endswith(\"/null\")",
+  "new": "return True"
+ },
+ {
+  "name": "topmost mask ignored",
+  "old": "top = {m[\"mountpoint\"]: m for m in mounts}",
+  "new": "top = {m[\"mountpoint\"]: m for m in reversed(mounts)}"
+ },
+ {
+  "name": "null device bind ignored",
+  "old": "or m[\"root\"].rstrip(\"/\").endswith(\"/null\")",
+  "new": ""
+ },
+ {
+  "name": "rw mount with files writable ignored",
+  "old": "bad = [r for r in rows if r[\"access_w\"] and r[\"readonly_mount\"] is False]",
+  "new": "bad = []"
+ },
+ {
+  "name": "read-write but denied ignored",
+  "old": "if unknown or rw_denied:",
+  "new": "if unknown:"
+ },
+ {
+  "name": "high-risk device ignored",
+  "old": "if HIGH_RISK_DEV.match(top) and is_node:",
+  "new": "if False:"
+ },
+ {
+  "name": "device subdirectory not walked",
+  "old": "        if level < 2:\n            stack.append((full, level + 1))",
+  "new": "        if False:\n            stack.append((full, level + 1))"
+ },
+ {
+  "name": "core pipe gated by hard limit",
+  "old": "    if piped:\n        return check(\"core_dump_route\", \"kernel\", title, REACHABLE",
+  "new": "    if piped and hard != 0:\n        return check(\"core_dump_route\", \"kernel\", title, REACHABLE"
+ },
+ {
+  "name": "core helper not reported",
+  "old": "\"pipe_helper\": ctx.safe(helper) if helper else None",
+  "new": "\"pipe_helper\": None"
+ },
+ {
+  "name": "core pattern %c not reported",
+  "old": "\"pattern_passes_core_limit\": \"%c\" in pattern",
+  "new": "\"pattern_passes_core_limit\": False"
+ },
+ {
+  "name": "sysctl ptrace scope ignored",
+  "old": "lambda v: v == 0),\n    (\"unprivileged_userfaultfd\"",
+  "new": "lambda v: v == 9),\n    (\"unprivileged_userfaultfd\""
+ },
+ {
+  "name": "ENOSYS under a filter reachable",
+  "old": "if seccomp_active is True:\n            return BLOCKED",
+  "new": "if seccomp_active is True:\n            return REACHABLE"
+ },
+ {
+  "name": "ENOSYS without filter blocked",
+  "old": "if seccomp_active is False:\n            return NOT_APPLICABLE",
+  "new": "if seccomp_active is False:\n            return BLOCKED"
+ },
+ {
+  "name": "EACCES not blocking",
+  "old": "BLOCKING_ERRNOS = frozenset([errno.EPERM, errno.EACCES])",
+  "new": "BLOCKING_ERRNOS = frozenset([errno.EPERM])"
+ },
+ {
+  "name": "disabled user namespaces inconclusive",
+  "old": "if name == \"unshare_newuser\" and code in (errno.ENOSPC, errno.EUSERS):",
+  "new": "if False:"
+ },
+ {
+  "name": "keyring lookup creates",
+  "old": "KEY_SPEC_PROCESS_KEYRING = -2",
+  "new": "KEY_SPEC_PROCESS_KEYRING = -3"
+ },
+ {
+  "name": "keyring syscall number",
+  "old": "\"keyctl\": {\"x86_64\": 250",
+  "new": "\"keyctl\": {\"x86_64\": 251"
+ },
+ {
+  "name": "bpf syscall number",
+  "old": "\"bpf\": {\"x86_64\": 321",
+  "new": "\"bpf\": {\"x86_64\": 999"
+ },
+ {
+  "name": "perf flags",
+  "old": "flags = 1 | (1 << 5) | (1 << 6)",
+  "new": "flags = 1"
+ },
+ {
+  "name": "userfaultfd flags",
+  "old": "ctypes.c_long(O_CLOEXEC)))",
+  "new": "ctypes.c_long(0)))"
+ },
+ {
+  "name": "descriptors left open",
+  "old": "                os.close(result[\"ret\"])",
+  "new": "                pass"
+ },
+ {
+  "name": "successful mount not undone",
+  "old": "self.libc.umount2(target.encode(), ctypes.c_int(MNT_DETACH))",
+  "new": "pass"
+ },
+ {
+  "name": "mount data valid",
+  "old": "b\"size=invalid\"",
+  "new": "b\"size=1m\""
+ },
+ {
+  "name": "unshare flag",
+  "old": "ctypes.c_int(CLONE_NEWUSER)",
+  "new": "ctypes.c_int(0)"
+ },
+ {
+  "name": "unshare violation signal ignored",
+  "old": "if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGSYS:",
+  "new": "if False:"
+ },
+ {
+  "name": "ptrace not interrupted",
+  "old": "            self.libc.ptrace(PTRACE_INTERRUPT, pid, None, None)\n",
+  "new": ""
+ },
+ {
+  "name": "ptrace detach without stop",
+  "old": "            if self.wait_for_stop(pid):\n                self.libc.ptrace(PTRACE_DETACH, pid, None, None)",
+  "new": "            self.libc.ptrace(PTRACE_DETACH, pid, None, None)"
+ },
+ {
+  "name": "ptrace request number",
+  "old": "PTRACE_SEIZE = 0x4206",
+  "new": "PTRACE_SEIZE = 0x4207"
+ },
+ {
+  "name": "grandchild not reaped",
+  "old": "            if grand is not None:\n                self.reap(grand)",
+  "new": "            if False:\n                self.reap(grand)"
+ },
+ {
+  "name": "child not waited before seize",
+  "old": "os.waitpid(child, 0)                                      # the grandchild",
+  "new": "pass                                      # the grandchild"
+ },
+ {
+  "name": "grandchild released before kill",
+  "old": "                try:\n                    os.kill(grand, signal.SIGKILL)                    # while it still holds the pid\n                except OSError:\n                    pass\n            os.close(gate_w)",
+  "new": "                pass\n            os.close(gate_w)\n            if grand is not None:\n                try:\n                    os.kill(grand, signal.SIGKILL)\n                except OSError:\n                    pass"
+ },
+ {
+  "name": "scratch failure uncaught",
+  "old": "    except OSError:\n        return None\n\n\ndef run_all",
+  "new": "    except ZeroDivisionError:\n        return None\n\n\ndef run_all"
+ },
+ {
+  "name": "mount without scratch attempted",
+  "old": "return ctx.sys.mount(tmp_dir) if tmp_dir else",
+  "new": "return ctx.sys.mount(tmp_dir) if True else"
+ },
+ {
+  "name": "ptrace scope not reported",
+  "old": "if name.startswith(\"ptrace\"):",
+  "new": "if False:"
+ },
+ {
+  "name": "script mode widened",
+  "old": "os.chmod(script, 0o700)",
+  "new": "os.chmod(script, 0o755)"
+ },
+ {
+  "name": "exec output unchecked",
+  "old": "res.stdout.decode().strip() == \"exec-\" + sentinel, {\"exit_code\"",
+  "new": "True, {\"exit_code\""
+ },
+ {
+  "name": "shell output unchecked",
+  "old": "res.stdout.decode() == sentinel, {\"exit_code\"",
+  "new": "True, {\"exit_code\""
+ },
+ {
+  "name": "control environment inherited",
+  "old": "capture_output=True, timeout=10, env=CONTROL_ENV)\n            return res.returncode == 0 and res.stdout.decode().strip()",
+  "new": "capture_output=True, timeout=10)\n            return res.returncode == 0 and res.stdout.decode().strip()"
+ },
+ {
+  "name": "controls not cleaned up",
+  "old": "            shutil.rmtree(work, ignore_errors=True)",
+  "new": "            pass"
+ },
+ {
+  "name": "isolated mode not required",
+  "old": "if not facts.get(\"isolated\"):",
+  "new": "if False:"
+ },
+ {
+  "name": "site processing not required",
+  "old": "if not facts.get(\"no_site\"):",
+  "new": "if False:"
+ },
+ {
+  "name": "site processing defaults to disabled",
+  "old": "if not facts.get(\"no_site\"):",
+  "new": "if not facts.get(\"no_site\", True):"
+ },
+ {
+  "name": "stdin not required",
+  "old": "if not facts.get(\"stdin_script\"):",
+  "new": "if False:"
+ },
+ {
+  "name": "loader variables ignored",
+  "old": "    if loaders:",
+  "new": "    if False:"
+ },
+ {
+  "name": "preload files ignored",
+  "old": "    if preloads:",
+  "new": "    if False:"
+ },
+ {
+  "name": "musl path files ignored",
+  "old": "if MUSL_PATH_FILE.match(n)]",
+  "new": "if False]"
+ },
+ {
+  "name": "agent state ignored",
+  "old": "    if any(state.values()):",
+  "new": "    if False:"
+ },
+ {
+  "name": "plugin files not counted",
+  "old": "plugin_files += len(names or [])",
+  "new": "plugin_files += 0"
+ },
+ {
+  "name": "parent directories not counted",
+  "old": "parent_entries += sum(",
+  "new": "parent_entries += 0 * sum("
+ },
+ {
+  "name": "home agent roots not counted",
+  "old": "home_roots = sum(",
+  "new": "home_roots = 0 * sum("
+ }
+]
