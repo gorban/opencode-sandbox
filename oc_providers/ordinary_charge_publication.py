@@ -165,6 +165,16 @@ class _PublicationEvidence(_Redacted):
     retained: ObjectIdentity
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PublicationRun(_Redacted):
+    attempt: "_PublicationAttempt"
+    lease: _Lease
+    fds: _Descriptors
+    initial: _WitnessState
+    committed: _WitnessRecord
+    evidence: _PublicationEvidence
+
+
 class _Contradiction(Exception):
     """An exact authorized observation conflicted with the bound transition."""
 
@@ -536,15 +546,68 @@ class _PublicationAttempt:
         checked = self._inspect(state, exchanged=True, sync=True)
         return self._advance(checked, _Phase.COMMITTED)
 
-    def run(self) -> _PublicationEvidence:
-        """Return publication evidence after definitive independent confirmation."""
+    def _execute(self) -> _PublicationRun:
         try:
             self._burn()
-            committed = self._resume(self._read())
+            lease, fds = self._lease, self._fds
+            initial = self._read()
+            committed = self._resume(initial)
             t = self._transition
-            return _PublicationEvidence(
+            evidence = _PublicationEvidence(
                 t.receipt.operation, t.terminal_charge, t.after, committed.history[-1].commit,
                 t.new.identity, t.old.identity,
             )
+            return _PublicationRun(self, lease, fds, initial, committed, evidence)
         except Exception:
             raise ProviderIntegrityError(_REFUSAL) from None
+
+    def run(self) -> _PublicationEvidence:
+        """Return publication evidence after definitive independent confirmation."""
+        return self._execute().evidence
+
+
+class _PublicationWindow(_Redacted):
+    """Retain one accounting run within the delivery owner's completion call."""
+
+    __slots__ = ("_receipt", "_pid", "_thread", "_used", "_closed", "_run")
+
+    def __init__(self, receipt: _FirstWriteReceipt, /):
+        _require(type(receipt) is _FirstWriteReceipt)
+        self._receipt = receipt
+        self._pid, self._thread = getpid(), current_thread()
+        self._used = self._closed = False
+        self._run: _PublicationRun | None = None
+
+    def _actor(self) -> None:
+        _require(self._pid == getpid() and self._thread is current_thread())
+
+    def publish(self, attempt: _PublicationAttempt, /) -> _PublicationEvidence:
+        self._actor()
+        if self._used or self._closed:
+            self._closed = True
+            self._run = None
+            raise ProviderIntegrityError(_REFUSAL) from None
+        self._used = True
+        _require(type(attempt) is _PublicationAttempt)
+        transition = getattr(attempt, "_transition", None)
+        _require(type(transition) is _Transition and getattr(transition, "receipt", None) is self._receipt)
+        run = _PublicationAttempt._execute(attempt)
+        self._actor()
+        _require(not self._closed and run.committed.transition is transition is attempt._transition
+                 and run.lease is attempt._lease and run.fds is attempt._fds)
+        self._run = run
+        return run.evidence
+
+    def close(self) -> None:
+        self._actor()
+        if self._closed:
+            # Completion ports cannot seal the owner's window prematurely and
+            # leave a usable run behind when the owner seals it in finally.
+            self._run = None
+        self._closed = True
+
+    def confirmed(self) -> _PublicationRun:
+        self._actor()
+        run = self._run
+        _require(self._closed and run is not None and type(run.initial) is reservation._WitnessHead)
+        return run

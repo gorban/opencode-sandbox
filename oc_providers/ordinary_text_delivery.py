@@ -28,9 +28,12 @@ from . import ordinary_first_request as request
 from . import ordinary_text_result as result
 from .catalog import DiscoveryUiMode
 from .contracts import ProviderIntegrityError
+from .exposure_accounting import PoolBinding, _valid_binding
 from .ordinary_composer import _BootMoment, _time_in_scope, _valid_moment
 from .ordinary_first_request import ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest
 from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
+from .standing_policy_fs import ObjectIdentity
+from .standing_policy_records import number
 from .worker_handoff import WorkerHandoffBinding
 
 _REFUSAL = "ordinary_text_delivery_refused"
@@ -109,6 +112,31 @@ class _Pins(_Redacted):
     disposal_observer: str
     association: str
     usage_policy: result._UsagePolicy
+    observe_submission: Callable
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _SubmissionObservation(_Redacted):
+    """One protected owner readback of current authority and durable accounting."""
+
+    ordinal: int
+    authority: _Authority
+    transfer: str
+    live: charge._Live
+    record: charge._WitnessRecord
+    active: ObjectIdentity
+    retained: ObjectIdentity
+    active_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Sealed(_Redacted):
+    """Verified publication facts that every later submission check compares against."""
+
+    run: charge._PublicationRun
+    transition: charge._Transition
+    computed: candidate._ChargedCandidate
+    record: charge._WitnessRecord
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -216,8 +244,9 @@ def _check_route(pins):
     _require(expected.owner_instance == pins.first_pins.owner_instance)
     _require(type(pins.approval) is ApprovedFirstWorkerTurn and type(pins.prepared) is dispatch._PreparedObservation)
     request._validate_target(pins.target)
-    _require(pins.approval.target == pins.target and _opaque_id(pins.transfer_id)
-             and pins.approval.transfer_id == pins.transfer_id)
+    request._validate_target(pins.approval.target)
+    _require(_opaque_id(pins.transfer_id) and _opaque_id(pins.approval.transfer_id))
+    _require(pins.approval.target == pins.target and pins.approval.transfer_id == pins.transfer_id)
     _require(type(pins.grant) is PreparedRouteGrant and type(pins.ref) is PreparedRouteGrantRef
              and pins.grant.reference is pins.ref)
 
@@ -233,22 +262,46 @@ def _check_handoff(pins):
     _require(type(pins.cookie) is int and 0 < pins.cookie < 2**64)
 
 
+def _check_policy(policy):
+    # The text result accepts any opaque unit and an optional total; this route needs bounded tokens with a total.
+    _require(type(policy) is result._UsagePolicy)
+    _require(type(policy.units) is str and policy.units == _TOKENS)
+    _require(number(policy.max_input) and number(policy.max_output))
+    _require(policy.require_total is True)
+
+
+def _check_fence(pins, current):
+    fence = pins.fence_current
+    _require(type(pins.stop) is threading.Event and type(fence) is dispatch._FenceFirstWriteCurrent)
+    _require(fence.stop is pins.stop and fence.pid == os.getpid() and fence.thread is threading.current_thread())
+    _require(_digest(fence.operation) and type(fence.binding) is PreparedRouteBinding)
+    _require(fence.operation == current.operation and fence.binding == current.binding)
+    cell = fence.cell
+    _require(type(cell) is dispatch._FirstWriteScopeCell and type(cell.state) is dispatch._FirstWriteScopeState)
+
+
+def _check_ports(pins, ports):
+    existing = (ports.prepare, ports.accepted_spend, ports.observe_turn, ports.complete, pins.clock)
+    _require(all(callable(port) for port in existing))
+    observer = pins.observe_submission
+    # The pull port must be its own protected read, never one of the completion or turn ports.
+    _require(callable(observer) and all(observer is not port for port in existing))
+
+
 def _validate_pins(pins, ports, current):
     _require(type(pins) is _Pins and type(ports) is _Ports and type(pins.dispatch) is dispatch._FirstDispatch)
     _authority(pins.expected)
     _authority(current)
     _require(current == pins.expected)
+    _check_policy(pins.usage_policy)
     _check_route(pins)
     _check_handoff(pins)
-    _require(all(callable(port) for port in (
-        ports.prepare, ports.accepted_spend, ports.observe_turn, ports.complete, pins.clock,
-    )))
+    _check_ports(pins, ports)
     _require(all(type(v) is float and math.isfinite(v) for v in (pins.io_deadline, pins.grant_deadline)))
     _require(pins.grant_deadline == current.grant_deadline)
     locks = pins.outer_guard, pins.grant_fence, pins.canonical_guard
     _require(all(type(lock) is _LOCK for lock in locks) and len(set(locks)) == 3)
-    _require(type(pins.stop) is threading.Event and type(pins.fence_current) is dispatch._FenceFirstWriteCurrent
-             and pins.fence_current.stop is pins.stop and pins.fence_current.operation == current.operation)
+    _check_fence(pins, current)
     observers = pins.application_observer, pins.native_observer, pins.usage_observer, pins.disposal_observer
     _require(all(_opaque_id(key) for key in (*observers, pins.session, pins.association)))
     _require(pins.native_observer not in (pins.application_observer, pins.usage_observer))
@@ -313,7 +366,10 @@ def _check_prepared(pins, prepared, transfer):
         held.intent.worker_transfer_commitment, observed.transfer_commitment,
     )))
     native = prepared.native_prompt
-    _require(type(native) is dispatch._NativePrompt and native.session == pins.session and native.challenge is None)
+    _require(type(native) is dispatch._NativePrompt and _opaque_id(native.session) and native.challenge is None)
+    _require(native.session == pins.session)
+    for handoffs in (held.local_handoffs, observed.local_handoffs):
+        _require(type(handoffs) is tuple and all(_digest(item) for item in handoffs))
     _require(held.local_handoffs == (pins.packet_sha256,) and observed.local_handoffs == held.local_handoffs)
 
 
@@ -504,6 +560,8 @@ def _build_charge(pins: _Pins, receipt: dispatch._FirstWriteReceipt, intent: res
     _require(held.intent is intent)
     _require(type(measured.input_count) is int)
     _require(type(measured.output_count) is int)
+    # Building the candidate validates the usage record's concrete fields before any of them is compared.
+    computed = candidate._build_charged_candidate(held, usage)
     _require((measured.input_count, measured.output_count, usage.usage) == (
         verified.input_count, verified.output_count, measured.input_count + measured.output_count,
     ))
@@ -511,30 +569,57 @@ def _build_charge(pins: _Pins, receipt: dispatch._FirstWriteReceipt, intent: res
               usage.terminal_evidence_sha256) == (
         pins.usage_observer, pins.association, _TOKENS, 1, terminal.observation_sha256,
     ))
-    return candidate._build_charged_candidate(held, usage)
+    return computed
 
 
-def _verify_publication(measured: _Charge, settlement: _Settlement,
-                        computed: candidate._ChargedCandidate, terminal: turn._Terminal) -> None:
-    transition, record, evidence = measured.transition, measured.record, measured.evidence
-    _require(type(transition) is charge._Transition)
+def _validate_evidence(evidence: charge._PublicationEvidence) -> None:
     _require(type(evidence) is charge._PublicationEvidence)
-    _require(type(settlement.evidence) is charge._PublicationEvidence)
-    _require(transition.receipt is settlement.receipt)
-    _require(type(transition.prior) is reserve._WitnessHead)
-    _require(transition.prior == measured.held_charge.witness)
-    _require(_digest(transition.terminal_attribution))
+    _require(all(_digest(value) for value in (evidence.operation, evidence.terminal_charge, evidence.witness_commit)))
+    _require(type(evidence.after) is PoolBinding and _valid_binding(evidence.after))
+    charge._identities((evidence.active, evidence.retained))
+
+
+def _confirmed_run(window: charge._PublicationWindow, receipt: dispatch._FirstWriteReceipt,
+                   settlement: _Settlement) -> charge._PublicationRun:
+    # Only the run this invocation's own window kept qualifies; a returned or recovered record never does.
+    _require(type(window) is charge._PublicationWindow)
+    run = window.confirmed()
+    _require(type(run) is charge._PublicationRun and type(run.attempt) is charge._PublicationAttempt)
+    _require(run.lease is settlement.lease and run.fds is settlement.fds)
+    _require(run.attempt._lease is run.lease and run.attempt._fds is run.fds)
+    transition = run.attempt._transition
+    _require(type(transition) is charge._Transition and transition.receipt is receipt)
+    _require(type(run.committed) is charge._WitnessRecord and run.committed.transition is transition)
+    return run
+
+
+def _verify_publication(measured: _Charge, settlement: _Settlement, run: charge._PublicationRun,
+                        computed: candidate._ChargedCandidate, terminal: turn._Terminal) -> charge._Transition:
+    transition, record, evidence = run.attempt._transition, measured.record, run.evidence
+    for value in (measured.transition, transition):
+        charge._validate_transition(value, computed)
+    for value in (evidence, measured.evidence, settlement.evidence):
+        _validate_evidence(value)
+    _require(measured.evidence is evidence and settlement.evidence is evidence)
+    _require(measured.transition == transition and transition.receipt is settlement.receipt)
+    # A fresh first read of the unresolved witness is what proves this invocation prepared the charge.
+    initial = run.initial
+    _require(type(initial) is reserve._WitnessHead)
+    reserve._check_head(initial)
+    _require(initial == transition.prior == measured.held_charge.witness)
     _require(transition.terminal_attribution == terminal.observation_sha256)
+    charge._validate_record(run.committed, transition, computed)
     charge._validate_record(record, transition, computed)
-    _require(record.transition.receipt is settlement.receipt)
-    history = record.history
+    _require(record == run.committed and record.transition.receipt is settlement.receipt)
+    history = run.committed.history
     _require(len(history) == 5)
     _require(history[-1].phase is charge._Phase.COMMITTED)
-    _require(history[1].inspection == history[3].inspection == settlement.lease.invocation)
-    _require(evidence == settlement.evidence == charge._PublicationEvidence(
+    _require(history[1].inspection == history[3].inspection == run.lease.invocation)
+    _require(evidence == charge._PublicationEvidence(
         computed.operation, computed.terminal_charge_commitment, computed.after, history[-1].commit,
         transition.new.identity, transition.old.identity,
     ))
+    return transition
 
 
 def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment) -> None:
@@ -547,7 +632,7 @@ def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment) -> Non
     _require(_opaque_id(lease.generation))
     _require(type(lease.owner_uid) is int)
     _require(lease.owner_uid >= 0)
-    _require(type(lease.cutoff) is _BootMoment)
+    _require(_valid_moment(lease.cutoff))
     _require(lease.cutoff == pins.first_pins.cutoff)
     _time_in_scope(now, lease.cutoff)
     _require(type(fds) is charge._Descriptors)
@@ -557,8 +642,9 @@ def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment) -> Non
     _require(len(set(handles)) == len(handles))
 
 
-def _verify_pair(measured: _Charge, settlement: _Settlement, computed: candidate._ChargedCandidate) -> None:
-    pair, transition = measured.pair, measured.transition
+def _verify_pair(measured: _Charge, settlement: _Settlement, transition: charge._Transition,
+                 computed: candidate._ChargedCandidate) -> None:
+    pair = measured.pair
     _require(type(pair) is charge._PairReadback)
     _require(pair.lease is settlement.lease)
     _require(charge._readback_identities(pair) == (
@@ -578,8 +664,8 @@ def _verify_pair(measured: _Charge, settlement: _Settlement, computed: candidate
 
 def _verify_completion(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
                        terminal: turn._Terminal, settlement: _Settlement, completion: _Completion,
-                       preconfirm: _BootMoment, now: _BootMoment, intent: reserve.ReservationIntent,
-                       transfer: str) -> result._MatchedTextResult:
+                       window: charge._PublicationWindow, preconfirm: _BootMoment, now: _BootMoment,
+                       intent: reserve.ReservationIntent, transfer: str) -> tuple[result._MatchedTextResult, _Sealed]:
     _require(_terminal(completion) == terminal)
     _verify_settlement(settlement, receipt, accepted, terminal, transfer)
     matched = _verify_fixed_reply(pins, receipt, accepted, completion, transfer, now)
@@ -587,23 +673,56 @@ def _verify_completion(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accept
     measured = completion.charge
     computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
     _verify_lease(pins, settlement, now)
-    _verify_publication(measured, settlement, computed, terminal)
-    _verify_pair(measured, settlement, computed)
-    return matched
+    run = _confirmed_run(window, receipt, settlement)
+    transition = _verify_publication(measured, settlement, run, computed, terminal)
+    _verify_pair(measured, settlement, transition, computed)
+    return matched, _Sealed(run, transition, computed, run.committed)
+
+
+def _verify_live(live: charge._Live, settlement: _Settlement, before: _BootMoment, after: _BootMoment) -> None:
+    _require(type(live) is charge._Live and live.current is True and live.lease is settlement.lease)
+    cutoff = settlement.lease.cutoff
+    moment = _time_in_scope(live.moment, cutoff)
+    _require(_time_in_scope(before, cutoff) <= moment <= _time_in_scope(after, cutoff))
+
+
+def _verify_observation(observed: _SubmissionObservation, ordinal: int, authority: _Authority,
+                        settlement: _Settlement, sealed: _Sealed, before: _BootMoment, after: _BootMoment) -> None:
+    """Compare one independent owner readback with the sealed publication, typing every value first."""
+    _require(type(observed) is _SubmissionObservation)
+    _require(type(observed.ordinal) is int and observed.ordinal == ordinal)
+    _verify_live(observed.live, settlement, before, after)
+    _authority(observed.authority)
+    _require(observed.authority == authority)
+    _require(_digest(observed.transfer) and observed.transfer == settlement.transfer_commitment)
+    _require(observed.transfer == settlement.receipt.original_worker_transfer_commitment)
+    transition = sealed.transition
+    _require(type(observed.record) is charge._WitnessRecord)
+    charge._validate_record(observed.record, transition, sealed.computed)
+    _require(observed.record == sealed.record)
+    charge._identities((observed.active, observed.retained))
+    _require(observed.active == transition.new.identity and observed.retained == transition.old.identity)
+    _require(_digest(observed.active_sha256) and observed.active_sha256 == settlement.active_sha256)
 
 
 class _InitialWorkerDelivery:
     """Retain the original attempt's one delivery claim and disposition."""
 
     def __init__(self, pins: _Pins, ports: _Ports, current: _Authority) -> None:
-        _validate_pins(pins, ports, current)
+        try:
+            _validate_pins(pins, ports, current)
+        except Exception:
+            # Shared validators raise their own refusal types; construction reports one refusal.
+            raise ProviderIntegrityError(_REFUSAL) from None
         self._pins, self._ports = pins, ports
         self._state = _State(current, None, False, False, False, _Disposition.UNAVAILABLE)
         self._pid, self._thread = os.getpid(), threading.current_thread()
         self._used = self._running = self._poisoned = False
-        self._locked = self._sampling = self._completing = False
+        self._locked = self._sampling = self._completing = self._observing = False
         self._last_sample = 0
+        self._ordinal = 0
         self._view = None
+        self._sealed = None
 
     def __repr__(self) -> str:
         return "_InitialWorkerDelivery(<redacted>)"
@@ -617,6 +736,10 @@ class _InitialWorkerDelivery:
 
     def _check_actor(self) -> None:
         _require(self._same_actor())
+        if self._observing:
+            # The submission read is a bounded protected read; any reentry from it poisons delivery.
+            self._poison()
+            _require(False)
 
     def _check_live(self) -> None:
         self._check_actor()
@@ -704,9 +827,14 @@ class _InitialWorkerDelivery:
             self._state = replace(self._state, settlement=settlement)
 
     def _invalidate_locked(self) -> None:
-        scope = self._pins.fence_current.cell
-        scope.state = replace(scope.state, active=False)
+        # Retire the local state first, so a corrupt scope cell cannot leave this delivery usable.
         self._state = replace(self._state, retired=True, settlement=None)
+        self._sealed = None
+        scope = self._pins.fence_current.cell
+        if type(scope) is not dispatch._FirstWriteScopeCell or type(scope.state) is not dispatch._FirstWriteScopeState:
+            self._poison()
+            _require(False)
+        scope.state = replace(scope.state, active=False)
 
     def _invalidate(self) -> None:
         self._check_actor()
@@ -763,10 +891,9 @@ class _InitialWorkerDelivery:
                 self._close_dispatch()
         finally:
             with self._guards(retiring=True):
-                if self._poisoned or self._pins.stop.is_set():
-                    self._invalidate_locked()
-                else:
-                    self._state = replace(self._state, retired=True)
+                # Every owning exit retires the delivery and its first-write scope together. Consumption
+                # and disposition stay; no deposit or sealed run remains usable.
+                self._invalidate_locked()
 
     def _prepare(self, stream: _Socket, frame: bytes, transfer: str) -> _Prepared:
         self._checkpoint()
@@ -827,12 +954,15 @@ class _InitialWorkerDelivery:
         prepared: _Prepared, transfer: str,
     ) -> tuple[result._MatchedTextResult, _Settlement]:
         self._checkpoint()
+        # This call stack alone creates and seals the window, so no completion return can stand in for it.
+        window = charge._PublicationWindow(receipt)
         self._completing = True
         try:
-            completion = self._ports.complete(receipt)
+            completion = self._ports.complete(receipt, window)
         finally:
             if self._same_actor():
                 self._completing = False
+                window.close()
         self._checkpoint()
         terminal = _terminal(completion)
         with self._guards():
@@ -842,12 +972,40 @@ class _InitialWorkerDelivery:
             self._view.confirm_terminal(accepted.key, terminal)
             self._current()
         now = self._checkpoint()
-        matched = _verify_completion(
-            self._pins, receipt, accepted, terminal, settlement, completion,
+        matched, sealed = _verify_completion(
+            self._pins, receipt, accepted, terminal, settlement, completion, window,
             preconfirm, now, prepared.held.intent, transfer,
         )
-        self._checkpoint()
+        with self._guards():
+            self._current()
+            _require(self._state.settlement is settlement and self._sealed is None)
+            self._sealed = sealed
         return matched, settlement
+
+    def _pull(self, settlement: _Settlement) -> None:
+        """Read current authority and durable accounting once, under both guards, before the next effect."""
+        sealed = self._sealed
+        _require(type(sealed) is _Sealed)
+        self._ordinal += 1
+        ordinal = self._ordinal
+        try:
+            before = self._checkpoint()
+            self._observing = True
+            try:
+                observed = self._pins.observe_submission(ordinal)
+            finally:
+                if self._same_actor():
+                    self._observing = False
+            after = self._checkpoint()
+            _require(self._sealed is sealed)
+            authority = self._state.authority
+            _require(authority == self._pins.expected)
+            _verify_observation(observed, ordinal, authority, settlement, sealed, before, after)
+        except BaseException:
+            # A missing, stale, malformed or throwing read ends delivery like a failed guard.
+            if self._same_actor():
+                self._poison()
+            raise
 
     def _check_submission(
         self, stream: _Socket, settlement: _Settlement, *, consumed: bool, final: bool = False,
@@ -856,7 +1014,11 @@ class _InitialWorkerDelivery:
         state = self._state
         _require(state.consumed is consumed and state.settlement is settlement)
         stream.check(final=final)
+        self._pull(settlement)
         self._current()
+        state = self._state
+        _require(state.consumed is consumed and state.settlement is settlement)
+        stream.identity()
 
     def _send_slice(
         self, stream: _Socket, settlement: _Settlement, remaining: bytes,
@@ -891,7 +1053,7 @@ class _InitialWorkerDelivery:
             _require(offset == len(wire) and sent.hexdigest() == expected)
             submitted = _Submitted(
                 self._pins.expected.operation, settlement.transfer_commitment,
-                settlement.evidence.witness_commit, self._pins.cookie, self._pins.peer_port,
+                self._sealed.run.evidence.witness_commit, self._pins.cookie, self._pins.peer_port,
                 offset, expected,
             )
             self._state = replace(self._state, disposition=_Disposition.SUBMITTED)
@@ -915,7 +1077,7 @@ class _InitialWorkerDelivery:
 
     def run(self, peer) -> _Submitted:
         self._begin()
-        finished = False
+        finished = interrupted = False
         try:
             submitted = self._run(peer)
             finished = True
@@ -923,20 +1085,25 @@ class _InitialWorkerDelivery:
             raise
         except Exception:
             pass
+        except BaseException:
+            interrupted = True
+            raise
         finally:
-            self._cleanup(finished)
+            self._cleanup(finished, interrupted)
         if finished:
             return submitted
         raise ProviderIntegrityError(_REFUSAL) from None
 
-    def _cleanup(self, finished: bool) -> None:
+    def _cleanup(self, finished: bool, interrupted: bool = False) -> None:
         if not self._same_actor():
             return
         try:
             self._finish()
-        except BaseException:
+        except BaseException as error:
             self._poison()
-            if finished:
+            # An earlier interruption keeps propagating. A cleanup interruption is never masked,
+            # while an ordinary cleanup fault after a failure keeps the refusal or uncertainty.
+            if not interrupted and (finished or not isinstance(error, Exception)):
                 raise
         finally:
             self._running = False

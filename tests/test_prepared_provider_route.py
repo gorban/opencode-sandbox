@@ -28,6 +28,7 @@ from oc_google.text_protocol import MAX_HTTP_BODY, collect_reply
 from oc_google.text_turn import GoogleTextBinding, SyntheticGoogleTurn
 from oc_google.tool_continuation import ToolContinuation, TurnBinding
 from oc_openai.session_protocol import MAX_INTERACTIVE_HEADER, StreamAborted
+from oc_providers import ordinary_charge_publication as charge_publication
 from oc_providers import ordinary_charged_candidate as charged_candidate
 from oc_providers import ordinary_entry_client as entry_client
 from oc_providers import ordinary_entry_transport as transport
@@ -11213,8 +11214,8 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.assertFalse(self.held.scope_cell.state.active)
         self.assert_delivery_refused()
 
-    def test_owner_cleanup_loses_actor_inside_clock_or_complete(self):
-        for phase in ("clock", "complete"):
+    def test_foreign_actor_cannot_finish_a_clock_completion_or_submission_read(self):
+        for phase in ("clock", "complete", "submission"):
             with self.subTest(phase=phase):
                 self.check_owner_cleanup(phase)
 
@@ -11228,18 +11229,43 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
             process.getpid.return_value = self.delivery._pid + 1
             return sample()
 
+        def moved_during_submission(ordinal):
+            observed = self.observe_submission(ordinal)
+            process.getpid.return_value = self.delivery._pid + 1
+            return observed
+
         if phase == "clock":
             clock.side_effect = moved
-        else:
+        elif phase == "complete":
             self.delivery_ports.complete.side_effect = moved
-        with patch.object(text_delivery, "os", process):
-            with self.assertRaises(ProviderIntegrityError):
-                self.delivery.run(self.delivery_peer)
+        else:
+            self.submission_read.side_effect = moved_during_submission
+        send = text_delivery._Socket.send
+        with (patch.object(text_delivery, "os", process),
+              patch.object(text_delivery._Socket, "send", autospec=True, side_effect=send) as write,
+              self.assertRaises(ProviderIntegrityError)):
+            self.delivery.run(self.delivery_peer)
+        write.assert_not_called()
         self.assertFalse(self.delivery._state.retired)
         self.assertFalse(self.delivery._state.consumed)
         self.assertTrue(self.delivery._running)
-        self.assertEqual(len(self.effects), int(phase == "complete"))
-        self.delivery._cleanup(False)
+        self.assertEqual(len(self.effects), int(phase != "clock"))
+        if phase == "submission":
+            self.assertEqual(self.submission_ordinals, [1])
+            self.assertIsNotNone(self.committed)
+            self.assertTrue(self.delivery._observing)
+            self.assertTrue(self.delivery._locked)
+            self.assertFalse(self.held.stop.is_set())
+            self.assertTrue(self.held.outer_guard.locked())
+            self.assertTrue(self.held.grant_fence.locked())
+            # The test's simulated PID change has ended. Restore the creator's fixture state.
+            self.held.grant_fence.release()
+            self.held.outer_guard.release()
+            self.delivery._observing = self.delivery._locked = False
+            self.assertEqual(self.delivery_readback(), b"")
+        self.delivery._cleanup(False, interrupted=False)
+        if phase == "submission":
+            self.assertTrue(self.delivery._state.retired)
 
     def test_foreign_actor_cannot_release_guard_or_retire_owner(self):
         self.make_delivery()
@@ -11371,8 +11397,8 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.make_delivery()
         settle = self.delivery._settle
 
-        def complete(receipt):
-            completion = self.complete_delivery(receipt)
+        def complete(receipt, window):
+            completion = self.complete_delivery(receipt, window)
             if source == "disposal":
                 return replace(completion, disposal=altered(completion.disposal, field))
             return completion
@@ -11386,12 +11412,14 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.assert_initial_effects()
 
     def make_delivery(self, *, request=None, approved_frame=None, shutdown=False,
-                      recover_prepared=False, close_worker=False):
+                      recovery=None, close_worker=False):
         _HandoffFixture.setUp(self)
         self.tick = 260
         self.committed = None
         self.receipt = None
-        self.recover_prepared = recover_prepared
+        self.recovery = recovery
+        self.publish_attempt = lambda window, attempt: window.publish(attempt)
+        self.submission_ordinals = []
         raw = self.wire(self.request_body()) if approved_frame is None else approved_frame
         cookie, peer_port = self.borrow_worker(raw if request is None else request, shutdown)
         if close_worker:
@@ -11401,11 +11429,12 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         target = self.make_worker_target()
         operation = sha256(b"fixture Full fixed-ok operation").hexdigest()
         digest = sha256(raw).hexdigest()
-        self.transfer = reservation._commitment("ordinary-initial-worker-stream-v1", [
+        self.submission_transfer = reservation._commitment("ordinary-initial-worker-stream-v1", [
             self.binding.scoped_id, self.binding.worker_incarnation, self.binding.relay_incarnation,
             approval.request_id, approval.event_id, "transfer-a", target.port, self.binding.listening_port,
             cookie, peer_port, digest,
         ])
+        self.transfer = self.submission_transfer
         case, held, offer, observed, outer, self.archive, self.effects, self.releases, _ = self.make_write(
             raw=raw, operation=operation, transfer_commitment=self.transfer, clock=self.clock,
             cutoff=4000, capture=False,
@@ -11414,11 +11443,13 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.packet = sha256(self.native_wire("google", self.prompt.encode())).hexdigest()
         native = case.native_pins(operation)
         self.session, self.correlation = native.session, "3"
-        self.delivery_authority = text_delivery._Authority(
+        self.submission_authority = text_delivery._Authority(
             held.owner_instance, held.holder, held.attempt, operation, approval.binding, held.endpoint_commitment,
             held.credential_generation, "approval-revision-a", "policy-revision-a", "token-revision-a",
             case.grant_deadline, True,
         )
+        self.delivery_authority = replace(self.submission_authority)
+        self.submission_read = Mock(side_effect=self.observe_submission)
         row = next(row for row in case.composed.collected.catalog.rows if row.target == approval.target)
         approved = ApprovedFirstWorkerTurn(
             approval, case.pins.selection, row, sha256(self.prompt.encode()).hexdigest(),
@@ -11430,7 +11461,7 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
             outer, held.grant_fence, held.canonical_guard, held.fence_current, held.stop, held.ports.clock,
             self.delivery_authority, self.session, self.packet, "app-observer", "native-observer",
             "charge-observer", "disposal-observer", "fallback-free-response",
-            text_result._UsagePolicy("tokens", 4, 4, True),
+            text_result._UsagePolicy("tokens", 4, 4, True), self.submission_read,
         )
 
         def prepare(frame_digest, transfer):
@@ -11497,7 +11528,21 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.assertEqual(ordinal, 2)
         return active_turn._TurnObservation(self.accepted, ordinal, state.TERMINAL, self.clock(), self.terminal)
 
-    def complete_delivery(self, receipt, *, answer="ok"):
+    def observe_submission(self, ordinal):
+        self.assertTrue(self.held.outer_guard.locked())
+        self.assertTrue(self.held.grant_fence.locked())
+        self.assertFalse(self.held.canonical_guard.locked())
+        self.assertEqual(ordinal, len(self.submission_ordinals) + 1)
+        self.submission_ordinals.append(ordinal)
+        case = self.publication
+        # Read the accounting fixture's memory projection without inspecting descriptors.
+        return text_delivery._SubmissionObservation(
+            ordinal, self.submission_authority, self.submission_transfer, case.current(case.lease),
+            case.state, case.submission_active, case.submission_retained,
+            sha256(case.submission_contents).hexdigest(),
+        )
+
+    def complete_delivery(self, receipt, window, *, answer="ok"):
         self.assertIs(receipt, self.receipt)
         for guard in (self.held.outer_guard, self.held.grant_fence, self.held.canonical_guard):
             self.assertFalse(guard.locked())
@@ -11517,59 +11562,46 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
             "disposal-observer", self.accepted, self.held.operation, self.transfer, self.terminal,
             self.clock(), True, True, application["siblings"],
         )
-        return text_delivery._Completion(self.app, native, disposal, self.publish_charge())
+        return text_delivery._Completion(self.app, native, disposal, self.publish_charge(window))
 
-    def publish_charge(self):
+    def publish_charge(self, window):
         inputs = self.charge_inputs()
         case = _PublicationCase(self, inputs=inputs, clock=self.clock)
         self.publication = case
-        if self.recover_prepared:
-            case.faults[("advance", "prepared")] = (True, OSError("interrupted after prepare"))
-            interrupted = case.attempt(cutoff=self.held.cutoff)
-            with self.assertRaises(ProviderIntegrityError):
-                interrupted.run()
-        original_read, original_advance = case.read, case.advance
-        reads, advances = [], []
-
-        def read():
-            value = original_read()
-            reads.append(value)
-            return value
-
-        def advance(expected, proposed):
-            accepted = original_advance(expected, proposed)
-            advances.append((expected, proposed, accepted))
-            return accepted
-
-        case.read = read
-        case.advance = advance
-        evidence = case.attempt(cutoff=self.held.cutoff).run()
+        self.start_recovery(case)
+        self.publication_initial = case.state
+        attempt = case.attempt(cutoff=self.held.cutoff)
+        evidence = self.publish_attempt(window, attempt)
         record = case.read()
         pair = case.inspect(case.fds, ("exposure.lock", reservation._JOURNAL, "ordinary-exposure-next-v1.jsonl"),
                             131_073)
         self.assertEqual(case.phase(record), "committed")
         self.assertEqual(case.exchange_count, 1)
         self.assertEqual(len(record.history), 5)
-        self.assertEqual(record.history[1].inspection, case.lease.invocation)
-        self.assertEqual(record.history[3].inspection, case.lease.invocation)
         self.assertEqual(record.history[-1].commit, evidence.witness_commit)
         self.committed = record
-        self.maybe_settle(case, reads[0], advances, inputs[0].witness, evidence, pair)
+        self.assertEqual((pair.active, pair.stage), (case.transition.new.identity, case.transition.old.identity))
+        self.assertEqual(pair.new_bytes, case.candidate.base)
+        case.submission_active = pair.active
+        case.submission_retained = pair.stage
+        case.submission_contents = pair.new_bytes
+        self.delivery._settle(text_delivery._Settlement(
+            self.receipt, self.accepted, self.transfer, self.terminal, evidence,
+            sha256(pair.new_bytes).hexdigest(), case.lease, case.fds,
+        ))
         return text_delivery._Charge(inputs[0], inputs[1], 2, 1, case.transition, evidence, record, pair)
 
-    def maybe_settle(self, case, first_read, advances, recorded, evidence, pair):
-        if first_read is recorded:
-            prior, prepared, accepted = advances[0]
-            self.assertIs(accepted, True)
-            self.assertIs(prior, recorded)
-            self.assertEqual(case.phase(prepared), "prepared")
-            self.assertIn(("read", "prepared"), case.trace)
-            self.assertEqual((pair.active, pair.stage), (case.transition.new.identity, case.transition.old.identity))
-            self.assertEqual(pair.new_bytes, case.candidate.base)
-            self.delivery._settle(text_delivery._Settlement(
-                self.receipt, self.accepted, self.transfer, self.terminal, evidence,
-                sha256(pair.new_bytes).hexdigest(), case.lease, case.fds,
-            ))
+    def start_recovery(self, case):
+        if self.recovery is None:
+            return
+        interrupted = case.attempt(cutoff=self.held.cutoff)
+        if self.recovery == "prepared":
+            case.faults[("advance", "prepared")] = (True, OSError("interrupted after prepare"))
+            with self.assertRaises(ProviderIntegrityError):
+                interrupted.run()
+        else:
+            self.assertEqual(self.recovery, "committed")
+            interrupted.run()
 
     def delivery_readback(self):
         self.assertNotEqual(self.delivery_peer.fileno(), -1)
@@ -11605,18 +11637,218 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         self.delivery_ports.accepted_spend.assert_called_once()
         self.assertEqual(self.delivery_ports.observe_turn.call_count, 2)
         self.delivery_ports.complete.assert_called_once()
+        self.assertEqual(self.submission_ordinals, [1, 2, 3])
+        self.assertIs(self.publication_initial, self.publication.transition.prior)
+        self.assertEqual(self.committed.history[1].inspection, self.publication.lease.invocation)
+        self.assertEqual(self.committed.history[3].inspection, self.publication.lease.invocation)
 
-    def test_recovered_prepared_publication_cannot_install_settlement(self):
-        delivery = self.make_delivery(recover_prepared=True)
-        with self.assertRaises(ProviderIntegrityError):
-            delivery.run(self.delivery_peer)
-        self.assertIsNotNone(self.committed)
+    def test_recovered_publication_cannot_promote_offered_settlement(self):
+        for initial, invocation in (("prepared", "invocation-2"), ("committed", "invocation-1")):
+            with self.subTest(initial=initial):
+                delivery = self.make_delivery(recovery=initial)
+                with patch.object(delivery, "_settle", wraps=delivery._settle) as offer:
+                    self.assert_delivery_refused()
+                offer.assert_called_once()
+                self.assertEqual(self.publication.phase(self.publication_initial), initial)
+                self.assertEqual(self.publication.exchange_count, 1)
+                self.assertEqual(self.committed.history[1].inspection, invocation)
+                self.assertEqual(self.committed.history[3].inspection, invocation)
+                self.assertIsNone(delivery._state.settlement)
+                self.assertEqual(self.delivery_readback(), b"")
+                self.submission_read.assert_not_called()
+                self.assert_initial_effects()
+
+    def test_accounting_without_this_window_cannot_submit(self):
+        for fault in ("bypass", "wrong window", "spent attempt"):
+            with self.subTest(fault=fault):
+                self.make_delivery()
+
+                def publish(window, attempt):
+                    if fault == "wrong window":
+                        other = charge_publication._PublicationWindow(self.receipt)
+                        try:
+                            return other.publish(attempt)
+                        finally:
+                            other.close()
+                    evidence = attempt.run()
+                    return window.publish(attempt) if fault == "spent attempt" else evidence
+
+                self.publish_attempt = publish
+                self.assert_delivery_refused()
+                self.assertEqual(self.publication.phase(self.publication.state), "committed")
+                self.assertEqual(self.publication.exchange_count, 1)
+                self.submission_read.assert_not_called()
+                self.assertEqual(self.delivery_readback(), b"")
+                self.assert_initial_effects()
+
+    def test_interrupted_completion_retires_without_discarding_a_confirmed_charge(self):
+        self.make_delivery()
+        windows = []
+
+        def interrupted(receipt, window):
+            windows.append(window)
+            self.complete_delivery(receipt, window)
+            raise KeyboardInterrupt
+
+        self.delivery_ports.complete.side_effect = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.delivery.run(self.delivery_peer)
+        self.assertTrue(windows[0]._closed)
+        self.assertTrue(self.delivery._state.retired)
+        self.assertFalse(self.delivery._state.consumed)
+        self.assertIsNone(self.delivery._state.settlement)
+        self.assertFalse(self.delivery._running)
+        self.assertEqual(self.publication.phase(self.publication.state), "committed")
         self.assertEqual(self.publication.exchange_count, 1)
-        self.assertIsNone(delivery._state.settlement)
-        self.assertTrue(delivery._state.retired)
-        self.assertFalse(delivery._state.consumed)
+        self.assert_delivery_refused()
+        self.submission_read.assert_not_called()
         self.assertEqual(self.delivery_readback(), b"")
         self.assert_initial_effects()
+
+    def test_rejects_invalid_usage_policy_before_claim_or_effects(self):
+        class Unit(str):
+            pass
+
+        self.make_delivery()
+        policy = self.delivery_pins.usage_policy
+        for invalid in (
+            None, replace(policy, units=Unit("tokens")), replace(policy, units="seconds"),
+            replace(policy, require_total=False), replace(policy, require_total=1),
+            replace(policy, max_input=True), replace(policy, max_input=0),
+            replace(policy, max_output=False), replace(policy, max_output=-1),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ProviderIntegrityError):
+                self.build_delivery(usage_policy=invalid)
+        self.assertFalse(self.delivery._state.claimed)
+        self.delivery_ports.prepare.assert_not_called()
+        self.delivery_ports.accepted_spend.assert_not_called()
+        self.delivery_ports.complete.assert_not_called()
+        self.assertEqual(self.effects, [])
+
+    def build_delivery(self, **pin_changes):
+        return text_delivery._InitialWorkerDelivery(
+            replace(self.delivery_pins, **pin_changes), self.delivery_ports, self.delivery_authority,
+        )
+
+    def test_observer_must_be_present_and_distinct_from_existing_ports(self):
+        self.make_delivery()
+        ports = self.delivery_ports
+        for observer in (
+            None, self.delivery_pins.clock, ports.prepare, ports.accepted_spend, ports.observe_turn, ports.complete,
+        ):
+            with self.subTest(observer=observer), self.assertRaises(ProviderIntegrityError):
+                self.build_delivery(observe_submission=observer)
+        self.assertEqual(self.effects, [])
+
+    def test_nested_publication_inputs_refuse_before_submission(self):
+        class Identifier(str):
+            pass
+
+        class Revision(int):
+            pass
+
+        def wrong_identity(identity):
+            altered = replace(identity)
+            object.__setattr__(altered, "inode", Revision(identity.inode))
+            return altered
+
+        mutations = (
+            lambda e: replace(e, operation=Identifier(e.operation)),
+            lambda e: replace(e, terminal_charge=Identifier(e.terminal_charge)),
+            lambda e: replace(e, witness_commit=Identifier(e.witness_commit)),
+            lambda e: replace(e, after=replace(e.after, revision=Revision(e.after.revision))),
+            lambda e: replace(e, active=wrong_identity(e.active)),
+            lambda e: replace(e, retained=wrong_identity(e.retained)),
+        )
+        for source in ("settlement", "completion"):
+            for index, alter in enumerate(mutations):
+                with self.subTest(source=source, mutation=index):
+                    self.check_publication_input(source, alter)
+        self.check_publication_input("accounting", lambda e: Identifier(e.witness_commit))
+        self.check_publication_input(
+            "transition", lambda t: replace(t, after=replace(t.after, revision=Revision(t.after.revision))),
+        )
+        self.check_publication_input(
+            "record", lambda t: replace(t, terminal_charge=Identifier(t.terminal_charge)),
+        )
+
+    def check_publication_input(self, source, alter):
+        self.make_delivery()
+        settle = self.delivery._settle
+
+        def record(_owner, decision):
+            settle(replace(decision, evidence=alter(decision.evidence)) if source == "settlement" else decision)
+
+        def complete(receipt, window):
+            completed = self.complete_delivery(receipt, window)
+            measured = completed.charge
+            if source == "completion":
+                measured = replace(measured, evidence=alter(measured.evidence))
+            if source == "accounting":
+                # Preserve object identity while corrupting the accounting evidence's concrete field.
+                object.__setattr__(measured.evidence, "witness_commit", alter(measured.evidence))
+            if source == "transition":
+                measured = replace(measured, transition=alter(measured.transition))
+            if source == "record":
+                record_transition = alter(measured.record.transition)
+                measured = replace(measured, record=replace(measured.record, transition=record_transition))
+            return replace(completed, charge=measured)
+
+        self.delivery_ports.complete.side_effect = complete
+        with patch.object(text_delivery._InitialWorkerDelivery, "_settle", record):
+            self.assert_delivery_refused()
+        self.assertIsNotNone(self.committed)
+        self.assertEqual(self.publication.exchange_count, 1)
+        self.submission_read.assert_not_called()
+        self.assert_initial_effects()
+
+    def test_route_and_fence_require_plain_pinned_values(self):
+        class Text(str):
+            pass
+
+        class Number(int):
+            pass
+
+        self.make_delivery()
+        pins = self.delivery_pins
+        target, approval, fence = pins.target, pins.approval, pins.fence_current
+        with self.assertRaises((ProviderIntegrityError, ValueError)):
+            self.build_delivery(approval=replace(approval, target=replace(target, port=Number(target.port))))
+        for changes in (
+            {"approval": replace(approval, transfer_id=Text(approval.transfer_id))},
+            {"fence_current": replace(fence, operation=Text(fence.operation))},
+            {"fence_current": replace(fence, binding=replace(fence.binding, model="crossed-model"))},
+            {"fence_current": replace(fence, cell=None)},
+            {"fence_current": replace(fence, cell=first_dispatch._FirstWriteScopeCell(None))},
+            {"fence_current": replace(fence, stop=Event())},
+        ):
+            with self.subTest(pin=tuple(changes)), self.assertRaises(ProviderIntegrityError):
+                self.build_delivery(**changes)
+        self.assertEqual(self.effects, [])
+
+    def test_scope_corruption_does_not_prevent_local_retirement(self):
+        self.make_delivery()
+        self.held.scope_cell.state = None
+        with self.assertRaises(ProviderIntegrityError):
+            self.delivery._invalidate()
+        self.assert_delivery_refused()
+        self.assertTrue(self.held.stop.is_set())
+        self.assertIsNone(self.delivery._state.settlement)
+        self.assertEqual(self.effects, [])
+
+    def test_retirement_interruption_takes_precedence_over_ordinary_failure(self):
+        for primary, expected in (
+            (None, KeyboardInterrupt), (ValueError, KeyboardInterrupt), (SystemExit, SystemExit),
+        ):
+            with self.subTest(primary=primary):
+                self.make_delivery()
+                with (patch.object(self.delivery, "_run", side_effect=primary),
+                      patch.object(self.delivery, "_finish", side_effect=KeyboardInterrupt),
+                      self.assertRaises(expected)):
+                    self.delivery.run(self.delivery_peer)
+                self.assertTrue(self.held.stop.is_set())
+                self.assertFalse(self.delivery._running)
+                self.assertEqual(self.effects, [])
 
 
     def assert_delivery_refused(self, *, disposition=None, consumed=False, no_bytes=True):
@@ -11690,7 +11922,9 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
 
     def test_wrong_reply_keeps_the_charge_and_withholds_the_stream(self):
         self.make_delivery()
-        self.delivery_ports.complete.side_effect = lambda receipt: self.complete_delivery(receipt, answer="no")
+        self.delivery_ports.complete.side_effect = lambda receipt, window: self.complete_delivery(
+            receipt, window, answer="no",
+        )
         self.assert_delivery_refused()
         self.assertIsNotNone(self.committed)
         self.assertEqual(self.publication.exchange_count, 1)
@@ -11724,7 +11958,9 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
         ):
             with self.subTest(alter=alter):
                 self.make_delivery()
-                self.delivery_ports.complete.side_effect = lambda receipt: alter(self.complete_delivery(receipt))
+                self.delivery_ports.complete.side_effect = lambda receipt, window: alter(
+                    self.complete_delivery(receipt, window),
+                )
                 self.assert_delivery_refused()
                 self.assertIsNotNone(self.committed)
                 self.assert_initial_effects()
@@ -11750,8 +11986,8 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
             with self.subTest(revision=revision):
                 self.make_delivery()
 
-                def revoke(receipt):
-                    completion = self.complete_delivery(receipt)
+                def revoke(receipt, window):
+                    completion = self.complete_delivery(receipt, window)
                     if revision is None:
                         self.delivery._invalidate()
                     else:
@@ -11791,6 +12027,149 @@ class OrdinaryInitialWorkerDeliveryTests(_FullTextReturnFixture, _HandoffFixture
                     self.assertEqual(write.call_count, int(bool(prefix)))
                 self.assertEqual(self.delivery_readback(), b"HTTP/1.1 200 "[:prefix])
                 self.assert_initial_effects()
+
+    def test_pull_refuses_independent_drift_after_one_short_send(self):
+        def authority(field):
+            return lambda: setattr(self, "submission_authority", replace(
+                self.submission_authority, **{field: "revision-b"},
+            ))
+
+        for drift, change in (
+            ("credential generation", authority("credential_generation")),
+            ("token", authority("token_revision")),
+            ("policy", authority("policy_revision")),
+            ("approval", authority("approval_revision")),
+            ("lease", lambda: setattr(self.publication, "live", False)),
+            ("record", lambda: setattr(self.publication, "state", self.publication_initial)),
+            ("active", lambda: setattr(self.publication, "submission_active", self.publication.transition.lock)),
+            ("retained", lambda: setattr(self.publication, "submission_retained", self.publication.transition.lock)),
+            ("contents", lambda: setattr(self.publication, "submission_contents", b"changed")),
+            ("transfer", lambda: setattr(self, "submission_transfer", "a" * 64)),
+        ):
+            with self.subTest(drift=drift):
+                self.check_pull_after_send(change, prefix=13)
+
+    def test_pull_after_last_byte_or_would_block_withholds_success(self):
+        for prefix in (None, 0):
+            with self.subTest(prefix=prefix):
+                self.check_pull_after_send(lambda: setattr(self.publication, "live", False), prefix=prefix)
+
+    def check_pull_after_send(self, change, *, prefix):
+        self.make_delivery(shutdown=True)
+        send = text_delivery._Socket.send
+        trace_at_send = []
+
+        def changed(stream, wire):
+            if trace_at_send:
+                return send(stream, wire)
+            self.assertFalse(self.held.stop.is_set())
+            trace_at_send.extend(self.publication.trace)
+            if prefix == 0:
+                change()
+                raise BlockingIOError()
+            count = send(stream, wire[:prefix])
+            self.assertEqual(count, len(wire[:prefix]))
+            change()
+            return count
+
+        with patch.object(text_delivery._Socket, "send", autospec=True, side_effect=changed) as write:
+            self.assert_delivery_refused(
+                disposition=text_delivery._Disposition.POSSIBLE_PREFIX, consumed=True, no_bytes=False,
+            )
+        write.assert_called_once()
+        self.assertEqual(self.submission_ordinals, [1, 2, 3])
+        self.assertEqual(self.publication.trace, trace_at_send)
+        self.assertFalse(self.held.scope_cell.state.active)
+        self.assertIsNone(self.delivery._state.settlement)
+        raw = self.delivery_readback()
+        if prefix is None:
+            self.assert_stock_reply(raw)
+        else:
+            self.assertEqual(raw, b"HTTP/1.1 200 "[:prefix])
+        self.assert_initial_effects()
+
+    def test_pull_refuses_before_burn_without_worker_bytes(self):
+        def stale(observed):
+            return replace(observed, live=replace(observed.live, moment=replace(
+                observed.live.moment, nanoseconds=1,
+            )))
+
+        for field, change in (
+            ("missing", lambda _: None),
+            ("ordinal", lambda o: replace(o, ordinal=True)),
+            ("clock", stale),
+            ("future sample", lambda o: replace(o, live=replace(o.live, moment=replace(
+                o.live.moment, nanoseconds=3500,
+            )))),
+            ("resume epoch", lambda o: replace(o, live=replace(o.live, moment=replace(
+                o.live.moment, resume_epoch="unrelated-resume",
+            )))),
+            ("lease", lambda o: replace(o, live=replace(o.live, lease=replace(o.live.lease)))),
+            ("authority", lambda o: replace(o, authority=replace(o.authority, authorized=1))),
+            ("record", lambda o: replace(o, record=None)),
+            ("active", lambda o: replace(o, active=None)),
+            ("retained", lambda o: replace(o, retained=None)),
+            ("digest", lambda o: replace(o, active_sha256=None)),
+            ("transfer", lambda o: replace(o, transfer=None)),
+        ):
+            with self.subTest(field=field):
+                self.make_delivery()
+                self.submission_read.side_effect = lambda ordinal: change(self.observe_submission(ordinal))
+                with patch.object(text_delivery._Socket, "send", autospec=True) as write:
+                    self.assert_delivery_refused()
+                write.assert_not_called()
+                self.assertEqual(self.submission_ordinals, [1])
+                self.assertIsNotNone(self.committed)
+                self.assert_initial_effects()
+
+    def test_pull_replayed_ordinal_and_throwing_read_refuse_without_retry(self):
+        for fault in ("ordinal", "throw"):
+            with self.subTest(fault=fault):
+                self.make_delivery()
+
+                def changed(ordinal):
+                    observed = self.observe_submission(ordinal)
+                    if ordinal == 1:
+                        return observed
+                    if fault == "throw":
+                        raise OSError("protected read unavailable")
+                    return replace(observed, ordinal=1)
+
+                self.submission_read.side_effect = changed
+                with patch.object(text_delivery._Socket, "send", autospec=True) as write:
+                    self.assert_delivery_refused(consumed=True)
+                write.assert_not_called()
+                self.assertEqual(self.submission_ordinals, [1, 2])
+                self.assert_initial_effects()
+
+    def test_pull_reentry_poisons_even_if_the_producer_catches_refusal(self):
+        for entry in ("run", "_settle", "_check_live", "_check_submission"):
+            with self.subTest(entry=entry):
+                self.check_pull_reentry(entry)
+
+    def check_pull_reentry(self, entry):
+        self.make_delivery()
+        reenter = {
+            "run": lambda: self.delivery.run(self.delivery_peer),
+            "_settle": lambda: self.delivery._settle(None),
+            "_check_live": lambda: self.delivery._check_live(),
+            "_check_submission": lambda: self.delivery._check_submission(None, None, consumed=False),
+        }[entry]
+        calls = []
+
+        def reentrant(ordinal):
+            observed = self.observe_submission(ordinal)
+            try:
+                reenter()
+            except ProviderIntegrityError:
+                calls.append(self.held.stop.is_set())
+            return observed
+
+        self.submission_read.side_effect = reentrant
+        self.assert_delivery_refused()
+        self.assertEqual(calls, [True])
+        self.assertEqual(self.submission_ordinals, [1])
+        self.assert_initial_effects()
 
     def test_definite_would_block_retries_and_final_verification_controls_disposition(self):
         for fail_final in (False, True):

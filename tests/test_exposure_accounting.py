@@ -852,6 +852,200 @@ class _PublicationCase:
 
 
 class ChargePublicationTests(unittest.TestCase):
+    def assert_window_refuses(self, call, *args):
+        with self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_charge_publication_refused$") as caught:
+            call(*args)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_window_retains_the_accounting_readbacks_and_evidence_by_identity(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        initial = case.state
+        window = publication._PublicationWindow(case.transition.receipt)
+        self.assertEqual(repr(window), "_PublicationWindow(<redacted>)")
+        self.assert_window_refuses(window.confirmed)
+        evidence = window.publish(attempt)
+        self.assert_window_refuses(window.confirmed)
+        window.close()
+        run = window.confirmed()
+        self.assertIs(run.attempt, attempt)
+        self.assertIs(run.lease, case.lease)
+        self.assertIs(run.fds, case.fds)
+        self.assertIs(run.initial, initial)
+        self.assertIs(run.committed, case.state)
+        self.assertIs(run.committed.transition, case.transition)
+        self.assertIs(run.evidence, evidence)
+        self.assertEqual(repr(run), "_PublicationRun(<redacted>)")
+        self.assertEqual(evidence.witness_commit, case.state.history[-1].commit)
+        self.assertEqual(case.exchange_count, 1)
+        self.refuse(attempt)
+
+    def test_window_cannot_label_prepared_armed_or_committed_recovery_as_fresh(self):
+        for fault in (("advance", "prepared"), ("exchange", "exchange_armed"), ("advance", "committed")):
+            with self.subTest(fault=fault):
+                case = _PublicationCase(self)
+                case.faults[fault] = (True, KeyboardInterrupt())
+                with self.assertRaises(KeyboardInterrupt):
+                    case.attempt().run()
+                attempt = case.attempt()
+                window = publication._PublicationWindow(case.transition.receipt)
+                evidence = window.publish(attempt)
+                window.close()
+                self.assert_window_refuses(window.confirmed)
+                self.assertEqual(evidence.witness_commit, case.state.history[-1].commit)
+                self.assertEqual(case.phase(case.state), "committed")
+                self.assertEqual(case.exchange_count, 1)
+                if fault == ("advance", "prepared"):
+                    self.assertEqual(
+                        [step.inspection for step in case.state.history if step.inspection is not None],
+                        [case.lease.invocation, case.lease.invocation],
+                    )
+
+    def test_window_refuses_wrong_receipt_type_subclass_and_uninitialized_attempt_before_effects(self):
+        class AttemptSubclass(publication._PublicationAttempt):
+            pass
+
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        self.assert_window_refuses(publication._PublicationWindow, object())
+        subclass = AttemptSubclass(case.transition, case.candidate, case.lease, case.fds, attempt._ports)
+        for offered, receipt in (
+            (attempt, replace(case.transition.receipt)),
+            (object(), case.transition.receipt),
+            (subclass, case.transition.receipt),
+            (object.__new__(publication._PublicationAttempt), case.transition.receipt),
+        ):
+            with self.subTest(offered=type(offered).__name__):
+                window = publication._PublicationWindow(receipt)
+                self.assert_window_refuses(window.publish, offered)
+                self.assert_window_refuses(window.publish, attempt)
+                window.close()
+                self.assert_window_refuses(window.confirmed)
+                self.assertEqual(case.trace, [])
+        attempt.run()
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_window_refuses_spent_attempt_without_reading_or_exchanging_again(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        attempt.run()
+        trace = tuple(case.trace)
+        window = publication._PublicationWindow(case.transition.receipt)
+        self.assert_window_refuses(window.publish, attempt)
+        window.close()
+        self.assert_window_refuses(window.confirmed)
+        self.assertEqual(tuple(case.trace), trace)
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_window_foreign_pid_and_thread_refuse_without_mutating_creator_state(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        window = publication._PublicationWindow(case.transition.receipt)
+
+        def foreign_actor():
+            self.assert_window_refuses(window.publish, attempt)
+            self.assert_window_refuses(window.close)
+            self.assert_window_refuses(window.confirmed)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(foreign_actor).result(timeout=5)
+        with patch.object(publication, "getpid", return_value=os.getpid() + 1):
+            foreign_actor()
+        self.assertEqual(case.trace, [])
+        evidence = window.publish(attempt)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(foreign_actor).result(timeout=5)
+        window.close()
+        self.assertIs(window.confirmed().evidence, evidence)
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_window_premature_close_and_repeated_use_cannot_retain_a_run(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        empty = publication._PublicationWindow(case.transition.receipt)
+        empty.close()
+        self.assert_window_refuses(empty.publish, attempt)
+        self.assert_window_refuses(empty.confirmed)
+        self.assertEqual(case.trace, [])
+
+        for repeat in ("publish", "close"):
+            with self.subTest(repeat=repeat):
+                case = _PublicationCase(self)
+                attempt = case.attempt()
+                window = publication._PublicationWindow(case.transition.receipt)
+                window.publish(attempt)
+                trace = tuple(case.trace)
+                if repeat == "publish":
+                    self.assert_window_refuses(window.publish, attempt)
+                else:
+                    window.close()
+                window.close()
+                self.assert_window_refuses(window.confirmed)
+                self.assertEqual(tuple(case.trace), trace)
+                self.assertEqual(case.exchange_count, 1)
+
+    def test_nested_publish_or_close_withholds_delivery_even_when_accounting_commits(self):
+        for nested in ("publish", "close"):
+            with self.subTest(nested=nested):
+                case = _PublicationCase(self)
+                attempt = case.attempt()
+                window = publication._PublicationWindow(case.transition.receipt)
+
+                def inspect(*args):
+                    if nested == "publish":
+                        self.assert_window_refuses(window.publish, attempt)
+                    else:
+                        window.close()
+                    return case.inspect(*args)
+
+                attempt._ports = replace(attempt._ports, inspect_pair=inspect)
+                self.assert_window_refuses(window.publish, attempt)
+                window.close()
+                self.assert_window_refuses(window.confirmed)
+                self.assertEqual(case.phase(case.state), "committed")
+                self.assertEqual(case.exchange_count, 1)
+
+    def test_window_translates_contradiction_and_cannot_replay_after_interruption(self):
+        case = _PublicationCase(self)
+        case.observation["no_follow"] = False
+        window = publication._PublicationWindow(case.transition.receipt)
+        self.assert_window_refuses(window.publish, case.attempt())
+        window.close()
+        self.assert_window_refuses(window.confirmed)
+        self.assertEqual(case.exchange_count, 0)
+
+        case = _PublicationCase(self)
+        case.faults[("advance", "committed")] = (True, KeyboardInterrupt())
+        attempt = case.attempt()
+        window = publication._PublicationWindow(case.transition.receipt)
+        with self.assertRaises(KeyboardInterrupt):
+            window.publish(attempt)
+        window.close()
+        self.assert_window_refuses(window.confirmed)
+        trace = tuple(case.trace)
+        self.assert_window_refuses(window.publish, attempt)
+        self.assertEqual(tuple(case.trace), trace)
+        self.assertEqual(case.phase(case.state), "committed")
+        self.assertEqual(case.exchange_count, 1)
+
+    def test_window_refuses_equal_replacement_of_the_frozen_transition_on_readback(self):
+        case = _PublicationCase(self)
+        attempt = case.attempt()
+        window = publication._PublicationWindow(case.transition.receipt)
+
+        def swap_transition():
+            record = case.read()
+            if case.phase(record) == "committed":
+                return replace(record, transition=replace(case.transition))
+            return record
+
+        attempt._ports = replace(attempt._ports, read_witness=swap_transition)
+        self.assert_window_refuses(window.publish, attempt)
+        window.close()
+        self.assert_window_refuses(window.confirmed)
+        self.assertEqual(case.phase(case.state), "committed")
+        self.assertEqual(case.exchange_count, 1)
+
     def test_changed_terminal_cannot_redefine_history_before_publication(self):
         case = _PublicationCase(self)
         case.transition = replace(case.transition, terminal_attribution=sha256(b"another terminal").hexdigest())
