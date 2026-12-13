@@ -1202,6 +1202,23 @@ class _FirstDispatchCase:
         arguments.update(changes)
         return self.dispatch.ready(**arguments)
 
+    def native_pins(self):
+        google = self.approval.binding.registration.provider == "google"
+        return first_dispatch._NativePrompt(
+            self.approval.binding, self.observed.request_id, self.observed.event_id, self.observed.transfer_id,
+            "holder-a", "attempt-a", "a" * 64,
+            "session-a" if google else "1" * 32, None if google else "2" * 32,
+        )
+
+    def body_witness(self, transfer_commitment):
+        boundary = self.raw.index(b"\r\n\r\n") + 4
+        return first_dispatch._OriginalWorkerBodyReadback(
+            "body-observation", "body-observer", transfer_commitment,
+            self.observed.request_id, self.observed.event_id, self.observed.transfer_id,
+            self.approval.binding, sha256(self.raw).hexdigest(), boundary, len(self.raw),
+            sha256(self.raw[boundary:]).hexdigest(),
+        )
+
     def capture(self, raw=None, **changes):
         arguments = {"observed": self.observed}
         arguments.update(changes)
@@ -1301,8 +1318,9 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertEqual(sealed.pins, case.pins)
                 self.assertEqual(sealed.prepared, case.prepared)
                 self.assertEqual(set(sealed.__slots__), {
-                    "verified", "pins", "prepared", "sample", "body_readback", "grant", "ref",
+                    "verified", "pins", "prepared", "sample", "body_readback", "native_prompt", "grant", "ref",
                 })
+                self.assertIsNone(sealed.native_prompt)
                 for value in (case.dispatch, sealed, case.pins, case.prepared, sealed.verified):
                     self.assertEqual(repr(value), f"{type(value).__name__}(<redacted>)")
                 self.assertEqual([call.args[1] for call in case.current.call_args_list],
@@ -1316,6 +1334,106 @@ class OrdinaryFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assert_refuses(case.capture)
                 self.assert_closed(case)
                 case.grant.retire.assert_called_once_with()
+
+    def assert_native_capture_refused(self, case, body_readback, native_prompt):
+        case.current.reset_mock()
+        with patch.object(case.grant, "require_prepared") as prepared:
+            self.assert_refuses(case.capture, body_readback=body_readback, native_prompt=native_prompt)
+        prepared.assert_not_called()
+        case.current.assert_not_called()
+        self.assert_closed(case)
+        case.grant.retire.assert_called_once_with()
+
+    def test_native_capture_requires_exact_approved_fields(self):
+        calls = []
+
+        class ForeignString(str):
+            def __eq__(self, other):
+                calls.append(other)
+                return True
+
+        for field, value in (
+            ("request_id", "other-request"), ("event_id", "other-event"), ("transfer_id", "other-transfer"),
+            ("holder", ""), ("attempt", False), ("operation", "B" * 64), ("session", " "),
+            ("challenge", "unexpected-google-challenge"),
+            *((field, ForeignString("other")) for field in (
+                "request_id", "event_id", "transfer_id", "holder", "attempt", "operation", "session",
+            )),
+        ):
+            with self.subTest(field=field, value=value):
+                case = self.make_dispatch()
+                case.start()
+                case.ready()
+                self.assert_native_capture_refused(
+                    case, case.body_witness("b" * 64), replace(case.native_pins(), **{field: value}),
+                )
+                self.assertEqual(calls, [])
+
+    def test_native_capture_requires_original_binding_and_body(self):
+        def incomplete(pins, witness):
+            object.__delattr__(pins, "session")
+            return pins, witness
+
+        for condition, change in (
+            ("equal foreign binding", lambda p, w: (replace(p, binding=replace(p.binding)), w)),
+            ("missing field", incomplete),
+            ("wrong type", lambda p, w: (SimpleNamespace(), w)),
+            ("missing body", lambda p, w: (p, None)),
+            ("wrong body", lambda p, w: (p, replace(w, body_sha256="d" * 64))),
+        ):
+            with self.subTest(condition=condition):
+                case = self.make_dispatch()
+                case.start()
+                case.ready()
+                pins, witness = change(case.native_pins(), case.body_witness("b" * 64))
+                self.assert_native_capture_refused(case, witness, pins)
+
+    def test_claude_native_capture_requires_distinct_codec_identifiers(self):
+        for field, value in (
+            ("challenge", None), ("challenge", "1" * 32), ("challenge", "A" * 32), ("session", "short-but-opaque"),
+        ):
+            with self.subTest(field=field, value=value):
+                case = self.make_dispatch("claude")
+                case.start()
+                case.ready()
+                self.assert_native_capture_refused(
+                    case, case.body_witness("b" * 64), replace(case.native_pins(), **{field: value}),
+                )
+
+    def test_native_capture_codec_failure_is_terminal_before_callbacks(self):
+        for kind, codec in (("google", "prompt_packet"), ("claude", "native_packet")):
+            with self.subTest(kind=kind):
+                case = self.make_dispatch(kind)
+                case.start()
+                case.ready()
+                with patch.object(first_dispatch, codec, side_effect=ValueError("private packet")) as encode:
+                    self.assert_native_capture_refused(case, case.body_witness("b" * 64), case.native_pins())
+                encode.assert_called_once()
+
+    def test_native_capture_rechecks_the_verified_literal_and_provider(self):
+        for fault in ("digest", "blank", "provider"):
+            with self.subTest(fault=fault):
+                case = self.make_dispatch()
+                case.start()
+                case.ready()
+                ready = case.dispatch._state
+                pins = case.native_pins()
+                body = case.body_witness("b" * 64)
+                verified = verify_ordinary_first_request(
+                    case.raw, submission=ready.submission, approved=ready.approved, observed=case.observed,
+                )
+                if fault == "digest":
+                    verified = replace(verified, prompt_sha256="c" * 64)
+                elif fault == "blank":
+                    object.__setattr__(ready.submission.draft, "prompt", b" ")
+                else:
+                    binding = replace(verified.binding, registration=replace(verified.binding.registration,
+                                                                             provider="openai"))
+                    verified = replace(verified, binding=binding)
+                    pins = replace(pins, binding=binding, session="1" * 32, challenge="2" * 32)
+                    body = replace(body, binding=binding)
+                with patch.object(first_dispatch, "verify_ordinary_first_request", return_value=verified):
+                    self.assert_native_capture_refused(case, body, pins)
 
     def test_closing_fresh_or_started_owner_does_not_retire_a_candidate(self):
         for started in (False, True):
@@ -1897,11 +2015,21 @@ class _FirstWriteWitness:
 
 
 class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
-    def make_write(self, kind="google", *, witness=True, captured_transfer_commitment=None):
+    @staticmethod
+    def native_wire(kind, literal=b"  caf\xc3\xa9 sandbox  "):
+        if kind == "google":
+            return (b'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session-a",'
+                    b'"prompt":[{"type":"text","text":"' + literal + b'"}]}}\n')
+        return (b'{"type":"user","session":"11111111111111111111111111111111",'
+                b'"challenge":"22222222222222222222222222222222","role":"user","text":"' + literal + b'"}\n')
+
+    def make_write(self, kind="google", *, witness=True, native=True,
+                   captured_transfer_commitment=None, text=None):
         mode = DiscoveryUiMode.FULL if kind == "google" else DiscoveryUiMode.MINI
-        composed, approval, submitted = self.make_composed(kind, mode)
+        text = self.prompt if text is None else text
+        composed, approval, submitted = self.make_composed(kind, mode, prompt=text.encode())
         case = _FirstDispatchCase(
-            composed, approval, submitted, self.make_worker_target(), self.wire(self.request_body()),
+            composed, approval, submitted, self.make_worker_target(), self.wire(self.request_body(text)),
         )
         case.samples.update(write_preflight=case.moment(320), write_return=case.moment(450))
         operation = "a" * 64
@@ -1920,25 +2048,19 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
         )
         case.start()
         case.ready()
-        boundary = case.raw.index(b"\r\n\r\n") + 4
-        body = case.raw[boundary:]
         transfer_commitment = sha256(b"original transfer-a").hexdigest()
-        if captured_transfer_commitment is None:
-            captured_transfer_commitment = transfer_commitment
-        body_readback = first_dispatch._OriginalWorkerBodyReadback(
-            "body-observation", "body-observer", captured_transfer_commitment,
-            approval.request_id, approval.event_id, case.observed.transfer_id,
-            approval.binding, sha256(case.raw).hexdigest(), boundary, len(case.raw), sha256(body).hexdigest(),
+        body_readback = case.body_witness(
+            transfer_commitment if captured_transfer_commitment is None else captured_transfer_commitment,
         )
-        if witness:
-            case.capture(body_readback=body_readback)
-        else:
-            case.capture()
+        case.capture(
+            body_readback=body_readback if witness else None,
+            native_prompt=case.native_pins() if witness and native else None,
+        )
 
         archive = _ReservationCase(self.enterContext(ExitStack()))
-        packet = (b'{"provider":"google","model":"shared","text":"caf\xc3\xa9 sandbox"}'
-                  if kind == "google" else
-                  b'{"provider":"claude","model":"shared","text":"caf\xc3\xa9 sandbox"}')
+        packet = json.dumps(
+            {"provider": kind, "model": "shared", "text": text}, ensure_ascii=False, separators=(",", ":"),
+        ).encode()
         packet_digest = sha256(packet).hexdigest()
         grant_commitment = first_dispatch._grant_commitment(case.grant.reference)
         intent = replace(
@@ -2013,8 +2135,9 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
             if phase == "acceptance":
                 tick = max(tick, 450)
 
-        handoffs = (sha256(b"original ACP handoff").hexdigest(),) if kind == "google" else (
-            sha256(b"original SDK handoff").hexdigest(), sha256(b"native holder handoff").hexdigest(),
+        native_digest = sha256(self.native_wire(kind, text.encode())).hexdigest()
+        handoffs = (native_digest,) if kind == "google" else (
+            sha256(b"original SDK handoff").hexdigest(), native_digest,
         )
         ports = first_dispatch._FirstWritePorts(
             acquire, leaf, leaf._current, leaf._measure, leaf._continuity,
@@ -2354,6 +2477,177 @@ class OrdinaryFirstProviderWriteTests(_FirstWorkerFixture, unittest.TestCase):
                 self.assertEqual(phases, ["preflight", "grant_entry", "reservation_entry",
                                           "known_loan", "sink_entry", "acceptance"])
                 self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
+
+    def test_fixed_reply_uses_independent_native_wire_literals(self):
+        prompt = "Reply with exactly: ok"
+        for kind in ("google", "claude"):
+            with self.subTest(kind=kind):
+                case, held, offer, observed, outer, archive, effects, releases, _ = self.make_write(kind, text=prompt)
+                expected = sha256(self.native_wire(kind, b"Reply with exactly: ok")).hexdigest()
+                commitment = case.dispatch._state.native_prompt
+                self.assertEqual(commitment.packet_sha256, expected)
+                self.assertEqual(held.local_handoffs[-1], expected)
+                self.assertNotEqual(offer.packet_sha256, expected)
+                self.assertEqual(set(commitment.__slots__), {"holder", "attempt", "operation", "packet_sha256"})
+                self.assertEqual(repr(commitment), "_NativePromptCommitment(<redacted>)")
+                self.assertEqual(repr(case.native_pins()), "_NativePrompt(<redacted>)")
+                with outer:
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertEqual(archive.witness.phases.count("complete"), 1)
+                self.assertEqual(effects, [offer.packet])
+                self.assertEqual(releases, [True])
+
+    def test_local_handoff_matches_the_submitted_prompt(self):
+        changed = (b'{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"session-a",'
+                   b'"prompt":[{"type":"text","text":" caf\xc3\xa9 sandbox  "}]}}\n')
+        for kind, fault, change in (
+            ("google", "changed whitespace", lambda _: (sha256(changed).hexdigest(),)),
+            ("google", "extra slot", lambda hops: (sha256(b"unexpected extra hop").hexdigest(), *hops)),
+            ("claude", "missing SDK slot", lambda hops: hops[1:]),
+        ):
+            with self.subTest(kind=kind, fault=fault):
+                case, held, offer, observed, outer, archive, effects, releases, phases = self.make_write(kind)
+                handoffs = change(held.local_handoffs)
+                held = replace(held, local_handoffs=handoffs)
+                observed = replace(observed, local_handoffs=handoffs)
+                sealed = case.dispatch._state
+                with outer, self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"):
+                    case.dispatch.write_first(held, offer, observed)
+                self.assertIs(case.dispatch._state, sealed)
+                self.assertFalse(case.grant._spent)
+                self.assertEqual((archive.witness.phases, effects, releases, phases), ([], [], [], []))
+
+    def assert_native_write_refused(self, fixture, *, held=None, observed=None):
+        case, original_held, offer, original_observed, outer, archive, effects, releases, phases = fixture
+        sealed = case.dispatch._state
+        case.current.reset_mock()
+        with (
+            outer,
+            patch.object(case.grant, "dispatch_once") as dispatch,
+            self.assertRaisesRegex(ProviderIntegrityError, "^ordinary_first_dispatch_refused$"),
+        ):
+            case.dispatch.write_first(
+                original_held if held is None else held, offer,
+                original_observed if observed is None else observed,
+            )
+        dispatch.assert_not_called()
+        case.current.assert_not_called()
+        self.assertIs(case.dispatch._state, sealed)
+        self.assertFalse(case.grant._spent)
+        self.assertEqual((archive.witness.phases, effects, releases, phases), ([], [], [], []))
+
+    def test_local_native_identities_must_match_the_capture(self):
+        for kind, old, new in (
+            ("google", b"session-a", b"session-b"),
+            ("google", b'"id":3', b'"id":4'),
+            ("claude", b"1" * 32, b"3" * 32),
+            ("claude", b"2" * 32, b"3" * 32),
+        ):
+            with self.subTest(kind=kind, crossed=old):
+                fixture = self.make_write(kind)
+                _, held, _, observed, *_ = fixture
+                crossed = self.native_wire(kind).replace(old, new)
+                self.assertNotEqual(crossed, self.native_wire(kind))
+                handoffs = (*held.local_handoffs[:-1], sha256(crossed).hexdigest())
+                self.assert_native_write_refused(
+                    fixture, held=replace(held, local_handoffs=handoffs),
+                    observed=replace(observed, local_handoffs=handoffs),
+                )
+
+        for name, value in (("holder", "other-holder"), ("attempt", "other-attempt"), ("operation", "b" * 64)):
+            with self.subTest(pin=name):
+                fixture = self.make_write()
+                _, held, _, observed, *_ = fixture
+                self.assert_native_write_refused(
+                    fixture, held=replace(held, **{name: value}), observed=replace(observed, **{name: value}),
+                )
+
+    def test_native_write_identities_refuse_before_equality_hooks(self):
+        calls = []
+
+        class ForeignString(str):
+            def __eq__(self, other):
+                calls.append(other)
+                return True
+
+        for side in ("held", "observed"):
+            for field in ("holder", "attempt", "operation"):
+                with self.subTest(side=side, field=field):
+                    fixture = self.make_write()
+                    _, held, _, observed, *_ = fixture
+                    value = held if side == "held" else observed
+                    foreign = ForeignString(getattr(value, field))
+                    self.assert_native_write_refused(fixture, **{side: replace(value, **{field: foreign})})
+                    self.assertEqual(calls, [])
+
+    def test_local_handoff_shape_is_checked_on_both_sides(self):
+        calls = []
+
+        class Iterable:
+            def __iter__(self):
+                calls.append("iteration")
+                return iter(())
+
+        class TupleSubclass(tuple):
+            def __eq__(self, other):
+                calls.append("tuple equality")
+                return True
+
+        class DigestSubclass(str):
+            def __eq__(self, other):
+                calls.append("digest equality")
+                return True
+
+        for mutate in (
+            lambda value: Iterable(),
+            TupleSubclass,
+            lambda value: (DigestSubclass(value[0]),),
+            lambda value: (value[0].upper(),),
+            lambda value: (),
+            lambda value: (sha256(b"changed SDK slot").hexdigest(), *value),
+        ):
+            for side in ("held", "observed"):
+                with self.subTest(side=side, mutation=mutate):
+                    fixture = self.make_write()
+                    _, held, _, observed, *_ = fixture
+                    value = held if side == "held" else observed
+                    self.assert_native_write_refused(
+                        fixture, **{side: replace(value, local_handoffs=mutate(value.local_handoffs))},
+                    )
+                    self.assertEqual(calls, [])
+
+    def test_first_write_scope_refuses_a_foreign_projection_or_provider(self):
+        for fault in ("projection", "provider"):
+            with self.subTest(fault=fault):
+                fixture = self.make_write()
+                case, *_ = fixture
+                sealed = case.dispatch._state
+                if fault == "projection":
+                    sealed = replace(sealed, native_prompt=object())
+                else:
+                    binding = sealed.verified.binding
+                    binding = replace(binding, registration=replace(binding.registration, provider="openai"))
+                    sealed = replace(sealed, verified=replace(sealed.verified, binding=binding))
+                case.dispatch._state = sealed
+                self.assert_native_write_refused(fixture)
+
+    def test_claude_sdk_handoff_still_requires_an_independent_match(self):
+        fixture = self.make_write("claude")
+        _, held, _, observed, *_ = fixture
+        handoffs = (sha256(b"changed SDK slot").hexdigest(), held.local_handoffs[1])
+        self.assert_native_write_refused(fixture, observed=replace(observed, local_handoffs=handoffs))
+
+    def test_omitted_native_prompt_seals_only_for_nonwriting_use(self):
+        for witness in (True, False):
+            with self.subTest(body_witness=witness):
+                fixture = self.make_write(witness=witness, native=False)
+                case, *_ = fixture
+                self.assertIs(type(case.dispatch._state), first_dispatch._Sealed)
+                self.assertIsNone(case.dispatch._state.native_prompt)
+                self.assertEqual(case.dispatch._state.body_readback is not None, witness)
+                self.assert_native_write_refused(fixture)
+                case.dispatch.close()
+                self.assertTrue(case.grant._spent)
 
     def test_acceptance_withholds_receipt_for_missing_or_crossed_transfer_readback(self):
         for transfer_commitment in (None, sha256(b"different transfer").hexdigest()):
@@ -11473,6 +11767,22 @@ class OrdinarySuccessorFirstDispatchTests(_FirstWorkerFixture, unittest.TestCase
         prepared.assert_not_called()
         self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
         case.dispatch.close()
+        case.grant.retire.assert_called_once_with()
+
+    def test_replacement_refuses_initial_native_pins_before_callbacks(self):
+        case = self.stage_retention()
+        observed = case.observed
+        pins = first_dispatch._NativePrompt(
+            case.verified.binding, observed.request_id, observed.event_id, observed.transfer_id,
+            "holder-a", "attempt-a", "a" * 64, "1" * 32, "2" * 32,
+        )
+        with patch.object(case.grant, "require_prepared") as prepared:
+            self.assert_fixed_refusal(
+                case.dispatch.capture, case.raw, observed=observed, body_readback=case.witness, native_prompt=pins,
+            )
+        prepared.assert_not_called()
+        case.current.assert_not_called()
+        self.assertIs(case.dispatch._state, first_dispatch._Status.CLOSED)
         case.grant.retire.assert_called_once_with()
 
     def test_r3_rejects_only_the_retiring_google_registration_in_both_directions(self):
