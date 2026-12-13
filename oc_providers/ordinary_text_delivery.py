@@ -1,0 +1,942 @@
+"""Submit a settled, fixed Full Google reply on the original worker stream."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from enum import Enum, auto
+from hashlib import sha256
+import math
+import os
+import select
+import socket
+import struct
+import threading
+import time
+from typing import Callable
+
+from oc_google.text_protocol import MAX_HTTP_BODY, TextReply, response_events
+from oc_openai.session_protocol import (
+    MAX_INTERACTIVE_HEADER, ReasoningVault, SessionStreamProjector, encode_chunk, sse_response_headers,
+)
+from oc_openai.session_relay import _parse_content_length
+
+from . import ordinary_active_turn as turn
+from . import ordinary_charge_publication as charge
+from . import ordinary_charged_candidate as candidate
+from . import ordinary_exposure_reservation as reserve
+from . import ordinary_first_dispatch as dispatch
+from . import ordinary_first_request as request
+from . import ordinary_text_result as result
+from .catalog import DiscoveryUiMode
+from .contracts import ProviderIntegrityError
+from .ordinary_composer import _BootMoment, _time_in_scope, _valid_moment
+from .ordinary_first_request import ApprovedFirstWorkerTurn, FirstWorkerTextTarget, ObservedFirstWorkerRequest
+from .prepared_route import PreparedRouteBinding, PreparedRouteGrant, PreparedRouteGrantRef, _digest, _opaque_id
+from .worker_handoff import WorkerHandoffBinding
+
+_REFUSAL = "ordinary_text_delivery_refused"
+_PROMPT = b"Reply with exactly: ok"
+_OK = b"ok"
+_TOKENS = "tokens"
+_CORRELATION = "3"
+_COOKIE = getattr(socket, "SO_COOKIE", 57)
+_END = b"\r\n\r\n"
+_HEADER_LIMIT = MAX_INTERACTIVE_HEADER + len(_END)
+_BAD = select.POLLERR | select.POLLNVAL
+_LOCK = type(threading.Lock())
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise ProviderIntegrityError(_REFUSAL)
+
+
+class _Disposition(Enum):
+    UNAVAILABLE = auto()
+    POSSIBLE_PREFIX = auto()
+    SUBMITTED = auto()
+
+
+class _Redacted:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "Delivery(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Authority(_Redacted):
+    owner_instance: str
+    holder: str
+    attempt: str
+    operation: str
+    binding: PreparedRouteBinding
+    endpoint_commitment: str
+    credential_generation: str
+    approval_revision: str
+    policy_revision: str
+    token_revision: str
+    grant_deadline: float
+    authorized: bool
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Pins(_Redacted):
+    dispatch: dispatch._FirstDispatch
+    first_pins: dispatch._FirstWritePins
+    approval: ApprovedFirstWorkerTurn
+    prepared: dispatch._PreparedObservation
+    target: FirstWorkerTextTarget
+    transfer_id: str
+    handoff: WorkerHandoffBinding
+    cookie: int
+    peer_port: int
+    grant: PreparedRouteGrant
+    ref: PreparedRouteGrantRef
+    grant_deadline: float
+    io_deadline: float
+    outer_guard: object
+    grant_fence: object
+    canonical_guard: object
+    fence_current: dispatch._FenceFirstWriteCurrent
+    stop: threading.Event
+    clock: Callable
+    expected: _Authority
+    session: str
+    packet_sha256: str
+    application_observer: str
+    native_observer: str
+    usage_observer: str
+    disposal_observer: str
+    association: str
+    usage_policy: result._UsagePolicy
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Prepared(_Redacted):
+    observed: ObservedFirstWorkerRequest
+    native_prompt: dispatch._NativePrompt
+    held: dispatch._HeldFirstWrite
+    offer: dispatch._FirstWriteOffer
+    observed_application: dispatch._ObservedApplication
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Disposal(_Redacted):
+    observer: str
+    accepted: turn._AcceptedSpend
+    operation: str
+    transfer_commitment: str
+    terminal: turn._Terminal
+    observed_at: _BootMoment
+    holder_disposed: bool
+    provider_peer_disposed: bool
+    sibling_request_count: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Charge(_Redacted):
+    held_charge: candidate._HeldCharge
+    usage: candidate._ChargedUsage
+    input_count: int
+    output_count: int
+    transition: charge._Transition
+    evidence: charge._PublicationEvidence
+    record: charge._WitnessRecord
+    pair: charge._PairReadback
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Completion(_Redacted):
+    application: result._ApplicationTextResult
+    native: result._NativeTextResult
+    disposal: _Disposal
+    charge: _Charge
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Settlement(_Redacted):
+    receipt: dispatch._FirstWriteReceipt
+    accepted: turn._AcceptedSpend
+    transfer_commitment: str
+    terminal: turn._Terminal
+    evidence: charge._PublicationEvidence
+    active_sha256: str
+    lease: charge._Lease
+    fds: charge._Descriptors
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _State(_Redacted):
+    authority: _Authority
+    settlement: _Settlement | None
+    claimed: bool
+    consumed: bool
+    retired: bool
+    disposition: _Disposition
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Submitted(_Redacted):
+    operation: str
+    transfer_commitment: str
+    witness_commit: str
+    cookie: int
+    peer_port: int
+    byte_count: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Ports(_Redacted):
+    prepare: Callable
+    accepted_spend: Callable
+    observe_turn: Callable
+    complete: Callable
+
+
+def _authority(value):
+    _require(type(value) is _Authority and value.authorized is True)
+    _require(all(_opaque_id(part) for part in (
+        value.owner_instance, value.holder, value.attempt, value.credential_generation,
+        value.approval_revision, value.policy_revision, value.token_revision,
+    )))
+    _require(_digest(value.operation) and _digest(value.endpoint_commitment))
+    _require(type(value.grant_deadline) is float and math.isfinite(value.grant_deadline))
+    _require(type(value.binding) is PreparedRouteBinding)
+    PreparedRouteBinding.__post_init__(value.binding)
+
+
+def _check_route(pins):
+    expected = pins.expected
+    binding = expected.binding
+    _require(binding.registration.provider == "google" and binding.auth_mode == "subscription")
+    dispatch._validate_pins(pins.first_pins)
+    selection = pins.first_pins.selection
+    _require(selection.context.placement.ui_mode is DiscoveryUiMode.FULL)
+    _require(expected.owner_instance == pins.first_pins.owner_instance)
+    _require(type(pins.approval) is ApprovedFirstWorkerTurn and type(pins.prepared) is dispatch._PreparedObservation)
+    request._validate_target(pins.target)
+    _require(pins.approval.target == pins.target and _opaque_id(pins.transfer_id)
+             and pins.approval.transfer_id == pins.transfer_id)
+    _require(type(pins.grant) is PreparedRouteGrant and type(pins.ref) is PreparedRouteGrantRef
+             and pins.grant.reference is pins.ref)
+
+
+def _check_handoff(pins):
+    binding = pins.expected.binding
+    handoff = pins.handoff
+    _require(type(handoff) is WorkerHandoffBinding)
+    _require(type(handoff.scoped_id) is str and handoff.scoped_id == binding.scoped_id
+             and _opaque_id(handoff.worker_incarnation) and handoff.worker_incarnation == binding.worker_incarnation
+             and _opaque_id(handoff.relay_incarnation))
+    _require(all(type(port) is int and 1 <= port <= 65535 for port in (handoff.listening_port, pins.peer_port)))
+    _require(type(pins.cookie) is int and 0 < pins.cookie < 2**64)
+
+
+def _validate_pins(pins, ports, current):
+    _require(type(pins) is _Pins and type(ports) is _Ports and type(pins.dispatch) is dispatch._FirstDispatch)
+    _authority(pins.expected)
+    _authority(current)
+    _require(current == pins.expected)
+    _check_route(pins)
+    _check_handoff(pins)
+    _require(all(callable(port) for port in (
+        ports.prepare, ports.accepted_spend, ports.observe_turn, ports.complete, pins.clock,
+    )))
+    _require(all(type(v) is float and math.isfinite(v) for v in (pins.io_deadline, pins.grant_deadline)))
+    _require(pins.grant_deadline == current.grant_deadline)
+    locks = pins.outer_guard, pins.grant_fence, pins.canonical_guard
+    _require(all(type(lock) is _LOCK for lock in locks) and len(set(locks)) == 3)
+    _require(type(pins.stop) is threading.Event and type(pins.fence_current) is dispatch._FenceFirstWriteCurrent
+             and pins.fence_current.stop is pins.stop and pins.fence_current.operation == current.operation)
+    observers = pins.application_observer, pins.native_observer, pins.usage_observer, pins.disposal_observer
+    _require(all(_opaque_id(key) for key in (*observers, pins.session, pins.association)))
+    _require(pins.native_observer not in (pins.application_observer, pins.usage_observer))
+    _require(_digest(pins.packet_sha256))
+
+
+def _check_ready(pins):
+    # Inspect only the dispatcher's original pre-capture state. Its own
+    # capture transition still checks the submission and route.
+    job = pins.dispatch
+    job._returned()
+    ready = job._state
+    _require(not job._active and type(ready) is dispatch._Ready)
+    _require(ready.pins is pins.first_pins and ready.prepared is pins.prepared
+             and ready.grant is pins.grant and ready.ref is pins.ref)
+    request._validate_submission(ready.submission, pins.approval)
+    _require(ready.submission.draft.prompt == _PROMPT and ready.submission.selection == ready.pins.selection)
+    approved = pins.approval.approval
+    request._validate_approval(approved, ready.pins.selection)
+    request._validate_plan(approved.plan, ready.pins.selection)
+    _require(ready.approved == pins.approval and approved.binding == pins.expected.binding
+             and approved.request_id == pins.prepared.request_id and approved.event_id == pins.prepared.event_id)
+    return ready
+
+
+def _transfer(pins, raw):
+    job = pins.handoff
+    return reserve._commitment("ordinary-initial-worker-stream-v1", [
+        job.scoped_id, job.worker_incarnation, job.relay_incarnation,
+        pins.prepared.request_id, pins.prepared.event_id, pins.transfer_id,
+        pins.target.port, job.listening_port, pins.cookie, pins.peer_port, sha256(raw).hexdigest(),
+    ])
+
+
+def _check_write_owner(pins, held):
+    expected = pins.expected
+    _require(all(_opaque_id(part) for part in (
+        held.owner_instance, held.holder, held.attempt, held.credential_generation,
+    )))
+    _require(_digest(held.operation) and _digest(held.endpoint_commitment))
+    _require(type(held.binding) is PreparedRouteBinding and _valid_moment(held.cutoff))
+    PreparedRouteBinding.__post_init__(held.binding)
+    _require(held.owner_instance == expected.owner_instance and held.operation == expected.operation
+             and held.holder == expected.holder and held.attempt == expected.attempt)
+    _require(held.credential_generation == expected.credential_generation
+             and held.endpoint_commitment == expected.endpoint_commitment and held.binding == expected.binding)
+    _require(held.grant is pins.grant and held.ref is pins.ref and held.stop is pins.stop
+             and held.fence_current is pins.fence_current and held.scope_cell is pins.fence_current.cell)
+    _require(held.outer_guard is pins.outer_guard and held.grant_fence is pins.grant_fence
+             and held.canonical_guard is pins.canonical_guard)
+    _require(held.ports.clock is pins.clock and held.cutoff == pins.first_pins.cutoff)
+
+
+def _check_prepared(pins, prepared, transfer):
+    _require(type(prepared) is _Prepared and type(prepared.held) is dispatch._HeldFirstWrite)
+    held = prepared.held
+    _check_write_owner(pins, held)
+    observed = prepared.observed_application
+    _require(type(observed) is dispatch._ObservedApplication)
+    _require(all(_digest(item) and item == transfer for item in (
+        held.transfer_commitment, held.body_readback.worker_transfer_commitment,
+        held.intent.worker_transfer_commitment, observed.transfer_commitment,
+    )))
+    native = prepared.native_prompt
+    _require(type(native) is dispatch._NativePrompt and native.session == pins.session and native.challenge is None)
+    _require(held.local_handoffs == (pins.packet_sha256,) and observed.local_handoffs == held.local_handoffs)
+
+
+class _Socket:
+    """Borrow one authenticated, exclusive worker socket for this attempt."""
+
+    def __init__(self, peer, pins):
+        _require(type(peer) is socket.socket)
+        self._peer = peer
+        self._fd = peer.fileno()
+        self._pins = pins
+        self._deadline = min(pins.io_deadline, pins.grant_deadline)
+        self.identity()
+
+    def identity(self):
+        peer, fd = self._peer, self._fd
+        _require(peer.fileno() == fd >= 0 and not os.get_inheritable(fd))
+        _require(not peer.getblocking() and not os.get_blocking(fd))
+        _require(peer.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) == socket.AF_INET
+                 and peer.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL) == socket.IPPROTO_TCP
+                 and peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
+                 and peer.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 0)
+        _require(peer.getsockname() == ("127.0.0.1", self._pins.handoff.listening_port)
+                 and peer.getpeername() == ("127.0.0.1", self._pins.peer_port))
+        cookie, = struct.unpack("=Q", peer.getsockopt(socket.SOL_SOCKET, _COOKIE, 8))
+        _require(cookie == self._pins.cookie)
+
+    def check(self, *, final=False):
+        self.identity()
+        poller = select.poll()
+        poller.register(self._fd, select.POLLIN)
+        refused = _BAD if final else _BAD | select.POLLHUP
+        for _, events in poller.poll(0):
+            _require(not events & refused)
+        try:
+            # A write-side shutdown leaves the response channel usable.
+            _require(not self._peer.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
+        except BlockingIOError:
+            pass
+
+    def _wait(self, event, checkpoint):
+        poller = select.poll()
+        poller.register(self._fd, event)
+        while True:
+            checkpoint()
+            self.identity()
+            remaining = int((self._deadline - time.monotonic()) * 1000)
+            _require(remaining > 0)
+            ready = poller.poll(min(remaining, 50))
+            checkpoint()
+            if ready:
+                _require(not ready[0][1] & (_BAD | select.POLLHUP))
+                return
+
+    def _read_into(self, data, limit, checkpoint):
+        self._wait(select.POLLIN, checkpoint)
+        self.identity()
+        chunk = self._peer.recv(limit - len(data), socket.MSG_DONTWAIT)
+        _require(bool(chunk))
+        data.extend(chunk)
+        checkpoint()
+
+    def read(self, checkpoint):
+        data = bytearray()
+        while _END not in data:
+            _require(len(data) < _HEADER_LIMIT)
+            self._read_into(data, _HEADER_LIMIT, checkpoint)
+        header = bytes(data[:data.index(_END)])
+        _require(header.partition(b"\r\n")[0] == b"POST /v1/responses HTTP/1.1")
+        length = _parse_content_length(header)
+        _require(1 <= length <= MAX_HTTP_BODY)
+        limit = len(header) + len(_END) + length
+        _require(len(data) <= limit)
+        while len(data) < limit:
+            self._read_into(data, limit, checkpoint)
+        self.check()
+        return bytes(data)
+
+    def wait_write(self, checkpoint):
+        self._wait(select.POLLOUT, checkpoint)
+
+    def send(self, data):
+        return self._peer.send(data, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+
+
+def _render_google(model, matched):
+    usage = matched.usage
+    reply = TextReply("ok", usage.input_count, usage.output_count)
+    projector = SessionStreamProjector(model=model, local_response_id="resp_local_1", vault=ReasoningVault())
+    frames = [sse_response_headers()]
+    for event in response_events(reply, model):
+        frames.extend(map(encode_chunk, projector.feed(event)))
+    frames.extend(map(encode_chunk, projector.finalize()))
+    _require(projector.completed_assistant_text == reply.text and projector.streamed_assistant_text == reply.text
+             and projector.tool_calls == 0 and projector.usage == (
+                 usage.input_count, usage.output_count, usage.total_count,
+             ))
+    frames.append(b"0\r\n\r\n")
+    wire = b"".join(frames)
+    _require(len(wire) <= 65536)
+    return wire
+
+
+def _verify_accepted(receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend) -> None:
+    charge._validate_receipt(receipt)
+    turn._validate_accepted(accepted)
+    key = turn._TurnKey(
+        receipt.binding, receipt.owner_instance, receipt.holder, receipt.attempt,
+        receipt.grant_commitment, receipt.endpoint_commitment,
+    )
+    _require(accepted == turn._AcceptedSpend(
+        key, receipt.durable_spend_receipt, receipt.first_write_receipt,
+        receipt.provider_application_sha256, receipt.accepted_at,
+    ))
+
+
+def _terminal(completion: _Completion) -> turn._Terminal:
+    _require(type(completion) is _Completion)
+    application = completion.application
+    _require(type(application) is result._ApplicationTextResult)
+    observed = application.observed
+    _require(type(observed) is result._ObservedTextResult)
+    terminal = observed.terminal
+    _require(type(terminal) is result._TerminalResult)
+    value = turn._Terminal(terminal.terminal_id, terminal.terminal_sha256)
+    turn._validate_terminal(value)
+    return value
+
+
+def _verify_settlement(settlement: _Settlement, receipt: dispatch._FirstWriteReceipt,
+                       accepted: turn._AcceptedSpend, terminal: turn._Terminal, transfer: str) -> None:
+    _require(type(settlement) is _Settlement)
+    _require(settlement.receipt is receipt)
+    turn._validate_accepted(settlement.accepted)
+    turn._validate_terminal(settlement.terminal)
+    _require(_digest(settlement.transfer_commitment))
+    _require((settlement.accepted, settlement.terminal, settlement.transfer_commitment,
+              receipt.original_worker_transfer_commitment) == (accepted, terminal, transfer, transfer))
+
+
+def _verify_fixed_reply(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
+                        completion: _Completion, transfer: str, now: _BootMoment) -> result._MatchedTextResult:
+    origin = result._HeldTextResultOrigin(
+        receipt, receipt.recorded_reservation, accepted, transfer, pins.first_pins.cutoff,
+        pins.application_observer, pins.association, pins.native_observer, pins.session,
+        _CORRELATION, pins.usage_policy, pins.packet_sha256,
+    )
+    matched = result._match_initial_text_result(origin, completion.application, completion.native, now)
+    _require((completion.application.observed.text, completion.native.observed.text,
+              matched.text_size, matched.text_sha256) == (_OK, _OK, len(_OK), sha256(_OK).hexdigest()))
+    return matched
+
+
+def _verify_disposal(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
+                     terminal: turn._Terminal, completion: _Completion, preconfirm: _BootMoment) -> None:
+    disposal = completion.disposal
+    _require(type(disposal) is _Disposal)
+    turn._validate_accepted(disposal.accepted)
+    turn._validate_terminal(disposal.terminal)
+    _require(_opaque_id(disposal.observer))
+    _require(_digest(disposal.operation))
+    _require(_digest(disposal.transfer_commitment))
+    _require((disposal.observer, disposal.accepted, disposal.operation,
+              disposal.transfer_commitment, disposal.terminal) == (
+        pins.disposal_observer, accepted, receipt.operation, receipt.original_worker_transfer_commitment, terminal,
+    ))
+    _require(disposal.holder_disposed is True)
+    _require(disposal.provider_peer_disposed is True)
+    _require(type(disposal.sibling_request_count) is int)
+    _require(disposal.sibling_request_count == 0)
+    cutoff = pins.first_pins.cutoff
+    disposed = _time_in_scope(disposal.observed_at, cutoff)
+    completed = max(_time_in_scope(completion.application.observed.observed_at, cutoff),
+                    _time_in_scope(completion.native.observed.observed_at, cutoff))
+    _require(completed <= disposed)
+    _require(disposed <= _time_in_scope(preconfirm, cutoff))
+
+
+def _build_charge(pins: _Pins, receipt: dispatch._FirstWriteReceipt, intent: reserve.ReservationIntent,
+                  terminal: turn._Terminal, verified: result._TextUsage,
+                  measured: _Charge) -> candidate._ChargedCandidate:
+    _require(type(measured) is _Charge)
+    held, usage = measured.held_charge, measured.usage
+    _require(type(held) is candidate._HeldCharge)
+    _require(type(usage) is candidate._ChargedUsage)
+    _require(held.receipt is receipt)
+    _require(held.recorded is receipt.recorded_reservation)
+    _require(held.intent is intent)
+    _require(type(measured.input_count) is int)
+    _require(type(measured.output_count) is int)
+    _require((measured.input_count, measured.output_count, usage.usage) == (
+        verified.input_count, verified.output_count, measured.input_count + measured.output_count,
+    ))
+    _require((usage.observer, usage.terminal_association, usage.units, usage.attempts,
+              usage.terminal_evidence_sha256) == (
+        pins.usage_observer, pins.association, _TOKENS, 1, terminal.observation_sha256,
+    ))
+    return candidate._build_charged_candidate(held, usage)
+
+
+def _verify_publication(measured: _Charge, settlement: _Settlement,
+                        computed: candidate._ChargedCandidate, terminal: turn._Terminal) -> None:
+    transition, record, evidence = measured.transition, measured.record, measured.evidence
+    _require(type(transition) is charge._Transition)
+    _require(type(evidence) is charge._PublicationEvidence)
+    _require(type(settlement.evidence) is charge._PublicationEvidence)
+    _require(transition.receipt is settlement.receipt)
+    _require(type(transition.prior) is reserve._WitnessHead)
+    _require(transition.prior == measured.held_charge.witness)
+    _require(_digest(transition.terminal_attribution))
+    _require(transition.terminal_attribution == terminal.observation_sha256)
+    charge._validate_record(record, transition, computed)
+    _require(record.transition.receipt is settlement.receipt)
+    history = record.history
+    _require(len(history) == 5)
+    _require(history[-1].phase is charge._Phase.COMMITTED)
+    _require(history[1].inspection == history[3].inspection == settlement.lease.invocation)
+    _require(evidence == settlement.evidence == charge._PublicationEvidence(
+        computed.operation, computed.terminal_charge_commitment, computed.after, history[-1].commit,
+        transition.new.identity, transition.old.identity,
+    ))
+
+
+def _verify_lease(pins: _Pins, settlement: _Settlement, now: _BootMoment) -> None:
+    lease, fds = settlement.lease, settlement.fds
+    _require(type(lease) is charge._Lease)
+    _require(type(lease.pid) is int)
+    _require(lease.pid == os.getpid())
+    _require(lease.thread is threading.current_thread())
+    _require(_opaque_id(lease.invocation))
+    _require(_opaque_id(lease.generation))
+    _require(type(lease.owner_uid) is int)
+    _require(lease.owner_uid >= 0)
+    _require(type(lease.cutoff) is _BootMoment)
+    _require(lease.cutoff == pins.first_pins.cutoff)
+    _time_in_scope(now, lease.cutoff)
+    _require(type(fds) is charge._Descriptors)
+    handles = (fds.directory, fds.lock, fds.old, fds.new)
+    _require(all(type(fd) is int for fd in handles))
+    _require(min(handles) >= 0)
+    _require(len(set(handles)) == len(handles))
+
+
+def _verify_pair(measured: _Charge, settlement: _Settlement, computed: candidate._ChargedCandidate) -> None:
+    pair, transition = measured.pair, measured.transition
+    _require(type(pair) is charge._PairReadback)
+    _require(pair.lease is settlement.lease)
+    _require(charge._readback_identities(pair) == (
+        transition.directory, transition.lock, transition.old.identity, transition.new.identity,
+    ))
+    _require(charge._descriptor_matches(pair, settlement.fds, settlement.lease.owner_uid))
+    _require((pair.named_lock, pair.active, pair.stage) == (
+        transition.lock, transition.new.identity, transition.old.identity,
+    ))
+    _require((len(pair.old_bytes), sha256(pair.old_bytes).hexdigest(), charge._last_frame_digest(pair.old_bytes)) == (
+        transition.old.size, transition.old.sha256, computed.prior_frame_sha256,
+    ))
+    _require(pair.new_bytes == computed.base)
+    _require(_digest(settlement.active_sha256))
+    _require(sha256(pair.new_bytes).hexdigest() == computed.base_sha256 == settlement.active_sha256)
+
+
+def _verify_completion(pins: _Pins, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
+                       terminal: turn._Terminal, settlement: _Settlement, completion: _Completion,
+                       preconfirm: _BootMoment, now: _BootMoment, intent: reserve.ReservationIntent,
+                       transfer: str) -> result._MatchedTextResult:
+    _require(_terminal(completion) == terminal)
+    _verify_settlement(settlement, receipt, accepted, terminal, transfer)
+    matched = _verify_fixed_reply(pins, receipt, accepted, completion, transfer, now)
+    _verify_disposal(pins, receipt, accepted, terminal, completion, preconfirm)
+    measured = completion.charge
+    computed = _build_charge(pins, receipt, intent, terminal, matched.usage, measured)
+    _verify_lease(pins, settlement, now)
+    _verify_publication(measured, settlement, computed, terminal)
+    _verify_pair(measured, settlement, computed)
+    return matched
+
+
+class _InitialWorkerDelivery:
+    """Retain the original attempt's one delivery claim and disposition."""
+
+    def __init__(self, pins: _Pins, ports: _Ports, current: _Authority) -> None:
+        _validate_pins(pins, ports, current)
+        self._pins, self._ports = pins, ports
+        self._state = _State(current, None, False, False, False, _Disposition.UNAVAILABLE)
+        self._pid, self._thread = os.getpid(), threading.current_thread()
+        self._used = self._running = self._poisoned = False
+        self._locked = self._sampling = self._completing = False
+        self._last_sample = 0
+        self._view = None
+
+    def __repr__(self) -> str:
+        return "_InitialWorkerDelivery(<redacted>)"
+
+    def _same_actor(self) -> bool:
+        return os.getpid() == self._pid and threading.current_thread() is self._thread
+
+    def _poison(self) -> None:
+        self._poisoned = True
+        self._pins.stop.set()
+
+    def _check_actor(self) -> None:
+        _require(self._same_actor())
+
+    def _check_live(self) -> None:
+        self._check_actor()
+        _require(not self._poisoned and not self._pins.stop.is_set())
+
+    def _checkpoint(self) -> _BootMoment:
+        self._check_live()
+        self._require_before_deadline()
+        self._sampling = True
+        try:
+            moment = self._pins.clock()
+        finally:
+            if self._same_actor():
+                self._sampling = False
+        self._check_live()
+        sample = _time_in_scope(moment, self._pins.first_pins.cutoff)
+        _require(self._last_sample <= sample)
+        self._last_sample = sample
+        self._require_before_deadline()
+        return moment
+
+    def _require_before_deadline(self) -> None:
+        _require(time.monotonic() < min(self._pins.grant_deadline, self._pins.io_deadline))
+
+    @contextmanager
+    def _own_lock(self, guard):
+        try:
+            acquired = guard.acquire(blocking=False)
+        except BaseException:
+            self._poison()
+            raise
+        if not acquired:
+            self._poison()
+            _require(False)
+        try:
+            yield
+        finally:
+            if self._same_actor():
+                try:
+                    guard.release()
+                except BaseException:
+                    self._poison()
+                    raise
+
+    @contextmanager
+    def _guards(self, *, grant: bool = True, retiring: bool = False):
+        self._check_actor()
+        if self._locked or self._sampling:
+            self._poison()
+            _require(False)
+        self._locked = True
+        try:
+            if not retiring:
+                self._checkpoint()
+            with self._own_lock(self._pins.outer_guard):
+                if grant:
+                    with self._own_lock(self._pins.grant_fence):
+                        yield
+                else:
+                    yield
+        finally:
+            if self._same_actor():
+                self._locked = False
+
+    def _current(self) -> None:
+        self._checkpoint()
+        state = self._state
+        _require(state.claimed and not state.retired)
+        _require(state.authority == self._pins.expected)
+        _require(self._pins.fence_current() == self._pins.expected.binding)
+
+    def _claim(self) -> None:
+        with self._guards():
+            self._checkpoint()
+            _require(not self._state.claimed and not self._state.retired)
+            self._state = replace(self._state, claimed=True)
+            self._current()
+
+    def _settle(self, settlement: _Settlement) -> None:
+        self._check_actor()
+        _require(self._completing and type(settlement) is _Settlement)
+        with self._guards():
+            self._current()
+            _require(self._state.settlement is None and not self._state.consumed)
+            self._state = replace(self._state, settlement=settlement)
+
+    def _invalidate_locked(self) -> None:
+        scope = self._pins.fence_current.cell
+        scope.state = replace(scope.state, active=False)
+        self._state = replace(self._state, retired=True, settlement=None)
+
+    def _invalidate(self) -> None:
+        self._check_actor()
+        try:
+            with self._guards(retiring=True):
+                self._poison()
+                self._invalidate_locked()
+        except BaseException:
+            if self._same_actor():
+                self._poison()
+            raise
+
+    def _update_current(self, authority: _Authority) -> None:
+        """Record independently observed authority and retire permanently on drift."""
+        self._check_actor()
+        with self._guards(retiring=True):
+            try:
+                _authority(authority)
+            except BaseException:
+                self._poison()
+                self._invalidate_locked()
+                raise
+            if authority != self._pins.expected:
+                self._poison()
+                self._invalidate_locked()
+            else:
+                _require(not self._state.retired)
+                self._state = replace(self._state, authority=authority)
+
+    def _begin(self) -> None:
+        self._check_actor()
+        if self._running:
+            self._poison()
+        _require(not self._used)
+        self._used = self._running = True
+
+    def _close_dispatch(self) -> None:
+        pins = self._pins
+        state = pins.dispatch._state
+        if type(state) not in (dispatch._Ready, dispatch._Sealed):
+            return
+        _require(pins.dispatch._same_owner() and pins.dispatch._active is False)
+        _require(state.pins is pins.first_pins and state.grant is pins.grant and state.ref is pins.ref)
+        with self._guards(grant=False, retiring=True):
+            self._require_inner_free()
+            pins.dispatch.close()
+
+    def _finish(self) -> None:
+        try:
+            try:
+                if self._view is not None:
+                    self._view.close()
+            finally:
+                self._close_dispatch()
+        finally:
+            with self._guards(retiring=True):
+                if self._poisoned or self._pins.stop.is_set():
+                    self._invalidate_locked()
+                else:
+                    self._state = replace(self._state, retired=True)
+
+    def _prepare(self, stream: _Socket, frame: bytes, transfer: str) -> _Prepared:
+        self._checkpoint()
+        stream.check()
+        self._checkpoint()
+        prepared = self._ports.prepare(sha256(frame).hexdigest(), transfer)
+        self._checkpoint()
+        _check_prepared(self._pins, prepared, transfer)
+        return prepared
+
+    def _observe(self, key: turn._TurnKey, ordinal: int) -> turn._TurnObservation:
+        self._current()
+        observed = self._ports.observe_turn(key, ordinal)
+        self._current()
+        return observed
+
+    def _write(
+        self, stream: _Socket, ready: dispatch._Ready, frame: bytes, prepared: _Prepared,
+    ) -> tuple[dispatch._FirstWriteReceipt, turn._AcceptedSpend]:
+        pins = self._pins
+        with self._guards(grant=False):
+            self._current()
+            stream.check()
+            _require(_check_ready(pins) is ready)
+            self._before_writer()
+            pins.dispatch.capture(
+                frame, observed=prepared.observed, body_readback=prepared.held.body_readback,
+                native_prompt=prepared.native_prompt,
+            )
+            self._current()
+            stream.check()
+            self._before_writer()
+            receipt = pins.dispatch.write_first(prepared.held, prepared.offer, prepared.observed_application)
+            self._check_live()
+            with self._own_lock(pins.grant_fence):
+                self._current()
+                accepted = self._ports.accepted_spend(receipt)
+                self._current()
+                _verify_accepted(receipt, accepted)
+                self._view = turn._open_active_turn(
+                    accepted, cutoff=pins.first_pins.cutoff, stop=pins.stop,
+                    clock=self._checkpoint, observe=self._observe,
+                )
+                self._current()
+        return receipt, accepted
+
+    def _before_writer(self) -> None:
+        self._checkpoint()
+        self._require_inner_free()
+
+    def _require_inner_free(self) -> None:
+        if self._pins.grant_fence.locked() or self._pins.canonical_guard.locked():
+            self._poison()
+            _require(False)
+
+    def _complete(
+        self, receipt: dispatch._FirstWriteReceipt, accepted: turn._AcceptedSpend,
+        prepared: _Prepared, transfer: str,
+    ) -> tuple[result._MatchedTextResult, _Settlement]:
+        self._checkpoint()
+        self._completing = True
+        try:
+            completion = self._ports.complete(receipt)
+        finally:
+            if self._same_actor():
+                self._completing = False
+        self._checkpoint()
+        terminal = _terminal(completion)
+        with self._guards():
+            self._current()
+            settlement = self._state.settlement
+            preconfirm = self._checkpoint()
+            self._view.confirm_terminal(accepted.key, terminal)
+            self._current()
+        now = self._checkpoint()
+        matched = _verify_completion(
+            self._pins, receipt, accepted, terminal, settlement, completion,
+            preconfirm, now, prepared.held.intent, transfer,
+        )
+        self._checkpoint()
+        return matched, settlement
+
+    def _check_submission(
+        self, stream: _Socket, settlement: _Settlement, *, consumed: bool, final: bool = False,
+    ) -> None:
+        self._current()
+        state = self._state
+        _require(state.consumed is consumed and state.settlement is settlement)
+        stream.check(final=final)
+        self._current()
+
+    def _send_slice(
+        self, stream: _Socket, settlement: _Settlement, remaining: bytes,
+    ) -> int:
+        with self._guards():
+            self._check_submission(stream, settlement, consumed=True)
+            self._state = replace(self._state, disposition=_Disposition.POSSIBLE_PREFIX)
+            try:
+                count = stream.send(remaining)
+            except BlockingIOError:
+                return 0
+            self._check_actor()
+            _require(type(count) is int and 0 < count <= len(remaining))
+            return count
+
+    def _submit_original(self, stream: _Socket, wire: bytes, settlement: _Settlement) -> _Submitted:
+        with self._guards():
+            self._check_submission(stream, settlement, consumed=False)
+            self._state = replace(self._state, consumed=True)
+
+        expected = sha256(wire).hexdigest()
+        sent = sha256()
+        offset = 0
+        while offset < len(wire):
+            self._checkpoint()
+            stream.wait_write(self._checkpoint)
+            count = self._send_slice(stream, settlement, wire[offset:])
+            sent.update(wire[offset:offset + count])
+            offset += count
+        with self._guards():
+            self._check_submission(stream, settlement, consumed=True, final=True)
+            _require(offset == len(wire) and sent.hexdigest() == expected)
+            submitted = _Submitted(
+                self._pins.expected.operation, settlement.transfer_commitment,
+                settlement.evidence.witness_commit, self._pins.cookie, self._pins.peer_port,
+                offset, expected,
+            )
+            self._state = replace(self._state, disposition=_Disposition.SUBMITTED)
+            return submitted
+
+    def _run(self, peer) -> _Submitted:
+        pins = self._pins
+        ready = _check_ready(pins)
+        self._last_sample = ready.sample
+        self._claim()
+        self._checkpoint()
+        stream = _Socket(peer, pins)
+        frame = stream.read(self._checkpoint)
+        self._checkpoint()
+        transfer = _transfer(pins, frame)
+        prepared = self._prepare(stream, frame, transfer)
+        receipt, accepted = self._write(stream, ready, frame, prepared)
+        matched, settlement = self._complete(receipt, accepted, prepared, transfer)
+        wire = _render_google(pins.expected.binding.model, matched)
+        return self._submit_original(stream, wire, settlement)
+
+    def run(self, peer) -> _Submitted:
+        self._begin()
+        finished = False
+        try:
+            submitted = self._run(peer)
+            finished = True
+        except dispatch._FirstWriteUncertain:
+            raise
+        except Exception:
+            pass
+        finally:
+            self._cleanup(finished)
+        if finished:
+            return submitted
+        raise ProviderIntegrityError(_REFUSAL) from None
+
+    def _cleanup(self, finished: bool) -> None:
+        if not self._same_actor():
+            return
+        try:
+            self._finish()
+        except BaseException:
+            self._poison()
+            if finished:
+                raise
+        finally:
+            self._running = False
