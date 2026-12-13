@@ -753,7 +753,7 @@ def _write_fences_available(held: _HeldFirstWrite) -> bool:
     )
 
 
-def _validate_native_handoffs(sealed: _Sealed, handoffs: object) -> _NativePromptCommitment:
+def _validate_native_handoffs(sealed: _Sealed, handoffs: tuple[str, ...]) -> _NativePromptCommitment:
     provider = sealed.verified.binding.registration.provider
     commitment = sealed.native_prompt
     _require(type(commitment) is _NativePromptCommitment and _digest(commitment.packet_sha256)
