@@ -972,6 +972,26 @@ class SandboxTest(unittest.TestCase):
                 self.assertRaisesRegex(PublishError, 'exceeds the report limit'):
             coverage.merge_reports([report('a.py'), report('b.py')], [anything] * 2)
 
+    def test_merge_discards_report_indentation_before_enforcing_the_combined_limit(self):
+        def report(name):
+            return coverage.REPORT_HEADER + f'''<coverage>
+          <sources><source>.</source></sources>
+          <packages><package><classes>
+            <class filename="{name}"><lines><line number="1" hits="1"/></lines></class>
+          </classes></package></packages>
+        </coverage>'''.encode()
+
+        outputs = [report('root.py'), report('dashboard.py')]
+        with patch.object(coverage, 'REPORT_LIMIT', max(map(len, outputs)) + 32):
+            merged = coverage.merge_reports(outputs, [lambda _: True] * 2)
+            parsed = coverage.parse_report(merged)
+
+        self.assertEqual(parsed.findtext('./sources/source'), '.')
+        self.assertEqual([entry.get('filename') for entry in parsed.iter('class')],
+                         ['root.py', 'dashboard.py'])
+        self.assertEqual([line.attrib for line in parsed.iter('line')],
+                         [{'number': '1', 'hits': '1'}] * 2)
+
     def test_each_container_may_report_only_its_own_files(self):
         def report(*names):
             return (coverage.REPORT_HEADER + b'<coverage><packages><package><classes>'
