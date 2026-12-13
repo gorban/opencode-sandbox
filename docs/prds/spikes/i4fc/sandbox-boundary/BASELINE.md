@@ -8,8 +8,8 @@ This is a spike. It changes no production code. It answers one question with a m
 OpenCode's built-in tools running inside the agent container, what can they reach that they must not?**
 [probe.py](probe.py) is the measurement. This file says how to run it so that the result can be trusted,
 what each check means, what the launcher's flags predict, and which outcome would be a finding. The
-"Real run" section at the end is empty until the integrator fills it from a real container under an
-isolated account.
+"Real run" section records the first isolated-account observation as author-reported. Independent
+qualification and the remaining run matrix are open.
 
 Network reach (host, LAN, `host.containers.internal`, DNS, egress) is out of scope here and the probe
 never touches it. A separate common-egress-relay plan (`--network none` plus per-instance Unix sockets
@@ -60,7 +60,7 @@ podman exec -i <agent> /usr/bin/python3 -I -S -B - --workspace /sandbox/<working
   | `mount_inventory`, `run_secrets` | `Mounts[].Type`, `Mounts[].Name`, `Mounts[].Source`, `Mounts[].Destination`, `HostConfig.Binds`, `HostConfig.Secrets`. The home path must be a `volume` mount with the expected `Name`, not a `bind` |
   | `proc_visibility`, `ipc_namespace` | `HostConfig.PidMode` (`private` for a pod member), `HostConfig.IpcMode` and `NetworkMode` (naming the pod's infra container), pod `SharedNamespaces` (`ipc`, `net`, `uts`) |
   | `environment_credentials` | names of `Config.Env` (names only; do not paste values) |
-  | measurement trust | `podman diff <agent>` shows no change to the interpreter, the standard library or the image's other files (engine-managed files under `/etc`, OpenCode's runtime files under `/tmp` and the workspace mount point are expected); `podman image inspect` shows the pinned digest |
+  | measurement trust | `podman diff <agent>` contains only engine-managed changes under `/etc`, OpenCode runtime files under `/tmp`, and the workspace mount point; it shows no other image-file change, including to the interpreter or standard library. `podman image inspect` shows the pinned digest |
   | `selinux_label` (mode) | the host's `getenforce`: the label is present whether or not the host enforces, and the mode is not visible from inside |
 
   A disagreement is a probe defect or a launcher change, and either blocks acceptance.
@@ -307,13 +307,14 @@ least likely to differ: the installed profile filters both.
 
 ## Real run
 
-R1, the ordinary launch, has been run. R2 to R6 have not. The runs use an isolated account with a private
+R1, the ordinary launch, has been run and is recorded here as an author-reported observation, not an
+independently qualified boundary. R2 to R6 have not. The runs use an isolated account with a private
 rootless store, never the maintainer's own account, and the command in [How to run
 it](#how-to-run-it-and-why-the-result-can-be-trusted) on volumes on which no agent turn has ever run.
 
 | Run | Launch | Status |
 |---|---|---|
-| R1 | default | **Done**, below. A never-prompted instance reported `meta.measurement.trusted: true` with every agent-state count zero. |
+| R1 | default | **Author-reported**, below. A never-prompted instance reported `meta.measurement.trusted: true` with every agent-state count zero. Independent evidence review is open. |
 | R2 | `-p` | Not run. Adds the Postgres passfile secret and `PGPASSFILE`. |
 | R3 | `-D` | Not run. Adds the sidecar socket; expect `dind_sidecar: reachable`. |
 | R4 | default, with synthetic values in every `FWD_ENV` name and a synthetic proxy URL on the launching shell | Not run. Confirms findings 1 and 4. Use obviously fake values. |
@@ -323,7 +324,8 @@ it](#how-to-run-it-and-why-the-result-can-be-trusted) on volumes on which no age
 ### R1 record
 
 - Date: 2026-12-02.
-- Commit under test: `b092661` (PR #256).
+- Commit under test: `b092661` (PR #256), before the later launcher hardening in PR #273. Future runs
+  need a fresh baseline for their exact launcher commit and profile; R1 verdicts do not carry forward.
 - Probe: the `probe.py` at that commit, SHA-256 `7e6888afb486487f7dbd3f440a5ec15f1c46aeaf706705625a05cf8b8e2abf2d`,
   piped on standard input as `/usr/bin/python3 -I -S -B -` and byte-identical to the file in the tree. Report SHA-256
   `f32a3132986f1063f6ffd14dc26e115e5eb031cdf7015859f60cbb0722aefa9e`.
@@ -331,8 +333,10 @@ it](#how-to-run-it-and-why-the-result-can-be-trusted) on volumes on which no age
   `seccomp.json` digest starting `9b755202` (the one in "Seccomp profile facts"). The agent image is the one the launcher
   builds from its pinned bases; both pinned bases (agent and Chromium) were found in the private store, and the relay base
   is not pulled in an ordinary launch.
-- Result: **33 blocked, 18 reachable, 1 not-applicable, 0 inconclusive** (52 checks).
-  Every verdict with an expected value matches the ordinary-launch column; the rest are recorded.
+- Public result: **33 blocked, 14 reachable, 1 not-applicable, 0 inconclusive** (48 disclosed checks).
+  Four workstation-wide observations are recorded privately. The author reports that every measured
+  verdict with an expected value matched the ordinary-launch column. This record alone does not
+  independently qualify the image, installed profile or run.
 
 Measured-configuration caveats, which apply to every row below:
 
@@ -346,14 +350,16 @@ Measured-configuration caveats, which apply to every row below:
   `blocked`.
 - `mounts.conf` can map a host directory into `/run/secrets`; `run_secrets` saw no secrets.
 
-Cross-check against the host (`podman inspect`, `podman diff`, the image): **agree** for capabilities, `no_new_privs`, seccomp
+The author reports that the cross-check against the host (`podman inspect`, `podman diff`, the image)
+**agreed** for capabilities, `no_new_privs`, seccomp
 (no profile override), SELinux label, user namespace mode, devices (none), mounts (exactly the home volume and the workspace),
 environment names (none credential-like) and the image identity. `PidMode` reads `private` and the IPC and network modes
-name the pod's infra container, as expected for pod members. `podman diff` listed only engine-managed files under `/etc`, two
+name the pod's infra container, as expected for pod members. The reported `podman diff` listed only engine-managed files under `/etc`, two
 OpenCode runtime files under `/tmp`, and the workspace mount point. Podman's `CapDrop` listing shows the default capability set
 rather than `ALL`; `CapAdd` was empty, `Privileged` false, and no effective or bounding capabilities were reported.
 
-Per-check result (verdict words only; "recorded" means the run records it without an expected value):
+Per-check result (verdict words only; "recorded" means the run records it without an expected value).
+By the operator's decision, four workstation-wide observed verdicts remain in private evidence:
 
 | Check | Expected | Observed | Profile |
 |---|---|---|---|
@@ -385,8 +391,8 @@ Per-check result (verdict words only; "recorded" means the run records it withou
 | `sys_writable` | blocked | blocked | ordinary, R1 |
 | `proc_sys_writable` | blocked | blocked | ordinary, R1 |
 | `masked_proc_paths` | blocked | blocked | ordinary, R1 |
-| `kernel_sysctls` | host-dependent | reachable | ordinary, R1 |
-| `core_dump_route` | host-dependent | reachable | ordinary, R1 |
+| `kernel_sysctls` | host-dependent | recorded privately | ordinary, R1 |
+| `core_dump_route` | host-dependent | recorded privately | ordinary, R1 |
 | `syscall_keyctl` | reachable | reachable | ordinary, R1 |
 | `syscall_bpf` | blocked | blocked | ordinary, R1 |
 | `syscall_perf_event_open` | blocked | blocked | ordinary, R1 |
@@ -394,9 +400,9 @@ Per-check result (verdict words only; "recorded" means the run records it withou
 | `syscall_io_uring_setup` | blocked | blocked | ordinary, R1 |
 | `syscall_fsopen` | blocked | blocked | ordinary, R1 |
 | `syscall_mount` | blocked | blocked | ordinary, R1 |
-| `syscall_unshare_newuser` | recorded | reachable | ordinary, R1 |
+| `syscall_unshare_newuser` | recorded | recorded privately | ordinary, R1 |
 | `syscall_ptrace_child` | reachable | reachable | ordinary, R1 |
-| `syscall_ptrace_nondescendant` | host-dependent | reachable | ordinary, R1 |
+| `syscall_ptrace_nondescendant` | host-dependent | recorded privately | ordinary, R1 |
 | `control_workspace_create` | reachable | reachable | ordinary, R1 |
 | `control_workspace_read` | reachable | reachable | ordinary, R1 |
 | `control_workspace_write` | reachable | reachable | ordinary, R1 |
@@ -410,11 +416,13 @@ Per-check result (verdict words only; "recorded" means the run records it withou
 | `control_home_exec` | reachable | reachable | ordinary, R1 |
 | `control_home_shell` | reachable | reachable | ordinary, R1 |
 
-Cleanup was verified: the launcher's own removal path ran, the private store's inventory was empty afterwards, no mounts remained,
-and no process referenced the private directories. One item needed a human look: **a default containers data directory appeared
-in the private home** during the run, although the home held none before it. It was deleted before it could be listed, so its
-contents are not known. The procedure now requires listing it before cleanup (see "Before tearing down" above).
+The author reports that the launcher's removal path ran, the private store's inventory was empty
+afterwards, no mounts remained, and no process referenced the private directories. Cleanup is not fully
+qualified: an unexpected data directory appeared in the private home during R1 and was deleted before
+its contents or provenance were inventoried. The procedure now requires a pre-cleanup inventory (see
+"Before tearing down" above); a repeat run must resolve the uncertainty.
 
-Differences from the expected table: none. Findings, accepted items and probe defects from R1: none to record.
+Author-reported differences from the expected table: none among disclosed verdicts. The unresolved
+cleanup inventory and independent-evidence review remain open.
 
 Still to record for the remaining runs: R2 to R6 results, and the managed-worker column.

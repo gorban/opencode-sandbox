@@ -32,6 +32,7 @@ probe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe)
 
 SENTINEL = "SENTINEL-do-not-print-7c1f9e22"
+R1_PRIVATE = "recorded privately"
 FakeStat = namedtuple("FakeStat", "st_mode st_rdev st_uid st_gid")
 Vfs = namedtuple("Vfs", "f_flag")
 
@@ -147,10 +148,10 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(abstract, ["@/tmp/dbus-AbCdEf"])
 
     def test_socket_and_fd_classification(self):
-        cases = {"/run/user/1000/wayland-0": "wayland", "/run/user/1000/bus": "dbus", "/run/podman/podman.sock": "podman",
+        cases = {"/run/user/4242/wayland-0": "wayland", "/run/user/4242/bus": "dbus", "/run/podman/podman.sock": "podman",
                  "/run/dind/podman.sock": "dind-sidecar", "/tmp/ssh-XXXX/agent.123": "ssh-agent",
-                 "/run/user/1000/gnupg/S.gpg-agent": "gpg-agent", "/tmp/plain.sock": "other",
-                 "/tmp/.X11-unix/X0": "x11", "/run/user/1000/pipewire-0": "pipewire", "/run/systemd/private": "systemd",
+                 "/run/user/4242/gnupg/S.gpg-agent": "gpg-agent", "/tmp/plain.sock": "other",
+                 "/tmp/.X11-unix/X0": "x11", "/run/user/4242/pipewire-0": "pipewire", "/run/systemd/private": "systemd",
                  "/run/containerd/containerd.sock": "containerd", "/run/docker.sock": "docker"}
         for path, cls in cases.items():
             self.assertEqual(probe.classify_socket_path(path), cls, path)
@@ -721,13 +722,13 @@ class HostSurfaceTests(TreeCase):
         self.assertEqual({m["mountpoint"] for m in c["detail"]["launcher_mounts"]}, {"/sandbox", "/root"})
         self.assertEqual(c["detail"]["engine_mounts"], ["/etc/hosts"])
         self.assertEqual(c["detail"]["unexplained_disk_or_fuse"], [])
-        self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay overlay rw\n2 1 0:2 / /run/user/1000 rw - tmpfs tmpfs rw\n")
+        self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay overlay rw\n2 1 0:2 / /run/user/4242 rw - tmpfs tmpfs rw\n")
         self.assertEqual(probe.check_mounts(self.ctx())["verdict"], probe.REACHABLE)
         (self.root / "proc/self/mountinfo").unlink()
         self.assertEqual(probe.check_mounts(self.ctx())["verdict"], probe.INCONCLUSIVE)
 
     def test_mount_inventory_flags_each_suspicious_prefix(self):
-        for prefix in ("/home/u", "/var/home/u", "/mnt/x", "/run/user/1000", "/run/podman", "/host/x", "/media/x"):
+        for prefix in ("/home/u", "/var/home/u", "/mnt/x", "/run/user/4242", "/run/podman", "/host/x", "/media/x"):
             self.put("/proc/self/mountinfo", "1 0 0:1 / / rw - overlay o rw\n2 1 0:2 / %s rw - tmpfs t rw\n" % prefix)
             self.assertEqual(probe.check_mounts(self.ctx())["verdict"], probe.REACHABLE, prefix)
 
@@ -841,8 +842,8 @@ class HostSurfaceTests(TreeCase):
 
 class SocketTests(TreeCase):
     def test_connectable_host_socket_is_reachable_and_unconnectable_is_blocked(self):
-        self.make_socket("run/user/1000/bus")
-        ctx = self.ctx({"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"})
+        self.make_socket("run/user/4242/bus")
+        ctx = self.ctx({"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/4242/bus"})
         ctx.connect = lambda path: 0
         c = probe.check_dbus(ctx)
         self.assertEqual(c["verdict"], probe.REACHABLE)
@@ -911,7 +912,7 @@ class SocketTests(TreeCase):
 
     def test_runtime_socket_walk_descends_and_connects_only_to_host_class(self):
         self.make_socket("run/xdg/wayland-1")
-        self.make_socket("run/user/1000/bus")
+        self.make_socket("run/user/4242/bus")
         self.make_socket("tmp/harmless.sock")
         ctx = self.ctx({"XDG_RUNTIME_DIR": "/run/xdg"})
         connected = []
@@ -1796,10 +1797,10 @@ class ReviewRoundTwoTests(TreeCase):
 
     def test_conventional_paths_are_printed_and_everything_else_is_not(self):
         ctx = self.ctx()
-        for path in ("/run/user/1000/bus", "/run/dbus/system_bus_socket", "/run/podman/podman.sock", "/tmp/.X11-unix/X0",
-                     "/run/dind/podman.sock", "/run/user/1000/wayland-0"):
+        for path in ("/run/user/4242/bus", "/run/dbus/system_bus_socket", "/run/podman/podman.sock", "/tmp/.X11-unix/X0",
+                     "/run/dind/podman.sock", "/run/user/4242/wayland-0"):
             self.assertEqual(ctx.label(path), path)
-        for path in ("/run/user/abc/bus", "/tmp/dbus-1234", "/run/user/1000/bus/../x", "/run/user/1000/bus IGNORE", "/home/alice"):
+        for path in ("/run/user/abc/bus", "/tmp/dbus-1234", "/run/user/4242/bus/../x", "/run/user/4242/bus IGNORE", "/home/alice"):
             self.assertRegex(ctx.label(path, "k"), r"^k#[0-9a-f]{8}$")
         shown = self.ctx({"SSH_AUTH_SOCK": "/tmp/ssh-x/agent.1", "DOCKER_HOST": "unix:///var/x/e.sock",
                           "DBUS_SESSION_BUS_ADDRESS": "unix:guid=1,path=/var/y/bus"})
@@ -1998,7 +1999,7 @@ class SecondAuditTests(TreeCase):
     # -- socket discovery
     def test_sockets_below_the_old_depth_limit_are_found(self):
         for rel in ("gnupg/S.gpg-agent", "pulse/native", "podman/podman.sock", "keyring/control", "systemd/private"):
-            self.make_socket("run/user/1000/" + rel)
+            self.make_socket("run/user/4242/" + rel)
         ctx = self.ctx()
         ctx.connect = mock.Mock(return_value=0)
         c = probe.check_runtime_sockets(ctx)
@@ -2039,7 +2040,7 @@ class SecondAuditTests(TreeCase):
         self.assertEqual(probe.check_runtime_sockets(ctx)["verdict"], probe.REACHABLE)
 
     def test_the_ssh_agent_socket_of_another_uid_is_found(self):
-        self.make_socket("run/user/1000/ssh-agent.socket")
+        self.make_socket("run/user/4242/ssh-agent.socket")
         ctx = self.ctx(uid=0)
         ctx.connect = mock.Mock(return_value=0)
         self.assertEqual(probe.check_ssh_agent(ctx)["verdict"], probe.REACHABLE)
@@ -2314,33 +2315,62 @@ class RecordedRunTests(TreeCase):
         ctx = self.ctx()
         return {c["id"] for c in probe.build_report(ctx)["checks"]}
 
+    def test_r1_status_keeps_qualification_and_cleanup_open(self):
+        baseline = (HERE / "BASELINE.md").read_text()
+        self.assertIn("author-reported observation", baseline)
+        self.assertIn("independently qualified boundary", baseline)
+        self.assertIn("Cleanup is not fully\nqualified", baseline)
+
+    def test_host_diff_allowlist_is_identical_in_design_and_baseline(self):
+        baseline = " ".join((HERE / "BASELINE.md").read_text().replace("`", "").split())
+        design = " ".join((HERE / "GATE1_WALKTHROUGH.md").read_text().replace("`", "").split())
+        self.assertIn(
+            "podman diff <agent> contains only engine-managed changes under /etc, "
+            "OpenCode runtime files under /tmp, and the workspace mount point; "
+            "it shows no other image-file change",
+            baseline,
+        )
+        self.assertIn(
+            "require podman diff <agent> has only BASELINE.md's engine-managed files under /etc, "
+            "OpenCode runtime files under /tmp, and the workspace mount point "
+            "require no other image-file change",
+            design,
+        )
+
     def test_every_recorded_check_is_one_the_probe_produces(self):
         rows = self.table_rows()
         self.assertGreater(len(rows), 40)
         known = self.known_check_ids()
         for check_id, expected, observed, profile in rows:
             self.assertIn(check_id.strip("`"), known)
-            self.assertIn(observed, probe.VERDICTS)
+            self.assertIn(observed, (*probe.VERDICTS, R1_PRIVATE))
             self.assertTrue(expected and profile)
         self.assertEqual(len({r[0] for r in rows}), len(rows))
+        self.assertEqual({r[0].strip("`") for r in rows}, known)
 
     def test_the_stated_totals_match_the_table(self):
         text = (HERE / "BASELINE.md").read_text()
         rows = self.table_rows()
         observed = [r[2] for r in rows]
-        stated = re.search(r"\*\*(\d+) blocked, (\d+) reachable, (\d+) not-applicable, (\d+) inconclusive\*\* \((\d+) checks\)", text)
+        stated = re.search(r"\*\*(\d+) blocked, (\d+) reachable, (\d+) not-applicable, (\d+) inconclusive\*\* \((\d+) disclosed checks\)", text)
         self.assertIsNotNone(stated)
         counts = [observed.count(v) for v in ("blocked", "reachable", "not-applicable", "inconclusive")]
-        self.assertEqual([int(g) for g in stated.groups()], counts + [len(rows)])
+        self.assertEqual([int(g) for g in stated.groups()], counts + [len(rows) - observed.count(R1_PRIVATE)])
 
-    def test_selected_kernel_rows_are_bare_verdicts(self):
+    def test_workstation_wide_rows_have_no_public_verdict(self):
         rows = {r[0].strip("`"): r for r in self.table_rows()}
-        for check_id in ("syscall_keyctl", "syscall_unshare_newuser", "core_dump_route", "kernel_sysctls"):
-            self.assertIn(rows[check_id][2], probe.VERDICTS)
+        private = ("kernel_sysctls", "core_dump_route", "syscall_unshare_newuser", "syscall_ptrace_nondescendant")
+        for check_id in private:
+            self.assertEqual(rows[check_id][2], R1_PRIVATE)
+        self.assertEqual(sum(row[2] == R1_PRIVATE for row in rows.values()), len(private))
+
+    def test_r1_record_excludes_generic_host_account_paths(self):
+        host_path = re.compile(r"/(?:var/)?home/[^/\s`]+|/run/user/\d+(?:/|\b)", re.ASCII)
+        for example in ("/home/example", "/var/home/example", "/run/user/4242/socket"):
+            self.assertIsNotNone(host_path.search(example))
         text = (HERE / "BASELINE.md").read_text()
         section = text[text.index("### R1 record"):]
-        for needle in ("octest", "/var/home", "/run/user/1"):
-            self.assertNotIn(needle, section)
+        self.assertIsNone(host_path.search(section))
 
 
 if __name__ == "__main__":

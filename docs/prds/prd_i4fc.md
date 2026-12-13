@@ -49,7 +49,8 @@ blocks unsafe promotion of the relevant routes.
   Spike: a read-only [boundary probe](spikes/i4fc/sandbox-boundary/probe.py), its
   [expected verdicts under today's launcher flags](spikes/i4fc/sandbox-boundary/BASELINE.md)
   and the [Gate 1 design](spikes/i4fc/sandbox-boundary/GATE1_WALKTHROUGH.md#1-what-within-reason-means).
-  The real-container run is still open.
+  The first ordinary-launch run is recorded as author-reported evidence;
+  independent qualification, the remaining runs and Human review stay open.
 - [ ] Enable one stock OpenCode file read, file write, and shell command in
   the sandbox's allowed workspace. Verify the exact bytes and command result
   through the selected provider's tool continuation, then repeat for GPT,

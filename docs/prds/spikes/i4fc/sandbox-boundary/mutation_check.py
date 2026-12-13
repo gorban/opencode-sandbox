@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
-FILES = ("probe.py", "test_probe.py", "BASELINE.md")
+FILES = ("probe.py", "test_probe.py", "BASELINE.md", "GATE1_WALKTHROUGH.md")
 
 
 def tests_pass(scratch, timeout):

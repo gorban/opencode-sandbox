@@ -164,7 +164,9 @@ qualify_sandbox_tools(commit, image, route):
     require report.meta.measurement.trusted       # nothing wrong seen on the volumes; not an attestation
     verdicts = compare(report, expected_table[commit])                       # machine-readable copy of BASELINE.md
     inspect = podman inspect <agent>; require inspect agrees with report     # caps, seccomp, mounts, userns
-    require `podman diff <agent>` clean and image digest == pinned             # the trust anchor is on the host
+    require `podman diff <agent>` has only BASELINE.md's engine-managed files under /etc,
+            OpenCode runtime files under /tmp, and the workspace mount point
+    require no other image-file change (including interpreter or stdlib) and image digest == pinned
     if any verdict differs from expected, or any `inconclusive` is unexplained: stop, record finding
     for each model row of the route:
         inventory = list tool declarations the stock binary emits on the first chat envelope
